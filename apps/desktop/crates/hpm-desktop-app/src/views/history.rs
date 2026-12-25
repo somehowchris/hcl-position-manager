@@ -15,10 +15,13 @@ use hpm_desktop_ui::{
     BadgeTone, HistoryChartPoint, exit_gap_strip_canvas, font_mono, font_sans, font_sans_medium,
     glacier_input_style, status_badge, to_iced,
 };
-use iced::widget::{button, column, container, row, text, text_input};
+use iced::widget::{Id, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length};
 
-use crate::store::{DesktopMessage, HpmDesktopApp};
+use crate::store::{
+    DesktopMessage, HISTORY_ROW_HEIGHT_PX, HISTORY_SCROLL_ID, HpmDesktopApp,
+    VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX, VIRTUALIZE_TABLE_THRESHOLD, compute_virtual_window,
+};
 use crate::views::{
     dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, operate_hero_band, page_body,
     section_rule,
@@ -349,7 +352,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let curve = equity_curve_canvas_labeled(&chart_points, y_axis_labels, theme);
     let gap_strip = exit_gap_strip_canvas(&chart_points, theme);
 
-    // Pinned checkpoint audit table with crisp aligned column headers
+    // Pinned checkpoint audit table with crisp aligned column headers.
+    // Tables with `<= 80` checkpoints render directly (identical to small fixtures & headless
+    // snapshots); larger series use scroll-windowed virtualization (`120 Hz` budget).
+    let total_points = hi.points.len();
+    let virtualized = total_points > VIRTUALIZE_TABLE_THRESHOLD;
+    let (win_start, win_end, top_spacer_px, bottom_spacer_px) = if virtualized {
+        compute_virtual_window(
+            total_points,
+            app.history_scroll_y,
+            app.history_viewport_height,
+            HISTORY_ROW_HEIGHT_PX,
+        )
+    } else {
+        (0, total_points, 0.0, 0.0)
+    };
+
     let mut rows = column![
         text("Pinned Block Checkpoints (unpriced gaps preserved without interpolation)")
             .size(theme.type_scale.title_px)
@@ -393,7 +411,24 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(0);
     let sel_wash = to_iced(p.signal_wash).scale_alpha(0.55);
     let well_hover = to_iced(p.well).scale_alpha(0.55);
-    for (idx, pt) in hi.points.iter().enumerate() {
+
+    let mut rows_body = column![].spacing(0);
+    if virtualized && top_spacer_px > 0.0 {
+        rows_body = rows_body.push(
+            container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fixed(top_spacer_px)),
+        );
+    }
+
+    for (offset, pt) in hi
+        .points
+        .get(win_start..win_end)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let idx = win_start.saturating_add(offset);
         let is_selected = hi.selected_point_index == Some(idx);
         let is_priced = pt.mark_raw.is_some() && pt.realizable_raw.is_some();
         let gap_txt = pt.exit_gap_bps.map_or_else(
@@ -410,7 +445,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 theme,
             )
         };
-        rows = rows
+        rows_body = rows_body
             .push(
                 button(
                     row![
@@ -463,6 +498,62 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 }),
             )
             .push(section_rule(theme));
+    }
+
+    if virtualized && bottom_spacer_px > 0.0 {
+        rows_body = rows_body.push(
+            container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fixed(bottom_spacer_px)),
+        );
+    }
+
+    if virtualized {
+        let can_prev = win_start > 0;
+        let can_next = win_end < total_points;
+        rows = rows
+            .push(
+                scrollable(rows_body)
+                    .id(Id::new(HISTORY_SCROLL_ID))
+                    .height(Length::Fixed(VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX))
+                    .on_scroll(|vp| DesktopMessage::HistoryScrolled {
+                        offset_y: vp.absolute_offset().y,
+                        viewport_h: vp.bounds().height,
+                    }),
+            )
+            .push(
+                container(
+                    row![
+                        text(format!(
+                            "Showing checkpoints {}–{} of {} total",
+                            if total_points == 0 { 0 } else { win_start + 1 },
+                            win_end,
+                            total_points
+                        ))
+                        .size(11.2)
+                        .font(font_mono())
+                        .color(ink3_c),
+                        container(text("")).width(Length::Fill),
+                        ghost_chip_button_opt(
+                            "Prev",
+                            false,
+                            can_prev.then_some(DesktopMessage::HistoryWindowStep(-24)),
+                            theme,
+                        ),
+                        ghost_chip_button_opt(
+                            "Next",
+                            false,
+                            can_next.then_some(DesktopMessage::HistoryWindowStep(24)),
+                            theme,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 0]),
+            );
+    } else {
+        rows = rows.push(rows_body);
     }
 
     let mut content_col = column![addr_bar]

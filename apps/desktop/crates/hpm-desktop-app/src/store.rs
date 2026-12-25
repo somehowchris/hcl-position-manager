@@ -4,7 +4,8 @@
 //!
 //! Uses [`parking_lot::Mutex`] strictly (zero standard-library poisoning mutex). Zero key custody (`INV-CLI-06`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,7 +52,9 @@ use iced::{Task, clipboard};
 use iced_runtime::widget::operation;
 use parking_lot::Mutex;
 
-use crate::backend::{self, BackendHealthInfo, FetchedHistoryBundle, ParsedHttpUrl, SsePollResult};
+use crate::backend::{
+    self, BackendHealthInfo, FetchedHistoryBundle, ParsedHttpUrl, SseParsedEvent, SseStreamSignal,
+};
 use crate::journal;
 
 /// Synthetic deterministic initiator transport key for offline `HPM-LINK/1` DEMO preview sessions
@@ -65,6 +68,48 @@ pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8787";
 
 /// Default windowed virtual-table rows rendered per frame in Fleet Ledger Wall (`120 Hz` budget).
 pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
+
+/// Tables with `<= 80` visible rows render directly (preserving exact layout for small accounts
+/// and deterministic headless snapshots); larger tables switch to scroll-windowed virtualization.
+pub const VIRTUALIZE_TABLE_THRESHOLD: usize = 80;
+
+/// Fixed logical row height (including divider) for virtualized Strata claim-graph rows (`px`).
+pub const STRATA_ROW_HEIGHT_PX: f32 = 46.0;
+
+/// Fixed logical row height (including divider) for virtualized History checkpoint rows (`px`).
+pub const HISTORY_ROW_HEIGHT_PX: f32 = 34.0;
+
+/// Viewport height (`px`) for virtualized Strata and History tables when row count exceeds
+/// [`VIRTUALIZE_TABLE_THRESHOLD`].
+pub const VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX: f32 = 520.0;
+
+/// Overscan rows mounted above and below the visible scroll window for smooth scrolling.
+pub const VIRTUAL_TABLE_OVERSCAN_ROWS: usize = 4;
+
+/// Scrollable widget identifier for the virtualized Strata treegrid.
+pub const STRATA_SCROLL_ID: &str = "hpm.strata.virtual-scroll";
+
+/// Scrollable widget identifier for the virtualized History checkpoint table.
+pub const HISTORY_SCROLL_ID: &str = "hpm.history.virtual-scroll";
+
+/// Precomputed `O(N)` Strata visibility & parent index cached per `slice_revs.strata_rev`.
+#[derive(Clone, Debug, Default)]
+pub struct StrataIndexCache {
+    /// Snapshot `slice_revs.strata_rev` at build time.
+    pub strata_rev: u64,
+    /// Number of nodes in `snapshot.strata.nodes` at build time.
+    pub node_count: usize,
+    /// First node ID (guards against direct test mutations without bumping `strata_rev`).
+    pub first_id: String,
+    /// Last node ID (guards against direct test mutations without bumping `strata_rev`).
+    pub last_id: String,
+    /// Ordered indices into `snapshot.strata.nodes` of all visible (non-collapsed) rows.
+    pub visible_indices: Vec<usize>,
+    /// Per-node boolean (`has_children[idx]`) indicating whether node `idx` has any child.
+    pub has_children: Vec<bool>,
+    /// Shared maximum basis points across all Strata layers for aligned microbars.
+    pub shared_max_bps: u32,
+}
 
 /// Responsive desktop width classes (`Fable 5.2 F4`, `13"` laptop friendly):
 /// - `Wide` (`>= 1440px`): slim collapsible sidebar + inline inspector coexist
@@ -191,8 +236,8 @@ pub enum DesktopMessage {
     RunTrayAction(TrayAction),
     /// Advance deterministic/live clock tick (`1s` interval).
     ClockTick,
-    /// Poll self-hosted `hpm serve` `/v1/events` SSE stream in Live mode.
-    SsePollTick,
+    /// Persistent streaming `GET /v1/events` SSE lifecycle signal.
+    SseSignal(SseStreamSignal),
     /// Clear inline non-blocking status banner.
     ClearBanner,
 
@@ -250,8 +295,6 @@ pub enum DesktopMessage {
         /// Fresh destination re-simulation receipt or error detail.
         result: Result<Wave1ResimReceipt, String>,
     },
-    /// Bounded SSE `/v1/events` batch arrived.
-    SseEventsReceived(Result<SsePollResult, String>),
 
     // --- Review Desk & Signing (`P0-04`, `P0-05`, `P0-06`) ---
     /// Update 6-hex plan tail confirmation field (paste supported; synced with `AppCore`).
@@ -298,6 +341,15 @@ pub enum DesktopMessage {
     ToggleStrataNode(String),
     /// Select a Strata claim row for Inspector detail.
     SelectStrataNode(String),
+    /// Update virtualized Strata viewport scroll offset.
+    StrataScrolled {
+        /// Vertical scroll offset in logical px.
+        offset_y: f32,
+        /// Visible viewport height in logical px.
+        viewport_h: f32,
+    },
+    /// Step virtualized Strata table window by `delta` rows.
+    StrataWindowStep(isize),
 
     // --- Fleet (Virtualized Table) ---
     /// Update Fleet search substring.
@@ -322,6 +374,15 @@ pub enum DesktopMessage {
     SubmitHistoryQuery(u16),
     /// Select/scrub a specific History checkpoint index.
     SelectHistoryPoint(Option<usize>),
+    /// Update virtualized History table viewport scroll offset.
+    HistoryScrolled {
+        /// Vertical scroll offset in logical px.
+        offset_y: f32,
+        /// Visible viewport height in logical px.
+        viewport_h: f32,
+    },
+    /// Step virtualized History table window by `delta` rows.
+    HistoryWindowStep(isize),
     /// Copy deterministic RFC 4180 CSV export strictly bound to `history.completed_address`.
     ExportHistoryCsv,
     /// Copy canonical JSON export strictly bound to `history.completed_address`.
@@ -474,6 +535,16 @@ pub struct HpmDesktopApp {
     pub rail_zoom: f32,
     /// Windowed virtual-table start row offset for Fleet Ledger Wall.
     pub fleet_window_start: usize,
+    /// Cached `O(N)` Strata visibility & `has_children` index (invalidated on `DirtySlices::STRATA`).
+    pub strata_index_cache: StrataIndexCache,
+    /// Current vertical scroll offset (`px`) for virtualized Strata tables (`> 80` rows).
+    pub strata_scroll_y: f32,
+    /// Last measured viewport height (`px`) for virtualized Strata tables.
+    pub strata_viewport_height: f32,
+    /// Current vertical scroll offset (`px`) for virtualized History tables (`> 80` rows).
+    pub history_scroll_y: f32,
+    /// Last measured viewport height (`px`) for virtualized History tables.
+    pub history_viewport_height: f32,
     /// Arbitrary EVM address input buffer on History route (`ADR-010`).
     pub history_address_input: String,
     /// Canonical RFC 4180 CSV reconciliation export strictly bound to `(completed_address, csv)`.
@@ -496,6 +567,10 @@ pub struct HpmDesktopApp {
     pub compositor_blur: bool,
     /// Configured self-hosted `hpm serve` base URL (`ADR-001`).
     pub api_base_url: String,
+    /// Monotonic generation key forcing the persistent SSE subscription to reconnect on URL/resync changes.
+    pub sse_stream_generation: u64,
+    /// Shared resumable SSE `Last-Event-ID` cursor persisted across reconnects and snapshot syncs.
+    pub sse_last_event_id: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for HpmDesktopApp {
@@ -566,7 +641,10 @@ impl HpmDesktopApp {
         let history_address_input = snapshot.history.queried_address.clone();
         let initial_fleet_row_id = snapshot.fleet.rows.first().map(|r| r.id.clone());
         let all_known_chains = extract_sorted_chains(&snapshot.fleet.rows);
+        let strata_index_cache =
+            build_strata_index(&snapshot.strata.nodes, snapshot.slice_revs.strata_rev);
 
+        let initial_sse_cursor = snapshot.shell.last_event_id.clone();
         let mut app = Self {
             core: Arc::new(Mutex::new(core)),
             snapshot,
@@ -610,6 +688,11 @@ impl HpmDesktopApp {
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
             fleet_window_start: 0,
+            strata_index_cache,
+            strata_scroll_y: 0.0,
+            strata_viewport_height: VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
+            history_scroll_y: 0.0,
+            history_viewport_height: VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
             history_address_input,
             history_export_csv: None,
             history_export_json: None,
@@ -621,6 +704,8 @@ impl HpmDesktopApp {
             clock_is_frozen,
             compositor_blur,
             api_base_url,
+            sse_stream_generation: 0,
+            sse_last_event_id: Arc::new(Mutex::new(initial_sse_cursor)),
         };
         app.sync_live_accesskit();
         app
@@ -678,7 +763,6 @@ impl HpmDesktopApp {
 
         if self.snapshot.shell.operating_mode == OperatingMode::Live {
             tasks.push(self.dispatch_core(AppCommand::RefreshSnapshot));
-            tasks.push(self.spawn_sse_poll_task());
         }
         Task::batch(tasks)
     }
@@ -817,16 +901,33 @@ impl HpmDesktopApp {
     /// Dispatch a single [`AppCommand`] into the in-process sans-IO [`AppCore`] AND execute all
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
+        let is_tick = matches!(cmd, AppCommand::Tick { .. });
+        let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
+        let prev_review_sig = review_a11y_signature(&self.snapshot.review);
+
         let output = {
             let mut guard = self.core.lock();
             let out = guard.dispatch(cmd);
             if !out.dirty.is_empty() {
-                self.snapshot = guard.snapshot().clone();
+                sync_dirty_slices(&mut self.snapshot, guard.snapshot(), out.dirty);
             }
             out
         };
         self.last_dirty = output.dirty;
-        if self.snapshot.fleet.chain_filter.is_none()
+        if output.dirty.contains(DirtySlices::STRATA) {
+            self.strata_index_cache = build_strata_index(
+                &self.snapshot.strata.nodes,
+                self.snapshot.slice_revs.strata_rev,
+            );
+        }
+        if output.dirty.contains(DirtySlices::HISTORY) {
+            let max_y = usize_to_f32(self.snapshot.history.points.len()) * HISTORY_ROW_HEIGHT_PX;
+            if self.history_scroll_y > max_y {
+                self.history_scroll_y = 0.0;
+            }
+        }
+        if output.dirty.contains(DirtySlices::FLEET)
+            && self.snapshot.fleet.chain_filter.is_none()
             && self.snapshot.fleet.search_query.trim().is_empty()
             && !self.snapshot.fleet.rows.is_empty()
         {
@@ -840,7 +941,36 @@ impl HpmDesktopApp {
             self.reset_hold_to_arm();
         }
         if !output.dirty.is_empty() {
-            self.sync_live_accesskit();
+            let skip_a11y = if is_tick {
+                let non_clock_dirty = output.dirty.mask
+                    & !(DirtySlices::SHELL | DirtySlices::REVIEW | DirtySlices::SIGNING_HANDOFF);
+                let shell_struct_changed =
+                    shell_a11y_signature(&self.snapshot.shell) != prev_shell_sig;
+                let review_struct_changed = output.dirty.contains(DirtySlices::REVIEW)
+                    && review_a11y_signature(&self.snapshot.review) != prev_review_sig;
+                let handoff_open_dirty = output.dirty.contains(DirtySlices::SIGNING_HANDOFF)
+                    && self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open;
+                non_clock_dirty == 0
+                    && !shell_struct_changed
+                    && !review_struct_changed
+                    && !handoff_open_dirty
+            } else {
+                false
+            };
+
+            if skip_a11y {
+                if output.dirty.contains(DirtySlices::REVIEW)
+                    && self.snapshot.shell.route == Route::Review
+                    && self.snapshot.review.has_active_ttl
+                {
+                    let _ = self.accesskit_bridge.update_value_for_author(
+                        "hpm.review.ttl-meter",
+                        self.snapshot.review.ttl_clock_display.clone(),
+                    );
+                }
+            } else {
+                self.sync_live_accesskit();
+            }
         }
         if output.effects.is_empty() {
             Task::none()
@@ -997,21 +1127,11 @@ impl HpmDesktopApp {
                 }
                 AppEffect::ResyncSseStream { last_event_id } => {
                     if self.snapshot.shell.operating_mode == OperatingMode::Live {
-                        let base = self.api_base_url.clone();
-                        tasks.push(Task::perform(
-                            async move {
-                                match tokio::task::spawn_blocking(move || {
-                                    backend::poll_sse_events(&base, last_event_id.as_deref())
-                                })
-                                .await
-                                {
-                                    Ok(Ok(res)) => Ok(res),
-                                    Ok(Err(err)) => Err(err.to_string()),
-                                    Err(join_err) => Err(format!("SSE task failed: {join_err}")),
-                                }
-                            },
-                            DesktopMessage::SseEventsReceived,
-                        ));
+                        if let Some(id) = last_event_id {
+                            *self.sse_last_event_id.lock() = Some(id.clone());
+                            self.snapshot.shell.last_event_id = Some(id);
+                        }
+                        self.sse_stream_generation = self.sse_stream_generation.wrapping_add(1);
                     }
                 }
                 AppEffect::PersistSigningIntent(record) => {
@@ -1189,25 +1309,6 @@ impl HpmDesktopApp {
             }
         }
         Task::batch(tasks)
-    }
-
-    fn spawn_sse_poll_task(&self) -> Task<DesktopMessage> {
-        let base = self.api_base_url.clone();
-        let last_id = self.snapshot.shell.last_event_id.clone();
-        Task::perform(
-            async move {
-                match tokio::task::spawn_blocking(move || {
-                    backend::poll_sse_events(&base, last_id.as_deref())
-                })
-                .await
-                {
-                    Ok(Ok(res)) => Ok(res),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(join_err) => Err(format!("SSE poll failed: {join_err}")),
-                }
-            },
-            DesktopMessage::SseEventsReceived,
-        )
     }
 
     /// Resolve the active [`DesktopTheme`] strictly from `snapshot.shell` and generated 66 tokens.
@@ -1828,6 +1929,9 @@ impl HpmDesktopApp {
                     return Task::none();
                 }
                 self.api_base_url.clone_from(&target);
+                *self.sse_last_event_id.lock() = None;
+                self.snapshot.shell.last_event_id = None;
+                self.sse_stream_generation = self.sse_stream_generation.wrapping_add(1);
                 self.show_onboarding = false;
                 self.link_qr_payload.clear();
                 self.link_qr_data = None;
@@ -1838,8 +1942,7 @@ impl HpmDesktopApp {
                     api_base_url: target,
                 });
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
-                let t2 = self.spawn_sse_poll_task();
-                Task::batch([t1, t2])
+                t1
             }
             DesktopMessage::EnterDemoMode => {
                 self.view_menu_open = false;
@@ -1861,6 +1964,12 @@ impl HpmDesktopApp {
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
                 self.history_address_input = self.snapshot.history.queried_address.clone();
                 self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
+                self.strata_index_cache = build_strata_index(
+                    &self.snapshot.strata.nodes,
+                    self.snapshot.slice_revs.strata_rev,
+                );
+                self.strata_scroll_y = 0.0;
+                self.history_scroll_y = 0.0;
                 self.fleet_selected_row_id = self.snapshot.fleet.rows.first().map(|r| r.id.clone());
                 self.sync_live_accesskit();
                 t1
@@ -2058,13 +2167,10 @@ impl HpmDesktopApp {
                 }
                 t
             }
-            DesktopMessage::SsePollTick => {
-                if self.snapshot.shell.operating_mode == OperatingMode::Live {
-                    self.spawn_sse_poll_task()
-                } else {
-                    Task::none()
-                }
-            }
+            DesktopMessage::SseSignal(signal) => match signal {
+                SseStreamSignal::Event(ev) => self.handle_sse_event(ev),
+                SseStreamSignal::Connected | SseStreamSignal::Disconnected { .. } => Task::none(),
+            },
             DesktopMessage::ClearBanner => self.dispatch_core(AppCommand::ClearStatusBanner),
 
             // --- Async Effect Completions ---
@@ -2180,69 +2286,6 @@ impl HpmDesktopApp {
                     receipt: Box::new(receipt),
                 }),
                 Err(_err) => Task::none(),
-            },
-            DesktopMessage::SseEventsReceived(res) => match res {
-                Ok(poll) => {
-                    let mut tasks = Vec::new();
-                    for ev in poll.events {
-                        match ev.event.as_str() {
-                            "stream.resync_required" => {
-                                tasks.push(self.dispatch_core(
-                                    AppCommand::SseStreamResyncRequired { reason: ev.data },
-                                ));
-                            }
-                            "heartbeat" => {
-                                let ts = serde_json::from_str::<serde_json::Value>(&ev.data)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.get("unix_ms").and_then(serde_json::Value::as_u64)
-                                    })
-                                    .unwrap_or_else(host_unix_ms);
-                                tasks.push(self.dispatch_core(AppCommand::RecordHeartbeat {
-                                    observed_at_unix_ms: ts,
-                                }));
-                            }
-                            "block.head" => {
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.data) {
-                                    let chain_id = v
-                                        .get("chain_id")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(self.snapshot.shell.block_pin.chain_id);
-                                    let block_number = v
-                                        .get("block_number")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(0);
-                                    let block_hash = v
-                                        .get("block_hash")
-                                        .and_then(serde_json::Value::as_str)
-                                        .unwrap_or("")
-                                        .to_owned();
-                                    let lag_ms = v
-                                        .get("lag_ms")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(0);
-                                    if block_number > 0 {
-                                        tasks.push(self.dispatch_core(
-                                            AppCommand::BlockHeadObserved {
-                                                chain_id,
-                                                block_number,
-                                                block_hash,
-                                                observed_at_unix_ms: host_unix_ms(),
-                                                lag_ms,
-                                            },
-                                        ));
-                                    }
-                                }
-                            }
-                            "positions.updated" | "saga.updated" => {
-                                tasks.push(self.dispatch_core(AppCommand::RefreshSnapshot));
-                            }
-                            _ => {}
-                        }
-                    }
-                    Task::batch(tasks)
-                }
-                Err(_) => Task::none(),
             },
 
             // --- Review Desk & Signing (`P0-04`, `P0-05`, `P0-06`) ---
@@ -2481,6 +2524,35 @@ impl HpmDesktopApp {
                     node_id: Some(node_id),
                 })
             }
+            DesktopMessage::StrataScrolled {
+                offset_y,
+                viewport_h,
+            } => {
+                self.strata_scroll_y = offset_y.max(0.0);
+                if viewport_h > 0.0 {
+                    self.strata_viewport_height = viewport_h;
+                }
+                Task::none()
+            }
+            DesktopMessage::StrataWindowStep(delta) => {
+                let total = self.strata_index().visible_indices.len();
+                let max_y = usize_to_f32(total.saturating_sub(1)) * STRATA_ROW_HEIGHT_PX;
+                let step_px = usize_to_f32(delta.unsigned_abs()) * STRATA_ROW_HEIGHT_PX;
+                let next_y = if delta < 0 {
+                    (self.strata_scroll_y - step_px).max(0.0)
+                } else {
+                    (self.strata_scroll_y + step_px).min(max_y)
+                };
+                self.strata_scroll_y = next_y;
+                self.sync_live_accesskit();
+                operation::scroll_to(
+                    Id::new(STRATA_SCROLL_ID),
+                    operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(next_y),
+                    },
+                )
+            }
 
             // --- Fleet ---
             DesktopMessage::FleetSearchChanged(search_query) => {
@@ -2597,6 +2669,34 @@ impl HpmDesktopApp {
             }
             DesktopMessage::SelectHistoryPoint(index) => {
                 self.dispatch_core(AppCommand::SelectHistoryPoint { index })
+            }
+            DesktopMessage::HistoryScrolled {
+                offset_y,
+                viewport_h,
+            } => {
+                self.history_scroll_y = offset_y.max(0.0);
+                if viewport_h > 0.0 {
+                    self.history_viewport_height = viewport_h;
+                }
+                Task::none()
+            }
+            DesktopMessage::HistoryWindowStep(delta) => {
+                let total = self.snapshot.history.points.len();
+                let max_y = usize_to_f32(total.saturating_sub(1)) * HISTORY_ROW_HEIGHT_PX;
+                let step_px = usize_to_f32(delta.unsigned_abs()) * HISTORY_ROW_HEIGHT_PX;
+                let next_y = if delta < 0 {
+                    (self.history_scroll_y - step_px).max(0.0)
+                } else {
+                    (self.history_scroll_y + step_px).min(max_y)
+                };
+                self.history_scroll_y = next_y;
+                operation::scroll_to(
+                    Id::new(HISTORY_SCROLL_ID),
+                    operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(next_y),
+                    },
+                )
             }
             DesktopMessage::ExportHistoryCsv => {
                 let hi = &self.snapshot.history;
@@ -2831,6 +2931,83 @@ impl HpmDesktopApp {
                 tx_hash,
                 evidence_block,
             }),
+        }
+    }
+
+    fn handle_sse_event(&mut self, ev: SseParsedEvent) -> Task<DesktopMessage> {
+        if let Some(id) = ev.id {
+            *self.sse_last_event_id.lock() = Some(id.clone());
+            self.snapshot.shell.last_event_id = Some(id);
+        }
+        match ev.event.as_str() {
+            "stream.resync_required" => {
+                self.dispatch_core(AppCommand::SseStreamResyncRequired { reason: ev.data })
+            }
+            "heartbeat" => {
+                let ts = serde_json::from_str::<serde_json::Value>(&ev.data)
+                    .ok()
+                    .and_then(|v| v.get("unix_ms").and_then(serde_json::Value::as_u64))
+                    .unwrap_or_else(host_unix_ms);
+                self.dispatch_core(AppCommand::RecordHeartbeat {
+                    observed_at_unix_ms: ts,
+                })
+            }
+            "block.head" => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.data) {
+                    let chain_id = v
+                        .get("chain_id")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(self.snapshot.shell.block_pin.chain_id);
+                    let block_number = v
+                        .get("block_number")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let block_hash = v
+                        .get("block_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let lag_ms = v
+                        .get("lag_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if block_number > 0 {
+                        return self.dispatch_core(AppCommand::BlockHeadObserved {
+                            chain_id,
+                            block_number,
+                            block_hash,
+                            observed_at_unix_ms: host_unix_ms(),
+                            lag_ms,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            "portfolio.updated"
+            | "positions.updated"
+            | "saga.updated"
+            | "bridge.arrival_poll"
+            | "boundary.resim_ready" => self.dispatch_core(AppCommand::RefreshSnapshot),
+            _ => Task::none(),
+        }
+    }
+
+    /// Return the cached `O(N)` Strata visibility & parent index, transparently recomputing if
+    /// `snapshot.strata.nodes` was modified outside [`Self::dispatch_core`].
+    #[must_use]
+    pub fn strata_index(&self) -> Cow<'_, StrataIndexCache> {
+        let nodes = &self.snapshot.strata.nodes;
+        let rev = self.snapshot.slice_revs.strata_rev;
+        let first_id = nodes.first().map_or("", |n| n.id.as_str());
+        let last_id = nodes.last().map_or("", |n| n.id.as_str());
+        if self.strata_index_cache.strata_rev == rev
+            && self.strata_index_cache.node_count == nodes.len()
+            && self.strata_index_cache.first_id == first_id
+            && self.strata_index_cache.last_id == last_id
+        {
+            Cow::Borrowed(&self.strata_index_cache)
+        } else {
+            Cow::Owned(build_strata_index(nodes, rev))
         }
     }
 
@@ -3839,14 +4016,15 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                let visible = visible_strata_nodes(&st.nodes);
+                let index = self.strata_index();
+                let visible_total = index.visible_indices.len();
                 let tg = b.push(
                     root,
                     A11yNodeSpec {
                         identifier: "hpm.strata.treegrid".to_owned(),
                         role: "treegrid",
                         label: "Strata 4-Layer Claim Graph".to_owned(),
-                        value: Some(format!("{} visible nodes", visible.len())),
+                        value: Some(format!("{visible_total} visible nodes")),
                         description: None,
                         bounds: A11yRect::new(main_x, main_y + 112.0, content_w, 420.0),
                         enabled: true,
@@ -3856,8 +4034,30 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                // Collapsed subtree filtering parity (`P1-16`): emit ONLY visible non-collapsed nodes!
-                for (i, n) in visible.into_iter().enumerate() {
+                // Collapsed subtree filtering parity (`P1-16`): emit visible non-collapsed nodes,
+                // windowed identically to `Route::Fleet` when `visible_total > 80` so 5k-node accounts
+                // stay sub-millisecond while small tables (<= 80) emit every visible row directly.
+                let (win_start, win_end) = if visible_total > VIRTUALIZE_TABLE_THRESHOLD {
+                    let (s, e, _, _) = compute_virtual_window(
+                        visible_total,
+                        self.strata_scroll_y,
+                        self.strata_viewport_height,
+                        STRATA_ROW_HEIGHT_PX,
+                    );
+                    (s, e)
+                } else {
+                    (0, visible_total)
+                };
+                for (i, &node_idx) in index
+                    .visible_indices
+                    .get(win_start..win_end)
+                    .unwrap_or(&[])
+                    .iter()
+                    .enumerate()
+                {
+                    let Some(n) = st.nodes.get(node_idx) else {
+                        continue;
+                    };
                     let slug = sanitize_id_segment(&n.id);
                     b.push(
                         tg,
@@ -4422,33 +4622,303 @@ fn host_unix_ms() -> u64 {
 }
 
 fn extract_sorted_chains(rows: &[FleetRowView]) -> Vec<String> {
-    let mut chains = Vec::new();
+    let mut chains: Vec<String> = Vec::new();
     for r in rows {
-        let slug = r.chain.trim().to_ascii_lowercase();
-        if !slug.is_empty() && !chains.contains(&slug) {
-            chains.push(slug);
+        let trimmed = r.chain.trim();
+        if !trimmed.is_empty() && !chains.iter().any(|c| c.eq_ignore_ascii_case(trimmed)) {
+            chains.push(trimmed.to_ascii_lowercase());
         }
     }
     chains.sort();
     chains
 }
 
-/// Filter out descendants of collapsed Strata nodes (shared between UI and A11y tree for 1:1 parity!).
+/// Sync only the slices marked dirty in `dirty` from `src` into `dst`, avoiding deep-cloning
+/// large untouched slices (`fleet`, `strata`, `history`, etc.) on 1 Hz `ClockTick`s.
+fn sync_dirty_slices(dst: &mut ViewModelSnapshot, src: &ViewModelSnapshot, dirty: DirtySlices) {
+    dst.revision = src.revision;
+    dst.slice_revs = src.slice_revs;
+    if dirty.contains(DirtySlices::REVIEW) {
+        dst.review.clone_from(&src.review);
+    }
+    if dirty.contains(DirtySlices::RAIL_MAP) {
+        dst.rail_map.clone_from(&src.rail_map);
+    }
+    if dirty.contains(DirtySlices::STRATA) {
+        dst.strata.clone_from(&src.strata);
+    }
+    if dirty.contains(DirtySlices::FLEET) {
+        dst.fleet.clone_from(&src.fleet);
+    }
+    if dirty.contains(DirtySlices::HISTORY) {
+        dst.history.clone_from(&src.history);
+    }
+    if dirty.contains(DirtySlices::SCORE) {
+        dst.score.clone_from(&src.score);
+    }
+    if dirty.contains(DirtySlices::SENTINEL) {
+        dst.sentinel.clone_from(&src.sentinel);
+    }
+    if dirty.contains(DirtySlices::SAGA) {
+        dst.saga.clone_from(&src.saga);
+    }
+    if dirty.contains(DirtySlices::SIGNING_HANDOFF) {
+        dst.signing_handoff.clone_from(&src.signing_handoff);
+    }
+    if dirty.contains(DirtySlices::SHELL) {
+        sync_shell_slice(&mut dst.shell, &src.shell);
+    }
+}
+
+/// Zero-allocation in-place sync for [`hpm_app_core::ShellSlice`]: copies scalar fields directly
+/// and only reallocates strings when their contents actually changed.
+fn sync_shell_slice(dst: &mut hpm_app_core::ShellSlice, src: &hpm_app_core::ShellSlice) {
+    dst.route = src.route;
+    dst.now_unix_ms = src.now_unix_ms;
+    dst.connectivity = src.connectivity;
+    dst.theme = src.theme;
+    dst.cvd = src.cvd;
+    dst.contrast = src.contrast;
+    dst.dynamic_type = src.dynamic_type;
+    dst.locale = src.locale;
+    dst.privacy = src.privacy;
+    dst.base_currency = src.base_currency;
+    dst.command_palette = src.command_palette;
+    sync_string(&mut dst.command_palette_query, &src.command_palette_query);
+    dst.inspector = src.inspector;
+    dst.block_pin.chain_id = src.block_pin.chain_id;
+    sync_string(&mut dst.block_pin.chain_label, &src.block_pin.chain_label);
+    dst.block_pin.block_number = src.block_pin.block_number;
+    sync_string(
+        &mut dst.block_pin.block_display,
+        &src.block_pin.block_display,
+    );
+    sync_string(
+        &mut dst.block_pin.block_hash_short,
+        &src.block_pin.block_hash_short,
+    );
+    dst.block_pin.observed_at_unix_ms = src.block_pin.observed_at_unix_ms;
+    dst.block_pin.age_secs = src.block_pin.age_secs;
+    dst.block_pin.tone = src.block_pin.tone;
+    dst.motion_disabled = src.motion_disabled;
+    dst.motion_phase_bps = src.motion_phase_bps;
+    dst.fixture_mode = src.fixture_mode;
+    dst.operating_mode = src.operating_mode;
+    sync_opt_string(&mut dst.api_base_url, src.api_base_url.as_deref());
+    dst.clock_anchor_server_ms = src.clock_anchor_server_ms;
+    dst.clock_anchor_monotonic_ms = src.clock_anchor_monotonic_ms;
+    sync_opt_string(
+        &mut dst.active_glow_target,
+        src.active_glow_target.as_deref(),
+    );
+    dst.unread_notifications = src.unread_notifications;
+    if src.last_event_id.is_some() {
+        sync_opt_string(&mut dst.last_event_id, src.last_event_id.as_deref());
+    }
+    sync_opt_string(&mut dst.status_banner, src.status_banner.as_deref());
+    dst.onboarding_stage = src.onboarding_stage;
+}
+
+fn sync_string(dst: &mut String, src: &str) {
+    if dst != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
+fn sync_opt_string(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst.as_mut(), src) {
+        (Some(d), Some(s)) => sync_string(d, s),
+        (None, Some(s)) => *dst = Some(s.to_owned()),
+        (Some(_), None) => *dst = None,
+        (None, None) => {}
+    }
+}
+
+/// Structural signature of [`hpm_app_core::ShellSlice`] fields that affect A11y tree structure or
+/// live-region tone (intentionally excludes 1 Hz `now_unix_ms` and `block_pin.age_secs`).
+#[derive(PartialEq, Eq)]
+struct ShellA11ySignature {
+    route: Route,
+    connectivity: ConnectivityState,
+    theme: ThemeMode,
+    cvd: CvdMode,
+    contrast: ContrastMode,
+    dynamic_type: DynamicTypeSize,
+    locale: Locale,
+    privacy: PrivacyMode,
+    command_palette: PanelVisibility,
+    inspector: PanelVisibility,
+    onboarding_stage: OnboardingStage,
+    operating_mode: OperatingMode,
+    block_number: u64,
+    block_tone: StatusTone,
+    has_banner: bool,
+}
+
+const fn shell_a11y_signature(sh: &hpm_app_core::ShellSlice) -> ShellA11ySignature {
+    ShellA11ySignature {
+        route: sh.route,
+        connectivity: sh.connectivity,
+        theme: sh.theme,
+        cvd: sh.cvd,
+        contrast: sh.contrast,
+        dynamic_type: sh.dynamic_type,
+        locale: sh.locale,
+        privacy: sh.privacy,
+        command_palette: sh.command_palette,
+        inspector: sh.inspector,
+        onboarding_stage: sh.onboarding_stage,
+        operating_mode: sh.operating_mode,
+        block_number: sh.block_pin.block_number,
+        block_tone: sh.block_pin.tone,
+        has_banner: sh.status_banner.is_some(),
+    }
+}
+
+/// Structural signature of [`hpm_app_core::ReviewSlice`] fields that change Review A11y nodes
+/// (excludes 1 Hz countdown seconds while TTL remains in the same state).
+#[derive(PartialEq, Eq)]
+struct ReviewA11ySignature {
+    verdict: VerdictKind,
+    has_active_ttl: bool,
+    sign_gate_ready: bool,
+    can_launch_wallet: bool,
+    requires_caution: bool,
+}
+
+const fn review_a11y_signature(rev: &hpm_app_core::ReviewSlice) -> ReviewA11ySignature {
+    ReviewA11ySignature {
+        verdict: rev.verdict,
+        has_active_ttl: rev.has_active_ttl,
+        sign_gate_ready: rev.sign_gate.is_ready(),
+        can_launch_wallet: rev.export_authorization.can_launch_wallet,
+        requires_caution: rev.export_authorization.requires_caution_confirmation,
+    }
+}
+
+/// Build the `O(N)` Strata visibility, parent-child, and shared microbar scale index.
+#[must_use]
+pub fn build_strata_index(
+    nodes: &[hpm_app_core::StrataNodeView],
+    strata_rev: u64,
+) -> StrataIndexCache {
+    let mut parent_ids: HashSet<&str> = HashSet::with_capacity(nodes.len() / 2);
+    let mut shared_max_bps: u32 = 100;
+    for node in nodes {
+        if let Some(pid) = node.parent_id.as_deref() {
+            parent_ids.insert(pid);
+        }
+        let row_max = node
+            .exit_gap_bps
+            .max(node.earned_yield_bps.saturating_add(node.incentive_bps));
+        if row_max > shared_max_bps {
+            shared_max_bps = row_max;
+        }
+    }
+
+    let mut visible_indices = Vec::with_capacity(nodes.len());
+    let mut has_children = Vec::with_capacity(nodes.len());
+    let mut collapsed_ids: HashSet<&str> = HashSet::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        has_children.push(parent_ids.contains(node.id.as_str()));
+        if let Some(pid) = node.parent_id.as_deref()
+            && collapsed_ids.contains(pid)
+        {
+            collapsed_ids.insert(node.id.as_str());
+            continue;
+        }
+        if !node.expanded {
+            collapsed_ids.insert(node.id.as_str());
+        }
+        visible_indices.push(idx);
+    }
+
+    StrataIndexCache {
+        strata_rev,
+        node_count: nodes.len(),
+        first_id: nodes.first().map_or_default(|n| n.id.clone()),
+        last_id: nodes.last().map_or_default(|n| n.id.clone()),
+        visible_indices,
+        has_children,
+        shared_max_bps,
+    }
+}
+
+/// Compute `(start_idx, end_idx, top_spacer_px, bottom_spacer_px)` for scroll-windowed table
+/// virtualization with zero `as` casts.
+#[must_use]
+pub fn compute_virtual_window(
+    total: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    row_h: f32,
+) -> (usize, usize, f32, f32) {
+    if total == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    let safe_row_h = row_h.max(16.0);
+    let safe_vp_h = viewport_h.max(safe_row_h);
+    let first_visible =
+        non_negative_f32_to_usize_floor(scroll_y / safe_row_h).min(total.saturating_sub(1));
+    let visible_count = non_negative_f32_to_usize_floor(safe_vp_h / safe_row_h).saturating_add(2);
+    let start = first_visible.saturating_sub(VIRTUAL_TABLE_OVERSCAN_ROWS);
+    let end = first_visible
+        .saturating_add(visible_count)
+        .saturating_add(VIRTUAL_TABLE_OVERSCAN_ROWS)
+        .min(total);
+    let top_spacer = usize_to_f32(start) * safe_row_h;
+    let bottom_spacer = usize_to_f32(total.saturating_sub(end)) * safe_row_h;
+    (start, end, top_spacer, bottom_spacer)
+}
+
+/// Exact zero-`as` IEEE-754 floor conversion of a non-negative `f32` into `usize`.
+#[must_use]
+pub fn non_negative_f32_to_usize_floor(val: f32) -> usize {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let bits = val.to_bits();
+    let exp_raw = (bits >> 23) & 0xFF;
+    let Some(unbiased) = exp_raw.checked_sub(127) else {
+        return 0;
+    };
+    let mantissa = (bits & 0x007F_FFFF) | 0x0080_0000;
+    let raw_u32 = if unbiased <= 23 {
+        mantissa >> (23 - unbiased)
+    } else if unbiased < 31 {
+        mantissa << (unbiased - 23)
+    } else {
+        u32::MAX
+    };
+    usize::try_from(raw_u32).unwrap_or(usize::MAX)
+}
+
+/// Exact zero-`as` conversion from `usize` to `f32` for layout heights/offsets.
+#[must_use]
+pub fn usize_to_f32(n: usize) -> f32 {
+    let clamped = u32::try_from(n).unwrap_or(u32::MAX);
+    let hi = u16::try_from(clamped >> 16).unwrap_or(u16::MAX);
+    let lo = u16::try_from(clamped & 0xFFFF).unwrap_or(u16::MAX);
+    f32::from(hi) * 65_536.0 + f32::from(lo)
+}
+
+/// Filter out descendants of collapsed Strata nodes in `O(N)` time (shared between UI and A11y tree for 1:1 parity!).
 #[must_use]
 pub fn visible_strata_nodes(
     nodes: &[hpm_app_core::StrataNodeView],
 ) -> Vec<&hpm_app_core::StrataNodeView> {
     let mut out = Vec::with_capacity(nodes.len());
-    let mut collapsed_ids: Vec<&str> = Vec::new();
+    let mut collapsed_ids: HashSet<&str> = HashSet::new();
     for node in nodes {
         if let Some(pid) = node.parent_id.as_deref()
-            && collapsed_ids.contains(&pid)
+            && collapsed_ids.contains(pid)
         {
-            collapsed_ids.push(node.id.as_str());
+            collapsed_ids.insert(node.id.as_str());
             continue;
         }
         if !node.expanded {
-            collapsed_ids.push(node.id.as_str());
+            collapsed_ids.insert(node.id.as_str());
         }
         out.push(node);
     }

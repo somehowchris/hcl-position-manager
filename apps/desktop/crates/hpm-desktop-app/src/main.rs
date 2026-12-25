@@ -16,9 +16,11 @@ mod shell;
 mod store;
 mod views;
 
+use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
@@ -29,6 +31,7 @@ use hpm_desktop_theme::{
 };
 use hpm_desktop_ui::{font_sans, to_iced_theme};
 use iced::{Size, Subscription, Task, keyboard, time, window};
+use parking_lot::Mutex;
 
 use crate::headless::{SnapshotOptions, run_headless_snapshots};
 use crate::store::{DesktopMessage, HpmDesktopApp};
@@ -288,11 +291,62 @@ fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
         // Strictly >= 1,000ms cadence: never roll digits faster than 1s (#947)
         subs.push(time::every(Duration::from_secs(1)).map(|_| DesktopMessage::ClockTick));
         if app.snapshot.shell.operating_mode == OperatingMode::Live {
-            subs.push(time::every(Duration::from_secs(5)).map(|_| DesktopMessage::SsePollTick));
+            subs.push(Subscription::run_with(
+                SseSubscriptionKey {
+                    api_base_url: app.api_base_url.clone(),
+                    generation: app.sse_stream_generation,
+                    last_event_id: Arc::clone(&app.sse_last_event_id),
+                },
+                sse_subscription_stream,
+            ));
         }
     }
 
     Subscription::batch(subs)
+}
+
+/// Subscription identity key for the persistent `GET /v1/events` SSE stream.
+///
+/// Intentionally hashes ONLY `(api_base_url, generation)` so advancing `last_event_id` never
+/// tears down the active streaming TCP connection, while still sharing the live cursor across
+/// reconnects and explicit resyncs.
+struct SseSubscriptionKey {
+    api_base_url: String,
+    generation: u64,
+    last_event_id: Arc<Mutex<Option<String>>>,
+}
+
+impl Hash for SseSubscriptionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.api_base_url.hash(state);
+        self.generation.hash(state);
+    }
+}
+
+fn sse_subscription_stream(
+    key: &SseSubscriptionKey,
+) -> impl iced_runtime::futures::futures::Stream<Item = DesktopMessage> + use<> {
+    let base_url = key.api_base_url.clone();
+    let cursor = Arc::clone(&key.last_event_id);
+    iced_runtime::futures::stream::channel(64, async move |mut sender| {
+        let (mut rx, _stop_guard) = backend::spawn_sse_stream_channel(
+            base_url,
+            cursor,
+            backend::SSE_RECONNECT_INITIAL_BACKOFF_MS,
+            backend::SSE_RECONNECT_MAX_BACKOFF_MS,
+        );
+        while let Some(signal) = rx.recv().await {
+            if iced_runtime::futures::futures::SinkExt::send(
+                &mut sender,
+                DesktopMessage::SseSignal(signal),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1313,5 +1367,101 @@ mod tests {
         assert_eq!(app.digest_confirm_input, "BC8299");
         assert!(app.digest_confirm_input.eq_ignore_ascii_case("bc8299"));
         assert!(app.digest_input_warning.is_some());
+    }
+
+    #[test]
+    fn clock_tick_skips_full_a11y_rebuild_on_shell_only_tick_and_sse_matches_portfolio_updated() {
+        let mut live_app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig::default(),
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        send(&mut live_app, DesktopMessage::Navigate(Route::Fleet));
+        let rev_before = live_app.accesskit_bridge.revision();
+        let now_before = live_app.snapshot.shell.now_unix_ms;
+        // 1 Hz ClockTick on Fleet route only advances clock & block pin age -> skips full A11y rebuild!
+        let _ = live_app.dispatch_core(AppCommand::Tick {
+            now_unix_ms: now_before.saturating_add(1_000),
+        });
+        assert_eq!(
+            live_app.snapshot.shell.now_unix_ms,
+            now_before.saturating_add(1_000)
+        );
+        assert_eq!(
+            live_app.accesskit_bridge.revision(),
+            rev_before,
+            "pure 1 Hz shell clock tick must skip full A11yTree rebuild"
+        );
+
+        // Persistent SSE signal persists Last-Event-ID and triggers RefreshPortfolioSnapshot on `portfolio.updated`!
+        live_app.recorded_effects.clear();
+        send(
+            &mut live_app,
+            DesktopMessage::SseSignal(backend::SseStreamSignal::Event(backend::SseParsedEvent {
+                id: Some("evt-9001".to_owned()),
+                event: "portfolio.updated".to_owned(),
+                data: r#"{"chain_id":8453}"#.to_owned(),
+            })),
+        );
+        assert_eq!(
+            live_app.snapshot.shell.last_event_id.as_deref(),
+            Some("evt-9001")
+        );
+        assert_eq!(
+            live_app.sse_last_event_id.lock().as_deref(),
+            Some("evt-9001")
+        );
+        assert!(
+            live_app
+                .recorded_effects
+                .iter()
+                .any(|e| matches!(e, AppEffect::RefreshPortfolioSnapshot { .. })),
+            "portfolio.updated SSE event must trigger RefreshPortfolioSnapshot"
+        );
+
+        // Subsequent ClockTick must preserve persisted last_event_id!
+        let _ = live_app.dispatch_core(AppCommand::Tick {
+            now_unix_ms: now_before.saturating_add(2_000),
+        });
+        assert_eq!(
+            live_app.snapshot.shell.last_event_id.as_deref(),
+            Some("evt-9001")
+        );
+    }
+
+    #[test]
+    fn virtual_window_math_and_strata_index_are_exact_without_as_casts() {
+        use crate::store::{
+            STRATA_ROW_HEIGHT_PX, compute_virtual_window, non_negative_f32_to_usize_floor,
+            usize_to_f32,
+        };
+
+        assert_eq!(non_negative_f32_to_usize_floor(-10.0), 0);
+        assert_eq!(non_negative_f32_to_usize_floor(0.0), 0);
+        assert_eq!(non_negative_f32_to_usize_floor(0.99), 0);
+        assert_eq!(non_negative_f32_to_usize_floor(1.0), 1);
+        assert_eq!(non_negative_f32_to_usize_floor(46.9), 46);
+        assert_eq!(non_negative_f32_to_usize_floor(91_218.7), 91_218);
+        assert_eq!(non_negative_f32_to_usize_floor(f32::NAN), 0);
+        assert!((usize_to_f32(100_000) - 100_000.0).abs() < 1.0);
+
+        let (s0, e0, top0, bot0) = compute_virtual_window(2_000, 0.0, 520.0, STRATA_ROW_HEIGHT_PX);
+        assert_eq!(s0, 0);
+        assert!(
+            e0 < 30,
+            "virtualized window should mount < 30 rows, got {e0}"
+        );
+        assert!((top0 - 0.0).abs() < f32::EPSILON);
+        assert!(bot0 > 80_000.0);
+
+        let (sm, em, topm, botm) = compute_virtual_window(
+            2_000,
+            500.0 * STRATA_ROW_HEIGHT_PX,
+            520.0,
+            STRATA_ROW_HEIGHT_PX,
+        );
+        assert!((490..=500).contains(&sm));
+        assert!(em > sm && em - sm <= 30);
+        assert!(topm > 20_000.0 && botm > 60_000.0);
     }
 }

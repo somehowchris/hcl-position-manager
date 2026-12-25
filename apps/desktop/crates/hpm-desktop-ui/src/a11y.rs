@@ -295,8 +295,8 @@ impl A11yTreeBuilder {
         let parent_token = self.nodes.get(safe_parent).map(|n| n.element_token.clone());
 
         if spec.focused {
-            for existing in &mut self.nodes {
-                existing.state.focused = false;
+            if let Some(prev) = self.nodes.get_mut(self.focused_index) {
+                prev.state.focused = false;
             }
             self.focused_index = idx;
         }
@@ -516,6 +516,28 @@ impl AccessKitBridge {
         }
         self.latest_update = Some(update);
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Incrementally update a single node's value in-place by canonical `hpm.*` author ID
+    /// without rebuilding the full [`A11yTree`] or `BTreeMap` indices (`O(log N)` lookup, `O(1)` patch).
+    pub fn update_value_for_author(&mut self, author_id: &str, value: String) -> bool {
+        let Some(nid) = self.author_to_node.get(author_id).copied() else {
+            return false;
+        };
+        let Some(idx) = usize::try_from(nid.0.saturating_sub(1)).ok() else {
+            return false;
+        };
+        let Some(update) = self.latest_update.as_mut() else {
+            return false;
+        };
+        let Some((entry_id, node)) = update.nodes.get_mut(idx) else {
+            return false;
+        };
+        if *entry_id != nid {
+            return false;
+        }
+        node.set_value(value);
+        true
     }
 
     /// Monotonic count of synchronized [`TreeUpdate`] frames.
