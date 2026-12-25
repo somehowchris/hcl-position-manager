@@ -1208,6 +1208,12 @@ pub fn address_from_verifying_key(key: &VerifyingKey) -> Result<Address, NitroAd
     Ok(Address::from_slice(tail))
 }
 
+/// Expected byte length of a recoverable secp256k1 ECDSA signature (`r || s || v`).
+const ECDSA_SIGNATURE_BYTES_LEN: usize = 65;
+
+/// Expected hexadecimal character count of a 65-byte ECDSA signature (excluding `0x` / `0X`).
+const ECDSA_SIGNATURE_HEX_LEN: usize = 130;
+
 fn decode_signature_bytes(encoded: &str) -> Result<Vec<u8>, NitroAdapterError> {
     let trimmed = encoded.trim();
     if trimmed.is_empty() {
@@ -1215,17 +1221,31 @@ fn decode_signature_bytes(encoded: &str) -> Result<Vec<u8>, NitroAdapterError> {
             "empty sequencer signature string".to_owned(),
         ));
     }
+    // Disambiguate `0x`/`0X`-prefixed 65-byte hex signatures (exact 130 ASCII hex chars) from
+    // standard Base64-encoded 65-byte Nitro sequencer signatures (88 chars, ~2/4096 of which
+    // naturally start with `"0x"` or `"0X"`).
     if let Some(hex_body) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
+        && hex_body.len() == ECDSA_SIGNATURE_HEX_LEN
+        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return hex::decode(hex_body).map_err(|err| {
             NitroAdapterError::InvalidSignature(format!("invalid hex signature: {err}"))
         });
     }
-    BASE64_STANDARD.decode(trimmed).map_err(|err| {
-        NitroAdapterError::InvalidSignature(format!("invalid base64 signature: {err}"))
-    })
+    let decoded = BASE64_STANDARD.decode(trimmed).map_err(|err| {
+        NitroAdapterError::InvalidSignature(format!(
+            "invalid sequencer signature (expected 65-byte base64 or 0x-prefixed 130-char hex): {err}"
+        ))
+    })?;
+    if decoded.len() != ECDSA_SIGNATURE_BYTES_LEN {
+        return Err(NitroAdapterError::InvalidSignature(format!(
+            "expected exact {ECDSA_SIGNATURE_BYTES_LEN}-byte ECDSA signature, got {} bytes",
+            decoded.len()
+        )));
+    }
+    Ok(decoded)
 }
 
 /// Decodes an Arbitrum Nitro `l2Msg` byte payload according to [`L1IncomingMessageHeader::kind`].
@@ -2675,5 +2695,123 @@ mod tests {
         let decoded_first = parsed_msgs.first().expect("one decoded msg");
         assert_eq!(decoded_first.sequence_number, seq);
         assert_eq!(decoded_first.verified_signer, Some(signer_addr));
+    }
+
+    #[test]
+    fn decodes_base64_signatures_starting_with_0x_and_0x_upper_and_rejects_malformed() {
+        // 1. Direct `decode_signature_bytes` round-trip for 65-byte signatures whose standard
+        //    Base64 naturally begins with `"0x"` (first 12 bits 0xD31) and `"0X"` (0xD17).
+        let mut raw_lower = [0x42u8; 65];
+        if let Some(prefix) = raw_lower.get_mut(0..2) {
+            prefix.copy_from_slice(&[0xD3, 0x10]);
+        }
+        let b64_lower = BASE64_STANDARD.encode(raw_lower);
+        assert!(
+            b64_lower.starts_with("0x"),
+            "expected Base64 starting with '0x', got {b64_lower}"
+        );
+        assert_eq!(
+            decode_signature_bytes(&b64_lower).expect("0x-prefixed Base64 must decode"),
+            raw_lower.to_vec()
+        );
+
+        let mut raw_upper = [0x24u8; 65];
+        if let Some(prefix) = raw_upper.get_mut(0..2) {
+            prefix.copy_from_slice(&[0xD1, 0x70]);
+        }
+        let b64_upper = BASE64_STANDARD.encode(raw_upper);
+        assert!(
+            b64_upper.starts_with("0X"),
+            "expected Base64 starting with '0X', got {b64_upper}"
+        );
+        assert_eq!(
+            decode_signature_bytes(&b64_upper).expect("0X-prefixed Base64 must decode"),
+            raw_upper.to_vec()
+        );
+
+        // 2. Valid 0x / 0X + 130-char hex 65-byte signatures still decode cleanly.
+        let hex_lower = format!("0x{}", hex::encode(raw_lower));
+        let hex_upper = format!("0X{}", hex::encode_upper(raw_upper));
+        assert_eq!(
+            decode_signature_bytes(&hex_lower).expect("0x hex sig must decode"),
+            raw_lower.to_vec()
+        );
+        assert_eq!(
+            decode_signature_bytes(&hex_upper).expect("0X hex sig must decode"),
+            raw_upper.to_vec()
+        );
+
+        // 3. Malformed and wrong-length hex/Base64 inputs MUST fail closed with E9006.
+        let invalid_cases = [
+            String::new(),
+            "   ".to_owned(),
+            "0xdeadbeef".to_owned(),
+            "0x123456".to_owned(), // valid 6-byte Base64 starting with 0x, wrong length != 65
+            format!("0x{}", "aa".repeat(64)), // 64 bytes hex
+            format!("0x{}gg", "aa".repeat(64)), // 130 chars with non-hex
+            "0xnot!!valid!!base64".to_owned(),
+            BASE64_STANDARD.encode([0x11u8; 64]), // valid 64-byte Base64
+            BASE64_STANDARD.encode([0x22u8; 66]), // valid 66-byte Base64
+            "0x".to_owned(),
+            hex::encode(raw_lower), // 130 raw hex without 0x prefix
+        ];
+        for bad in invalid_cases {
+            let err = decode_signature_bytes(&bad)
+                .expect_err("malformed or wrong-length signature must fail closed");
+            assert_eq!(
+                err.diag_code(),
+                DiagCode::E9006,
+                "expected E9006 for invalid input '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_real_k256_base64_signatures_starting_with_0x_and_0x_upper() {
+        let (seq_sk, seq_addr) = test_signing_key(0x55);
+        let verifier = NitroSignatureVerifier::new(seq_addr);
+        let heartbeat = [L2MessageKind::Heartbeat.as_u8()];
+        let chain_id = Chain::ArbitrumOne.chain_id().0;
+
+        for (seq, expected_prefix) in [(17_539u64, "0x"), (1_817u64, "0X")] {
+            let mut msg = BroadcastFeedMessage {
+                sequence_number: seq,
+                message: MessageWithMetadata {
+                    message: L1IncomingMessage {
+                        header: L1IncomingMessageHeader {
+                            kind: L1MessageKind::L2Message.as_u8(),
+                            sender: Address::ZERO,
+                            block_number: 22_000_000,
+                            timestamp: 1_796_340_000u64.saturating_add(seq),
+                            request_id: None,
+                            base_fee_l1: Some(U256::from(1_000_000_000u64)),
+                        },
+                        l2_msg: BASE64_STANDARD.encode(heartbeat),
+                    },
+                    delayed_messages_read: 0,
+                },
+                signature: None,
+                block_hash: None,
+                block_metadata: None,
+            };
+            let digest = compute_feed_message_hash(
+                chain_id,
+                &msg,
+                &heartbeat,
+                SignatureHashMode::NitroFeedV2,
+            );
+            let sig_bytes = sign_digest_65(&seq_sk, digest);
+            let sig_b64 = BASE64_STANDARD.encode(&sig_bytes);
+            assert!(
+                sig_b64.starts_with(expected_prefix),
+                "expected real k256 Base64 signature at seq={seq} to start with '{expected_prefix}', got {sig_b64}"
+            );
+            msg.signature = Some(sig_b64);
+
+            let recovered = verifier
+                .verify_feed_message(chain_id, &msg, &heartbeat)
+                .expect("valid real k256 Base64 signature starting with 0x/0X must verify");
+            assert_eq!(recovered, seq_addr);
+        }
     }
 }

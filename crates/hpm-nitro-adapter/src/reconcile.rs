@@ -8,8 +8,8 @@
 
 use core::cmp::Ordering as CmpOrdering;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256, address, keccak256,
 };
+use futures_util::future::try_join_all;
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
@@ -53,6 +54,16 @@ pub const DEFAULT_NITRO_RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default retained canonical block window for reorg ancestry lookup.
 pub const DEFAULT_MAX_REORG_DEPTH: usize = 64;
+
+/// Default maximum number of JSON-RPC requests packed into a single HTTP batch array.
+///
+/// Sized conservatively so a typical cold state prefetch (`10` accounts + `50` storage slots = `80`
+/// JSON-RPC calls) or canonical block raw-tx backfill (`<= 100` partial/system txs) completes in a
+/// single HTTP round trip while remaining safely below standard node and proxy batch limits.
+pub const DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE: usize = 100;
+
+/// Maximum concurrent individual JSON-RPC requests used when an endpoint rejects batch arrays.
+const NITRO_RPC_FALLBACK_MAX_CONCURRENCY: usize = 8;
 
 /// Magic 3-byte prefix (`0xEFF000`) identifying activated Arbitrum Stylus WASM programs on-chain.
 pub const STYLUS_WASM_PREFIX: [u8; 3] = [0xEF, 0xF0, 0x00];
@@ -291,6 +302,7 @@ struct NitroRpcClientInner {
     request_timeout: Duration,
     http: reqwest::Client,
     next_id: AtomicU64,
+    batch_supported: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +378,7 @@ impl NitroRpcClient {
                 request_timeout: config.request_timeout,
                 http,
                 next_id: AtomicU64::new(1),
+                batch_supported: AtomicBool::new(true),
             }),
         })
     }
@@ -399,6 +412,9 @@ impl NitroRpcClient {
                 request_timeout: self.inner.request_timeout,
                 http,
                 next_id: AtomicU64::new(1),
+                batch_supported: AtomicBool::new(
+                    self.inner.batch_supported.load(Ordering::Relaxed),
+                ),
             }),
         })
     }
@@ -708,6 +724,511 @@ impl NitroRpcClient {
         )
     }
 
+    async fn rpc_batch_raw(
+        &self,
+        method_label: &'static str,
+        requests: &[JsonRpcBatchEntry<'_>],
+    ) -> Result<BatchRpcOutcome, NitroAdapterError> {
+        if !self.inner.batch_supported.load(Ordering::Relaxed) {
+            return Ok(BatchRpcOutcome::Unsupported);
+        }
+        if requests.is_empty() {
+            return Ok(BatchRpcOutcome::Responses(Vec::new()));
+        }
+        let resp = self
+            .inner
+            .http
+            .post(self.inner.rpc_url.as_ref())
+            .json(requests)
+            .send()
+            .await
+            .map_err(|err| NitroAdapterError::RpcTransport {
+                method: method_label,
+                detail: format!("HTTP request to {} failed: {err}", self.inner.redacted_url),
+            })?;
+        let status = resp.status();
+        let status_code = status.as_u16();
+        if matches!(status_code, 400 | 405 | 415 | 422 | 501) {
+            self.inner.batch_supported.store(false, Ordering::Relaxed);
+            return Ok(BatchRpcOutcome::Unsupported);
+        }
+        if status_code == 413 {
+            return Ok(BatchRpcOutcome::Unsupported);
+        }
+        if !status.is_success() {
+            return Err(NitroAdapterError::RpcTransport {
+                method: method_label,
+                detail: format!("HTTP status {status} from {}", self.inner.redacted_url),
+            });
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|err| NitroAdapterError::RpcTransport {
+                method: method_label,
+                detail: format!("failed to read JSON-RPC batch response body: {err}"),
+            })?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|err| NitroAdapterError::RpcTransport {
+                method: method_label,
+                detail: format!("failed to parse JSON-RPC batch response: {err}"),
+            })?;
+        self.decode_batch_response_value(method_label, requests, parsed)
+    }
+
+    fn decode_batch_response_value(
+        &self,
+        method_label: &'static str,
+        requests: &[JsonRpcBatchEntry<'_>],
+        parsed: serde_json::Value,
+    ) -> Result<BatchRpcOutcome, NitroAdapterError> {
+        let items = match parsed {
+            serde_json::Value::Array(arr) => arr,
+            serde_json::Value::Object(_) => {
+                // Single JSON object returned for a batch array -> server rejects JSON-RPC arrays.
+                self.inner.batch_supported.store(false, Ordering::Relaxed);
+                return Ok(BatchRpcOutcome::Unsupported);
+            }
+            _ => {
+                return Err(NitroAdapterError::RpcTransport {
+                    method: method_label,
+                    detail: "unexpected non-array JSON-RPC batch response".to_owned(),
+                });
+            }
+        };
+
+        if items.len() != requests.len() {
+            if items.len() == 1
+                && items
+                    .first()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(-32600)
+            {
+                self.inner.batch_supported.store(false, Ordering::Relaxed);
+            }
+            return Ok(BatchRpcOutcome::Unsupported);
+        }
+
+        let mut id_to_pos: HashMap<u64, usize> = HashMap::with_capacity(requests.len());
+        for (pos, req) in requests.iter().enumerate() {
+            id_to_pos.insert(req.id, pos);
+        }
+
+        let mut ordered: Vec<Option<Result<serde_json::Value, NitroAdapterError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        for raw_item in items {
+            let item: JsonRpcBatchResponseItem =
+                serde_json::from_value(raw_item).map_err(|err| {
+                    NitroAdapterError::RpcTransport {
+                        method: method_label,
+                        detail: format!("failed to parse JSON-RPC batch response entry: {err}"),
+                    }
+                })?;
+            let Some(resp_id) = item.id else {
+                return Ok(BatchRpcOutcome::Unsupported);
+            };
+            let Some(&pos) = id_to_pos.get(&resp_id) else {
+                return Err(NitroAdapterError::RpcTransport {
+                    method: method_label,
+                    detail: format!("JSON-RPC batch response contained unexpected id {resp_id}"),
+                });
+            };
+            let item_method = requests.get(pos).map_or(method_label, |req| req.method);
+            let outcome = if let Some(rpc_err) = item.error {
+                Err(NitroAdapterError::RpcTransport {
+                    method: item_method,
+                    detail: format!("JSON-RPC error {}: {}", rpc_err.code, rpc_err.message),
+                })
+            } else if let Some(val) = item.result {
+                Ok(val)
+            } else {
+                Err(NitroAdapterError::RpcTransport {
+                    method: item_method,
+                    detail: "JSON-RPC response missing both result and error".to_owned(),
+                })
+            };
+            let Some(slot) = ordered.get_mut(pos) else {
+                return Err(NitroAdapterError::RpcTransport {
+                    method: method_label,
+                    detail: "JSON-RPC batch response index out of bounds".to_owned(),
+                });
+            };
+            if slot.replace(outcome).is_some() {
+                return Err(NitroAdapterError::RpcTransport {
+                    method: method_label,
+                    detail: format!("duplicate id {resp_id} in JSON-RPC batch response"),
+                });
+            }
+        }
+
+        let mut results = Vec::with_capacity(ordered.len());
+        for entry in ordered {
+            let resolved = entry.ok_or_else(|| NitroAdapterError::RpcTransport {
+                method: method_label,
+                detail: "JSON-RPC batch response missing one or more request IDs".to_owned(),
+            })?;
+            results.push(resolved);
+        }
+        Ok(BatchRpcOutcome::Responses(results))
+    }
+
+    /// Fetches balance, nonce, and runtime bytecode for `address` pinned to canonical `block_hash`
+    /// in a single 3-call JSON-RPC array batch (with automatic single-request `try_join!` fallback
+    /// if the endpoint rejects JSON-RPC batches).
+    ///
+    /// Computes contract `code_hash` at most once via [`SimBytecode::code_hash`] and returns
+    /// `Ok(None)` for EIP-161 empty/absent accounts (`TMPO19-13` / `TMPO19-19`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::RpcTransport`] (`E9007`) on RPC or deserialization failure.
+    pub async fn get_basic_account_pinned(
+        &self,
+        address: Address,
+        block_hash: B256,
+    ) -> Result<Option<SimAccountInfo>, NitroAdapterError> {
+        let pin = Eip1898BlockHashParam::canonical(block_hash);
+        let id_bal = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id_nonce = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id_code = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let entries = [
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: id_bal,
+                method: "eth_getBalance",
+                params: JsonRpcBatchParams::AccountPinned(address, &pin),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: id_nonce,
+                method: "eth_getTransactionCount",
+                params: JsonRpcBatchParams::AccountPinned(address, &pin),
+            },
+            JsonRpcBatchEntry {
+                jsonrpc: "2.0",
+                id: id_code,
+                method: "eth_getCode",
+                params: JsonRpcBatchParams::AccountPinned(address, &pin),
+            },
+        ];
+
+        match self.rpc_batch_raw("eth_getAccountBatch", &entries).await? {
+            BatchRpcOutcome::Responses(results) => {
+                let mut iter = results.into_iter();
+                let bal_val = iter
+                    .next()
+                    .ok_or_else(|| NitroAdapterError::RpcTransport {
+                        method: "eth_getBalance",
+                        detail: "missing eth_getBalance item in account batch response".to_owned(),
+                    })??;
+                let nonce_val = iter
+                    .next()
+                    .ok_or_else(|| NitroAdapterError::RpcTransport {
+                        method: "eth_getTransactionCount",
+                        detail: "missing eth_getTransactionCount item in account batch response"
+                            .to_owned(),
+                    })??;
+                let code_val = iter
+                    .next()
+                    .ok_or_else(|| NitroAdapterError::RpcTransport {
+                        method: "eth_getCode",
+                        detail: "missing eth_getCode item in account batch response".to_owned(),
+                    })??;
+                let balance = decode_batch_u256("eth_getBalance", bal_val)?;
+                let nonce = decode_batch_u64("eth_getTransactionCount", nonce_val)?;
+                let code = decode_batch_bytes("eth_getCode", code_val)?;
+                Ok(build_sim_account_from_parts(balance, nonce, code))
+            }
+            BatchRpcOutcome::Unsupported => {
+                self.get_basic_account_pinned_unbatched(address, block_hash)
+                    .await
+            }
+        }
+    }
+
+    async fn get_basic_account_pinned_unbatched(
+        &self,
+        address: Address,
+        block_hash: B256,
+    ) -> Result<Option<SimAccountInfo>, NitroAdapterError> {
+        let (balance, nonce, code) = tokio::try_join!(
+            self.get_balance_pinned(address, block_hash),
+            self.get_nonce_pinned(address, block_hash),
+            self.get_code_pinned(address, block_hash),
+        )?;
+        Ok(build_sim_account_from_parts(balance, nonce, code))
+    }
+
+    /// Prefetches `accounts` (balance + nonce + bytecode) and storage `slots` pinned to canonical
+    /// `block_hash` using safely chunked JSON-RPC array batches
+    /// ([`DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE`] calls per HTTP POST), with automatic bounded
+    /// individual-request fallback when the endpoint rejects JSON-RPC batches.
+    ///
+    /// Deduplicates `accounts` and `slots` and computes each non-empty contract's `code_hash`
+    /// once via [`SimBytecode::code_hash`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::RpcTransport`] (`E9007`) on RPC or deserialization failure.
+    pub async fn prefetch_accounts_and_slots_pinned(
+        &self,
+        block_hash: B256,
+        accounts: &[Address],
+        slots: &[(Address, U256)],
+    ) -> Result<PrefetchedNitroState, NitroAdapterError> {
+        let unique_accounts = dedup_copy_slice(accounts);
+        let unique_slots = dedup_copy_slice(slots);
+        if unique_accounts.is_empty() && unique_slots.is_empty() {
+            return Ok(PrefetchedNitroState::default());
+        }
+        if unique_accounts.is_empty()
+            && let [only_slot] = unique_slots.as_slice()
+        {
+            let value = self
+                .get_storage_at_pinned(only_slot.0, only_slot.1, block_hash)
+                .await?;
+            let mut state = PrefetchedNitroState::default();
+            state.storage.insert(*only_slot, value);
+            return Ok(state);
+        }
+
+        let mut ops: Vec<PrefetchOp> = Vec::with_capacity(
+            unique_accounts
+                .len()
+                .saturating_mul(3)
+                .saturating_add(unique_slots.len()),
+        );
+        for acct_idx in 0..unique_accounts.len() {
+            ops.push(PrefetchOp::Balance(acct_idx));
+            ops.push(PrefetchOp::Nonce(acct_idx));
+            ops.push(PrefetchOp::Code(acct_idx));
+        }
+        for slot_idx in 0..unique_slots.len() {
+            ops.push(PrefetchOp::Storage(slot_idx));
+        }
+
+        let mut parts = PrefetchPartialParts::new(unique_accounts.len(), unique_slots.len());
+        let pin = Eip1898BlockHashParam::canonical(block_hash);
+        let mut fallback_from: Option<usize> = None;
+
+        if self.inner.batch_supported.load(Ordering::Relaxed) {
+            let mut offset = 0usize;
+            for chunk in ops.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE) {
+                let entries = self.build_prefetch_batch_entries(
+                    chunk,
+                    &unique_accounts,
+                    &unique_slots,
+                    &pin,
+                )?;
+                match self.rpc_batch_raw("eth_prefetchBatch", &entries).await? {
+                    BatchRpcOutcome::Responses(results) => {
+                        apply_prefetch_batch_results(chunk, results, &unique_slots, &mut parts)?;
+                    }
+                    BatchRpcOutcome::Unsupported => {
+                        fallback_from = Some(offset);
+                        break;
+                    }
+                }
+                offset = offset.saturating_add(chunk.len());
+            }
+        } else {
+            fallback_from = Some(0);
+        }
+
+        if let Some(start) = fallback_from
+            && let Some(remaining) = ops.get(start..)
+        {
+            self.prefetch_ops_fallback(
+                block_hash,
+                &unique_accounts,
+                &unique_slots,
+                remaining,
+                &mut parts,
+            )
+            .await?;
+        }
+
+        parts.finalize(&unique_accounts)
+    }
+
+    fn build_prefetch_batch_entries<'a>(
+        &self,
+        chunk: &[PrefetchOp],
+        unique_accounts: &[Address],
+        unique_slots: &[(Address, U256)],
+        pin: &'a Eip1898BlockHashParam,
+    ) -> Result<Vec<JsonRpcBatchEntry<'a>>, NitroAdapterError> {
+        let mut entries = Vec::with_capacity(chunk.len());
+        for &op in chunk {
+            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+            let entry = match op {
+                PrefetchOp::Balance(idx) => {
+                    let addr = *unique_accounts.get(idx).ok_or_else(|| {
+                        NitroAdapterError::RpcTransport {
+                            method: "eth_getBalance",
+                            detail: "prefetch account index out of bounds".to_owned(),
+                        }
+                    })?;
+                    JsonRpcBatchEntry {
+                        jsonrpc: "2.0",
+                        id,
+                        method: "eth_getBalance",
+                        params: JsonRpcBatchParams::AccountPinned(addr, pin),
+                    }
+                }
+                PrefetchOp::Nonce(idx) => {
+                    let addr = *unique_accounts.get(idx).ok_or_else(|| {
+                        NitroAdapterError::RpcTransport {
+                            method: "eth_getTransactionCount",
+                            detail: "prefetch account index out of bounds".to_owned(),
+                        }
+                    })?;
+                    JsonRpcBatchEntry {
+                        jsonrpc: "2.0",
+                        id,
+                        method: "eth_getTransactionCount",
+                        params: JsonRpcBatchParams::AccountPinned(addr, pin),
+                    }
+                }
+                PrefetchOp::Code(idx) => {
+                    let addr = *unique_accounts.get(idx).ok_or_else(|| {
+                        NitroAdapterError::RpcTransport {
+                            method: "eth_getCode",
+                            detail: "prefetch account index out of bounds".to_owned(),
+                        }
+                    })?;
+                    JsonRpcBatchEntry {
+                        jsonrpc: "2.0",
+                        id,
+                        method: "eth_getCode",
+                        params: JsonRpcBatchParams::AccountPinned(addr, pin),
+                    }
+                }
+                PrefetchOp::Storage(idx) => {
+                    let &(addr, slot) =
+                        unique_slots
+                            .get(idx)
+                            .ok_or_else(|| NitroAdapterError::RpcTransport {
+                                method: "eth_getStorageAt",
+                                detail: "prefetch storage index out of bounds".to_owned(),
+                            })?;
+                    JsonRpcBatchEntry {
+                        jsonrpc: "2.0",
+                        id,
+                        method: "eth_getStorageAt",
+                        params: JsonRpcBatchParams::StoragePinned(
+                            addr,
+                            B256::from(slot.to_be_bytes::<32>()),
+                            pin,
+                        ),
+                    }
+                }
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    async fn prefetch_ops_fallback(
+        &self,
+        block_hash: B256,
+        unique_accounts: &[Address],
+        unique_slots: &[(Address, U256)],
+        remaining: &[PrefetchOp],
+        parts: &mut PrefetchPartialParts,
+    ) -> Result<(), NitroAdapterError> {
+        enum FallbackOpValue {
+            Balance(usize, U256),
+            Nonce(usize, u64),
+            Code(usize, Bytes),
+            Storage((Address, U256), U256),
+        }
+
+        let sem = tokio::sync::Semaphore::new(NITRO_RPC_FALLBACK_MAX_CONCURRENCY);
+        let futs = remaining.iter().map(|&op| {
+            let sem_ref = &sem;
+            async move {
+                let _permit =
+                    sem_ref
+                        .acquire()
+                        .await
+                        .map_err(|_| NitroAdapterError::RpcTransport {
+                            method: "eth_prefetchBatch",
+                            detail: "fallback concurrency semaphore closed".to_owned(),
+                        })?;
+                let out: Result<FallbackOpValue, NitroAdapterError> = match op {
+                    PrefetchOp::Balance(idx) => {
+                        let addr = *unique_accounts.get(idx).ok_or_else(|| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getBalance",
+                                detail: "prefetch account index out of bounds".to_owned(),
+                            }
+                        })?;
+                        let val = self.get_balance_pinned(addr, block_hash).await?;
+                        Ok(FallbackOpValue::Balance(idx, val))
+                    }
+                    PrefetchOp::Nonce(idx) => {
+                        let addr = *unique_accounts.get(idx).ok_or_else(|| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getTransactionCount",
+                                detail: "prefetch account index out of bounds".to_owned(),
+                            }
+                        })?;
+                        let val = self.get_nonce_pinned(addr, block_hash).await?;
+                        Ok(FallbackOpValue::Nonce(idx, val))
+                    }
+                    PrefetchOp::Code(idx) => {
+                        let addr = *unique_accounts.get(idx).ok_or_else(|| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getCode",
+                                detail: "prefetch account index out of bounds".to_owned(),
+                            }
+                        })?;
+                        let val = self.get_code_pinned(addr, block_hash).await?;
+                        Ok(FallbackOpValue::Code(idx, val))
+                    }
+                    PrefetchOp::Storage(idx) => {
+                        let key = *unique_slots.get(idx).ok_or_else(|| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getStorageAt",
+                                detail: "prefetch storage index out of bounds".to_owned(),
+                            }
+                        })?;
+                        let val = self.get_storage_at_pinned(key.0, key.1, block_hash).await?;
+                        Ok(FallbackOpValue::Storage(key, val))
+                    }
+                };
+                out
+            }
+        });
+        let values = try_join_all(futs).await?;
+        for value in values {
+            match value {
+                FallbackOpValue::Balance(idx, bal) => {
+                    if let Some(slot) = parts.balances.get_mut(idx) {
+                        *slot = Some(bal);
+                    }
+                }
+                FallbackOpValue::Nonce(idx, nonce) => {
+                    if let Some(slot) = parts.nonces.get_mut(idx) {
+                        *slot = Some(nonce);
+                    }
+                }
+                FallbackOpValue::Code(idx, code) => {
+                    if let Some(slot) = parts.codes.get_mut(idx) {
+                        *slot = Some(code);
+                    }
+                }
+                FallbackOpValue::Storage(key, val) => {
+                    parts.storage.insert(key, val);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reads native ETH balance pinned to canonical `block_hash` (EIP-1898 `requireCanonical: true`).
     ///
     /// # Errors
@@ -718,9 +1239,8 @@ impl NitroRpcClient {
         address: Address,
         block_hash: B256,
     ) -> Result<U256, NitroAdapterError> {
-        let addr_hex = format!("{address:#x}");
         let pin = Eip1898BlockHashParam::canonical(block_hash);
-        let raw: HexU256 = self.rpc_call("eth_getBalance", &(addr_hex, pin)).await?;
+        let raw: HexU256 = self.rpc_call("eth_getBalance", &(address, pin)).await?;
         Ok(raw.0)
     }
 
@@ -734,10 +1254,9 @@ impl NitroRpcClient {
         address: Address,
         block_hash: B256,
     ) -> Result<u64, NitroAdapterError> {
-        let addr_hex = format!("{address:#x}");
         let pin = Eip1898BlockHashParam::canonical(block_hash);
         let raw: HexU64 = self
-            .rpc_call("eth_getTransactionCount", &(addr_hex, pin))
+            .rpc_call("eth_getTransactionCount", &(address, pin))
             .await?;
         Ok(raw.0)
     }
@@ -752,9 +1271,8 @@ impl NitroRpcClient {
         address: Address,
         block_hash: B256,
     ) -> Result<Bytes, NitroAdapterError> {
-        let addr_hex = format!("{address:#x}");
         let pin = Eip1898BlockHashParam::canonical(block_hash);
-        self.rpc_call("eth_getCode", &(addr_hex, pin)).await
+        self.rpc_call("eth_getCode", &(address, pin)).await
     }
 
     /// Reads storage slot `(address, slot)` pinned to canonical `block_hash`.
@@ -768,11 +1286,10 @@ impl NitroRpcClient {
         slot: U256,
         block_hash: B256,
     ) -> Result<U256, NitroAdapterError> {
-        let addr_hex = format!("{address:#x}");
-        let slot_hex = format!("0x{slot:064x}");
+        let slot_b256 = B256::from(slot.to_be_bytes::<32>());
         let pin = Eip1898BlockHashParam::canonical(block_hash);
         let raw: HexU256 = self
-            .rpc_call("eth_getStorageAt", &(addr_hex, slot_hex, pin))
+            .rpc_call("eth_getStorageAt", &(address, slot_b256, pin))
             .await?;
         Ok(raw.0)
     }
@@ -788,28 +1305,354 @@ impl NitroRpcClient {
         &self,
         tx_hash: B256,
     ) -> Result<Bytes, NitroAdapterError> {
-        let hash_hex = format!("{tx_hash:#x}");
         let raw_opt: Option<Bytes> = self
-            .rpc_call("eth_getRawTransactionByHash", &(hash_hex,))
+            .rpc_call("eth_getRawTransactionByHash", &(tx_hash,))
             .await?;
-        let raw = raw_opt.ok_or_else(|| {
-            NitroAdapterError::Decode(format!(
-                "eth_getRawTransactionByHash returned null for {tx_hash:#x}"
-            ))
-        })?;
-        if raw.is_empty() {
-            return Err(NitroAdapterError::Decode(format!(
-                "eth_getRawTransactionByHash returned empty bytes for {tx_hash:#x}"
-            )));
-        }
-        let computed = keccak256(raw.as_ref());
-        if computed != tx_hash {
-            return Err(NitroAdapterError::Decode(format!(
-                "eth_getRawTransactionByHash hash mismatch for {tx_hash:#x}: computed {computed:#x}"
-            )));
-        }
-        Ok(raw)
+        verify_raw_transaction_bytes(tx_hash, raw_opt)
     }
+
+    /// Fetches raw signed EIP-2718 / Arbitrum typed transaction bytes for every hash in `tx_hashes`
+    /// via chunked JSON-RPC array batches of `eth_getRawTransactionByHash`
+    /// ([`DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE`] per HTTP POST), with automatic bounded-concurrent
+    /// single-request fallback when the endpoint rejects JSON-RPC batches.
+    ///
+    /// Preserves exact input order and enforces fail-closed `keccak256(raw) == tx_hash`
+    /// verification on every returned transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::RpcTransport`] or [`NitroAdapterError::Decode`] (`E9007`) if
+    /// any transaction is missing, empty, fails RPC transport, or fails hash verification.
+    pub async fn get_raw_transactions_by_hash_batch(
+        &self,
+        tx_hashes: &[B256],
+    ) -> Result<Vec<Bytes>, NitroAdapterError> {
+        if tx_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let [only_hash] = tx_hashes {
+            let raw = self.get_raw_transaction_by_hash(*only_hash).await?;
+            return Ok(vec![raw]);
+        }
+
+        let mut out = Vec::with_capacity(tx_hashes.len());
+        let mut fallback_from: Option<usize> = None;
+
+        if self.inner.batch_supported.load(Ordering::Relaxed) {
+            let mut offset = 0usize;
+            for chunk in tx_hashes.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE) {
+                let mut entries = Vec::with_capacity(chunk.len());
+                for &tx_hash in chunk {
+                    let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                    entries.push(JsonRpcBatchEntry {
+                        jsonrpc: "2.0",
+                        id,
+                        method: "eth_getRawTransactionByHash",
+                        params: JsonRpcBatchParams::SingleHash([tx_hash]),
+                    });
+                }
+                match self
+                    .rpc_batch_raw("eth_getRawTransactionByHash", &entries)
+                    .await?
+                {
+                    BatchRpcOutcome::Responses(results) => {
+                        for (&tx_hash, res) in chunk.iter().zip(results) {
+                            let val = res?;
+                            let raw_opt: Option<Bytes> = serde_json::from_value(val).map_err(
+                                |err| NitroAdapterError::RpcTransport {
+                                    method: "eth_getRawTransactionByHash",
+                                    detail: format!(
+                                        "failed to parse eth_getRawTransactionByHash result: {err}"
+                                    ),
+                                },
+                            )?;
+                            out.push(verify_raw_transaction_bytes(tx_hash, raw_opt)?);
+                        }
+                    }
+                    BatchRpcOutcome::Unsupported => {
+                        fallback_from = Some(offset);
+                        break;
+                    }
+                }
+                offset = offset.saturating_add(chunk.len());
+            }
+        } else {
+            fallback_from = Some(0);
+        }
+
+        if let Some(start) = fallback_from
+            && let Some(remaining) = tx_hashes.get(start..)
+        {
+            let rest = self.get_raw_transactions_fallback(remaining).await?;
+            out.extend(rest);
+        }
+        Ok(out)
+    }
+
+    async fn get_raw_transactions_fallback(
+        &self,
+        tx_hashes: &[B256],
+    ) -> Result<Vec<Bytes>, NitroAdapterError> {
+        let sem = tokio::sync::Semaphore::new(NITRO_RPC_FALLBACK_MAX_CONCURRENCY);
+        let futs = tx_hashes.iter().map(|&tx_hash| {
+            let sem_ref = &sem;
+            async move {
+                let _permit =
+                    sem_ref
+                        .acquire()
+                        .await
+                        .map_err(|_| NitroAdapterError::RpcTransport {
+                            method: "eth_getRawTransactionByHash",
+                            detail: "fallback concurrency semaphore closed".to_owned(),
+                        })?;
+                self.get_raw_transaction_by_hash(tx_hash).await
+            }
+        });
+        try_join_all(futs).await
+    }
+}
+
+/// Batch-prefetched pinned account headers, runtime bytecodes, and storage slots for one
+/// canonical Arbitrum Nitro `block_hash`.
+#[derive(Debug, Default)]
+pub struct PrefetchedNitroState {
+    /// Fetched account headers (`None` for EIP-161 empty/absent accounts).
+    pub accounts: HashMap<Address, Option<SimAccountInfo>>,
+    /// Non-empty runtime bytecodes keyed by verified `keccak256` code hash.
+    pub codes: HashMap<B256, SimBytecode>,
+    /// Fetched storage slot values keyed by `(address, slot)`.
+    pub storage: HashMap<(Address, U256), U256>,
+}
+
+enum BatchRpcOutcome {
+    Responses(Vec<Result<serde_json::Value, NitroAdapterError>>),
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+enum PrefetchOp {
+    Balance(usize),
+    Nonce(usize),
+    Code(usize),
+    Storage(usize),
+}
+
+struct PrefetchPartialParts {
+    balances: Vec<Option<U256>>,
+    nonces: Vec<Option<u64>>,
+    codes: Vec<Option<Bytes>>,
+    storage: HashMap<(Address, U256), U256>,
+}
+
+impl PrefetchPartialParts {
+    fn new(account_count: usize, slot_count: usize) -> Self {
+        Self {
+            balances: (0..account_count).map(|_| None).collect(),
+            nonces: (0..account_count).map(|_| None).collect(),
+            codes: (0..account_count).map(|_| None).collect(),
+            storage: HashMap::with_capacity(slot_count),
+        }
+    }
+
+    fn finalize(
+        self,
+        unique_accounts: &[Address],
+    ) -> Result<PrefetchedNitroState, NitroAdapterError> {
+        let mut accounts = HashMap::with_capacity(unique_accounts.len());
+        let mut codes = HashMap::new();
+        for (((&address, bal_opt), nonce_opt), code_opt) in unique_accounts
+            .iter()
+            .zip(self.balances)
+            .zip(self.nonces)
+            .zip(self.codes)
+        {
+            let balance = bal_opt.ok_or_else(|| NitroAdapterError::RpcTransport {
+                method: "eth_getBalance",
+                detail: format!("missing eth_getBalance result for {address:#x}"),
+            })?;
+            let nonce = nonce_opt.ok_or_else(|| NitroAdapterError::RpcTransport {
+                method: "eth_getTransactionCount",
+                detail: format!("missing eth_getTransactionCount result for {address:#x}"),
+            })?;
+            let code = code_opt.ok_or_else(|| NitroAdapterError::RpcTransport {
+                method: "eth_getCode",
+                detail: format!("missing eth_getCode result for {address:#x}"),
+            })?;
+            let account_opt = build_sim_account_from_parts(balance, nonce, code);
+            if let Some(ref info) = account_opt
+                && let Some(ref sim_code) = info.code
+            {
+                codes.insert(info.code_hash, sim_code.share());
+            }
+            accounts.insert(address, account_opt);
+        }
+        Ok(PrefetchedNitroState {
+            accounts,
+            codes,
+            storage: self.storage,
+        })
+    }
+}
+
+fn apply_prefetch_batch_results(
+    chunk: &[PrefetchOp],
+    results: Vec<Result<serde_json::Value, NitroAdapterError>>,
+    unique_slots: &[(Address, U256)],
+    parts: &mut PrefetchPartialParts,
+) -> Result<(), NitroAdapterError> {
+    for (&op, res) in chunk.iter().zip(results) {
+        let val = res?;
+        match op {
+            PrefetchOp::Balance(idx) => {
+                let bal = decode_batch_u256("eth_getBalance", val)?;
+                if let Some(slot) = parts.balances.get_mut(idx) {
+                    *slot = Some(bal);
+                }
+            }
+            PrefetchOp::Nonce(idx) => {
+                let nonce = decode_batch_u64("eth_getTransactionCount", val)?;
+                if let Some(slot) = parts.nonces.get_mut(idx) {
+                    *slot = Some(nonce);
+                }
+            }
+            PrefetchOp::Code(idx) => {
+                let code = decode_batch_bytes("eth_getCode", val)?;
+                if let Some(slot) = parts.codes.get_mut(idx) {
+                    *slot = Some(code);
+                }
+            }
+            PrefetchOp::Storage(idx) => {
+                let key =
+                    *unique_slots
+                        .get(idx)
+                        .ok_or_else(|| NitroAdapterError::RpcTransport {
+                            method: "eth_getStorageAt",
+                            detail: "prefetch storage index out of bounds".to_owned(),
+                        })?;
+                let slot_val = decode_batch_u256("eth_getStorageAt", val)?;
+                parts.storage.insert(key, slot_val);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dedup_copy_slice<T: Copy + Eq + core::hash::Hash>(items: &[T]) -> Vec<T> {
+    let mut seen: HashSet<T> = HashSet::with_capacity(items.len());
+    let mut out: Vec<T> = Vec::with_capacity(items.len());
+    for &item in items {
+        if seen.insert(item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn build_sim_account_from_parts(balance: U256, nonce: u64, code: Bytes) -> Option<SimAccountInfo> {
+    // TMPO19-13 / TMPO19-19: absent/empty account MUST return Ok(None), never Some(empty).
+    if balance.is_zero() && nonce == 0 && code.is_empty() {
+        return None;
+    }
+    let (code_hash, sim_code) = if code.is_empty() {
+        (KECCAK256_EMPTY, None)
+    } else {
+        let bytecode = SimBytecode::from_stored(code);
+        let hash = bytecode.code_hash();
+        (hash, Some(bytecode))
+    };
+    Some(SimAccountInfo::new(balance, nonce, code_hash, sim_code))
+}
+
+fn decode_batch_u256(
+    method: &'static str,
+    val: serde_json::Value,
+) -> Result<U256, NitroAdapterError> {
+    let raw: HexU256 =
+        serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
+            method,
+            detail: format!("failed to parse {method} U256 result: {err}"),
+        })?;
+    Ok(raw.0)
+}
+
+fn decode_batch_u64(
+    method: &'static str,
+    val: serde_json::Value,
+) -> Result<u64, NitroAdapterError> {
+    let raw: HexU64 =
+        serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
+            method,
+            detail: format!("failed to parse {method} u64 result: {err}"),
+        })?;
+    Ok(raw.0)
+}
+
+fn decode_batch_bytes(
+    method: &'static str,
+    val: serde_json::Value,
+) -> Result<Bytes, NitroAdapterError> {
+    serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
+        method,
+        detail: format!("failed to parse {method} bytes result: {err}"),
+    })
+}
+
+fn verify_raw_transaction_bytes(
+    tx_hash: B256,
+    raw_opt: Option<Bytes>,
+) -> Result<Bytes, NitroAdapterError> {
+    let raw = raw_opt.ok_or_else(|| {
+        NitroAdapterError::Decode(format!(
+            "eth_getRawTransactionByHash returned null for {tx_hash:#x}"
+        ))
+    })?;
+    if raw.is_empty() {
+        return Err(NitroAdapterError::Decode(format!(
+            "eth_getRawTransactionByHash returned empty bytes for {tx_hash:#x}"
+        )));
+    }
+    let computed = keccak256(raw.as_ref());
+    if computed != tx_hash {
+        return Err(NitroAdapterError::Decode(format!(
+            "eth_getRawTransactionByHash hash mismatch for {tx_hash:#x}: computed {computed:#x}"
+        )));
+    }
+    Ok(raw)
+}
+
+#[derive(Serialize)]
+struct JsonRpcBatchEntry<'a> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'static str,
+    params: JsonRpcBatchParams<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum JsonRpcBatchParams<'a> {
+    AccountPinned(Address, &'a Eip1898BlockHashParam),
+    StoragePinned(Address, B256, &'a Eip1898BlockHashParam),
+    SingleHash([B256; 1]),
+}
+
+#[derive(Deserialize)]
+struct JsonRpcBatchResponseItem {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<JsonRpcErrorBody>,
+}
+
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -854,15 +1697,15 @@ struct EthCallObject {
 #[derive(Serialize)]
 struct Eip1898BlockHashParam {
     #[serde(rename = "blockHash")]
-    block_hash: String,
+    block_hash: B256,
     #[serde(rename = "requireCanonical")]
     require_canonical: bool,
 }
 
 impl Eip1898BlockHashParam {
-    fn canonical(block_hash: B256) -> Self {
+    const fn canonical(block_hash: B256) -> Self {
         Self {
-            block_hash: format!("{block_hash:#x}"),
+            block_hash,
             require_canonical: true,
         }
     }
@@ -2175,10 +3018,34 @@ impl NitroCanonicalReconciler {
         )?;
 
         // D2-15: Ensure every tx carries a real hash-verified EIP-2718 raw envelope via typed
-        // reconstruction or `eth_getRawTransactionByHash` fallback (never substituting `tx.input`).
-        for tx in &mut block.transactions {
+        // reconstruction or batched `eth_getRawTransactionByHash` fallback (never substituting
+        // `tx.input`).
+        let mut missing_indices: Vec<usize> = Vec::new();
+        let mut missing_hashes: Vec<B256> = Vec::new();
+        for (idx, tx) in block.transactions.iter().enumerate() {
             if reconstruct_signed_eip2718_envelope(tx)?.is_none() {
-                let raw = self.rpc.get_raw_transaction_by_hash(tx.hash).await?;
+                missing_indices.push(idx);
+                missing_hashes.push(tx.hash);
+            }
+        }
+        if !missing_hashes.is_empty() {
+            let fetched_raws = self
+                .rpc
+                .get_raw_transactions_by_hash_batch(&missing_hashes)
+                .await?;
+            if fetched_raws.len() != missing_indices.len() {
+                return Err(NitroAdapterError::Decode(format!(
+                    "batched eth_getRawTransactionByHash returned {} items for {} requested txs",
+                    fetched_raws.len(),
+                    missing_indices.len()
+                )));
+            }
+            for (tx_idx, raw) in missing_indices.into_iter().zip(fetched_raws) {
+                let Some(tx) = block.transactions.get_mut(tx_idx) else {
+                    return Err(NitroAdapterError::Decode(format!(
+                        "tx index {tx_idx} out of bounds during raw tx backfill"
+                    )));
+                };
                 tx.raw = Some(raw);
             }
         }
@@ -2352,19 +3219,70 @@ impl NitroCanonicalReconciler {
 // NitroRpcStateBridge (Serves hpm_exex_core::NitroStateHandle / CanonicalStateReader::NitroLocalIpc)
 // =================================================================================================
 
+enum BridgeControlRequest {
+    Prefetch {
+        accounts: Vec<Address>,
+        slots: Vec<(Address, U256)>,
+        reply: mpsc::SyncSender<Result<(), NitroAdapterError>>,
+    },
+}
+
 /// RAII handle owning the background worker thread serving a [`NitroStateHandle`].
 ///
 /// When all [`NitroStateHandle`] clones are dropped, the request channel closes and the worker
 /// thread exits cleanly.
 #[derive(Debug)]
 pub struct NitroStateBridgeGuard {
+    control_tx: Option<tokio::sync::mpsc::UnboundedSender<BridgeControlRequest>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl NitroStateBridgeGuard {
+    /// Prefetches `accounts` and storage `slots` pinned to this bridge's canonical `block_hash`
+    /// via chunked JSON-RPC array batches (with automatic single-request fallback) and populates
+    /// the bridge worker's in-memory caches so subsequent synchronous [`NitroStateHandle`] reads
+    /// complete without extra HTTP round trips.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::RpcTransport`] (`E9007`) if the bridge worker has stopped or
+    /// the local Nitro JSON-RPC endpoint fails.
+    pub fn prefetch_accounts_and_slots(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, U256)],
+    ) -> Result<(), NitroAdapterError> {
+        if accounts.is_empty() && slots.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = &self.control_tx else {
+            return Err(NitroAdapterError::RpcTransport {
+                method: "state_bridge_prefetch",
+                detail: "Nitro state bridge worker has already been joined".to_owned(),
+            });
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(BridgeControlRequest::Prefetch {
+            accounts: accounts.to_vec(),
+            slots: slots.to_vec(),
+            reply: reply_tx,
+        })
+        .map_err(|_| NitroAdapterError::RpcTransport {
+            method: "state_bridge_prefetch",
+            detail: "Nitro state bridge worker channel closed".to_owned(),
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| NitroAdapterError::RpcTransport {
+                method: "state_bridge_prefetch",
+                detail: "Nitro state bridge worker exited before completing prefetch".to_owned(),
+            })?
+    }
+
     /// Waits for the state-bridge worker thread to exit after the associated [`NitroStateHandle`]
     /// has been dropped.
     pub fn join(mut self) {
+        let _ = self.control_tx.take();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -2373,6 +3291,7 @@ impl NitroStateBridgeGuard {
 
 impl Drop for NitroStateBridgeGuard {
     fn drop(&mut self) {
+        let _ = self.control_tx.take();
         // Worker exits automatically once all NitroStateHandle senders are dropped.
         if let Some(handle) = self.worker.take()
             && handle.is_finished()
@@ -2408,6 +3327,31 @@ impl NitroRpcStateBridge {
         channel_capacity: usize,
         seeded_codes: Vec<DeployedCodeDiff>,
     ) -> Result<(NitroStateHandle, NitroStateBridgeGuard), NitroAdapterError> {
+        Self::spawn_prefetched(
+            rpc,
+            block_number,
+            block_hash,
+            channel_capacity,
+            seeded_codes,
+            PrefetchedNitroState::default(),
+        )
+    }
+
+    /// Spawns a [`NitroRpcStateBridge`] worker pre-populated with both `seeded_codes` and
+    /// batch-fetched [`PrefetchedNitroState`] (from
+    /// [`NitroRpcClient::prefetch_accounts_and_slots_pinned`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::RpcTransport`] (`E9007`) if spawning the worker OS thread fails.
+    pub fn spawn_prefetched(
+        rpc: &NitroRpcClient,
+        block_number: u64,
+        block_hash: B256,
+        channel_capacity: usize,
+        seeded_codes: Vec<DeployedCodeDiff>,
+        prefetched: PrefetchedNitroState,
+    ) -> Result<(NitroStateHandle, NitroStateBridgeGuard), NitroAdapterError> {
         let bridge_rpc = rpc.with_isolated_pool()?;
         let cap = if channel_capacity == 0 {
             DEFAULT_STATE_CHANNEL_CAPACITY
@@ -2416,11 +3360,20 @@ impl NitroRpcStateBridge {
         };
         let (handle, rx) =
             NitroStateHandle::channel_pair(Chain::ArbitrumOne, block_number, block_hash, cap);
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let worker = thread::Builder::new()
             .name("hpm-nitro-state-bridge".to_owned())
             .spawn(move || {
-                serve_state_bridge_loop(bridge_rpc, block_number, block_hash, rx, seeded_codes);
+                serve_state_bridge_loop(
+                    bridge_rpc,
+                    block_number,
+                    block_hash,
+                    rx,
+                    control_rx,
+                    seeded_codes,
+                    prefetched,
+                );
             })
             .map_err(|err| NitroAdapterError::RpcTransport {
                 method: "state_bridge_spawn",
@@ -2430,6 +3383,7 @@ impl NitroRpcStateBridge {
         Ok((
             handle,
             NitroStateBridgeGuard {
+                control_tx: Some(control_tx),
                 worker: Some(worker),
             },
         ))
@@ -2439,12 +3393,89 @@ impl NitroRpcStateBridge {
 /// Maximum concurrent RPC reads multiplexed by [`NitroRpcStateBridge`].
 const NITRO_BRIDGE_MAX_IN_FLIGHT: usize = 8;
 
+struct StateBridgeCaches {
+    accounts: tokio::sync::RwLock<HashMap<Address, Option<SimAccountInfo>>>,
+    codes: tokio::sync::RwLock<HashMap<B256, SimBytecode>>,
+    storage: tokio::sync::RwLock<HashMap<(Address, U256), U256>>,
+}
+
+impl StateBridgeCaches {
+    fn new(seeded_codes: Vec<DeployedCodeDiff>, prefetched: PrefetchedNitroState) -> Self {
+        let mut code_map = prefetched.codes;
+        code_map.reserve(seeded_codes.len());
+        for deployed in seeded_codes {
+            if !deployed.bytecode.is_empty() {
+                code_map.insert(
+                    deployed.codehash,
+                    SimBytecode::from_stored(deployed.bytecode),
+                );
+            }
+        }
+        Self {
+            accounts: tokio::sync::RwLock::new(prefetched.accounts),
+            codes: tokio::sync::RwLock::new(code_map),
+            storage: tokio::sync::RwLock::new(prefetched.storage),
+        }
+    }
+
+    async fn get_account(&self, address: Address) -> Option<Option<SimAccountInfo>> {
+        let guard = self.accounts.read().await;
+        guard
+            .get(&address)
+            .map(|opt| opt.as_ref().map(SimAccountInfo::share))
+    }
+
+    async fn get_storage(&self, key: (Address, U256)) -> Option<U256> {
+        self.storage.read().await.get(&key).copied()
+    }
+
+    async fn insert_account(&self, address: Address, account: Option<&SimAccountInfo>) {
+        // Publish bytecode BEFORE account header (`TMPO19-29`).
+        if let Some(info) = account
+            && let Some(ref code) = info.code
+        {
+            self.codes
+                .write()
+                .await
+                .insert(info.code_hash, code.share());
+        }
+        self.accounts
+            .write()
+            .await
+            .insert(address, account.map(SimAccountInfo::share));
+    }
+
+    async fn insert_storage(&self, key: (Address, U256), value: U256) {
+        self.storage.write().await.insert(key, value);
+    }
+
+    async fn insert_prefetched(&self, prefetched: PrefetchedNitroState) {
+        if !prefetched.codes.is_empty() {
+            let mut codes_guard = self.codes.write().await;
+            codes_guard.extend(prefetched.codes);
+        }
+        if !prefetched.accounts.is_empty() {
+            let mut accts_guard = self.accounts.write().await;
+            accts_guard.extend(prefetched.accounts);
+        }
+        if !prefetched.storage.is_empty() {
+            let mut storage_guard = self.storage.write().await;
+            storage_guard.extend(prefetched.storage);
+        }
+    }
+}
+
+type BasicAccountReply = mpsc::SyncSender<Result<Option<SimAccountInfo>, SimError>>;
+type StorageAtReply = mpsc::SyncSender<Result<U256, SimError>>;
+
 fn serve_state_bridge_loop(
     rpc: NitroRpcClient,
     block_number: u64,
     block_hash: B256,
     rx: mpsc::Receiver<StateReadRequest>,
+    mut control_rx: tokio::sync::mpsc::UnboundedReceiver<BridgeControlRequest>,
     seeded_codes: Vec<DeployedCodeDiff>,
+    prefetched: PrefetchedNitroState,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2458,13 +3489,7 @@ fn serve_state_bridge_loop(
         return;
     };
 
-    let mut code_map: HashMap<B256, Bytes> = HashMap::with_capacity(seeded_codes.len());
-    for deployed in seeded_codes {
-        if !deployed.bytecode.is_empty() {
-            code_map.insert(deployed.codehash, deployed.bytecode);
-        }
-    }
-    let code_index = Arc::new(tokio::sync::RwLock::new(code_map));
+    let caches = Arc::new(StateBridgeCaches::new(seeded_codes, prefetched));
     let rpc = Arc::new(rpc);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(NITRO_BRIDGE_MAX_IN_FLIGHT));
 
@@ -2480,58 +3505,44 @@ fn serve_state_bridge_loop(
         });
 
         let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-        while let Some(request) = async_rx.recv().await {
+        let mut control_closed = false;
+
+        loop {
             while in_flight.try_join_next().is_some() {}
-            match request {
-                StateReadRequest::CodeByHash { code_hash, reply } => {
-                    let res = resolve_code_by_hash_shared(code_hash, &code_index).await;
-                    let _ = reply.send(res);
+            tokio::select! {
+                biased;
+                maybe_ctrl = control_rx.recv(), if !control_closed => {
+                    match maybe_ctrl {
+                        Some(ctrl) => {
+                            handle_bridge_control(ctrl, &rpc, block_hash, &caches).await;
+                        }
+                        None => {
+                            control_closed = true;
+                        }
+                    }
                 }
-                StateReadRequest::BlockHash { number, reply } if number == block_number => {
-                    let _ = reply.send(Ok(block_hash));
-                }
-                StateReadRequest::BasicAccount { address, reply } => {
-                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                maybe_req = async_rx.recv() => {
+                    let Some(first_req) = maybe_req else {
                         break;
                     };
-                    let rpc_task = Arc::clone(&rpc);
-                    let code_task = Arc::clone(&code_index);
-                    in_flight.spawn(async move {
-                        let _permit = permit;
-                        let res =
-                            fetch_basic_account_pinned(&rpc_task, address, block_hash, &code_task)
-                                .await;
-                        let _ = reply.send(res);
-                    });
-                }
-                StateReadRequest::StorageAt {
-                    address,
-                    slot,
-                    reply,
-                } => {
-                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
-                        break;
-                    };
-                    let rpc_task = Arc::clone(&rpc);
-                    in_flight.spawn(async move {
-                        let _permit = permit;
-                        let res = rpc_task
-                            .get_storage_at_pinned(address, slot, block_hash)
-                            .await
-                            .map_err(|err| map_rpc_to_sim_error(block_hash, &err));
-                        let _ = reply.send(res);
-                    });
-                }
-                StateReadRequest::BlockHash { number, reply } => {
-                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
-                        break;
-                    };
-                    let rpc_task = Arc::clone(&rpc);
-                    in_flight.spawn(async move {
-                        let _permit = permit;
-                        let res = fetch_block_hash(&rpc_task, number, block_hash).await;
-                        let _ = reply.send(res);
-                    });
+                    let mut batch = Vec::with_capacity(1);
+                    batch.push(first_req);
+                    while batch.len() < DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE {
+                        match async_rx.try_recv() {
+                            Ok(extra) => batch.push(extra),
+                            Err(_) => break,
+                        }
+                    }
+                    dispatch_state_requests(
+                        batch,
+                        block_number,
+                        block_hash,
+                        &rpc,
+                        &caches,
+                        &semaphore,
+                        &mut in_flight,
+                    )
+                    .await;
                 }
             }
         }
@@ -2541,55 +3552,289 @@ fn serve_state_bridge_loop(
     });
 }
 
+async fn handle_bridge_control(
+    control: BridgeControlRequest,
+    rpc: &NitroRpcClient,
+    block_hash: B256,
+    caches: &StateBridgeCaches,
+) {
+    match control {
+        BridgeControlRequest::Prefetch {
+            accounts,
+            slots,
+            reply,
+        } => {
+            let missing_accounts = {
+                let guard = caches.accounts.read().await;
+                let mut out = Vec::with_capacity(accounts.len());
+                for addr in accounts {
+                    if !guard.contains_key(&addr) {
+                        out.push(addr);
+                    }
+                }
+                out
+            };
+            let missing_slots = {
+                let guard = caches.storage.read().await;
+                let mut out = Vec::with_capacity(slots.len());
+                for key in slots {
+                    if !guard.contains_key(&key) {
+                        out.push(key);
+                    }
+                }
+                out
+            };
+            let res = match rpc
+                .prefetch_accounts_and_slots_pinned(block_hash, &missing_accounts, &missing_slots)
+                .await
+            {
+                Ok(fetched) => {
+                    caches.insert_prefetched(fetched).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+            let _ = reply.send(res);
+        }
+    }
+}
+
+async fn dispatch_state_requests(
+    requests: Vec<StateReadRequest>,
+    block_number: u64,
+    block_hash: B256,
+    rpc: &Arc<NitroRpcClient>,
+    caches: &Arc<StateBridgeCaches>,
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    in_flight: &mut tokio::task::JoinSet<()>,
+) {
+    let mut acct_misses: Vec<(Address, BasicAccountReply)> = Vec::new();
+    let mut slot_misses: Vec<(Address, U256, StorageAtReply)> = Vec::new();
+
+    for request in requests {
+        match request {
+            StateReadRequest::CodeByHash { code_hash, reply } => {
+                let res = resolve_code_by_hash_shared(code_hash, &caches.codes).await;
+                let _ = reply.send(res);
+            }
+            StateReadRequest::BlockHash { number, reply } if number == block_number => {
+                let _ = reply.send(Ok(block_hash));
+            }
+            StateReadRequest::BasicAccount { address, reply } => {
+                if let Some(cached) = caches.get_account(address).await {
+                    let _ = reply.send(Ok(cached));
+                } else {
+                    acct_misses.push((address, reply));
+                }
+            }
+            StateReadRequest::StorageAt {
+                address,
+                slot,
+                reply,
+            } => {
+                if let Some(cached) = caches.get_storage((address, slot)).await {
+                    let _ = reply.send(Ok(cached));
+                } else {
+                    slot_misses.push((address, slot, reply));
+                }
+            }
+            StateReadRequest::BlockHash { number, reply } => {
+                let Ok(permit) = Arc::clone(semaphore).acquire_owned().await else {
+                    return;
+                };
+                let rpc_task = Arc::clone(rpc);
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    let res = fetch_block_hash(&rpc_task, number, block_hash).await;
+                    let _ = reply.send(res);
+                });
+            }
+        }
+    }
+
+    if acct_misses.is_empty() && slot_misses.is_empty() {
+        return;
+    }
+
+    let Ok(permit) = Arc::clone(semaphore).acquire_owned().await else {
+        return;
+    };
+    let rpc_task = Arc::clone(rpc);
+    let caches_task = Arc::clone(caches);
+
+    if acct_misses.len() == 1 && slot_misses.is_empty() {
+        if let Some((address, reply)) = acct_misses.into_iter().next() {
+            in_flight.spawn(async move {
+                let _permit = permit;
+                let res =
+                    fetch_basic_account_pinned(&rpc_task, address, block_hash, &caches_task).await;
+                let _ = reply.send(res);
+            });
+        }
+        return;
+    }
+
+    if acct_misses.is_empty() && slot_misses.len() == 1 {
+        if let Some((address, slot, reply)) = slot_misses.into_iter().next() {
+            in_flight.spawn(async move {
+                let _permit = permit;
+                let res =
+                    fetch_storage_at_pinned(&rpc_task, address, slot, block_hash, &caches_task)
+                        .await;
+                let _ = reply.send(res);
+            });
+        }
+        return;
+    }
+
+    in_flight.spawn(async move {
+        let _permit = permit;
+        fetch_mixed_state_batch_pinned(
+            &rpc_task,
+            block_hash,
+            acct_misses,
+            slot_misses,
+            &caches_task,
+        )
+        .await;
+    });
+}
+
 async fn fetch_basic_account_pinned(
     rpc: &NitroRpcClient,
     address: Address,
     block_hash: B256,
-    code_index: &tokio::sync::RwLock<HashMap<B256, Bytes>>,
+    caches: &StateBridgeCaches,
 ) -> Result<Option<SimAccountInfo>, SimError> {
-    let (balance, nonce, code) = tokio::try_join!(
-        rpc.get_balance_pinned(address, block_hash),
-        rpc.get_nonce_pinned(address, block_hash),
-        rpc.get_code_pinned(address, block_hash),
-    )
-    .map_err(|err| map_rpc_to_sim_error(block_hash, &err))?;
+    let fetched = rpc
+        .get_basic_account_pinned(address, block_hash)
+        .await
+        .map_err(|err| map_rpc_to_sim_error(block_hash, &err))?;
+    caches.insert_account(address, fetched.as_ref()).await;
+    Ok(fetched)
+}
 
-    // TMPO19-13 / TMPO19-19: absent/empty account MUST return Ok(None), never Some(empty).
-    if balance.is_zero() && nonce == 0 && code.is_empty() {
-        return Ok(None);
+async fn fetch_storage_at_pinned(
+    rpc: &NitroRpcClient,
+    address: Address,
+    slot: U256,
+    block_hash: B256,
+    caches: &StateBridgeCaches,
+) -> Result<U256, SimError> {
+    let val = rpc
+        .get_storage_at_pinned(address, slot, block_hash)
+        .await
+        .map_err(|err| map_rpc_to_sim_error(block_hash, &err))?;
+    caches.insert_storage((address, slot), val).await;
+    Ok(val)
+}
+
+async fn fetch_mixed_state_batch_pinned(
+    rpc: &NitroRpcClient,
+    block_hash: B256,
+    acct_misses: Vec<(Address, BasicAccountReply)>,
+    slot_misses: Vec<(Address, U256, StorageAtReply)>,
+    caches: &StateBridgeCaches,
+) {
+    let mut unique_accounts: Vec<Address> = Vec::with_capacity(acct_misses.len());
+    let mut acct_waiters: HashMap<Address, Vec<BasicAccountReply>> =
+        HashMap::with_capacity(acct_misses.len());
+    for (addr, reply) in acct_misses {
+        if !acct_waiters.contains_key(&addr) {
+            unique_accounts.push(addr);
+        }
+        acct_waiters.entry(addr).or_default().push(reply);
     }
 
-    let (code_hash, sim_code) = if code.is_empty() {
-        (KECCAK256_EMPTY, None)
-    } else {
-        let hash = keccak256(&code);
-        code_index.write().await.insert(hash, Bytes::clone(&code));
-        let bytecode = SimBytecode::from_stored(code);
-        bytecode.seed_hash(hash);
-        (hash, Some(bytecode))
-    };
+    let mut unique_slots: Vec<(Address, U256)> = Vec::with_capacity(slot_misses.len());
+    let mut slot_waiters: HashMap<(Address, U256), Vec<StorageAtReply>> =
+        HashMap::with_capacity(slot_misses.len());
+    for (addr, slot, reply) in slot_misses {
+        let key = (addr, slot);
+        if !slot_waiters.contains_key(&key) {
+            unique_slots.push(key);
+        }
+        slot_waiters.entry(key).or_default().push(reply);
+    }
 
-    Ok(Some(SimAccountInfo::new(
-        balance, nonce, code_hash, sim_code,
-    )))
+    if let Ok(fetched) = rpc
+        .prefetch_accounts_and_slots_pinned(block_hash, &unique_accounts, &unique_slots)
+        .await
+    {
+        // Reply to waiters using shared handles before moving maps into caches.
+        for (addr, replies) in acct_waiters {
+            let account_opt = fetched
+                .accounts
+                .get(&addr)
+                .and_then(|opt| opt.as_ref().map(SimAccountInfo::share));
+            for reply in replies {
+                let _ = reply.send(Ok(account_opt.as_ref().map(SimAccountInfo::share)));
+            }
+        }
+        for (key, replies) in slot_waiters {
+            let value = fetched.storage.get(&key).copied().unwrap_or(U256::ZERO);
+            for reply in replies {
+                let _ = reply.send(Ok(value));
+            }
+        }
+        caches.insert_prefetched(fetched).await;
+    } else {
+        // Isolate per-item errors so one failing account/slot never poisons concurrent peers.
+        for (addr, replies) in acct_waiters {
+            let res = fetch_basic_account_pinned(rpc, addr, block_hash, caches).await;
+            match res {
+                Ok(account_opt) => {
+                    for reply in replies {
+                        let _ = reply.send(Ok(account_opt.as_ref().map(SimAccountInfo::share)));
+                    }
+                }
+                Err(err) => {
+                    for reply in replies {
+                        let _ = reply.send(Err(SimError::RpcUnavailable {
+                            chain: Chain::ArbitrumOne,
+                            block_hash,
+                            reason: err.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+        for ((addr, slot), replies) in slot_waiters {
+            let res = fetch_storage_at_pinned(rpc, addr, slot, block_hash, caches).await;
+            match res {
+                Ok(value) => {
+                    for reply in replies {
+                        let _ = reply.send(Ok(value));
+                    }
+                }
+                Err(err) => {
+                    for reply in replies {
+                        let _ = reply.send(Err(SimError::RpcUnavailable {
+                            chain: Chain::ArbitrumOne,
+                            block_hash,
+                            reason: err.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn resolve_code_by_hash_shared(
     code_hash: B256,
-    code_index: &tokio::sync::RwLock<HashMap<B256, Bytes>>,
+    code_index: &tokio::sync::RwLock<HashMap<B256, SimBytecode>>,
 ) -> Result<SimBytecode, SimError> {
     if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
         return Ok(SimBytecode::empty());
     }
     let guard = code_index.read().await;
-    let Some(raw) = guard.get(&code_hash) else {
+    let Some(bytecode) = guard.get(&code_hash) else {
         return Err(SimError::MissingWitness {
             key: format!("nitro_code_by_hash:{code_hash:#x}"),
         });
     };
-    let bytecode = SimBytecode::from_stored(Bytes::clone(raw));
-    bytecode.seed_hash(code_hash);
-    Ok(bytecode)
+    Ok(bytecode.share())
 }
 
 async fn fetch_block_hash(
@@ -3503,5 +4748,781 @@ mod tests {
         assert_eq!(com_hashes, vec![h102_fork, h103_fork]);
 
         server.abort();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MockBatchMode {
+        AcceptReversed,
+        RejectHttp400,
+        RejectJsonObject,
+    }
+
+    #[derive(Clone)]
+    struct MockAccountEntry {
+        balance: U256,
+        nonce: u64,
+        code: Bytes,
+        storage: BTreeMap<U256, U256>,
+    }
+
+    #[derive(Clone)]
+    struct MockBlockBundle {
+        block: serde_json::Value,
+        receipts: serde_json::Value,
+        traces: serde_json::Value,
+    }
+
+    struct MockBatchRpcFixture {
+        mode: MockBatchMode,
+        http_requests: core::sync::atomic::AtomicUsize,
+        rpc_calls: core::sync::atomic::AtomicUsize,
+        accounts: HashMap<Address, MockAccountEntry>,
+        blocks: HashMap<B256, MockBlockBundle>,
+        raw_txs: HashMap<B256, serde_json::Value>,
+    }
+
+    async fn read_mock_http_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(chunk.get(..n)?);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_text = core::str::from_utf8(buf.get(..header_end)?).ok()?;
+        let content_len = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let body_start = header_end.saturating_add(4);
+        let total = body_start.saturating_add(content_len);
+        while buf.len() < total {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(chunk.get(..n)?);
+        }
+        Some(buf.get(body_start..total)?.to_vec())
+    }
+
+    fn parse_mock_addr(params: &[serde_json::Value]) -> Address {
+        params
+            .first()
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Address::ZERO)
+    }
+
+    fn parse_mock_b256(params: &[serde_json::Value]) -> B256 {
+        params
+            .first()
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(B256::ZERO)
+    }
+
+    fn dispatch_mock_state_method(
+        id: &serde_json::Value,
+        method: &str,
+        params: &[serde_json::Value],
+        fx: &MockBatchRpcFixture,
+    ) -> Option<serde_json::Value> {
+        let addr = parse_mock_addr(params);
+        let result = match method {
+            "eth_getBalance" => {
+                let bal = fx.accounts.get(&addr).map_or(U256::ZERO, |a| a.balance);
+                serde_json::json!(format!("0x{bal:x}"))
+            }
+            "eth_getTransactionCount" => {
+                let nonce = fx.accounts.get(&addr).map_or(0u64, |a| a.nonce);
+                serde_json::json!(format!("0x{nonce:x}"))
+            }
+            "eth_getCode" => {
+                let code_hex = fx.accounts.get(&addr).map_or_else(
+                    || "0x".to_owned(),
+                    |a| format!("0x{}", hex::encode(&a.code)),
+                );
+                serde_json::json!(code_hex)
+            }
+            "eth_getStorageAt" => {
+                let slot_str = params
+                    .get(1)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("0x0");
+                let slot = parse_u256_str(slot_str).unwrap_or(U256::ZERO);
+                let val = fx
+                    .accounts
+                    .get(&addr)
+                    .and_then(|a| a.storage.get(&slot))
+                    .copied()
+                    .unwrap_or(U256::ZERO);
+                serde_json::json!(format!("0x{val:064x}"))
+            }
+            _ => return None,
+        };
+        Some(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    fn dispatch_mock_batch_item(
+        req: &serde_json::Value,
+        fx: &MockBatchRpcFixture,
+    ) -> serde_json::Value {
+        fx.rpc_calls.fetch_add(1, Ordering::Relaxed);
+        let id = req
+            .get("id")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(1));
+        let method = req
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let params = req
+            .get("params")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(resp) = dispatch_mock_state_method(&id, method, params, fx) {
+            return resp;
+        }
+        let hash = parse_mock_b256(params);
+        match method {
+            "eth_getBlockByHash" => {
+                let res = fx
+                    .blocks
+                    .get(&hash)
+                    .map_or(serde_json::Value::Null, |b| b.block.clone());
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": res })
+            }
+            "eth_getBlockReceipts" => {
+                let res = fx
+                    .blocks
+                    .get(&hash)
+                    .map_or(serde_json::Value::Null, |b| b.receipts.clone());
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": res })
+            }
+            "debug_traceBlockByHash" => {
+                let res = fx
+                    .blocks
+                    .get(&hash)
+                    .map_or(serde_json::Value::Null, |b| b.traces.clone());
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": res })
+            }
+            "eth_getRawTransactionByHash" => match fx.raw_txs.get(&hash) {
+                Some(val) if val.get("error").is_some() => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": val.get("error").cloned().unwrap_or(serde_json::Value::Null)
+                }),
+                Some(val) => {
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": val.clone() })
+                }
+                None => {
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": serde_json::Value::Null })
+                }
+            },
+            other => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unknown method {other}") }
+            }),
+        }
+    }
+
+    async fn spawn_mock_batch_rpc(
+        fx: Arc<MockBatchRpcFixture>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                let fx_conn = Arc::clone(&fx);
+                tokio::spawn(async move {
+                    while let Some(body) = read_mock_http_body(&mut stream).await {
+                        fx_conn.http_requests.fetch_add(1, Ordering::Relaxed);
+                        let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(&body)
+                        else {
+                            return;
+                        };
+                        let (status_line, resp_json) = match req_json {
+                            serde_json::Value::Array(items) => match fx_conn.mode {
+                                MockBatchMode::AcceptReversed => {
+                                    // Intentionally reverse response order to prove ID-based matching!
+                                    let mut responses: Vec<serde_json::Value> = items
+                                        .iter()
+                                        .map(|item| dispatch_mock_batch_item(item, &fx_conn))
+                                        .collect();
+                                    responses.reverse();
+                                    ("200 OK", serde_json::Value::Array(responses))
+                                }
+                                MockBatchMode::RejectHttp400 => (
+                                    "400 Bad Request",
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": null,
+                                        "error": { "code": -32600, "message": "batch requests disabled" }
+                                    }),
+                                ),
+                                MockBatchMode::RejectJsonObject => (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": null,
+                                        "error": { "code": -32600, "message": "batch arrays unsupported" }
+                                    }),
+                                ),
+                            },
+                            single => ("200 OK", dispatch_mock_batch_item(&single, &fx_conn)),
+                        };
+                        let payload = serde_json::to_vec(&resp_json).expect("encode json");
+                        let header = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            payload.len()
+                        );
+                        let mut frame =
+                            Vec::with_capacity(header.len().saturating_add(payload.len()));
+                        frame.extend_from_slice(header.as_bytes());
+                        frame.extend_from_slice(&payload);
+                        if stream.write_all(&frame).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    struct StateBridgeTestFixture {
+        accounts_map: HashMap<Address, MockAccountEntry>,
+        accounts: Vec<Address>,
+        slots: Vec<(Address, U256)>,
+    }
+
+    fn build_state_bridge_test_accounts() -> StateBridgeTestFixture {
+        let mut accounts_map = HashMap::new();
+        let mut accounts = Vec::new();
+        let mut slots = Vec::new();
+
+        // 4 EVM contracts, 2 Stylus WASM (0xEFF000) contracts, 3 EOAs, 1 absent/empty account = 10 accounts + 50 slots.
+        for idx in 0u8..10u8 {
+            let mut raw = [0u8; 20];
+            if let Some(last) = raw.last_mut() {
+                *last = idx.saturating_add(1);
+            }
+            let addr = Address::from(raw);
+            accounts.push(addr);
+
+            if idx == 9 {
+                continue;
+            }
+
+            let code = if idx < 4 {
+                Bytes::from(vec![0x60, idx, 0x60, 0x00, 0xf3])
+            } else if idx < 6 {
+                Bytes::from(vec![0xEF, 0xF0, 0x00, 0x01, idx, 0x61, 0x73, 0x6d])
+            } else {
+                Bytes::new()
+            };
+            let mut storage = BTreeMap::new();
+            if idx < 5 {
+                for s in 0u64..10u64 {
+                    let slot = U256::from(s);
+                    let val = U256::from(
+                        u64::from(idx)
+                            .saturating_mul(1_000)
+                            .saturating_add(s)
+                            .saturating_add(7),
+                    );
+                    storage.insert(slot, val);
+                    slots.push((addr, slot));
+                }
+            }
+            accounts_map.insert(
+                addr,
+                MockAccountEntry {
+                    balance: U256::from(500_000u64.saturating_add(u64::from(idx))),
+                    nonce: u64::from(idx).saturating_add(1),
+                    code,
+                    storage,
+                },
+            );
+        }
+        StateBridgeTestFixture {
+            accounts_map,
+            accounts,
+            slots,
+        }
+    }
+
+    async fn fetch_unbatched_state_reference(
+        rpc: &NitroRpcClient,
+        block_hash: B256,
+        accounts: &[Address],
+        slots: &[(Address, U256)],
+    ) -> (Vec<Option<SimAccountInfo>>, HashMap<B256, Bytes>, Vec<U256>) {
+        let mut expected_accounts = Vec::with_capacity(accounts.len());
+        let mut expected_codes: HashMap<B256, Bytes> = HashMap::new();
+        for &addr in accounts {
+            let bal = rpc.get_balance_pinned(addr, block_hash).await.expect("bal");
+            let nonce = rpc.get_nonce_pinned(addr, block_hash).await.expect("nonce");
+            let code = rpc.get_code_pinned(addr, block_hash).await.expect("code");
+            if bal.is_zero() && nonce == 0 && code.is_empty() {
+                expected_accounts.push(None);
+            } else if code.is_empty() {
+                expected_accounts.push(Some(SimAccountInfo::new(
+                    bal,
+                    nonce,
+                    KECCAK256_EMPTY,
+                    None,
+                )));
+            } else {
+                let hash = keccak256(&code);
+                expected_codes.insert(hash, Bytes::clone(&code));
+                expected_accounts.push(Some(SimAccountInfo::new(bal, nonce, hash, None)));
+            }
+        }
+        let mut expected_slots = Vec::with_capacity(slots.len());
+        for &(addr, slot) in slots {
+            expected_slots.push(
+                rpc.get_storage_at_pinned(addr, slot, block_hash)
+                    .await
+                    .expect("slot"),
+            );
+        }
+        (expected_accounts, expected_codes, expected_slots)
+    }
+
+    fn assert_handle_matches_reference(
+        handle: &NitroStateHandle,
+        accounts: &[Address],
+        slots: &[(Address, U256)],
+        expected_accounts: &[Option<SimAccountInfo>],
+        expected_codes: &HashMap<B256, Bytes>,
+        expected_slots: &[U256],
+    ) {
+        for (&addr, expected) in accounts.iter().zip(expected_accounts) {
+            let actual = handle.basic_account(addr).expect("basic_account");
+            assert_eq!(&actual, expected, "account parity mismatch for {addr:#x}");
+            if let Some(info) = actual
+                && !info.is_empty_code_hash()
+            {
+                let fetched_code = handle.code_by_hash(info.code_hash).expect("code_by_hash");
+                let exp_bytes = expected_codes
+                    .get(&info.code_hash)
+                    .expect("expected bytecode");
+                assert_eq!(fetched_code.original_byte_slice(), exp_bytes.as_ref());
+                assert_eq!(fetched_code.code_hash(), info.code_hash);
+            }
+        }
+        for (&(addr, slot), &expected_val) in slots.iter().zip(expected_slots) {
+            let actual_val = handle.storage_at(addr, slot).expect("storage_at");
+            assert_eq!(actual_val, expected_val, "slot parity mismatch");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_bridge_batched_prefetch_matches_unbatched_byte_for_byte() {
+        let fx = build_state_bridge_test_accounts();
+        let block_hash = B256::repeat_byte(0xab);
+
+        let batch_fx = Arc::new(MockBatchRpcFixture {
+            mode: MockBatchMode::AcceptReversed,
+            http_requests: core::sync::atomic::AtomicUsize::new(0),
+            rpc_calls: core::sync::atomic::AtomicUsize::new(0),
+            accounts: fx.accounts_map.clone(),
+            blocks: HashMap::new(),
+            raw_txs: HashMap::new(),
+        });
+        let (batch_addr, batch_srv) = spawn_mock_batch_rpc(Arc::clone(&batch_fx)).await;
+        let batch_rpc = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{batch_addr}")).expect("cfg"),
+        )
+        .expect("rpc");
+
+        let (expected_accounts, expected_codes, expected_slots) =
+            fetch_unbatched_state_reference(&batch_rpc, block_hash, &fx.accounts, &fx.slots).await;
+
+        // 1. Prefetch 10 accounts + 50 slots via `NitroStateBridgeGuard::prefetch_accounts_and_slots` -> 1 HTTP!
+        batch_fx.http_requests.store(0, Ordering::Relaxed);
+        batch_fx.rpc_calls.store(0, Ordering::Relaxed);
+        let (handle, guard) =
+            NitroRpcStateBridge::spawn(&batch_rpc, 300_000_000, block_hash, 64, Vec::new())
+                .expect("spawn bridge");
+        let accts_c = fx.accounts.clone();
+        let slots_c = fx.slots.clone();
+        let exp_accts_c = expected_accounts.clone();
+        let exp_codes_c = expected_codes.clone();
+        let exp_slots_c = expected_slots.clone();
+        let batch_fx_read = Arc::clone(&batch_fx);
+        tokio::task::spawn_blocking(move || {
+            guard
+                .prefetch_accounts_and_slots(&accts_c, &slots_c)
+                .expect("prefetch batch");
+            assert_eq!(batch_fx_read.http_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(batch_fx_read.rpc_calls.load(Ordering::Relaxed), 80);
+            assert_handle_matches_reference(
+                &handle,
+                &accts_c,
+                &slots_c,
+                &exp_accts_c,
+                &exp_codes_c,
+                &exp_slots_c,
+            );
+            assert_eq!(
+                batch_fx_read.http_requests.load(Ordering::Relaxed),
+                1,
+                "post-prefetch reads must trigger zero additional HTTP requests"
+            );
+            drop(handle);
+            guard.join();
+        })
+        .await
+        .expect("join blocking");
+
+        // 2. Single cold unprefetched `basic_account` uses 1 batched HTTP POST (3 JSON-RPC calls), NOT 3!
+        batch_fx.http_requests.store(0, Ordering::Relaxed);
+        batch_fx.rpc_calls.store(0, Ordering::Relaxed);
+        let (cold_handle, cold_guard) =
+            NitroRpcStateBridge::spawn(&batch_rpc, 300_000_000, block_hash, 32, Vec::new())
+                .expect("spawn cold bridge");
+        let stylus_addr = *fx.accounts.get(4).expect("stylus addr");
+        let stylus_expected = expected_accounts.get(4).cloned().expect("stylus expected");
+        tokio::task::spawn_blocking(move || {
+            let actual = cold_handle
+                .basic_account(stylus_addr)
+                .expect("cold stylus account");
+            assert_eq!(actual, stylus_expected);
+            drop(cold_handle);
+            cold_guard.join();
+        })
+        .await
+        .expect("join cold");
+        assert_eq!(batch_fx.http_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(batch_fx.rpc_calls.load(Ordering::Relaxed), 3);
+
+        // 3. Chunking across > DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE (120 slots -> 2 HTTP batches).
+        let contract0 = *fx.accounts.first().expect("contract 0");
+        let many_slots: Vec<(Address, U256)> =
+            (0u64..120u64).map(|s| (contract0, U256::from(s))).collect();
+        batch_fx.http_requests.store(0, Ordering::Relaxed);
+        let chunked = batch_rpc
+            .prefetch_accounts_and_slots_pinned(block_hash, &[], &many_slots)
+            .await
+            .expect("chunked prefetch");
+        assert_eq!(batch_fx.http_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(chunked.storage.len(), 120);
+
+        batch_srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_bridge_automatically_falls_back_when_rpc_rejects_batch_arrays() {
+        let fx = build_state_bridge_test_accounts();
+        let block_hash = B256::repeat_byte(0xcd);
+        let stylus_addr = *fx.accounts.get(4).expect("stylus addr");
+
+        for reject_mode in [
+            MockBatchMode::RejectHttp400,
+            MockBatchMode::RejectJsonObject,
+        ] {
+            let fb_fx = Arc::new(MockBatchRpcFixture {
+                mode: reject_mode,
+                http_requests: core::sync::atomic::AtomicUsize::new(0),
+                rpc_calls: core::sync::atomic::AtomicUsize::new(0),
+                accounts: fx.accounts_map.clone(),
+                blocks: HashMap::new(),
+                raw_txs: HashMap::new(),
+            });
+            let (fb_addr, fb_srv) = spawn_mock_batch_rpc(Arc::clone(&fb_fx)).await;
+            let fb_rpc = NitroRpcClient::new(
+                NitroRpcConfig::local(&format!("http://{fb_addr}")).expect("cfg"),
+            )
+            .expect("rpc");
+
+            let (expected_accounts, expected_codes, expected_slots) =
+                fetch_unbatched_state_reference(&fb_rpc, block_hash, &fx.accounts, &fx.slots).await;
+            fb_fx.http_requests.store(0, Ordering::Relaxed);
+
+            let prefetched = fb_rpc
+                .prefetch_accounts_and_slots_pinned(block_hash, &fx.accounts, &fx.slots)
+                .await
+                .expect("fallback prefetch must succeed transparently");
+            assert!(
+                fb_fx.http_requests.load(Ordering::Relaxed) >= 81,
+                "fallback must execute 1 rejected batch probe + 80 individual RPC calls"
+            );
+
+            let (fb_handle, fb_guard) = NitroRpcStateBridge::spawn_prefetched(
+                &fb_rpc,
+                300_000_000,
+                block_hash,
+                64,
+                Vec::new(),
+                prefetched,
+            )
+            .expect("spawn prefetched fallback bridge");
+            let accts_fb = fx.accounts.clone();
+            let slots_fb = fx.slots.clone();
+            let exp_accts_fb = expected_accounts.clone();
+            let exp_codes_fb = expected_codes.clone();
+            let exp_slots_fb = expected_slots.clone();
+            tokio::task::spawn_blocking(move || {
+                assert_handle_matches_reference(
+                    &fb_handle,
+                    &accts_fb,
+                    &slots_fb,
+                    &exp_accts_fb,
+                    &exp_codes_fb,
+                    &exp_slots_fb,
+                );
+                drop(fb_handle);
+                fb_guard.join();
+            })
+            .await
+            .expect("join fb");
+
+            // After latching `batch_supported = false`, subsequent single-account reads skip batch probe.
+            fb_fx.http_requests.store(0, Ordering::Relaxed);
+            let single_after = fb_rpc
+                .get_basic_account_pinned(stylus_addr, block_hash)
+                .await
+                .expect("latched fallback account");
+            assert_eq!(
+                single_after,
+                expected_accounts.get(4).cloned().expect("stylus expected")
+            );
+            assert_eq!(fb_fx.http_requests.load(Ordering::Relaxed), 3);
+
+            fb_srv.abort();
+        }
+    }
+
+    struct BlockReconcileTestFixture {
+        bundle: MockBlockBundle,
+        raw_txs: HashMap<B256, serde_json::Value>,
+        expected_order: Vec<(B256, Bytes)>,
+    }
+
+    fn build_100_tx_50_partial_block_fixture(
+        block_num: u64,
+        block_hash: B256,
+    ) -> BlockReconcileTestFixture {
+        let sender = address!("0x1111111111111111111111111111111111111111");
+        let to = address!("0x2222222222222222222222222222222222222222");
+        let mut txs_json = Vec::with_capacity(100);
+        let mut receipts_json = Vec::with_capacity(100);
+        let mut traces_json = Vec::with_capacity(100);
+        let mut raw_txs = HashMap::new();
+        let mut expected_order = Vec::with_capacity(100);
+
+        for idx in 0usize..100usize {
+            let nonce = u64::try_from(idx).expect("idx u64");
+            let (hash, tx_json) = if idx % 2 == 0 {
+                let mut raw_bytes = vec![0x64u8, 0xf8, 0x10];
+                raw_bytes.extend_from_slice(&nonce.to_be_bytes());
+                raw_bytes.extend_from_slice(&block_num.to_be_bytes());
+                let raw = Bytes::from(raw_bytes);
+                let hash = keccak256(&raw);
+                raw_txs.insert(hash, serde_json::json!(format!("0x{}", hex::encode(&raw))));
+                expected_order.push((hash, raw));
+                let json = serde_json::json!({
+                    "hash": format!("{hash:#x}"),
+                    "from": format!("{sender:#x}"),
+                    "to": format!("{to:#x}"),
+                    "type": "0x64",
+                    "transactionIndex": format!("0x{idx:x}"),
+                    "input": "0x"
+                });
+                (hash, json)
+            } else {
+                let r = U256::from(0x1111_0000u64.saturating_add(nonce));
+                let s = U256::from(0x2222_0000u64.saturating_add(nonce));
+                let inner = TxEip1559 {
+                    chain_id: Chain::ArbitrumOne.chain_id().0,
+                    nonce,
+                    gas_limit: 21_000,
+                    max_fee_per_gas: 20_000_000,
+                    max_priority_fee_per_gas: 1_000_000,
+                    to: TxKind::Call(to),
+                    value: U256::from(nonce),
+                    access_list: AccessList::default(),
+                    input: Bytes::new(),
+                };
+                let env =
+                    TxEnvelope::Eip1559(Signed::new_unhashed(inner, Signature::new(r, s, false)));
+                let raw = Bytes::from(env.encoded_2718());
+                let hash = keccak256(&raw);
+                expected_order.push((hash, raw));
+                let json = serde_json::json!({
+                    "hash": format!("{hash:#x}"),
+                    "from": format!("{sender:#x}"),
+                    "to": format!("{to:#x}"),
+                    "type": "0x2",
+                    "transactionIndex": format!("0x{idx:x}"),
+                    "input": "0x",
+                    "nonce": format!("0x{nonce:x}"),
+                    "gas": "0x5208",
+                    "maxFeePerGas": "0x1312d00",
+                    "maxPriorityFeePerGas": "0xf4240",
+                    "value": format!("0x{nonce:x}"),
+                    "chainId": format!("0x{:x}", Chain::ArbitrumOne.chain_id().0),
+                    "yParity": "0x0",
+                    "r": format!("0x{r:x}"),
+                    "s": format!("0x{s:x}")
+                });
+                (hash, json)
+            };
+            txs_json.push(tx_json);
+            receipts_json.push(serde_json::json!({
+                "transactionHash": format!("{hash:#x}"),
+                "transactionIndex": format!("0x{idx:x}"),
+                "blockNumber": format!("0x{block_num:x}"),
+                "blockHash": format!("{block_hash:#x}"),
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "logs": []
+            }));
+            traces_json.push(serde_json::json!({
+                "txHash": format!("{hash:#x}"),
+                "result": { "pre": {}, "post": {} }
+            }));
+        }
+
+        let block_json = serde_json::json!({
+            "number": format!("0x{block_num:x}"),
+            "hash": format!("{block_hash:#x}"),
+            "parentHash": format!("{:#x}", B256::repeat_byte(0x01)),
+            "stateRoot": format!("{:#x}", B256::repeat_byte(0x02)),
+            "timestamp": "0x67000000",
+            "baseFeePerGas": "0x5f5e100",
+            "transactions": txs_json
+        });
+        BlockReconcileTestFixture {
+            bundle: MockBlockBundle {
+                block: block_json,
+                receipts: serde_json::Value::Array(receipts_json),
+                traces: serde_json::Value::Array(traces_json),
+            },
+            raw_txs,
+            expected_order,
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_block_batches_50_partial_raw_txs_in_exact_order_and_falls_back() {
+        let block_num = 300_000_500u64;
+        let block_hash = B256::repeat_byte(0x50);
+        let fx = build_100_tx_50_partial_block_fixture(block_num, block_hash);
+
+        let batch_fx = Arc::new(MockBatchRpcFixture {
+            mode: MockBatchMode::AcceptReversed,
+            http_requests: core::sync::atomic::AtomicUsize::new(0),
+            rpc_calls: core::sync::atomic::AtomicUsize::new(0),
+            accounts: HashMap::new(),
+            blocks: HashMap::from([(block_hash, fx.bundle.clone())]),
+            raw_txs: fx.raw_txs.clone(),
+        });
+        let (batch_addr, batch_srv) = spawn_mock_batch_rpc(Arc::clone(&batch_fx)).await;
+        let batch_rpc = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{batch_addr}")).expect("cfg"),
+        )
+        .expect("rpc");
+        let batched = NitroCanonicalReconciler::new(batch_rpc, 16)
+            .reconcile_block(block_hash)
+            .await
+            .expect("batched reconcile_block must succeed");
+
+        assert_eq!(batch_fx.http_requests.load(Ordering::Relaxed), 4);
+        assert_eq!(batch_fx.rpc_calls.load(Ordering::Relaxed), 53);
+        assert_eq!(batched.frame.transactions.len(), 100);
+        assert_eq!(batched.summary.delayed_or_system_tx_count, 50);
+        for (idx, (committed, (exp_hash, exp_raw))) in batched
+            .frame
+            .transactions
+            .iter()
+            .zip(&fx.expected_order)
+            .enumerate()
+        {
+            assert_eq!(usize::try_from(committed.tx_index).expect("idx"), idx);
+            assert_eq!(&committed.tx_hash, exp_hash);
+            assert_eq!(&committed.raw_eip2718, exp_raw);
+        }
+
+        // Fallback when server rejects JSON-RPC arrays -> exact bit-for-bit identical ReconciledBlock!
+        let fb_fx = Arc::new(MockBatchRpcFixture {
+            mode: MockBatchMode::RejectHttp400,
+            http_requests: core::sync::atomic::AtomicUsize::new(0),
+            rpc_calls: core::sync::atomic::AtomicUsize::new(0),
+            accounts: HashMap::new(),
+            blocks: HashMap::from([(block_hash, fx.bundle)]),
+            raw_txs: fx.raw_txs,
+        });
+        let (fb_addr, fb_srv) = spawn_mock_batch_rpc(Arc::clone(&fb_fx)).await;
+        let fb_rpc =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{fb_addr}")).expect("cfg"))
+                .expect("rpc");
+        let fallback = NitroCanonicalReconciler::new(fb_rpc, 16)
+            .reconcile_block(block_hash)
+            .await
+            .expect("fallback reconcile_block must succeed");
+        assert_eq!(fallback, batched);
+
+        batch_srv.abort();
+        fb_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_block_batched_raw_tx_fails_closed_on_tampered_null_or_rpc_error() {
+        let block_num = 300_000_501u64;
+        let block_hash = B256::repeat_byte(0x51);
+        let fx = build_100_tx_50_partial_block_fixture(block_num, block_hash);
+        let target_hash = fx.expected_order.get(40).expect("partial tx 40").0;
+
+        let error_cases = [
+            serde_json::json!("0x64deadbeef"), // hash mismatch
+            serde_json::Value::Null,           // missing/null raw tx
+            serde_json::json!({ "error": { "code": -32000, "message": "raw tx unavailable" } }),
+        ];
+        for bad_val in error_cases {
+            let mut bad_raw_txs = fx.raw_txs.clone();
+            bad_raw_txs.insert(target_hash, bad_val);
+            let bad_fx = Arc::new(MockBatchRpcFixture {
+                mode: MockBatchMode::AcceptReversed,
+                http_requests: core::sync::atomic::AtomicUsize::new(0),
+                rpc_calls: core::sync::atomic::AtomicUsize::new(0),
+                accounts: HashMap::new(),
+                blocks: HashMap::from([(block_hash, fx.bundle.clone())]),
+                raw_txs: bad_raw_txs,
+            });
+            let (bad_addr, bad_srv) = spawn_mock_batch_rpc(Arc::clone(&bad_fx)).await;
+            let bad_rpc = NitroRpcClient::new(
+                NitroRpcConfig::local(&format!("http://{bad_addr}")).expect("cfg"),
+            )
+            .expect("rpc");
+            let err = NitroCanonicalReconciler::new(bad_rpc, 16)
+                .reconcile_block(block_hash)
+                .await
+                .expect_err("corrupted/missing/errored raw tx in batch must fail closed");
+            assert_eq!(err.diag_code(), DiagCode::E9007);
+            bad_srv.abort();
+        }
     }
 }

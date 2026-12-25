@@ -1086,10 +1086,10 @@
       ],
       "name": "hpm-nitro-adapter",
       "public_api_counts": {
-        "consts": 31,
+        "consts": 32,
         "enums": 11,
         "functions": 32,
-        "structs": 36,
+        "structs": 37,
         "traits": 0,
         "type_aliases": 0
       },
