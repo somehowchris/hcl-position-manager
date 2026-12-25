@@ -49,6 +49,7 @@ pub(crate) fn copy_abi_shape(
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
 use hpm_domain::{
@@ -112,7 +113,7 @@ pub struct ProviderLibrary {
     specs: ResourceSpecs,
     module_hashes: Vec<(String, B256)>,
     digest: B256,
-    providers_by_source: BTreeMap<String, CompiledProvider>,
+    providers_by_source: BTreeMap<String, Arc<CompiledProvider>>,
     alias_to_source: BTreeMap<String, String>,
     venues_by_chain: BTreeMap<Chain, Vec<VenueSpec>>,
 }
@@ -126,7 +127,18 @@ impl ProviderLibrary {
     /// the resulting library digest is completely invariant to input module declaration order.
     #[must_use]
     pub fn from_modules(modules: Vec<(String, CompiledProvider)>) -> Self {
-        let mut providers_by_source: BTreeMap<String, CompiledProvider> = BTreeMap::new();
+        let shared = modules
+            .into_iter()
+            .map(|(alias, provider)| (alias, Arc::new(provider)))
+            .collect();
+        Self::from_shared_modules(shared)
+    }
+
+    /// Builds a canonical `ProviderLibrary` from `(alias, Arc<CompiledProvider>)` pairs without
+    /// deep-cloning compiled provider recipes.
+    #[must_use]
+    pub fn from_shared_modules(modules: Vec<(String, Arc<CompiledProvider>)>) -> Self {
+        let mut providers_by_source: BTreeMap<String, Arc<CompiledProvider>> = BTreeMap::new();
         let mut alias_to_source: BTreeMap<String, String> = BTreeMap::new();
 
         for (alias, provider) in modules {
@@ -220,13 +232,15 @@ impl ProviderLibrary {
     #[must_use]
     pub fn provider_for_alias(&self, alias: &str) -> Option<&CompiledProvider> {
         let source = self.alias_to_source.get(alias)?;
-        self.providers_by_source.get(source.as_str())
+        self.providers_by_source
+            .get(source.as_str())
+            .map(Arc::as_ref)
     }
 
     /// Looks up a compiled provider by canonical module `source` path.
     #[must_use]
     pub fn provider_for_source(&self, source: &str) -> Option<&CompiledProvider> {
-        self.providers_by_source.get(source)
+        self.providers_by_source.get(source).map(Arc::as_ref)
     }
 
     /// Returns compiled swap venues for `chain`.
@@ -250,7 +264,7 @@ impl ProviderLibrary {
                 .find(|((c, n), _)| *c == chain && n.as_str() == venue_name)
                 .map(|(_, v)| v)
             {
-                return Some((v, provider));
+                return Some((v, Arc::as_ref(provider)));
             }
         }
         None
@@ -262,7 +276,7 @@ impl ProviderLibrary {
         for provider in self.providers_by_source.values() {
             for ((c, _), v) in &provider.venues {
                 if *c == chain {
-                    out.push((v, provider));
+                    out.push((v, Arc::as_ref(provider)));
                 }
             }
         }
@@ -348,11 +362,27 @@ pub fn compile_provider(
     registry: &ContractRegistry,
 ) -> Result<CompiledProvider, DiagnosticEnvelope> {
     let parsed = parse_source(source);
-    let mut diagnostics = parsed.diagnostics;
-    let arena = &parsed.arena;
+    let sha256 = B256::from(<[u8; 32]>::from(Sha256::digest(source.text().as_bytes())));
+    compile_provider_from_parsed(
+        source.path(),
+        sha256,
+        &parsed.arena,
+        parsed.diagnostics,
+        registry,
+    )
+}
+
+/// Compiles a pre-parsed provider AST using its already-verified `sha256` digest (skipping
+/// duplicate SHA-256 hashing and CST re-parsing).
+pub(crate) fn compile_provider_from_parsed(
+    source_path: &str,
+    sha256: B256,
+    arena: &AstArena,
+    mut diagnostics: DiagnosticEnvelope,
+    registry: &ContractRegistry,
+) -> Result<CompiledProvider, DiagnosticEnvelope> {
     check_block_tree(arena, FileKind::Provider, &mut diagnostics);
     let namespaces = namespaces::compile(arena, registry, &mut diagnostics);
-    let sha256 = B256::from(<[u8; 32]>::from(Sha256::digest(source.text().as_bytes())));
 
     let mut protocol: Option<ProtocolMetadata> = None;
     let mut resources = BTreeMap::new();
@@ -375,7 +405,7 @@ pub fn compile_provider(
                 Err(diag) => diagnostics.push(diag),
             },
             BlockKind::Resource => {
-                match resource::compile_full(arena, block, source.path(), sha256, &namespaces) {
+                match resource::compile_full(arena, block, source_path, sha256, &namespaces) {
                     Ok(compiled) => {
                         match resources.entry(String::from(
                             compiled.header.spec.type_ref.resource.as_str(),
@@ -436,7 +466,7 @@ pub fn compile_provider(
     }
 
     Ok(CompiledProvider {
-        source: String::from(source.path()),
+        source: String::from(source_path),
         sha256,
         protocol,
         namespaces,

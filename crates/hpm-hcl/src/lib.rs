@@ -18,6 +18,7 @@ pub mod contracts;
 pub mod eval;
 pub mod import;
 pub mod intel;
+pub mod module_cache;
 pub mod observe;
 pub mod parser;
 pub mod provider;
@@ -57,15 +58,21 @@ pub use eval::{
     u256_isqrt,
 };
 pub use import::{ImportVerdict, evaluate_import};
+pub use module_cache::CompiledModuleCache;
 pub use observe::{ObservationParts, ObservationSession, ObserveError};
 pub use parser::{ParseOutput, parse_source, source_file_from_bytes};
 pub use provider::{CompiledVenue, VenueFacts};
-pub use render::{RenderTheme, diagnostic_to_miette_report, render_diagnostic, render_envelope};
+#[cfg(feature = "fancy-diagnostics")]
+pub use render::diagnostic_to_miette_report;
+pub use render::{RenderTheme, render_diagnostic, render_envelope};
 pub use resolve::{ResolveError, TransitionResolver};
 pub use schema::{BLOCK_SCHEMAS, BlockSchemaSpec};
 pub use schema::{FileKind, check_block_tree};
 pub use template::extract_module_import_sources;
-pub use v2::{CompileOutcomeAny, CompiledFile, CompiledStrategy, compile_any, compile_any_parsed};
+pub use v2::{
+    CompileOutcomeAny, CompiledFile, CompiledStrategy, compile_any, compile_any_parsed,
+    compile_any_parsed_with_cache,
+};
 
 /// Computes the 32-byte BLAKE3 digest of `bytes` (e.g., for document/binding cache keys).
 #[must_use]

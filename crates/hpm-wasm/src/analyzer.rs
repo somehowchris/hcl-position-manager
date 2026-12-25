@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, Availability, Chain, DependencyKind,
     ExecutionTarget, FileId, FlowNodeKind, NodeStateDto, SCHEMA_VERSION, SourceFile, SourceSpan,
@@ -20,15 +20,14 @@ use hpm_hcl::intel::{
     HclHoverResponse, IntelDiagnosticDto, LiveGraphBoundaryDto, LiveGraphBundleDto, LiveGraphDto,
     LiveGraphEdgeDto, LiveGraphNodeDto, LiveGraphSummaryDto, ProtocolCatalogIndex, SpanDto,
     Utf16LineIndex, Utf16Mapper, build_diagnostics, complete_at_cursor,
-    complete_at_cursor_with_arena, complete_at_cursor_with_mapper, definition_at_cursor,
-    definition_at_cursor_with_mapper, definition_at_cursor_with_symbols, diagnostics_for_span,
-    extract_ast_fallback_graph_from_arena, format_scaled_u256, hover_at_cursor,
-    hover_at_cursor_with_arena, hover_at_cursor_with_mapper, parse_best_effort,
+    complete_at_cursor_with_arena, cursor_recovery_patch_key, definition_at_cursor,
+    definition_at_cursor_with_symbols, diagnostics_for_span, extract_ast_fallback_graph_from_arena,
+    format_scaled_u256, hover_at_cursor, hover_at_cursor_with_arena, recover_parsed_arena,
 };
 use hpm_hcl::{
-    AstArena, BlockKind, CompileMode, CompileOptions, CompiledFile, CompiledProgram,
-    CompiledStrategy, ExprKind, ModuleResolutionPolicy, blake3_hash_bytes, blake3_hash_str_map,
-    compile_any_parsed, parse_source,
+    AstArena, BlockKind, CompileMode, CompileOptions, CompiledCallArgValue, CompiledFile,
+    CompiledModuleCache, CompiledProgram, CompiledStrategy, ExprKind, ModuleResolutionPolicy,
+    blake3_hash_bytes, blake3_hash_str_map, compile_any_parsed_with_cache, parse_source,
 };
 use hpm_registry::ContractRegistry;
 use serde::{Deserialize, Serialize};
@@ -135,6 +134,10 @@ pub struct LoadedCatalog {
     pub modules: Arc<BTreeMap<String, String>>,
     /// Pre-parsed protocol module & template index.
     pub index: ProtocolCatalogIndex,
+    /// Content-addressed cache of pre-parsed V1 module ASTs and lazily compiled V2 providers.
+    pub module_cache: Arc<CompiledModuleCache>,
+    /// Precomputed BLAKE3 fingerprint of `registry` paired with `module_cache`.
+    pub registry_digest: [u8; 32],
 }
 
 impl LoadedCatalog {
@@ -148,11 +151,17 @@ impl LoadedCatalog {
             .map_err(|err| format!("invalid catalog bundle JSON: {err}"))?;
         let registry = ContractRegistry::from_in_memory(&bundle.manifest_json, &bundle.abis)
             .map_err(|err| format!("contract registry verification failed: {err}"))?;
-        let index = ProtocolCatalogIndex::build(&bundle.modules);
+        let (index, module_cache) =
+            ProtocolCatalogIndex::build_with_module_cache(&bundle.modules, Some(&registry));
+        let registry_digest = module_cache
+            .registry_digest()
+            .unwrap_or_else(|| CompiledModuleCache::registry_fingerprint(&registry));
         Ok(Self {
             registry,
             modules: Arc::new(bundle.modules),
             index,
+            module_cache: Arc::new(module_cache),
+            registry_digest,
         })
     }
 
@@ -172,6 +181,16 @@ impl LoadedCatalog {
 /// Hard cap on HCL source byte length accepted by the browser WASM analyzer (2 MiB).
 const MAX_WASM_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Cached best-effort recovered AST and lazy symbol table for syntax-error buffers so
+/// `complete`, `hover`, and `definition` reuse the recovery computed during `analyze` with zero
+/// redundant `hcl-edit` re-parses.
+#[derive(Debug)]
+struct CachedRecoveredView {
+    patch_key: Option<(usize, usize)>,
+    arena: Option<AstArena>,
+    syms: Option<DocumentSymbols>,
+}
+
 /// Single-slot parsed document cache shared across `analyze`, `complete`, `hover`, and
 /// `definition` calls on the same editor buffer (zero clones on cursor queries).
 #[derive(Debug)]
@@ -184,6 +203,7 @@ pub(crate) struct CachedDoc {
     arena: AstArena,
     line_index: Utf16LineIndex,
     syms: Option<DocumentSymbols>,
+    recovered: Option<CachedRecoveredView>,
     last_response: Option<HclAnalyzeResponse>,
 }
 
@@ -202,6 +222,58 @@ impl CachedDoc {
         self.matches_source(source_hash, source_len)
             && self.input_bindings_hash == input_bindings_hash
             && self.path.as_deref() == path
+    }
+
+    /// Returns `(arena, syms, line_index)` for cursor queries at `cursor_utf16`, reusing the
+    /// cached strict or recovered AST with zero redundant parses even on syntax-error edits.
+    fn ensure_cursor_view(
+        &mut self,
+        source: &str,
+        cursor_utf16: usize,
+    ) -> (&AstArena, &DocumentSymbols, &Utf16LineIndex) {
+        if !self.has_syntax_errors {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            return (&self.arena, syms, &self.line_index);
+        }
+
+        let cursor_byte = {
+            let mapper = Utf16Mapper::from_index(source, &self.line_index);
+            mapper.utf16_to_byte(cursor_utf16)
+        };
+        let patch_key = cursor_recovery_patch_key(source, cursor_byte);
+
+        // Reuse the cached recovered view whenever its patch key matches, OR when the cursor is
+        // on a complete line (`patch_key.is_none()`, e.g. hovering an earlier declaration while
+        // another line is mid-typing) since blanking a different incomplete line leaves all
+        // complete lines intact.
+        let needs_rebuild = self
+            .recovered
+            .as_ref()
+            .is_none_or(|rec| patch_key.is_some() && rec.patch_key != patch_key);
+
+        if needs_rebuild {
+            let recovered_arena = recover_parsed_arena(source, Some(cursor_byte), &self.arena);
+            self.recovered = Some(CachedRecoveredView {
+                patch_key,
+                arena: recovered_arena,
+                syms: None,
+            });
+        }
+
+        if let Some(rec) = self.recovered.as_mut() {
+            let arena_ref = rec.arena.as_ref().unwrap_or(&self.arena);
+            let syms = rec
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(arena_ref));
+            (arena_ref, syms, &self.line_index)
+        } else {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            (&self.arena, syms, &self.line_index)
+        }
     }
 
     /// Updates cursor-only fields (`version`, `active_node_id`) on the cached response in place
@@ -251,6 +323,46 @@ pub fn analyze_hcl(catalog: Option<&LoadedCatalog>, req: &HclAnalyzeRequest) -> 
     analyze_hcl_internal(catalog, req, RetainCache::Skip).0
 }
 
+fn build_syntax_error_fallback(
+    req: &HclAnalyzeRequest,
+    retain: RetainCache,
+    root_arena: &AstArena,
+    mapper: &Utf16Mapper<'_>,
+    diagnostics: &[IntelDiagnosticDto],
+    schema_generation: &mut SchemaGenerationDto,
+) -> (LiveGraphDto, Option<CachedRecoveredView>) {
+    let source = req.source.as_str();
+    let cursor_byte = req.cursor_utf16.map(|c| mapper.utf16_to_byte(c));
+    let patch_key = cursor_byte.and_then(|cb| cursor_recovery_patch_key(source, cb));
+    let recovered_arena = recover_parsed_arena(source, cursor_byte, root_arena);
+    let display_arena = recovered_arena.as_ref().unwrap_or(root_arena);
+    *schema_generation = detect_schema_generation(display_arena);
+    let graph = extract_ast_fallback_graph_from_arena(display_arena, mapper, diagnostics);
+    let cached_view = (retain == RetainCache::Populate).then_some(CachedRecoveredView {
+        patch_key,
+        arena: recovered_arena,
+        syms: None,
+    });
+    (graph, cached_view)
+}
+
+fn build_compile_options(
+    catalog: Option<&LoadedCatalog>,
+    raw_bindings: &BTreeMap<String, String>,
+) -> CompileOptions {
+    let mut input_bindings = BTreeMap::new();
+    for (k, v) in raw_bindings {
+        input_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
+    }
+    CompileOptions {
+        mode: CompileMode::Check,
+        module_resolution: ModuleResolutionPolicy::RegistryOnly,
+        input_bindings,
+        shared_virtual_modules: catalog.map(|c| Arc::clone(&c.modules)),
+        ..CompileOptions::default()
+    }
+}
+
 /// Single-parse analysis pipeline that optionally returns a [`CachedDoc`] so subsequent cursor
 /// requests (`analyze` cursor move, `complete`, `hover`, `definition`) reuse `AstArena`,
 /// `Utf16LineIndex`, and compiled graph without re-parsing or cloning.
@@ -275,21 +387,17 @@ pub(crate) fn analyze_hcl_internal(
     let line_index = Utf16LineIndex::new(req.source.as_str());
     let mapper = Utf16Mapper::from_index(req.source.as_str(), &line_index);
 
-    let mut input_bindings = BTreeMap::new();
-    for (k, v) in &req.input_bindings {
-        input_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-    let options = CompileOptions {
-        mode: CompileMode::Check,
-        module_resolution: ModuleResolutionPolicy::RegistryOnly,
-        input_bindings,
-        shared_virtual_modules: catalog.map(|c| Arc::clone(&c.modules)),
-        ..CompileOptions::default()
-    };
+    let options = build_compile_options(catalog, &req.input_bindings);
 
     let registry = catalog.map(|c| &c.registry);
     let cat_index = catalog.map(|c| &c.index);
-    let (outcome, root_arena) = compile_any_parsed(parsed, registry, &options);
+    let (outcome, root_arena) = compile_any_parsed_with_cache(
+        parsed,
+        registry,
+        &options,
+        catalog.map(|c| c.module_cache.as_ref()),
+        catalog.map(|c| c.registry_digest),
+    );
     let diagnostics = build_diagnostics(
         req.source.as_str(),
         &mapper,
@@ -302,6 +410,7 @@ pub(crate) fn analyze_hcl_internal(
         .iter()
         .any(|d| d.severity == hpm_hcl::intel::DiagnosticSeverityDto::Error);
 
+    let mut cached_recovered: Option<CachedRecoveredView> = None;
     let (program_id, graph) = match outcome.file {
         Some(CompiledFile::V1(program)) => (
             Some(format!("{}", program.program_id)),
@@ -312,17 +421,23 @@ pub(crate) fn analyze_hcl_internal(
             build_solved_v2_graph(&strategy, &root_arena, &mapper, &diagnostics),
         ),
         None => {
-            let fallback_graph = if has_syntax_errors {
-                // On syntax errors (e.g. unclosed braces while typing `position "pending" {`),
-                // keep strict compilation diagnostics intact while running best-effort brace
-                // recovery for the live display graph.
-                let recovered = parse_best_effort(req.source.as_str(), None);
-                schema_generation = detect_schema_generation(&recovered);
-                extract_ast_fallback_graph_from_arena(&recovered, &mapper, &diagnostics)
+            if has_syntax_errors {
+                let (fallback_graph, view) = build_syntax_error_fallback(
+                    req,
+                    retain,
+                    &root_arena,
+                    &mapper,
+                    &diagnostics,
+                    &mut schema_generation,
+                );
+                cached_recovered = view;
+                (None, fallback_graph)
             } else {
-                extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics)
-            };
-            (None, fallback_graph)
+                (
+                    None,
+                    extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics),
+                )
+            }
         }
     };
 
@@ -341,6 +456,7 @@ pub(crate) fn analyze_hcl_internal(
             arena: root_arena,
             line_index,
             syms: None,
+            recovered: cached_recovered,
             last_response: None,
         }),
     };
@@ -397,25 +513,15 @@ pub(crate) fn complete_hcl_with_cache(
     if let Some(doc) = cache {
         let source_hash = blake3_hash_bytes(req.source.as_bytes());
         if doc.matches_source(source_hash, req.source.len()) {
-            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return complete_at_cursor_with_arena(
-                    req.source.as_str(),
-                    req.cursor_utf16,
-                    &mapper,
-                    &doc.arena,
-                    syms,
-                    cat_index,
-                    registry,
-                );
-            }
-            return complete_at_cursor_with_mapper(
+            let (arena, syms, line_index) =
+                doc.ensure_cursor_view(req.source.as_str(), req.cursor_utf16);
+            let mapper = Utf16Mapper::from_index(req.source.as_str(), line_index);
+            return complete_at_cursor_with_arena(
                 req.source.as_str(),
                 req.cursor_utf16,
                 &mapper,
+                arena,
+                syms,
                 cat_index,
                 registry,
             );
@@ -452,25 +558,15 @@ pub(crate) fn hover_hcl_with_cache(
     if let Some(doc) = cache {
         let source_hash = blake3_hash_bytes(req.source.as_bytes());
         if doc.matches_source(source_hash, req.source.len()) {
-            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return hover_at_cursor_with_arena(
-                    req.source.as_str(),
-                    req.cursor_utf16,
-                    &mapper,
-                    &doc.arena,
-                    syms,
-                    cat_index,
-                    registry,
-                );
-            }
-            return hover_at_cursor_with_mapper(
+            let (arena, syms, line_index) =
+                doc.ensure_cursor_view(req.source.as_str(), req.cursor_utf16);
+            let mapper = Utf16Mapper::from_index(req.source.as_str(), line_index);
+            return hover_at_cursor_with_arena(
                 req.source.as_str(),
                 req.cursor_utf16,
                 &mapper,
+                arena,
+                syms,
                 cat_index,
                 registry,
             );
@@ -508,23 +604,14 @@ pub(crate) fn definition_hcl_with_cache(
     if let Some(doc) = cache {
         let source_hash = blake3_hash_bytes(req.source.as_bytes());
         if doc.matches_source(source_hash, req.source.len()) {
-            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return definition_at_cursor_with_symbols(
-                    req.source.as_str(),
-                    req.cursor_utf16,
-                    &mapper,
-                    syms,
-                    cat_index,
-                );
-            }
-            return definition_at_cursor_with_mapper(
+            let (_arena, syms, line_index) =
+                doc.ensure_cursor_view(req.source.as_str(), req.cursor_utf16);
+            let mapper = Utf16Mapper::from_index(req.source.as_str(), line_index);
+            return definition_at_cursor_with_symbols(
                 req.source.as_str(),
                 req.cursor_utf16,
                 &mapper,
+                syms,
                 cat_index,
             );
         }
@@ -730,7 +817,29 @@ fn append_solved_dag_elements(
     boundaries_out: &mut Vec<LiveGraphBoundaryDto>,
 ) {
     let mut kept_dag_indices: BTreeSet<u32> = BTreeSet::new();
-    let position_call_index = PositionCallIndex::from_positions(&program.positions);
+    let position_call_index = PositionCallIndex::from_positions(&program.positions, use_spans);
+
+    // Map DAG node index -> position_id and incoming DAG predecessor position_ids using flat
+    // sorted Vecs (`O((V + E) log V)`, zero extra BTreeMap monomorphization in wasm32).
+    let mut node_pos_by_idx: Vec<(u32, &str)> = Vec::new();
+    for flow_node in &plan.response.dag.nodes {
+        if let Some(pos_id) = &flow_node.position_id {
+            node_pos_by_idx.push((flow_node.idx.0, pos_id.as_str()));
+        }
+    }
+    node_pos_by_idx.sort_unstable_by_key(|&(idx, _)| idx);
+
+    let mut pred_positions_by_node: Vec<(u32, &str)> = Vec::new();
+    if !node_pos_by_idx.is_empty() {
+        for flow_edge in &plan.response.dag.edges {
+            if let Ok(found) = node_pos_by_idx.binary_search_by_key(&flow_edge.from.0, |&(i, _)| i)
+                && let Some(&(_, src_pos)) = node_pos_by_idx.get(found)
+            {
+                pred_positions_by_node.push((flow_edge.to.0, src_pos));
+            }
+        }
+        pred_positions_by_node.sort_unstable_by_key(|&(to_idx, _)| to_idx);
+    }
 
     for flow_node in &plan.response.dag.nodes {
         if flow_node.kind == FlowNodeKind::CompilePure {
@@ -823,9 +932,18 @@ fn append_solved_dag_elements(
             });
             *edge_seq = edge_seq.saturating_add(1);
         } else if let Some(cc) = contract_call {
+            let pred_start =
+                pred_positions_by_node.partition_point(|&(to_idx, _)| to_idx < flow_node.idx.0);
+            let pred_end =
+                pred_positions_by_node.partition_point(|&(to_idx, _)| to_idx <= flow_node.idx.0);
+            let pred_slice = pred_positions_by_node
+                .get(pred_start..pred_end)
+                .unwrap_or(&[]);
             link_contract_call_to_positions(
                 cc,
                 dag_node_id.as_str(),
+                use_spans,
+                pred_slice,
                 &position_call_index,
                 asset_names,
                 edges,
@@ -1073,43 +1191,121 @@ fn ensure_async_boundary_edges(
     }
 }
 
+/// Maximum number of explicit receipt-position edges emitted for a single `contract_call` node,
+/// preventing Cartesian `P × C` edge explosion when many positions share one ERC-20 receipt asset.
+const MAX_CONTRACT_CALL_POSITION_EDGES: usize = 4;
+
 struct PositionCallIndex<'a> {
     native_funding_root_by_chain: BTreeMap<Chain, &'a hpm_hcl::CompiledPosition>,
-    erc20_receipt_positions: BTreeMap<(Chain, Address), Vec<&'a hpm_hcl::CompiledPosition>>,
+    erc20_by_asset: BTreeMap<(Chain, Address), Vec<&'a hpm_hcl::CompiledPosition>>,
+    erc20_by_pool_addr: Vec<((Chain, Address, Address), &'a hpm_hcl::CompiledPosition)>,
+    erc20_by_pool_id: Vec<((Chain, Address, B256), &'a hpm_hcl::CompiledPosition)>,
+    erc20_by_use_name: Vec<((Chain, Address, &'a str), &'a hpm_hcl::CompiledPosition)>,
+    erc20_by_pos_id: Vec<((Chain, Address, &'a str), &'a hpm_hcl::CompiledPosition)>,
 }
 
 impl<'a> PositionCallIndex<'a> {
-    fn from_positions(positions: &'a [hpm_hcl::CompiledPosition]) -> Self {
+    fn from_positions(
+        positions: &'a [hpm_hcl::CompiledPosition],
+        use_spans: &[(&'a str, SourceSpan)],
+    ) -> Self {
         let mut native_funding_root_by_chain: BTreeMap<Chain, &'a hpm_hcl::CompiledPosition> =
             BTreeMap::new();
-        let mut erc20_receipt_positions: BTreeMap<
-            (Chain, Address),
-            Vec<&'a hpm_hcl::CompiledPosition>,
-        > = BTreeMap::new();
+        let mut erc20_by_asset: BTreeMap<(Chain, Address), Vec<&'a hpm_hcl::CompiledPosition>> =
+            BTreeMap::new();
+        let mut erc20_by_pool_addr = Vec::new();
+        let mut erc20_by_pool_id = Vec::new();
+        let mut erc20_by_use_name = Vec::new();
+        let mut erc20_by_pos_id = Vec::with_capacity(positions.len());
+
         for pos in positions {
             match pos.receipt_asset.kind {
                 AssetKind::Native if pos.parent.is_none() => {
                     native_funding_root_by_chain.entry(pos.chain).or_insert(pos);
                 }
                 AssetKind::Erc20(addr) => {
-                    erc20_receipt_positions
+                    erc20_by_asset
                         .entry((pos.chain, addr))
                         .or_default()
                         .push(pos);
+                    erc20_by_pos_id.push(((pos.chain, addr, pos.id.as_str()), pos));
+                    if let Some(pool_addr) = pos.pool_address {
+                        erc20_by_pool_addr.push(((pos.chain, addr, pool_addr), pos));
+                    }
+                    if let Some(pool_id) = pos.pool_id {
+                        erc20_by_pool_id.push(((pos.chain, addr, pool_id), pos));
+                    }
+                    if let Some(use_name) = matching_use_name(pos.id.as_str(), use_spans) {
+                        erc20_by_use_name.push(((pos.chain, addr, use_name), pos));
+                    }
                 }
                 AssetKind::Native => {}
             }
         }
+        erc20_by_pool_addr.sort_unstable_by_key(|&(k, _)| k);
+        erc20_by_pool_id.sort_unstable_by_key(|&(k, _)| k);
+        erc20_by_use_name.sort_unstable_by_key(|&(k, _)| k);
+        erc20_by_pos_id.sort_unstable_by_key(|&(k, _)| k);
         Self {
             native_funding_root_by_chain,
-            erc20_receipt_positions,
+            erc20_by_asset,
+            erc20_by_pool_addr,
+            erc20_by_pool_id,
+            erc20_by_use_name,
+            erc20_by_pos_id,
+        }
+    }
+
+    fn collect_matching_key<K: Ord>(
+        table: &[(K, &'a hpm_hcl::CompiledPosition)],
+        key: &K,
+        out: &mut Vec<&'a hpm_hcl::CompiledPosition>,
+    ) {
+        let start = table.partition_point(|(k, _)| k < key);
+        for (k, pos) in table.get(start..).unwrap_or(&[]) {
+            if k != key {
+                break;
+            }
+            push_unique_position(out, pos);
         }
     }
 }
 
+fn matching_use_name<'a>(label_hint: &str, use_spans: &[(&'a str, SourceSpan)]) -> Option<&'a str> {
+    for &(use_name, _) in use_spans {
+        let matches = label_hint == use_name
+            || label_hint
+                .strip_prefix(use_name)
+                .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('.'))
+            || contains_delimited_use_prefix(label_hint, use_name);
+        if matches {
+            return Some(use_name);
+        }
+    }
+    None
+}
+
+fn push_unique_position<'a>(
+    out: &mut Vec<&'a hpm_hcl::CompiledPosition>,
+    pos: &'a hpm_hcl::CompiledPosition,
+) {
+    if out.len() >= MAX_CONTRACT_CALL_POSITION_EDGES {
+        return;
+    }
+    if !out.iter().any(|existing| existing.id == pos.id) {
+        out.push(pos);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "links a contract call to funding root and bounded referenced positions without Cartesian fan-out"
+)]
 fn link_contract_call_to_positions(
     cc: &hpm_hcl::CompiledContractCall,
     dag_node_id: &str,
+    use_spans: &[(&str, SourceSpan)],
+    pred_positions: &[(u32, &str)],
     pos_index: &PositionCallIndex<'_>,
     asset_names: &BTreeMap<AssetId, String>,
     edges: &mut Vec<LiveGraphEdgeDto>,
@@ -1133,25 +1329,90 @@ fn link_contract_call_to_positions(
         *edge_seq = edge_seq.saturating_add(1);
     }
 
-    // If the called contract address is the ERC-20 receipt asset of a declared position on the
-    // same chain (e.g. `weth_base::deposit()` -> `weth_pos_inner_wrapped`), connect `dag -> pos`.
-    if let Some(positions) = pos_index
-        .erc20_receipt_positions
-        .get(&(cc.chain, cc.target))
-    {
-        for &pos in positions {
-            let asset_str = format_asset_id(pos.receipt_asset, asset_names);
-            edges.push(LiveGraphEdgeDto {
-                id: format!("e:{}", *edge_seq),
-                from: String::from(dag_node_id),
-                to: format!("pos:{}", pos.id.as_str()),
-                kind: GraphEdgeKindDto::AssetFlow,
-                label: Some(String::from(asset_str.as_str())),
-                asset: Some(asset_str),
-                amount_display: None,
-            });
-            *edge_seq = edge_seq.saturating_add(1);
+    // If the called contract address is the ERC-20 receipt asset of declared position(s) on the
+    // same chain (e.g. `weth_base::deposit()` -> `weth_pos_inner_wrapped`), link only the
+    // position(s) explicitly referenced by this call (use instance, pool address/id arg, or DAG
+    // dependency), falling back to a single deterministic representative edge rather than a
+    // Cartesian `P × C` all-pairs fan-out.
+    let Some(candidates) = pos_index.erc20_by_asset.get(&(cc.chain, cc.target)) else {
+        return;
+    };
+
+    let mut matched: Vec<&hpm_hcl::CompiledPosition> =
+        Vec::with_capacity(MAX_CONTRACT_CALL_POSITION_EDGES);
+
+    if candidates.len() == 1 {
+        if let Some(&only) = candidates.first() {
+            matched.push(only);
         }
+    } else {
+        let clean_label = cc.label.strip_prefix("call.").unwrap_or(cc.label.as_str());
+
+        // 1. Direct position ID match or same `use "<name>"` template instance.
+        PositionCallIndex::collect_matching_key(
+            &pos_index.erc20_by_pos_id,
+            &(cc.chain, cc.target, clean_label),
+            &mut matched,
+        );
+        if let Some(use_name) = matching_use_name(clean_label, use_spans) {
+            PositionCallIndex::collect_matching_key(
+                &pos_index.erc20_by_use_name,
+                &(cc.chain, cc.target, use_name),
+                &mut matched,
+            );
+        }
+
+        // 2. Explicit ABI argument bindings (`pool_address` or `pool_id`).
+        for arg in &cc.args {
+            match &arg.value {
+                CompiledCallArgValue::Address(addr) => {
+                    PositionCallIndex::collect_matching_key(
+                        &pos_index.erc20_by_pool_addr,
+                        &(cc.chain, cc.target, *addr),
+                        &mut matched,
+                    );
+                }
+                CompiledCallArgValue::Bytes32(pool_id) => {
+                    PositionCallIndex::collect_matching_key(
+                        &pos_index.erc20_by_pool_id,
+                        &(cc.chain, cc.target, *pool_id),
+                        &mut matched,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Explicit upstream DAG dependencies referencing a position.
+        for &(_, pred_pos_id) in pred_positions {
+            PositionCallIndex::collect_matching_key(
+                &pos_index.erc20_by_pos_id,
+                &(cc.chain, cc.target, pred_pos_id),
+                &mut matched,
+            );
+        }
+
+        // 4. Deterministic bounded fallback when unreferenced (single representative position,
+        // avoiding Cartesian `P × C` explosion).
+        if matched.is_empty()
+            && let Some(&first) = candidates.first()
+        {
+            matched.push(first);
+        }
+    }
+
+    for pos in matched {
+        let asset_str = format_asset_id(pos.receipt_asset, asset_names);
+        edges.push(LiveGraphEdgeDto {
+            id: format!("e:{}", *edge_seq),
+            from: String::from(dag_node_id),
+            to: format!("pos:{}", pos.id.as_str()),
+            kind: GraphEdgeKindDto::AssetFlow,
+            label: Some(String::from(asset_str.as_str())),
+            asset: Some(asset_str),
+            amount_display: None,
+        });
+        *edge_seq = edge_seq.saturating_add(1);
     }
 }
 
@@ -2016,5 +2277,194 @@ swap "swap_on_base" {
                 .map(|n| n.id.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn syntax_error_cached_doc_matches_uncached_complete_hover_and_definition() {
+        let cat = load_real_catalog();
+        let mut editing = build_starter_hcl_verbatim(&cat);
+        editing
+            .push_str("\nposition \"mid_typing\" {\n  chain = \"base\"\n  receipt_asset = asset.");
+        let mapper = Utf16Mapper::new(&editing);
+        let comp_u16 = mapper.byte_to_utf16(editing.len());
+        let hover_u16 = mapper.byte_to_utf16(
+            editing.find("amount = 1000000000000000000").unwrap() + "amount = ".len() + 2,
+        );
+        let def_u16 = mapper.byte_to_utf16(editing.find("position.eth_root").unwrap() + 10);
+
+        let (resp, mut cached) = analyze_hcl_internal(
+            Some(&cat),
+            &HclAnalyzeRequest {
+                version: 11,
+                path: Some("strategy.hcl".to_owned()),
+                source: editing.clone(),
+                cursor_utf16: Some(comp_u16),
+                input_bindings: BTreeMap::new(),
+            },
+            RetainCache::Populate,
+        );
+        assert!(!resp.ok);
+        assert!(
+            resp.graph.nodes.iter().any(|n| n.id == "pos:mid_typing"),
+            "cursor-aware recovery during analyze must populate pos:mid_typing in fallback graph"
+        );
+
+        let comp_req = HclCursorRequest {
+            source: editing.clone(),
+            cursor_utf16: comp_u16,
+            path: None,
+        };
+        assert_eq!(
+            complete_hcl_with_cache(Some(&cat), &comp_req, cached.as_mut()),
+            complete_hcl(Some(&cat), &comp_req)
+        );
+
+        let hover_req = HclCursorRequest {
+            source: editing.clone(),
+            cursor_utf16: hover_u16,
+            path: None,
+        };
+        assert_eq!(
+            hover_hcl_with_cache(Some(&cat), &hover_req, cached.as_mut()),
+            hover_hcl(Some(&cat), &hover_req)
+        );
+
+        let def_req = HclCursorRequest {
+            source: editing,
+            cursor_utf16: def_u16,
+            path: None,
+        };
+        assert_eq!(
+            definition_hcl_with_cache(Some(&cat), &def_req, cached.as_mut()),
+            definition_hcl(Some(&cat), &def_req)
+        );
+    }
+
+    #[test]
+    fn multi_position_contract_calls_avoid_cartesian_edge_explosion() {
+        use core::fmt::Write as _;
+
+        let cat = load_real_catalog();
+        let weth_mod = cat
+            .index
+            .get_module("protocols/weth/protocol.hcl")
+            .expect("weth module");
+        let mut hcl = format!(
+            r#"workspace "bounded_edges" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}}
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "{}"
+  sha256  = "sha256:{}"
+}}
+asset "eth_base" {{
+  chain    = "base"
+  native   = true
+  decimals = 18
+}}
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+position "eth_root" {{
+  chain            = "base"
+  receipt_standard = "native"
+  receipt_asset    = asset.eth_base
+  base_currency    = asset.usdc_base
+  layer_kind       = "funding_root"
+}}
+"#,
+            weth_mod.version, weth_mod.sha256_hex
+        );
+        for i in 0..20 {
+            let _ = writeln!(
+                hcl,
+                r#"position "weth_pos_{i}" {{
+  parent           = position.eth_root
+  chain            = "base"
+  receipt_standard = "erc20"
+  receipt_asset    = asset.weth_base
+  base_currency    = asset.usdc_base
+  layer_kind       = "vault_deposit"
+}}
+use "wrap_{i}" {{
+  template = "weth.wrap_base"
+  params = {{
+    amount = 1000000000000000
+  }}
+}}"#
+            );
+        }
+
+        let resp = analyze_hcl(
+            Some(&cat),
+            &HclAnalyzeRequest {
+                version: 1,
+                path: Some("bounded.hcl".to_owned()),
+                source: hcl,
+                cursor_utf16: None,
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert!(resp.ok, "diags: {:?}", resp.diagnostics);
+        assert_eq!(resp.graph.summary.position_count, 21);
+        assert_eq!(resp.graph.summary.action_count, 20);
+        // Without the Cartesian P × C fix this emitted 20 × 20 = 400+ receipt edges (>450 total).
+        // With bounded linking each call emits at most 1 representative receipt edge (< 100 total).
+        assert!(
+            resp.graph.summary.edge_count < 100,
+            "expected strictly linear edge count (< 100), got {}",
+            resp.graph.summary.edge_count
+        );
+    }
+
+    #[test]
+    fn v2_ex03_compiles_cleanly_and_caches_providers_across_keystrokes() {
+        let cat = load_real_catalog();
+        let ex03 = fs::read_to_string(
+            workspace_root().join("examples/desired-state/03-uniswap-v3-aave-weth-v2.hcl"),
+        )
+        .expect("read ex03");
+
+        let r1 = analyze_hcl(
+            Some(&cat),
+            &HclAnalyzeRequest {
+                version: 1,
+                path: Some("ex03.hcl".to_owned()),
+                source: ex03.clone(),
+                cursor_utf16: None,
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert!(r1.ok, "ex03 first analyze failed: {:?}", r1.diagnostics);
+        assert_eq!(r1.schema_generation, SchemaGenerationDto::V2);
+        assert_eq!(
+            cat.module_cache.compiled_provider_count(),
+            5,
+            "all 5 V2 provider modules must be lazily cached after first compile"
+        );
+
+        let r2 = analyze_hcl(
+            Some(&cat),
+            &HclAnalyzeRequest {
+                version: 2,
+                path: Some("ex03.hcl".to_owned()),
+                source: format!("{ex03}\n# keystroke 2\n"),
+                cursor_utf16: None,
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert!(r2.ok, "ex03 second analyze failed: {:?}", r2.diagnostics);
+        assert_eq!(r1.program_id, r2.program_id);
+        assert_eq!(r1.graph.summary, r2.graph.summary);
     }
 }

@@ -8,7 +8,10 @@
 
 use core::fmt::Write as _;
 
-use hpm_domain::{Diagnostic, DiagnosticEnvelope, Severity, SourceFile, SourceSpan};
+use hpm_domain::{Diagnostic, DiagnosticEnvelope, SourceFile};
+#[cfg(feature = "fancy-diagnostics")]
+use hpm_domain::{Severity, SourceSpan};
+#[cfg(feature = "fancy-diagnostics")]
 use miette::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, MietteDiagnostic, NamedSource, Report,
     Severity as MietteSeverity,
@@ -30,6 +33,7 @@ pub enum RenderTheme {
 }
 
 /// Converts a single [`Diagnostic`] into a [`miette::Report`] attached to `source`.
+#[cfg(feature = "fancy-diagnostics")]
 #[must_use]
 pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Report {
     let severity = match diag.severity {
@@ -74,23 +78,38 @@ pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Re
     Report::new(miette_diag).with_source_code(named)
 }
 
-/// Renders a single [`Diagnostic`] into a formatted `miette` graphical string.
+/// Renders a single [`Diagnostic`] into a formatted `miette` graphical string (or plain-text
+/// summary when `fancy-diagnostics` is disabled, e.g. in `hpm-wasm`).
 #[must_use]
 pub fn render_diagnostic(diag: &Diagnostic, source: &SourceFile, theme: RenderTheme) -> String {
-    let report = diagnostic_to_miette_report(diag, source);
-    let handler = make_handler(theme);
-    let mut out = String::new();
-    if handler.render_report(&mut out, report.as_ref()).is_err() {
-        let loc = diag.primary_span.map_or_else(
-            || source.path().to_owned(),
-            |s| {
-                let lc = source.line_col(s.start);
-                format!("{}:{}:{}", source.path(), lc.line, lc.col)
-            },
-        );
-        let _ = writeln!(out, "[{}] {loc}: {}", diag.code, diag.message);
+    #[cfg(feature = "fancy-diagnostics")]
+    {
+        let report = diagnostic_to_miette_report(diag, source);
+        let handler = make_handler(theme);
+        let mut out = String::new();
+        if handler.render_report(&mut out, report.as_ref()).is_err() {
+            write_plain_diagnostic(&mut out, diag, source);
+        }
+        out
     }
-    out
+    #[cfg(not(feature = "fancy-diagnostics"))]
+    {
+        let _ = theme;
+        let mut out = String::new();
+        write_plain_diagnostic(&mut out, diag, source);
+        out
+    }
+}
+
+fn write_plain_diagnostic(out: &mut String, diag: &Diagnostic, source: &SourceFile) {
+    let loc = diag.primary_span.map_or_else(
+        || String::from(source.path()),
+        |s| {
+            let lc = source.line_col(s.start);
+            format!("{}:{}:{}", source.path(), lc.line, lc.col)
+        },
+    );
+    let _ = writeln!(out, "[{}] {loc}: {}", diag.code, diag.message);
 }
 
 /// Renders every diagnostic inside a [`DiagnosticEnvelope`] in canonical order.
@@ -111,6 +130,7 @@ pub fn render_envelope(
     out
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
     let graphical_theme = match theme {
         RenderTheme::UnicodeNoColor => GraphicalTheme::unicode_nocolor(),
@@ -120,6 +140,7 @@ fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
     GraphicalReportHandler::new_themed(graphical_theme).with_width(120)
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn build_help_text(diag: &Diagnostic) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(help) = &diag.help {
@@ -155,6 +176,7 @@ fn build_help_text(diag: &Diagnostic) -> Option<String> {
 
 /// Clamps any [`SourceSpan`] strictly onto valid UTF-8 character boundaries inside `source` so
 /// `miette` rendering can NEVER panic on multibyte UTF-8 characters or EOF spans.
+#[cfg(feature = "fancy-diagnostics")]
 fn clamp_utf8_span(source: &SourceFile, span: SourceSpan) -> (usize, usize) {
     let text = source.text();
     let max_len = text.len();
