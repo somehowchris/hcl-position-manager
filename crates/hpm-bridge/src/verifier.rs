@@ -3063,34 +3063,32 @@ impl<'a> ArrivalVerifier<'a> {
                         async move { self.erpc.get_logs_adaptive(&mint_req).await }
                     })
                     .await;
-                let mut failed_indices: BTreeSet<usize> = BTreeSet::new();
-                let mut single_err: Option<(usize, RpcError)> = None;
+                let mut excluded_indices: BTreeSet<usize> = BTreeSet::new();
                 for (blk_win, res) in coalesced_blocks.into_iter().zip(chunk_results) {
                     match res {
                         Ok(mut logs) => fetched_all.append(&mut logs),
                         Err(err) => {
-                            if blk_win.member_indices.len() == 1 && single_err.is_none() {
-                                if let Some(&only_idx) = blk_win.member_indices.first() {
-                                    single_err = Some((only_idx, err));
-                                    let _ = failed_indices.insert(only_idx);
+                            if blk_win.member_indices.len() == 1 {
+                                if let Some(&only_idx) = blk_win.member_indices.first()
+                                    && excluded_indices.insert(only_idx)
+                                {
+                                    results.push((
+                                        only_idx,
+                                        BatchScanOutcome::Err(BridgeError::Rpc(err)),
+                                    ));
                                 }
                             } else {
                                 for idx in blk_win.member_indices {
-                                    let _ = failed_indices.insert(idx);
+                                    if excluded_indices.insert(idx) {
+                                        results.push((idx, BatchScanOutcome::NeedsFallback));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if !failed_indices.is_empty() {
-                    if let Some((only_idx, err)) = single_err {
-                        results.push((only_idx, BatchScanOutcome::Err(BridgeError::Rpc(err))));
-                        let _ = failed_indices.remove(&only_idx);
-                    }
-                    for idx in &failed_indices {
-                        results.push((*idx, BatchScanOutcome::NeedsFallback));
-                    }
-                    matched_msgs.retain(|(req_idx, ..)| !failed_indices.contains(req_idx));
+                if !excluded_indices.is_empty() {
+                    matched_msgs.retain(|(req_idx, ..)| !excluded_indices.contains(req_idx));
                 }
                 fetched_all
             }

@@ -8953,6 +8953,7 @@ struct DifferentialRpcConfig {
     support_multicall3: bool,
     fail_on_call_numbers: BTreeSet<usize>,
     fail_on_eth_call_keys: BTreeSet<(Address, String)>,
+    fail_on_log_scans: BTreeSet<(Address, u64, u64)>,
     http_calls: AtomicUsize,
 }
 
@@ -9069,51 +9070,64 @@ async fn spawn_differential_rpc(cfg: Arc<DifferentialRpcConfig>) -> Result<Url, 
                                             })
                                         })
                                 });
-                            let topic_filters: Vec<Option<Vec<B256>>> = filter
-                                .get("topics")
-                                .and_then(Value::as_array)
-                                .map_or_default(|arr| {
-                                    arr.iter()
-                                        .map(|slot| {
-                                            if slot.is_null() {
-                                                None
-                                            } else if let Some(s) = slot.as_str() {
-                                                s.parse::<B256>().ok().map(|t| vec![t])
-                                            } else {
-                                                slot.as_array().map(|opts| {
-                                                    opts.iter()
-                                                        .filter_map(Value::as_str)
-                                                        .filter_map(|s| s.parse::<B256>().ok())
-                                                        .collect()
-                                                })
-                                            }
-                                        })
-                                        .collect()
-                                });
-                            let out: Vec<Value> = st
-                                .logs
-                                .iter()
-                                .filter(|(addr, topics, bn, _)| {
-                                    if *bn < from_b || *bn > to_b {
-                                        return false;
-                                    }
-                                    if let Some(ref addrs) = want_addrs
-                                        && !addrs.contains(addr)
-                                    {
-                                        return false;
-                                    }
-                                    for (pos, want_slot) in topic_filters.iter().enumerate() {
-                                        if let Some(vals) = want_slot
-                                            && topics.get(pos).is_none_or(|t| !vals.contains(t))
+                            let should_fail_log_scan = want_addrs.as_ref().is_some_and(|addrs| {
+                                addrs.iter().any(|&addr| {
+                                    st.fail_on_log_scans.contains(&(addr, from_b, to_b))
+                                })
+                            });
+                            if should_fail_log_scan {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32097, "message": "injected targeted eth_getLogs failure" }
+                                })
+                            } else {
+                                let topic_filters: Vec<Option<Vec<B256>>> = filter
+                                    .get("topics")
+                                    .and_then(Value::as_array)
+                                    .map_or_default(|arr| {
+                                        arr.iter()
+                                            .map(|slot| {
+                                                if slot.is_null() {
+                                                    None
+                                                } else if let Some(s) = slot.as_str() {
+                                                    s.parse::<B256>().ok().map(|t| vec![t])
+                                                } else {
+                                                    slot.as_array().map(|opts| {
+                                                        opts.iter()
+                                                            .filter_map(Value::as_str)
+                                                            .filter_map(|s| s.parse::<B256>().ok())
+                                                            .collect()
+                                                    })
+                                                }
+                                            })
+                                            .collect()
+                                    });
+                                let out: Vec<Value> = st
+                                    .logs
+                                    .iter()
+                                    .filter(|(addr, topics, bn, _)| {
+                                        if *bn < from_b || *bn > to_b {
+                                            return false;
+                                        }
+                                        if let Some(ref addrs) = want_addrs
+                                            && !addrs.contains(addr)
                                         {
                                             return false;
                                         }
-                                    }
-                                    true
-                                })
-                                .map(|(_, _, _, raw)| raw.clone())
-                                .collect();
-                            json!({ "jsonrpc": "2.0", "id": id, "result": out })
+                                        for (pos, want_slot) in topic_filters.iter().enumerate() {
+                                            if let Some(vals) = want_slot
+                                                && topics.get(pos).is_none_or(|t| !vals.contains(t))
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    })
+                                    .map(|(_, _, _, raw)| raw.clone())
+                                    .collect();
+                                json!({ "jsonrpc": "2.0", "id": id, "result": out })
+                            }
                         }
                         "eth_call" => {
                             let tx_obj = params.first().cloned().unwrap_or_else(|| json!({}));
@@ -9542,6 +9556,7 @@ async fn verify_arrivals_differential_parity_cctp_v2_all_cases_with_and_without_
             support_multicall3,
             fail_on_call_numbers: BTreeSet::new(),
             fail_on_eth_call_keys: BTreeSet::new(),
+            fail_on_log_scans: BTreeSet::new(),
             http_calls: AtomicUsize::new(0),
         });
         let url = spawn_differential_rpc(Arc::clone(&cfg))
@@ -9596,6 +9611,189 @@ async fn verify_arrivals_differential_parity_cctp_v2_all_cases_with_and_without_
             batched.get(7),
             Some(Ok(ArrivalCheckOutcome::Reorged { evicted_block_hash })) if *evicted_block_hash == hash_reorg_evicted
         ));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression test covering wide-window coalesced CCTP v2 scan with targeted mint-log RPC faults and differential parity"
+)]
+async fn verify_arrivals_cctp_v2_wide_window_targeted_mint_log_fault_preserves_rpc_error() {
+    let blk_ok = 50_000u64;
+    let blk_fail_1 = blk_ok + hpm_rpc::DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS + 500;
+    let blk_fail_2 = blk_fail_1 + hpm_rpc::DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS + 500;
+    let blk_finalized = blk_fail_2 + 200;
+
+    let hash_ok = B256::repeat_byte(0xD1);
+    let hash_fail_1 = B256::repeat_byte(0xD2);
+    let hash_fail_2 = B256::repeat_byte(0xD3);
+
+    let mut block_hashes = BTreeMap::new();
+    block_hashes.insert(blk_ok, hash_ok);
+    block_hashes.insert(blk_fail_1, hash_fail_1);
+    block_hashes.insert(blk_fail_2, hash_fail_2);
+    block_hashes.insert(blk_finalized, B256::repeat_byte(0xDF));
+
+    let amt_ok = U256::from(2_500_000u64);
+    let nonce_ok = B256::repeat_byte(0x61);
+    let nonce_fail_1 = B256::repeat_byte(0x62);
+    let nonce_fail_2 = B256::repeat_byte(0x63);
+
+    let mut logs: Vec<(Address, Vec<B256>, u64, Value)> = Vec::new();
+    for (nonce, bh, bn, tx_byte) in [
+        (nonce_ok, hash_ok, blk_ok, 0x71u8),
+        (nonce_fail_1, hash_fail_1, blk_fail_1, 0x72u8),
+        (nonce_fail_2, hash_fail_2, blk_fail_2, 0x73u8),
+    ] {
+        let tx = B256::repeat_byte(tx_byte);
+        let mint = MintAndWithdraw {
+            mintRecipient: TEST_RECIPIENT,
+            amount: amt_ok,
+            mintToken: USDC_BASE,
+            feeCollected: U256::ZERO,
+        }
+        .encode_log_data();
+        let msg = MessageReceived {
+            caller: TEST_SENDER,
+            sourceDomain: cctp_domain(Chain::EthereumMainnet),
+            nonce,
+            sender: TEST_SENDER.into_word(),
+            finalityThresholdExecuted: 1_000,
+            messageBody: AlloyBytes::new(),
+        }
+        .encode_log_data();
+        logs.push((
+            CCTP_V2_TOKEN_MESSENGER,
+            mint.topics().to_vec(),
+            bn,
+            make_rpc_log(
+                CCTP_V2_TOKEN_MESSENGER,
+                mint.topics(),
+                mint.data.as_ref(),
+                bh,
+                bn,
+                tx,
+                0,
+            ),
+        ));
+        logs.push((
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            msg.topics().to_vec(),
+            bn,
+            make_rpc_log(
+                CCTP_V2_MESSAGE_TRANSMITTER,
+                msg.topics(),
+                msg.data.as_ref(),
+                bh,
+                bn,
+                tx,
+                1,
+            ),
+        ));
+    }
+
+    let mut eth_call_responses: BTreeMap<(Address, String), Vec<u8>> = BTreeMap::new();
+    for nonce in [nonce_ok, nonce_fail_1, nonce_fail_2] {
+        let cd = format!("0x{}", hex::encode(encode_cctp_v2_used_nonces(nonce)));
+        eth_call_responses.insert(
+            (CCTP_V2_MESSAGE_TRANSMITTER, cd),
+            U256::from(1u64).abi_encode(),
+        );
+    }
+    eth_call_responses.insert(
+        (USDC_BASE, selector_hex("balanceOf(address)")),
+        U256::from(10_000_000u64).abi_encode(),
+    );
+
+    // Inject targeted RPC failures ONLY for the single-block MintAndWithdraw fetches of sagas 1 & 2.
+    let mut fail_on_log_scans = BTreeSet::new();
+    let _ = fail_on_log_scans.insert((CCTP_V2_TOKEN_MESSENGER, blk_fail_1, blk_fail_1));
+    let _ = fail_on_log_scans.insert((CCTP_V2_TOKEN_MESSENGER, blk_fail_2, blk_fail_2));
+
+    let cfg = Arc::new(DifferentialRpcConfig {
+        finalized_number: blk_finalized,
+        safe_number: blk_finalized,
+        block_hashes,
+        logs,
+        eth_call_responses,
+        support_multicall3: true,
+        fail_on_call_numbers: BTreeSet::new(),
+        fail_on_eth_call_keys: BTreeSet::new(),
+        fail_on_log_scans,
+        http_calls: AtomicUsize::new(0),
+    });
+    let url = spawn_differential_rpc(Arc::clone(&cfg))
+        .await
+        .expect("spawn wide-window cctp rpc");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+
+    // Coalesced scan window strictly exceeds DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS so targeted
+    // per-matched-block MintAndWithdraw fetches run instead of Wave-1 speculative scans.
+    let wide_window = ArrivalScanWindow {
+        from_block: blk_ok,
+        to_block: blk_fail_2 + 100,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    assert!(
+        wide_window.to_block - wide_window.from_block > hpm_rpc::DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS
+    );
+    let mk_req = |nonce: B256| {
+        (
+            ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                recipient: TEST_RECIPIENT,
+                min_amount_out: U256::from(2_000_000u64),
+                probe: ArrivalProtocolProbe::CctpV2 {
+                    message_transmitter: CCTP_V2_MESSAGE_TRANSMITTER,
+                    token_messenger: CCTP_V2_TOKEN_MESSENGER,
+                    nonce,
+                },
+            },
+            wide_window,
+        )
+    };
+    let batch = vec![mk_req(nonce_ok), mk_req(nonce_fail_1), mk_req(nonce_fail_2)];
+
+    let batched = verifier.verify_arrivals(&batch).await;
+    let mut sequential = Vec::with_capacity(batch.len());
+    for (req, win) in &batch {
+        sequential.push(verifier.verify_arrival(req, win).await);
+    }
+
+    assert_eq!(batched.len(), 3);
+    assert!(
+        matches!(
+            batched.first(),
+            Some(Ok(ArrivalCheckOutcome::Finalized(a))) if a.delivered_amount() == amt_ok
+        ),
+        "healthy saga 0 must succeed despite sibling targeted mint-log failures: {:?}",
+        batched.first()
+    );
+    for failed_pos in [1usize, 2usize] {
+        let err = batched
+            .get(failed_pos)
+            .and_then(|res| res.as_ref().err())
+            .expect("failed targeted mint-log member must return Err");
+        assert!(
+            matches!(err, BridgeError::Rpc(_)),
+            "saga {failed_pos} must preserve BridgeError::Rpc (not ArrivalVerificationFailed/E7003): {err:?}"
+        );
+        assert_ne!(
+            err.diag_code(),
+            DiagCode::E7003,
+            "saga {failed_pos} must not overwrite RPC error with E7003"
+        );
+    }
+    for (i, (b, s)) in batched.iter().zip(sequential.iter()).enumerate() {
+        assert_arrival_result_bit_identical(
+            &format!("wide-window cctp targeted mint-log fault case {i}"),
+            b,
+            s,
+        );
     }
 }
 
@@ -9718,6 +9916,7 @@ async fn verify_arrivals_differential_parity_across_v3_and_partial_fault_isolati
             support_multicall3,
             fail_on_call_numbers: BTreeSet::new(),
             fail_on_eth_call_keys: fail_eth_calls.clone(),
+            fail_on_log_scans: BTreeSet::new(),
             http_calls: AtomicUsize::new(0),
         });
         let url = spawn_differential_rpc(Arc::clone(&cfg))
@@ -9774,6 +9973,7 @@ async fn verify_arrivals_differential_parity_across_v3_and_partial_fault_isolati
         support_multicall3: true,
         fail_on_call_numbers: fail_calls,
         fail_on_eth_call_keys: fail_eth_calls,
+        fail_on_log_scans: BTreeSet::new(),
         http_calls: AtomicUsize::new(0),
     });
     let url_sf = spawn_differential_rpc(Arc::clone(&cfg_shared_fault))
