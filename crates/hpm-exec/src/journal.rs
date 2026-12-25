@@ -15,7 +15,10 @@ use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
 use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId, IntentId, SimulationCertificate};
 use hpm_execution_ir::LoweredBundle;
 use hpm_execution_ir::model::FeeCeiling;
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+    WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ExecError, FeeKind};
@@ -814,8 +817,61 @@ impl ExecutionJournal {
     /// `Cancel` of an unconfirmed row replaces its signed bytes in place, keeping the replaced
     /// hash, and needs both fees bumped by [`min_replacement_fee_bump`].
     pub(crate) fn reserve_attempt(&self, res: ExecutableReservation<'_>) -> Result<(), ExecError> {
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
+        let any_written = Self::reserve_attempt_in_write_txn(&write_txn, res)?;
+        if any_written {
+            write_txn
+                .commit()
+                .map_err(|e| ExecError::JournalStorage(format!("reserve commit failed: {e}")))?;
+        } else {
+            write_txn
+                .abort()
+                .map_err(|e| ExecError::JournalStorage(format!("reserve abort failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Executes [`Self::reserve_attempt`] (including private PBS pending-row resume) inside a
+    /// caller-owned `redb` [`WriteTransaction`] so [`crate::GuardianDaemon`] can atomically
+    /// coalesce per-chain `intent_seq`, executable nonce-lease + journal reservation, and active
+    /// L1 bundle / L2 exit WAL persistence into ONE single `Durability::Immediate` commit
+    /// (`NAT-004`).
+    ///
+    /// Returns `Ok(true)` if any journal/lease row was inserted or mutated, or `Ok(false)` on an
+    /// idempotent identical-pending resume.
+    pub(crate) fn reserve_attempt_in_write_txn(
+        write_txn: &WriteTransaction,
+        res: ExecutableReservation<'_>,
+    ) -> Result<bool, ExecError> {
         let (execution_id, tx_index) = executable_row(res.attempt.executable());
-        let existing = self.load_entry(execution_id, tx_index)?;
+        let journal_key = encode_journal_key(execution_id, tx_index);
+        let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+            ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+        })?;
+        let mut leases = write_txn
+            .open_table(NONCE_LEASES_TABLE)
+            .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+        let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+            ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+        })?;
+
+        let existing: Option<JournalEntry> =
+            match journal
+                .get(&journal_key)
+                .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+            {
+                Some(guard) => Some(serde_json::from_slice(guard.value()).map_err(|e| {
+                    ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
+                })?),
+                None => None,
+            };
+
         match (res.attempt.kind(), existing) {
             (AttemptKind::Reprice, None) => Err(ExecError::JournalTransitionError {
                 execution_id,
@@ -827,156 +883,80 @@ impl ExecutionJournal {
                     && prev.submission_rail.is_private_pbs()
                     && res.submission_rail.is_private_pbs() =>
             {
-                self.resume_pending_pbs_attempt(res)
+                resume_pending_pbs_attempt_in_tables(
+                    &mut journal,
+                    &mut leases,
+                    &mut pending_idx,
+                    Some(prev),
+                    res,
+                )?;
+                Ok(true)
             }
             (AttemptKind::Submit, _) | (AttemptKind::Cancel, None) => {
-                self.commit_reservations(vec![executable_reserve_request(res)?])
+                let req = executable_reserve_request(res)?;
+                insert_reservations_in_tables(
+                    &mut leases,
+                    &mut journal,
+                    &mut pending_idx,
+                    core::iter::once(req),
+                )
             }
-            (AttemptKind::Reprice | AttemptKind::Cancel, Some(_)) => self.replace_attempt(&res),
+            (AttemptKind::Reprice | AttemptKind::Cancel, Some(prev)) => {
+                replace_attempt_in_tables(
+                    &mut journal,
+                    &mut leases,
+                    &mut pending_idx,
+                    Some(prev),
+                    &res,
+                )?;
+                Ok(true)
+            }
         }
     }
 
     /// Updates an unbroadcasted `ReservedPendingBroadcast` `PrivatePbsBundle` executable row on a
     /// guardian PBS retry/resume without tripping `AlreadySubmitted`, retaining any prior raw tx
     /// hash in `superseded` whenever fees/bytes change (`C2-11`).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained for backwards compatibility alongside reserve_attempt_in_write_txn"
+        )
+    )]
     pub(crate) fn resume_pending_pbs_attempt(
         &self,
         res: ExecutableReservation<'_>,
     ) -> Result<(), ExecError> {
-        let attempt = res.attempt;
-        let (execution_id, tx_index) = executable_row(attempt.executable());
-        let raw = res.signed.raw_eip2718();
-        let fees = res.signed.fees();
-        let new_rail = res.submission_rail;
-        let new_hash = res.signed.tx_hash();
-        self.update_entry_atomic(execution_id, tx_index, |entry, lease| {
-            let fail = |detail| ExecError::JournalTransitionError {
-                execution_id,
-                tx_index,
-                detail: Cow::Borrowed(detail),
-            };
-            if entry.state != TxJournalState::ReservedPendingBroadcast
-                || !entry.submission_rail.is_private_pbs()
-                || lease.status != LeaseStatus::Active
-            {
-                return Err(fail(
-                    "PBS retry requires an active ReservedPendingBroadcast PrivatePbsBundle row",
-                ));
-            }
-            if entry.chain != attempt.chain()
-                || entry.sender != attempt.sender()
-                || entry.nonce != attempt.nonce()
-                || entry.tx_envelope_hash != attempt.executable().0
-            {
-                return Err(fail(
-                    "PBS retry disagrees with the journaled chain, sender, nonce, or executable",
-                ));
-            }
-            let Some(record) = entry.executable.as_mut() else {
-                return Err(fail("PBS retry requires an executable journal row"));
-            };
-            if record.intent_id != attempt.intent() || record.step != attempt.step() {
-                return Err(fail("PBS retry disagrees with journaled intent or step"));
-            }
-            if record.was_cancelled() {
-                return Err(fail("a cancelled nonce is never retried on PBS"));
-            }
-            if entry.raw_tx_digest != new_hash {
-                record.superseded.push(SupersededAttempt {
-                    tx_hash: entry.raw_tx_digest,
-                    kind: record.attempt,
-                    max_fee_per_gas: entry.max_fee_per_gas,
-                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
-                });
-                entry.raw_tx_digest = new_hash;
-                entry.raw_eip2718 = raw.to_vec();
-                entry.max_fee_per_gas = fees.max_fee_per_gas;
-                entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
-            }
-            entry.submission_rail = new_rail;
-            entry.updated_at_unix_secs = res.now_unix_secs;
-            Ok(())
-        })
-        .map(drop)
-    }
-
-    /// Replaces the signed bytes of an executable's unconfirmed row with a re-price or a cancel.
-    fn replace_attempt(&self, res: &ExecutableReservation<'_>) -> Result<(), ExecError> {
-        let attempt = res.attempt;
-        let (execution_id, tx_index) = executable_row(attempt.executable());
-        let raw = res.signed.raw_eip2718();
-        let fees = res.signed.fees();
-        self.update_entry_atomic(execution_id, tx_index, |entry, _lease| {
-            let fail = |detail| ExecError::JournalTransitionError {
-                execution_id,
-                tx_index,
-                detail: Cow::Borrowed(detail),
-            };
-            if entry.chain != attempt.chain()
-                || entry.sender != attempt.sender()
-                || entry.nonce != attempt.nonce()
-            {
-                return Err(fail(
-                    "replacement disagrees with the journaled chain, sender or nonce",
-                ));
-            }
-            let Some(record) = entry.executable.as_mut() else {
-                return Err(fail("only an executable row can be re-priced or cancelled"));
-            };
-            if record.intent_id != attempt.intent() || record.step != attempt.step() {
-                return Err(fail(
-                    "replacement disagrees with the journaled intent or step",
-                ));
-            }
-            if attempt.kind() == AttemptKind::Reprice && record.was_cancelled() {
-                return Err(fail("a cancelled nonce is never re-priced"));
-            }
-            if entry.raw_tx_digest == res.signed.tx_hash()
-                && record.attempt == attempt.kind()
-                && entry.state == TxJournalState::ReservedPendingBroadcast
-            {
-                return Ok(());
-            }
-            if !matches!(
-                entry.state,
-                TxJournalState::ReservedPendingBroadcast
-                    | TxJournalState::Broadcasted { .. }
-                    | TxJournalState::Reorged { .. }
-            ) {
-                return Err(fail("only an unconfirmed attempt can be replaced"));
-            }
-            if attempt.kind() == AttemptKind::Reprice
-                && let Some(persisted_ceiling) = entry.approved_fee_ceiling
-            {
-                fees.within(&persisted_ceiling)
-                    .map_err(|breach| ExecError::AboveCeiling {
-                        executable: attempt.executable(),
-                        breach,
-                    })?;
-            }
-            check_fee_bump(
-                TxFees {
-                    max_fee_per_gas: entry.max_fee_per_gas,
-                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
-                },
-                fees,
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
+        {
+            let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+                ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+            })?;
+            let mut leases = write_txn
+                .open_table(NONCE_LEASES_TABLE)
+                .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
+            resume_pending_pbs_attempt_in_tables(
+                &mut journal,
+                &mut leases,
+                &mut pending_idx,
+                None,
+                res,
             )?;
-            record.superseded.push(SupersededAttempt {
-                tx_hash: entry.raw_tx_digest,
-                kind: record.attempt,
-                max_fee_per_gas: entry.max_fee_per_gas,
-                max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
-            });
-            record.attempt = attempt.kind();
-            entry.raw_tx_digest = res.signed.tx_hash();
-            entry.raw_eip2718 = raw.to_vec();
-            entry.max_fee_per_gas = fees.max_fee_per_gas;
-            entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
-            entry.state = TxJournalState::ReservedPendingBroadcast;
-            entry.updated_at_unix_secs = res.now_unix_secs;
-            Ok(())
-        })
-        .map(drop)
+        }
+        write_txn
+            .commit()
+            .map_err(|e| ExecError::JournalStorage(format!("journal update commit failed: {e}")))?;
+        Ok(())
     }
 
     /// Stages a fee-bumped re-price of an unconfirmed bundle row in a recoverable pending state
@@ -1112,38 +1092,7 @@ impl ExecutionJournal {
             let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
                 ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
             })?;
-            let mut inserted = false;
-            for req in reqs {
-                let journal_key = encode_journal_key(req.execution_id, req.tx_index);
-                let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
-                match check_reserve_conflicts(&leases, &journal, &lease_key, &journal_key, &req)? {
-                    ReserveDecision::ResumeExistingPending => {}
-                    ReserveDecision::InsertNew => {
-                        let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
-                        leases
-                            .insert(&lease_key, lease_bytes.as_slice())
-                            .map_err(|e| {
-                                ExecError::JournalStorage(format!(
-                                    "nonce_leases insert failed: {e}"
-                                ))
-                            })?;
-                        journal
-                            .insert(&journal_key, entry_bytes.as_slice())
-                            .map_err(|e| {
-                                ExecError::JournalStorage(format!(
-                                    "execution_journal insert failed: {e}"
-                                ))
-                            })?;
-                        let _ = pending_idx.insert(&journal_key, ()).map_err(|e| {
-                            ExecError::JournalStorage(format!(
-                                "pending_journal_index insert failed: {e}"
-                            ))
-                        })?;
-                        inserted = true;
-                    }
-                }
-            }
-            inserted
+            insert_reservations_in_tables(&mut leases, &mut journal, &mut pending_idx, reqs)?
         };
 
         if any_inserted {
@@ -1580,7 +1529,7 @@ impl ExecutionJournal {
     /// `GUARDIAN_L2_EXITS_TABLE` deletions inside ONE `Durability::Immediate` commit (`2N -> 1`
     /// fsyncs, `C2-14`).
     pub(crate) fn mark_replaced_batch_in_write_txn(
-        write_txn: &redb::WriteTransaction,
+        write_txn: &WriteTransaction,
         updates: &[ReplacedEntryUpdate],
     ) -> Result<Vec<JournalEntry>, ExecError> {
         if updates.is_empty() {
@@ -2142,8 +2091,6 @@ impl ExecutionJournal {
     where
         F: FnOnce(&mut JournalEntry, &mut NonceLeaseRecord) -> Result<(), ExecError>,
     {
-        let journal_key = encode_journal_key(execution_id, tx_index);
-
         let mut write_txn = self
             .db
             .begin_write()
@@ -2162,69 +2109,15 @@ impl ExecutionJournal {
             let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
                 ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
             })?;
-
-            let mut entry: JournalEntry = {
-                let Some(guard) = journal
-                    .get(&journal_key)
-                    .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
-                else {
-                    return Err(ExecError::JournalTransitionError {
-                        execution_id,
-                        tx_index,
-                        detail: Cow::Borrowed("journal entry not found"),
-                    });
-                };
-                serde_json::from_slice(guard.value())
-                    .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
-            };
-
-            let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
-            let mut lease: NonceLeaseRecord = {
-                let Some(guard) = leases.get(&lease_key).map_err(|e| {
-                    ExecError::JournalStorage(format!("nonce_leases get failed: {e}"))
-                })?
-                else {
-                    return Err(ExecError::JournalTransitionError {
-                        execution_id,
-                        tx_index,
-                        detail: Cow::Borrowed("matching nonce lease record missing"),
-                    });
-                };
-                serde_json::from_slice(guard.value())
-                    .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
-            };
-
-            if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id,
-                    tx_index,
-                    detail: Cow::Borrowed(
-                        "nonce lease is owned by a superseding execution entry; refusing to mutate stale lease",
-                    ),
-                });
-            }
-
-            mutate(&mut entry, &mut lease)?;
-
-            let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
-            })?;
-            let new_lease_bytes = serde_json::to_vec(&lease).map_err(|e| {
-                ExecError::JournalStorage(format!("serialize nonce lease failed: {e}"))
-            })?;
-
-            journal
-                .insert(&journal_key, new_entry_bytes.as_slice())
-                .map_err(|e| {
-                    ExecError::JournalStorage(format!("execution_journal insert failed: {e}"))
-                })?;
-            leases
-                .insert(&lease_key, new_lease_bytes.as_slice())
-                .map_err(|e| {
-                    ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
-                })?;
-            sync_pending_index_entry(&mut pending_idx, &journal_key, &entry.state)?;
-            entry
+            update_entry_in_tables(
+                &mut journal,
+                &mut leases,
+                &mut pending_idx,
+                execution_id,
+                tx_index,
+                None,
+                mutate,
+            )?
         };
 
         write_txn
@@ -2233,6 +2126,278 @@ impl ExecutionJournal {
 
         Ok(updated)
     }
+}
+
+fn insert_reservations_in_tables(
+    leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+    reqs: impl IntoIterator<Item = ReserveTxRequest>,
+) -> Result<bool, ExecError> {
+    let mut inserted = false;
+    for req in reqs {
+        let journal_key = encode_journal_key(req.execution_id, req.tx_index);
+        let lease_key = encode_nonce_key(req.chain, req.sender, req.nonce);
+        match check_reserve_conflicts(leases, journal, &lease_key, &journal_key, &req)? {
+            ReserveDecision::ResumeExistingPending => {}
+            ReserveDecision::InsertNew => {
+                let (lease_bytes, entry_bytes) = serialize_initial_reserve_records(req)?;
+                leases
+                    .insert(&lease_key, lease_bytes.as_slice())
+                    .map_err(|e| {
+                        ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
+                    })?;
+                journal
+                    .insert(&journal_key, entry_bytes.as_slice())
+                    .map_err(|e| {
+                        ExecError::JournalStorage(format!("execution_journal insert failed: {e}"))
+                    })?;
+                let _ = pending_idx.insert(&journal_key, ()).map_err(|e| {
+                    ExecError::JournalStorage(format!("pending_journal_index insert failed: {e}"))
+                })?;
+                inserted = true;
+            }
+        }
+    }
+    Ok(inserted)
+}
+
+fn update_entry_in_tables<F>(
+    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+    execution_id: ExecutionId,
+    tx_index: u32,
+    preloaded_entry: Option<JournalEntry>,
+    mutate: F,
+) -> Result<JournalEntry, ExecError>
+where
+    F: FnOnce(&mut JournalEntry, &mut NonceLeaseRecord) -> Result<(), ExecError>,
+{
+    let journal_key = encode_journal_key(execution_id, tx_index);
+
+    let mut entry: JournalEntry = if let Some(loaded) = preloaded_entry {
+        loaded
+    } else {
+        let Some(guard) = journal
+            .get(&journal_key)
+            .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+        else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("journal entry not found"),
+            });
+        };
+        serde_json::from_slice(guard.value())
+            .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
+    };
+
+    let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
+    let mut lease: NonceLeaseRecord = {
+        let Some(guard) = leases
+            .get(&lease_key)
+            .map_err(|e| ExecError::JournalStorage(format!("nonce_leases get failed: {e}")))?
+        else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("matching nonce lease record missing"),
+            });
+        };
+        serde_json::from_slice(guard.value())
+            .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
+    };
+
+    if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed(
+                "nonce lease is owned by a superseding execution entry; refusing to mutate stale lease",
+            ),
+        });
+    }
+
+    mutate(&mut entry, &mut lease)?;
+
+    let new_entry_bytes = serde_json::to_vec(&entry)
+        .map_err(|e| ExecError::JournalStorage(format!("serialize journal entry failed: {e}")))?;
+    let new_lease_bytes = serde_json::to_vec(&lease)
+        .map_err(|e| ExecError::JournalStorage(format!("serialize nonce lease failed: {e}")))?;
+
+    journal
+        .insert(&journal_key, new_entry_bytes.as_slice())
+        .map_err(|e| ExecError::JournalStorage(format!("execution_journal insert failed: {e}")))?;
+    leases
+        .insert(&lease_key, new_lease_bytes.as_slice())
+        .map_err(|e| ExecError::JournalStorage(format!("nonce_leases insert failed: {e}")))?;
+    sync_pending_index_entry(pending_idx, &journal_key, &entry.state)?;
+    Ok(entry)
+}
+
+fn resume_pending_pbs_attempt_in_tables(
+    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+    preloaded_entry: Option<JournalEntry>,
+    res: ExecutableReservation<'_>,
+) -> Result<(), ExecError> {
+    let attempt = res.attempt;
+    let (execution_id, tx_index) = executable_row(attempt.executable());
+    let raw = res.signed.raw_eip2718();
+    let fees = res.signed.fees();
+    let new_rail = res.submission_rail;
+    let new_hash = res.signed.tx_hash();
+    update_entry_in_tables(
+        journal,
+        leases,
+        pending_idx,
+        execution_id,
+        tx_index,
+        preloaded_entry,
+        |entry, lease| {
+            let fail = |detail| ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(detail),
+            };
+            if entry.state != TxJournalState::ReservedPendingBroadcast
+                || !entry.submission_rail.is_private_pbs()
+                || lease.status != LeaseStatus::Active
+            {
+                return Err(fail(
+                    "PBS retry requires an active ReservedPendingBroadcast PrivatePbsBundle row",
+                ));
+            }
+            if entry.chain != attempt.chain()
+                || entry.sender != attempt.sender()
+                || entry.nonce != attempt.nonce()
+                || entry.tx_envelope_hash != attempt.executable().0
+            {
+                return Err(fail(
+                    "PBS retry disagrees with the journaled chain, sender, nonce, or executable",
+                ));
+            }
+            let Some(record) = entry.executable.as_mut() else {
+                return Err(fail("PBS retry requires an executable journal row"));
+            };
+            if record.intent_id != attempt.intent() || record.step != attempt.step() {
+                return Err(fail("PBS retry disagrees with journaled intent or step"));
+            }
+            if record.was_cancelled() {
+                return Err(fail("a cancelled nonce is never retried on PBS"));
+            }
+            if entry.raw_tx_digest != new_hash {
+                record.superseded.push(SupersededAttempt {
+                    tx_hash: entry.raw_tx_digest,
+                    kind: record.attempt,
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                });
+                entry.raw_tx_digest = new_hash;
+                entry.raw_eip2718 = raw.to_vec();
+                entry.max_fee_per_gas = fees.max_fee_per_gas;
+                entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
+            }
+            entry.submission_rail = new_rail;
+            entry.updated_at_unix_secs = res.now_unix_secs;
+            Ok(())
+        },
+    )
+    .map(drop)
+}
+
+fn replace_attempt_in_tables(
+    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+    preloaded_entry: Option<JournalEntry>,
+    res: &ExecutableReservation<'_>,
+) -> Result<(), ExecError> {
+    let attempt = res.attempt;
+    let (execution_id, tx_index) = executable_row(attempt.executable());
+    let raw = res.signed.raw_eip2718();
+    let fees = res.signed.fees();
+    update_entry_in_tables(
+        journal,
+        leases,
+        pending_idx,
+        execution_id,
+        tx_index,
+        preloaded_entry,
+        |entry, _lease| {
+            let fail = |detail| ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed(detail),
+            };
+            if entry.chain != attempt.chain()
+                || entry.sender != attempt.sender()
+                || entry.nonce != attempt.nonce()
+            {
+                return Err(fail(
+                    "replacement disagrees with the journaled chain, sender or nonce",
+                ));
+            }
+            let Some(record) = entry.executable.as_mut() else {
+                return Err(fail("only an executable row can be re-priced or cancelled"));
+            };
+            if record.intent_id != attempt.intent() || record.step != attempt.step() {
+                return Err(fail(
+                    "replacement disagrees with the journaled intent or step",
+                ));
+            }
+            if attempt.kind() == AttemptKind::Reprice && record.was_cancelled() {
+                return Err(fail("a cancelled nonce is never re-priced"));
+            }
+            if entry.raw_tx_digest == res.signed.tx_hash()
+                && record.attempt == attempt.kind()
+                && entry.state == TxJournalState::ReservedPendingBroadcast
+            {
+                return Ok(());
+            }
+            if !matches!(
+                entry.state,
+                TxJournalState::ReservedPendingBroadcast
+                    | TxJournalState::Broadcasted { .. }
+                    | TxJournalState::Reorged { .. }
+            ) {
+                return Err(fail("only an unconfirmed attempt can be replaced"));
+            }
+            if attempt.kind() == AttemptKind::Reprice
+                && let Some(persisted_ceiling) = entry.approved_fee_ceiling
+            {
+                fees.within(&persisted_ceiling)
+                    .map_err(|breach| ExecError::AboveCeiling {
+                        executable: attempt.executable(),
+                        breach,
+                    })?;
+            }
+            check_fee_bump(
+                TxFees {
+                    max_fee_per_gas: entry.max_fee_per_gas,
+                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+                },
+                fees,
+            )?;
+            record.superseded.push(SupersededAttempt {
+                tx_hash: entry.raw_tx_digest,
+                kind: record.attempt,
+                max_fee_per_gas: entry.max_fee_per_gas,
+                max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+            });
+            record.attempt = attempt.kind();
+            entry.raw_tx_digest = res.signed.tx_hash();
+            entry.raw_eip2718 = raw.to_vec();
+            entry.max_fee_per_gas = fees.max_fee_per_gas;
+            entry.max_priority_fee_per_gas = fees.max_priority_fee_per_gas;
+            entry.state = TxJournalState::ReservedPendingBroadcast;
+            entry.updated_at_unix_secs = res.now_unix_secs;
+            Ok(())
+        },
+    )
+    .map(drop)
 }
 
 enum ReserveDecision {
@@ -3981,6 +4146,99 @@ pub(crate) mod tests {
         assert_eq!(updated.raw_tx_digest, signed2.tx_hash());
         assert_eq!(
             updated.attempt_of(signed1.tx_hash()),
+            Some(AttemptKind::Submit)
+        );
+    }
+
+    #[test]
+    fn reserve_attempt_in_write_txn_enforces_nonce_exclusion_and_backwards_compat_pbs_resume() {
+        let (_dir, store) = journal();
+        let key = local_signer(12);
+        let exe1 = eoa_executable(key.address(), 0, 1);
+        let mut exe2 = eoa_executable(key.address(), 0, 1);
+        exe2.id = ExecutableId(B256::repeat_byte(0x20));
+        let signed1 = sign_eoa_executable(&key, &exe1, &FEES, 90_000).expect("sign 1");
+        let signed2 = sign_eoa_executable(&key, &exe2, &FEES, 90_000).expect("sign 2");
+
+        let rail1 = SubmissionRail::PrivatePbsBundle {
+            conditioning: PbsBundleConditioning::PrivateStandaloneCredible,
+            threat_tx_raw: None,
+            target_block: 25_000_200,
+            replacement_uuid: Some([0x31u8; 16]),
+            intent_expires_at_unix: 1_794_000_200,
+        };
+        let mut write_txn = store.database().begin_write().expect("begin_write");
+        write_txn
+            .set_durability(Durability::Immediate)
+            .expect("durability");
+        let inserted = ExecutionJournal::reserve_attempt_in_write_txn(
+            &write_txn,
+            ExecutableReservation {
+                attempt: &attempt(exe1.id, AttemptKind::Submit, &signed1),
+                signed: &signed1,
+                now_unix_secs: 1_794_000_100,
+                submission_rail: rail1,
+            },
+        )
+        .expect("reserve exe1 in caller write_txn");
+        assert!(inserted);
+        write_txn.commit().expect("commit exe1");
+
+        // Conflicting second executable at the exact same nonce=0 MUST fail with NonceLeaseConflict.
+        let conflict_txn = store.database().begin_write().expect("begin_write 2");
+        let err = ExecutionJournal::reserve_attempt_in_write_txn(
+            &conflict_txn,
+            ExecutableReservation {
+                attempt: &attempt(exe2.id, AttemptKind::Submit, &signed2),
+                signed: &signed2,
+                now_unix_secs: 1_794_000_101,
+                submission_rail: SubmissionRail::PublicRpc,
+            },
+        )
+        .expect_err("duplicate nonce must be rejected inside write_txn");
+        assert!(
+            matches!(
+                err,
+                ExecError::NonceLeaseConflict {
+                    requested_nonce: 1,
+                    ..
+                }
+            ),
+            "expected NonceLeaseConflict, got {err:?}"
+        );
+        drop(conflict_txn);
+
+        // Standalone backwards-compatible `resume_pending_pbs_attempt` still updates pending PBS row.
+        let bumped_fees = TxFees {
+            max_fee_per_gas: 2_600_000_000,
+            max_priority_fee_per_gas: 1_600_000,
+        };
+        let signed1_retry =
+            sign_eoa_executable(&key, &exe1, &bumped_fees, 90_000).expect("sign retry");
+        let rail2 = SubmissionRail::PrivatePbsBundle {
+            conditioning: PbsBundleConditioning::PrivateStandaloneCredible,
+            threat_tx_raw: None,
+            target_block: 25_000_201,
+            replacement_uuid: Some([0x32u8; 16]),
+            intent_expires_at_unix: 1_794_000_210,
+        };
+        store
+            .resume_pending_pbs_attempt(ExecutableReservation {
+                attempt: &attempt(exe1.id, AttemptKind::Submit, &signed1_retry),
+                signed: &signed1_retry,
+                now_unix_secs: 1_794_000_105,
+                submission_rail: rail2.clone(),
+            })
+            .expect("resume_pending_pbs_attempt");
+        let (exec_id, tx_idx) = executable_row(exe1.id);
+        let reloaded = store
+            .load_entry(exec_id, tx_idx)
+            .expect("load")
+            .expect("entry");
+        assert_eq!(reloaded.submission_rail, rail2);
+        assert_eq!(reloaded.raw_tx_digest, signed1_retry.tx_hash());
+        assert_eq!(
+            reloaded.attempt_of(signed1.tx_hash()),
             Some(AttemptKind::Submit)
         );
     }

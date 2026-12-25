@@ -6736,3 +6736,218 @@ async fn erpc_replay_state_provider_caches_warm_fork_db_evicts_lru_and_rejects_n
     .await
     .expect("blocking join 2");
 }
+
+/// `NAT-004`: End-to-end verification of single-transaction atomic `(seq, nonce_lease,
+/// active_bundle)` persistence, duplicate-nonce rejection with zero partial writes across
+/// daemon restart, and sequential consecutive-block warm `Evm2ReplaySession` isolation.
+#[tokio::test]
+async fn nat_004_atomic_commit_duplicate_nonce_rejection_reopen_and_warm_block_isolation() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("nat-004-e2e.redb");
+
+    let key_bytes = [0x6Bu8; 32];
+    let mk_signer = || {
+        let mut copy = key_bytes;
+        ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut copy).expect("signer"),
+        )
+    };
+    let holder = mk_signer().address();
+    let now = MAINNET_NOW;
+    let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+
+    let builder_state = ConfigurableMockRpc::healthy();
+    let builder_url = spawn_configurable_mock_rpc(Arc::clone(&builder_state)).await;
+    let bc_cfg = || GuardianBroadcasterConfig {
+        ethereum_builders: vec![builder_url.clone()],
+        ethereum_bundle_method: L1BuilderMethod::EthSendBundle,
+        ..GuardianBroadcasterConfig::default()
+    };
+
+    let pin1 = pin_for_chain(Chain::EthereumMainnet, now);
+    let mut pin2 = pin1;
+    pin2.canonical_block_number = pin1.canonical_block_number.saturating_add(1);
+    pin2.canonical_block_hash = B256::repeat_byte(0xAB);
+    pin2.canonical_parent_hash = pin1.canonical_block_hash;
+    pin2.canonical_state_root = B256::repeat_byte(0xBC);
+
+    let mut plan_a = make_registered_plan(
+        Chain::EthereumMainnet,
+        now,
+        holder,
+        holder,
+        TARGET_EXIT_CONTRACT,
+        make_eoa_native_bounds(Chain::EthereumMainnet, holder, now + 600),
+        CustodyExitArtifact::EoaNativeArg,
+    );
+    let mut plan_dup_nonce = make_registered_plan(
+        Chain::EthereumMainnet,
+        now.saturating_add(1), // Distinct deadline -> distinct calldata & ExecutableId at same nonce=0!
+        holder,
+        holder,
+        TARGET_EXIT_CONTRACT,
+        make_eoa_native_bounds(Chain::EthereumMainnet, holder, now + 601),
+        CustodyExitArtifact::EoaNativeArg,
+    );
+    plan_dup_nonce.approval.intent_id = IntentId(B256::repeat_byte(0xD2));
+    recompute_plan_commitments(&mut plan_dup_nonce);
+    assert_ne!(
+        plan_a.outer_executable.id, plan_dup_nonce.outer_executable.id,
+        "duplicate-nonce test requires distinct executable IDs sharing nonce=0"
+    );
+
+    let mut plan_next_block = plan_a.clone();
+    plan_next_block.approval.intent_id = IntentId(B256::repeat_byte(0xD3));
+    if let Envelope::Eoa(ref mut tx) = plan_next_block.outer_executable.envelope {
+        tx.nonce = 1;
+    }
+    recompute_plan_commitments(&mut plan_next_block);
+    recompute_plan_commitments(&mut plan_a);
+
+    let mk_multi_db = || {
+        let mut db = MultiPinReplayDb::new();
+        db.insert(
+            pin1,
+            make_witness_db(holder, TARGET_EXIT_CONTRACT, STOP_RUNTIME_CODE),
+        );
+        let mut snap2 = OfflineWitnessSnapshot::new();
+        snap2.insert_eoa(holder, U256::from(10_000_000_000_000_000_000_u128), 1);
+        snap2.insert_contract(TARGET_EXIT_CONTRACT, STOP_RUNTIME_CODE, U256::ZERO, 1);
+        db.insert(
+            pin2,
+            OfflineWitnessDb::new(snap2, WitnessMissPolicy::AllowEmptyAccountLookup),
+        );
+        db
+    };
+
+    let mut daemon = GuardianDaemon::new(
+        test_daemon_config(Chain::EthereumMainnet),
+        test_hmac_key(),
+        ExecutionJournal::open(&db_path).expect("open"),
+        GuardianCustodyPolicy::EoaNativeArgOnly,
+        mk_multi_db(),
+        GuardianBroadcaster::new(bc_cfg()).expect("bc"),
+    )
+    .expect("daemon")
+    .with_signer(mk_signer())
+    .with_clock(clock.clone());
+    daemon.register_exit_plan(plan_a.clone()).expect("reg a");
+    daemon
+        .register_exit_plan(plan_dup_nonce.clone())
+        .expect("reg dup");
+    daemon
+        .register_exit_plan(plan_next_block.clone())
+        .expect("reg next");
+
+    let uuid1 = [0x91u8; 16];
+    let uuid_dup = [0x92u8; 16];
+    let uuid_next = [0x93u8; 16];
+
+    // 1. Submit Intent 1 (seq=1, nonce=0, pin1) -> Submitted!
+    let mut intent1 = make_trigger_intent_with_digest(
+        1,
+        pin1,
+        holder,
+        GuardianCustodyTier::Tier2EoaGuardian,
+        BundleConditioningMode::L1PrivateStandaloneCredible,
+        now + 10,
+        500_000_000_000_000,
+        plan_a.exit_plan_digest,
+    );
+    intent1.replacement_uuid = Some(uuid1);
+    sign_trigger_intent(&TEST_HMAC_KEY, &mut intent1).expect("sign 1");
+    let ack1 = daemon.handle_trigger_intent(&intent1).await;
+    assert_eq!(ack1.status, GuardianIntentStatus::Submitted, "{ack1:?}");
+
+    // 2. Submit duplicate-nonce Intent 2 (seq=2, nonce=0, uuid_dup) -> MUST be rejected with ZERO
+    //    partial writes (seq remains 1, uuid_dup NOT persisted)!
+    let mut intent_dup = make_trigger_intent_with_digest(
+        2,
+        pin1,
+        holder,
+        GuardianCustodyTier::Tier2EoaGuardian,
+        BundleConditioningMode::L1PrivateStandaloneCredible,
+        now + 10,
+        500_000_000_000_000,
+        plan_dup_nonce.exit_plan_digest,
+    );
+    intent_dup.replacement_uuid = Some(uuid_dup);
+    sign_trigger_intent(&TEST_HMAC_KEY, &mut intent_dup).expect("sign dup");
+    let ack_dup = daemon.handle_trigger_intent(&intent_dup).await;
+    assert_ne!(
+        ack_dup.status,
+        GuardianIntentStatus::Submitted,
+        "duplicate nonce must fail closed: {ack_dup:?}"
+    );
+    assert_eq!(
+        daemon.last_accepted_seq_for_chain(1),
+        Some(1),
+        "rolled-back duplicate nonce must not advance last_accepted_seq"
+    );
+
+    // 3. Submit consecutive-block Intent 3 (seq=2, nonce=1, pin2) -> reuses warm session cleanly
+    //    across block #N -> #N+1 and succeeds!
+    let mut intent_next = make_trigger_intent_with_digest(
+        2,
+        pin2,
+        holder,
+        GuardianCustodyTier::Tier2EoaGuardian,
+        BundleConditioningMode::L1PrivateStandaloneCredible,
+        now + 10,
+        500_000_000_000_000,
+        plan_next_block.exit_plan_digest,
+    );
+    intent_next.replacement_uuid = Some(uuid_next);
+    sign_trigger_intent(&TEST_HMAC_KEY, &mut intent_next).expect("sign next");
+    let ack_next = daemon.handle_trigger_intent(&intent_next).await;
+    assert_eq!(
+        ack_next.status,
+        GuardianIntentStatus::Submitted,
+        "consecutive-block intent must succeed with warm session isolation: {ack_next:?}"
+    );
+    assert_eq!(daemon.last_accepted_seq_for_chain(1), Some(2));
+    drop(daemon);
+
+    // 4. Restart daemon from disk: seq=2 persisted, and block-indexed cancel on pin1 cancels ONLY
+    //    uuid1 (NEVER uuid_dup which was atomically rolled back!).
+    let mut restarted = GuardianDaemon::new(
+        test_daemon_config(Chain::EthereumMainnet),
+        test_hmac_key(),
+        ExecutionJournal::open(&db_path).expect("reopen"),
+        GuardianCustodyPolicy::EoaNativeArgOnly,
+        mk_multi_db(),
+        GuardianBroadcaster::new(bc_cfg()).expect("bc"),
+    )
+    .expect("restarted")
+    .with_clock(clock);
+    assert_eq!(restarted.last_accepted_seq_for_chain(1), Some(2));
+
+    let mut cancel = ProtectionIntentCancel {
+        intent_seq: 3,
+        chain_id: Chain::EthereumMainnet.chain_id().0,
+        reorg_epoch: 2,
+        orphaned_block_hash: B256Bytes::from(pin1.canonical_block_hash),
+        replacement_uuids: Vec::new(),
+        expires_at_unix_secs: now + 8,
+        ipc_auth_hmac: [0u8; 32],
+    };
+    sign_intent_cancel(&TEST_HMAC_KEY, &mut cancel).expect("sign cancel");
+    let cancel_ack = restarted.handle_intent_cancel(&cancel).await;
+    assert_eq!(
+        cancel_ack.status,
+        GuardianIntentStatus::Cancelled,
+        "{cancel_ack:?}"
+    );
+
+    let reqs = builder_state.requests.lock().await;
+    let cancel_uuids: Vec<&str> = reqs
+        .iter()
+        .filter(|r| r["method"] == "eth_cancelBundle")
+        .filter_map(|r| r["params"][0]["replacementUuid"].as_str())
+        .collect();
+    assert_eq!(
+        cancel_uuids,
+        vec!["91919191-9191-9191-9191-919191919191"],
+        "only committed uuid1 may be cancelled; rolled-back uuid_dup must never exist"
+    );
+}
