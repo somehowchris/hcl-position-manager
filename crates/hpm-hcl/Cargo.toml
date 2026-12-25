@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["fancy-diagnostics"]
-fancy-diagnostics = ["dep:miette", "miette?/fancy"]
+fancy-diagnostics = ["dep:miette", "miette?/derive", "miette?/fancy"]
 
 [lib]
 bench = false

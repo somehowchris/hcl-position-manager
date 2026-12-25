@@ -97,10 +97,11 @@ pub fn analyze(req_json: &str) -> String {
         let mut slot = cell.borrow_mut();
         let doc = slot.as_mut()?;
         if !doc.matches_analyze_key(
+            req.source.as_str(),
             source_hash,
-            req.source.len(),
             bindings_hash,
             req.path.as_deref(),
+            req.cursor_utf16,
         ) {
             return None;
         }
@@ -192,5 +193,111 @@ mod tests {
 
         let def_err: HclDefinitionResponse = serde_json::from_str(&definition("bad")).unwrap();
         assert!(def_err.definition.is_none());
+    }
+
+    #[test]
+    fn analyze_doc_cache_invalidates_fallback_graph_when_recovery_cursor_changes() {
+        use std::collections::BTreeMap;
+
+        use hpm_hcl::intel::Utf16Mapper;
+
+        use crate::analyzer::analyze_hcl;
+
+        // Clear thread-local state so this test is self-contained.
+        DOC_CACHE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        CATALOG.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+
+        let src = "workspace \"demo\" {\n  schema_version = \"1.0.0\"\n}\n\nasset \"weth_base\" {\n  chain    = \"base\"\n  address  = \"0x4200000000000000000000000000000000000006\"\n  decimals = 18\n}\n\nposition \"typing\" {\n  chain         = \"base\"\n  receipt_asset = asset.";
+        let mapper = Utf16Mapper::new(src);
+        let after_dot_u16 = mapper.byte_to_utf16(src.len());
+
+        // 1. Analyze without cursor: `receipt_asset = asset.` is not blanked so `pos:typing` is absent.
+        let req_none = serde_json::json!({
+            "version": 1,
+            "path": "strategy.hcl",
+            "source": src,
+            "cursor_utf16": null,
+            "input_bindings": {}
+        })
+        .to_string();
+        let resp_none: HclAnalyzeResponse = serde_json::from_str(&analyze(&req_none)).unwrap();
+        assert!(!resp_none.ok);
+        assert!(
+            !resp_none.graph.nodes.iter().any(|n| n.id == "pos:typing"),
+            "cursor-less syntax-error analyze must not recover unblanked incomplete line"
+        );
+
+        // Even if `complete` updates `CachedDoc.recovered` for `after_dot_u16`, the cached
+        // fallback graph in `last_response` is still stale and must be invalidated on `analyze`.
+        let comp_req = serde_json::json!({
+            "source": src,
+            "cursor_utf16": after_dot_u16
+        })
+        .to_string();
+        let completions: HclCompletionsResponse =
+            serde_json::from_str(&complete(&comp_req)).unwrap();
+        assert!(completions.items.iter().any(|i| i.label == "weth_base"));
+
+        // 2. Analyze the exact same buffer with cursor after the dot: cache must invalidate and
+        // rebuild the fallback graph identically to a fresh uncached `analyze_hcl`.
+        let req_dot = serde_json::json!({
+            "version": 2,
+            "path": "strategy.hcl",
+            "source": src,
+            "cursor_utf16": after_dot_u16,
+            "input_bindings": {}
+        })
+        .to_string();
+        let resp_dot: HclAnalyzeResponse = serde_json::from_str(&analyze(&req_dot)).unwrap();
+        let fresh_dot = analyze_hcl(
+            None,
+            &HclAnalyzeRequest {
+                version: 2,
+                path: Some("strategy.hcl".to_owned()),
+                source: src.to_owned(),
+                cursor_utf16: Some(after_dot_u16),
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert!(
+            resp_dot.graph.nodes.iter().any(|n| n.id == "pos:typing"),
+            "moving cursor onto incomplete line must recover pos:typing in fallback graph; got {:?}",
+            resp_dot
+                .graph
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            resp_dot, fresh_dot,
+            "cached analyze after cursor recovery transition must match fresh analyze identically"
+        );
+
+        // 3. Moving cursor back onto a complete line must also match a fresh analyze identically.
+        let req_line1 = serde_json::json!({
+            "version": 3,
+            "path": "strategy.hcl",
+            "source": src,
+            "cursor_utf16": 0,
+            "input_bindings": {}
+        })
+        .to_string();
+        let resp_line1: HclAnalyzeResponse = serde_json::from_str(&analyze(&req_line1)).unwrap();
+        let fresh_line1 = analyze_hcl(
+            None,
+            &HclAnalyzeRequest {
+                version: 3,
+                path: Some("strategy.hcl".to_owned()),
+                source: src.to_owned(),
+                cursor_utf16: Some(0),
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert_eq!(resp_line1, fresh_line1);
     }
 }

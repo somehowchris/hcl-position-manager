@@ -200,6 +200,10 @@ pub(crate) struct CachedDoc {
     input_bindings_hash: [u8; 32],
     path: Option<String>,
     has_syntax_errors: bool,
+    /// Cursor recovery patch key used to construct `last_response.graph` when `has_syntax_errors`.
+    /// Stored separately from `recovered` because `complete`/`hover`/`definition` may update
+    /// `recovered` without rebuilding `last_response.graph`.
+    fallback_graph_patch_key: Option<(usize, usize)>,
     arena: AstArena,
     line_index: Utf16LineIndex,
     syms: Option<DocumentSymbols>,
@@ -214,14 +218,28 @@ impl CachedDoc {
 
     pub(crate) fn matches_analyze_key(
         &self,
+        source: &str,
         source_hash: [u8; 32],
-        source_len: usize,
         input_bindings_hash: [u8; 32],
         path: Option<&str>,
+        cursor_utf16: Option<usize>,
     ) -> bool {
-        self.matches_source(source_hash, source_len)
-            && self.input_bindings_hash == input_bindings_hash
-            && self.path.as_deref() == path
+        if !self.matches_source(source_hash, source.len())
+            || self.input_bindings_hash != input_bindings_hash
+            || self.path.as_deref() != path
+        {
+            return false;
+        }
+        if self.has_syntax_errors {
+            let desired_patch_key = cursor_utf16.and_then(|c| {
+                let mapper = Utf16Mapper::from_index(source, &self.line_index);
+                cursor_recovery_patch_key(source, mapper.utf16_to_byte(c))
+            });
+            if self.fallback_graph_patch_key != desired_patch_key {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns `(arena, syms, line_index)` for cursor queries at `cursor_utf16`, reusing the
@@ -445,6 +463,7 @@ pub(crate) fn analyze_hcl_internal(
         .cursor_utf16
         .and_then(|caret| compute_active_node_id(&graph.nodes, caret));
 
+    let fallback_graph_patch_key = cached_recovered.as_ref().and_then(|v| v.patch_key);
     let cached = match retain {
         RetainCache::Skip => None,
         RetainCache::Populate => Some(CachedDoc {
@@ -453,6 +472,7 @@ pub(crate) fn analyze_hcl_internal(
             input_bindings_hash: blake3_hash_str_map(&req.input_bindings),
             path: req.path.as_deref().map(String::from),
             has_syntax_errors,
+            fallback_graph_patch_key,
             arena: root_arena,
             line_index,
             syms: None,

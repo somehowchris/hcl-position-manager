@@ -11,7 +11,7 @@
 
 // Deterministically stamped by `scripts/build-wasm.sh` from SHA-256 of the emitted assets so
 // `Cache-Control: immutable` on `/wasm/*` remains 100% safe across rebuilds.
-const WASM_ASSET_VERSION = "38d347bdc5de";
+const WASM_ASSET_VERSION = "32e2d4dbd311";
 
 let initPromise = null;
 let wasmModule = null;
@@ -80,43 +80,95 @@ async function decompressCatalogBytes(buffer) {
 async function decompressCatalogResponse(resp) {
   if (resp.body && typeof DecompressionStream !== "undefined") {
     const reader = resp.body.getReader();
-    const first = await reader.read();
-    if (first.done || !first.value) {
-      return "";
-    }
-    const head = first.value;
-    const isGzip = head.byteLength >= 2 && head[0] === 0x1f && head[1] === 0x8b;
-    if (!isGzip) {
-      if (head.byteLength > MAX_CATALOG_BYTES) {
+    const bufferedChunks = [];
+    let bufferedBytes = 0;
+    let sig0 = -1;
+    let sig1 = -1;
+    let reachedEof = false;
+
+    // Accumulate at least 2 bytes (or until EOF) before inspecting the gzip magic header
+    // (`0x1f 0x8b`) so a chunk boundary after byte 0 never misclassifies gzipped input as UTF-8.
+    while (bufferedBytes < 2) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reachedEof = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      const chunk =
+        value instanceof Uint8Array
+          ? value
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      bufferedBytes += chunk.byteLength;
+      if (bufferedBytes > MAX_CATALOG_BYTES) {
         await reader.cancel();
         throw new Error("Catalog payload exceeds 16 MiB safety limit");
       }
-      const chunks = [head];
-      let total = head.byteLength;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        total += value.byteLength;
-        if (total > MAX_CATALOG_BYTES) {
-          await reader.cancel();
-          throw new Error("Catalog payload exceeds 16 MiB safety limit");
-        }
-        chunks.push(value);
-      }
-      return decodeChunksUtf8(chunks, total);
-    }
-    const replayStream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(head);
-      },
-      async pull(controller) {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
+      for (let i = 0; i < chunk.byteLength && sig1 === -1; i += 1) {
+        if (sig0 === -1) {
+          sig0 = chunk[i];
         } else {
-          controller.enqueue(value);
+          sig1 = chunk[i];
+        }
+      }
+      bufferedChunks.push(chunk);
+    }
+
+    if (bufferedBytes === 0) {
+      return "";
+    }
+
+    const isGzip = bufferedBytes >= 2 && sig0 === 0x1f && sig1 === 0x8b;
+    if (!isGzip) {
+      if (!reachedEof) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (!value || value.byteLength === 0) {
+            continue;
+          }
+          const chunk =
+            value instanceof Uint8Array
+              ? value
+              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          bufferedBytes += chunk.byteLength;
+          if (bufferedBytes > MAX_CATALOG_BYTES) {
+            await reader.cancel();
+            throw new Error("Catalog payload exceeds 16 MiB safety limit");
+          }
+          bufferedChunks.push(chunk);
+        }
+      }
+      return decodeChunksUtf8(bufferedChunks, bufferedBytes);
+    }
+
+    let replayIdx = 0;
+    const replayStream = new ReadableStream({
+      async pull(controller) {
+        if (replayIdx < bufferedChunks.length) {
+          controller.enqueue(bufferedChunks[replayIdx]);
+          replayIdx += 1;
+          return;
+        }
+        if (reachedEof) {
+          controller.close();
+          return;
+        }
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            reachedEof = true;
+            controller.close();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+            return;
+          }
         }
       },
       cancel(reason) {
