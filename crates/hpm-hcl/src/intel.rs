@@ -4228,40 +4228,323 @@ pub fn extract_ast_fallback_graph(
     extract_ast_fallback_graph_from_arena(&arena, mapper, diagnostics)
 }
 
+#[inline]
+fn summary_expr_string(arena: &AstArena, expr_id: ExprId) -> Option<&str> {
+    let expr = arena.get_expr(expr_id)?;
+    if let ExprKind::String(sym) = expr.kind {
+        arena.resolve(sym)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn summary_traversal_leaf_sym(arena: &AstArena, expr_id: ExprId) -> Option<hpm_domain::Sym> {
+    let expr = arena.get_expr(expr_id)?;
+    match expr.kind {
+        ExprKind::Traversal { ops, .. } => {
+            let last = arena.traversal_ops(ops).last()?;
+            if let TraversalOpKind::GetAttr(sym) = last.kind {
+                Some(sym)
+            } else {
+                None
+            }
+        }
+        ExprKind::String(sym) | ExprKind::Var(sym) => Some(sym),
+        _ => None,
+    }
+}
+
+struct UniqueChains<'a> {
+    items: smallvec::SmallVec<[&'a str; 8]>,
+    overflow: Option<std::collections::HashSet<&'a str>>,
+}
+
+impl<'a> UniqueChains<'a> {
+    const LINEAR_CAP: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            items: smallvec::SmallVec::new(),
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, chain: &'a str) {
+        if let Some(set) = self.overflow.as_mut() {
+            if set.insert(chain) {
+                self.items.push(chain);
+            }
+            return;
+        }
+        if self.items.contains(&chain) {
+            return;
+        }
+        self.items.push(chain);
+        if self.items.len() >= Self::LINEAR_CAP {
+            let mut set =
+                std::collections::HashSet::with_capacity(self.items.len().saturating_mul(2));
+            for &existing in &self.items {
+                set.insert(existing);
+            }
+            self.overflow = Some(set);
+        }
+    }
+
+    fn into_sorted_vec(mut self) -> Vec<String> {
+        self.items.sort_unstable();
+        self.items.into_iter().map(String::from).collect()
+    }
+}
+
+fn scan_use_summary_attrs<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+) -> (Option<&'a str>, Option<hpm_domain::Sym>) {
+    let mut chain: Option<&'a str> = None;
+    let mut parent: Option<hpm_domain::Sym> = None;
+    let mut template_expr: Option<ExprId> = None;
+    let mut seen_params = false;
+    let mut seen_template = false;
+
+    for &attr_id in arena.child_attrs(block.attrs) {
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let Some(key) = arena.resolve(attr.key) else {
+            continue;
+        };
+        if !seen_params && key == "params" {
+            seen_params = true;
+            if let Some(expr) = arena.get_expr(attr.value)
+                && let ExprKind::Object(entries) = expr.kind
+            {
+                for entry in arena.object_entries(entries) {
+                    if let ObjectKeyKind::Ident(sym) = entry.key
+                        && let Some(k) = arena.resolve(sym)
+                    {
+                        if k == "chain"
+                            && let Some(c) = summary_expr_string(arena, entry.value)
+                        {
+                            chain = Some(c);
+                        } else if k == "parent" {
+                            parent = summary_traversal_leaf_sym(arena, entry.value);
+                        }
+                    }
+                }
+            }
+            if seen_template {
+                break;
+            }
+        } else if !seen_template && key == "template" {
+            seen_template = true;
+            template_expr = Some(attr.value);
+            if seen_params {
+                break;
+            }
+        }
+    }
+
+    if chain.is_none()
+        && let Some(expr_id) = template_expr
+        && let Some(tpl) = summary_expr_string(arena, expr_id)
+    {
+        if tpl.contains("_base") {
+            chain = Some("base");
+        } else if tpl.contains("_mainnet") {
+            chain = Some("mainnet");
+        } else if tpl.contains("_arbitrum") {
+            chain = Some("arbitrum");
+        } else if tpl.contains("_optimism") {
+            chain = Some("optimism");
+        }
+    }
+    (chain, parent)
+}
+
+#[inline]
+fn sym_bitset_insert(words: &mut [u64], sym: hpm_domain::Sym) {
+    if let Ok(idx) = usize::try_from(sym.0)
+        && let Some(slot) = words.get_mut(idx >> 6)
+    {
+        *slot |= 1u64 << (sym.0 & 63);
+    }
+}
+
+#[inline]
+fn sym_bitset_contains(words: &[u64], sym: hpm_domain::Sym) -> bool {
+    usize::try_from(sym.0).is_ok_and(|idx| {
+        words
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (sym.0 & 63))) != 0)
+    })
+}
+
+fn position_sym_word_len(arena: &AstArena) -> usize {
+    let mut max_sym: u32 = 0;
+    let mut has_pos = false;
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(label) = arena.labels(block.labels).first()
+            && arena.resolve(label.value).is_some()
+        {
+            max_sym = max_sym.max(label.value.0);
+            has_pos = true;
+        }
+    }
+    if has_pos {
+        usize::try_from(max_sym)
+            .map_or(0, |m| m.saturating_add(1))
+            .saturating_add(63)
+            >> 6
+    } else {
+        0
+    }
+}
+
+fn populate_position_sym_bitset(arena: &AstArena, words: &mut [u64]) {
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(label) = arena.labels(block.labels).first()
+            && arena.resolve(label.value).is_some()
+        {
+            sym_bitset_insert(words, label.value);
+        }
+    }
+}
+
+fn scan_position_summary_attrs<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+) -> (&'a str, Option<hpm_domain::Sym>) {
+    let mut chain_expr: Option<ExprId> = None;
+    let mut parent_expr: Option<ExprId> = None;
+    for &attr_id in arena.child_attrs(block.attrs) {
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let Some(key) = arena.resolve(attr.key) else {
+            continue;
+        };
+        if chain_expr.is_none() && key == "chain" {
+            chain_expr = Some(attr.value);
+            if parent_expr.is_some() {
+                break;
+            }
+        } else if parent_expr.is_none() && key == "parent" {
+            parent_expr = Some(attr.value);
+            if chain_expr.is_some() {
+                break;
+            }
+        }
+    }
+    let chain = chain_expr
+        .and_then(|e| summary_expr_string(arena, e))
+        .unwrap_or("unknown");
+    let parent = parent_expr.and_then(|e| summary_traversal_leaf_sym(arena, e));
+    (chain, parent)
+}
+
+fn scan_action_summary_attrs<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+) -> (&'a str, Option<&'a str>, Option<hpm_domain::Sym>) {
+    let mut chain_expr: Option<ExprId> = None;
+    let mut src_expr: Option<ExprId> = None;
+    let mut dst_expr: Option<ExprId> = None;
+    let mut pos_expr: Option<ExprId> = None;
+    for &attr_id in arena.child_attrs(block.attrs) {
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let Some(key) = arena.resolve(attr.key) else {
+            continue;
+        };
+        match key {
+            "chain" if chain_expr.is_none() => chain_expr = Some(attr.value),
+            "source_chain" if src_expr.is_none() => src_expr = Some(attr.value),
+            "dest_chain" if dst_expr.is_none() => dst_expr = Some(attr.value),
+            "position" if pos_expr.is_none() => pos_expr = Some(attr.value),
+            _ => {}
+        }
+    }
+    let chain = chain_expr
+        .and_then(|e| summary_expr_string(arena, e))
+        .or_else(|| src_expr.and_then(|e| summary_expr_string(arena, e)))
+        .unwrap_or("unknown");
+    let dest = dst_expr.and_then(|e| summary_expr_string(arena, e));
+    let pos = pos_expr.and_then(|e| summary_traversal_leaf_sym(arena, e));
+    (chain, dest, pos)
+}
+
+fn collect_overflow_position_names(arena: &AstArena) -> BTreeSet<&str> {
+    let mut set = BTreeSet::new();
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(name) = first_block_label(arena, block)
+        {
+            set.insert(name);
+        }
+    }
+    set
+}
+
 /// Extracts [`LiveGraphSummaryDto`] metrics directly from an already-parsed [`AstArena`].
 ///
 /// Matches [`extract_ast_fallback_graph_from_arena`]'s `.summary` without allocating per-block
 /// [`LiveGraphNodeDto`], [`LiveGraphEdgeDto`], or UTF-16 spans.
 #[must_use]
 pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSummaryDto {
-    let mut chains_set: BTreeSet<&str> = BTreeSet::new();
-    let mut position_ids: BTreeSet<&str> = BTreeSet::new();
+    const STACK_WORDS: usize = 256;
+    const MAX_BITSET_WORDS: usize = 1usize << 20;
 
-    for block in arena.blocks(&arena.top_blocks) {
-        if block.kind == BlockKind::Position
-            && let Some(name) = first_block_label(arena, block)
-        {
-            position_ids.insert(name);
-        }
+    let word_len = position_sym_word_len(arena);
+    let mut stack_words = [0u64; STACK_WORDS];
+    let mut heap_words = Vec::new();
+    let mut overflow_positions: Option<BTreeSet<&str>> = None;
+    let pos_words: &mut [u64] = if word_len <= STACK_WORDS {
+        stack_words.get_mut(..word_len).unwrap_or(&mut [])
+    } else if word_len <= MAX_BITSET_WORDS {
+        heap_words.resize(word_len, 0u64);
+        heap_words.as_mut_slice()
+    } else {
+        overflow_positions = Some(collect_overflow_position_names(arena));
+        &mut []
+    };
+    if overflow_positions.is_none() && word_len > 0 {
+        populate_position_sym_bitset(arena, pos_words);
     }
+    let has_position_sym = |sym: hpm_domain::Sym| -> bool {
+        overflow_positions.as_ref().map_or_else(
+            || sym_bitset_contains(pos_words, sym),
+            |set| arena.resolve(sym).is_some_and(|name| set.contains(name)),
+        )
+    };
 
+    let mut chains_acc = UniqueChains::new();
     let mut node_count = 0usize;
     let mut edge_count = 0usize;
     let mut position_count = 0usize;
     let mut action_count = 0usize;
 
     for block in arena.blocks(&arena.top_blocks) {
-        if first_block_label(arena, block).is_none() {
+        if arena
+            .labels(block.labels)
+            .first()
+            .and_then(|l| arena.resolve(l.value))
+            .is_none()
+        {
             continue;
         }
         match block.kind {
             BlockKind::Position => {
                 node_count = node_count.saturating_add(1);
                 position_count = position_count.saturating_add(1);
-                let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
-                chains_set.insert(chain);
-                if let Some(parent_name) = find_traversal_leaf_attr_str(arena, block, "parent")
-                    && position_ids.contains(parent_name)
+                let (chain, parent_opt) = scan_position_summary_attrs(arena, block);
+                chains_acc.insert(chain);
+                if let Some(parent_sym) = parent_opt
+                    && has_position_sym(parent_sym)
                 {
                     edge_count = edge_count.saturating_add(1);
                 }
@@ -4269,10 +4552,10 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
             BlockKind::Use => {
                 node_count = node_count.saturating_add(1);
                 action_count = action_count.saturating_add(1);
-                let (chain_opt, parent_opt) = extract_use_params_hints_str(arena, block);
-                chains_set.insert(chain_opt.unwrap_or("unknown"));
-                if let Some(parent_name) = parent_opt
-                    && position_ids.contains(parent_name)
+                let (chain_opt, parent_opt) = scan_use_summary_attrs(arena, block);
+                chains_acc.insert(chain_opt.unwrap_or("unknown"));
+                if let Some(parent_sym) = parent_opt
+                    && has_position_sym(parent_sym)
                 {
                     edge_count = edge_count.saturating_add(1);
                 }
@@ -4281,20 +4564,18 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
                 node_count = node_count.saturating_add(1);
                 action_count = action_count.saturating_add(1);
                 let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
-                chains_set.insert(chain);
+                chains_acc.insert(chain);
             }
             BlockKind::Action(_) => {
                 node_count = node_count.saturating_add(1);
                 action_count = action_count.saturating_add(1);
-                let chain = find_string_attr(arena, block, "chain")
-                    .or_else(|| find_string_attr(arena, block, "source_chain"))
-                    .unwrap_or("unknown");
-                chains_set.insert(chain);
-                if let Some(dest) = find_string_attr(arena, block, "dest_chain") {
-                    chains_set.insert(dest);
+                let (chain, dest_opt, pos_opt) = scan_action_summary_attrs(arena, block);
+                chains_acc.insert(chain);
+                if let Some(dest) = dest_opt {
+                    chains_acc.insert(dest);
                 }
-                if let Some(p) = find_traversal_leaf_attr_str(arena, block, "position")
-                    && position_ids.contains(p)
+                if let Some(pos_sym) = pos_opt
+                    && has_position_sym(pos_sym)
                 {
                     edge_count = edge_count.saturating_add(1);
                 }
@@ -4303,7 +4584,7 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
         }
     }
 
-    let chains: Vec<String> = chains_set.into_iter().map(String::from).collect();
+    let chains = chains_acc.into_sorted_vec();
     LiveGraphSummaryDto {
         node_count,
         edge_count,
@@ -4318,6 +4599,163 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
         netted_flows: 0,
         merged_swaps: 0,
         eliminated_bridges: 0,
+    }
+}
+
+#[cfg(test)]
+mod fallback_summary_bitset_tests {
+    use super::*;
+
+    fn assert_summary_matches_full_graph(source: &str) -> AstArena {
+        let arena = parse_best_effort(source, None);
+        let mapper = Utf16Mapper::new(source);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
+        assert_eq!(summary, full.summary);
+        arena
+    }
+
+    #[test]
+    fn fallback_summary_matches_full_graph_on_normal_unknown_and_duplicate_blocks() {
+        let source = r#"
+workspace "demo" {
+  async_strategy = "sequential_source_first"
+}
+position "root_vault" {
+  chain = "base"
+}
+position "root_vault" {
+  chain = "base"
+  parent = position.root_vault
+}
+position "child_vault" {
+  chain = "ethereum"
+  parent = position.root_vault
+}
+position "orphan_vault" {
+  parent = position.does_not_exist
+}
+use "tpl_base_hint" {
+  template = "aave_v3_supply_base"
+  params = {
+    parent = position.root_vault
+  }
+}
+use "tpl_explicit_chain" {
+  template = "ignored_mainnet"
+  params = {
+    chain = "optimism",
+    parent = position.child_vault
+  }
+}
+read "spot_price" {
+  chain = "base"
+}
+read "untyped_read" {
+}
+swap "leg_a" {
+  chain = "base"
+  position = position.child_vault
+}
+bridge "cross_leg" {
+  source_chain = "ethereum"
+  dest_chain = "arbitrum"
+  position = position.does_not_exist
+}
+"#;
+        let arena = assert_summary_matches_full_graph(source);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary.position_count, 4);
+        assert_eq!(summary.action_count, 6);
+        assert_eq!(summary.edge_count, 5);
+        assert_eq!(
+            summary.chains,
+            vec!["arbitrum", "base", "ethereum", "optimism", "unknown"]
+        );
+
+        // Also verify parity under best-effort recovery of duplicate/malformed blocks.
+        let malformed = r#"
+position "ok_pos" {
+  chain = "base"
+}
+swap "dup_attr_block" {
+  chain = "base"
+  chain = "ignored"
+  position = position.ok_pos
+}
+use "broken_obj" {
+  template = "vault_arbitrum"
+  params = {
+    chain = "optimism",
+    parent = position.ok_pos
+  }
+}
+"#;
+        let _ = assert_summary_matches_full_graph(malformed);
+    }
+
+    #[test]
+    fn fallback_summary_matches_full_graph_at_6000_blocks_with_heap_bitset_promotion() {
+        let mut src = String::with_capacity(512 * 1024);
+        // 3,000 positions + 3,000 actions with unique string attributes so interned symbols > 16,384,
+        // forcing `position_sym_word_len(&arena) > STACK_WORDS (256)` heap bitset promotion.
+        for i in 0..3_000usize {
+            let chain = match i % 4 {
+                0 => "base",
+                1 => "ethereum",
+                2 => "arbitrum",
+                _ => "optimism",
+            };
+            let _ = writeln!(
+                src,
+                "position \"pos_{i}\" {{\n  chain = \"{chain}\"\n  note_a = \"sym_a_{i}\"\n  note_b = \"sym_b_{i}\"\n  note_c = \"sym_c_{i}\"\n  note_d = \"sym_d_{i}\"\n  note_e = \"sym_e_{i}\"\n}}"
+            );
+        }
+        for i in 0..3_000usize {
+            if i % 3 == 0 {
+                let _ = writeln!(
+                    src,
+                    "use \"use_{i}\" {{\n  template = \"vault_base\"\n  params = {{ parent = position.pos_{i} }}\n}}"
+                );
+            } else if i % 3 == 1 {
+                let _ = writeln!(
+                    src,
+                    "swap \"swap_{i}\" {{\n  chain = \"base\"\n  position = position.pos_{i}\n}}"
+                );
+            } else {
+                let _ = writeln!(
+                    src,
+                    "bridge \"br_{i}\" {{\n  source_chain = \"ethereum\"\n  dest_chain = \"base\"\n  position = position.missing_{i}\n}}"
+                );
+            }
+        }
+
+        let arena = assert_summary_matches_full_graph(&src);
+        assert!(
+            position_sym_word_len(&arena) > 256,
+            "expected > 16,384 interned symbols to exercise heap bitset fallback"
+        );
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary.position_count, 3_000);
+        assert_eq!(summary.action_count, 3_000);
+        assert_eq!(summary.edge_count, 2_000);
+    }
+
+    #[test]
+    fn fallback_summary_promotes_unique_chains_above_linear_cap_with_exact_sorted_parity() {
+        let mut src = String::new();
+        for i in 0..64usize {
+            let _ = writeln!(src, "position \"p_{i}\" {{\n  chain = \"chain_{i:02}\"\n}}");
+            // Duplicate chain on every second block.
+            let _ = writeln!(
+                src,
+                "read \"r_{i}\" {{\n  chain = \"chain_{:02}\"\n}}",
+                i % 32
+            );
+        }
+        let arena = assert_summary_matches_full_graph(&src);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary.chains.len(), 64);
     }
 }
 
