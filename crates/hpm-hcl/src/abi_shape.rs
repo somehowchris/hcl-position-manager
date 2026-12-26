@@ -250,6 +250,9 @@ fn shape_of_type(ty: &str, components: &[Param]) -> Result<AbiShape, AbiShapeErr
         }
         return shape_of_params(components);
     }
+    if let Some(scalar) = parse_canonical_scalar_fast(ty) {
+        return Ok(AbiShape::Scalar(scalar));
+    }
     let scalar = match DynSolType::parse(ty).map_err(|_| unsupported())? {
         DynSolType::Bool => AbiScalar::Bool,
         DynSolType::Address => AbiScalar::Address,
@@ -263,6 +266,108 @@ fn shape_of_type(ty: &str, components: &[Param]) -> Result<AbiShape, AbiShapeErr
         _ => return Err(unsupported()),
     };
     Ok(AbiShape::Scalar(scalar))
+}
+
+/// Fast-path matcher for canonical Solidity scalar type names without invoking `DynSolType::parse`.
+/// Returns `None` for any non-canonical, compound, or unrecognized type so callers fall back to
+/// `DynSolType::parse` with identical semantics and diagnostics.
+fn parse_canonical_scalar_fast(ty: &str) -> Option<AbiScalar> {
+    match ty {
+        "uint256" | "uint" => return Some(AbiScalar::Uint(256)),
+        "address" => return Some(AbiScalar::Address),
+        "bool" => return Some(AbiScalar::Bool),
+        "bytes32" => return Some(AbiScalar::FixedBytes(32)),
+        "bytes" => return Some(AbiScalar::Bytes),
+        "string" => return Some(AbiScalar::String),
+        "int256" | "int" => return Some(AbiScalar::Int(256)),
+        _ => {}
+    }
+    if let Some(bits) = ty.strip_prefix("uint") {
+        return parse_canonical_int_bits(bits).map(AbiScalar::Uint);
+    }
+    if let Some(bits) = ty.strip_prefix("int") {
+        return parse_canonical_int_bits(bits).map(AbiScalar::Int);
+    }
+    if let Some(len) = ty.strip_prefix("bytes") {
+        return parse_canonical_fixed_bytes_len(len).map(AbiScalar::FixedBytes);
+    }
+    None
+}
+
+fn parse_canonical_int_bits(bits: &str) -> Option<u16> {
+    match bits {
+        "8" => Some(8),
+        "16" => Some(16),
+        "24" => Some(24),
+        "32" => Some(32),
+        "40" => Some(40),
+        "48" => Some(48),
+        "56" => Some(56),
+        "64" => Some(64),
+        "72" => Some(72),
+        "80" => Some(80),
+        "88" => Some(88),
+        "96" => Some(96),
+        "104" => Some(104),
+        "112" => Some(112),
+        "120" => Some(120),
+        "128" => Some(128),
+        "136" => Some(136),
+        "144" => Some(144),
+        "152" => Some(152),
+        "160" => Some(160),
+        "168" => Some(168),
+        "176" => Some(176),
+        "184" => Some(184),
+        "192" => Some(192),
+        "200" => Some(200),
+        "208" => Some(208),
+        "216" => Some(216),
+        "224" => Some(224),
+        "232" => Some(232),
+        "240" => Some(240),
+        "248" => Some(248),
+        "256" => Some(256),
+        _ => None,
+    }
+}
+
+fn parse_canonical_fixed_bytes_len(len: &str) -> Option<u8> {
+    match len {
+        "1" => Some(1),
+        "2" => Some(2),
+        "3" => Some(3),
+        "4" => Some(4),
+        "5" => Some(5),
+        "6" => Some(6),
+        "7" => Some(7),
+        "8" => Some(8),
+        "9" => Some(9),
+        "10" => Some(10),
+        "11" => Some(11),
+        "12" => Some(12),
+        "13" => Some(13),
+        "14" => Some(14),
+        "15" => Some(15),
+        "16" => Some(16),
+        "17" => Some(17),
+        "18" => Some(18),
+        "19" => Some(19),
+        "20" => Some(20),
+        "21" => Some(21),
+        "22" => Some(22),
+        "23" => Some(23),
+        "24" => Some(24),
+        "25" => Some(25),
+        "26" => Some(26),
+        "27" => Some(27),
+        "28" => Some(28),
+        "29" => Some(29),
+        "30" => Some(30),
+        "31" => Some(31),
+        "32" => Some(32),
+        _ => None,
+    }
 }
 
 /// `text` if it is canonical decimal text: digits only, no sign, no leading zero except `0`
@@ -1568,6 +1673,233 @@ mod tests {
                 "{ty}"
             );
         }
+    }
+
+    fn reference_scalar_via_dyn_sol(ty: &str) -> Result<AbiScalar, AbiShapeError> {
+        let unsupported = || AbiShapeError::UnsupportedType {
+            ty: String::from(ty),
+        };
+        match DynSolType::parse(ty).map_err(|_| unsupported())? {
+            DynSolType::Bool => Ok(AbiScalar::Bool),
+            DynSolType::Address => Ok(AbiScalar::Address),
+            DynSolType::Bytes => Ok(AbiScalar::Bytes),
+            DynSolType::String => Ok(AbiScalar::String),
+            DynSolType::Uint(bits) => Ok(AbiScalar::Uint(
+                u16::try_from(bits).map_err(|_| unsupported())?,
+            )),
+            DynSolType::Int(bits) => Ok(AbiScalar::Int(
+                u16::try_from(bits).map_err(|_| unsupported())?,
+            )),
+            DynSolType::FixedBytes(len) => Ok(AbiScalar::FixedBytes(
+                u8::try_from(len).map_err(|_| unsupported())?,
+            )),
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn reference_shape_of_type(ty: &str, components: &[Param]) -> Result<AbiShape, AbiShapeError> {
+        let unsupported = || AbiShapeError::UnsupportedType {
+            ty: String::from(ty),
+        };
+        if let Some(head) = ty.strip_suffix(']') {
+            let (inner, len) = head.rsplit_once('[').ok_or_else(unsupported)?;
+            let element = Box::new(reference_shape_of_type(inner, components)?);
+            return if len.is_empty() {
+                Ok(AbiShape::Array(element))
+            } else {
+                let len = canonical_decimal(len).ok_or_else(unsupported)?;
+                let len = u16::try_from(len).map_err(|_| unsupported())?;
+                if len == 0 {
+                    return Err(AbiShapeError::InvalidShape(ShapeDefect::ZeroLengthArray));
+                }
+                Ok(AbiShape::FixedArray(element, len))
+            };
+        }
+        if ty == "tuple" {
+            if components.is_empty() {
+                return Err(unsupported());
+            }
+            return components
+                .iter()
+                .map(|p| {
+                    Ok((
+                        param_name(p),
+                        reference_shape_of_type(&p.ty, &p.components)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(AbiShape::Tuple);
+        }
+        Ok(AbiShape::Scalar(reference_scalar_via_dyn_sol(ty)?))
+    }
+
+    #[test]
+    fn fast_scalar_parse_matches_dyn_sol_parse_exhaustively() {
+        let mut canonical_cases = vec![
+            String::from("address"),
+            String::from("bool"),
+            String::from("string"),
+            String::from("bytes"),
+            String::from("uint"),
+            String::from("int"),
+        ];
+        for bits in (8u16..=256).step_by(8) {
+            canonical_cases.push(format!("uint{bits}"));
+            canonical_cases.push(format!("int{bits}"));
+        }
+        for len in 1u8..=32 {
+            canonical_cases.push(format!("bytes{len}"));
+        }
+
+        for ty in &canonical_cases {
+            let fast = parse_canonical_scalar_fast(ty);
+            let expected = reference_scalar_via_dyn_sol(ty).expect("canonical scalar parses");
+            assert_eq!(fast, Some(expected), "fast path mismatch on `{ty}`");
+            let param = Param {
+                ty: ty.clone(),
+                name: String::new(),
+                components: Vec::new(),
+                internal_type: None,
+            };
+            assert_eq!(
+                shape_of_param(&param),
+                Ok(AbiShape::Scalar(expected)),
+                "shape_of_param mismatch on `{ty}`"
+            );
+        }
+
+        let mut fallback_cases = vec![
+            String::new(),
+            String::from("uint0"),
+            String::from("uint7"),
+            String::from("uint9"),
+            String::from("uint257"),
+            String::from("uint08"),
+            String::from("uint008"),
+            String::from("uint+8"),
+            String::from("uint-8"),
+            String::from("int0"),
+            String::from("int7"),
+            String::from("int257"),
+            String::from("int08"),
+            String::from("bytes0"),
+            String::from("bytes33"),
+            String::from("bytes01"),
+            String::from("bytes001"),
+            String::from(" uint256"),
+            String::from("uint256 "),
+            String::from("function"),
+            String::from("fixed8x1"),
+            String::from("ufixed128x18"),
+            String::from("tuple"),
+            String::from("uint256[]"),
+            String::from("uint256[4]"),
+            String::from("address[2][3]"),
+            String::from("bytes32[0]"),
+            String::from("unknownType"),
+        ];
+        for bits in 1u16..=260 {
+            if !bits.is_multiple_of(8) {
+                fallback_cases.push(format!("uint{bits}"));
+                fallback_cases.push(format!("int{bits}"));
+            }
+        }
+
+        for ty in &fallback_cases {
+            assert_eq!(
+                parse_canonical_scalar_fast(ty),
+                None,
+                "non-canonical or compound `{ty}` must fall back"
+            );
+            let param = Param {
+                ty: ty.clone(),
+                name: String::new(),
+                components: Vec::new(),
+                internal_type: None,
+            };
+            assert_eq!(
+                shape_of_param(&param),
+                reference_shape_of_type(&param.ty, &param.components),
+                "shape_of_param parity mismatch on fallback `{ty}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_scalar_parse_matches_dyn_sol_parse_across_all_workspace_abis() -> Result<(), String> {
+        use std::path::{Path, PathBuf};
+
+        use alloy_json_abi::JsonAbi;
+
+        fn collect_json(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .map_err(|e| format!("read_dir {}: {e}", dir.display()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("dir entry: {e}"))?
+                .into_iter()
+                .map(|e| e.path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    collect_json(&path, out)?;
+                } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| String::from("locate workspace root"))?;
+        let mut files = Vec::new();
+        collect_json(&root.join("contracts/abis"), &mut files)?;
+        if files.len() < 112 {
+            return Err(format!(
+                "expected at least 112 workspace ABIs, found {}",
+                files.len()
+            ));
+        }
+
+        let mut fast_hasher = blake3::Hasher::new();
+        let mut ref_hasher = blake3::Hasher::new();
+        let mut checked_params = 0usize;
+
+        for file in &files {
+            let raw = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+            let Ok(abi) = serde_json::from_slice::<JsonAbi>(&raw) else {
+                continue;
+            };
+            for func in abi.functions() {
+                for param in func.inputs.iter().chain(func.outputs.iter()) {
+                    let fast_res = shape_of_param(param);
+                    let ref_res = reference_shape_of_type(&param.ty, &param.components);
+                    if fast_res != ref_res {
+                        return Err(format!(
+                            "ABI shape parity mismatch in {}::{}: fast={fast_res:?}, ref={ref_res:?}",
+                            file.display(),
+                            func.name
+                        ));
+                    }
+                    let fast_dbg = format!("{fast_res:?}");
+                    let ref_dbg = format!("{ref_res:?}");
+                    fast_hasher.update(fast_dbg.as_bytes());
+                    ref_hasher.update(ref_dbg.as_bytes());
+                    checked_params = checked_params.saturating_add(1);
+                }
+            }
+        }
+        if checked_params == 0 {
+            return Err(String::from(
+                "expected workspace ABIs to contain parameters",
+            ));
+        }
+        if fast_hasher.finalize() != ref_hasher.finalize() {
+            return Err(String::from("workspace ABI BLAKE3 parity mismatch"));
+        }
+        Ok(())
     }
 
     #[test]
