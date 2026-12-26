@@ -245,7 +245,8 @@ struct HistoryWorkbenchView: View {
                     }
                 }
 
-                // Batch unpinned equity curve dots into 1 Path fill with sub-pixel thinning preserving start/end/extrema.
+                // Batch unpinned equity curve dots into 1 Path fill with sub-pixel thinning
+                // preserving isolated priced checkpoints, contiguous-run endpoints, and bucket extrema.
                 var unpinnedDots = Path()
                 let dotRad: CGFloat = 3
                 let maxDotColumns = max(2, Int(max(0, size.width - 48) / 4.0))
@@ -269,39 +270,35 @@ struct HistoryWorkbenchView: View {
                         var minVal: Int64 = .max
                         var maxVal: Int64 = .min
                         for i in start..<end {
-                            if let r = pts[i].realizableUnits {
-                                if r < minVal {
-                                    minVal = r
-                                    minIdx = i
-                                }
-                                if r > maxVal {
-                                    maxVal = r
-                                    maxIdx = i
-                                }
+                            guard let r = pts[i].realizableUnits else { continue }
+                            let hasPrevPriced = i > 0 && pts[i - 1].realizableUnits != nil
+                            let hasNextPriced = i + 1 < totalCount && pts[i + 1].realizableUnits != nil
+                            if !hasPrevPriced || !hasNextPriced {
+                                // Always emit isolated priced checkpoints and contiguous priced-run endpoints
+                                // (including i == 0 and i == totalCount - 1) so partial RPC gaps never hide observations.
+                                let x = xPos(i)
+                                let y = yPos(r)
+                                unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
+                                continue
+                            }
+                            if minIdx == nil || r < minVal {
+                                minVal = r
+                                minIdx = i
+                            }
+                            if maxIdx == nil || r > maxVal {
+                                maxVal = r
+                                maxIdx = i
                             }
                         }
-                        if b == 0, let r0 = pts[0].realizableUnits {
-                            let x = xPos(0)
-                            let y = yPos(r0)
-                            unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
-                        }
-                        if let lo = minIdx, !(b == 0 && lo == 0), let r = pts[lo].realizableUnits {
+                        if let lo = minIdx, let r = pts[lo].realizableUnits {
                             let x = xPos(lo)
                             let y = yPos(r)
                             unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
                         }
-                        if let hi = maxIdx, hi != minIdx, !(b == 0 && hi == 0), let r = pts[hi].realizableUnits {
+                        if let hi = maxIdx, hi != minIdx, let r = pts[hi].realizableUnits {
                             let x = xPos(hi)
                             let y = yPos(r)
                             unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
-                        }
-                        if b == bucketCount - 1 {
-                            let last = totalCount - 1
-                            if last != minIdx && last != maxIdx && !(b == 0 && last == 0), let rLast = pts[last].realizableUnits {
-                                let x = xPos(last)
-                                let y = yPos(rLast)
-                                unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
-                            }
                         }
                     }
                 }
