@@ -79,6 +79,124 @@ impl ContractionState {
                 .has_path_bidir(&self.out_adj, &self.in_adj, cand_i, rep_i)
     }
 
+    /// Returns whether `node` has any incident edges in the live contracted graph.
+    pub(crate) fn incident_edges(&self, node: GraphIdx) -> IncidentEdges {
+        let Ok(i) = usize::try_from(node.0) else {
+            return IncidentEdges::Present;
+        };
+        if !self.out_adj.get(i).is_none_or(SmallVec::is_empty)
+            || !self.in_adj.get(i).is_none_or(SmallVec::is_empty)
+        {
+            IncidentEdges::Present
+        } else {
+            IncidentEdges::None
+        }
+    }
+
+    /// Finds the first representative `rep` in `kept` that can safely contract with `cand_i`
+    /// (`!has_path_len_ge_2(rep, cand) && !has_path_len_ge_2(cand, rep)`), using at most one
+    /// backward and one lazily-computed forward distance-`>=2` mark pass with incremental
+    /// distance-2 chain reuse so each representative check is `O(1)`.
+    pub(crate) fn find_safe_representative(
+        &mut self,
+        kept: &[GraphIdx],
+        cand_i: usize,
+        last_upstream_anchor: &mut Option<usize>,
+        last_downstream_anchor: &mut Option<usize>,
+    ) -> Option<GraphIdx> {
+        let bwd_state = if self.in_adj.get(cand_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            if let Some(prev) = *last_upstream_anchor
+                && is_dist2_neighbor(&self.in_adj, cand_i, prev)
+            {
+                self.scratch.extend_len_ge_2(&self.in_adj, prev, cand_i);
+            } else {
+                self.scratch.mark_len_ge_2(&self.in_adj, cand_i);
+            }
+            *last_upstream_anchor = Some(cand_i);
+            DirMarkState::Marked
+        };
+
+        let mut fwd_state = LazyDirMark::Uncomputed;
+
+        for &rep in kept {
+            let Ok(rep_i) = usize::try_from(rep.0) else {
+                continue;
+            };
+            if rep_i == cand_i {
+                continue;
+            }
+            if bwd_state == DirMarkState::Marked && self.scratch.is_marked(rep_i) {
+                continue;
+            }
+            if fwd_state == LazyDirMark::Uncomputed {
+                if self.out_adj.get(cand_i).is_none_or(SmallVec::is_empty) {
+                    fwd_state = LazyDirMark::Empty;
+                } else {
+                    if let Some(prev) = *last_downstream_anchor
+                        && is_dist2_neighbor(&self.out_adj, cand_i, prev)
+                    {
+                        self.scratch
+                            .extend_len_ge_2_aux(&self.out_adj, prev, cand_i);
+                    } else {
+                        self.scratch.mark_len_ge_2_aux(&self.out_adj, cand_i);
+                    }
+                    *last_downstream_anchor = Some(cand_i);
+                    fwd_state = LazyDirMark::Marked;
+                }
+            }
+            if fwd_state == LazyDirMark::Marked && self.scratch.is_aux_marked(rep_i) {
+                continue;
+            }
+            return Some(rep);
+        }
+        None
+    }
+
+    /// Marks both backward (`stamps`) and forward (`aux_stamps`) distance-`>=2` reachability
+    /// sets for a fixed representative `rep`, turning subsequent `can_contract_safely(rep, cand)`
+    /// checks into `O(1)` array lookups until `rep`'s adjacency changes.
+    fn mark_fixed_rep(&mut self, rep: GraphIdx) -> FixedRepMarks {
+        let Ok(rep_i) = usize::try_from(rep.0) else {
+            return FixedRepMarks {
+                bwd: DirMarkState::Empty,
+                fwd: DirMarkState::Empty,
+            };
+        };
+        let bwd = if self.in_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            self.scratch.mark_len_ge_2(&self.in_adj, rep_i);
+            DirMarkState::Marked
+        };
+        let fwd = if self.out_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            self.scratch.mark_len_ge_2_aux(&self.out_adj, rep_i);
+            DirMarkState::Marked
+        };
+        FixedRepMarks { bwd, fwd }
+    }
+
+    fn can_contract_with_marked_rep(
+        &self,
+        rep: GraphIdx,
+        cand: GraphIdx,
+        marks: FixedRepMarks,
+    ) -> bool {
+        if rep == cand {
+            return false;
+        }
+        let Ok(cand_i) = usize::try_from(cand.0) else {
+            return false;
+        };
+        let blocked_upstream = marks.bwd == DirMarkState::Marked && self.scratch.is_marked(cand_i);
+        let blocked_downstream =
+            marks.fwd == DirMarkState::Marked && self.scratch.is_aux_marked(cand_i);
+        !blocked_upstream && !blocked_downstream
+    }
+
     /// Applies the edge contraction `cand -> rep` to the live adjacency lists so all subsequent
     /// candidate merges see the contracted graph immediately.
     ///
@@ -160,6 +278,100 @@ impl ContractionState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncidentEdges {
+    None,
+    Present,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirMarkState {
+    Empty,
+    Marked,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LazyDirMark {
+    Uncomputed,
+    Empty,
+    Marked,
+}
+
+#[derive(Clone, Copy)]
+struct FixedRepMarks {
+    bwd: DirMarkState,
+    fwd: DirMarkState,
+}
+
+#[derive(Clone, Copy)]
+enum FixedRepCache {
+    Uncached { consecutive_failures: u8 },
+    Cached(FixedRepMarks),
+}
+
+impl FixedRepCache {
+    const fn new() -> Self {
+        Self::Uncached {
+            consecutive_failures: 0,
+        }
+    }
+
+    fn can_contract_safely(
+        &mut self,
+        state: &mut ContractionState,
+        rep: GraphIdx,
+        cand: GraphIdx,
+        remaining_after: usize,
+    ) -> bool {
+        match *self {
+            Self::Cached(marks) => state.can_contract_with_marked_rep(rep, cand, marks),
+            Self::Uncached {
+                consecutive_failures,
+            } => {
+                if state.can_contract_safely(rep, cand) {
+                    *self = Self::Uncached {
+                        consecutive_failures: 0,
+                    };
+                    true
+                } else {
+                    let next_fails = consecutive_failures.saturating_add(1);
+                    if next_fails >= 2 && remaining_after > 0 {
+                        *self = Self::Cached(state.mark_fixed_rep(rep));
+                    } else {
+                        *self = Self::Uncached {
+                            consecutive_failures: next_fails,
+                        };
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    fn on_contracted(&mut self, cand_edges: IncidentEdges) {
+        if cand_edges == IncidentEdges::Present {
+            *self = Self::Uncached {
+                consecutive_failures: 0,
+            };
+        }
+    }
+}
+
+/// Bounded O(1) check whether `prev` is a 2-hop neighbor of `start` in `adj`.
+fn is_dist2_neighbor(adj: &[SmallVec<[usize; 4]>], start: usize, prev: usize) -> bool {
+    let Some(first_hop) = adj.get(start) else {
+        return false;
+    };
+    for &mid in first_hop.iter().take(4) {
+        if let Some(second_hop) = adj.get(mid)
+            && second_hop.iter().take(4).any(|&n| n == prev)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs Pass 1 (Read Deduplication, Approval Coalescing, and Shared Gauge Claim Pooling).
 ///
 /// Respects Makina leaf immutability (`MakinaLockStatus::LockedInApprovedLeaf`), never merges
@@ -184,15 +396,28 @@ pub(crate) fn run_pass1_pooling_tracked(
     acc: &mut OptimizationAccumulator,
 ) -> Result<TopologyChange, FlowGraphError> {
     let mut state = ContractionState::from_arena(arena);
-    let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
-    pool_offchain_reads(arena, &mut state, &mut replacements, acc);
-    coalesce_erc20_approvals(arena, config, &mut state, &mut replacements, acc)?;
-    pool_gauge_claims(arena, &mut state, &mut replacements, acc);
-    if replacements.is_empty() {
-        Ok(TopologyChange::Unchanged)
-    } else {
-        arena.redirect_edges_batch(&replacements);
+    let mut replacements: Vec<Option<GraphIdx>> = vec![None; arena.node_count()];
+    let r1 = pool_offchain_reads(arena, &mut state, &mut replacements, acc);
+    let r2 = coalesce_erc20_approvals(arena, config, &mut state, &mut replacements, acc)?;
+    let r3 = pool_gauge_claims(arena, &mut state, &mut replacements, acc);
+    if matches!(
+        (r1, r2, r3),
+        (TopologyChange::Mutated, _, _)
+            | (_, TopologyChange::Mutated, _)
+            | (_, _, TopologyChange::Mutated)
+    ) {
+        arena.redirect_edges_table(&replacements);
         Ok(TopologyChange::Mutated)
+    } else {
+        Ok(TopologyChange::Unchanged)
+    }
+}
+
+fn record_replacement(replacements: &mut [Option<GraphIdx>], replaced: GraphIdx, rep: GraphIdx) {
+    if let Ok(i) = usize::try_from(replaced.0)
+        && let Some(slot) = replacements.get_mut(i)
+    {
+        *slot = Some(rep);
     }
 }
 
@@ -201,9 +426,9 @@ pub(crate) fn run_pass1_pooling_tracked(
 fn pool_offchain_reads(
     arena: &mut FlowDagArena,
     state: &mut ContractionState,
-    replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
+    replacements: &mut [Option<GraphIdx>],
     acc: &mut OptimizationAccumulator,
-) {
+) -> TopologyChange {
     let grouped: Vec<Vec<GraphIdx>> = {
         type ReadKey<'a> = (Chain, B256, Address, [u8; 4], &'a [u8]);
         let mut groups: BTreeMap<ReadKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
@@ -234,29 +459,50 @@ fn pool_offchain_reads(
         groups.into_values().filter(|v| v.len() >= 2).collect()
     };
 
+    let mut mutated = TopologyChange::Unchanged;
     for mut indices in grouped {
         indices.sort_unstable();
         let mut kept: Vec<GraphIdx> = Vec::with_capacity(indices.len());
+        let mut last_upstream_anchor: Option<usize> = None;
+        let mut last_downstream_anchor: Option<usize> = None;
+
         for cand in indices {
-            let mut merged_into = None;
-            for &rep in &kept {
-                if state.can_contract_safely(rep, cand) {
-                    merged_into = Some(rep);
-                    break;
-                }
+            if kept.is_empty() {
+                kept.push(cand);
+                continue;
             }
+            let merged_into = if let [only_rep] = kept.as_slice() {
+                last_upstream_anchor = None;
+                last_downstream_anchor = None;
+                state
+                    .can_contract_safely(*only_rep, cand)
+                    .then_some(*only_rep)
+            } else if let Ok(cand_i) = usize::try_from(cand.0) {
+                state.find_safe_representative(
+                    &kept,
+                    cand_i,
+                    &mut last_upstream_anchor,
+                    &mut last_downstream_anchor,
+                )
+            } else {
+                None
+            };
             if let Some(rep) = merged_into {
                 state.record_contraction(rep, cand);
+                last_upstream_anchor = None;
+                last_downstream_anchor = None;
                 if let Some(node) = arena.get_mut(cand) {
                     node.state = NodeStateDto::OptimizedAway;
                 }
-                replacements.insert(cand, rep);
+                record_replacement(replacements, cand, rep);
+                mutated = TopologyChange::Mutated;
                 acc.pooled_reads_count = acc.pooled_reads_count.saturating_add(1);
             } else {
                 kept.push(cand);
             }
         }
     }
+    mutated
 }
 
 fn collect_approval_groups(
@@ -302,10 +548,11 @@ fn coalesce_erc20_approvals(
     arena: &mut FlowDagArena,
     config: &FlowPlannerConfig,
     state: &mut ContractionState,
-    replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
+    replacements: &mut [Option<GraphIdx>],
     acc: &mut OptimizationAccumulator,
-) -> Result<(), FlowGraphError> {
+) -> Result<TopologyChange, FlowGraphError> {
     let grouped = collect_approval_groups(arena);
+    let mut mutated = TopologyChange::Unchanged;
 
     for ((chain, token, spender), mut indices) in grouped {
         indices.sort_unstable();
@@ -331,8 +578,11 @@ fn coalesce_erc20_approvals(
             any_needs_reset = any_needs_reset || requires_zero_reset;
         }
 
-        for &cand in indices.iter().skip(1) {
-            if !state.can_contract_safely(rep, cand) {
+        let tail = indices.get(1..).unwrap_or_default();
+        let mut rep_cache = FixedRepCache::new();
+        for (pos, &cand) in tail.iter().enumerate() {
+            let remaining_after = tail.len().saturating_sub(pos.saturating_add(1));
+            if !rep_cache.can_contract_safely(state, rep, cand, remaining_after) {
                 if needs_zero_reset_policy {
                     unmerged.push(cand);
                 }
@@ -349,7 +599,9 @@ fn coalesce_erc20_approvals(
                     .checked_add(amount)
                     .ok_or(FlowGraphError::CapacityExceeded)?;
                 any_needs_reset = any_needs_reset || requires_zero_reset;
+                let cand_edges = state.incident_edges(cand);
                 state.record_contraction(rep, cand);
+                rep_cache.on_contracted(cand_edges);
                 mergeable.push(cand);
             } else if needs_zero_reset_policy {
                 unmerged.push(cand);
@@ -392,7 +644,8 @@ fn coalesce_erc20_approvals(
             if let Some(node) = arena.get_mut(dup) {
                 node.state = NodeStateDto::OptimizedAway;
             }
-            replacements.insert(dup, rep);
+            record_replacement(replacements, dup, rep);
+            mutated = TopologyChange::Mutated;
             acc.coalesced_approvals_count = acc.coalesced_approvals_count.saturating_add(1);
             acc.estimated_gas_saved_units = acc
                 .estimated_gas_saved_units
@@ -400,7 +653,7 @@ fn coalesce_erc20_approvals(
         }
     }
 
-    Ok(())
+    Ok(mutated)
 }
 
 /// 1C. Pools identical shared gauge claim actions targeting the same
@@ -408,9 +661,9 @@ fn coalesce_erc20_approvals(
 fn pool_gauge_claims(
     arena: &mut FlowDagArena,
     state: &mut ContractionState,
-    replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
+    replacements: &mut [Option<GraphIdx>],
     acc: &mut OptimizationAccumulator,
-) {
+) -> TopologyChange {
     let grouped: Vec<Vec<GraphIdx>> = {
         type ClaimKey<'a> = (
             Chain,
@@ -441,24 +694,32 @@ fn pool_gauge_claims(
         groups.into_values().filter(|v| v.len() >= 2).collect()
     };
 
+    let mut mutated = TopologyChange::Unchanged;
     for mut indices in grouped {
         indices.sort_unstable();
         let Some(&rep) = indices.first() else {
             continue;
         };
-        for &dup in indices.iter().skip(1) {
-            if !state.can_contract_safely(rep, dup) {
+        let tail = indices.get(1..).unwrap_or_default();
+        let mut rep_cache = FixedRepCache::new();
+        for (pos, &dup) in tail.iter().enumerate() {
+            let remaining_after = tail.len().saturating_sub(pos.saturating_add(1));
+            if !rep_cache.can_contract_safely(state, rep, dup, remaining_after) {
                 continue;
             }
+            let dup_edges = state.incident_edges(dup);
             state.record_contraction(rep, dup);
+            rep_cache.on_contracted(dup_edges);
             if let Some(node) = arena.get_mut(dup) {
                 node.state = NodeStateDto::OptimizedAway;
             }
-            replacements.insert(dup, rep);
+            record_replacement(replacements, dup, rep);
+            mutated = TopologyChange::Mutated;
             acc.pooled_claims_count = acc.pooled_claims_count.saturating_add(1);
             acc.estimated_gas_saved_units = acc
                 .estimated_gas_saved_units
                 .saturating_add(GAS_SAVED_PER_CLAIM);
         }
     }
+    mutated
 }

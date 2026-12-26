@@ -581,13 +581,22 @@ pub(crate) fn run_pass2_netting_tracked(
         return Ok(TopologyChange::Unchanged);
     }
 
-    let mut out_adj = arena.build_out_adjacency();
+    let mut in_adj = arena.build_in_adjacency();
+    let needs_out_adj = buckets
+        .iter()
+        .any(|(ctx, _, _)| matches!(ctx.entitlement, EntitlementClass::RewardCheckpointed { .. }));
+    let mut out_adj = if needs_out_adj {
+        arena.build_out_adjacency()
+    } else {
+        Vec::new()
+    };
     let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
     let mut mutated = TopologyChange::Unchanged;
 
     for (ctx, sup_list, dem_list) in buckets {
         if net_compatible_bucket(
             arena,
+            &mut in_adj,
             &mut out_adj,
             &mut scratch,
             config,
@@ -604,12 +613,55 @@ pub(crate) fn run_pass2_netting_tracked(
     Ok(mutated)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fc06Mode {
+    Trivial,
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AncestorSet {
+    Empty,
+    MarkedInAux,
+}
+
+fn classify_bucket_fc06(
+    arena: &FlowDagArena,
+    ctx: BucketContext,
+    sup_list: &[GraphIdx],
+    dem_list: &[GraphIdx],
+) -> Fc06Mode {
+    if !matches!(
+        ctx.entitlement,
+        EntitlementClass::FungibleWallet | EntitlementClass::ProtocolClaim { .. }
+    ) {
+        return Fc06Mode::Full;
+    }
+    let all_insensitive = sup_list.iter().chain(dem_list.iter()).all(|&idx| {
+        arena.get(idx).is_some_and(|v| {
+            matches!(
+                v.payload,
+                FlowNodePayload::TokenObligation {
+                    checkpoint: CheckpointSensitivity::Insensitive,
+                    ..
+                }
+            )
+        })
+    });
+    if all_insensitive {
+        Fc06Mode::Trivial
+    } else {
+        Fc06Mode::Full
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper threading bucket context and live scratch buffers cleanly"
 )]
 fn net_compatible_bucket(
     arena: &mut FlowDagArena,
+    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
     config: &FlowPlannerConfig,
@@ -622,8 +674,10 @@ fn net_compatible_bucket(
         .iter()
         .map(|&idx| active_obligation_amount(arena, idx))
         .collect();
+    let fc06_mode = classify_bucket_fc06(arena, ctx, sup_list, dem_list);
     let mut d_cursor: usize = 0;
     let mut mutated = TopologyChange::Unchanged;
+    let mut last_marked_sup: Option<usize> = None;
 
     for &s_idx in sup_list {
         while dem_remaining.get(d_cursor).copied() == Some(0) {
@@ -636,6 +690,29 @@ fn net_compatible_bucket(
         if s_rem == 0 {
             continue;
         }
+        let Ok(s_i) = usize::try_from(s_idx.0) else {
+            continue;
+        };
+
+        // Mark every ancestor `c` that can reach `s_i` ONCE per supplier using reverse `in_adj`,
+        // turning every inner-loop `has_path(c_i -> s_i)` check into O(1). Adding outgoing edges
+        // `s_i -> c_i` (with `c_i ∉ Anc(s_i)`) never changes `Anc(s_i)`.
+        let anc_set = if in_adj.get(s_i).is_none_or(smallvec::SmallVec::is_empty) {
+            last_marked_sup = None;
+            AncestorSet::Empty
+        } else {
+            if let Some(prev_s) = last_marked_sup
+                && in_adj.get(s_i).is_some_and(|ins| ins.contains(&prev_s))
+                && !scratch.is_aux_marked(s_i)
+            {
+                scratch.extend_reachable_aux(in_adj, s_i);
+            } else {
+                scratch.mark_reachable_aux(in_adj, s_i);
+            }
+            last_marked_sup = Some(s_i);
+            AncestorSet::MarkedInAux
+        };
+
         for j in d_cursor..dem_list.len() {
             if dem_remaining.get(j).copied().unwrap_or(0) == 0 {
                 continue;
@@ -646,8 +723,28 @@ fn net_compatible_bucket(
             if s_idx == c_idx {
                 continue;
             }
+            let Ok(c_i) = usize::try_from(c_idx.0) else {
+                continue;
+            };
+            let blocked_by_path = anc_set == AncestorSet::MarkedInAux && scratch.is_aux_marked(c_i);
+            if fc06_mode == Fc06Mode::Trivial && blocked_by_path {
+                continue;
+            }
+            let pair_ctx = NetPairContext {
+                ctx,
+                fc06_mode,
+                s_idx,
+                c_idx,
+                s_i,
+                c_i,
+                path_status: if blocked_by_path {
+                    PathStatus::Blocked
+                } else {
+                    PathStatus::Clear
+                },
+            };
             if let Some(net_res) =
-                try_net_pair(arena, out_adj, scratch, config, acc, ctx, s_idx, c_idx)?
+                try_net_pair(arena, in_adj, out_adj, scratch, config, acc, pair_ctx)?
             {
                 mutated = TopologyChange::Mutated;
                 s_rem = net_res.remaining_supply;
@@ -661,6 +758,23 @@ fn net_compatible_bucket(
         }
     }
     Ok(mutated)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathStatus {
+    Clear,
+    Blocked,
+}
+
+#[derive(Clone, Copy)]
+struct NetPairContext {
+    ctx: BucketContext,
+    fc06_mode: Fc06Mode,
+    s_idx: GraphIdx,
+    c_idx: GraphIdx,
+    s_i: usize,
+    c_i: usize,
+    path_status: PathStatus,
 }
 
 fn active_obligation_amount(arena: &FlowDagArena, idx: GraphIdx) -> u128 {
@@ -683,51 +797,46 @@ struct BucketContext {
     entitlement: EntitlementClass,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pair netting helper avoiding extra heap allocation"
-)]
 fn try_net_pair(
     arena: &mut FlowDagArena,
+    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
-    ctx: BucketContext,
-    s_idx: GraphIdx,
-    c_idx: GraphIdx,
+    pair: NetPairContext,
 ) -> Result<Option<hpm_kernel::NettingResult>, FlowGraphError> {
-    let Some((s_amt, s_min, s_chk, s_pos)) = extract_obligation(arena, s_idx) else {
+    let Some((s_amt, s_min, s_chk)) = extract_obligation_fields(arena, pair.s_idx) else {
         return Ok(None);
     };
-    let Some((c_amt, c_min, c_chk, c_pos)) = extract_obligation(arena, c_idx) else {
+    let Some((c_amt, c_min, c_chk)) = extract_obligation_fields(arena, pair.c_idx) else {
         return Ok(None);
     };
     if s_amt == 0 || c_amt == 0 {
         return Ok(None);
     }
 
-    let Some(combined_chk) = check_fc06_compatibility(
-        arena,
-        out_adj,
-        scratch,
-        config,
-        ctx,
-        s_idx,
-        c_idx,
-        (s_amt, s_min, s_chk),
-        (c_amt, c_min, c_chk),
-        &s_pos,
-        &c_pos,
-        acc,
-    ) else {
-        return Ok(None);
+    let combined_chk = if pair.fc06_mode == Fc06Mode::Trivial {
+        CheckpointSensitivity::Insensitive
+    } else {
+        let Some(chk) = check_fc06_compatibility(
+            arena,
+            out_adj,
+            scratch,
+            config,
+            pair.ctx,
+            pair.s_idx,
+            pair.c_idx,
+            (s_amt, s_min, s_chk),
+            (c_amt, c_min, c_chk),
+            acc,
+        ) else {
+            return Ok(None);
+        };
+        chk
     };
 
-    let (Ok(s_i), Ok(c_i)) = (usize::try_from(s_idx.0), usize::try_from(c_idx.0)) else {
-        return Ok(None);
-    };
-    if scratch.has_path(out_adj, c_i, s_i) {
+    if pair.path_status == PathStatus::Blocked {
         return Ok(None);
     }
 
@@ -736,10 +845,17 @@ fn try_net_pair(
         return Ok(None);
     }
 
+    let Some(s_pos) = resolve_position_id(arena, pair.s_idx) else {
+        return Ok(None);
+    };
+    let Some(c_pos) = resolve_position_id(arena, pair.c_idx) else {
+        return Ok(None);
+    };
+
     let mut witness = build_netting_witness(
-        ctx,
-        s_idx,
-        c_idx,
+        pair.ctx,
+        pair.s_idx,
+        pair.c_idx,
         &s_pos,
         &c_pos,
         (s_amt, s_min, s_chk),
@@ -750,26 +866,29 @@ fn try_net_pair(
 
     // M9: Snapshot mutated obligation scalars, apply residuals, and authenticate the witness
     // DIRECTLY against live pre- and post-mutation arena nodes (rolling back on any error!).
-    if !apply_and_verify_live_netting(arena, s_idx, c_idx, net_res, &witness) {
+    if !apply_and_verify_live_netting(arena, pair.s_idx, pair.c_idx, net_res, &witness) {
         return Ok(None);
     }
     witness.witness_digest = witness.compute_digest();
 
     arena.push_edge(FlowGraphEdge {
-        from: s_idx,
-        to: c_idx,
+        from: pair.s_idx,
+        to: pair.c_idx,
         kind: DependencyKind::TokenFlow,
-        asset: Some(ctx.asset),
+        asset: Some(pair.ctx.asset),
         amount_raw: Some(net_res.netted),
         base_value_raw: None,
     })?;
-    if let Some(nbrs) = out_adj.get_mut(s_i) {
-        nbrs.push(c_i);
+    if let Some(preds) = in_adj.get_mut(pair.c_i) {
+        preds.push(pair.s_i);
+    }
+    if let Some(nbrs) = out_adj.get_mut(pair.s_i) {
+        nbrs.push(pair.c_i);
     }
 
     acc.netted_flows.push(NettedFlowRecord {
-        chain: ctx.chain,
-        asset: ctx.asset,
+        chain: pair.ctx.chain,
+        asset: pair.ctx.asset,
         netted_amount_raw: net_res.netted.to_string(),
         supplier_position: s_pos,
         consumer_position: c_pos,
@@ -779,30 +898,37 @@ fn try_net_pair(
         .estimated_gas_saved_units
         .saturating_add(GAS_SAVED_PER_NETTED_PAIR);
 
-    // Convert netted volume into `base_currency` smallest units before adding to
-    // `estimated_slippage_saved_base` — NEVER sum raw heterogeneous native token amounts!
-    let saved_base = if ctx.asset == config.base_currency {
-        apply_bps_u128(
-            net_res.netted,
-            config.assumed_netting_fee_bps,
-            Rounding::Down,
-        )?
-    } else if let Some(&(base_num, asset_den)) = config.asset_base_prices.get(&ctx.asset)
-        && asset_den > 0
-    {
-        let netted_in_base =
-            checked_mul_div_u128(net_res.netted, base_num, asset_den, Rounding::Down)?;
-        apply_bps_u128(
-            netted_in_base,
-            config.assumed_netting_fee_bps,
-            Rounding::Down,
-        )?
-    } else {
-        0
-    };
+    let saved_base = compute_netting_slippage_saved_base(config, pair.ctx.asset, net_res.netted)?;
     acc.estimated_slippage_saved_base =
         acc.estimated_slippage_saved_base.saturating_add(saved_base);
     Ok(Some(net_res))
+}
+
+fn compute_netting_slippage_saved_base(
+    config: &FlowPlannerConfig,
+    asset: AssetId,
+    netted: u128,
+) -> Result<u128, FlowGraphError> {
+    // Convert netted volume into `base_currency` smallest units before adding to
+    // `estimated_slippage_saved_base` — NEVER sum raw heterogeneous native token amounts!
+    if asset == config.base_currency {
+        Ok(apply_bps_u128(
+            netted,
+            config.assumed_netting_fee_bps,
+            Rounding::Down,
+        )?)
+    } else if let Some(&(base_num, asset_den)) = config.asset_base_prices.get(&asset)
+        && asset_den > 0
+    {
+        let netted_in_base = checked_mul_div_u128(netted, base_num, asset_den, Rounding::Down)?;
+        Ok(apply_bps_u128(
+            netted_in_base,
+            config.assumed_netting_fee_bps,
+            Rounding::Down,
+        )?)
+    } else {
+        Ok(0)
+    }
 }
 
 fn apply_and_verify_live_netting(
@@ -935,8 +1061,6 @@ fn check_fc06_compatibility(
     c_idx: GraphIdx,
     supplier: (u128, u128, CheckpointSensitivity),
     consumer: (u128, u128, CheckpointSensitivity),
-    s_pos: &PositionId,
-    c_pos: &PositionId,
     acc: &mut OptimizationAccumulator,
 ) -> Option<CheckpointSensitivity> {
     let (s_amt, s_min, s_chk) = supplier;
@@ -949,6 +1073,8 @@ fn check_fc06_compatibility(
         c_chk,
         CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
     ) {
+        let s_pos = display_position_label(arena, s_idx);
+        let c_pos = display_position_label(arena, c_idx);
         push_fc06_note(
             acc,
             format!(
@@ -972,6 +1098,8 @@ fn check_fc06_compatibility(
                 CheckpointSensitivity::PreservedByWitness { proof: p2 },
             ) = (s_chk, c_chk)
             else {
+                let s_pos = display_position_label(arena, s_idx);
+                let c_pos = display_position_label(arena, c_idx);
                 push_fc06_note(
                     acc,
                     format!(
@@ -994,6 +1122,8 @@ fn check_fc06_compatibility(
                     p1,
                 )
             {
+                let s_pos = display_position_label(arena, s_idx);
+                let c_pos = display_position_label(arena, c_idx);
                 push_fc06_note(
                     acc,
                     format!(
@@ -1006,13 +1136,14 @@ fn check_fc06_compatibility(
             Some(CheckpointSensitivity::PreservedByWitness { proof: p1 })
         }
         EntitlementClass::VaultShare { vault } => check_vault_share_fc06(
+            arena,
             config,
             ctx,
             vault,
+            s_idx,
+            c_idx,
             (s_amt, s_min, s_chk),
             (c_amt, c_min, c_chk),
-            s_pos,
-            c_pos,
             acc,
         ),
     }
@@ -1023,13 +1154,14 @@ fn check_fc06_compatibility(
     reason = "internal FC-06 pinned ERC-4626 vault-rate verifier"
 )]
 fn check_vault_share_fc06(
+    arena: &FlowDagArena,
     config: &FlowPlannerConfig,
     ctx: BucketContext,
     vault: alloy_primitives::Address,
+    s_idx: GraphIdx,
+    c_idx: GraphIdx,
     supplier: (u128, u128, CheckpointSensitivity),
     consumer: (u128, u128, CheckpointSensitivity),
-    s_pos: &PositionId,
-    c_pos: &PositionId,
     acc: &mut OptimizationAccumulator,
 ) -> Option<CheckpointSensitivity> {
     let (s_amt, s_min, s_chk) = supplier;
@@ -1053,6 +1185,8 @@ fn check_vault_share_fc06(
         _ => None,
     };
     let Some(proof) = active_proof else {
+        let s_pos = display_position_label(arena, s_idx);
+        let c_pos = display_position_label(arena, c_idx);
         push_fc06_note(
             acc,
             format!(
@@ -1066,6 +1200,8 @@ fn check_vault_share_fc06(
     // M9: Never trust unverified caller-supplied rates in the proof — require a matching
     // pinned on-chain snapshot rate in `config.pinned_vault_rates` AND zero rounding drift!
     let Some(pinned) = config.pinned_vault_rates.get(&(ctx.chain, vault)) else {
+        let s_pos = display_position_label(arena, s_idx);
+        let c_pos = display_position_label(arena, c_idx);
         push_fc06_note(
             acc,
             format!(
@@ -1094,6 +1230,8 @@ fn check_vault_share_fc06(
         || verify_erc4626_share_rate_proof(ctx.asset, vault, proof, s_amt, s_min, c_amt, c_min)
             .is_err()
     {
+        let s_pos = display_position_label(arena, s_idx);
+        let c_pos = display_position_label(arena, c_idx);
         push_fc06_note(
             acc,
             format!(
@@ -1192,10 +1330,34 @@ fn extract_checkpoint_evidence(status: CheckpointSensitivity) -> B256 {
     }
 }
 
-fn extract_obligation(
+/// Zero-copy borrowed display helper for FC-06 diagnostic notes (no `PositionId` clone).
+enum BorrowedPosLabel<'a> {
+    Existing(&'a str),
+    Fallback(u32),
+}
+
+impl core::fmt::Display for BorrowedPosLabel<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Existing(s) => f.write_str(s),
+            Self::Fallback(idx) => write!(f, "node_{idx}"),
+        }
+    }
+}
+
+fn display_position_label(arena: &FlowDagArena, idx: GraphIdx) -> BorrowedPosLabel<'_> {
+    arena
+        .get(idx)
+        .and_then(|node| node.position_id.as_ref())
+        .map_or(BorrowedPosLabel::Fallback(idx.0), |pos| {
+            BorrowedPosLabel::Existing(pos.as_str())
+        })
+}
+
+fn extract_obligation_fields(
     arena: &FlowDagArena,
     idx: GraphIdx,
-) -> Option<(u128, u128, CheckpointSensitivity, PositionId)> {
+) -> Option<(u128, u128, CheckpointSensitivity)> {
     let node = arena.get(idx)?;
     if !node.is_active() {
         return None;
@@ -1207,14 +1369,17 @@ fn extract_obligation(
         ..
     } = node.payload
     {
-        let pos_id = node
-            .position_id
-            .clone()
-            .or_else(|| PositionId::new(format!("node_{}", idx.0)).ok())?;
-        Some((amount, min_child_output, checkpoint, pos_id))
+        Some((amount, min_child_output, checkpoint))
     } else {
         None
     }
+}
+
+fn resolve_position_id(arena: &FlowDagArena, idx: GraphIdx) -> Option<PositionId> {
+    let node = arena.get(idx)?;
+    node.position_id
+        .clone()
+        .or_else(|| PositionId::new(format!("node_{}", idx.0)).ok())
 }
 
 fn apply_residual(arena: &mut FlowDagArena, idx: GraphIdx, remaining: u128, netted: u128) {
