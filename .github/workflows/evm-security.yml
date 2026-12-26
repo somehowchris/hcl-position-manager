@@ -94,13 +94,29 @@ jobs:
         with:
           version: "1.10.0"
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Restore Solc & Foundry Cache
+        id: foundry-slither-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.svm
+            contracts/cache
+            contracts/out
+          key: foundry-slither-buildinfo-${{ runner.os }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**') }}
+          restore-keys: |
+            foundry-slither-buildinfo-${{ runner.os }}-
       - name: Compile Contracts & Run Deep Fuzzing
         working-directory: contracts
         env:
           FOUNDRY_PROFILE: ci
         run: |
           set -euo pipefail
-          forge build --sizes
+          if [[ "${{ steps.foundry-slither-cache.outputs.cache-hit }}" != "true" ]]; then
+            rm -rf out/build-info
+          fi
+          forge build --sizes --build-info
           forge test -vvv
       - name: Run Slither Static Analysis (Fail on Medium+)
         run: |
@@ -108,6 +124,7 @@ jobs:
           mkdir -p reports
           rm -f reports/slither.sarif
           uvx --from slither-analyzer==0.11.6 slither contracts \
+            --foundry-ignore-compile \
             --filter-paths "(lib/|node_modules/|test/)" \
             --exclude-optimization \
             --exclude naming-convention,solc-version \
@@ -127,6 +144,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      - name: Restore RustSec Advisory DB Cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/advisory-db
+          key: rustsec-advisory-db-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            rustsec-advisory-db-${{ runner.os }}-
       - name: Run cargo-audit (RustSec CVEs & Yanked Crates)
         run: |
           set -euo pipefail
@@ -191,6 +215,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Restore kubeconform v0.8.0 Cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/hpm-ci-tools/kubeconform-v0.8.0
+          key: kubeconform-v0.8.0-${{ runner.os }}
       - name: Install Verified kubeconform v0.8.0 (SHA-256)
         env:
           KUBECONFORM_VERSION: "v0.8.0"
@@ -198,18 +229,27 @@ jobs:
           KUBECONFORM_SHA256: "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
         run: |
           set -euo pipefail
+          CACHE_DIR="${HOME}/.cache/hpm-ci-tools/kubeconform-v0.8.0"
+          CACHE_TAR="${CACHE_DIR}/${KUBECONFORM_ASSET}"
+          mkdir -p "${CACHE_DIR}"
+          if [[ ! -f "${CACHE_TAR}" ]]; then
+            curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/${KUBECONFORM_ASSET}" \
+              -o "${CACHE_TAR}.tmp"
+            mv "${CACHE_TAR}.tmp" "${CACHE_TAR}"
+          fi
+          echo "${KUBECONFORM_SHA256}  ${CACHE_TAR}" | sha256sum --check --strict
           TMPDIR="$(mktemp -d)"
           trap 'rm -rf "${TMPDIR}"' EXIT
-          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/${KUBECONFORM_ASSET}" \
-            -o "${TMPDIR}/${KUBECONFORM_ASSET}"
-          echo "${KUBECONFORM_SHA256}  ${TMPDIR}/${KUBECONFORM_ASSET}" | sha256sum --check --strict
-          tar -xzf "${TMPDIR}/${KUBECONFORM_ASSET}" -C "${TMPDIR}" kubeconform
+          tar -xzf "${CACHE_TAR}" -C "${TMPDIR}" kubeconform
           sudo install -m 0755 "${TMPDIR}/kubeconform" /usr/local/bin/kubeconform
           kubeconform -v
       - name: Validate All eRPC Configs (TM-15 Default+Per-Upstream, TM-20 First-Match Quorum & Anti-Aliasing)
         run: |
+          set -euo pipefail
+          helm template hpm infra/helm/hpm-stack > "${RUNNER_TEMP}/helm-default.yaml"
+          helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml > "${RUNNER_TEMP}/helm-minikube.yaml"
           uvx --with pyyaml python3 - <<'PY'
-          import ipaddress, pathlib, re, subprocess, urllib.parse, yaml
+          import ipaddress, os, pathlib, re, urllib.parse, yaml
 
           REQUIRED_IGNORED = {"*", "eth_sendTransaction", "eth_sign*", "personal_*"}
           FORBIDDEN_PREFIXES = (
@@ -604,15 +644,10 @@ jobs:
           ]
           k8s_docs = list(yaml.safe_load_all(pathlib.Path("infra/k8s/base/03-erpc.yaml").read_text()))
           configs.extend(extract_configmap_erpc(k8s_docs, "infra/k8s/base/03-erpc.yaml"))
-          helm_default = subprocess.check_output(
-              ["helm", "template", "hpm", "infra/helm/hpm-stack"],
-              text=True,
-          )
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          helm_default = (runner_temp / "helm-default.yaml").read_text()
           configs.extend(extract_configmap_erpc(list(yaml.safe_load_all(helm_default)), "helm:values.yaml"))
-          helm_minikube = subprocess.check_output(
-              ["helm", "template", "hpm", "infra/helm/hpm-stack", "-f", "infra/helm/hpm-stack/values-minikube.yaml"],
-              text=True,
-          )
+          helm_minikube = (runner_temp / "helm-minikube.yaml").read_text()
           configs.extend(extract_configmap_erpc(list(yaml.safe_load_all(helm_minikube)), "helm:values-minikube.yaml"))
 
           assert len(configs) == 4, f"Expected 4 eRPC configs, found {len(configs)}"
@@ -630,10 +665,8 @@ jobs:
         run: |
           set -euo pipefail
           helm lint infra/helm/hpm-stack --strict
-          helm template hpm infra/helm/hpm-stack \
-            | kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
-          helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml \
-            | kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
+          kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas < "${RUNNER_TEMP}/helm-default.yaml"
+          kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas < "${RUNNER_TEMP}/helm-minikube.yaml"
 
   tla-model:
     name: TLC (${{ matrix.config }})
@@ -648,6 +681,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Restore tla2tools.jar v1.7.4 Cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/hpm-ci-tools/tla2tools-v1.7.4
+          key: tla2tools-v1.7.4-${{ runner.os }}
       - name: Run TLC Exhaustive Model Check on CrossChainSaga.tla
         env:
           TLC_CONFIG: ${{ matrix.config }}
@@ -655,12 +693,18 @@ jobs:
           TLA_JAR_SHA256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
         run: |
           set -euo pipefail
+          CACHE_DIR="${HOME}/.cache/hpm-ci-tools/tla2tools-v1.7.4"
+          CACHE_JAR="${CACHE_DIR}/tla2tools.jar"
+          mkdir -p "${CACHE_DIR}"
+          if [[ ! -f "${CACHE_JAR}" ]]; then
+            curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar" \
+              -o "${CACHE_JAR}.tmp"
+            mv "${CACHE_JAR}.tmp" "${CACHE_JAR}"
+          fi
+          echo "${TLA_JAR_SHA256}  ${CACHE_JAR}" | sha256sum --check --strict
           TMPDIR="$(mktemp -d)"
           trap 'rm -rf "${TMPDIR}"' EXIT
-          curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar" \
-            -o "${TMPDIR}/tla2tools.jar"
-          echo "${TLA_JAR_SHA256}  ${TMPDIR}/tla2tools.jar" | sha256sum --check --strict
-          java -XX:+UseParallelGC -cp "${TMPDIR}/tla2tools.jar" tlc2.TLC \
+          java -XX:+UseParallelGC -cp "${CACHE_JAR}" tlc2.TLC \
             -workers auto \
             -deadlock \
             -config "verification/tla/${TLC_CONFIG}" \
@@ -689,7 +733,7 @@ jobs:
           ====
           TLA
             java -DTLA-Library="verification/tla:${TMPDIR}/tlaps-lib" \
-              -cp "${TMPDIR}/tla2tools.jar" \
+              -cp "${CACHE_JAR}" \
               tla2sany.SANY verification/tla/CrossChainSagaProofs.tla 2>&1 | tee "${TMPDIR}/sany.log"
             grep -q "Semantic processing of module CrossChainSagaProofs" "${TMPDIR}/sany.log"
             if grep -Eqi "(\*\*\* Errors:|Semantic errors|Lexical errors|Parse Error|Fatal errors|Could not parse|Aborting messages|AbortException)" "${TMPDIR}/sany.log"; then

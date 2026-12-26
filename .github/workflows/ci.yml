@@ -192,6 +192,11 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
+      - name: Restore OpenSpec npx Cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm/_npx
+          key: openspec-2.2.0-${{ runner.os }}
       - name: Validate OpenSpec Changes & Specs (pinned @fission-ai/openspec 2.2.0, --strict)
         env:
           OPENSPEC_TELEMETRY: "0"
@@ -215,6 +220,16 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: "1.10.0"
+      - name: Restore Solc & Foundry Build Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.svm
+            contracts/cache
+            contracts/out
+          key: foundry-solc-out-${{ runner.os }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**') }}
+          restore-keys: |
+            foundry-solc-out-${{ runner.os }}-
       - name: Build Contracts & Check Sizes
         working-directory: contracts
         run: forge build --sizes
@@ -248,6 +263,14 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: apps/web/package-lock.json
+      - name: Restore Next.js Build Cache
+        uses: actions/cache@v6
+        with:
+          path: apps/web/.next/cache
+          key: nextjs-cache-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}-${{ hashFiles('apps/web/src/**', 'apps/web/next.config.*') }}
+          restore-keys: |
+            nextjs-cache-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}-
+            nextjs-cache-${{ runner.os }}-
       - name: Install Web Dependencies (npm ci)
         run: npm ci
       - name: Generate Next.js Route Types (next typegen)
