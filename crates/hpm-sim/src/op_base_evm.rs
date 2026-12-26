@@ -17,6 +17,7 @@
 )]
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use alloy_consensus::transaction::{Recovered, Transaction};
@@ -72,6 +73,273 @@ pub(crate) const JOVIAN_BLS_PAIRING_MAX_INPUT: usize = 156_672;
 /// OP Stack / Base runtime specification ID for `evm2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct OpBaseSpecId(pub(crate) BaseUpgradeId);
+
+const FLZ_HTAB_LEN: usize = 8192;
+
+struct FastLzScratch {
+    htab: Option<Box<[u32; FLZ_HTAB_LEN]>>,
+    next_base: u32,
+}
+
+impl FastLzScratch {
+    fn new() -> Self {
+        Self {
+            htab: Box::<[u32; FLZ_HTAB_LEN]>::try_from(vec![0u32; FLZ_HTAB_LEN].into_boxed_slice())
+                .ok(),
+            next_base: 1,
+        }
+    }
+}
+
+thread_local! {
+    static FLZ_SCRATCH: RefCell<FastLzScratch> = RefCell::new(FastLzScratch::new());
+}
+
+#[inline]
+const fn flz_literals(r: u32, size: u32) -> u32 {
+    let size = size.saturating_add(0x21u32.saturating_mul(r / 0x20));
+    let rem = r % 0x20;
+    if rem != 0 {
+        size.saturating_add(rem).saturating_add(1)
+    } else {
+        size
+    }
+}
+
+#[inline]
+const fn flz_match(l: u32, size: u32) -> u32 {
+    let l = l.saturating_sub(1);
+    let size = size.saturating_add(3u32.saturating_mul(l / 262));
+    if l % 262 >= 6 {
+        size.saturating_add(3)
+    } else {
+        size.saturating_add(2)
+    }
+}
+
+#[inline]
+fn flz_hash(v: u32) -> usize {
+    let [b0, b1, ..] = (u64::from(v).wrapping_mul(2_654_435_769) >> 19).to_le_bytes();
+    usize::from(u16::from_le_bytes([b0, b1]) & 0x1fff)
+}
+
+#[inline]
+fn flz_u24(input: &[u8], idx: usize) -> u32 {
+    match input.get(idx..idx.wrapping_add(4)) {
+        Some(&[b0, b1, b2, _]) => u32::from_le_bytes([b0, b1, b2, 0]),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn flz_cmp(input: &[u8], p: usize, q: usize, r_end: usize) -> u32 {
+    let max_len = r_end.saturating_sub(q);
+    let (Some(a), Some(b)) = (input.get(p..p.saturating_add(max_len)), input.get(q..r_end)) else {
+        return 0;
+    };
+    let mut matched = 0usize;
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (&ab, &bb) in a_chunks.iter().zip(b_chunks.iter()) {
+        let diff = u64::from_le_bytes(ab) ^ u64::from_le_bytes(bb);
+        if diff != 0 {
+            let tz = usize::try_from(diff.trailing_zeros() >> 3).unwrap_or(0);
+            return u32::try_from(matched.saturating_add(tz).saturating_add(1)).unwrap_or(u32::MAX);
+        }
+        matched = matched.saturating_add(8);
+    }
+    for (&ab, &bb) in a_rem.iter().zip(b_rem.iter()) {
+        if ab != bb {
+            return u32::try_from(matched.saturating_add(1)).unwrap_or(u32::MAX);
+        }
+        matched = matched.saturating_add(1);
+    }
+    u32::try_from(matched).unwrap_or(u32::MAX)
+}
+
+/// Bit-exact acceleration of `base_common_flz::flz_compress_len` that eliminates the 32 KiB
+/// per-call stack zero-fill using a base-offset thread-local hash table (`17..=4096` B) or
+/// zero-offset L1-hot scan (`> 4096` B), single-load `u24`, and 8-byte word-wise match extension.
+#[must_use]
+pub(crate) fn flz_compress_len_fast(input: &[u8]) -> u32 {
+    let Ok(input_len_u32) = u32::try_from(input.len()) else {
+        return flz_compress_len(input);
+    };
+    if input.len() <= 16 {
+        return flz_literals(input_len_u32, 0);
+    }
+    if input.len() > 4096 {
+        return flz_compress_len_large(input, input_len_u32);
+    }
+    let idx_limit = input_len_u32.saturating_sub(13);
+    let Some(span) = input_len_u32.checked_add(1) else {
+        return flz_compress_len(input);
+    };
+    FLZ_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return flz_compress_len(input);
+        };
+        // Reset cleanly whenever `next_base + span` would overflow `u32` so every stored
+        // `base + idx` stays strictly `< next_base <= u32::MAX` with zero wraparound aliasing.
+        let base = if let Some(new_next) = scratch.next_base.checked_add(span) {
+            let b = scratch.next_base;
+            scratch.next_base = new_next;
+            b
+        } else {
+            if let Some(htab) = scratch.htab.as_deref_mut() {
+                htab.fill(0);
+            }
+            scratch.next_base = span.saturating_add(1);
+            1
+        };
+        let Some(htab) = scratch.htab.as_deref_mut() else {
+            return flz_compress_len(input);
+        };
+        let cmp_limit = usize::try_from(idx_limit.wrapping_add(9)).unwrap_or(0);
+        let mut idx: u32 = 2;
+        let mut anchor: u32 = 0;
+        let mut size: u32 = 0;
+
+        'outer: while idx < idx_limit {
+            let r: u32;
+            loop {
+                let idx_usize = usize::try_from(idx).unwrap_or(0);
+                let seq = flz_u24(input, idx_usize);
+                let h = flz_hash(seq);
+                let prev = htab.get_mut(h).map_or(0, |slot| {
+                    let old = *slot;
+                    *slot = base.wrapping_add(idx);
+                    old
+                });
+                let candidate_r = if prev >= base {
+                    prev.wrapping_sub(base)
+                } else {
+                    0
+                };
+                let distance = idx.wrapping_sub(candidate_r);
+                idx = idx.wrapping_add(1);
+                if idx >= idx_limit {
+                    break 'outer;
+                }
+                if distance < 8192
+                    && seq == flz_u24(input, usize::try_from(candidate_r).unwrap_or(0))
+                {
+                    r = candidate_r;
+                    break;
+                }
+            }
+
+            idx = idx.wrapping_sub(1);
+            if idx > anchor {
+                size = flz_literals(idx.wrapping_sub(anchor), size);
+            }
+            let p = usize::try_from(r.wrapping_add(3)).unwrap_or(0);
+            let q = usize::try_from(idx.wrapping_add(3)).unwrap_or(0);
+            let len = flz_cmp(input, p, q, cmp_limit);
+            size = flz_match(len, size);
+
+            let next1 = idx.wrapping_add(len);
+            let h1 = flz_hash(flz_u24(input, usize::try_from(next1).unwrap_or(0)));
+            if let Some(slot) = htab.get_mut(h1) {
+                *slot = base.wrapping_add(next1);
+            }
+            let next2 = next1.wrapping_add(1);
+            let h2 = flz_hash(flz_u24(input, usize::try_from(next2).unwrap_or(0)));
+            if let Some(slot) = htab.get_mut(h2) {
+                *slot = base.wrapping_add(next2);
+            }
+            idx = next2.wrapping_add(1);
+            anchor = idx;
+        }
+
+        flz_literals(input_len_u32.wrapping_sub(anchor), size)
+    })
+}
+
+/// Large-input (`> 4 KiB`) `FastLZ` length counter using zeroed thread-local hash table (zero
+/// per-byte base-offset arithmetic) plus 8-byte word-wise match extension.
+fn flz_compress_len_large(input: &[u8], input_len_u32: u32) -> u32 {
+    let idx_limit = input_len_u32.saturating_sub(13);
+    FLZ_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return flz_compress_len(input);
+        };
+        // Reset next_base safely above every written index (`< input_len_u32`) so subsequent
+        // small-input base-offset calls never see stale entries.
+        scratch.next_base = input_len_u32.saturating_add(2);
+        let Some(htab) = scratch.htab.as_deref_mut() else {
+            return flz_compress_len(input);
+        };
+        htab.fill(0);
+
+        let cmp_limit = usize::try_from(idx_limit.wrapping_add(9)).unwrap_or(0);
+        let mut idx: u32 = 2;
+        let mut anchor: u32 = 0;
+        let mut size: u32 = 0;
+
+        'outer: while idx < idx_limit {
+            let r: u32;
+            loop {
+                let seq = flz_u24(input, usize::try_from(idx).unwrap_or(0));
+                let h = flz_hash(seq);
+                let candidate_r = htab.get_mut(h).map_or(0, |slot| {
+                    let old = *slot;
+                    *slot = idx;
+                    old
+                });
+                let distance = idx.wrapping_sub(candidate_r);
+                idx = idx.wrapping_add(1);
+                if idx >= idx_limit {
+                    break 'outer;
+                }
+                if distance < 8192
+                    && seq == flz_u24(input, usize::try_from(candidate_r).unwrap_or(0))
+                {
+                    r = candidate_r;
+                    break;
+                }
+            }
+
+            idx = idx.wrapping_sub(1);
+            if idx > anchor {
+                size = flz_literals(idx.wrapping_sub(anchor), size);
+            }
+            let p = usize::try_from(r.wrapping_add(3)).unwrap_or(0);
+            let q = usize::try_from(idx.wrapping_add(3)).unwrap_or(0);
+            let len = flz_cmp(input, p, q, cmp_limit);
+            size = flz_match(len, size);
+
+            let next1 = idx.wrapping_add(len);
+            let h1 = flz_hash(flz_u24(input, usize::try_from(next1).unwrap_or(0)));
+            if let Some(slot) = htab.get_mut(h1) {
+                *slot = next1;
+            }
+            let next2 = next1.wrapping_add(1);
+            let h2 = flz_hash(flz_u24(input, usize::try_from(next2).unwrap_or(0)));
+            if let Some(slot) = htab.get_mut(h2) {
+                *slot = next2;
+            }
+            idx = next2.wrapping_add(1);
+            anchor = idx;
+        }
+
+        flz_literals(input_len_u32.wrapping_sub(anchor), size)
+    })
+}
+
+/// Computes exact post-Fjord scaled estimated tx size (`max(MIN_TX_SIZE_SCALED, fastlz * coef - intercept)`).
+///
+/// For any `input.len() <= 164`, `flz_compress_len(input) <= 170`, whose scaled estimate
+/// (`99_619_400`) is strictly below `MIN_TX_SIZE_SCALED` (`100_000_000`), so the floor applies
+/// directly in O(1) without scanning `input`.
+#[must_use]
+#[inline]
+pub(crate) fn tx_estimated_size_fjord_fast(input: &[u8]) -> u64 {
+    if input.len() <= 164 {
+        return base_common_flz::MIN_TX_SIZE_SCALED;
+    }
+    base_common_flz::tx_estimated_size_fjord_from_fastlz_size(flz_compress_len_fast(input))
+}
 
 impl OpBaseSpecId {
     /// Creates an [`OpBaseSpecId`] for `upgrade`.
@@ -303,7 +571,7 @@ impl TxHandlerHooks<OpBaseEvmTypes> for OpBaseTxHooks {
             let has_nonzero_l1_price = !params.l1_base_fee.is_zero()
                 || !params.l1_blob_base_fee.unwrap_or_default().is_zero();
             if has_nonzero_l1_price {
-                let flz_size = flz_compress_len(enveloped_tx);
+                let flz_size = flz_compress_len_fast(enveloped_tx);
                 (
                     params.calculate_tx_l1_cost_fjord_with_fastlz_size(enveloped_tx, flz_size),
                     Some(flz_size),
@@ -1193,5 +1461,127 @@ mod tests {
         assert_eq!(tx.inner().fee_mode, OpBaseFeeMode::StaticView);
         assert_eq!(tx.inner().enveloped_tx(), None);
         assert_eq!(tx.inner().ty(), 2);
+    }
+
+    #[test]
+    fn flz_compress_len_fast_and_fjord_size_match_upstream_exhaustively() {
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_byte = || -> u8 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u8::try_from(rng >> 56).unwrap_or(0)
+        };
+
+        let mut lengths: Vec<usize> = (0..=220).collect();
+        lengths.extend(4090..=4105);
+        lengths.extend(8185..=8200);
+        lengths.extend([1024, 2048, 16384, 32768]);
+
+        for &len in &lengths {
+            let zeros = vec![0u8; len];
+            assert_eq!(
+                flz_compress_len_fast(&zeros),
+                flz_compress_len(&zeros),
+                "zeros mismatch at len={len}"
+            );
+            assert_eq!(
+                tx_estimated_size_fjord_fast(&zeros),
+                base_common_flz::tx_estimated_size_fjord(&zeros),
+                "zeros fjord mismatch at len={len}"
+            );
+
+            let rand_buf: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            assert_eq!(
+                flz_compress_len_fast(&rand_buf),
+                flz_compress_len(&rand_buf),
+                "random mismatch at len={len}"
+            );
+            assert_eq!(
+                tx_estimated_size_fjord_fast(&rand_buf),
+                base_common_flz::tx_estimated_size_fjord(&rand_buf),
+                "random fjord mismatch at len={len}"
+            );
+
+            let mut split_buf = Vec::with_capacity(len);
+            for i in 0..len {
+                let b = match i % 4 {
+                    0 => 0xAA,
+                    1 => 0xBB,
+                    2 => 0xCC,
+                    _ => u8::try_from((i / 4) & 0xff).unwrap_or(0),
+                };
+                split_buf.push(b);
+            }
+            assert_eq!(
+                flz_compress_len_fast(&split_buf),
+                flz_compress_len(&split_buf),
+                "split mismatch at len={len}"
+            );
+            assert_eq!(
+                tx_estimated_size_fjord_fast(&split_buf),
+                base_common_flz::tx_estimated_size_fjord(&split_buf),
+                "split fjord mismatch at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn flz_compress_len_fast_handles_u32_base_offset_wraparound_cleanly() {
+        let small_a: Vec<u8> = (0..256usize)
+            .map(|i| u8::try_from((i * 17 + 3) & 0xff).unwrap_or(0))
+            .collect();
+        let small_b: Vec<u8> = vec![0x42; 512];
+        let boundary_4k: Vec<u8> = (0..4096usize)
+            .map(|i| {
+                if i % 16 < 8 {
+                    0
+                } else {
+                    u8::try_from(i & 0xff).unwrap_or(0)
+                }
+            })
+            .collect();
+        let large_5k: Vec<u8> = (0..5000usize)
+            .map(|i| u8::try_from((i * 29) & 0xff).unwrap_or(0))
+            .collect();
+
+        for start_base in [
+            u32::MAX.saturating_sub(4097),
+            u32::MAX.saturating_sub(4096),
+            u32::MAX.saturating_sub(512),
+            u32::MAX.saturating_sub(100),
+            u32::MAX,
+        ] {
+            FLZ_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if let Some(htab) = scratch.htab.as_deref_mut() {
+                    // Pre-poison every slot with the maximum valid stale epoch (`start_base - 1`)
+                    // so any off-by-one comparison or missed wraparound reset fails loudly.
+                    htab.fill(start_base.saturating_sub(1));
+                }
+                scratch.next_base = start_base;
+            });
+
+            for buf in [
+                &small_a,
+                &small_b,
+                &boundary_4k,
+                &large_5k,
+                &small_a,
+                &small_b,
+            ] {
+                assert_eq!(
+                    flz_compress_len_fast(buf),
+                    flz_compress_len(buf),
+                    "wraparound mismatch for start_base={start_base}, len={}",
+                    buf.len()
+                );
+            }
+
+            // Confirm the wraparound cleanly reset `next_base` well below `u32::MAX`.
+            FLZ_SCRATCH.with(|cell| {
+                assert!(cell.borrow().next_base < 10_000);
+            });
+        }
     }
 }

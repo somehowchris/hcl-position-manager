@@ -498,6 +498,31 @@ impl BaseL1BlockInfo {
     /// Calculates the OP Stack L1 data-availability fee in wei for `enveloped_tx` under `upgrade`.
     #[must_use]
     pub fn calculate_tx_l1_cost(&self, enveloped_tx: &[u8], upgrade: BaseUpgradeId) -> U256 {
+        if upgrade.is_enabled_in(BaseUpgradeId::Fjord) {
+            if enveloped_tx.is_empty() || enveloped_tx.first() == Some(&0x7E) {
+                return U256::ZERO;
+            }
+            let calldata_cost = self
+                .l1_base_fee
+                .saturating_mul(U256::from(base_common_flz::NON_ZERO_BYTE_COST))
+                .saturating_mul(self.l1_base_fee_scalar);
+            let blob_cost = self
+                .l1_blob_base_fee
+                .unwrap_or_default()
+                .saturating_mul(self.l1_blob_base_fee_scalar.unwrap_or_default());
+            let l1_fee_scaled = calldata_cost.saturating_add(blob_cost);
+            if l1_fee_scaled.is_zero() {
+                return U256::ZERO;
+            }
+            let estimated = crate::op_base_evm::tx_estimated_size_fjord_fast(enveloped_tx);
+            if let Ok(scaled_u64) = u64::try_from(l1_fee_scaled) {
+                let prod = u128::from(estimated).saturating_mul(u128::from(scaled_u64));
+                return U256::from(prod / 1_000_000_000_000u128);
+            }
+            return U256::from(estimated)
+                .saturating_mul(l1_fee_scaled)
+                .wrapping_div(U256::from(1_000_000_000_000u64));
+        }
         self.to_l1_fee_params()
             .calculate_tx_l1_cost(enveloped_tx, upgrade.to_base_upgrade())
     }
@@ -524,7 +549,11 @@ impl BaseL1BlockInfo {
     /// Calculates the Jovian DA-footprint gas for `enveloped_tx`.
     #[must_use]
     pub fn jovian_da_footprint(&self, enveloped_tx: &[u8]) -> u64 {
-        self.to_l1_fee_params().jovian_da_footprint(enveloped_tx)
+        let Some(scalar) = self.da_footprint_gas_scalar else {
+            return 0;
+        };
+        let estimated = crate::op_base_evm::tx_estimated_size_fjord_fast(enveloped_tx);
+        (estimated / 1_000_000).saturating_mul(u64::from(scalar))
     }
 
     pub(crate) fn to_l1_fee_params(&self) -> L1FeeParams {
@@ -2901,6 +2930,113 @@ mod tests {
                 first_schedule_divergence(&pin, &entries),
                 earliest_disagreement(&pin, &entries)
             );
+        }
+    }
+
+    #[test]
+    fn fast_fjord_l1_cost_and_jovian_footprint_match_upstream_across_boundaries() {
+        let payloads: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0x7E, 0x01, 0x02, 0x03],
+            vec![0x02],
+            vec![0x02; 16],
+            vec![0x02; 164],
+            vec![0x02; 165],
+            (0..200u8).collect(),
+            (0..4097usize)
+                .map(|i| u8::try_from((i * 37) & 0xff).unwrap_or(0))
+                .collect(),
+            (0..32_768usize)
+                .map(|i| {
+                    if i % 32 < 12 {
+                        0
+                    } else {
+                        u8::try_from((i * 13) & 0xff).unwrap_or(0)
+                    }
+                })
+                .collect(),
+        ];
+
+        let fee_configs = [
+            // Zero fees
+            BaseL1BlockInfo::zero(40_000_000),
+            // Realistic Base post-Jovian (`u64` scaling fast path)
+            BaseL1BlockInfo {
+                l2_block: Some(40_000_000),
+                l1_base_fee: U256::from(2_000_000_000u64),
+                l1_fee_overhead: None,
+                l1_base_fee_scalar: U256::from(2_269u64),
+                l1_blob_base_fee: Some(U256::from(1_000_000u64)),
+                l1_blob_base_fee_scalar: Some(U256::from(1_055_762u64)),
+                operator_fee_scalar: Some(U256::from(2u64)),
+                operator_fee_constant: Some(U256::from(1_000u64)),
+                da_footprint_gas_scalar: Some(400u16),
+                empty_ecotone_scalars: false,
+            },
+            // Exact `u64::MAX` boundary for `l1_fee_scaled` (`u128` path max)
+            BaseL1BlockInfo {
+                l2_block: Some(40_000_000),
+                l1_base_fee: U256::ZERO,
+                l1_fee_overhead: None,
+                l1_base_fee_scalar: U256::ZERO,
+                l1_blob_base_fee: Some(U256::from(u64::MAX)),
+                l1_blob_base_fee_scalar: Some(U256::from(1u64)),
+                operator_fee_scalar: None,
+                operator_fee_constant: None,
+                da_footprint_gas_scalar: Some(u16::MAX),
+                empty_ecotone_scalars: false,
+            },
+            // Just above `u64::MAX` (`U256` fallback path)
+            BaseL1BlockInfo {
+                l2_block: Some(40_000_000),
+                l1_base_fee: U256::from(u64::MAX),
+                l1_fee_overhead: None,
+                l1_base_fee_scalar: U256::from(1u64),
+                l1_blob_base_fee: Some(U256::from(u64::MAX)),
+                l1_blob_base_fee_scalar: Some(U256::from(u64::MAX)),
+                operator_fee_scalar: None,
+                operator_fee_constant: None,
+                da_footprint_gas_scalar: Some(0u16),
+                empty_ecotone_scalars: false,
+            },
+            // Saturating `U256::MAX` extreme boundary
+            BaseL1BlockInfo {
+                l2_block: Some(40_000_000),
+                l1_base_fee: U256::MAX,
+                l1_fee_overhead: None,
+                l1_base_fee_scalar: U256::MAX,
+                l1_blob_base_fee: Some(U256::MAX),
+                l1_blob_base_fee_scalar: Some(U256::MAX),
+                operator_fee_scalar: None,
+                operator_fee_constant: None,
+                da_footprint_gas_scalar: None,
+                empty_ecotone_scalars: false,
+            },
+        ];
+
+        for info in &fee_configs {
+            let upstream = info.to_l1_fee_params();
+            for tx in &payloads {
+                for upgrade in [
+                    BaseUpgradeId::Ecotone,
+                    BaseUpgradeId::Fjord,
+                    BaseUpgradeId::Jovian,
+                    BaseUpgradeId::Denim,
+                ] {
+                    assert_eq!(
+                        info.calculate_tx_l1_cost(tx, upgrade),
+                        upstream.calculate_tx_l1_cost(tx, upgrade.to_base_upgrade()),
+                        "l1 cost mismatch for len={} upgrade={upgrade:?}",
+                        tx.len()
+                    );
+                }
+                assert_eq!(
+                    info.jovian_da_footprint(tx),
+                    upstream.jovian_da_footprint(tx),
+                    "jovian da footprint mismatch for len={}",
+                    tx.len()
+                );
+            }
         }
     }
 }
