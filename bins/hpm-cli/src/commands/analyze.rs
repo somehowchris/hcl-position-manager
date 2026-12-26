@@ -253,21 +253,13 @@ pub async fn run(
     let indexer_dir = data_dir.join("indexer");
     let store = Arc::new(IndexerStore::open(&indexer_dir)?);
 
-    let start_res = hpm_indexer::resolve_block_by_timestamp_cached(
+    let (start_res, end_res) = resolve_analyze_boundary_headers(
         erpc.as_ref(),
         store.as_ref(),
         chain,
         effective_from_ts,
-        search_low_block,
-        search_high_block,
-    )
-    .await?;
-    let end_res = hpm_indexer::resolve_block_by_timestamp_cached(
-        erpc.as_ref(),
-        store.as_ref(),
-        chain,
         effective_to_ts,
-        start_res.header.block_number,
+        search_low_block,
         search_high_block,
     )
     .await?;
@@ -429,6 +421,62 @@ pub async fn run(
     }
 
     render_human_analytics(&report, base, style)
+}
+
+/// Resolves both `[from_unix_secs, to_unix_secs]` archive boundary headers concurrently via
+/// `tokio::try_join!` (short-circuiting to a single binary search when `from == to`).
+pub(crate) async fn resolve_analyze_boundary_headers(
+    erpc: &hpm_rpc::ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    search_low_block: u64,
+    search_high_block: u64,
+) -> Result<
+    (
+        hpm_indexer::TimestampBlockResolution,
+        hpm_indexer::TimestampBlockResolution,
+    ),
+    CliError,
+> {
+    if from_unix_secs == to_unix_secs {
+        let resolved = hpm_indexer::resolve_block_by_timestamp_cached(
+            erpc,
+            store,
+            chain,
+            from_unix_secs,
+            search_low_block,
+            search_high_block,
+        )
+        .await?;
+        return Ok((resolved, resolved));
+    }
+    let (start_res, end_res) = tokio::try_join!(
+        hpm_indexer::resolve_block_by_timestamp_cached(
+            erpc,
+            store,
+            chain,
+            from_unix_secs,
+            search_low_block,
+            search_high_block,
+        ),
+        hpm_indexer::resolve_block_by_timestamp_cached(
+            erpc,
+            store,
+            chain,
+            to_unix_secs,
+            search_low_block,
+            search_high_block,
+        ),
+    )?;
+    if end_res.header.block_number < start_res.header.block_number {
+        return Err(CliError::rpc_or_index(format!(
+            "non-monotonic archive block timestamps: resolved end_block ({}) precedes start_block ({})",
+            end_res.header.block_number, start_res.header.block_number
+        )));
+    }
+    Ok((start_res, end_res))
 }
 
 fn build_boundary_price_samples(
@@ -1187,6 +1235,194 @@ mod tests {
         {
             return Err(format!(
                 "enriched JSON missing lot_ledger.accounting_complete=false: {parsed}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end mock RPC test verifying parallel analyze boundary resolution and equal-bound short-circuit"
+    )]
+    async fn resolve_analyze_boundary_headers_parallel_parity_and_equal_short_circuit()
+    -> Result<(), String> {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hpm_indexer::IndexerStore;
+        use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let base_ts: u64 = 1_700_000_000;
+        let step_secs: u64 = 12;
+        let lo_blk: u64 = 2_000_000;
+        let hi_blk: u64 = lo_blk.saturating_add(256);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind mock rpc: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let calls_srv = Arc::clone(&calls);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        let _ = stream.set_nodelay(true);
+                        let counter = Arc::clone(&calls_srv);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            let Ok(n) = stream.read(&mut buf).await else { return; };
+                            let raw = buf.get(..n).unwrap_or(&[]);
+                            let body = raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .and_then(|pos| raw.get(pos.saturating_add(4)..))
+                                .unwrap_or(&[]);
+                            let _ = counter.fetch_add(1, Ordering::Relaxed);
+                            let req: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            let id = req.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                            let tag = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|p| p.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("latest");
+                            let num = if tag == "latest" {
+                                hi_blk
+                            } else {
+                                u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                                    .unwrap_or(hi_blk)
+                            };
+                            let ts = base_ts.saturating_add(num.saturating_mul(step_secs));
+                            let mut hash_b = [0u8; 32];
+                            hash_b[0] = 0xAC;
+                            hash_b[24..32].copy_from_slice(&num.to_be_bytes());
+                            let mut parent_b = [0u8; 32];
+                            parent_b[0] = 0xAC;
+                            parent_b[24..32]
+                                .copy_from_slice(&num.saturating_sub(1).to_be_bytes());
+                            let zero32 = format!("0x{:064x}", 0u64);
+                            let zero_bloom = format!("0x{}", "00".repeat(256));
+                            let resp_body = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": format!("0x{num:x}"),
+                                    "hash": format!("0x{}", hex::encode(hash_b)),
+                                    "parentHash": format!("0x{}", hex::encode(parent_b)),
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": zero32,
+                                    "logsBloom": zero_bloom,
+                                    "transactionsRoot": zero32,
+                                    "stateRoot": format!("0x{:064x}", 0x55u64),
+                                    "receiptsRoot": zero32,
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "totalDifficulty": "0x0",
+                                    "extraData": "0x",
+                                    "size": "0x100",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x5208",
+                                    "timestamp": format!("0x{ts:x}"),
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "blobGasUsed": "0x0",
+                                    "excessBlobGas": "0x0",
+                                    "mixHash": format!("0x{:064x}", 0x42u64),
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                            .to_string();
+                            let wire = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(wire.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("parse url: {e}"))?;
+        let erpc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::EthereumMainnet, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .map_err(|e| format!("erpc cfg: {e}"))?,
+        )
+        .map_err(|e| format!("erpc client: {e}"))?;
+
+        let from_ts = base_ts.saturating_add((lo_blk.saturating_add(48)).saturating_mul(step_secs));
+        let to_ts = base_ts.saturating_add((lo_blk.saturating_add(200)).saturating_mul(step_secs));
+
+        let tmp_par = tempfile::tempdir().map_err(|e| format!("tempdir par: {e}"))?;
+        let store_par =
+            IndexerStore::open(tmp_par.path()).map_err(|e| format!("store par: {e}"))?;
+        let (start_par, end_par) = super::resolve_analyze_boundary_headers(
+            &erpc,
+            &store_par,
+            Chain::EthereumMainnet,
+            from_ts,
+            to_ts,
+            lo_blk,
+            hi_blk,
+        )
+        .await
+        .map_err(|e| format!("parallel boundary resolve failed: {e}"))?;
+
+        if start_par.header.block_number != lo_blk.saturating_add(48)
+            || end_par.header.block_number != lo_blk.saturating_add(200)
+        {
+            return Err(format!(
+                "unexpected resolved blocks: ({}, {})",
+                start_par.header.block_number, end_par.header.block_number
+            ));
+        }
+
+        // Equal bounds must short-circuit to 1 binary search.
+        let tmp_eq = tempfile::tempdir().map_err(|e| format!("tempdir eq: {e}"))?;
+        let store_eq = IndexerStore::open(tmp_eq.path()).map_err(|e| format!("store eq: {e}"))?;
+        calls.store(0, Ordering::Relaxed);
+        let (eq_s, eq_e) = super::resolve_analyze_boundary_headers(
+            &erpc,
+            &store_eq,
+            Chain::EthereumMainnet,
+            from_ts,
+            from_ts,
+            lo_blk,
+            hi_blk,
+        )
+        .await
+        .map_err(|e| format!("equal boundary resolve failed: {e}"))?;
+        let eq_calls = calls.load(Ordering::Relaxed);
+        let _ = stop_tx.send(());
+
+        if eq_s.header != eq_e.header || eq_s.header.block_number != lo_blk.saturating_add(48) {
+            return Err(format!(
+                "equal bounds mismatch: ({}, {})",
+                eq_s.header.block_number, eq_e.header.block_number
+            ));
+        }
+        if eq_calls > 12 {
+            return Err(format!(
+                "equal bounds should short-circuit to 1 binary search, used {eq_calls} RPCs"
             ));
         }
         Ok(())

@@ -826,35 +826,16 @@ impl HpmRuntime {
             });
             try_join_all_pinned(futures).await?
         };
-        let total_seeds: usize = reports.iter().map(|r| r.pools.len()).sum();
-        let mut seed_index = SnapshotSeedIndex::with_query_hint(total_seeds);
-        for report in reports {
-            if snapshot.header.chain_id != header.chain.chain_id().0
-                || snapshot.header.block_number != header.block_number
-                || snapshot.header.block_hash.to_b256() != header.block_hash
-                || report.chain != header.chain
-                || report.scanned_to_block != header.block_number
-            {
-                return Err(RuntimeError::Indexer(IndexerError::InvalidInput(
-                    Cow::Borrowed("pair discovery and snapshot must be pinned to the same block"),
-                )));
-            }
-            if !report_has_unindexed_pools_with_index(snapshot, &report, &mut seed_index)? {
-                continue;
-            }
-            let pools_before = snapshot.csr.num_pools;
+        if let Some(merged_report) = merge_pair_discovery_reports(snapshot, header, reports)? {
             Box::pin(hpm_indexer::hydrate_discovered_route_pools(
                 rpc,
                 header,
                 self.registry(),
                 self.indexer_store(),
                 Arc::make_mut(snapshot),
-                report,
+                merged_report,
             ))
             .await?;
-            if snapshot.csr.num_pools != pools_before {
-                seed_index.clear();
-            }
         }
         Ok(())
     }
@@ -1043,6 +1024,7 @@ impl<K: Eq + std::hash::Hash + Copy> Default for LazyColumnSet<K> {
 }
 
 impl<K: Eq + std::hash::Hash + Copy> LazyColumnSet<K> {
+    #[cfg(test)]
     fn clear(&mut self) {
         self.set = None;
     }
@@ -1119,6 +1101,7 @@ impl SnapshotSeedIndex {
         }
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.uni_v2.clear();
         self.aero_v2.clear();
@@ -1285,6 +1268,7 @@ impl SnapshotSeedIndex {
     }
 }
 
+#[cfg(test)]
 fn report_has_unindexed_pools_with_index(
     snapshot: &PoolSnapshot,
     report: &PoolDiscoveryReport,
@@ -1308,6 +1292,99 @@ fn report_has_unindexed_pools(
 ) -> Result<bool, RuntimeError> {
     let mut seed_index = SnapshotSeedIndex::with_query_hint(report.pools.len());
     report_has_unindexed_pools_with_index(snapshot, report, &mut seed_index)
+}
+
+/// Merges and deduplicates unindexed pool seeds, tokens, fee caps, venue metadata, and scan
+/// counters across all pair discovery reports so `discover_route_pairs` executes ONE hydration
+/// pass and ONE `PoolGraphCsr::build` rebuild instead of `M` sequential passes, using
+/// [`SnapshotSeedIndex`] for lazy `O(1)` membership filtering across large snapshots.
+fn merge_pair_discovery_reports(
+    snapshot: &PoolSnapshot,
+    header: &SnapshotHeader,
+    reports: Vec<PoolDiscoveryReport>,
+) -> Result<Option<PoolDiscoveryReport>, RuntimeError> {
+    let expected_chain = header.chain;
+    let expected_block = header.block_number;
+    if snapshot.header.chain_id != expected_chain.chain_id().0
+        || snapshot.header.block_number != expected_block
+        || snapshot.header.block_hash.to_b256() != header.block_hash
+    {
+        return Err(RuntimeError::Indexer(IndexerError::InvalidInput(
+            Cow::Borrowed("pair discovery and snapshot must be pinned to the same block"),
+        )));
+    }
+    for report in &reports {
+        if report.chain != expected_chain || report.scanned_to_block != expected_block {
+            return Err(RuntimeError::Indexer(IndexerError::InvalidInput(
+                Cow::Borrowed("pair discovery and snapshot must be pinned to the same block"),
+            )));
+        }
+    }
+
+    let total_seeds: usize = reports.iter().map(|r| r.pools.len()).sum();
+    let mut seed_index = SnapshotSeedIndex::with_query_hint(total_seeds);
+    let mut seen_pools: HashSet<(PoolKindTag, PoolFeeCapKey)> = HashSet::new();
+    let mut seen_tokens: HashSet<Address> = HashSet::new();
+
+    let mut merged_pools: Vec<PoolSeed> = Vec::new();
+    let mut merged_tokens: Vec<hpm_indexer::TokenSeed> = Vec::new();
+    let mut merged_fee_caps: BTreeMap<Address, u32> = BTreeMap::new();
+    let mut merged_venue_meta: BTreeMap<Address, hpm_pool_state::PoolVenueMeta> = BTreeMap::new();
+    let mut factories_scanned: usize = 0;
+    let mut factories_resumed: usize = 0;
+    let mut cached_pools_loaded: usize = 0;
+    let mut newly_discovered_pools: usize = 0;
+
+    for report in reports {
+        factories_scanned = factories_scanned.saturating_add(report.factories_scanned);
+        factories_resumed = factories_resumed.saturating_add(report.factories_resumed);
+        cached_pools_loaded = cached_pools_loaded.saturating_add(report.cached_pools_loaded);
+        newly_discovered_pools =
+            newly_discovered_pools.saturating_add(report.newly_discovered_pools);
+
+        let mut report_had_unindexed = false;
+        for seed in report.pools {
+            if seed_index.is_seed_indexed(snapshot, &seed)? {
+                continue;
+            }
+            report_had_unindexed = true;
+            let dedup_key = (seed.kind_tag(), seed.fee_cap_key()?);
+            if seen_pools.insert(dedup_key) {
+                merged_pools.push(seed);
+            }
+        }
+
+        if report_had_unindexed {
+            for token in report.tokens {
+                if seen_tokens.insert(token.address) {
+                    merged_tokens.push(token);
+                }
+            }
+            for (addr, cap) in report.fee_caps {
+                let _ = merged_fee_caps.entry(addr).or_insert(cap);
+            }
+            for (addr, meta) in report.venue_meta {
+                let _ = merged_venue_meta.entry(addr).or_insert(meta);
+            }
+        }
+    }
+
+    if merged_pools.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(PoolDiscoveryReport {
+        chain: header.chain,
+        scanned_to_block: header.block_number,
+        factories_scanned,
+        factories_resumed,
+        cached_pools_loaded,
+        newly_discovered_pools,
+        tokens: merged_tokens,
+        pools: merged_pools,
+        fee_caps: merged_fee_caps,
+        venue_meta: merged_venue_meta,
+    }))
 }
 
 struct PreparedCandidate<'a, 'r> {
@@ -2416,24 +2493,38 @@ fn apply_strategy_netting(
     Ok(netting.records)
 }
 
-/// Extracts typed exact-input and exact-output demands from the actual compiled bundle.
-///
-/// # Errors
-///
-/// Returns an error on unbound quantities, mixed custody, or failure to observe an exact-output
-/// funding budget at the pinned block.
-pub async fn compiled_bundle_route_request(
+enum BundleSwapSizing {
+    ExactInput,
+    ExactOutput,
+}
+
+struct ParsedBundleSwap {
+    asset_in: AssetId,
+    asset_out: AssetId,
+    amount: U256,
+    floor: U256,
+    sizing: BundleSwapSizing,
+}
+
+struct ParsedBundleSwaps {
+    swaps: Vec<ParsedBundleSwap>,
+    exact_out_inputs: Vec<(AssetId, Address)>,
+    slippage: u16,
+}
+
+fn parse_compiled_bundle_swaps(
     program: &CompiledProgram,
     bundle: &hpm_domain::AtomicBundle,
     holder: Address,
-    rpc: &ErpcClient,
     sim: &SimulationContextInput,
-) -> Result<RouteRequest, RuntimeError> {
+) -> Result<ParsedBundleSwaps, RuntimeError> {
     use hpm_execution_ir::{IrOp, IrType};
-    use hpm_routing::TokenDemand;
-    let mut demands = Vec::new();
+
+    let mut swaps: Vec<ParsedBundleSwap> = Vec::new();
     let mut slippage = u16::try_from(sim.mandate.max_slippage_bps.raw()).unwrap_or(u16::MAX);
-    let mut input_ceilings = BTreeMap::new();
+    let mut exact_out_inputs: Vec<(AssetId, Address)> = Vec::new();
+    let mut seen_exact_out_inputs: BTreeSet<AssetId> = BTreeSet::new();
+
     for node in compiled_bundle_swaps(program, bundle) {
         let IrOp::Swap {
             asset_in,
@@ -2480,25 +2571,82 @@ pub async fn compiled_bundle_route_request(
         let amount = U256::from_be_slice(raw);
         slippage = slippage.min(u16::try_from(max_slippage_bps).unwrap_or(u16::MAX));
         let floor = min_amount_out.unwrap_or(U256::ZERO);
-        let mut demand = match value.ty {
-            IrType::Quantity { asset } if asset == asset_in => {
-                TokenDemand::simple(asset_in, asset_out, amount, floor)
-            }
+        let sizing = match value.ty {
+            IrType::Quantity { asset } if asset == asset_in => BundleSwapSizing::ExactInput,
             IrType::Quantity { asset } if asset == asset_out => {
-                let budget = if let Some(&budget) = input_ceilings.get(&asset_in) {
-                    budget
-                } else {
-                    let budget = pinned_token_balance(rpc, &sim.header, asset_in, holder).await?;
-                    let _ = input_ceilings.insert(asset_in, budget);
-                    budget
-                };
-                TokenDemand::cover_deficit(asset_in, asset_out, budget, amount, floor)
+                let token = erc20_asset_addr(asset_in)
+                    .ok_or_else(|| invalid("routed swap funding requires ERC-20"))?;
+                if seen_exact_out_inputs.insert(asset_in) {
+                    exact_out_inputs.push((asset_in, token));
+                }
+                BundleSwapSizing::ExactOutput
             }
             _ => return Err(invalid("swap amount disagrees with its asset unit")),
         };
-        demand.custody_domain = keccak256(holder).0;
+        swaps.push(ParsedBundleSwap {
+            asset_in,
+            asset_out,
+            amount,
+            floor,
+            sizing,
+        });
+    }
+
+    if swaps.is_empty() {
+        return Err(invalid("bundle contains no routed swaps"));
+    }
+
+    Ok(ParsedBundleSwaps {
+        swaps,
+        exact_out_inputs,
+        slippage,
+    })
+}
+
+/// Extracts typed exact-input and exact-output demands from the actual compiled bundle.
+///
+/// # Errors
+///
+/// Returns an error on unbound quantities, mixed custody, or failure to observe an exact-output
+/// funding budget at the pinned block.
+pub async fn compiled_bundle_route_request(
+    program: &CompiledProgram,
+    bundle: &hpm_domain::AtomicBundle,
+    holder: Address,
+    rpc: &ErpcClient,
+    sim: &SimulationContextInput,
+) -> Result<RouteRequest, RuntimeError> {
+    use hpm_routing::TokenDemand;
+
+    let parsed = parse_compiled_bundle_swaps(program, bundle, holder, sim)?;
+    let input_ceilings =
+        pinned_token_balances_batch(rpc, &sim.header, &parsed.exact_out_inputs, holder).await?;
+    let custody_domain = keccak256(holder).0;
+
+    let mut demands = Vec::with_capacity(parsed.swaps.len());
+    for swap in parsed.swaps {
+        let mut demand = match swap.sizing {
+            BundleSwapSizing::ExactInput => {
+                TokenDemand::simple(swap.asset_in, swap.asset_out, swap.amount, swap.floor)
+            }
+            BundleSwapSizing::ExactOutput => {
+                let budget = input_ceilings
+                    .get(&swap.asset_in)
+                    .copied()
+                    .ok_or_else(|| invalid("invalid pinned ERC-20 balance"))?;
+                TokenDemand::cover_deficit(
+                    swap.asset_in,
+                    swap.asset_out,
+                    budget,
+                    swap.amount,
+                    swap.floor,
+                )
+            }
+        };
+        demand.custody_domain = custody_domain;
         demands.push(demand);
     }
+
     let mut demand_iter = demands.into_iter();
     let first = demand_iter
         .next()
@@ -2512,30 +2660,117 @@ pub async fn compiled_bundle_route_request(
     );
     request.netting = hpm_routing::NettingMode::RouterCow;
     request.demands.extend(demand_iter);
-    request.max_slippage_bps = slippage;
+    request.max_slippage_bps = parsed.slippage;
     request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
     Ok(request)
 }
 
-async fn pinned_token_balance(
+fn encode_erc20_balance_of(holder: Address) -> PinnedBytes {
+    let mut data = [0u8; 36];
+    data[0] = 0x70;
+    data[1] = 0xa0;
+    data[2] = 0x82;
+    data[3] = 0x31;
+    data[16..36].copy_from_slice(holder.as_slice());
+    PinnedBytes::copy_from_slice(&data)
+}
+
+async fn pinned_token_balance_with_calldata(
     rpc: &ErpcClient,
     header: &SnapshotHeader,
-    asset: AssetId,
-    holder: Address,
+    token: Address,
+    calldata: PinnedBytes,
 ) -> Result<U256, RuntimeError> {
-    let token =
-        erc20_asset_addr(asset).ok_or_else(|| invalid("routed swap funding requires ERC-20"))?;
-    let mut data = Vec::with_capacity(36);
-    data.extend([0x70, 0xa0, 0x82, 0x31]);
-    data.extend([0; 12]);
-    data.extend(holder);
-    let raw = rpc
-        .eth_call_pinned(header, token, PinnedBytes::from(data))
-        .await?;
+    let raw = rpc.eth_call_pinned(header, token, calldata).await?;
     if raw.len() != 32 {
         return Err(invalid("invalid pinned ERC-20 balance"));
     }
     Ok(U256::from_be_slice(&raw))
+}
+
+async fn pinned_token_balances_batch(
+    rpc: &ErpcClient,
+    header: &SnapshotHeader,
+    tokens: &[(AssetId, Address)],
+    holder: Address,
+) -> Result<BTreeMap<AssetId, U256>, RuntimeError> {
+    let mut balances = BTreeMap::new();
+    if tokens.is_empty() {
+        return Ok(balances);
+    }
+    let calldata = encode_erc20_balance_of(holder);
+    if let &[(asset, token)] = tokens {
+        let bal = pinned_token_balance_with_calldata(rpc, header, token, calldata).await?;
+        let _ = balances.insert(asset, bal);
+        return Ok(balances);
+    }
+
+    let reqs: Vec<hpm_rpc::MulticallRequest> = tokens
+        .iter()
+        .map(|&(_, token)| {
+            hpm_rpc::MulticallRequest::allow_failure(token, bytes::Bytes::clone(&calldata))
+        })
+        .collect();
+
+    match rpc.multicall3_pinned(header, &reqs).await {
+        Ok(results) if results.len() == tokens.len() => {
+            for (&(asset, token), res) in tokens.iter().zip(results) {
+                if res.succeeded {
+                    if res.return_data.len() != 32 {
+                        return Err(invalid("invalid pinned ERC-20 balance"));
+                    }
+                    let _ = balances.insert(asset, U256::from_be_slice(&res.return_data));
+                } else {
+                    // Fallback to direct `eth_call_pinned` on an individual subcall failure so
+                    // exact upstream error / `msg.sender` semantics are preserved.
+                    let bal = pinned_token_balance_with_calldata(
+                        rpc,
+                        header,
+                        token,
+                        bytes::Bytes::clone(&calldata),
+                    )
+                    .await?;
+                    let _ = balances.insert(asset, bal);
+                }
+            }
+            Ok(balances)
+        }
+        Ok(_) => {
+            for &(asset, token) in tokens {
+                let bal = pinned_token_balance_with_calldata(
+                    rpc,
+                    header,
+                    token,
+                    bytes::Bytes::clone(&calldata),
+                )
+                .await?;
+                let _ = balances.insert(asset, bal);
+            }
+            Ok(balances)
+        }
+        Err(err)
+            if matches!(
+                err,
+                hpm_rpc::RpcError::ReorgDetected { .. } | hpm_rpc::RpcError::UnconfiguredChain(_)
+            ) =>
+        {
+            Err(RuntimeError::Rpc(err))
+        }
+        Err(_) => {
+            // Graceful fallback when a chain/fork lacks canonical Multicall3 deployment.
+            for &(asset, token) in tokens {
+                let bal = pinned_token_balance_with_calldata(
+                    rpc,
+                    header,
+                    token,
+                    bytes::Bytes::clone(&calldata),
+                )
+                .await?;
+                let _ = balances.insert(asset, bal);
+            }
+            Ok(balances)
+        }
+    }
 }
 
 /// Residual routing inputs from the desired-state flow planner.
@@ -3168,5 +3403,441 @@ mod tests {
             )
             .expect("report B indexed after clear")
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies multi-report dedup, indexed filtering, first-wins metadata, and block-pin fail-closed checks"
+    )]
+    fn merge_pair_discovery_reports_deduplicates_pools_tokens_and_checks_block_pin() {
+        use std::collections::BTreeMap;
+
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_indexer::{HubTokenClass, PoolDiscoveryReport, PoolSeed, TokenSeed};
+        use hpm_pool_state::{AddressBytes, CustodyKind, PoolVenueMeta, TokenFlags};
+        use hpm_rpc::SnapshotHeader;
+
+        let chain = Chain::Base;
+        let header = SnapshotHeader {
+            chain,
+            block_number: 100,
+            block_hash: B256::repeat_byte(0xaa),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_700_000_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::ZERO),
+        };
+        let indexed_pool = Address::repeat_byte(0x41);
+        let shared_pool = Address::repeat_byte(0x42);
+        let unique_pool = Address::repeat_byte(0x43);
+        let token0 = Address::repeat_byte(0x11);
+        let token1 = Address::repeat_byte(0x22);
+        let token2 = Address::repeat_byte(0x33);
+
+        let mut snapshot = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: chain.chain_id().0,
+                block_number: header.block_number,
+                block_hash: header.block_hash.into(),
+                parent_hash: header.parent_hash.into(),
+                state_root: header.state_root.into(),
+                timestamp: header.timestamp,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        );
+        snapshot
+            .uni_v2
+            .addresses
+            .push(AddressBytes::from(indexed_pool));
+
+        let mk_token = |address| TokenSeed {
+            address,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        };
+        let mk_meta = |base_gas_units| PoolVenueMeta {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0x99)),
+            base_gas_units,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        };
+
+        let report_a = PoolDiscoveryReport {
+            chain,
+            scanned_to_block: 100,
+            factories_scanned: 2,
+            factories_resumed: 1,
+            cached_pools_loaded: 1,
+            newly_discovered_pools: 1,
+            tokens: vec![mk_token(token0), mk_token(token1)],
+            pools: vec![
+                PoolSeed::UniV2 {
+                    address: indexed_pool,
+                    token0,
+                    token1,
+                    fee_bps: 30,
+                    gas_overhead: 110_000,
+                    expected_codehash: None,
+                },
+                PoolSeed::UniV2 {
+                    address: shared_pool,
+                    token0,
+                    token1,
+                    fee_bps: 30,
+                    gas_overhead: 110_000,
+                    expected_codehash: None,
+                },
+            ],
+            fee_caps: BTreeMap::from([(shared_pool, 3000)]),
+            venue_meta: BTreeMap::from([(shared_pool, mk_meta(110_000))]),
+        };
+        let report_b = PoolDiscoveryReport {
+            chain,
+            scanned_to_block: 100,
+            factories_scanned: 3,
+            factories_resumed: 0,
+            cached_pools_loaded: 0,
+            newly_discovered_pools: 2,
+            tokens: vec![mk_token(token1), mk_token(token2)],
+            pools: vec![
+                PoolSeed::UniV2 {
+                    address: shared_pool,
+                    token0,
+                    token1,
+                    fee_bps: 30,
+                    gas_overhead: 110_000,
+                    expected_codehash: None,
+                },
+                PoolSeed::UniV2 {
+                    address: unique_pool,
+                    token0: token1,
+                    token1: token2,
+                    fee_bps: 25,
+                    gas_overhead: 110_000,
+                    expected_codehash: None,
+                },
+            ],
+            fee_caps: BTreeMap::from([(shared_pool, 9999), (unique_pool, 2500)]),
+            venue_meta: BTreeMap::from([
+                (shared_pool, mk_meta(222_000)),
+                (unique_pool, mk_meta(115_000)),
+            ]),
+        };
+
+        // 1. All-indexed reports short-circuit cleanly to `Ok(None)`.
+        let all_indexed = PoolDiscoveryReport {
+            pools: vec![PoolSeed::UniV2 {
+                address: indexed_pool,
+                token0,
+                token1,
+                fee_bps: 30,
+                gas_overhead: 110_000,
+                expected_codehash: None,
+            }],
+            ..report_a.clone()
+        };
+        assert!(
+            super::merge_pair_discovery_reports(&snapshot, &header, vec![all_indexed])
+                .expect("all indexed")
+                .is_none(),
+            "already-indexed reports must not trigger hydration"
+        );
+
+        // 2. Block-pin mismatch on any report fails closed.
+        let mismatched = PoolDiscoveryReport {
+            scanned_to_block: 101,
+            ..report_b.clone()
+        };
+        assert!(
+            super::merge_pair_discovery_reports(
+                &snapshot,
+                &header,
+                vec![report_a.clone(), mismatched]
+            )
+            .is_err(),
+            "block-pin mismatch must fail closed"
+        );
+
+        // 3. Merging merges unique pools, deduplicates cross-report overlaps, keeps first-wins
+        //    metadata, and accumulates scan counters.
+        let merged =
+            super::merge_pair_discovery_reports(&snapshot, &header, vec![report_a, report_b])
+                .expect("merge reports")
+                .expect("some merged report");
+        assert_eq!(
+            merged.pools.len(),
+            2,
+            "must deduplicate indexed and shared pools"
+        );
+        assert_eq!(merged.tokens.len(), 3, "must deduplicate shared token1");
+        assert_eq!(merged.factories_scanned, 5);
+        assert_eq!(merged.factories_resumed, 1);
+        assert_eq!(merged.cached_pools_loaded, 1);
+        assert_eq!(merged.newly_discovered_pools, 3);
+        assert_eq!(merged.fee_caps.get(&shared_pool), Some(&3000));
+        assert_eq!(merged.fee_caps.get(&unique_pool), Some(&2500));
+        assert_eq!(
+            merged
+                .venue_meta
+                .get(&shared_pool)
+                .map(|m| m.base_gas_units),
+            Some(110_000)
+        );
+        assert_eq!(
+            merged
+                .venue_meta
+                .get(&unique_pool)
+                .map(|m| m.base_gas_units),
+            Some(115_000)
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "spawns local mock RPC testing Multicall3 batching, single-subcall revert fallback, and undeployed Multicall3 fallback"
+    )]
+    async fn pinned_token_balances_batch_batches_via_multicall3_and_falls_back() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use alloy_sol_types::{SolCall as _, sol};
+        use hpm_rpc::{
+            ErpcClient, ErpcConfig, ErpcEndpointPolicy, MULTICALL3_ADDRESS, PathValidationMode,
+            SnapshotHeader,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        sol! {
+            struct Call3 {
+                address target;
+                bool allowFailure;
+                bytes callData;
+            }
+            struct Result3 {
+                bool success;
+                bytes returnData;
+            }
+            function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum MockMulticallMode {
+            Enabled,
+            Disabled,
+        }
+
+        async fn spawn_mock(
+            multicall_mode: MockMulticallMode,
+            fail_subcall_for: Option<Address>,
+            calls: Arc<AtomicUsize>,
+        ) -> (String, oneshot::Sender<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("local_addr").port();
+            let (tx, mut rx) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break; };
+                            let calls_c = Arc::clone(&calls);
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 64 * 1024];
+                                let Ok(n) = stream.read(&mut buf).await else { return; };
+                                let raw = buf.get(..n).unwrap_or(&[]);
+                                let body = raw
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                    .and_then(|pos| raw.get(pos.saturating_add(4)..))
+                                    .unwrap_or(&[]);
+                                let _ = calls_c.fetch_add(1, Ordering::Relaxed);
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                                let id = req.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                                let call_obj = req
+                                    .get("params")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(serde_json::Value::as_object);
+                                let target = call_obj
+                                    .and_then(|o| o.get("to"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(|s| s.parse::<Address>().ok())
+                                    .unwrap_or(Address::ZERO);
+                                let data_hex = call_obj
+                                    .and_then(|o| o.get("data").or_else(|| o.get("input")))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("0x");
+                                let calldata =
+                                    hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
+
+                                let result_hex = if target == MULTICALL3_ADDRESS {
+                                    if multicall_mode == MockMulticallMode::Enabled {
+                                        let decoded = aggregate3Call::abi_decode(&calldata)
+                                            .expect("decode aggregate3");
+                                        let res: Vec<Result3> = decoded
+                                            .calls
+                                            .into_iter()
+                                            .map(|c| {
+                                                if Some(c.target) == fail_subcall_for {
+                                                    Result3 {
+                                                        success: false,
+                                                        returnData: Vec::new().into(),
+                                                    }
+                                                } else {
+                                                    let b = c.target.as_slice().last().copied().unwrap_or(0);
+                                                    let word = U256::from(u64::from(b).saturating_mul(777))
+                                                        .to_be_bytes::<32>();
+                                                    Result3 {
+                                                        success: true,
+                                                        returnData: word.to_vec().into(),
+                                                    }
+                                                }
+                                            })
+                                            .collect();
+                                        let out = aggregate3Call::abi_encode_returns(&res);
+                                        format!("0x{}", hex::encode(out))
+                                    } else {
+                                        String::from("0x")
+                                    }
+                                } else {
+                                    let b = target.as_slice().last().copied().unwrap_or(0);
+                                    let word = U256::from(u64::from(b).saturating_mul(777))
+                                        .to_be_bytes::<32>();
+                                    format!("0x{}", hex::encode(word))
+                                };
+                                let resp_body = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": result_hex,
+                                })
+                                .to_string();
+                                let wire = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                    resp_body.len()
+                                );
+                                let _ = stream.write_all(wire.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), tx)
+        }
+
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_760_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x42)),
+        };
+        let holder = Address::repeat_byte(0x11);
+        let tokens: Vec<(AssetId, Address)> = (1u8..=6u8)
+            .map(|i| {
+                let mut raw = [0u8; 20];
+                raw[0] = 0x20;
+                raw[19] = i;
+                let addr = Address::new(raw);
+                (AssetId::erc20(Chain::EthereumMainnet, addr), addr)
+            })
+            .collect();
+
+        // 1. Batched Multicall3 path: 1 HTTP RPC for 6 tokens.
+        let calls_mc = Arc::new(AtomicUsize::new(0));
+        let (url_mc, stop_mc) =
+            spawn_mock(MockMulticallMode::Enabled, None, Arc::clone(&calls_mc)).await;
+        let erpc_mc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(
+                    Chain::EthereumMainnet,
+                    url::Url::parse(&url_mc).expect("url"),
+                )]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("cfg"),
+        )
+        .expect("erpc");
+        let got_mc = super::pinned_token_balances_batch(&erpc_mc, &header, &tokens, holder)
+            .await
+            .expect("multicall3 batch");
+        let _ = stop_mc.send(());
+        assert_eq!(
+            calls_mc.load(Ordering::Relaxed),
+            1,
+            "6 tokens must use 1 Multicall3 RPC"
+        );
+        for &(asset, addr) in &tokens {
+            let last = addr.as_slice().last().copied().unwrap_or(0);
+            let expected = U256::from(u64::from(last).saturating_mul(777));
+            assert_eq!(got_mc.get(&asset), Some(&expected));
+        }
+
+        // 2. Subcall revert inside Multicall3 falls back for just that token (1 + 1 = 2 RPCs).
+        let fail_tok = tokens.get(2).map(|&(_, addr)| addr);
+        let calls_sub = Arc::new(AtomicUsize::new(0));
+        let (url_sub, stop_sub) =
+            spawn_mock(MockMulticallMode::Enabled, fail_tok, Arc::clone(&calls_sub)).await;
+        let erpc_sub = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(
+                    Chain::EthereumMainnet,
+                    url::Url::parse(&url_sub).expect("url"),
+                )]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("cfg"),
+        )
+        .expect("erpc");
+        let got_sub = super::pinned_token_balances_batch(&erpc_sub, &header, &tokens, holder)
+            .await
+            .expect("subcall fallback");
+        let _ = stop_sub.send(());
+        assert_eq!(calls_sub.load(Ordering::Relaxed), 2);
+        assert_eq!(got_sub, got_mc);
+
+        // 3. Undeployed Multicall3 falls back gracefully to individual eth_call_pinned (1 + 6 = 7 RPCs).
+        let calls_fb = Arc::new(AtomicUsize::new(0));
+        let (url_fb, stop_fb) =
+            spawn_mock(MockMulticallMode::Disabled, None, Arc::clone(&calls_fb)).await;
+        let erpc_fb = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(
+                    Chain::EthereumMainnet,
+                    url::Url::parse(&url_fb).expect("url"),
+                )]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("cfg"),
+        )
+        .expect("erpc");
+        let got_fb = super::pinned_token_balances_batch(&erpc_fb, &header, &tokens, holder)
+            .await
+            .expect("undeployed multicall3 fallback");
+        let _ = stop_fb.send(());
+        assert_eq!(calls_fb.load(Ordering::Relaxed), 7);
+        assert_eq!(got_fb, got_mc);
     }
 }

@@ -1265,32 +1265,56 @@ async fn resolve_exact_analyze_window(
     })?;
 
     // M8: Resolve BOTH exact timestamp boundaries (`start_block` from `from_unix_secs`,
-    // `end_block` from `to_unix_secs`) BEFORE discovery so discovery scans strictly
+    // `end_block` from `to_unix_secs`) concurrently BEFORE discovery so discovery scans strictly
     // `start_block..=end_block` instead of `bracket_start..=head`!
-    let start_res = resolve_block_by_timestamp_cached(
-        erpc,
-        store,
-        chain,
-        from_unix_secs,
-        bracket_low,
-        bracket_high,
-    )
-    .await
-    .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?;
+    let (start_res, end_res) = if from_unix_secs == to_unix_secs {
+        let resolved = resolve_block_by_timestamp_cached(
+            erpc,
+            store,
+            chain,
+            from_unix_secs,
+            bracket_low,
+            bracket_high,
+        )
+        .await
+        .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?;
+        (resolved, resolved)
+    } else {
+        tokio::try_join!(
+            resolve_block_by_timestamp_cached(
+                erpc,
+                store,
+                chain,
+                from_unix_secs,
+                bracket_low,
+                bracket_high,
+            ),
+            resolve_block_by_timestamp_cached(
+                erpc,
+                store,
+                chain,
+                to_unix_secs,
+                bracket_low,
+                bracket_high,
+            ),
+        )
+        .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?
+    };
 
     let start_block = start_res.header.block_number;
-    let end_res = resolve_block_by_timestamp_cached(
-        erpc,
-        store,
-        chain,
-        to_unix_secs,
-        start_block,
-        bracket_high,
-    )
-    .await
-    .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?;
-
     let end_block = end_res.header.block_number;
+    if end_block < start_block {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E6002,
+            title: "Non-Monotonic Archive Block Timestamps",
+            detail: format!(
+                "resolved end_block ({end_block}) precedes start_block ({start_block}) for [{from_unix_secs}, {to_unix_secs}]"
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        });
+    }
     // Allow `history` binary search to observe the proving successor block `end_block + 1`
     // (capped at `bracket_high`) when `end_res.header.timestamp < to_unix_secs < hdr(end+1).ts`.
     let history_search_high_block = end_block.saturating_add(1).min(bracket_high);
@@ -1725,5 +1749,233 @@ mod view_tests {
             state.try_lock_sagas_list_flight().is_ok(),
             "single-flight guard must be released once worker 1 completes"
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end mock RPC test proving parallel window resolution parity and from==to short-circuit"
+    )]
+    async fn resolve_exact_analyze_window_parallel_parity_and_equal_short_circuit()
+    -> Result<(), String> {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hpm_domain::Chain;
+        use hpm_indexer::{CheckpointCadence, IndexerStore, resolve_block_by_timestamp_cached};
+        use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let base_ts: u64 = 1_700_000_000;
+        let step_secs: u64 = 12;
+        let head_block: u64 = 1_000_000 + 256;
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind mock rpc: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let calls_srv = Arc::clone(&rpc_calls);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        let _ = stream.set_nodelay(true);
+                        let counter = Arc::clone(&calls_srv);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            let Ok(n) = stream.read(&mut buf).await else { return; };
+                            let raw = buf.get(..n).unwrap_or(&[]);
+                            let body = raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .and_then(|pos| raw.get(pos.saturating_add(4)..))
+                                .unwrap_or(&[]);
+                            let _ = counter.fetch_add(1, Ordering::Relaxed);
+                            let req: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            let id = req.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                            let tag = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|p| p.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("latest");
+                            let num = if tag == "latest" {
+                                head_block
+                            } else {
+                                u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                                    .unwrap_or(head_block)
+                            };
+                            let ts = base_ts.saturating_add(num.saturating_mul(step_secs));
+                            let mut hash_b = [0u8; 32];
+                            hash_b[0] = 0xAB;
+                            hash_b[24..32].copy_from_slice(&num.to_be_bytes());
+                            let mut parent_b = [0u8; 32];
+                            parent_b[0] = 0xAB;
+                            parent_b[24..32]
+                                .copy_from_slice(&num.saturating_sub(1).to_be_bytes());
+                            let zero32 = format!("0x{:064x}", 0u64);
+                            let zero_bloom = format!("0x{}", "00".repeat(256));
+                            let resp_body = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": format!("0x{num:x}"),
+                                    "hash": format!("0x{}", hex::encode(hash_b)),
+                                    "parentHash": format!("0x{}", hex::encode(parent_b)),
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": zero32,
+                                    "logsBloom": zero_bloom,
+                                    "transactionsRoot": zero32,
+                                    "stateRoot": format!("0x{:064x}", 0x55u64),
+                                    "receiptsRoot": zero32,
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "totalDifficulty": "0x0",
+                                    "extraData": "0x",
+                                    "size": "0x100",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x5208",
+                                    "timestamp": format!("0x{ts:x}"),
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "blobGasUsed": "0x0",
+                                    "excessBlobGas": "0x0",
+                                    "mixHash": format!("0x{:064x}", 0x42u64),
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                            .to_string();
+                            let wire = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(wire.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("parse url: {e}"))?;
+        let erpc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::EthereumMainnet, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .map_err(|e| format!("erpc cfg: {e}"))?,
+        )
+        .map_err(|e| format!("erpc client: {e}"))?;
+
+        let lo_blk = 1_000_000u64;
+        let hi_blk = head_block;
+        let from_ts = base_ts.saturating_add((lo_blk.saturating_add(64)).saturating_mul(step_secs));
+        let to_ts = base_ts.saturating_add((lo_blk.saturating_add(192)).saturating_mul(step_secs));
+
+        // 1. Parallel window resolution matches sequential resolution bit-for-bit.
+        let tmp_par = tempfile::tempdir().map_err(|e| format!("tempdir par: {e}"))?;
+        let store_par =
+            IndexerStore::open(tmp_par.path()).map_err(|e| format!("store par: {e}"))?;
+        let par = super::resolve_exact_analyze_window(
+            &erpc,
+            &store_par,
+            Chain::EthereumMainnet,
+            from_ts,
+            to_ts,
+            &CheckpointCadence::Daily,
+            Some(lo_blk),
+            Some(hi_blk),
+            "/v1/analyze",
+            "trace-par",
+        )
+        .await
+        .map_err(|e| format!("parallel resolve failed: {e:?}"))?;
+
+        let tmp_seq = tempfile::tempdir().map_err(|e| format!("tempdir seq: {e}"))?;
+        let store_seq =
+            IndexerStore::open(tmp_seq.path()).map_err(|e| format!("store seq: {e}"))?;
+        let seq_start = resolve_block_by_timestamp_cached(
+            &erpc,
+            &store_seq,
+            Chain::EthereumMainnet,
+            from_ts,
+            lo_blk,
+            hi_blk,
+        )
+        .await
+        .map_err(|e| format!("seq start: {e}"))?;
+        let seq_end = resolve_block_by_timestamp_cached(
+            &erpc,
+            &store_seq,
+            Chain::EthereumMainnet,
+            to_ts,
+            seq_start.header.block_number,
+            hi_blk,
+        )
+        .await
+        .map_err(|e| format!("seq end: {e}"))?;
+
+        if par.start_block != seq_start.header.block_number
+            || par.end_block != seq_end.header.block_number
+            || par.end_header != seq_end.header
+        {
+            return Err(format!(
+                "parallel/sequential mismatch: par=({}, {}) seq=({}, {})",
+                par.start_block,
+                par.end_block,
+                seq_start.header.block_number,
+                seq_end.header.block_number
+            ));
+        }
+
+        // 2. Short-circuit when `from == to`: runs only ONE binary search.
+        let equal_dir = tempfile::tempdir().map_err(|e| format!("tempdir equal: {e}"))?;
+        let equal_store =
+            IndexerStore::open(equal_dir.path()).map_err(|e| format!("store equal: {e}"))?;
+        rpc_calls.store(0, Ordering::Relaxed);
+        let equal_win = super::resolve_exact_analyze_window(
+            &erpc,
+            &equal_store,
+            Chain::EthereumMainnet,
+            from_ts,
+            from_ts,
+            &CheckpointCadence::Daily,
+            Some(lo_blk),
+            Some(hi_blk),
+            "/v1/analyze",
+            "trace-eq",
+        )
+        .await
+        .map_err(|e| format!("equal resolve failed: {e:?}"))?;
+        let eq_calls = rpc_calls.load(Ordering::Relaxed);
+        if equal_win.start_block != equal_win.end_block
+            || equal_win.start_block != seq_start.header.block_number
+        {
+            return Err(format!(
+                "expected start == end == {}, got ({}, {})",
+                seq_start.header.block_number, equal_win.start_block, equal_win.end_block
+            ));
+        }
+        // Head (1) + single 8-step binary search (~10) <= 13 RPCs (2 searches would be ~20+).
+        if eq_calls > 13 {
+            return Err(format!(
+                "from == to must short-circuit to a single binary search, used {eq_calls} RPCs"
+            ));
+        }
+
+        let _ = stop_tx.send(());
+        Ok(())
     }
 }

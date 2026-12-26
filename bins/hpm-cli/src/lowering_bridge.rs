@@ -400,17 +400,34 @@ pub async fn plan_lower_and_simulate_with_mode(
         let live_header = erpc
             .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
             .await?;
-        let live_nonce = match params.nonce_override {
-            Some(n) => n,
-            None => {
-                erpc.get_transaction_count_pinned(&live_header, sender)
-                    .await?
+        let mut code_addrs = Vec::with_capacity(target_selectors.len().saturating_add(2));
+        code_addrs.push(CANONICAL_MULTICALL3);
+        if guard_address != CANONICAL_MULTICALL3 {
+            code_addrs.push(guard_address);
+        }
+        for &target_addr in target_selectors.keys() {
+            if target_addr != CANONICAL_MULTICALL3 && target_addr != guard_address {
+                code_addrs.push(target_addr);
             }
-        };
-        let mc3_code = erpc
-            .get_code_pinned(&live_header, CANONICAL_MULTICALL3)
-            .await?;
-        let guard_onchain = erpc.get_code_pinned(&live_header, guard_address).await?;
+        }
+        let (live_nonce, code_map) = fetch_live_nonce_and_codes(
+            erpc.as_ref(),
+            &live_header,
+            sender,
+            params.nonce_override,
+            &code_addrs,
+        )
+        .await?;
+        let mc3_code = code_map.get(&CANONICAL_MULTICALL3).ok_or_else(|| {
+            CliError::rpc_or_index(format!(
+                "missing eth_getCode response for Multicall3 ({CANONICAL_MULTICALL3:#x})"
+            ))
+        })?;
+        let guard_onchain = code_map.get(&guard_address).ok_or_else(|| {
+            CliError::rpc_or_index(format!(
+                "missing eth_getCode response for guard ({guard_address:#x})"
+            ))
+        })?;
         let guard_matches_onchain =
             !guard_onchain.is_empty() && keccak256(guard_onchain.as_ref()) == guard_codehash;
 
@@ -424,7 +441,11 @@ pub async fn plan_lower_and_simulate_with_mode(
         let mut fetched_targets: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
         let mut all_targets_have_live_code = true;
         for &target_addr in target_selectors.keys() {
-            let code = erpc.get_code_pinned(&live_header, target_addr).await?;
+            let code = code_map.get(&target_addr).ok_or_else(|| {
+                CliError::rpc_or_index(format!(
+                    "missing eth_getCode response for target contract ({target_addr:#x})"
+                ))
+            })?;
             if code.is_empty() {
                 all_targets_have_live_code = false;
             }
@@ -857,6 +878,25 @@ pub async fn plan_lower_and_simulate_with_mode(
         plan: planned.plan,
         sim,
     })
+}
+
+/// Fetches sender nonce (unless overridden) and all deduplicated target runtime bytecodes
+/// concurrently at the pinned EIP-1898 `header`.
+pub(crate) async fn fetch_live_nonce_and_codes(
+    erpc: &hpm_rpc::ErpcClient,
+    header: &SnapshotHeader,
+    sender: Address,
+    nonce_override: Option<u64>,
+    code_addrs: &[Address],
+) -> Result<(u64, BTreeMap<Address, bytes::Bytes>), hpm_rpc::RpcError> {
+    let nonce_fut = async {
+        match nonce_override {
+            Some(n) => Ok(n),
+            None => erpc.get_transaction_count_pinned(header, sender).await,
+        }
+    };
+    let codes_fut = erpc.get_codes_pinned_batch(header, code_addrs, 16);
+    tokio::try_join!(nonce_fut, codes_fut)
 }
 
 pub(crate) struct TranslatedCalls {
@@ -1702,6 +1742,100 @@ risk_mandate "m_second" {{
         if super::build_simulation_mandate(super::Chain::EthereumMainnet, &program).is_ok() {
             return Err(String::from(
                 "disallowed target chain EthereumMainnet must fail closed instead of widening mandate.chains",
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_live_nonce_and_codes_deduplicates_and_respects_nonce_override()
+    -> Result<(), String> {
+        let guard_addr = address!("0x0000000000000000000000000000000000009002");
+        let missing_code_addr = address!("0x0000000000000000000000000000000000009999");
+        let lazy_reads = Arc::new(AtomicUsize::new(0));
+        let (port, shutdown) =
+            spawn_live_fork_mainnet_mock_rpc(guard_addr, Arc::clone(&lazy_reads)).await?;
+        let rpc_url = format!("http://127.0.0.1:{port}");
+
+        let managed = super::connect_chain_rpc(
+            super::Chain::EthereumMainnet,
+            Some(rpc_url.as_str()),
+            hpm_rpc::DEFAULT_ERPC_BASE_URL,
+        )
+        .await
+        .map_err(|e| format!("connect mock rpc: {e}"))?;
+        let erpc = managed.client();
+        let hdr = erpc
+            .fetch_snapshot_header(
+                super::Chain::EthereumMainnet,
+                super::BlockNumberOrTag::Latest,
+            )
+            .await
+            .map_err(|e| format!("fetch header: {e}"))?;
+
+        let addrs = [
+            CANONICAL_MULTICALL3,
+            guard_addr,
+            MAINNET_WETH,
+            MAINNET_WETH,
+            missing_code_addr,
+        ];
+        let (live_nonce, codes) = super::fetch_live_nonce_and_codes(
+            erpc.as_ref(),
+            &hdr,
+            DEFAULT_PREVIEW_SENDER,
+            None,
+            &addrs,
+        )
+        .await
+        .map_err(|e| format!("fetch_live_nonce_and_codes(None): {e}"))?;
+        if live_nonce != 0 {
+            return Err(format!("expected live nonce 0, got {live_nonce}"));
+        }
+        if codes.len() != 4 {
+            return Err(format!(
+                "expected 4 deduplicated code entries, got {}",
+                codes.len()
+            ));
+        }
+        if codes
+            .get(&CANONICAL_MULTICALL3)
+            .is_none_or(bytes::Bytes::is_empty)
+        {
+            return Err(String::from("expected non-empty Multicall3 bytecode"));
+        }
+        if codes.get(&guard_addr).is_none_or(bytes::Bytes::is_empty) {
+            return Err(String::from("expected non-empty guard bytecode"));
+        }
+        if codes.get(&MAINNET_WETH).is_none_or(bytes::Bytes::is_empty) {
+            return Err(String::from("expected non-empty WETH bytecode"));
+        }
+        if !codes
+            .get(&missing_code_addr)
+            .is_some_and(bytes::Bytes::is_empty)
+        {
+            return Err(String::from(
+                "expected empty bytecode for undeployed address",
+            ));
+        }
+
+        let (override_nonce, codes2) = super::fetch_live_nonce_and_codes(
+            erpc.as_ref(),
+            &hdr,
+            DEFAULT_PREVIEW_SENDER,
+            Some(42),
+            &addrs,
+        )
+        .await
+        .map_err(|e| format!("fetch_live_nonce_and_codes(Some(42)): {e}"))?;
+        let _ = shutdown.send(());
+        if override_nonce != 42 {
+            return Err(format!("expected override nonce 42, got {override_nonce}"));
+        }
+        if codes2.len() != 4 {
+            return Err(format!(
+                "expected 4 code entries on second call, got {}",
+                codes2.len()
             ));
         }
         Ok(())
