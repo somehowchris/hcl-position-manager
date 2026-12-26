@@ -1436,13 +1436,15 @@ async fn run_analyze_with_loopback_rpc(
         instance: String::from(instance),
         trace_id: String::from(trace_id),
     })?;
-    let erpc = ErpcClient::new(erpc_cfg).map_err(|err| ApiError::ServiceUnavailable {
-        diag_code: DiagCode::E6002,
-        title: "Failed Initializing Loopback RPC Client",
-        detail: format!("{err}"),
-        instance: String::from(instance),
-        trace_id: String::from(trace_id),
-    })?;
+    let erpc = state
+        .get_or_insert_loopback_erpc_client(erpc_cfg)
+        .map_err(|err| ApiError::ServiceUnavailable {
+            diag_code: DiagCode::E6002,
+            title: "Failed Initializing Loopback RPC Client",
+            detail: format!("{err}"),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+        })?;
 
     let temp_dir_guard = TempDirGuard::new_unique("hpm-api-analyze");
     let store = IndexerStore::open(&temp_dir_guard.path).map_err(|err| ApiError::Internal {
@@ -1977,5 +1979,378 @@ mod view_tests {
 
         let _ = stop_tx.send(());
         Ok(())
+    }
+
+    const MOCK_HEAD_BLOCK: u64 = 1_000;
+    const MOCK_BASE_TS: u64 = 1_700_000_000;
+    const MOCK_STEP_SECS: u64 = 12;
+
+    struct AnalyzeWindowMock {
+        erpc: hpm_rpc::ErpcClient,
+        max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        invert_timestamps: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    fn mock_block_hash(num: u64) -> alloy_primitives::B256 {
+        let mut bytes = [0_u8; 32];
+        if let Some(dst) = bytes.get_mut(24..32) {
+            dst.copy_from_slice(&num.to_be_bytes());
+        }
+        alloy_primitives::B256::from(bytes)
+    }
+
+    fn mock_header_for(num: u64, ts: u64) -> hpm_rpc::SnapshotHeader {
+        hpm_rpc::SnapshotHeader {
+            chain: hpm_domain::Chain::Base,
+            block_number: num,
+            block_hash: mock_block_hash(num),
+            parent_hash: mock_block_hash(num.saturating_sub(1)),
+            state_root: alloy_primitives::B256::ZERO,
+            timestamp: ts,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process JSON-RPC mock server with canonical and adversarial timestamp responses"
+    )]
+    async fn spawn_analyze_window_mock() -> AnalyzeWindowMock {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::Json;
+        use axum::routing::post;
+        use hpm_domain::Chain;
+        use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+        use serde_json::{Value, json};
+        use tokio::net::TcpListener;
+        use url::Url;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let invert_timestamps = Arc::new(AtomicBool::new(false));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+        let invert_srv = Arc::clone(&invert_timestamps);
+
+        let app = axum::Router::new().fallback(post(move |Json(req): Json<Value>| {
+            let in_flight = Arc::clone(&in_flight_srv);
+            let max_in_flight = Arc::clone(&max_srv);
+            let invert = Arc::clone(&invert_srv);
+            async move {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let _ = max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                let id = req.get("id").cloned().unwrap_or_else(|| Value::from(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let resp = if method == "eth_getBlockByNumber" {
+                    let tag = req
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("latest");
+                    let num = if tag == "latest" {
+                        MOCK_HEAD_BLOCK
+                    } else {
+                        u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                            .unwrap_or(MOCK_HEAD_BLOCK)
+                    };
+                    let ts = if invert.load(Ordering::SeqCst) && tag != "latest" {
+                        match num {
+                            700 => MOCK_BASE_TS.saturating_add(300_u64.saturating_mul(MOCK_STEP_SECS)),
+                            701 => MOCK_BASE_TS
+                                .saturating_add(300_u64.saturating_mul(MOCK_STEP_SECS))
+                                .saturating_add(1),
+                            300 => MOCK_BASE_TS.saturating_add(700_u64.saturating_mul(MOCK_STEP_SECS)),
+                            301 => MOCK_BASE_TS
+                                .saturating_add(700_u64.saturating_mul(MOCK_STEP_SECS))
+                                .saturating_add(1),
+                            other => MOCK_BASE_TS.saturating_add(other.saturating_mul(MOCK_STEP_SECS)),
+                        }
+                    } else {
+                        MOCK_BASE_TS.saturating_add(num.saturating_mul(MOCK_STEP_SECS))
+                    };
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "number": format!("{num:#x}"),
+                            "hash": format!("{:#x}", mock_block_hash(num)),
+                            "parentHash": format!("{:#x}", mock_block_hash(num.saturating_sub(1))),
+                            "nonce": "0x0000000000000000",
+                            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                            "logsBloom": format!("0x{}", "00".repeat(256)),
+                            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                            "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                            "miner": "0x0000000000000000000000000000000000000000",
+                            "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                            "difficulty": "0x0",
+                            "extraData": "0x",
+                            "gasLimit": "0x1c9c380",
+                            "gasUsed": "0x5208",
+                            "timestamp": format!("{ts:#x}"),
+                            "baseFeePerGas": "0x3b9aca00",
+                            "transactions": [],
+                            "uncles": []
+                        }
+                    })
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                };
+                let _ = in_flight.fetch_sub(1, Ordering::SeqCst);
+                Json(resp)
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind analyze window mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock rpc url");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("mock erpc cfg");
+        AnalyzeWindowMock {
+            erpc: ErpcClient::new(cfg).expect("mock erpc client"),
+            max_in_flight,
+            invert_timestamps,
+            server,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_exact_analyze_window_concurrent_parity_and_equal_bounds() {
+        use std::sync::atomic::Ordering;
+
+        use hpm_domain::Chain;
+        use hpm_indexer::{CheckpointCadence, IndexerStore};
+        use tempfile::TempDir;
+
+        use super::resolve_exact_analyze_window;
+
+        let mock = spawn_analyze_window_mock().await;
+        let tmp = TempDir::new().expect("temp dir");
+        let store = IndexerStore::open(tmp.path()).expect("open indexer store");
+
+        let from_ts =
+            MOCK_BASE_TS.saturating_add(250_u64.saturating_mul(MOCK_STEP_SECS).saturating_add(5));
+        let to_ts =
+            MOCK_BASE_TS.saturating_add(750_u64.saturating_mul(MOCK_STEP_SECS).saturating_add(7));
+        let window = resolve_exact_analyze_window(
+            &mock.erpc,
+            &store,
+            Chain::Base,
+            from_ts,
+            to_ts,
+            &CheckpointCadence::Hourly,
+            Some(100),
+            Some(900),
+            "/v1/analyze",
+            "trace-window-1",
+        )
+        .await
+        .expect("resolve concurrent analyze window");
+        assert_eq!(window.start_block, 250, "exact floor start_block parity");
+        assert_eq!(window.end_block, 750, "exact floor end_block parity");
+        assert_eq!(
+            window.end_header.block_number, 750,
+            "end_header must match resolved end_block"
+        );
+        assert_eq!(
+            window.history_search_high_block, 751,
+            "history_search_high_block must include proving successor end_block + 1"
+        );
+        assert!(
+            mock.max_in_flight.load(Ordering::SeqCst) >= 2,
+            "start and end timestamp resolutions must run concurrently via tokio::try_join!"
+        );
+
+        let tmp_eq = TempDir::new().expect("temp dir equal");
+        let store_eq = IndexerStore::open(tmp_eq.path()).expect("open equal store");
+        let eq_ts = MOCK_BASE_TS.saturating_add(400_u64.saturating_mul(MOCK_STEP_SECS));
+        mock.max_in_flight.store(0, Ordering::SeqCst);
+        let eq_window = resolve_exact_analyze_window(
+            &mock.erpc,
+            &store_eq,
+            Chain::Base,
+            eq_ts,
+            eq_ts,
+            &CheckpointCadence::Hourly,
+            Some(400),
+            Some(400),
+            "/v1/analyze",
+            "trace-window-eq",
+        )
+        .await
+        .expect("resolve equal analyze window");
+        assert_eq!(eq_window.start_block, 400, "equal-bound start_block");
+        assert_eq!(eq_window.end_block, 400, "equal-bound end_block");
+        assert_eq!(
+            eq_window.history_search_high_block, 400,
+            "history_search_high_block clamps at bracket_high"
+        );
+        assert_eq!(
+            mock.max_in_flight.load(Ordering::SeqCst),
+            1,
+            "equal start/end timestamps should issue only one boundary resolution"
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all four RFC 9457 analyze-window error mappings including non-monotonic fail-closed guard"
+    )]
+    async fn resolve_exact_analyze_window_error_mapping_and_non_monotonic_guard() {
+        use std::sync::atomic::Ordering;
+
+        use hpm_domain::{Chain, DiagCode};
+        use hpm_indexer::{CheckpointCadence, IndexerStore};
+        use tempfile::TempDir;
+
+        use super::resolve_exact_analyze_window;
+        use crate::error::ApiError;
+
+        let mock = spawn_analyze_window_mock().await;
+        let tmp = TempDir::new().expect("temp dir");
+        let store = IndexerStore::open(tmp.path()).expect("open indexer store");
+        let from_ts = MOCK_BASE_TS.saturating_add(250_u64.saturating_mul(MOCK_STEP_SECS));
+        let to_ts = MOCK_BASE_TS.saturating_add(750_u64.saturating_mul(MOCK_STEP_SECS));
+        let head_ts = MOCK_BASE_TS.saturating_add(MOCK_HEAD_BLOCK.saturating_mul(MOCK_STEP_SECS));
+
+        // End timestamp ahead of chain head -> 400 E1003.
+        let err_ahead = resolve_exact_analyze_window(
+            &mock.erpc,
+            &store,
+            Chain::Base,
+            from_ts,
+            head_ts.saturating_add(1),
+            &CheckpointCadence::Hourly,
+            Some(100),
+            Some(900),
+            "/v1/analyze",
+            "trace-ahead",
+        )
+        .await;
+        assert!(
+            matches!(
+                err_ahead,
+                Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E1003,
+                    ..
+                })
+            ),
+            "end timestamp ahead of head must fail closed with 400 E1003"
+        );
+
+        // `from_unix_secs` earlier than `bracket_low` -> 422 E6002.
+        let before_low_ts = MOCK_BASE_TS.saturating_add(50_u64.saturating_mul(MOCK_STEP_SECS));
+        let err_before_low = resolve_exact_analyze_window(
+            &mock.erpc,
+            &store,
+            Chain::Base,
+            before_low_ts,
+            to_ts,
+            &CheckpointCadence::Hourly,
+            Some(100),
+            Some(900),
+            "/v1/analyze",
+            "trace-before-low",
+        )
+        .await;
+        assert!(
+            matches!(
+                err_before_low,
+                Err(ApiError::Unprocessable {
+                    diag_code: DiagCode::E6002,
+                    ..
+                })
+            ),
+            "start timestamp before bracket_low must map to 422 E6002"
+        );
+
+        // `to_unix_secs` exceeding explicit `bracket_high` (below chain head) -> 400 E1003.
+        let after_hi_ts = MOCK_BASE_TS.saturating_add(950_u64.saturating_mul(MOCK_STEP_SECS));
+        let err_after_hi = resolve_exact_analyze_window(
+            &mock.erpc,
+            &store,
+            Chain::Base,
+            from_ts,
+            after_hi_ts,
+            &CheckpointCadence::Hourly,
+            Some(100),
+            Some(900),
+            "/v1/analyze",
+            "trace-after-hi",
+        )
+        .await;
+        assert!(
+            matches!(
+                err_after_hi,
+                Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E1003,
+                    ..
+                })
+            ),
+            "end timestamp exceeding explicit bracket_high must map to 400 E1003"
+        );
+
+        // Adversarial non-monotonic archive timestamps yielding `start_block > end_block`
+        // must fail closed with 422 E6002.
+        let tmp_inv = TempDir::new().expect("temp dir inverted");
+        let store_inv = IndexerStore::open(tmp_inv.path()).expect("open inverted store");
+        mock.invert_timestamps.store(true, Ordering::SeqCst);
+        let ts_lo = MOCK_BASE_TS.saturating_add(300_u64.saturating_mul(MOCK_STEP_SECS));
+        let ts_hi = MOCK_BASE_TS.saturating_add(700_u64.saturating_mul(MOCK_STEP_SECS));
+        store_inv
+            .cache_block_header(&mock_header_for(701, ts_lo.saturating_add(1)))
+            .expect("seed blk 701");
+        store_inv
+            .cache_ts_resolution(Chain::Base, ts_lo, &mock_header_for(700, ts_lo))
+            .expect("seed ts_lo -> 700");
+        store_inv
+            .cache_block_header(&mock_header_for(301, ts_hi.saturating_add(1)))
+            .expect("seed blk 301");
+        store_inv
+            .cache_ts_resolution(Chain::Base, ts_hi, &mock_header_for(300, ts_hi))
+            .expect("seed ts_hi -> 300");
+        let err_inverted = resolve_exact_analyze_window(
+            &mock.erpc,
+            &store_inv,
+            Chain::Base,
+            ts_lo,
+            ts_hi,
+            &CheckpointCadence::Hourly,
+            Some(100),
+            Some(900),
+            "/v1/analyze",
+            "trace-inverted",
+        )
+        .await;
+        assert!(
+            matches!(
+                err_inverted,
+                Err(ApiError::Unprocessable {
+                    diag_code: DiagCode::E6002,
+                    ..
+                })
+            ),
+            "non-monotonic start_block > end_block must fail closed with 422 E6002"
+        );
+        mock.server.abort();
     }
 }

@@ -49,7 +49,7 @@ use hpm_runtime::{
     HpmRuntime, LowerAndSimulateRequest, PlanAndRouteRequest, PlanInput, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_BERYL_TIMESTAMP, BaseL1FeeConfig, ErpcForkDb, MAINNET_BPO2_TIMESTAMP,
+    AssetBasePrice, BASE_BERYL_TIMESTAMP, BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP,
     OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, TrackedBalanceQuery, WitnessMissPolicy,
 };
@@ -71,7 +71,9 @@ use crate::error::{
 use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
-use crate::state::{ApiState, CachedExecution, CachedPlan, LatestReviewRecord};
+use crate::state::{
+    ApiState, CachedExecution, CachedPlan, LatestReviewRecord, LoopbackForkDbError,
+};
 use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
 /// Canonical Multicall3 deployment address across Ethereum Mainnet and Base.
@@ -997,12 +999,15 @@ pub async fn post_simulate(
 
     let custom_erpc = custom_rpc_url
         .as_ref()
-        .map(|url| build_sim_erpc_for_url(url, sim_chain, &instance, &trace_id).map(Arc::new))
+        .map(|url| build_sim_erpc_for_url(&state, url, sim_chain, &instance, &trace_id))
         .transpose()?;
     let sim_env = if let (Some(erpc), Some(parsed_url)) = (&custom_erpc, &custom_rpc_url) {
         prepare_live_or_offline_sim_env(
             erpc,
-            LiveForkBuilder::CustomLoopbackUrl(parsed_url),
+            LiveForkBuilder::CustomLoopbackUrl {
+                state: &state,
+                url: parsed_url,
+            },
             &env_params,
         )
         .await?
@@ -2727,12 +2732,12 @@ fn parse_and_validate_loopback_sim_rpc(
     Ok(parsed)
 }
 
-fn build_sim_erpc_for_url(
+fn build_loopback_sim_erpc_config(
     url: &Url,
     chain: Chain,
     instance: &str,
     trace_id: &str,
-) -> Result<ErpcClient, ApiError> {
+) -> Result<ErpcConfig, ApiError> {
     let parsed_copy = Url::parse(url.as_str()).map_err(|err| ApiError::BadRequest {
         diag_code: DiagCode::E1003,
         title: "Invalid rpc_url",
@@ -2742,7 +2747,7 @@ fn build_sim_erpc_for_url(
     })?;
     let mut endpoints = BTreeMap::new();
     let _ = endpoints.insert(chain, parsed_copy);
-    let cfg = ErpcConfig::from_endpoints(
+    ErpcConfig::from_endpoints(
         endpoints,
         ErpcEndpointPolicy::LoopbackOrClusterInternal,
         PathValidationMode::AllowLocalForkPath,
@@ -2753,14 +2758,26 @@ fn build_sim_erpc_for_url(
         detail: format!("{err}"),
         instance: String::from(instance),
         trace_id: String::from(trace_id),
-    })?;
-    ErpcClient::new(cfg).map_err(|err| ApiError::ServiceUnavailable {
-        diag_code: DiagCode::E7002,
-        title: "RPC Client Initialization Failed",
-        detail: format!("{err}"),
-        instance: String::from(instance),
-        trace_id: String::from(trace_id),
     })
+}
+
+fn build_sim_erpc_for_url(
+    state: &ApiState,
+    url: &Url,
+    chain: Chain,
+    instance: &str,
+    trace_id: &str,
+) -> Result<Arc<ErpcClient>, ApiError> {
+    let cfg = build_loopback_sim_erpc_config(url, chain, instance, trace_id)?;
+    state
+        .get_or_insert_loopback_erpc_client(cfg)
+        .map_err(|err| ApiError::ServiceUnavailable {
+            diag_code: DiagCode::E7002,
+            title: "RPC Client Initialization Failed",
+            detail: format!("{err}"),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+        })
 }
 
 #[expect(
@@ -2789,7 +2806,7 @@ struct SimEnvParams<'a> {
 }
 
 enum LiveForkBuilder<'a> {
-    CustomLoopbackUrl(&'a Url),
+    CustomLoopbackUrl { state: &'a ApiState, url: &'a Url },
     ServerRuntime(&'a HpmRuntime),
 }
 
@@ -3203,16 +3220,31 @@ async fn assemble_live_fork_env(
                 String::from(params.trace_id),
             )
         })?,
-        LiveForkBuilder::CustomLoopbackUrl(url) => {
-            // Dedicated ErpcClient owns its own reqwest pool inside ErpcForkDb's OS thread.
-            let dedicated =
-                build_sim_erpc_for_url(url, params.chain, params.instance, params.trace_id)?;
-            let fork_db = ErpcForkDb::new(Arc::new(dedicated), live_header, BTreeMap::new())
-                .map_err(|err| ApiError::Internal {
-                    diag_code: DiagCode::E7002,
-                    detail: format!("failed spawning live ErpcForkDb bridge: {err}"),
-                    instance: String::from(params.instance),
-                    trace_id: String::from(params.trace_id),
+        LiveForkBuilder::CustomLoopbackUrl { state, url } => {
+            // Reuses a warm EIP-1898 block-hash-pinned `ErpcForkDb` (each owning its own
+            // dedicated isolated `ErpcClient` on its OS-thread bridge runtime) via O(1) `share()`.
+            let fork_cfg = build_loopback_sim_erpc_config(
+                url,
+                params.chain,
+                params.instance,
+                params.trace_id,
+            )?;
+            let fork_db = state
+                .get_or_insert_loopback_fork_db(fork_cfg, live_header)
+                .map_err(|err| match err {
+                    LoopbackForkDbError::Rpc(rpc_err) => ApiError::ServiceUnavailable {
+                        diag_code: DiagCode::E7002,
+                        title: "RPC Client Initialization Failed",
+                        detail: format!("{rpc_err}"),
+                        instance: String::from(params.instance),
+                        trace_id: String::from(params.trace_id),
+                    },
+                    LoopbackForkDbError::Sim(sim_err) => ApiError::Internal {
+                        diag_code: DiagCode::E7002,
+                        detail: format!("failed spawning live ErpcForkDb bridge: {sim_err}"),
+                        instance: String::from(params.instance),
+                        trace_id: String::from(params.trace_id),
+                    },
                 })?;
             SimBackendDb::ErpcFork(fork_db)
         }

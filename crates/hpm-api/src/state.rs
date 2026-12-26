@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
 use bytes::Bytes;
@@ -16,8 +16,12 @@ use hpm_domain::{
 use hpm_hcl::{CompileMode, CompileOptions, CompiledProgram, compile_str};
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
+};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
-use parking_lot::RwLock;
+use hpm_sim::{ErpcForkDb, SimError};
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::ApiConfig;
@@ -333,6 +337,92 @@ impl ObservedPositionIndex {
     }
 }
 
+/// Bounded LRU capacity for per-request loopback [`ErpcClient`] handles (`C5`).
+const MAX_LOOPBACK_ERPC_CLIENTS: usize = 16;
+/// Bounded LRU capacity for per-request loopback EIP-1898 [`ErpcForkDb`] handles (`C5`).
+const MAX_LOOPBACK_FORK_DBS: usize = 8;
+
+/// Failure constructing a loopback [`ErpcForkDb`] or its dedicated isolated [`ErpcClient`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LoopbackForkDbError {
+    /// Failed building the dedicated loopback [`ErpcClient`].
+    #[error("{0}")]
+    Rpc(#[from] RpcError),
+    /// Failed spawning the [`ErpcForkDb`] background RPC bridge thread.
+    #[error("{0}")]
+    Sim(#[from] SimError),
+}
+
+/// Complete cache key for per-request loopback EIP-1898 [`ErpcForkDb`] reuse.
+///
+/// Captures every [`ErpcConfig`] field (chain endpoints with RFC-3986 normalized URLs, endpoint
+/// policy, path validation mode, connect timeout, request timeout) and every field of
+/// [`SnapshotHeader`] so two distinct RPC endpoints, configs, blocks, or reorged headers can
+/// never collide, while avoiding any allocation on cache hits and zero `.clone()` calls.
+#[derive(Debug, PartialEq, Eq)]
+struct LoopbackForkDbKey {
+    endpoints: Vec<(Chain, String)>,
+    allowlisted_hosts: Option<Vec<String>>,
+    path_mode: PathValidationMode,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    header: SnapshotHeader,
+}
+
+impl LoopbackForkDbKey {
+    fn from_config(config: &ErpcConfig, header: SnapshotHeader) -> Self {
+        let endpoints = config
+            .endpoints()
+            .iter()
+            .map(|(&chain, url)| (chain, String::from(url.as_str())))
+            .collect();
+        let allowlisted_hosts = match config.policy() {
+            ErpcEndpointPolicy::LoopbackOrClusterInternal => None,
+            ErpcEndpointPolicy::AllowlistedHosts(hosts) => {
+                Some(hosts.iter().map(|h| String::from(h.as_str())).collect())
+            }
+        };
+        Self {
+            endpoints,
+            allowlisted_hosts,
+            path_mode: config.path_mode(),
+            connect_timeout: config.connect_timeout(),
+            request_timeout: config.request_timeout(),
+            header,
+        }
+    }
+
+    fn matches(&self, config: &ErpcConfig, header: SnapshotHeader) -> bool {
+        if self.header != header
+            || self.path_mode != config.path_mode()
+            || self.connect_timeout != config.connect_timeout()
+            || self.request_timeout != config.request_timeout()
+            || self.endpoints.len() != config.endpoints().len()
+        {
+            return false;
+        }
+        let endpoints_match = self
+            .endpoints
+            .iter()
+            .zip(config.endpoints().iter())
+            .all(|((c1, u1), (&c2, u2))| *c1 == c2 && u1.as_str() == u2.as_str());
+        if !endpoints_match {
+            return false;
+        }
+        match (&self.allowlisted_hosts, config.policy()) {
+            (None, ErpcEndpointPolicy::LoopbackOrClusterInternal) => true,
+            (Some(hosts), ErpcEndpointPolicy::AllowlistedHosts(other)) => {
+                hosts.len() == other.len()
+                    && hosts
+                        .iter()
+                        .zip(other.iter())
+                        .all(|(a, b)| a.as_str() == b.as_str())
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ApiStateInner {
     config: ApiConfig,
@@ -353,6 +443,13 @@ struct ApiStateInner {
     clock_override_unix_secs: AtomicU64,
     /// Bounded concurrency semaphore guarding CPU-bound `spawn_blocking` HCL compilation/planning.
     cpu_work_permits: Arc<Semaphore>,
+    /// Bounded LRU cache (cap 16) of per-request loopback [`ErpcClient`] handles keyed by exact
+    /// [`ErpcConfig`] equality.
+    loopback_erpc_clients: Mutex<VecDeque<Arc<ErpcClient>>>,
+    /// Bounded LRU cache (cap 8) of per-request loopback EIP-1898 [`ErpcForkDb`] handles keyed
+    /// by exact `(ErpcConfig, SnapshotHeader)` equality, each owning a dedicated isolated
+    /// [`ErpcClient`] for its background bridge runtime (`SPEC-03 §2.2`).
+    loopback_fork_dbs: Mutex<VecDeque<(LoopbackForkDbKey, ErpcForkDb)>>,
     /// Write-epoch-keyed cache for `GET /readyz` `CrossChainSagaStore::verify_store_invariants()`.
     saga_readiness_cache: RwLock<Option<CachedSagaReadiness>>,
     /// Single-flight lock coalescing cold/post-write `GET /readyz` invariant verifications.
@@ -442,6 +539,10 @@ impl ApiState {
                 started_at: Instant::now(),
                 clock_override_unix_secs: AtomicU64::new(0),
                 cpu_work_permits: Arc::new(Semaphore::new(cpu_permits)),
+                loopback_erpc_clients: Mutex::new(VecDeque::with_capacity(
+                    MAX_LOOPBACK_ERPC_CLIENTS,
+                )),
+                loopback_fork_dbs: Mutex::new(VecDeque::with_capacity(MAX_LOOPBACK_FORK_DBS)),
                 saga_readiness_cache: RwLock::new(None),
                 saga_readiness_flight: Arc::new(AsyncMutex::new(())),
                 sagas_list_cache: RwLock::new(None),
@@ -671,6 +772,156 @@ impl ApiState {
             .acquire_owned()
             .await
             .ok()
+    }
+
+    /// Returns a cached per-request loopback [`ErpcClient`] matching `config` or constructs and
+    /// inserts a new client into the bounded LRU cache (`cap = 16`).
+    ///
+    /// Client construction (`ErpcClient::new`) and any eviction/deduplication `Drop` run strictly
+    /// outside the LRU mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError`] if constructing a new [`ErpcClient`] fails on a cache miss.
+    pub(crate) fn get_or_insert_loopback_erpc_client(
+        &self,
+        config: ErpcConfig,
+    ) -> Result<Arc<ErpcClient>, RpcError> {
+        self.get_or_insert_loopback_erpc_client_with(config, |cfg| {
+            ErpcClient::new(cfg).map(Arc::new)
+        })
+    }
+
+    fn get_or_insert_loopback_erpc_client_with<F>(
+        &self,
+        config: ErpcConfig,
+        build: F,
+    ) -> Result<Arc<ErpcClient>, RpcError>
+    where
+        F: FnOnce(ErpcConfig) -> Result<Arc<ErpcClient>, RpcError>,
+    {
+        {
+            let mut cache = self.inner.loopback_erpc_clients.lock();
+            if let Some(pos) = cache.iter().position(|client| *client.config() == config)
+                && let Some(entry) = cache.remove(pos)
+            {
+                let shared = Arc::clone(&entry);
+                cache.push_back(entry);
+                return Ok(shared);
+            }
+        }
+
+        // Construct outside `loopback_erpc_clients` lock so TLS/HTTP pool initialization never
+        // stalls concurrent lookups for other loopback endpoints.
+        let created = build(config)?;
+        let mut evicted: Option<Arc<ErpcClient>> = None;
+        let mut duplicate_new: Option<Arc<ErpcClient>> = None;
+        let returned = {
+            let mut cache = self.inner.loopback_erpc_clients.lock();
+            if let Some(pos) = cache
+                .iter()
+                .position(|client| client.config() == created.config())
+                && let Some(entry) = cache.remove(pos)
+            {
+                let shared = Arc::clone(&entry);
+                cache.push_back(entry);
+                duplicate_new = Some(created);
+                shared
+            } else {
+                if cache.len() >= MAX_LOOPBACK_ERPC_CLIENTS {
+                    evicted = cache.pop_front();
+                }
+                let shared = Arc::clone(&created);
+                cache.push_back(created);
+                shared
+            }
+        };
+        // Drop evicted or redundant `ErpcClient` strictly outside the mutex lock.
+        drop(evicted);
+        drop(duplicate_new);
+        Ok(returned)
+    }
+
+    /// Returns a cached EIP-1898 [`ErpcForkDb`] matching `(erpc_config, header)` via `O(1)`
+    /// [`ErpcForkDb::share`], or spawns a fresh [`ErpcForkDb`] backed by a dedicated isolated
+    /// [`ErpcClient`] (`SPEC-03 §2.2`) and caches it inside the bounded LRU pool (`cap = 8`).
+    ///
+    /// Live `M15` canonicality verification (`verify_header_canonical`) is NEVER cached or
+    /// skipped: callers must resolve and verify `header` live before looking up this cache, and
+    /// simulation still re-verifies header canonicality live against the returned DB.
+    ///
+    /// Dedicated client initialization, bridge spawn, and any eviction/deduplication `Drop` run
+    /// strictly outside the LRU mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoopbackForkDbError`] if building the dedicated [`ErpcClient`] or spawning the
+    /// [`ErpcForkDb`] background bridge fails on a cache miss.
+    pub(crate) fn get_or_insert_loopback_fork_db(
+        &self,
+        erpc_config: ErpcConfig,
+        header: SnapshotHeader,
+    ) -> Result<ErpcForkDb, LoopbackForkDbError> {
+        self.get_or_insert_loopback_fork_db_with(erpc_config, header, |cfg, hdr| {
+            // Dedicated ErpcClient owns its own reqwest pool inside ErpcForkDb's OS thread
+            // (strictly isolated from `loopback_erpc_clients` on the caller Tokio runtime).
+            let dedicated = ErpcClient::new(cfg)?;
+            let fork_db = ErpcForkDb::new(Arc::new(dedicated), hdr, BTreeMap::new())?;
+            Ok(fork_db)
+        })
+    }
+
+    fn get_or_insert_loopback_fork_db_with<F>(
+        &self,
+        erpc_config: ErpcConfig,
+        header: SnapshotHeader,
+        build: F,
+    ) -> Result<ErpcForkDb, LoopbackForkDbError>
+    where
+        F: FnOnce(ErpcConfig, SnapshotHeader) -> Result<ErpcForkDb, LoopbackForkDbError>,
+    {
+        {
+            let mut cache = self.inner.loopback_fork_dbs.lock();
+            if let Some(pos) = cache
+                .iter()
+                .position(|(cached_key, _)| cached_key.matches(&erpc_config, header))
+                && let Some(entry) = cache.remove(pos)
+            {
+                let shared = entry.1.share();
+                cache.push_back(entry);
+                return Ok(shared);
+            }
+        }
+
+        // Snapshot key fields before moving `erpc_config` into `build` outside the lock so
+        // client init or bridge thread spawn never stalls concurrent lookups for other headers.
+        let key = LoopbackForkDbKey::from_config(&erpc_config, header);
+        let created = build(erpc_config, header)?;
+        let mut evicted: Option<(LoopbackForkDbKey, ErpcForkDb)> = None;
+        let mut duplicate_new: Option<ErpcForkDb> = None;
+        let returned = {
+            let mut cache = self.inner.loopback_fork_dbs.lock();
+            if let Some(pos) = cache.iter().position(|(cached_key, _)| *cached_key == key)
+                && let Some(entry) = cache.remove(pos)
+            {
+                let shared = entry.1.share();
+                cache.push_back(entry);
+                duplicate_new = Some(created);
+                shared
+            } else {
+                if cache.len() >= MAX_LOOPBACK_FORK_DBS {
+                    evicted = cache.pop_front();
+                }
+                let shared = created.share();
+                cache.push_back((key, created));
+                shared
+            }
+        };
+        // Drop evicted or redundant `ErpcForkDb` strictly outside the mutex lock so background
+        // RPC bridge teardown never executes under `loopback_fork_dbs`.
+        drop(evicted);
+        drop(duplicate_new);
+        Ok(returned)
     }
 
     /// Borrows the server [`ApiConfig`].
@@ -1031,4 +1282,565 @@ pub const fn default_base_usdc() -> AssetId {
         Chain::Base,
         alloy_primitives::address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    use alloy_primitives::{Address, B256};
+    use axum::Json;
+    use axum::routing::post;
+    use hpm_domain::Chain;
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
+    use hpm_runtime::RuntimeConfig;
+    use hpm_sim::{ErpcForkDb, SimBackendDb};
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::{
+        ApiState, LoopbackForkDbKey, MAX_LOOPBACK_ERPC_CLIENTS, MAX_LOOPBACK_FORK_DBS,
+        default_base_usdc,
+    };
+    use crate::config::ApiConfig;
+
+    fn test_api_state() -> ApiState {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let rt_cfg = RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config");
+        ApiState::from_workspace(&root, ApiConfig::default(), rt_cfg).expect("build test ApiState")
+    }
+
+    fn loopback_cfg(chain: Chain, port: u16) -> ErpcConfig {
+        let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("parse loopback url");
+        ErpcConfig::from_endpoints(
+            BTreeMap::from([(chain, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("loopback erpc config")
+    }
+
+    fn mk_header(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        parent_hash: B256,
+        timestamp: u64,
+    ) -> SnapshotHeader {
+        SnapshotHeader {
+            chain,
+            block_number,
+            block_hash,
+            parent_hash,
+            state_root: B256::ZERO,
+            timestamp,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    struct StatefulMockCounters {
+        block_hits: Arc<AtomicUsize>,
+        code_hits: Arc<AtomicUsize>,
+        reorg_hash: Arc<Mutex<Option<B256>>>,
+    }
+
+    async fn spawn_stateful_loopback_rpc(
+        canonical_hash: B256,
+        parent_hash: B256,
+        code_hex: &'static str,
+    ) -> (u16, StatefulMockCounters, tokio::task::JoinHandle<()>) {
+        let block_hits = Arc::new(AtomicUsize::new(0));
+        let code_hits = Arc::new(AtomicUsize::new(0));
+        let reorg_hash: Arc<Mutex<Option<B256>>> = Arc::new(Mutex::new(None));
+        let bh = Arc::clone(&block_hits);
+        let ch = Arc::clone(&code_hits);
+        let rh = Arc::clone(&reorg_hash);
+        let parent_hex = format!("{parent_hash:#x}");
+
+        let app = axum::Router::new().fallback(post(move |Json(req): Json<Value>| {
+            let bh = Arc::clone(&bh);
+            let ch = Arc::clone(&ch);
+            let rh = Arc::clone(&rh);
+            let parent_hex = parent_hex.clone();
+            async move {
+                let handle_one = |item: &Value| -> Value {
+                    let id = item.get("id").cloned().unwrap_or_else(|| Value::from(1));
+                    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "eth_getCode" => {
+                            let _ = ch.fetch_add(1, Ordering::SeqCst);
+                            json!({ "jsonrpc": "2.0", "id": id, "result": code_hex })
+                        }
+                        "eth_getBlockByNumber" => {
+                            let _ = bh.fetch_add(1, Ordering::SeqCst);
+                            let effective_hash = rh.lock().unwrap_or(canonical_hash);
+                            let req_num = item
+                                .get("params")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x64");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": req_num,
+                                    "hash": format!("{effective_hash:#x}"),
+                                    "parentHash": parent_hex,
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "extraData": "0x",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x5208",
+                                    "timestamp": "0x6553f100",
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": "0x0" }),
+                    }
+                };
+                req.as_array().map_or_else(
+                    || Json(handle_one(&req)),
+                    |batch| Json(Value::Array(batch.iter().map(handle_one).collect())),
+                )
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stateful loopback rpc");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (
+            port,
+            StatefulMockCounters {
+                block_hits,
+                code_hits,
+                reorg_hash,
+            },
+            handle,
+        )
+    }
+
+    #[test]
+    fn loopback_erpc_clients_lru_hit_miss_config_keys_and_cap_16_eviction() {
+        let state = test_api_state();
+
+        // Hit on identical config (including URL normalization: trailing slash & host case).
+        let cfg_a = loopback_cfg(Chain::Base, 18_500);
+        let url_a_norm = Url::parse("http://127.0.0.1:18500/").expect("url trailing slash");
+        let cfg_a_norm = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url_a_norm)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("norm cfg");
+        let c1 = state
+            .get_or_insert_loopback_erpc_client(cfg_a.clone())
+            .expect("insert c1");
+        let c2 = state
+            .get_or_insert_loopback_erpc_client(cfg_a_norm)
+            .expect("hit c2");
+        assert!(
+            Arc::ptr_eq(&c1, &c2),
+            "identical normalized loopback config must reuse cached Arc<ErpcClient>"
+        );
+
+        // Different chain or different timeout knob must miss and construct a distinct client.
+        let cfg_other_chain = loopback_cfg(Chain::Optimism, 18_500);
+        let c_chain = state
+            .get_or_insert_loopback_erpc_client(cfg_other_chain)
+            .expect("insert other chain");
+        assert!(
+            !Arc::ptr_eq(&c1, &c_chain),
+            "different chain on same port must not collide in loopback_erpc_clients"
+        );
+        let cfg_custom_timeout = cfg_a
+            .clone()
+            .with_timeouts(Duration::from_secs(3), Duration::from_secs(9));
+        let c_timeout = state
+            .get_or_insert_loopback_erpc_client(cfg_custom_timeout)
+            .expect("insert custom timeout");
+        assert!(
+            !Arc::ptr_eq(&c1, &c_timeout),
+            "different timeout configuration must not collide in loopback_erpc_clients"
+        );
+
+        // Fill remaining capacity to cap 16 with distinct ports 18_501..=18_513 (3 + 13 = 16).
+        let mut inserted_by_port = BTreeMap::new();
+        for offset in 1_u16..=13 {
+            let port = 18_500_u16.saturating_add(offset);
+            let client = state
+                .get_or_insert_loopback_erpc_client(loopback_cfg(Chain::Base, port))
+                .expect("fill cache to cap");
+            let _ = inserted_by_port.insert(port, client);
+        }
+        assert_eq!(
+            state.inner.loopback_erpc_clients.lock().len(),
+            MAX_LOOPBACK_ERPC_CLIENTS,
+            "loopback_erpc_clients must hold exactly MAX_LOOPBACK_ERPC_CLIENTS entries"
+        );
+
+        // Touch c1 (port 18_500, Chain::Base) to promote it to MRU so c_chain becomes LRU victim.
+        let c1_promoted = state
+            .get_or_insert_loopback_erpc_client(cfg_a.clone())
+            .expect("promote c1");
+        assert!(
+            Arc::ptr_eq(&c1, &c1_promoted),
+            "c1 must still be cached prior to overflow"
+        );
+
+        // Insert 17th distinct config -> evicts LRU victim (c_chain), retains c1 and cap 16.
+        let _c_overflow = state
+            .get_or_insert_loopback_erpc_client(loopback_cfg(Chain::Base, 18_600))
+            .expect("overflow insert");
+        assert_eq!(
+            state.inner.loopback_erpc_clients.lock().len(),
+            MAX_LOOPBACK_ERPC_CLIENTS,
+            "loopback_erpc_clients must stay capped at MAX_LOOPBACK_ERPC_CLIENTS after eviction"
+        );
+        let c1_after = state
+            .get_or_insert_loopback_erpc_client(cfg_a)
+            .expect("c1 still resident");
+        assert!(
+            Arc::ptr_eq(&c1, &c1_after),
+            "LRU-promoted c1 must survive cap-16 eviction"
+        );
+        let c_chain_rebuilt = state
+            .get_or_insert_loopback_erpc_client(loopback_cfg(Chain::Optimism, 18_500))
+            .expect("evicted c_chain rebuilt");
+        assert!(
+            !Arc::ptr_eq(&c_chain, &c_chain_rebuilt),
+            "LRU victim c_chain must have been evicted and rebuilt on next miss"
+        );
+    }
+
+    #[test]
+    fn loopback_erpc_clients_concurrent_miss_deduplicates_outside_lock() {
+        let state = test_api_state();
+        let dedup_cfg = loopback_cfg(Chain::ArbitrumOne, 18_700);
+        let barrier = Arc::new(Barrier::new(2));
+        let build_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let st = state.share();
+            let cfg_cl = dedup_cfg.clone();
+            let bar = Arc::clone(&barrier);
+            let builds = Arc::clone(&build_count);
+            handles.push(std::thread::spawn(move || {
+                st.get_or_insert_loopback_erpc_client_with(cfg_cl, |cfg| {
+                    assert!(
+                        st.inner.loopback_erpc_clients.try_lock().is_some(),
+                        "loopback_erpc_clients mutex must NOT be held during ErpcClient::new"
+                    );
+                    let _ = builds.fetch_add(1, Ordering::SeqCst);
+                    let _ = bar.wait();
+                    ErpcClient::new(cfg).map(Arc::new)
+                })
+                .expect("concurrent erpc client build")
+            }));
+        }
+        let results: Vec<Arc<ErpcClient>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join erpc thread"))
+            .collect();
+        let first = results.first().expect("first concurrent client");
+        let second = results.get(1).expect("second concurrent client");
+        assert_eq!(
+            build_count.load(Ordering::SeqCst),
+            2,
+            "both threads should execute build outside lock concurrently"
+        );
+        assert!(
+            Arc::ptr_eq(first, second),
+            "concurrent miss must deduplicate onto one canonical cached Arc<ErpcClient>"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end LRU hit/miss, header-key isolation, and cap-8 eviction verification"
+    )]
+    async fn loopback_fork_dbs_lru_header_isolation_and_cap_8_eviction() {
+        let hash_a = B256::repeat_byte(0xAA);
+        let hash_b = B256::repeat_byte(0xBB);
+        let parent = B256::repeat_byte(0x11);
+        let (port, counters, srv) =
+            spawn_stateful_loopback_rpc(hash_a, parent, "0x6001600052").await;
+        let state = test_api_state();
+        let cfg = loopback_cfg(Chain::Base, port);
+        let contract = Address::repeat_byte(0x42);
+
+        // 1. Same (cfg, SnapshotHeader) hits cache & shares warm ForkStateCache (1 code RPC).
+        let h_a = mk_header(Chain::Base, 100, hash_a, parent, 1_700_000_000);
+        let db1 = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), h_a)
+            .expect("insert h_a");
+        let db2 = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), h_a)
+            .expect("hit h_a");
+        let (c1, c2) = tokio::task::spawn_blocking(move || {
+            let b1 = SimBackendDb::ErpcFork(db1);
+            let b2 = SimBackendDb::ErpcFork(db2);
+            (
+                b1.runtime_codehash(contract).expect("code 1"),
+                b2.runtime_codehash(contract).expect("code 2"),
+            )
+        })
+        .await
+        .expect("join shared fork check");
+        assert!(c1.is_some(), "expected non-empty contract codehash");
+        assert_eq!(
+            c1, c2,
+            "cached fork handles must observe identical codehash"
+        );
+        assert_eq!(
+            counters.code_hits.load(Ordering::SeqCst),
+            1,
+            "same pinned header must share warm ForkStateCache via ErpcForkDb::share()"
+        );
+
+        // 2. Different block_hash and timestamp MUST miss cache.
+        let h_diff_hash = mk_header(Chain::Base, 100, hash_b, parent, 1_700_000_000);
+        let db_diff_hash = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), h_diff_hash)
+            .expect("insert h_diff_hash");
+        let _ = tokio::task::spawn_blocking(move || {
+            SimBackendDb::ErpcFork(db_diff_hash)
+                .runtime_codehash(contract)
+                .expect("code diff hash")
+        })
+        .await
+        .expect("join diff hash");
+        assert_eq!(
+            counters.code_hits.load(Ordering::SeqCst),
+            2,
+            "different block_hash must never collide with an existing fork DB cache entry"
+        );
+        let h_diff_ts = mk_header(Chain::Base, 100, hash_a, parent, 1_700_000_012);
+        let _ = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), h_diff_ts)
+            .expect("insert h_diff_ts");
+
+        // 3. Cap-8 LRU eviction: fill remaining 5 entries (3 + 5 = 8), promote h_a, overflow.
+        for offset in 1_u64..=5 {
+            let hdr = mk_header(
+                Chain::Base,
+                100_u64.saturating_add(offset),
+                B256::repeat_byte(u8::try_from(offset).expect("small offset")),
+                parent,
+                1_700_000_000_u64.saturating_add(offset),
+            );
+            let _ = state
+                .get_or_insert_loopback_fork_db(cfg.clone(), hdr)
+                .expect("fill fork cache to cap 8");
+        }
+        assert_eq!(
+            state.inner.loopback_fork_dbs.lock().len(),
+            MAX_LOOPBACK_FORK_DBS,
+            "loopback_fork_dbs must hold exactly MAX_LOOPBACK_FORK_DBS (8) entries"
+        );
+        let _ = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), h_a)
+            .expect("promote h_a");
+        let h_overflow = mk_header(
+            Chain::Base,
+            200,
+            B256::repeat_byte(0xCC),
+            parent,
+            1_700_000_200,
+        );
+        let _ = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), h_overflow)
+            .expect("overflow insert");
+        {
+            let guard = state.inner.loopback_fork_dbs.lock();
+            assert_eq!(
+                guard.len(),
+                MAX_LOOPBACK_FORK_DBS,
+                "loopback_fork_dbs must remain capped at 8 after eviction"
+            );
+            assert!(
+                guard.iter().any(|(k, _)| k.header == h_a),
+                "LRU-promoted h_a must survive cap-8 eviction"
+            );
+            assert!(
+                !guard.iter().any(|(k, _)| k.header == h_diff_hash),
+                "LRU victim h_diff_hash must be evicted on 9th insert"
+            );
+        }
+
+        // h_a is still warm (0 additional code RPC hits).
+        let db_still_warm = state
+            .get_or_insert_loopback_fork_db(cfg, h_a)
+            .expect("h_a still warm");
+        let _ = tokio::task::spawn_blocking(move || {
+            SimBackendDb::ErpcFork(db_still_warm)
+                .runtime_codehash(contract)
+                .expect("h_a warm code")
+        })
+        .await
+        .expect("join warm h_a");
+        assert_eq!(
+            counters.code_hits.load(Ordering::SeqCst),
+            2,
+            "surviving h_a must retain its warm ForkStateCache with 0 extra RPCs"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_fork_dbs_concurrent_miss_deduplicates_without_holding_lock() {
+        let hash_race = B256::repeat_byte(0xDD);
+        let parent = B256::repeat_byte(0x11);
+        let (port, counters, srv) =
+            spawn_stateful_loopback_rpc(hash_race, parent, "0x6001600052").await;
+        let state = test_api_state();
+        let cfg = loopback_cfg(Chain::Base, port);
+        let contract = Address::repeat_byte(0x42);
+
+        let h_race = mk_header(Chain::Base, 300, hash_race, parent, 1_700_000_300);
+        let race_key = LoopbackForkDbKey::from_config(&cfg, h_race);
+        let barrier = Arc::new(Barrier::new(2));
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let st = state.share();
+            let cfg_cl = cfg.clone();
+            let bar = Arc::clone(&barrier);
+            let builds = Arc::clone(&build_calls);
+            threads.push(std::thread::spawn(move || {
+                st.get_or_insert_loopback_fork_db_with(cfg_cl, h_race, |erpc_cfg, hdr| {
+                    assert!(
+                        st.inner.loopback_fork_dbs.try_lock().is_some(),
+                        "loopback_fork_dbs mutex must NOT be held during ErpcForkDb construction"
+                    );
+                    let _ = builds.fetch_add(1, Ordering::SeqCst);
+                    let _ = bar.wait();
+                    let dedicated = ErpcClient::new(erpc_cfg)?;
+                    let fork_db = ErpcForkDb::new(Arc::new(dedicated), hdr, BTreeMap::new())?;
+                    Ok(fork_db)
+                })
+                .expect("concurrent fork db build")
+            }));
+        }
+        let mut dbs: Vec<ErpcForkDb> = threads
+            .into_iter()
+            .map(|h| h.join().expect("join fork thread"))
+            .collect();
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            2,
+            "both threads should construct outside the LRU lock concurrently"
+        );
+        let entries_for_race = state
+            .inner
+            .loopback_fork_dbs
+            .lock()
+            .iter()
+            .filter(|(k, _)| *k == race_key)
+            .count();
+        assert_eq!(
+            entries_for_race, 1,
+            "concurrent miss must store exactly one cache entry for the raced key"
+        );
+        let race_db_2 = dbs.pop().expect("second race db");
+        let race_db_1 = dbs.pop().expect("first race db");
+        tokio::task::spawn_blocking(move || {
+            let _ = SimBackendDb::ErpcFork(race_db_1)
+                .runtime_codehash(contract)
+                .expect("race code 1");
+            let _ = SimBackendDb::ErpcFork(race_db_2)
+                .runtime_codehash(contract)
+                .expect("race code 2");
+        })
+        .await
+        .expect("join race code check");
+        assert_eq!(
+            counters.code_hits.load(Ordering::SeqCst),
+            1,
+            "both handles returned from a concurrent miss must share the winning ForkStateCache"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_fork_dbs_enforces_live_m15_canonicality_on_cached_hits_and_detects_reorg() {
+        let canonical_hash = B256::repeat_byte(0x55);
+        let parent = B256::repeat_byte(0x05);
+        let (port, counters, srv) =
+            spawn_stateful_loopback_rpc(canonical_hash, parent, "0x6001600052").await;
+        let state = test_api_state();
+        let cfg = loopback_cfg(Chain::Base, port);
+        let hdr = mk_header(Chain::Base, 100, canonical_hash, parent, 1_700_000_000);
+
+        let first = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), hdr)
+            .expect("first fork db");
+        let second = state
+            .get_or_insert_loopback_fork_db(cfg.clone(), hdr)
+            .expect("cached fork db");
+
+        // M15 live canonicality verification MUST hit upstream RPC on EVERY cached handle.
+        tokio::task::spawn_blocking(move || {
+            SimBackendDb::ErpcFork(first)
+                .verify_canonical_before_certification()
+                .expect("m15 check 1");
+            SimBackendDb::ErpcFork(second)
+                .verify_canonical_before_certification()
+                .expect("m15 check 2");
+        })
+        .await
+        .expect("join m15 checks");
+        assert_eq!(
+            counters.block_hits.load(Ordering::SeqCst),
+            2,
+            "M15 live canonicality verification must execute live on every cached hit"
+        );
+
+        // Simulate upstream reorg: cached fork DB MUST fail closed immediately!
+        *counters.reorg_hash.lock() = Some(B256::repeat_byte(0xEE));
+        let cached_after_reorg = state
+            .get_or_insert_loopback_fork_db(cfg, hdr)
+            .expect("cached fork db after reorg");
+        let reorg_res = tokio::task::spawn_blocking(move || {
+            SimBackendDb::ErpcFork(cached_after_reorg).verify_canonical_before_certification()
+        })
+        .await
+        .expect("join reorg check");
+        assert!(
+            reorg_res.is_err(),
+            "cached loopback ErpcForkDb must fail closed on live M15 reorg"
+        );
+        assert_eq!(
+            counters.block_hits.load(Ordering::SeqCst),
+            3,
+            "reorg check must perform a live eth_getBlockByNumber lookup"
+        );
+
+        srv.abort();
+    }
 }
