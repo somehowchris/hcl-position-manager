@@ -1,6 +1,8 @@
 # BuildKit per-Dockerfile context allowlist for bench/Dockerfile (ADR-021).
-# Ships only Rust workspace manifests/crates required by `cargo bench --workspace --no-run --locked`
-# plus `bench/run-2vcpu.sh`, excluding .git/, apps/, docs/, infra/, contracts/, fixtures/, etc.
+# Ships only Rust workspace manifests/crates required by `cargo bench --workspace --no-run --locked`,
+# `bench/run-2vcpu.sh`, and runtime registry/protocol manifests loaded by workspace benchmarks
+# (e.g. `crates/hpm-routing/benches/router_vs_1inch.rs`), excluding .git/, apps/, docs/, infra/,
+# contracts/{out,cache,lib,src,test}, fixtures/, target/, and node_modules/.
 *
 !Cargo.toml
 !Cargo.lock
@@ -15,6 +17,12 @@
 !xtask
 !xtask/**
 !bench/run-2vcpu.sh
+!contracts/manifest.toml
+!contracts/manifest.json
+!contracts/abis
+!contracts/abis/**
+!protocols
+!protocols/**
 **/target
 **/node_modules
 bench/results

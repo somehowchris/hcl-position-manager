@@ -50,6 +50,11 @@ RUN --mount=type=cache,target=/tmp/cargo-cache,uid=1000,gid=1000,sharing=locked 
  && cp -a /usr/local/cargo/registry/. /tmp/cargo-cache/registry/ \
  && cp -a /usr/local/cargo/git/. /tmp/cargo-cache/git/
 
+# Copy benchmark runner and runtime registry/protocol manifests AFTER compilation so
+# edits to runner scripts, contract manifests, or ABIs never invalidate `cargo bench`.
 COPY --chown=ubuntu:ubuntu bench/run-2vcpu.sh ./bench/run-2vcpu.sh
+COPY --chown=ubuntu:ubuntu contracts/manifest.toml contracts/manifest.json ./contracts/
+COPY --chown=ubuntu:ubuntu contracts/abis ./contracts/abis
+COPY --chown=ubuntu:ubuntu protocols ./protocols
 
 CMD ["bash", "bench/run-2vcpu.sh", "--inside"]
