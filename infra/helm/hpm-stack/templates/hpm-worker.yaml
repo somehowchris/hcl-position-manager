@@ -40,11 +40,13 @@ spec:
                     /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" index --chain "${HPM_WORKER_CHAIN}" --status --json || true
                   fi
                   date -u +%s > /tmp/worker-healthy
+                  next_sleep="${HPM_SYNC_INTERVAL}"
                 else
                   echo "[hpm-worker] waiting for hpm-api and erpc readiness..." >&2
                   rm -f /tmp/worker-healthy
+                  next_sleep="${HPM_RETRY_INTERVAL:-2}"
                 fi
-                sleep "${HPM_SYNC_INTERVAL}" &
+                sleep "${next_sleep}" &
                 wait $! || true
               done
           env:
