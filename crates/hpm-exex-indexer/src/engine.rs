@@ -770,26 +770,27 @@ impl ExExIndexerEngine {
                 let mut block_overlay: Option<CoWStateDelta> = None;
 
                 let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
-                    let touched_pools =
-                        collect_touched_pools(diff, &extracted, &self.pool_addr_index);
+                    let (touched_pools, touched_storage) =
+                        collect_touched_pools_with_tier_a_storage(
+                            diff,
+                            &extracted,
+                            &self.pool_addr_index,
+                        );
                     if !touched_pools.is_empty() {
-                        let overlay_ref =
-                            block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
                         if let Some(reader) = self.state_reader.as_ref() {
-                            let post_state = LayeredOverlayDb::with_layers(
+                            materialize_touched_pools_for_block(
                                 reader,
                                 prior_overlay.as_ref(),
-                                None,
-                                Some(overlay_ref),
-                            );
-                            materialize_touched_pools(
+                                &mut block_overlay,
+                                diff,
+                                &touched_pools,
+                                touched_storage,
+                                &self.pool_addr_index,
                                 &mut self.decoders,
                                 &self.discovery,
                                 &self.protocols,
                                 next_pools,
                                 frame,
-                                &touched_pools,
-                                &post_state,
                                 &mut block_delta,
                                 &mut aux_delta,
                                 &mut touched_pool_ids,
@@ -799,20 +800,19 @@ impl ExExIndexerEngine {
                                 OfflineWitnessSnapshot::new(),
                                 WitnessMissPolicy::AllowEmptyAccountLookup,
                             );
-                            let post_state = LayeredOverlayDb::with_layers(
+                            materialize_touched_pools_for_block(
                                 &fallback_base,
                                 prior_overlay.as_ref(),
-                                None,
-                                Some(overlay_ref),
-                            );
-                            materialize_touched_pools(
+                                &mut block_overlay,
+                                diff,
+                                &touched_pools,
+                                touched_storage,
+                                &self.pool_addr_index,
                                 &mut self.decoders,
                                 &self.discovery,
                                 &self.protocols,
                                 next_pools,
                                 frame,
-                                &touched_pools,
-                                &post_state,
                                 &mut block_delta,
                                 &mut aux_delta,
                                 &mut touched_pool_ids,
@@ -1528,24 +1528,23 @@ impl ExExIndexerEngine {
 
             // Materialize all pools touched by Channel-2 storage diffs or Channel-1 swap/sync/mint/burn
             // using O(1) `pool_addr_index` filtering, propagating EVERY failure (`D1-13`)!
-            let touched_pools = collect_touched_pools(diff, &extracted, &self.pool_addr_index);
+            let (touched_pools, touched_storage) =
+                collect_touched_pools_with_tier_a_storage(diff, &extracted, &self.pool_addr_index);
             if !touched_pools.is_empty() {
-                let overlay_ref = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
                 if let Some(reader) = self.state_reader.as_ref() {
-                    let post_state = LayeredOverlayDb::with_layers(
+                    materialize_touched_pools_for_block(
                         reader,
                         prior_overlay,
-                        None,
-                        Some(overlay_ref),
-                    );
-                    materialize_touched_pools(
+                        &mut block_overlay,
+                        diff,
+                        &touched_pools,
+                        touched_storage,
+                        &self.pool_addr_index,
                         &mut self.decoders,
                         &self.discovery,
                         &self.protocols,
                         next_pools,
                         frame,
-                        &touched_pools,
-                        &post_state,
                         &mut block_delta,
                         &mut aux_delta,
                         &mut touched_pool_ids,
@@ -1555,20 +1554,19 @@ impl ExExIndexerEngine {
                         OfflineWitnessSnapshot::new(),
                         WitnessMissPolicy::AllowEmptyAccountLookup,
                     );
-                    let post_state = LayeredOverlayDb::with_layers(
+                    materialize_touched_pools_for_block(
                         &fallback_base,
                         prior_overlay,
-                        None,
-                        Some(overlay_ref),
-                    );
-                    materialize_touched_pools(
+                        &mut block_overlay,
+                        diff,
+                        &touched_pools,
+                        touched_storage,
+                        &self.pool_addr_index,
                         &mut self.decoders,
                         &self.discovery,
                         &self.protocols,
                         next_pools,
                         frame,
-                        &touched_pools,
-                        &post_state,
                         &mut block_delta,
                         &mut aux_delta,
                         &mut touched_pool_ids,
@@ -2478,20 +2476,347 @@ fn watch_discovered_entity(watch_sets: &mut ExtractionWatchSets, entity: &Discov
     }
 }
 
-fn collect_touched_pools(
+type PoolIndexEntry = (PoolKindTag, u32, PoolId);
+type TouchedStorageMap = HashMap<(Address, alloy_primitives::U256), alloy_primitives::U256>;
+
+/// Lightweight block-scoped post-state overlay covering strictly the tracked pools touched in the
+/// current block (`Tier-A` fast path).
+///
+/// Mirrors [`LayeredOverlayDb`] + [`BundleDiffView::to_cow_state_delta`] read precedence
+/// (`current block -> prior_overlay -> base`) including EIP-161 empty-account deletion,
+/// `Destroyed`/`DestroyedAgain`/`DestroyedChanged` storage wipes, and multi-tx latest-write-wins
+/// storage overrides without allocating a full-block nested `CoWStateDelta` for unrelated
+/// contracts. Whenever any touched pool requires Tier-B EVM execution (or structural admission
+/// already built `block_overlay`), callers fall back cleanly to the full `CoWStateDelta`.
+struct TierATouchedOverlay<'a, B: SimStateRead> {
+    base: &'a B,
+    prior_overlay: Option<&'a CoWStateDelta>,
+    deployed_codes: &'a [hpm_exex_core::DeployedCodeDiff],
+    accounts: HashMap<Address, Option<hpm_sim::SimAccountInfo>>,
+    wiped_storage: hashbrown::HashSet<Address>,
+    storage: TouchedStorageMap,
+}
+
+#[inline]
+fn normalize_overlay_codehash(hash: B256) -> B256 {
+    if hash.is_zero() {
+        alloy_primitives::KECCAK256_EMPTY
+    } else {
+        hash
+    }
+}
+
+#[inline]
+fn is_overlay_eip161_empty(balance: alloy_primitives::U256, nonce: u64, codehash: B256) -> bool {
+    balance.is_zero()
+        && nonce == 0
+        && (codehash == alloy_primitives::KECCAK256_EMPTY || codehash.is_zero())
+}
+
+#[inline]
+fn is_touched_pool_address(
+    address: Address,
+    touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
+    pool_addr_index: &HashMap<AddressBytes, PoolIndexEntry>,
+) -> bool {
+    if touched_pools.len() <= 16 {
+        touched_pools.iter().any(|&(addr, _, _, _)| addr == address)
+    } else {
+        pool_addr_index.contains_key(&AddressBytes::from(address))
+    }
+}
+
+impl<'a, B: SimStateRead> TierATouchedOverlay<'a, B> {
+    fn new(
+        base: &'a B,
+        prior_overlay: Option<&'a CoWStateDelta>,
+        diff: &'a BundleDiffView,
+        touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
+        storage: TouchedStorageMap,
+        pool_addr_index: &HashMap<AddressBytes, PoolIndexEntry>,
+    ) -> Self {
+        use hpm_exex_core::AccountTransitionKind;
+        use hpm_sim::SimAccountInfo;
+
+        let mut accounts: HashMap<Address, Option<SimAccountInfo>> = HashMap::new();
+        let mut wiped_storage: hashbrown::HashSet<Address> = hashbrown::HashSet::new();
+
+        for acct in &diff.account_diffs {
+            if !is_touched_pool_address(acct.address, touched_pools, pool_addr_index) {
+                continue;
+            }
+            match acct.status {
+                AccountTransitionKind::Destroyed | AccountTransitionKind::DestroyedAgain => {
+                    accounts.insert(acct.address, None);
+                    wiped_storage.insert(acct.address);
+                }
+                AccountTransitionKind::DestroyedChanged => {
+                    wiped_storage.insert(acct.address);
+                    if is_overlay_eip161_empty(
+                        acct.next_balance,
+                        acct.next_nonce,
+                        acct.next_codehash,
+                    ) {
+                        accounts.insert(acct.address, None);
+                    } else {
+                        accounts.insert(
+                            acct.address,
+                            Some(SimAccountInfo::new(
+                                acct.next_balance,
+                                acct.next_nonce,
+                                normalize_overlay_codehash(acct.next_codehash),
+                                None,
+                            )),
+                        );
+                    }
+                }
+                AccountTransitionKind::Changed | AccountTransitionKind::Created => {
+                    if is_overlay_eip161_empty(
+                        acct.next_balance,
+                        acct.next_nonce,
+                        acct.next_codehash,
+                    ) {
+                        accounts.insert(acct.address, None);
+                        wiped_storage.insert(acct.address);
+                    } else {
+                        accounts.insert(
+                            acct.address,
+                            Some(SimAccountInfo::new(
+                                acct.next_balance,
+                                acct.next_nonce,
+                                normalize_overlay_codehash(acct.next_codehash),
+                                None,
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+
+        Self {
+            base,
+            prior_overlay,
+            deployed_codes: &diff.deployed_codes,
+            accounts,
+            wiped_storage,
+            storage,
+        }
+    }
+}
+
+impl<B: SimStateRead> SimStateRead for TierATouchedOverlay<'_, B> {
+    fn basic_account(
+        &self,
+        address: Address,
+    ) -> Result<Option<hpm_sim::SimAccountInfo>, hpm_sim::SimError> {
+        if let Some(entry) = self.accounts.get(&address) {
+            return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+        }
+        if let Some(prior) = self.prior_overlay
+            && let Some(entry) = prior.accounts.get(&address)
+        {
+            return Ok(entry.as_ref().map(hpm_sim::SimAccountInfo::without_code));
+        }
+        self.base.basic_account(address)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<hpm_sim::SimBytecode, hpm_sim::SimError> {
+        if code_hash == alloy_primitives::KECCAK256_EMPTY || code_hash.is_zero() {
+            return Ok(hpm_sim::SimBytecode::empty());
+        }
+        for deployed in self.deployed_codes.iter().rev() {
+            if deployed.codehash == code_hash
+                && alloy_primitives::keccak256(deployed.bytecode.as_ref()) == code_hash
+            {
+                return Ok(hpm_sim::SimBytecode::from_stored(Bytes::copy_from_slice(
+                    &deployed.bytecode,
+                )));
+            }
+        }
+        if let Some(prior) = self.prior_overlay
+            && let Some(code) = prior.contracts.get(&code_hash)
+        {
+            return Ok(code.share());
+        }
+        self.base.code_by_hash(code_hash)
+    }
+
+    fn storage_at(
+        &self,
+        address: Address,
+        slot: alloy_primitives::U256,
+    ) -> Result<alloy_primitives::U256, hpm_sim::SimError> {
+        if let Some(&value) = self.storage.get(&(address, slot)) {
+            return Ok(value);
+        }
+        if self.wiped_storage.contains(&address) {
+            return Ok(alloy_primitives::U256::ZERO);
+        }
+        if !self.accounts.is_empty() && matches!(self.accounts.get(&address), Some(None)) {
+            return Ok(alloy_primitives::U256::ZERO);
+        }
+        if let Some(prior) = self.prior_overlay {
+            if let Some(acct_storage) = prior.storage.get(&address) {
+                if let Some(&value) = acct_storage.slots.get(&slot) {
+                    return Ok(value);
+                }
+                if acct_storage.wiped {
+                    return Ok(alloy_primitives::U256::ZERO);
+                }
+            }
+            if !prior.accounts.is_empty() && matches!(prior.accounts.get(&address), Some(None)) {
+                return Ok(alloy_primitives::U256::ZERO);
+            }
+        }
+        self.base.storage_at(address, slot)
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, hpm_sim::SimError> {
+        if let Some(prior) = self.prior_overlay
+            && let Some(&hash) = prior.block_hashes.get(&number)
+        {
+            return Ok(hash);
+        }
+        self.base.block_hash(number)
+    }
+}
+
+fn touched_pools_need_tier_b<B: SimStateRead>(
+    decoders: &SlotDecoderRegistry,
+    discovery: &UniversalDiscoveryEngine,
+    state: &B,
+    touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
+    block_number: u64,
+) -> bool {
+    for &(addr, kind, _, _) in touched_pools {
+        let codehash = resolve_verified_codehash(state, discovery, addr);
+        let needs = match kind {
+            PoolKindTag::UniV2 => decoders.needs_univ2_session(addr, codehash, block_number),
+            PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+                decoders.needs_clmm_session(addr, codehash, block_number)
+            }
+            PoolKindTag::AeroV2 => decoders.needs_solidly_v2_session(addr, codehash, block_number),
+            PoolKindTag::Erc4626 => true,
+            _ => false,
+        };
+        if needs {
+            return true;
+        }
+    }
+    false
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches Tier-A lazy touched-pool overlay vs full CoWStateDelta Tier-B fallback with disjoint borrows"
+)]
+fn materialize_touched_pools_for_block<B: SimStateRead>(
+    base: &B,
+    prior_overlay: Option<&CoWStateDelta>,
+    block_overlay: &mut Option<CoWStateDelta>,
+    diff: &BundleDiffView,
+    touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
+    touched_storage: TouchedStorageMap,
+    pool_addr_index: &HashMap<AddressBytes, PoolIndexEntry>,
+    decoders: &mut SlotDecoderRegistry,
+    discovery: &UniversalDiscoveryEngine,
+    protocols: &ProtocolStateIndexer,
+    next_pools: &mut PoolSnapshot,
+    frame: &CanonicalBlockFrame,
+    block_delta: &mut ReversibleBlockDelta,
+    aux_delta: &mut ReversibleAuxiliaryDelta,
+    touched_pool_ids: &mut Vec<u32>,
+) -> Result<(), ExExIndexerError> {
+    if let Some(overlay_ref) = block_overlay.as_ref() {
+        let post_state =
+            LayeredOverlayDb::with_layers(base, prior_overlay, None, Some(overlay_ref));
+        return materialize_touched_pools(
+            decoders,
+            discovery,
+            protocols,
+            next_pools,
+            frame,
+            touched_pools,
+            &post_state,
+            block_delta,
+            aux_delta,
+            touched_pool_ids,
+        );
+    }
+
+    let tier_a_overlay = TierATouchedOverlay::new(
+        base,
+        prior_overlay,
+        diff,
+        touched_pools,
+        touched_storage,
+        pool_addr_index,
+    );
+    if touched_pools_need_tier_b(
+        decoders,
+        discovery,
+        &tier_a_overlay,
+        touched_pools,
+        frame.header.number,
+    ) {
+        drop(tier_a_overlay);
+        let overlay_ref = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+        let post_state =
+            LayeredOverlayDb::with_layers(base, prior_overlay, None, Some(overlay_ref));
+        return materialize_touched_pools(
+            decoders,
+            discovery,
+            protocols,
+            next_pools,
+            frame,
+            touched_pools,
+            &post_state,
+            block_delta,
+            aux_delta,
+            touched_pool_ids,
+        );
+    }
+
+    materialize_touched_pools(
+        decoders,
+        discovery,
+        protocols,
+        next_pools,
+        frame,
+        touched_pools,
+        &tier_a_overlay,
+        block_delta,
+        aux_delta,
+        touched_pool_ids,
+    )
+}
+
+fn collect_touched_pools_with_tier_a_storage(
     diff: &BundleDiffView,
     extracted: &crate::extract::BlockExtractionResult,
-    pool_addr_index: &HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
-) -> Vec<(Address, PoolKindTag, u32, PoolId)> {
+    pool_addr_index: &HashMap<AddressBytes, PoolIndexEntry>,
+) -> (Vec<(Address, PoolKindTag, u32, PoolId)>, TouchedStorageMap) {
     let mut touched = Vec::with_capacity(
         diff.storage_diffs
             .len()
             .saturating_add(extracted.ch1_signals.len())
             .min(256),
     );
+    let mut touched_storage: TouchedStorageMap = HashMap::new();
+    let mut last_lookup: Option<(Address, Option<PoolIndexEntry>)> = None;
+
     for s in &diff.storage_diffs {
-        if let Some(&(kind, row, pid)) = pool_addr_index.get(&AddressBytes::from(s.address)) {
+        let entry = match last_lookup {
+            Some((cached_addr, cached_entry)) if cached_addr == s.address => cached_entry,
+            _ => {
+                let resolved = pool_addr_index.get(&AddressBytes::from(s.address)).copied();
+                last_lookup = Some((s.address, resolved));
+                resolved
+            }
+        };
+        if let Some((kind, row, pid)) = entry {
             touched.push((s.address, kind, row, pid));
+            touched_storage.insert((s.address, s.slot), s.next_value);
         }
     }
     for sig in &extracted.ch1_signals {
@@ -2503,7 +2828,7 @@ fn collect_touched_pools(
         touched.sort_unstable_by_key(|&(_, _, _, pid)| pid.0);
         touched.dedup_by_key(|item| item.3.0);
     }
-    touched
+    (touched, touched_storage)
 }
 
 fn compute_fast_delta_digest(
