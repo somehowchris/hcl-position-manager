@@ -46,6 +46,12 @@ pub const BANNED_NON_RPC_HOSTS: [&str; 15] = [
 
 /// Maximum JSON-RPC request body size accepted by the embedded loopback relay (`4 MiB`).
 const MAX_RELAY_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum HTTP request header block size accepted by the embedded loopback relay (`64 KiB`).
+const MAX_RELAY_HEADER_BYTES: usize = 64 * 1024;
+/// Idle keep-alive timeout before closing an inactive loopback relay connection.
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound on retained per-connection read/write buffer capacity after large RPC bursts.
+const MAX_PERSISTENT_BUF_CAPACITY: usize = 64 * 1024;
 
 /// Managed strictly RPC-only [`ErpcClient`] paired with an optional embedded loopback relay task
 /// that shuts down cleanly on drop.
@@ -381,6 +387,9 @@ async fn spawn_loopback_rpc_relay(
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
@@ -416,69 +425,139 @@ async fn spawn_loopback_rpc_relay(
 }
 
 async fn handle_relay_connection(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     http: Arc<reqwest::Client>,
     upstream: Arc<Url>,
 ) -> Result<(), std::io::Error> {
-    let body = match read_http_request_body(&mut stream).await {
-        Ok(Some(bytes)) => bytes::Bytes::from(bytes),
-        Ok(None) | Err(_) => return Ok(()),
-    };
+    handle_relay_connection_with_timeout(stream, http, upstream, RELAY_IDLE_TIMEOUT).await
+}
 
-    let is_broadcast = body_looks_like_send_raw_tx(body.as_ref());
-    let max_attempts: u32 = if is_broadcast { 1 } else { 6 };
-    let mut attempt: u32 = 0;
+async fn handle_relay_connection_with_timeout(
+    mut stream: tokio::net::TcpStream,
+    http: Arc<reqwest::Client>,
+    upstream: Arc<Url>,
+    idle_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    // Enable TCP_NODELAY together with single combined header+body writes and persistent HTTP/1.1
+    // keep-alive so Linux TCP Nagle + Delayed-ACK 40ms stalls never occur on loopback connections.
+    let _ = stream.set_nodelay(true);
 
-    let (status_code, resp_bytes) = loop {
-        attempt = attempt.saturating_add(1);
-        let send_res = http
-            .post(upstream.as_str())
-            .header("content-type", "application/json")
-            .body(bytes::Bytes::clone(&body))
-            .send()
-            .await;
+    let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
 
-        match send_res {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let bytes = resp.bytes().await.unwrap_or_default();
-                let retryable_status = code == 429 || code == 502 || code == 503 || code == 504;
-                let retryable_body = !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
-                if (retryable_status || retryable_body) && attempt < max_attempts {
-                    let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    continue;
+    loop {
+        let (body, keep_alive) =
+            match read_http_request(&mut stream, &mut read_buf, idle_timeout).await? {
+                RelayReadOutcome::Request { body, keep_alive } => (body, keep_alive),
+                RelayReadOutcome::Reject {
+                    status_code,
+                    reason,
+                    detail,
+                } => {
+                    let err_json = build_relay_client_error_json(detail);
+                    write_combined_http_response(
+                        &mut stream,
+                        &mut write_buf,
+                        status_code,
+                        reason,
+                        "close",
+                        err_json.as_bytes(),
+                    )
+                    .await?;
+                    break;
                 }
-                break (code, bytes);
-            }
-            Err(err) => {
-                if attempt < max_attempts {
-                    let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    continue;
+                RelayReadOutcome::Closed => break,
+            };
+
+        let is_broadcast = body_looks_like_send_raw_tx(body.as_ref());
+        let max_attempts: u32 = if is_broadcast { 1 } else { 6 };
+        let mut attempt: u32 = 0;
+
+        let (status_code, resp_bytes) = loop {
+            attempt = attempt.saturating_add(1);
+            let send_res = http
+                .post(upstream.as_str())
+                .header("content-type", "application/json")
+                .body(bytes::Bytes::clone(&body))
+                .send()
+                .await;
+
+            match send_res {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let bytes = resp.bytes().await.unwrap_or_default();
+                    let retryable_status = code == 429 || code == 502 || code == 503 || code == 504;
+                    let retryable_body =
+                        !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
+                    if (retryable_status || retryable_body) && attempt < max_attempts {
+                        let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    break (code, bytes);
                 }
-                let sanitized = format!("{}", err.without_url());
-                let err_json = build_relay_error_json(upstream.as_ref(), &sanitized);
-                break (502u16, bytes::Bytes::from(err_json));
+                Err(err) => {
+                    if attempt < max_attempts {
+                        let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    let sanitized = format!("{}", err.without_url());
+                    let err_json = build_relay_error_json(upstream.as_ref(), &sanitized);
+                    break (502u16, bytes::Bytes::from(err_json));
+                }
             }
+        };
+
+        let reason = match status_code {
+            200 => "OK",
+            400 => "Bad Request",
+            413 => "Payload Too Large",
+            429 => "Too Many Requests",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            _ => "Error",
+        };
+        let conn_header = if keep_alive { "keep-alive" } else { "close" };
+        write_combined_http_response(
+            &mut stream,
+            &mut write_buf,
+            status_code,
+            reason,
+            conn_header,
+            resp_bytes.as_ref(),
+        )
+        .await?;
+        if write_buf.capacity() > MAX_PERSISTENT_BUF_CAPACITY {
+            write_buf = Vec::with_capacity(4096);
         }
-    };
+        if !keep_alive {
+            break;
+        }
+    }
 
-    let reason = match status_code {
-        200 => "OK",
-        429 => "Too Many Requests",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let header = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp_bytes.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(resp_bytes.as_ref()).await?;
-    stream.flush().await?;
     Ok(())
+}
+
+async fn write_combined_http_response(
+    stream: &mut tokio::net::TcpStream,
+    write_buf: &mut Vec<u8>,
+    status_code: u16,
+    reason: &str,
+    conn_header: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    use std::io::Write as _;
+
+    write_buf.clear();
+    let _ = write!(
+        write_buf,
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_header}\r\n\r\n",
+        body.len()
+    );
+    write_buf.extend_from_slice(body);
+    stream.write_all(write_buf).await?;
+    stream.flush().await
 }
 
 fn body_looks_like_send_raw_tx(body: &[u8]) -> bool {
@@ -495,66 +574,174 @@ fn body_looks_like_rate_limit(body: &[u8]) -> bool {
         || lower.contains("-32005")
 }
 
-async fn read_http_request_body(
+enum RelayReadOutcome {
+    Request {
+        body: bytes::Bytes,
+        keep_alive: bool,
+    },
+    Reject {
+        status_code: u16,
+        reason: &'static str,
+        detail: &'static str,
+    },
+    Closed,
+}
+
+async fn read_http_request(
     stream: &mut tokio::net::TcpStream,
-) -> Result<Option<Vec<u8>>, std::io::Error> {
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    read_buf: &mut Vec<u8>,
+    idle_timeout: Duration,
+) -> Result<RelayReadOutcome, std::io::Error> {
     let mut tmp = [0u8; 4096];
     let header_end = loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if let Some(chunk) = tmp.get(..n) {
-            buf.extend_from_slice(chunk);
-        }
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end(read_buf) {
             break pos;
         }
-        if buf.len() > 64 * 1024 {
-            return Ok(None);
+        if read_buf.len() > MAX_RELAY_HEADER_BYTES {
+            return Ok(RelayReadOutcome::Reject {
+                status_code: 431,
+                reason: "Request Header Fields Too Large",
+                detail: "request headers exceed 64 KiB limit",
+            });
+        }
+        let Ok(read_res) = tokio::time::timeout(idle_timeout, stream.read(&mut tmp)).await else {
+            return Ok(RelayReadOutcome::Closed);
+        };
+        let n = read_res?;
+        if n == 0 {
+            return Ok(RelayReadOutcome::Closed);
+        }
+        if let Some(chunk) = tmp.get(..n) {
+            read_buf.extend_from_slice(chunk);
         }
     };
 
-    let header_bytes = buf.get(..header_end).unwrap_or(&[]);
-    let header_str = String::from_utf8_lossy(header_bytes);
-    let content_length = parse_content_length(&header_str);
-    if content_length > MAX_RELAY_BODY_BYTES {
-        return Ok(None);
-    }
+    let parsed_headers = {
+        let header_bytes = read_buf.get(..header_end).unwrap_or(&[]);
+        let header_str = String::from_utf8_lossy(header_bytes);
+        parse_relay_request_headers(&header_str)
+    };
+    let (content_length, keep_alive) = match parsed_headers {
+        Ok(vals) => vals,
+        Err((status_code, reason, detail)) => {
+            return Ok(RelayReadOutcome::Reject {
+                status_code,
+                reason,
+                detail,
+            });
+        }
+    };
 
     let body_start = header_end.saturating_add(4);
     let target_len = body_start.saturating_add(content_length);
-    while buf.len() < target_len {
-        let n = stream.read(&mut tmp).await?;
+    while read_buf.len() < target_len {
+        let Ok(read_res) = tokio::time::timeout(idle_timeout, stream.read(&mut tmp)).await else {
+            return Ok(RelayReadOutcome::Closed);
+        };
+        let n = read_res?;
         if n == 0 {
-            break;
+            // Premature EOF mid-body: never forward truncated JSON-RPC payload upstream.
+            return Ok(RelayReadOutcome::Closed);
         }
         if let Some(chunk) = tmp.get(..n) {
-            buf.extend_from_slice(chunk);
+            read_buf.extend_from_slice(chunk);
         }
     }
 
-    let body_slice = buf
-        .get(body_start..target_len.min(buf.len()))
-        .unwrap_or(&[]);
-    Ok(Some(Vec::from(body_slice)))
+    let body = bytes::Bytes::copy_from_slice(read_buf.get(body_start..target_len).unwrap_or(&[]));
+    if read_buf.len() == target_len {
+        read_buf.clear();
+        if read_buf.capacity() > MAX_PERSISTENT_BUF_CAPACITY {
+            *read_buf = Vec::with_capacity(4096);
+        }
+    } else {
+        let _ = read_buf.drain(..target_len);
+    }
+
+    Ok(RelayReadOutcome::Request { body, keep_alive })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_content_length(headers: &str) -> usize {
-    for line in headers.lines() {
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-            && let Ok(parsed) = val.trim().parse::<usize>()
-        {
-            return parsed;
+fn parse_relay_request_headers(
+    headers: &str,
+) -> Result<(usize, bool), (u16, &'static str, &'static str)> {
+    let mut lines = headers.lines();
+    let request_line = lines.next().unwrap_or("");
+    let is_http_1_0 = request_line.trim_end().ends_with("HTTP/1.0");
+    let mut content_length: Option<usize> = None;
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| (400u16, "Bad Request", "invalid Content-Length header"))?;
+            if parsed > MAX_RELAY_BODY_BYTES {
+                return Err((
+                    413u16,
+                    "Payload Too Large",
+                    "request body exceeds 4 MiB limit",
+                ));
+            }
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err((400u16, "Bad Request", "conflicting Content-Length headers"));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !val.eq_ignore_ascii_case("identity") {
+                return Err((
+                    400u16,
+                    "Bad Request",
+                    "Transfer-Encoding is not supported by loopback RPC relay",
+                ));
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            for token in val.split(',') {
+                let tok = token.trim();
+                if tok.eq_ignore_ascii_case("close") {
+                    saw_close = true;
+                } else if tok.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
+            }
         }
     }
-    0
+
+    let keep_alive = if saw_close {
+        false
+    } else if is_http_1_0 {
+        saw_keep_alive
+    } else {
+        true
+    };
+    Ok((content_length.unwrap_or(0), keep_alive))
+}
+
+fn build_relay_client_error_json(detail: &str) -> String {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+            "code": -32600,
+            "message": detail
+        }
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|_| {
+        String::from(
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid loopback relay request\"}}",
+        )
+    })
 }
 
 fn redact_rpc_origin(url: &Url) -> String {
@@ -647,6 +834,333 @@ mod tests {
                 "unexpected Mainnet eRPC URL with /main: {with_main}"
             ));
         }
+        Ok(())
+    }
+
+    async fn spawn_simple_upstream(
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<(url::Url, tokio::sync::oneshot::Sender<()>), String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind upstream: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("upstream local_addr: {e}"))?
+            .port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        let _ = stream.set_nodelay(true);
+                        let hits_conn = std::sync::Arc::clone(&hits);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(4096);
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                let header_end = loop {
+                                    if let Some(pos) = super::find_header_end(&buf) {
+                                        break pos;
+                                    }
+                                    match stream.read(&mut tmp).await {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(n) => {
+                                            if let Some(s) = tmp.get(..n) {
+                                                buf.extend_from_slice(s);
+                                            }
+                                        }
+                                    }
+                                };
+                                let hdr_str = String::from_utf8_lossy(buf.get(..header_end).unwrap_or(&[]));
+                                let (cl, keep) = super::parse_relay_request_headers(&hdr_str)
+                                    .unwrap_or((0, false));
+                                let total = header_end.saturating_add(4).saturating_add(cl);
+                                while buf.len() < total {
+                                    match stream.read(&mut tmp).await {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(n) => {
+                                            if let Some(s) = tmp.get(..n) {
+                                                buf.extend_from_slice(s);
+                                            }
+                                        }
+                                    }
+                                }
+                                if buf.len() == total {
+                                    buf.clear();
+                                } else {
+                                    let _ = buf.drain(..total);
+                                }
+                                let seq = hits_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let resp_body = format!(
+                                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x{:x}\"}}",
+                                    seq.saturating_add(1)
+                                );
+                                let conn = if keep { "keep-alive" } else { "close" };
+                                let wire = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{resp_body}",
+                                    resp_body.len()
+                                );
+                                if stream.write_all(wire.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                if !keep {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("parse upstream url: {e}"))?;
+        Ok((url, tx))
+    }
+
+    async fn spawn_instrumented_relay(
+        upstream: url::Url,
+        idle_timeout: std::time::Duration,
+        relay_accepts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<(u16, tokio::sync::oneshot::Sender<()>), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind instrumented relay: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("relay local_addr: {e}"))?
+            .port();
+        let http = std::sync::Arc::new(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .tcp_nodelay(true)
+                .build()
+                .map_err(|e| format!("build client: {e}"))?,
+        );
+        let upstream_arc = std::sync::Arc::new(upstream);
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        let _ = relay_accepts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let http_c = std::sync::Arc::clone(&http);
+                        let up_c = std::sync::Arc::clone(&upstream_arc);
+                        tokio::spawn(async move {
+                            let _ = super::handle_relay_connection_with_timeout(
+                                stream,
+                                http_c,
+                                up_c,
+                                idle_timeout,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+        Ok((port, tx))
+    }
+
+    #[tokio::test]
+    async fn loopback_relay_reuses_keep_alive_connection_without_nagle_stall() -> Result<(), String>
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let (upstream_url, stop_up) = spawn_simple_upstream(Arc::clone(&upstream_hits)).await?;
+        let relay_accepts = Arc::new(AtomicUsize::new(0));
+        let (relay_port, stop_relay) = spawn_instrumented_relay(
+            upstream_url,
+            Duration::from_secs(10),
+            Arc::clone(&relay_accepts),
+        )
+        .await?;
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .tcp_nodelay(true)
+            .build()
+            .map_err(|e| format!("build test client: {e}"))?;
+        let relay_url = format!("http://127.0.0.1:{relay_port}/main/evm/1");
+        let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}";
+
+        let mut max_rpc = Duration::ZERO;
+        for _ in 0..25usize {
+            let t0 = Instant::now();
+            let resp = client
+                .post(&relay_url)
+                .header("content-type", "application/json")
+                .body(payload)
+                .send()
+                .await
+                .map_err(|e| format!("send keep-alive rpc: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("unexpected relay status: {}", resp.status()));
+            }
+            let _body = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("read keep-alive body: {e}"))?;
+            let elapsed = t0.elapsed();
+            if elapsed > max_rpc {
+                max_rpc = elapsed;
+            }
+        }
+
+        let _ = stop_relay.send(());
+        let _ = stop_up.send(());
+
+        let accepts = relay_accepts.load(Ordering::Relaxed);
+        if accepts != 1 {
+            return Err(format!(
+                "expected HTTP/1.1 keep-alive to reuse 1 TCP socket across 25 RPCs, got {accepts} accepts"
+            ));
+        }
+        if upstream_hits.load(Ordering::Relaxed) != 25 {
+            return Err(format!(
+                "expected 25 upstream hits, got {}",
+                upstream_hits.load(Ordering::Relaxed)
+            ));
+        }
+        if max_rpc >= Duration::from_millis(35) {
+            return Err(format!(
+                "detected potential 40ms Nagle/Delayed-ACK stall on loopback relay: max_rpc={max_rpc:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Connection: close, 413 body limit, premature mid-body EOF rejection, and clean idle timeout"
+    )]
+    async fn loopback_relay_honors_connection_close_eof_body_limit_and_idle_timeout()
+    -> Result<(), String> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let (upstream_url, stop_up) = spawn_simple_upstream(Arc::clone(&upstream_hits)).await?;
+        let relay_accepts = Arc::new(AtomicUsize::new(0));
+        let (relay_port, stop_relay) = spawn_instrumented_relay(
+            upstream_url,
+            Duration::from_millis(80),
+            Arc::clone(&relay_accepts),
+        )
+        .await?;
+        let addr = format!("127.0.0.1:{relay_port}");
+
+        // 1. Explicit `Connection: close` closes the socket cleanly right after 1 response.
+        {
+            let mut sock = tokio::net::TcpStream::connect(&addr)
+                .await
+                .map_err(|e| format!("connect close test: {e}"))?;
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#;
+            let req = format!(
+                "POST /main/evm/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("write close req: {e}"))?;
+            let mut resp_bytes = Vec::new();
+            let _ = sock
+                .read_to_end(&mut resp_bytes)
+                .await
+                .map_err(|e| format!("read close resp: {e}"))?;
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            if !resp_text.contains("HTTP/1.1 200 OK") || !resp_text.contains("Connection: close") {
+                return Err(format!(
+                    "expected 200 OK with Connection: close, got: {resp_text}"
+                ));
+            }
+        }
+
+        // 2. Oversized Content-Length (> 4 MiB) is rejected with 413 without hitting upstream.
+        let hits_before_reject = upstream_hits.load(Ordering::Relaxed);
+        {
+            let mut sock = tokio::net::TcpStream::connect(&addr)
+                .await
+                .map_err(|e| format!("connect oversized test: {e}"))?;
+            let huge_len = super::MAX_RELAY_BODY_BYTES.saturating_add(1);
+            let req = format!(
+                "POST /main/evm/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {huge_len}\r\n\r\n"
+            );
+            sock.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("write oversized req: {e}"))?;
+            let mut resp_bytes = Vec::new();
+            let _ = sock
+                .read_to_end(&mut resp_bytes)
+                .await
+                .map_err(|e| format!("read oversized resp: {e}"))?;
+            let resp_text = String::from_utf8_lossy(&resp_bytes);
+            if !resp_text.contains("HTTP/1.1 413 Payload Too Large") {
+                return Err(format!("expected 413 Payload Too Large, got: {resp_text}"));
+            }
+        }
+        if upstream_hits.load(Ordering::Relaxed) != hits_before_reject {
+            return Err(String::from(
+                "oversized request must never be forwarded upstream",
+            ));
+        }
+
+        // 3. Premature EOF mid-body closes without forwarding truncated JSON upstream.
+        {
+            let mut sock = tokio::net::TcpStream::connect(&addr)
+                .await
+                .map_err(|e| format!("connect truncated test: {e}"))?;
+            let req = "POST /main/evm/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{\"partial\":";
+            sock.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("write truncated req: {e}"))?;
+            sock.shutdown()
+                .await
+                .map_err(|e| format!("shutdown truncated sock: {e}"))?;
+            let mut drain = Vec::new();
+            let _ = sock.read_to_end(&mut drain).await;
+        }
+        if upstream_hits.load(Ordering::Relaxed) != hits_before_reject {
+            return Err(String::from(
+                "premature EOF mid-body must never forward truncated payload upstream",
+            ));
+        }
+
+        // 4. Clean idle timeout closes an open keep-alive socket without hanging.
+        {
+            let mut sock = tokio::net::TcpStream::connect(&addr)
+                .await
+                .map_err(|e| format!("connect idle test: {e}"))?;
+            let mut buf = [0u8; 16];
+            let read_res = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                .await
+                .map_err(|_| String::from("idle keep-alive connection did not close on timeout"))?
+                .map_err(|e| format!("idle read error: {e}"))?;
+            if read_res != 0 {
+                return Err(format!(
+                    "expected clean EOF (0 bytes) on idle timeout, got {read_res}"
+                ));
+            }
+        }
+
+        let _ = stop_relay.send(());
+        let _ = stop_up.send(());
         Ok(())
     }
 }

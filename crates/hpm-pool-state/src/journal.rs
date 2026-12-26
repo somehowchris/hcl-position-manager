@@ -414,6 +414,66 @@ impl RedbJournal {
         Ok(())
     }
 
+    /// Atomically appends a contiguous batch of `(header, delta, aux_bytes)` blocks inside a
+    /// single durable `redb` write transaction, amortizing `fdatasync` overhead across
+    /// multi-block catch-up windows while enforcing identical height and parent-hash linkage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::JournalIntegrity`], [`PoolStateError::ParentHashMismatch`],
+    /// [`PoolStateError::CapacityExceeded`], [`PoolStateError::Archive`], or
+    /// [`PoolStateError::Journal`] on any validation, continuity, serialization, or commit failure.
+    pub fn append_block_deltas_batch_with_aux(
+        &self,
+        chain: Chain,
+        entries: &[(BlockHeaderRecord, &ReversibleBlockDelta, &[u8])],
+    ) -> Result<(), PoolStateError> {
+        let Some(&(first_header, _, _)) = entries.first() else {
+            return Ok(());
+        };
+        let encoded = encode_validated_batch(entries)?;
+        let cid = chain.chain_id().0;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        {
+            let mut blocks = write_txn
+                .open_table(BLOCKS_TABLE)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            verify_batch_tip_linkage(&blocks, cid, first_header)?;
+
+            let mut deltas = write_txn
+                .open_table(DELTAS_TABLE)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let mut ts_idx = write_txn
+                .open_table(TS_TO_BLOCK_TABLE)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let mut aux_table = write_txn
+                .open_table(AUX_DELTAS_TABLE)
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+
+            for row in &encoded {
+                blocks
+                    .insert((cid, row.header.block_number), row.header_bytes.as_slice())
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                deltas
+                    .insert((cid, row.header.block_number), row.delta_bytes.as_slice())
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                ts_idx
+                    .insert((cid, row.header.timestamp), row.header.block_number)
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                aux_table
+                    .insert((cid, row.header.block_number), row.aux_bytes)
+                    .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Ok(())
+    }
+
     /// Reads the atomically committed auxiliary delta bytes for `(chain, block_number)`, if any.
     ///
     /// # Errors
@@ -964,6 +1024,82 @@ fn clear_chain_u64_table(
         let _ = table
             .remove(k)
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+struct EncodedBatchRow<'a> {
+    header: BlockHeaderRecord,
+    header_bytes: AlignedVec,
+    delta_bytes: AlignedVec,
+    aux_bytes: &'a [u8],
+}
+
+fn encode_validated_batch<'a>(
+    entries: &[(BlockHeaderRecord, &ReversibleBlockDelta, &'a [u8])],
+) -> Result<Vec<EncodedBatchRow<'a>>, PoolStateError> {
+    let mut encoded = Vec::with_capacity(entries.len());
+    let mut prev_header: Option<BlockHeaderRecord> = None;
+    for &(header, delta, aux_bytes) in entries {
+        validate_header_delta_tuple(header.block_number, &header, delta)?;
+        if let Some(prev) = prev_header {
+            let expected_next = prev
+                .block_number
+                .checked_add(1)
+                .ok_or(PoolStateError::CapacityExceeded)?;
+            if header.block_number != expected_next || header.parent_hash != prev.block_hash {
+                return Err(PoolStateError::ParentHashMismatch {
+                    block_number: header.block_number,
+                    expected_parent: prev.block_hash,
+                    observed_parent: header.parent_hash,
+                });
+            }
+        }
+        let header_bytes = rkyv::to_bytes::<RkyvError>(&header)
+            .map_err(|e| PoolStateError::Archive(e.to_string()))?;
+        let delta_bytes = rkyv::to_bytes::<RkyvError>(delta)
+            .map_err(|e| PoolStateError::Archive(e.to_string()))?;
+        encoded.push(EncodedBatchRow {
+            header,
+            header_bytes,
+            delta_bytes,
+            aux_bytes,
+        });
+        prev_header = Some(header);
+    }
+    Ok(encoded)
+}
+
+fn verify_batch_tip_linkage(
+    blocks: &redb::Table<'_, (u64, u64), &[u8]>,
+    cid: u64,
+    first_header: BlockHeaderRecord,
+) -> Result<(), PoolStateError> {
+    let mut range = blocks
+        .range((cid, 0u64)..=(cid, u64::MAX))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    let Some(last_res) = range.next_back() else {
+        return Ok(());
+    };
+    let (k, v) = last_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    let tip = decode_header(v.value())?;
+    if tip.block_number != k.value().1 {
+        return Err(PoolStateError::JournalIntegrity(format!(
+            "journal tip key {} disagrees with header block_number {}",
+            k.value().1,
+            tip.block_number
+        )));
+    }
+    let expected_next = tip
+        .block_number
+        .checked_add(1)
+        .ok_or(PoolStateError::CapacityExceeded)?;
+    if first_header.block_number != expected_next || first_header.parent_hash != tip.block_hash {
+        return Err(PoolStateError::ParentHashMismatch {
+            block_number: first_header.block_number,
+            expected_parent: tip.block_hash,
+            observed_parent: first_header.parent_hash,
+        });
     }
     Ok(())
 }
