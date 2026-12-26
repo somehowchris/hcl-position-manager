@@ -6,6 +6,8 @@
 //!   SDKs anywhere, and canonical crate DAG invariants (`hpm-kernel -> ∅`, `hpm-routing` RPC-free).
 //! - `verify-contracts`: verifies TOML/JSON manifest parity, EIP-55 addresses, and
 //!   ABI SHA-256 hashes + `JsonAbi` parsing on disk.
+//! - `verify-models`: verifies `models/manifest.toml` schema invariants, SHA-256 digests of every
+//!   pinned ONNX model/golden-vector/calibration fixture, and 100% disk parity under `models/`.
 //! - `verify-protocols`: verifies 100% disk/manifest parity, SHA-256 pins, acyclic dependency DAG,
 //!   and zero-error `hpm-hcl` compilation of every declarative `.hcl` module under `protocols/`.
 //! - `alloc-budget`: AST (`syn`) telemetry gate (`BL-112` / `ADR-024`) counting non-test
@@ -31,18 +33,28 @@
 //!   workflow runs tested Rust instead of `sed` and `awk` (design §5.9).
 
 mod alloc_budget;
+#[cfg(feature = "full")]
 mod base_rev;
+#[cfg(feature = "full")]
 mod base_watch;
+#[cfg(feature = "full")]
 mod docs;
+#[cfg(feature = "full")]
 mod emit_ui_fixtures;
+#[cfg(feature = "full")]
 mod heldout;
+#[cfg(feature = "full")]
 mod html_text;
 mod no_dyn;
+#[cfg(feature = "full")]
 mod pin_protocols;
 #[cfg(test)]
 mod scratch;
 mod signer_isolation;
+#[cfg(feature = "full")]
 mod verify_contracts;
+mod verify_models;
+#[cfg(feature = "full")]
 mod verify_protocols;
 
 use std::env;
@@ -71,8 +83,11 @@ fn reject_extra_args(cmd: &str, rest: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
+        #[cfg(not(feature = "full"))]
+        eprintln!("usage: cargo policy <no-dyn|check-signer-isolation|verify-models|alloc-budget>");
+        #[cfg(feature = "full")]
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-models|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
         );
         return ExitCode::FAILURE;
     };
@@ -90,46 +105,64 @@ fn main() -> ExitCode {
             .map(|summary| {
                 println!("{summary}");
             }),
+        #[cfg(feature = "full")]
         "check-heldout" => reject_extra_args("check-heldout", &rest)
             .and_then(|()| heldout::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
+        #[cfg(feature = "full")]
         "check-base-rev" => reject_extra_args("check-base-rev", &rest)
             .and_then(|()| base_rev::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
+        #[cfg(feature = "full")]
         "base-watch" => base_watch::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
+        #[cfg(feature = "full")]
         "verify-contracts" => reject_extra_args("verify-contracts", &rest)
             .and_then(|()| verify_contracts::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
+        "verify-models" => reject_extra_args("verify-models", &rest)
+            .and_then(|()| verify_models::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
+        #[cfg(feature = "full")]
         "verify-protocols" => reject_extra_args("verify-protocols", &rest)
             .and_then(|()| verify_protocols::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
+        #[cfg(feature = "full")]
         "protocols" => pin_protocols::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
         "alloc-budget" => alloc_budget::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
+        #[cfg(feature = "full")]
         "emit-ui-fixtures" => reject_extra_args("emit-ui-fixtures", &rest)
             .and_then(|()| emit_ui_fixtures::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
+        #[cfg(feature = "full")]
         "docs" => docs::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
         other => {
+            #[cfg(not(feature = "full"))]
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, check-base-rev, base-watch, verify-contracts, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
+                "unsupported policy command '{other}'. Run `cargo xtask {other}` for the full command set."
+            );
+            #[cfg(feature = "full")]
+            eprintln!(
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, check-base-rev, base-watch, verify-contracts, verify-models, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
             );
             return ExitCode::FAILURE;
         }

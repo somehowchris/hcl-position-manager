@@ -321,7 +321,16 @@ fn format_node_token_hint(node: &FlowNode) -> String {
         let _ = write!(hint, " [in: {}]", first_in.display);
     }
     if let Some(first_out) = node.token_out.first() {
-        let _ = write!(hint, " [out: {}]", first_out.display);
+        let is_duplicate_min = node
+            .min_amount_out
+            .as_ref()
+            .is_some_and(|min_out| first_out == min_out || first_out.display == min_out.display);
+        if !is_duplicate_min {
+            let _ = write!(hint, " [out: {}]", first_out.display);
+        }
+    }
+    if let Some(min_out) = &node.min_amount_out {
+        let _ = write!(hint, " [{}]", min_out.display);
     }
     hint
 }
@@ -377,14 +386,151 @@ pub fn short_hex(hex_str: &str) -> String {
     if hex_str.len() <= 16 {
         return String::from(hex_str);
     }
-    let prefix: String = hex_str.chars().take(10).collect();
-    let suffix: String = hex_str
-        .chars()
+    if hex_str.is_ascii() {
+        let prefix = hex_str.get(..10).unwrap_or("");
+        let suffix = hex_str.get(hex_str.len().saturating_sub(6)..).unwrap_or("");
+        let mut out = String::with_capacity(19);
+        out.push_str(prefix);
+        out.push('…');
+        out.push_str(suffix);
+        return out;
+    }
+    let prefix_end = hex_str
+        .char_indices()
+        .nth(10)
+        .map_or(hex_str.len(), |(idx, _)| idx);
+    let suffix_start = hex_str
+        .char_indices()
         .rev()
-        .take(6)
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("{prefix}…{suffix}")
+        .nth(5)
+        .map_or(0, |(idx, _)| idx);
+    let prefix = hex_str.get(..prefix_end).unwrap_or("");
+    let suffix = hex_str.get(suffix_start..).unwrap_or("");
+    let mut out = String::with_capacity(
+        prefix
+            .len()
+            .saturating_add('…'.len_utf8())
+            .saturating_add(suffix.len()),
+    );
+    out.push_str(prefix);
+    out.push('…');
+    out.push_str(suffix);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpm_domain::{AssetId, Chain, GraphIdx, Stage, TokenAmountDto};
+
+    fn sample_swap_node(
+        token_out: Vec<TokenAmountDto>,
+        min_amount_out: Option<TokenAmountDto>,
+    ) -> FlowNode {
+        let eth = AssetId::native(Chain::EthereumMainnet);
+        FlowNode {
+            idx: GraphIdx(0),
+            label: String::from("swap.test"),
+            kind: FlowNodeKind::ConvexSwap,
+            chain: Chain::EthereumMainnet,
+            position_id: None,
+            pool_id: None,
+            wave: 0,
+            bundle_id: Some(0),
+            stage: Stage::Transaction,
+            state: NodeStateDto::Ready,
+            token_in: vec![TokenAmountDto {
+                asset: eth,
+                amount_raw: String::from("1000"),
+                display: String::from("in 1000"),
+            }],
+            token_out,
+            min_amount_out,
+            source_span: None,
+        }
+    }
+
+    #[test]
+    fn token_hint_formats_floor_only_and_estimate_plus_floor_without_duplication() {
+        let eth = AssetId::native(Chain::EthereumMainnet);
+        let floor = TokenAmountDto {
+            asset: eth,
+            amount_raw: String::from("2900"),
+            display: String::from("min_out 2900"),
+        };
+
+        // 1. Floor-only (e.g. Example 14 / route_fill): renders ONLY `[min_out ...]`, never `[out: ...]`.
+        let floor_only = sample_swap_node(Vec::new(), Some(floor.clone()));
+        assert_eq!(
+            format_node_token_hint(&floor_only),
+            " [in: in 1000] [min_out 2900]"
+        );
+
+        // 2. Distinct estimate + floor: renders BOTH `[out: ...]` and `[min_out ...]`.
+        let estimate_plus_floor = sample_swap_node(
+            vec![TokenAmountDto {
+                asset: eth,
+                amount_raw: String::from("3000"),
+                display: String::from("out 3000"),
+            }],
+            Some(floor.clone()),
+        );
+        assert_eq!(
+            format_node_token_hint(&estimate_plus_floor),
+            " [in: in 1000] [out: out 3000] [min_out 2900]"
+        );
+
+        // 3. Defensive dedup: identical `token_out` and `min_amount_out` MUST NOT duplicate.
+        let duplicate = sample_swap_node(vec![floor.clone()], Some(floor));
+        assert_eq!(
+            format_node_token_hint(&duplicate),
+            " [in: in 1000] [min_out 2900]"
+        );
+    }
+
+    fn reference_short_hex(hex_str: &str) -> String {
+        if hex_str.len() <= 16 {
+            return String::from(hex_str);
+        }
+        let prefix: String = hex_str.chars().take(10).collect();
+        let suffix: String = hex_str
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{prefix}…{suffix}")
+    }
+
+    #[test]
+    fn short_hex_matches_reference_for_ascii_and_multibyte_utf8() {
+        let accented = char::from_u32(0x00E9).unwrap_or('e');
+        let cjk = char::from_u32(0x4E2D).unwrap_or('c');
+        let emoji = char::from_u32(0x1F680).unwrap_or('r');
+
+        let utf8_short_chars = std::iter::repeat_n(emoji, 5).collect::<String>();
+        let utf8_ten_chars = std::iter::repeat_n(accented, 10).collect::<String>();
+        let utf8_long = format!("0x{accented}{cjk}34567890abcdef{emoji}{accented}{cjk}123456");
+
+        let cases = [
+            "",
+            "0x1234",
+            "0x1234567890abcd",
+            "0x1234567890abcde",
+            "0x4220675e03a583ad014db5250be3cd005ffb583ee188d2664d75a149f8e6c76b",
+            utf8_short_chars.as_str(),
+            utf8_ten_chars.as_str(),
+            utf8_long.as_str(),
+        ];
+
+        for input in cases {
+            assert_eq!(
+                short_hex(input),
+                reference_short_hex(input),
+                "short_hex parity mismatch on `{input}`"
+            );
+        }
+    }
 }

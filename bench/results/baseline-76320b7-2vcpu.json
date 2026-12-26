@@ -1,0 +1,754 @@
+{
+  "schema_version": "1.0.0",
+  "recorded_at": "20261216T083544Z",
+  "environment": {
+    "envelope_mode": "host-taskset-2vcpu",
+    "vcpu_limit": 2,
+    "cpuset_requested": "14,15",
+    "cpuset_effective": "0-31",
+    "cpu_quota": "unknown",
+    "memory_limit": "unknown",
+    "cpu_throttling": {
+      "nr_periods": 0,
+      "nr_throttled": 0,
+      "throttled_usec": 0
+    },
+    "host_arch": "x86_64",
+    "cpu_model": "AMD Ryzen 9 7950X3D 16-Core Processor",
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "git_commit": "76320b745b348aabb4026758523965d8a0a12b4a",
+    "image_digest": null,
+    "lockfile_sha256": "792b21105fb7763cf99f5ea32f09c6d613256953157ac76b856fde9413b338b9"
+  },
+  "benchmarks": [
+    {
+      "id": "hpm_accounting/claim_graph_dual_valuation_500_positions",
+      "median_ns": 1173954.3108875128,
+      "mean_ns": 1219415.0053236887,
+      "mean_ci_low_ns": 1184713.9908263593,
+      "mean_ci_high_ns": 1256501.753395584,
+      "std_dev_ns": 184266.69203008598,
+      "throughput": null
+    },
+    {
+      "id": "hpm_accounting/export_historical_csv_only_365d",
+      "median_ns": 61876.43263616558,
+      "mean_ns": 68410.85710740465,
+      "mean_ci_low_ns": 65812.55431415042,
+      "mean_ci_high_ns": 71169.40116974225,
+      "std_dev_ns": 13714.494669700254,
+      "throughput": null
+    },
+    {
+      "id": "hpm_accounting/fifo_lot_ledger_365_acquisitions_and_disposals",
+      "median_ns": 164641.4425925926,
+      "mean_ns": 167204.19587589588,
+      "mean_ci_low_ns": 165855.91733191756,
+      "mean_ci_high_ns": 168763.2242190077,
+      "std_dev_ns": 7482.961470343356,
+      "throughput": null
+    },
+    {
+      "id": "hpm_accounting/historical_365d_twr_mwr_csv_export",
+      "median_ns": 242041.22607906797,
+      "mean_ns": 246505.5353686968,
+      "mean_ci_low_ns": 243970.7500416066,
+      "mean_ci_high_ns": 249295.48256818726,
+      "std_dev_ns": 13618.655516113227,
+      "throughput": null
+    },
+    {
+      "id": "hpm_accounting/nuanced_multi_pos_fifo_and_specific_id_365",
+      "median_ns": 208086.09374555538,
+      "mean_ns": 242877.17137656224,
+      "mean_ci_low_ns": 233068.59810012882,
+      "mean_ci_high_ns": 253177.45414513993,
+      "std_dev_ns": 51675.72353161346,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_indexer/base_denim_25k_pool_200ms_engine_commit_group_commit_wal",
+      "median_ns": 111697.70369318181,
+      "mean_ns": 136878.3843604093,
+      "mean_ci_low_ns": 112839.53147814864,
+      "mean_ci_high_ns": 165368.11628529694,
+      "std_dev_ns": 62019.0450392447,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_indexer/base_denim_25k_pool_200ms_engine_commit_with_redb_wal",
+      "median_ns": 156571.08214654285,
+      "mean_ns": 155752.08582440024,
+      "mean_ci_low_ns": 150342.63038923003,
+      "mean_ci_high_ns": 160997.70666889008,
+      "std_dev_ns": 12467.98840500028,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_indexer/base_denim_25k_pool_extract_and_materialize_64_touched",
+      "median_ns": 5217.62778406946,
+      "mean_ns": 5349.968071332651,
+      "mean_ci_low_ns": 5024.994824561138,
+      "mean_ci_high_ns": 5719.81513251709,
+      "std_dev_ns": 814.865468212653,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_indexer/ch3_dos_block_48_silent_writes_capped_32_w9251",
+      "median_ns": 98636.00567765567,
+      "mean_ns": 105198.7015742396,
+      "mean_ci_low_ns": 99093.00324999071,
+      "mean_ci_high_ns": 111851.35219952273,
+      "std_dev_ns": 15062.829827132355,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_sentinel_critical_path/critical_path_base_denim_e2e",
+      "median_ns": 8876.304083304083,
+      "mean_ns": 9004.611439325556,
+      "mean_ci_low_ns": 8877.779803523583,
+      "mean_ci_high_ns": 9160.546636808564,
+      "std_dev_ns": 402.3630368093214,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_sentinel_critical_path/critical_path_base_denim_warm_session_e2e",
+      "median_ns": 5415.695110501228,
+      "mean_ns": 5648.056220397194,
+      "mean_ci_low_ns": 5489.80865116122,
+      "mean_ci_high_ns": 5835.936456273002,
+      "std_dev_ns": 493.5721041292292,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_sentinel_critical_path/critical_path_l1_mainnet_e2e",
+      "median_ns": 10570.651703894615,
+      "mean_ns": 10525.57416614109,
+      "mean_ci_low_ns": 10049.508047181422,
+      "mean_ci_high_ns": 11006.883958884926,
+      "std_dev_ns": 1351.5487422058113,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_sentinel_stage1_bloom/stage1_bloom_prefilter_direct_hit",
+      "median_ns": 19.221166578496216,
+      "mean_ns": 19.331382697461326,
+      "mean_ci_low_ns": 19.259764935741003,
+      "mean_ci_high_ns": 19.404838114756487,
+      "std_dev_ns": 0.3712388250173777,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_sentinel_stage1_bloom/stage1_bloom_prefilter_fast_skip",
+      "median_ns": 10.864161603951988,
+      "mean_ns": 10.976146200528538,
+      "mean_ci_low_ns": 10.908478308226284,
+      "mean_ci_high_ns": 11.048381574592137,
+      "std_dev_ns": 0.35983251583303605,
+      "throughput": null
+    },
+    {
+      "id": "hpm_exex_sentinel_stage1_bloom/stage1_bloom_prefilter_wrapper_escalation",
+      "median_ns": 11.525890362965987,
+      "mean_ns": 11.608347647256585,
+      "mean_ci_low_ns": 11.523896530234072,
+      "mean_ci_high_ns": 11.702831725251762,
+      "std_dev_ns": 0.461216653722759,
+      "throughput": null
+    },
+    {
+      "id": "hpm_flow/250_positions/parallel_pre_async_5_passes",
+      "median_ns": 1361576.335861322,
+      "mean_ns": 1582271.3381620445,
+      "mean_ci_low_ns": 1513606.5431333487,
+      "mean_ci_high_ns": 1655567.4070182496,
+      "std_dev_ns": 364624.95298000256,
+      "throughput": null
+    },
+    {
+      "id": "hpm_flow/250_positions/parallel_pre_async_5_passes_pure_plan",
+      "median_ns": 1573450.261904762,
+      "mean_ns": 1571241.411428572,
+      "mean_ci_low_ns": 1523814.525345238,
+      "mean_ci_high_ns": 1624758.4918809528,
+      "std_dev_ns": 258981.1439963366,
+      "throughput": null
+    },
+    {
+      "id": "hpm_flow/250_positions/sequential_source_first_5_passes",
+      "median_ns": 1338933.04,
+      "mean_ns": 1543871.1159999995,
+      "mean_ci_low_ns": 1480109.2900100003,
+      "mean_ci_high_ns": 1610490.6091600007,
+      "std_dev_ns": 334659.2960910167,
+      "throughput": null
+    },
+    {
+      "id": "hpm_flow/250_positions/sequential_source_first_5_passes_pure_plan",
+      "median_ns": 1110669.8169520549,
+      "mean_ns": 1110074.0497009954,
+      "mean_ci_low_ns": 1105512.686450167,
+      "mean_ci_high_ns": 1115201.4597879385,
+      "std_dev_ns": 24838.251950503607,
+      "throughput": null
+    },
+    {
+      "id": "hpm_hcl/100_position_nested_portfolio/compile_typecheck_and_ssa_lower",
+      "median_ns": 2068288.75,
+      "mean_ns": 2106783.7816666663,
+      "mean_ci_low_ns": 2088379.5850729162,
+      "mean_ci_high_ns": 2127568.9691458326,
+      "std_dev_ns": 100391.79258223454,
+      "throughput": null
+    },
+    {
+      "id": "hpm_hcl/100_position_nested_portfolio/parse_to_arena",
+      "median_ns": 1323506.9344444445,
+      "mean_ns": 1345763.976855267,
+      "mean_ci_low_ns": 1334698.5267428095,
+      "mean_ci_high_ns": 1358306.388016373,
+      "std_dev_ns": 60595.87233771407,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/mul_div/u128_wide_ceil",
+      "median_ns": 25.40569319001981,
+      "mean_ns": 25.45933224038392,
+      "mean_ci_low_ns": 25.414935289299194,
+      "mean_ci_high_ns": 25.506539402401152,
+      "std_dev_ns": 0.23521637082517968,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/mul_div/u256_full_4limb_div",
+      "median_ns": 66.21528315719875,
+      "mean_ns": 66.71977670506492,
+      "mean_ci_low_ns": 66.45971140760001,
+      "mean_ci_high_ns": 67.00976604409995,
+      "std_dev_ns": 1.4186026668026324,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/mul_div/u256_single_limb_bps",
+      "median_ns": 14.204448970519834,
+      "mean_ns": 14.341853499517836,
+      "mean_ci_low_ns": 14.279373723878182,
+      "mean_ci_high_ns": 14.411976182689672,
+      "std_dev_ns": 0.3395563391811525,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/mul_div/u64_ceil",
+      "median_ns": 2.3966361904919617,
+      "mean_ns": 2.4201581457538675,
+      "mean_ci_low_ns": 2.402202890488213,
+      "mean_ci_high_ns": 2.444199256838725,
+      "std_dev_ns": 0.10956809362060609,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/check_exact_allocation_20",
+      "median_ns": 10.004646442862885,
+      "mean_ns": 10.100776340419392,
+      "mean_ci_low_ns": 10.046829896483843,
+      "mean_ci_high_ns": 10.161744567297607,
+      "std_dev_ns": 0.2958334977710339,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/compound_threshold_met_wide",
+      "median_ns": 6.895491002836958,
+      "mean_ns": 6.968212226739321,
+      "mean_ci_low_ns": 6.696713801745847,
+      "mean_ci_high_ns": 7.261078070907522,
+      "std_dev_ns": 1.4486315380203392,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/deviation_exceeds",
+      "median_ns": 7.714451771908429,
+      "mean_ns": 7.756342543483823,
+      "mean_ci_low_ns": 7.733433774197893,
+      "mean_ci_high_ns": 7.782090924641159,
+      "std_dev_ns": 0.12479553760132943,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/evaluate_gate_freshness",
+      "median_ns": 1.2493305858562715,
+      "mean_ns": 1.2656794940945648,
+      "mean_ci_low_ns": 1.2562118141063507,
+      "mean_ci_high_ns": 1.276704383065079,
+      "std_dev_ns": 0.052950725707180304,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/evaluate_time_gate",
+      "median_ns": 1.0404072112077565,
+      "mean_ns": 1.0483795252188666,
+      "mean_ci_low_ns": 1.039434798140671,
+      "mean_ci_high_ns": 1.0585034562533937,
+      "std_dev_ns": 0.04890985612353788,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/fee_drag_within_bps",
+      "median_ns": 2.099641889757301,
+      "mean_ns": 2.1133564558337947,
+      "mean_ci_low_ns": 2.1020680679716697,
+      "mean_ci_high_ns": 2.127065055803039,
+      "std_dev_ns": 0.06458520290737654,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/min_economic_amount",
+      "median_ns": 7.296725225298423,
+      "mean_ns": 7.409727046738257,
+      "mean_ci_low_ns": 7.35184910482806,
+      "mean_ci_high_ns": 7.476211625312676,
+      "std_dev_ns": 0.3209794187349578,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/share_within_tolerance",
+      "median_ns": 3.7950469257546673,
+      "mean_ns": 3.824174072879012,
+      "mean_ci_low_ns": 3.80423341393053,
+      "mean_ci_high_ns": 3.8464410724345064,
+      "std_dev_ns": 0.10817902323423122,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/split_exact_u128_20",
+      "median_ns": 122.21682691452064,
+      "mean_ns": 125.40499821173351,
+      "mean_ci_low_ns": 123.87811602989804,
+      "mean_ci_high_ns": 127.23659711242404,
+      "std_dev_ns": 8.701845686713682,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/policy_math/verify_round_conservation_20",
+      "median_ns": 5.460414829168547,
+      "mean_ns": 5.521074730827497,
+      "mean_ci_low_ns": 5.490506550788281,
+      "mean_ci_high_ns": 5.557381670957414,
+      "std_dev_ns": 0.172097256164953,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/validators/aggregate_tree_nav_512",
+      "median_ns": 158.52920281868492,
+      "mean_ns": 159.48640604189407,
+      "mean_ci_low_ns": 158.73972998815057,
+      "mean_ci_high_ns": 160.39547337581038,
+      "std_dev_ns": 4.265700385478771,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/validators/drain_guard_u128",
+      "median_ns": 2.412020285779416,
+      "mean_ns": 2.4466177381824212,
+      "mean_ci_low_ns": 2.4166962656161526,
+      "mean_ci_high_ns": 2.4849861530601913,
+      "std_dev_ns": 0.1769337994115908,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/validators/verify_flow_rewrite_32",
+      "median_ns": 30.82818228230112,
+      "mean_ns": 30.85944665996747,
+      "mean_ci_low_ns": 30.765065272557987,
+      "mean_ci_high_ns": 30.967076004357985,
+      "std_dev_ns": 0.5166415474455448,
+      "throughput": null
+    },
+    {
+      "id": "hpm_kernel/validators/verify_topo_order_1024",
+      "median_ns": 419.7817394608285,
+      "mean_ns": 424.4579113426739,
+      "mean_ci_low_ns": 421.9319766360574,
+      "mean_ci_high_ns": 427.3261781012839,
+      "std_dev_ns": 13.893247889801888,
+      "throughput": null
+    },
+    {
+      "id": "hpm_lowering/backends/execution_id_byte_identity_verify",
+      "median_ns": 4132.159414877062,
+      "mean_ns": 4148.966664277894,
+      "mean_ci_low_ns": 4138.219456234025,
+      "mean_ci_high_ns": 4161.862049126663,
+      "std_dev_ns": 60.53894052729228,
+      "throughput": null
+    },
+    {
+      "id": "hpm_lowering/backends/makina_caliber_v2_lower_verify_and_seal",
+      "median_ns": 18246.740483991915,
+      "mean_ns": 18499.39395273938,
+      "mean_ci_low_ns": 18370.837097841028,
+      "mean_ci_high_ns": 18648.46593663097,
+      "std_dev_ns": 712.7820341088116,
+      "throughput": null
+    },
+    {
+      "id": "hpm_lowering/backends/multicall3_8_calls_lower_and_seal",
+      "median_ns": 16904.01258904446,
+      "mean_ns": 16953.022090125618,
+      "mean_ci_low_ns": 16922.84527804763,
+      "mean_ci_high_ns": 16984.79661099332,
+      "std_dev_ns": 158.84520230919208,
+      "throughput": null
+    },
+    {
+      "id": "hpm_lowering/backends/weiroll_lower_and_seal",
+      "median_ns": 10753.368579384416,
+      "mean_ns": 10913.69239517467,
+      "mean_ci_low_ns": 10843.779947001069,
+      "mean_ci_high_ns": 10992.958174097048,
+      "std_dev_ns": 384.75286173706115,
+      "throughput": null
+    },
+    {
+      "id": "hpm_pool_state/csr_hub_traverse_10k_pools",
+      "median_ns": 1070.0289452610882,
+      "mean_ns": 1075.0824079896024,
+      "mean_ci_low_ns": 1072.147553013616,
+      "mean_ci_high_ns": 1078.334581899101,
+      "std_dev_ns": 15.85910357249642,
+      "throughput": null
+    },
+    {
+      "id": "hpm_pool_state/from_rkyv_bytes_owned_10k_pools",
+      "median_ns": 125184.07901785715,
+      "mean_ns": 125944.52839222894,
+      "mean_ci_low_ns": 125352.57253364817,
+      "mean_ci_high_ns": 126752.56097150237,
+      "std_dev_ns": 3648.050896109874,
+      "throughput": null
+    },
+    {
+      "id": "hpm_pool_state/rkyv_zero_copy_access_10k_pools",
+      "median_ns": 60465.66903044872,
+      "mean_ns": 60475.68779074804,
+      "mean_ci_low_ns": 60276.65781308523,
+      "mean_ci_high_ns": 60706.66304317101,
+      "std_dev_ns": 1106.5234228594484,
+      "throughput": null
+    },
+    {
+      "id": "hpm_pool_state/rkyv_zero_copy_prevalidated_10k_pools",
+      "median_ns": 13602.908813443073,
+      "mean_ns": 13725.590623389558,
+      "mean_ci_low_ns": 13631.822801836577,
+      "mean_ci_high_ns": 13835.647251045786,
+      "std_dev_ns": 527.3312513016664,
+      "throughput": null
+    },
+    {
+      "id": "hpm_pool_state/roaring_eligible_10k_pools",
+      "median_ns": 1559.2725584039922,
+      "mean_ns": 1601.0685793982866,
+      "mean_ci_low_ns": 1585.4677414313421,
+      "mean_ci_high_ns": 1617.7373707870393,
+      "std_dev_ns": 83.0111670486814,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_10k/e2e_warm_solve_10k_pools_split",
+      "median_ns": 1351955.6112637362,
+      "mean_ns": 1382490.5189738998,
+      "mean_ci_low_ns": 1360265.5310901892,
+      "mean_ci_high_ns": 1407935.0240658014,
+      "std_dev_ns": 122258.01334487325,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_10k/stage1_roaring_and_csr_prune_10k_pools",
+      "median_ns": 404980.18094105204,
+      "mean_ns": 445235.1567367193,
+      "mean_ci_low_ns": 413162.5639167598,
+      "mean_ci_high_ns": 479569.3016908042,
+      "std_dev_ns": 170849.03300168455,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_10k/stage2_clarabel_conic_multi_pool_split",
+      "median_ns": 643601.2857142857,
+      "mean_ns": 703723.579244811,
+      "mean_ci_low_ns": 677248.759888351,
+      "mean_ci_high_ns": 732751.5076583097,
+      "std_dev_ns": 142850.106597996,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_10k/stage3_fixed_gas_active_set_prune",
+      "median_ns": 408169.4585081585,
+      "mean_ns": 423234.9477552841,
+      "mean_ci_low_ns": 393792.5097684357,
+      "mean_ci_high_ns": 455947.5523842188,
+      "std_dev_ns": 159274.5828711723,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_10k/stage4_exact_u256_sequential_replay",
+      "median_ns": 539.3119585448393,
+      "mean_ns": 559.5411617443349,
+      "mean_ci_low_ns": 548.2445987140849,
+      "mean_ci_high_ns": 573.9119831027613,
+      "std_dev_ns": 66.08760054834264,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_nuanced/portfolio_3_coupled_trades_beam_search",
+      "median_ns": 41637439.0,
+      "mean_ns": 49761664.22,
+      "mean_ci_low_ns": 46421784.46925,
+      "mean_ci_high_ns": 53433686.5925,
+      "std_dev_ns": 17980186.737561453,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_nuanced/varied_cover_deficit_3_sizes_cycle",
+      "median_ns": 5884476.0,
+      "mean_ns": 6000843.12333333,
+      "mean_ci_low_ns": 5808932.572458333,
+      "mean_ci_high_ns": 6203612.779791665,
+      "std_dev_ns": 1014345.2345168493,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_nuanced/varied_spend_4_sizes_cycle",
+      "median_ns": 2822891.0993431853,
+      "mean_ns": 3179594.886769738,
+      "mean_ci_low_ns": 2940774.6536928453,
+      "mean_ci_high_ns": 3434140.5070440364,
+      "std_dev_ns": 1264842.3763589973,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_v2_10k/e2e_route_v2_cover_deficit_bisection",
+      "median_ns": 3453206.0882352944,
+      "mean_ns": 3766843.4923529406,
+      "mean_ci_low_ns": 3481350.737573528,
+      "mean_ci_high_ns": 4061470.346514708,
+      "std_dev_ns": 1489690.4325764386,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_v2_10k/e2e_route_v2_spend_bucket_deterministic",
+      "median_ns": 1470335.2297619048,
+      "mean_ns": 1489688.3727560607,
+      "mean_ci_low_ns": 1473903.1509684771,
+      "mean_ci_high_ns": 1506456.8223054989,
+      "std_dev_ns": 83275.11756485137,
+      "throughput": null
+    },
+    {
+      "id": "hpm_routing_v2_10k/exact_out_bisection_constant_product",
+      "median_ns": 1115.330862596435,
+      "mean_ns": 1082.5818565510451,
+      "mean_ci_low_ns": 1059.8722610287477,
+      "mean_ci_high_ns": 1105.6065519542894,
+      "std_dev_ns": 117.37379778510905,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/base_denim_b20_fallback_parity/create_and_transfer",
+      "median_ns": 34218.471828737296,
+      "mean_ns": 35817.02578006873,
+      "mean_ci_low_ns": 35078.155030639544,
+      "mean_ci_high_ns": 36659.576217023256,
+      "std_dev_ns": 4081.439005720619,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/base_denim_b20_fallback_parity/transfer_only",
+      "median_ns": 9561.845269186713,
+      "mean_ns": 10313.217741327748,
+      "mean_ci_low_ns": 9893.416812548418,
+      "mean_ci_high_ns": 10812.209800741255,
+      "std_dev_ns": 2367.861092036003,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/exex_cow_overlay_counterfactual_and_view",
+      "median_ns": 5609.226896993334,
+      "mean_ns": 7316.3031774443625,
+      "mean_ci_low_ns": 6647.80032578851,
+      "mean_ci_high_ns": 8049.522821118472,
+      "std_dev_ns": 3593.6913500833903,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/exex_cow_overlay_counterfactual_replay",
+      "median_ns": 3292.9369356060606,
+      "mean_ns": 3827.7255095977475,
+      "mean_ci_low_ns": 3554.106535228759,
+      "mean_ci_high_ns": 4135.100273934023,
+      "std_dev_ns": 1505.3884491173474,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/exex_cow_overlay_static_view",
+      "median_ns": 1316.950563358197,
+      "mean_ns": 1611.4005770404221,
+      "mean_ci_low_ns": 1476.33863021477,
+      "mean_ci_high_ns": 1771.8714072968762,
+      "std_dev_ns": 761.0280133212724,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/multi_tx_erc20_multicall_guard",
+      "median_ns": 44365.75384615385,
+      "mean_ns": 46670.20141040837,
+      "mean_ci_low_ns": 45445.28431502413,
+      "mean_ci_high_ns": 47998.12717410374,
+      "std_dev_ns": 6585.161499765275,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/evm2/top_n_candidates_10x_shared_bytecode",
+      "median_ns": 326196.45873015875,
+      "mean_ns": 411225.4620230818,
+      "mean_ci_low_ns": 376548.62380063365,
+      "mean_ci_high_ns": 450040.7097601644,
+      "std_dev_ns": 189258.01316712121,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/local_revm/base_beryl_transfer_l1_fee_pipeline",
+      "median_ns": 28873.809669621274,
+      "mean_ns": 33525.20411409076,
+      "mean_ci_low_ns": 29598.57620943852,
+      "mean_ci_high_ns": 38087.45158612199,
+      "std_dev_ns": 21770.369768165758,
+      "throughput": null
+    },
+    {
+      "id": "hpm_sim/local_revm/mainnet_bpo2_transfer_pipeline",
+      "median_ns": 14308.994449849086,
+      "mean_ns": 20478.172158625148,
+      "mean_ci_low_ns": 17544.096373090684,
+      "mean_ci_high_ns": 24480.747061296537,
+      "std_dev_ns": 18078.19799282932,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/best_single_venue/100k_usd",
+      "median_ns": 19026.877394374736,
+      "mean_ns": 19197.554928887803,
+      "mean_ci_low_ns": 19100.03755456015,
+      "mean_ci_high_ns": 19305.711317721867,
+      "std_dev_ns": 529.4799587163549,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/best_single_venue/1k_usd",
+      "median_ns": 19037.07977207977,
+      "mean_ns": 19163.562456579653,
+      "mean_ci_low_ns": 19096.697232675397,
+      "mean_ci_high_ns": 19241.217201407504,
+      "std_dev_ns": 371.88598498443196,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/best_single_venue/25k_usd",
+      "median_ns": 19548.34963291139,
+      "mean_ns": 19621.206102258475,
+      "mean_ci_low_ns": 19539.19846114383,
+      "mean_ci_high_ns": 19720.490772227564,
+      "std_dev_ns": 467.0814879848903,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/best_single_venue/2m_usd",
+      "median_ns": 25508.809761583445,
+      "mean_ns": 25744.84833521976,
+      "mean_ci_low_ns": 25444.059165671486,
+      "mean_ci_high_ns": 26113.62825256164,
+      "std_dev_ns": 1726.3090343967017,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/best_single_venue/500k_usd",
+      "median_ns": 20662.287501653776,
+      "mean_ns": 21033.848288572128,
+      "mean_ci_low_ns": 20844.0017241446,
+      "mean_ci_high_ns": 21261.471601351914,
+      "std_dev_ns": 1081.3849876983625,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/local_convex_5stage/100k_usd",
+      "median_ns": 1393036.2844827585,
+      "mean_ns": 1396981.9980629117,
+      "mean_ci_low_ns": 1392485.9926525853,
+      "mean_ci_high_ns": 1401890.9866756161,
+      "std_dev_ns": 24123.58606227326,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/local_convex_5stage/1k_usd",
+      "median_ns": 1023031.5123773416,
+      "mean_ns": 1034955.1529301602,
+      "mean_ci_low_ns": 1028854.6654736819,
+      "mean_ci_high_ns": 1042080.1545695558,
+      "std_dev_ns": 33978.309260967624,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/local_convex_5stage/25k_usd",
+      "median_ns": 1407288.8512118019,
+      "mean_ns": 1431205.5549250976,
+      "mean_ci_low_ns": 1417981.3855124195,
+      "mean_ci_high_ns": 1445526.7063313671,
+      "std_dev_ns": 70745.7114772477,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/local_convex_5stage/2m_usd",
+      "median_ns": 4304924.916666666,
+      "mean_ns": 4348192.276666667,
+      "mean_ci_low_ns": 4310329.426291667,
+      "mean_ci_high_ns": 4387604.212833333,
+      "std_dev_ns": 199317.23837366264,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/local_convex_5stage/500k_usd",
+      "median_ns": 4216384.083333334,
+      "mean_ns": 4224330.4816666655,
+      "mean_ci_low_ns": 4211776.850499998,
+      "mean_ci_high_ns": 4238631.7312916685,
+      "std_dev_ns": 68675.64357191957,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/oneinch_v6_local_verify/execution_id_seal_and_receipt_validate",
+      "median_ns": 2363.061661293789,
+      "mean_ns": 2388.6284193532156,
+      "mean_ci_low_ns": 2372.3262800653097,
+      "mean_ci_high_ns": 2406.5259647193966,
+      "std_dev_ns": 87.84523170208385,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/oneinch_v6_local_verify/json_parse_and_calldata_hash",
+      "median_ns": 1322.6413514442916,
+      "mean_ns": 1335.0742390294097,
+      "mean_ci_low_ns": 1319.4267245902072,
+      "mean_ci_high_ns": 1354.5864510766437,
+      "std_dev_ns": 90.7027529802974,
+      "throughput": null
+    },
+    {
+      "id": "router_vs_1inch/oneinch_v6_local_verify/revm42_full_verify_and_compare",
+      "median_ns": 57563.466292647325,
+      "mean_ns": 73782.4110113767,
+      "mean_ci_low_ns": 65945.03594353143,
+      "mean_ci_high_ns": 82888.58188905622,
+      "std_dev_ns": 43675.1357197269,
+      "throughput": null
+    }
+  ]
+}

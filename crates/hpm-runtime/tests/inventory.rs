@@ -630,3 +630,67 @@ fn inventory_default_gas_reserves_are_0_002_eth_on_base_and_0_02_eth_on_ethereum
         Free::Available(U256::from(1_000_000_000_000_000_u64))
     );
 }
+
+#[test]
+fn derive_holds_resolves_plan_blocks_across_many_runs_and_pending_records() {
+    let mut runs = Vec::with_capacity(64);
+    let mut pending_records = Vec::with_capacity(64);
+    for idx in 0_u8..64 {
+        let id = RunId(B256::repeat_byte(idx.saturating_add(1)));
+        let plan_block = PLAN_BLOCK.saturating_add(u64::from(idx).saturating_mul(10));
+        let mut run = apply_run(
+            id,
+            &[1_000, 2_000],
+            if idx == 63 {
+                RunState::Active
+            } else {
+                RunState::Finished
+            },
+        );
+        run.artifact.blocks.insert(Chain::Base, block(plan_block));
+        runs.push(run);
+        pending_records.push(pending(
+            id,
+            0,
+            500,
+            PendingState::Broadcast {
+                tx_hash: B256::repeat_byte(idx.saturating_add(100)),
+                nonce: u64::from(idx),
+            },
+        ));
+    }
+    let snapshot = StateSnapshot {
+        bindings: BTreeMap::new(),
+        pending: pending_records,
+        earmarks: Vec::new(),
+        runs,
+    };
+    let holds = derive_holds(&snapshot, &observed(PLAN_BLOCK, &[]));
+    assert_eq!(
+        holds.len(),
+        65,
+        "64 broadcast in-flight holds plus 1 unstarted step on the single open run"
+    );
+    for (idx, hold_item) in holds.iter().take(64).enumerate() {
+        let expected_block = PLAN_BLOCK.saturating_add(
+            u64::try_from(idx)
+                .expect("index fits u64")
+                .saturating_mul(10),
+        );
+        assert!(
+            matches!(
+                hold_item,
+                InventoryHold::InFlight { broadcast_block, .. } if *broadcast_block == expected_block
+            ),
+            "pending hold {idx} must resolve its run's plan block {expected_block}"
+        );
+    }
+    assert!(
+        matches!(
+            holds.last(),
+            Some(InventoryHold::ActiveRun { run, amount, .. })
+                if *run == RunId(B256::repeat_byte(64)) && *amount == U256::from(2_000_u32)
+        ),
+        "open run's unstarted step 1 must produce an ActiveRun hold"
+    );
+}

@@ -55,6 +55,12 @@ data:
             connector: memory-cache
             ttl: 6s
           - network: "*"
+            method: "eth_call|eth_getCode|eth_getStorageAt|eth_getBalance|eth_getTransactionCount|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionByHash|eth_getBlockReceipts|eth_getLogs|eth_getProof"
+            finality: unknown
+            empty: ignore
+            connector: memory-cache
+            ttl: 6s
+          - network: "*"
             method: "*"
             finality: finalized
             empty: allow
@@ -150,6 +156,10 @@ data:
             - "admin_*"
             - "anvil_*"
             - "hardhat_*"
+          jsonRpc:
+            supportsBatch: true
+            batchMaxSize: 50
+            batchMaxWait: 2ms
           evm:
             statePollerInterval: 2s
         networks:
@@ -276,6 +286,7 @@ data:
             rateLimitBudget: drpc-archive-budget
             evm:
               chainId: 1
+              statePollerInterval: 6s
               getLogsMaxAllowedRange: 1000
             failsafe:
               timeout:
@@ -286,6 +297,7 @@ data:
             rateLimitBudget: pokt-archive-budget
             evm:
               chainId: 1
+              statePollerInterval: 6s
               getLogsMaxAllowedRange: 1000
             failsafe:
               timeout:
@@ -296,6 +308,7 @@ data:
             rateLimitBudget: fallback-public-budget
             evm:
               chainId: 1
+              statePollerInterval: 6s
               getLogsMaxAllowedRange: 500
             failsafe:
               timeout:
@@ -306,6 +319,7 @@ data:
             rateLimitBudget: publicnode-budget
             evm:
               chainId: 1
+              statePollerInterval: 6s
               maxAvailableRecentBlocks: 128
               getLogsMaxAllowedRange: 1000
             failsafe:

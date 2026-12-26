@@ -4,10 +4,12 @@
 use core::cell::Cell;
 use std::time::Instant;
 
-use alloy_primitives::{Address, B256, U256, b256, keccak256};
-use hpm_domain::{AssetId, BlockRef, ChainId, DiagCode, PositionId, ProtocolId};
+use alloy_primitives::{Address, B256, I256, Keccak256, U256, b256, keccak256};
+use hpm_domain::{
+    AssetId, BlockRef, ChainId, DiagCode, ExecutionId, PositionId, ProtocolId, ProtocolIdMask,
+};
 use hpm_kernel::CheckpointAttestation;
-use hpm_pool_state::{PoolId, PoolKindTag, SubgraphFilterFlags};
+use hpm_pool_state::{PoolId, PoolKindTag, PoolSnapshot, SubgraphFilterFlags};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -404,10 +406,14 @@ pub struct RouteRequest {
     pub l1_base_fee_wei: Option<u128>,
     /// Protocol families excluded from subgraph selection.
     pub exclude_protocols: ProtocolMask,
+    /// Exact protocol brand identifiers excluded from subgraph selection (default
+    /// [`ProtocolIdMask::NONE`]). Enables excluding one fork (e.g. `SushiSwapV2`) while still
+    /// routing through another (`UniswapV2`) sharing the same [`PoolKindTag`].
+    pub exclude_protocol_ids: ProtocolIdMask,
     /// Solver effort budget (default [`SolveBudget::WallClock`] of `150` ms; `route_v2`, which
     /// serves desired-state requests, accepts only [`SolveBudget::Iterations`]).
     pub budget: SolveBudget,
-    /// Number of Top-$M$ exact-`U256` finalists returned for Stage-5 REVM ranking (default `3`).
+    /// Number of Top-$M$ exact-`U256` finalists returned for Stage-5 REVM ranking (default `5`).
     pub top_m_candidates: u8,
     /// Roaring bitmap filter policy applied in Stage 1 (default `DEFAULT_ROUTING`).
     pub filter_flags: SubgraphFilterFlags,
@@ -438,7 +444,7 @@ impl RouteRequest {
     pub const DEFAULT_SOLVE_BUDGET_MS: u64 = 150;
 
     /// Default number of Top-$M$ finalists returned for local REVM verification.
-    pub const DEFAULT_TOP_M: u8 = 3;
+    pub const DEFAULT_TOP_M: u8 = FinalistLimit::DEFAULT.get();
 
     /// Constructs a canonical single-demand [`RouteRequest`] with `SPEC-06` defaults.
     #[must_use]
@@ -461,6 +467,7 @@ impl RouteRequest {
             gas_price_wei,
             l1_base_fee_wei: None,
             exclude_protocols: ProtocolMask::NONE,
+            exclude_protocol_ids: ProtocolIdMask::NONE,
             budget: SolveBudget::WallClock {
                 ms: Self::DEFAULT_SOLVE_BUDGET_MS,
             },
@@ -470,6 +477,43 @@ impl RouteRequest {
             allowed_pools: None,
             path_families: PathFamilies::Mixed,
         }
+    }
+}
+
+/// Validated count of candidates eligible for measured ranking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FinalistLimit(u8);
+
+impl FinalistLimit {
+    /// Default number of candidates.
+    pub const DEFAULT: Self = Self(5);
+    /// Hard upper bound on the candidate count.
+    pub const MAX: u8 = 16;
+
+    /// Validates a count in `1..=16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid request error for any count outside that interval.
+    pub const fn new(count: u8) -> Result<Self, RoutingError> {
+        if count == 0 || count > Self::MAX {
+            return Err(RoutingError::InvalidRequest(
+                "top_m_candidates must be within 1..=16",
+            ));
+        }
+        Ok(Self(count))
+    }
+
+    /// Returns the validated count.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for FinalistLimit {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -576,9 +620,9 @@ pub enum ConvexBackendUsed {
 pub struct SolverTelemetry {
     /// Pools examined during Stage-1 CSR / Roaring pruning.
     pub candidate_pools_scanned: u32,
-    /// Candidate pools retained (`<= 32`) after Stage-1 pruning.
+    /// Candidate pools retained (`<= 64`) after Stage-1 pruning.
     pub candidate_pools_selected: u32,
-    /// Candidate simple paths enumerated (`<= 24`) in Stage 1.
+    /// Candidate simple paths enumerated (`<= 48`) in Stage 1.
     pub candidate_paths_enumerated: u32,
     /// `clarabel` interior-point iterations executed in Stage 2.
     pub conic_iterations: u32,
@@ -687,12 +731,25 @@ pub enum TradeOutcome {
     },
 }
 
+/// One independently replayed portfolio in the desired-state shortlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortfolioFinalist {
+    /// One-based analytical rank.
+    pub rank: u8,
+    /// Stable ID of the concrete route allocations.
+    pub candidate_id: B256,
+    /// Executable trades in order, with shared immutable prefixes.
+    pub trades: Vec<std::sync::Arc<RoutedTrade>>,
+}
+
 /// Result of [`crate::ConvexRouter::route_v2`]: one outcome per residual trade (design §5.5).
 #[derive(Debug)]
 pub struct RoutingResultV2 {
     /// One outcome per residual trade in `(token_in, token_out)` snapshot-token order, then one
     /// per demand whose tokens the snapshot lacks, in demand order.
     pub trades: Vec<TradeOutcome>,
+    /// Bounded shortlist of independently replayed executable portfolios.
+    pub finalists: Vec<PortfolioFinalist>,
     /// Pinned snapshot block hash every routed leg was solved at.
     pub snapshot_block_hash: B256,
 }
@@ -731,6 +788,122 @@ pub struct RouteCandidate {
     pub plan: RoutePlan,
     /// Mandatory local REVM verification gate state.
     pub revm_verified: RevmVerificationState,
+}
+
+/// Terminal outcome of attempting to lower and simulate an analytical finalist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidateValidationStatus {
+    /// The executed candidate passed all enforceable checks.
+    Verified,
+    /// Lowering refused to produce an artifact.
+    LoweringRefused,
+    /// The exact artifact reverted or silently failed.
+    Reverted,
+    /// The measured spend or delivery failed a required bound.
+    FloorMissed,
+    /// The simulator could not produce an admissible observation.
+    SimulationError,
+}
+
+/// Measured result for one analytical finalist, including failed attempts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateValidation {
+    /// Stable ID of the analytical candidate.
+    pub candidate_id: B256,
+    /// One-based analytical rank from the shortlist.
+    pub analytical_rank: u8,
+    /// Lowered artifact identity, when lowering completed.
+    pub execution_id: Option<ExecutionId>,
+    /// Terminal validation status.
+    pub status: CandidateValidationStatus,
+    /// Quoted input in the input score units.
+    pub quoted_in: U256,
+    /// Quoted output in the output score units.
+    pub quoted_out: U256,
+    /// Measured input, when available.
+    pub observed_in: Option<U256>,
+    /// Measured output, when available.
+    pub observed_out: Option<U256>,
+    /// Measured execution gas, when available.
+    pub gas_used: Option<u64>,
+    /// Measured execution fee in native wei.
+    pub execution_fee_wei: U256,
+    /// Measured L1 data availability fee in native wei.
+    pub da_fee_wei: U256,
+    /// Measured operator fee in native wei.
+    pub operator_fee_wei: U256,
+    /// Pinned conversion of total fees into the applicable score units.
+    pub total_fee_in_score_units: U256,
+    /// Recomputed by measured ranking. Higher is better for both objectives.
+    pub signed_score: I256,
+    /// Explanation of any refusal, revert, missed floor, or simulation error.
+    pub failure_detail: Option<String>,
+}
+
+/// Selection over a fully completed shortlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CandidateValidationOutcome<'a> {
+    /// A measured winner and all terminal diagnostics in analytical order.
+    Winner {
+        /// The passing candidate with the best measured score.
+        winner: &'a CandidateValidation,
+        /// One result for every finalist, including failures.
+        diagnostics: &'a [CandidateValidation],
+    },
+    /// All finalists failed validation.
+    NoPassingCandidate {
+        /// One result for every finalist.
+        diagnostics: &'a [CandidateValidation],
+    },
+}
+
+impl RouteCandidate {
+    /// Derives a stable identity from the pinned snapshot and ordered concrete allocations.
+    #[must_use]
+    pub fn candidate_id(&self) -> B256 {
+        route_candidate_id(self.plan.snapshot_block_hash, self.plan.legs.iter())
+    }
+}
+
+const CANDIDATE_ID_DOMAIN: &[u8; 28] = b"hpm.dev/v1/routing-candidate";
+
+#[inline]
+const fn asset_address_bytes(asset: AssetId) -> [u8; 20] {
+    match asset.kind {
+        hpm_domain::AssetKind::Native => Address::ZERO.into_array(),
+        hpm_domain::AssetKind::Erc20(token) => token.into_array(),
+    }
+}
+
+pub(crate) fn route_candidate_id<'a>(
+    block_hash: B256,
+    legs: impl IntoIterator<Item = &'a SwapLeg>,
+) -> B256 {
+    let mut hasher = Keccak256::new();
+    let mut header = [0u8; 60];
+    let (domain_dst, hash_dst) = header.split_at_mut(CANDIDATE_ID_DOMAIN.len());
+    domain_dst.copy_from_slice(CANDIDATE_ID_DOMAIN);
+    hash_dst.copy_from_slice(block_hash.as_slice());
+    hasher.update(header.as_slice());
+
+    let mut leg_buf = [0u8; 109];
+    for leg in legs {
+        let (pool_dst, rest) = leg_buf.split_at_mut(4);
+        let (split_dst, rest) = rest.split_at_mut(1);
+        let (amount_in_dst, rest) = rest.split_at_mut(32);
+        let (min_out_dst, rest) = rest.split_at_mut(32);
+        let (token_in_dst, token_out_dst) = rest.split_at_mut(20);
+        pool_dst.copy_from_slice(&leg.pool_id.0.to_be_bytes());
+        split_dst.copy_from_slice(&[leg.split_index]);
+        amount_in_dst.copy_from_slice(&leg.amount_in.to_be_bytes::<32>());
+        min_out_dst.copy_from_slice(&leg.min_amount_out.to_be_bytes::<32>());
+        token_in_dst.copy_from_slice(&asset_address_bytes(leg.token_in));
+        token_out_dst.copy_from_slice(&asset_address_bytes(leg.token_out));
+        hasher.update(leg_buf.as_slice());
+    }
+    hasher.finalize()
 }
 
 /// Full Stage-5 result containing the winning [`RoutePlan`] and Top-$M$ [`RouteCandidate`] finalists.
@@ -843,7 +1016,8 @@ pub struct ExternalQuoteComparison {
     pub revm_verified: RevmVerificationState,
 }
 
-/// Maps a [`PoolKindTag`] to its representative canonical [`ProtocolId`].
+/// Maps a [`PoolKindTag`] to its representative canonical [`ProtocolId`] when a legacy
+/// [`PoolSnapshot`] has no [`hpm_pool_state::PoolVenueMeta`] row for a pool.
 #[must_use]
 pub const fn default_protocol_id(tag: PoolKindTag) -> ProtocolId {
     match tag {
@@ -856,5 +1030,143 @@ pub const fn default_protocol_id(tag: PoolKindTag) -> ProtocolId {
         PoolKindTag::Balancer => ProtocolId::BalancerV3,
         PoolKindTag::Pendle => ProtocolId::PendleV4,
         PoolKindTag::Erc4626 => ProtocolId::MetaMorpho,
+        PoolKindTag::CurveCrypto => ProtocolId::CurveCryptoSwap,
+        PoolKindTag::GyroElliptic => ProtocolId::Gyroscope,
+        PoolKindTag::DiscreteBin => ProtocolId::TraderJoeLb,
+        PoolKindTag::ProactivePmm => ProtocolId::Dodo,
+        PoolKindTag::ShiftedCp => ProtocolId::FluidDex,
+    }
+}
+
+/// Resolves the canonical [`ProtocolId`] for `pool_id` from `snapshot.venue_meta(pool_id)`,
+/// falling back to [`default_protocol_id`] for legacy snapshots without venue metadata.
+#[must_use]
+pub fn resolved_protocol_id(
+    snapshot: &PoolSnapshot,
+    pool_id: PoolId,
+    fallback_tag: PoolKindTag,
+) -> ProtocolId {
+    snapshot.venue_meta(pool_id).map_or_else(
+        || default_protocol_id(fallback_tag),
+        |meta| meta.protocol_id,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_domain::Chain;
+
+    use super::*;
+
+    fn reference_route_candidate_id<'a>(
+        block_hash: B256,
+        legs: impl IntoIterator<Item = &'a SwapLeg>,
+    ) -> B256 {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"hpm.dev/v1/routing-candidate");
+        bytes.extend_from_slice(block_hash.as_slice());
+        for leg in legs {
+            bytes.extend_from_slice(&leg.pool_id.0.to_be_bytes());
+            bytes.extend_from_slice(&[leg.split_index]);
+            bytes.extend_from_slice(&leg.amount_in.to_be_bytes::<32>());
+            bytes.extend_from_slice(&leg.min_amount_out.to_be_bytes::<32>());
+            for asset in [leg.token_in, leg.token_out] {
+                match asset.kind {
+                    hpm_domain::AssetKind::Native => {
+                        bytes.extend_from_slice(Address::ZERO.as_slice());
+                    }
+                    hpm_domain::AssetKind::Erc20(token) => {
+                        bytes.extend_from_slice(token.as_slice());
+                    }
+                }
+            }
+        }
+        keccak256(bytes)
+    }
+
+    fn synthetic_leg(idx: u32) -> SwapLeg {
+        let mut addr_in = [0u8; 20];
+        let mut addr_out = [0u8; 20];
+        let (_, tail_in) = addr_in.split_at_mut(16);
+        let (_, tail_out) = addr_out.split_at_mut(16);
+        tail_in.copy_from_slice(&idx.saturating_add(1).to_be_bytes());
+        tail_out.copy_from_slice(&idx.saturating_add(1_001).to_be_bytes());
+        let token_in = if idx.is_multiple_of(3) {
+            AssetId::native(Chain::Base)
+        } else {
+            AssetId::erc20(Chain::Base, Address::new(addr_in))
+        };
+        let token_out = if idx.is_multiple_of(5) {
+            AssetId::native(Chain::EthereumMainnet)
+        } else {
+            AssetId::erc20(Chain::Base, Address::new(addr_out))
+        };
+        let scale = U256::from(idx.saturating_add(1));
+        SwapLeg {
+            pool_id: PoolId(idx.wrapping_mul(17).wrapping_add(3)),
+            pool_address: Address::new(addr_in),
+            protocol_tag: PoolKindTag::UniV3,
+            protocol_id: ProtocolId::UniswapV3,
+            token_in,
+            token_out,
+            amount_in: U256::from_limbs([
+                u64::from(idx),
+                u64::from(idx).wrapping_mul(0xDEAD_BEEF),
+                u64::from(idx).wrapping_add(7),
+                u64::from(idx % 2),
+            ]),
+            expected_amount_out: U256::from(2_500_000_000u64).saturating_mul(scale),
+            min_amount_out: U256::from_limbs([
+                u64::from(idx).wrapping_add(99),
+                u64::from(idx).wrapping_mul(0xCAFE_BABE),
+                0,
+                u64::from(idx % 3),
+            ]),
+            estimated_gas: 120_000,
+            crossed_ticks: 2,
+            split_index: u8::try_from(idx % 6).unwrap_or(0),
+        }
+    }
+
+    #[test]
+    fn route_candidate_id_streaming_keccak_matches_vec_concat_encoding_byte_for_byte() {
+        let block_hashes = [B256::ZERO, B256::repeat_byte(0xAB), B256::repeat_byte(0xFF)];
+        for block_hash in block_hashes {
+            for leg_count in [0usize, 1, 4, 64] {
+                let legs: Vec<SwapLeg> = (0..leg_count)
+                    .map(|i| synthetic_leg(u32::try_from(i).unwrap_or(0)))
+                    .collect();
+                let candidate = RouteCandidate {
+                    rank: 1,
+                    plan: RoutePlan {
+                        source: SwapRouter::LocalConvex,
+                        snapshot_block_hash: block_hash,
+                        legs: legs.clone(),
+                        cow_netting: Vec::new(),
+                        position_allocations: Vec::new(),
+                        net_in_by_token: SmallVec::new(),
+                        net_out_by_token: SmallVec::new(),
+                        expected_gas_units: 200_000,
+                        gas_cost_base: U256::ZERO,
+                        gas_cost_out_token: U256::ZERO,
+                        net_output_after_gas: U256::ZERO,
+                        price_impact_bps: 0,
+                        telemetry: SolverTelemetry::default(),
+                    },
+                    revm_verified: RevmVerificationState::PendingSimulation,
+                };
+                let expected = reference_route_candidate_id(block_hash, legs.iter());
+                assert_eq!(
+                    route_candidate_id(block_hash, legs.iter()),
+                    expected,
+                    "streaming route_candidate_id mismatch for leg_count={leg_count}, block_hash={block_hash}"
+                );
+                assert_eq!(
+                    candidate.candidate_id(),
+                    expected,
+                    "RouteCandidate::candidate_id mismatch for leg_count={leg_count}"
+                );
+            }
+        }
     }
 }

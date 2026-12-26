@@ -83,7 +83,13 @@ NEGATIVE_ONLY = {
 
 # Rule-level `paths.exclude` entries that are meant for one root path only. Opengrep matches them
 # at any depth, so no tracked path may hold them anywhere but at the root.
-ROOT_ONLY_EXCLUDES = ["crates/hpm-fork-proofs/src/clock.rs", "bench/results/"]
+ROOT_ONLY_EXCLUDES = [
+    "crates/hpm-fork-proofs/src/clock.rs",
+    "bench/results/",
+    "integrations/hpm-op-reth/Cargo.lock",
+    "integrations/hpm-reth-base/Cargo.lock",
+    "integrations/hpm-reth-mainnet/Cargo.lock",
+]
 
 Finding = tuple[str, int, str]
 

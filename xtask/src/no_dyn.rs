@@ -3,10 +3,13 @@
 //! `bins/hpm-cli`.
 
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Ident, TokenStream, TokenTree};
 use serde_json::Value;
 use syn::visit::{self, Visit};
 use syn::{
@@ -34,6 +37,43 @@ const FORBIDDEN_DOWNCAST_NAMES: [&str; 5] = [
     "as_any_mut",
 ];
 
+fn is_forbidden_downcast_ident(ident: &Ident) -> bool {
+    FORBIDDEN_DOWNCAST_NAMES.iter().any(|name| ident == *name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsePrefix {
+    Empty,
+    Std,
+    Core,
+    Any,
+    StdAny,
+    CoreAny,
+    Other,
+}
+
+impl UsePrefix {
+    fn push(self, ident: &Ident) -> Self {
+        match self {
+            Self::Empty if ident == "std" => Self::Std,
+            Self::Empty if ident == "core" => Self::Core,
+            Self::Empty if ident == "any" => Self::Any,
+            Self::Std if ident == "any" => Self::StdAny,
+            Self::Core if ident == "any" => Self::CoreAny,
+            _ => Self::Other,
+        }
+    }
+
+    const fn as_forbidden_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Any => Some("any"),
+            Self::StdAny => Some("std::any"),
+            Self::CoreAny => Some("core::any"),
+            Self::Empty | Self::Std | Self::Core | Self::Other => None,
+        }
+    }
+}
+
 impl NoDynVisitor<'_> {
     fn record(&mut self, kind: &'static str, detail: impl Into<String>) {
         self.violations.push(Violation {
@@ -43,43 +83,34 @@ impl NoDynVisitor<'_> {
         });
     }
 
-    fn inspect_use_tree(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
+    fn inspect_use_tree(&mut self, tree: &UseTree, prefix: UsePrefix) {
         match tree {
             UseTree::Path(p) => {
-                prefix.push(p.ident.to_string());
-                self.inspect_use_tree(&p.tree, prefix);
-                let _ = prefix.pop();
+                let next = prefix.push(&p.ident);
+                self.inspect_use_tree(&p.tree, next);
             }
             UseTree::Name(n) => {
-                let name = n.ident.to_string();
-                if is_any_use_prefix(prefix) && name == "Any" {
-                    self.record(
-                        "any_trait",
-                        format!("forbidden `{}::Any` import", prefix.join("::")),
-                    );
+                if let Some(pfx) = prefix.as_forbidden_prefix()
+                    && n.ident == "Any"
+                {
+                    self.record("any_trait", format!("forbidden `{pfx}::Any` import"));
                 }
             }
             UseTree::Rename(r) => {
-                let name = r.ident.to_string();
-                if is_any_use_prefix(prefix) && name == "Any" {
+                if let Some(pfx) = prefix.as_forbidden_prefix()
+                    && r.ident == "Any"
+                {
                     self.record(
                         "any_trait",
-                        format!(
-                            "forbidden `{}::Any as {}` import",
-                            prefix.join("::"),
-                            r.rename
-                        ),
+                        format!("forbidden `{pfx}::Any as {}` import", r.rename),
                     );
                 }
             }
             UseTree::Glob(_) => {
-                if is_any_use_prefix(prefix) {
+                if let Some(pfx) = prefix.as_forbidden_prefix() {
                     self.record(
                         "any_trait",
-                        format!(
-                            "forbidden `{}::*` glob import exposing Any",
-                            prefix.join("::")
-                        ),
+                        format!("forbidden `{pfx}::*` glob import exposing Any"),
                     );
                 }
             }
@@ -120,11 +151,6 @@ impl NoDynVisitor<'_> {
     }
 }
 
-fn is_any_use_prefix(prefix: &[String]) -> bool {
-    matches!(prefix, [a, b] if (a == "std" || a == "core") && b == "any")
-        || matches!(prefix, [a] if a == "any")
-}
-
 impl<'ast> Visit<'ast> for NoDynVisitor<'_> {
     fn visit_type_trait_object(&mut self, node: &'ast TypeTraitObject) {
         self.record("dyn_trait_object", "forbidden `dyn Trait` object type");
@@ -132,39 +158,40 @@ impl<'ast> Visit<'ast> for NoDynVisitor<'_> {
     }
 
     fn visit_use_tree(&mut self, node: &'ast UseTree) {
-        let mut prefix = Vec::new();
-        self.inspect_use_tree(node, &mut prefix);
+        self.inspect_use_tree(node, UsePrefix::Empty);
         visit::visit_use_tree(self, node);
     }
 
     fn visit_path(&mut self, path: &'ast SynPath) {
-        let segments: Vec<String> = path
-            .segments
-            .iter()
-            .map(|seg| seg.ident.to_string())
-            .collect();
-        let is_any_path = matches!(
-            segments.as_slice(),
-            [a, b, c, ..] if (a == "std" || a == "core") && b == "any" && c == "Any"
-        ) || matches!(
-            segments.as_slice(),
-            [a, b, ..] if a == "any" && b == "Any"
-        );
+        let mut segs = path.segments.iter();
+        let is_any_path = match (segs.next(), segs.next(), segs.next()) {
+            (Some(a), Some(b), Some(c))
+                if (a.ident == "std" || a.ident == "core")
+                    && b.ident == "any"
+                    && c.ident == "Any" =>
+            {
+                true
+            }
+            (Some(a), Some(b), _) if a.ident == "any" && b.ident == "Any" => true,
+            _ => false,
+        };
         if is_any_path {
-            self.record(
-                "any_trait",
-                format!("forbidden `{}` usage", segments.join("::")),
-            );
+            let joined = path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            self.record("any_trait", format!("forbidden `{joined}` usage"));
         }
         visit::visit_path(self, path);
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
-        let name = call.method.to_string();
-        if FORBIDDEN_DOWNCAST_NAMES.contains(&name.as_str()) {
+        if is_forbidden_downcast_ident(&call.method) {
             self.record(
                 "type_erased_downcast",
-                format!("forbidden type-erased method call `.{name}()`"),
+                format!("forbidden type-erased method call `.{}()`", call.method),
             );
         }
         visit::visit_expr_method_call(self, call);
@@ -173,14 +200,12 @@ impl<'ast> Visit<'ast> for NoDynVisitor<'_> {
     fn visit_expr_call(&mut self, call: &'ast ExprCall) {
         if let Expr::Path(ep) = call.func.as_ref()
             && let Some(last) = ep.path.segments.last()
+            && is_forbidden_downcast_ident(&last.ident)
         {
-            let name = last.ident.to_string();
-            if FORBIDDEN_DOWNCAST_NAMES.contains(&name.as_str()) {
-                self.record(
-                    "type_erased_downcast",
-                    format!("forbidden type-erased UFCS call `::{name}()`"),
-                );
-            }
+            self.record(
+                "type_erased_downcast",
+                format!("forbidden type-erased UFCS call `::{}()`", last.ident),
+            );
         }
         visit::visit_expr_call(self, call);
     }
@@ -222,75 +247,142 @@ enum TokenScanMode {
     CfgAttrFallback,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnyPrefixState {
+    None,
+    AnyIdent,
+    AnyColon1,
+    AnyColon2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashAttrState {
+    None,
+    Hash,
+    HashBang,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IncludeState {
+    None,
+    AfterInclude,
+}
+
+fn inspect_macro_ident(
+    ident: &Ident,
+    any_state: AnyPrefixState,
+    mode: TokenScanMode,
+    visitor: &mut NoDynVisitor<'_>,
+) -> (AnyPrefixState, IncludeState) {
+    if ident == "dyn" {
+        visitor.record(
+            "dyn_in_macro",
+            "forbidden `dyn` keyword inside macro invocation",
+        );
+        return (AnyPrefixState::None, IncludeState::None);
+    }
+    if is_forbidden_downcast_ident(ident) {
+        visitor.record(
+            "downcast_in_macro",
+            format!("forbidden `{ident}` identifier inside macro invocation"),
+        );
+        return (AnyPrefixState::None, IncludeState::None);
+    }
+    if ident == "include" {
+        return (AnyPrefixState::None, IncludeState::AfterInclude);
+    }
+    if ident == "Any" {
+        if any_state == AnyPrefixState::AnyColon2 {
+            visitor.record(
+                "any_in_macro",
+                "forbidden `any::Any` inside macro invocation",
+            );
+        }
+        return (AnyPrefixState::None, IncludeState::None);
+    }
+    if mode == TokenScanMode::CfgAttrFallback && ident == "path" {
+        visitor.record(
+            "path_attribute",
+            "forbidden `path` attribute inside `cfg_attr`",
+        );
+        return (AnyPrefixState::None, IncludeState::None);
+    }
+    let next_any = if ident == "any" {
+        AnyPrefixState::AnyIdent
+    } else {
+        AnyPrefixState::None
+    };
+    (next_any, IncludeState::None)
+}
+
+fn inspect_macro_attr_bracket(group: &Group, visitor: &mut NoDynVisitor<'_>) {
+    let mut inner = group.stream().into_iter();
+    match inner.next() {
+        Some(TokenTree::Ident(id)) if id == "path" => {
+            visitor.record(
+                "path_attribute",
+                "forbidden `#[path = ...]` attribute inside macro invocation",
+            );
+        }
+        Some(TokenTree::Ident(id)) if id == "cfg_attr" => {
+            if let Some(TokenTree::Group(cfg_args)) = inner.next() {
+                visitor.inspect_cfg_attr_tokens(&cfg_args.stream());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_token_stream(stream: TokenStream, visitor: &mut NoDynVisitor<'_>, mode: TokenScanMode) {
-    let trees: Vec<TokenTree> = stream.into_iter().collect();
-    for (idx, tt) in trees.iter().enumerate() {
+    let mut any_state = AnyPrefixState::None;
+    let mut hash_state = HashAttrState::None;
+    let mut include_state = IncludeState::None;
+
+    for tt in stream {
         match tt {
             TokenTree::Ident(ident) => {
-                let s = ident.to_string();
-                if s == "dyn" {
-                    visitor.record(
-                        "dyn_in_macro",
-                        "forbidden `dyn` keyword inside macro invocation",
-                    );
-                } else if FORBIDDEN_DOWNCAST_NAMES.contains(&s.as_str()) {
-                    visitor.record(
-                        "downcast_in_macro",
-                        format!("forbidden `{s}` identifier inside macro invocation"),
-                    );
-                } else if s == "include"
-                    && matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-                {
+                hash_state = HashAttrState::None;
+                (any_state, include_state) = inspect_macro_ident(&ident, any_state, mode, visitor);
+            }
+            TokenTree::Punct(p) => {
+                let ch = p.as_char();
+                if ch == '!' && include_state == IncludeState::AfterInclude {
                     visitor.record(
                         "include_in_macro",
                         "forbidden `include!` invocation inside macro tokens",
                     );
-                } else if s == "Any" {
-                    let prev_is_colon = idx >= 2
-                        && matches!(trees.get(idx.saturating_sub(1)), Some(TokenTree::Punct(p)) if p.as_char() == ':')
-                        && matches!(trees.get(idx.saturating_sub(2)), Some(TokenTree::Punct(p)) if p.as_char() == ':');
-                    let prev_is_any_mod = idx >= 3
-                        && matches!(trees.get(idx.saturating_sub(3)), Some(TokenTree::Ident(id)) if *id == "any");
-                    if prev_is_colon && prev_is_any_mod {
-                        visitor.record(
-                            "any_in_macro",
-                            "forbidden `any::Any` inside macro invocation",
-                        );
-                    }
-                } else if mode == TokenScanMode::CfgAttrFallback && s == "path" {
-                    visitor.record(
-                        "path_attribute",
-                        "forbidden `path` attribute inside `cfg_attr`",
-                    );
                 }
-            }
-            TokenTree::Punct(p) if p.as_char() == '#' => {
-                let next_idx = if matches!(trees.get(idx.saturating_add(1)), Some(TokenTree::Punct(q)) if q.as_char() == '!')
-                {
-                    idx.saturating_add(2)
+                include_state = IncludeState::None;
+                any_state = if ch == ':' {
+                    match any_state {
+                        AnyPrefixState::AnyIdent => AnyPrefixState::AnyColon1,
+                        AnyPrefixState::AnyColon1 => AnyPrefixState::AnyColon2,
+                        AnyPrefixState::None | AnyPrefixState::AnyColon2 => AnyPrefixState::None,
+                    }
                 } else {
-                    idx.saturating_add(1)
+                    AnyPrefixState::None
                 };
-                if let Some(TokenTree::Group(g)) = trees.get(next_idx)
-                    && g.delimiter() == Delimiter::Bracket
-                {
-                    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                    if matches!(inner.first(), Some(TokenTree::Ident(id)) if *id == "path") {
-                        visitor.record(
-                            "path_attribute",
-                            "forbidden `#[path = ...]` attribute inside macro invocation",
-                        );
-                    } else if matches!(inner.first(), Some(TokenTree::Ident(id)) if *id == "cfg_attr")
-                        && let Some(TokenTree::Group(cfg_args)) = inner.get(1)
-                    {
-                        visitor.inspect_cfg_attr_tokens(&cfg_args.stream());
-                    }
-                }
+                hash_state = match (hash_state, ch) {
+                    (_, '#') => HashAttrState::Hash,
+                    (HashAttrState::Hash, '!') => HashAttrState::HashBang,
+                    _ => HashAttrState::None,
+                };
             }
             TokenTree::Group(group) => {
+                let is_attr = matches!(hash_state, HashAttrState::Hash | HashAttrState::HashBang);
+                any_state = AnyPrefixState::None;
+                hash_state = HashAttrState::None;
+                include_state = IncludeState::None;
+                if is_attr && group.delimiter() == Delimiter::Bracket {
+                    inspect_macro_attr_bracket(&group, visitor);
+                }
                 scan_token_stream(group.stream(), visitor, mode);
             }
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            TokenTree::Literal(_) => {
+                any_state = AnyPrefixState::None;
+                hash_state = HashAttrState::None;
+                include_state = IncludeState::None;
+            }
         }
     }
 }
@@ -394,14 +486,8 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         ));
     }
 
-    rs_files.sort();
-    let mut all_violations = Vec::new();
-    for file in &rs_files {
-        let src = fs::read_to_string(file)
-            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-        let mut found = check_source(file, &src)?;
-        all_violations.append(&mut found);
-    }
+    rs_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let all_violations = check_files_parallel(&rs_files)?;
 
     if !all_violations.is_empty() {
         return Err(format!(
@@ -418,7 +504,90 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     ))
 }
 
-fn collect_rs_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// Cap worker concurrency to avoid SMT cache thrashing and per-thread syn AST arena bloat.
+const MAX_WORKERS: usize = 16;
+
+type FileCheckOutcome = Result<Vec<String>, String>;
+type WorkerCheckBatch = Vec<(usize, FileCheckOutcome)>;
+
+/// Parses and visits `files` (already sorted by path) in parallel using LPT (largest-file-first)
+/// dynamic scheduling, merging violations back in exact deterministic sorted-file order.
+fn check_files_parallel(files: &[(PathBuf, u64)]) -> FileCheckOutcome {
+    if files.len() <= 1 {
+        let mut out = Vec::new();
+        for (file, _) in files {
+            let src = fs::read_to_string(file)
+                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+            let mut found = check_source(file, &src)?;
+            out.append(&mut found);
+        }
+        return Ok(out);
+    }
+
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|a, b| {
+        let size_a = files.get(*a).map_or(0, |f| f.1);
+        let size_b = files.get(*b).map_or(0, |f| f.1);
+        size_b.cmp(&size_a).then_with(|| a.cmp(b))
+    });
+
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_WORKERS)
+        .min(files.len());
+    let next_job = AtomicUsize::new(0);
+    let order_ref = order.as_slice();
+
+    let per_worker: Vec<WorkerCheckBatch> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(&orig_idx) = order_ref.get(pos) else {
+                        break;
+                    };
+                    if let Some((file, _)) = files.get(orig_idx) {
+                        let res = fs::read_to_string(file)
+                            .map_err(|e| format!("failed reading {}: {e}", file.display()))
+                            .and_then(|src| check_source(file, &src));
+                        local.push((orig_idx, res));
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    vec![(0, Err(String::from("no-dyn worker thread panicked")))]
+                })
+            })
+            .collect()
+    });
+
+    let mut slots: Vec<Option<Result<Vec<String>, String>>> =
+        (0..files.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (idx, res) in batch {
+            if let Some(slot) = slots.get_mut(idx) {
+                *slot = Some(res);
+            }
+        }
+    }
+
+    let mut all_violations = Vec::new();
+    for slot in slots {
+        let mut found =
+            slot.ok_or_else(|| String::from("missing parallel no-dyn file result"))??;
+        all_violations.append(&mut found);
+    }
+    Ok(all_violations)
+}
+
+fn collect_rs_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64)>) -> Result<(), String> {
     let entries =
         fs::read_dir(dir).map_err(|e| format!("failed reading {}: {e}", dir.display()))?;
     for entry in entries {
@@ -439,7 +608,7 @@ fn collect_rs_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<
             }
             collect_rs_files(&path, depth.saturating_add(1), out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
+            out.push((path, meta.len()));
         }
     }
     Ok(())
@@ -447,9 +616,11 @@ fn collect_rs_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
 
-    use super::check_source;
+    use super::{check_files_parallel, check_source, collect_rs_files};
+    use crate::scratch::Scratch;
 
     #[test]
     fn catches_dyn_any_downcast_and_macro_dyn() {
@@ -513,6 +684,156 @@ mod tests {
             assert!(
                 !violations.is_empty(),
                 "expected no-dyn to reject bypass `{label}`, got 0 violations"
+            );
+        }
+    }
+
+    #[test]
+    fn ident_direct_visitor_positive_parity() {
+        let positive_cases = [
+            ("dyn_ref", "pub fn f(_x: &dyn Send) {}", "dyn_trait_object"),
+            ("use_std_any", "use std::any::Any;", "any_trait"),
+            (
+                "use_core_any_rename",
+                "use core::any::Any as A;",
+                "any_trait",
+            ),
+            ("use_short_any", "use any::Any;", "any_trait"),
+            ("use_grouped_any", "use std::{any::Any};", "any_trait"),
+            ("use_short_any_glob", "use any::*;", "any_trait"),
+            (
+                "path_core_any",
+                "pub fn f(_x: &core::any::Any) {}",
+                "any_trait",
+            ),
+            ("path_short_any", "pub fn f(_x: &any::Any) {}", "any_trait"),
+            (
+                "method_downcast",
+                "pub fn f(x: &Foo) { let _ = x.downcast::<u32>(); }",
+                "type_erased_downcast",
+            ),
+            (
+                "method_downcast_ref",
+                "pub fn f(x: &Foo) { let _ = x.downcast_ref::<u32>(); }",
+                "type_erased_downcast",
+            ),
+            (
+                "method_downcast_mut",
+                "pub fn f(x: &mut Foo) { let _ = x.downcast_mut::<u32>(); }",
+                "type_erased_downcast",
+            ),
+            (
+                "method_as_any",
+                "pub fn f(x: &Foo) { let _ = x.as_any(); }",
+                "type_erased_downcast",
+            ),
+            (
+                "method_as_any_mut",
+                "pub fn f(x: &mut Foo) { let _ = x.as_any_mut(); }",
+                "type_erased_downcast",
+            ),
+            (
+                "ufcs_as_any",
+                "pub fn f(x: &Foo) { let _ = Foo::as_any(x); }",
+                "type_erased_downcast",
+            ),
+            (
+                "macro_dyn",
+                "m!(Box<dyn core::fmt::Debug>);",
+                "dyn_in_macro",
+            ),
+            (
+                "macro_downcast_ref",
+                "m!(x.downcast_ref::<u32>());",
+                "downcast_in_macro",
+            ),
+            ("macro_any", "m!(std::any::Any);", "any_in_macro"),
+            ("macro_repeated_any", "m!(any::any::Any);", "any_in_macro"),
+            (
+                "macro_inner_cfg_attr_path",
+                r#"m!(#![cfg_attr(all(), path = "evil.rs")]);"#,
+                "path_attribute",
+            ),
+        ];
+        for (label, src, expected_kind) in positive_cases {
+            let violations = check_source(Path::new("pos.rs"), src).expect("parse positive case");
+            assert!(
+                violations.iter().any(|v| v.contains(expected_kind)),
+                "case `{label}` expected kind `{expected_kind}`, got {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ident_direct_visitor_negative_parity() {
+        let negative_cases = [
+            (
+                "type_id_use",
+                "use std::any::TypeId; pub fn f() -> TypeId { TypeId::of::<u32>() }",
+            ),
+            (
+                "type_name_path",
+                "pub fn f() -> &'static str { core::any::type_name::<u32>() }",
+            ),
+            (
+                "other_mod_any_use",
+                "use crate::my_mod::Any; pub fn f(_x: &crate::my_mod::Any) {}",
+            ),
+            (
+                "similar_method_names",
+                "pub fn f(x: &Foo) { let _ = x.downcast_custom(); let _ = x.as_any_value(); }",
+            ),
+            (
+                "macro_benign_tokens",
+                r#"m!(any::TypeId, any:::Any, include, foo::path, #!![path = "ignored.rs"]);"#,
+            ),
+        ];
+        for (label, src) in negative_cases {
+            let violations = check_source(Path::new("neg.rs"), src).expect("parse negative case");
+            assert_eq!(
+                violations,
+                Vec::<String>::new(),
+                "negative case `{label}` produced unexpected violations: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_lpt_check_matches_sequential_violation_order() {
+        let scratch = Scratch::new("no-dyn-parallel-parity");
+        let fixtures = [
+            ("src/a_small_bad.rs", "pub fn a(_: &dyn Send) {}\n", 0usize),
+            ("src/b_large_clean.rs", "pub fn b() -> u32 { 1 }\n", 8192),
+            (
+                "src/c_mid_bad.rs",
+                "use std::any::Any;\npub fn c(x: &Foo) { let _ = x.downcast_ref::<u8>(); }\n",
+                1024,
+            ),
+            ("src/d_tiny_clean.rs", "pub struct D;\n", 16),
+            ("src/e_huge_bad.rs", "m!(Box<dyn Sync>);\n", 16384),
+            ("src/f_mid_bad.rs", r#"core::include!("other.rs");"#, 512),
+        ];
+        for (rel, body, pad) in fixtures {
+            let padding = "p".repeat(pad);
+            scratch.write(rel, &format!("// {padding}\n{body}"));
+        }
+
+        let mut files = Vec::new();
+        collect_rs_files(scratch.root(), 0, &mut files).expect("collect files");
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut sequential = Vec::new();
+        for (file, _) in &files {
+            let src = fs::read_to_string(file).expect("read seq");
+            let mut found = check_source(file, &src).expect("check seq");
+            sequential.append(&mut found);
+        }
+
+        for _ in 0..3 {
+            let parallel = check_files_parallel(&files).expect("check parallel");
+            assert_eq!(
+                parallel, sequential,
+                "parallel LPT violation list must match sequential order exactly"
             );
         }
     }

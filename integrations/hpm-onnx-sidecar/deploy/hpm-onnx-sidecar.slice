@@ -1,0 +1,18 @@
+# HPM ONNX Sentinel Sidecar cgroups v2 Resource Slice (SPEC-14 §4.1 / §6.2)
+# Enforces hard 512 MiB RAM cap (no swap) and 2-CPU ceiling so ML inference
+# can never starve the host Reth execution node or MDBX page cache.
+
+[Unit]
+Description=HPM ONNX Inference Sidecar Resource Slice (512 MiB RAM, 2 CPUs)
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=448M
+MemoryMax=512M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=200%
+TasksAccounting=yes
+TasksMax=32
+IOAccounting=yes

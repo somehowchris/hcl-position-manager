@@ -38,9 +38,17 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::str::FromStr as _;
 
-use alloy_primitives::{Address, B256, U256, address, keccak256};
+use alloy_consensus::TxEip1559;
+use alloy_consensus::transaction::Recovered;
+use alloy_eips::eip2930::AccessList;
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address, keccak256};
 use bytes::Bytes;
 use criterion::Criterion;
+use evm2::bytecode::Bytecode;
+use evm2::env::BlockEnvExt;
+use evm2::ethereum::{TxEnvelope, ethereum_tx_registry};
+use evm2::evm::{AccountInfo, DynDatabase as _, InMemoryDB};
+use evm2::{BaseEvmTypes, Evm, ExecutionConfig, Precompiles, SpecId, Version};
 use hpm_domain::{
     AssetId, BlockRef, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
@@ -69,13 +77,6 @@ use hpm_sim::{
     VerifiedExternalQuoteRequest, WitnessMissPolicy, compare_local_vs_external_quote,
     simulate_verified_external_quote,
 };
-use revm::context::TxEnv;
-use revm::context::result::{ExecutionResult, Output};
-use revm::database::InMemoryDB;
-use revm::primitives::hardfork::SpecId;
-use revm::primitives::{Bytes as RevmBytes, TxKind};
-use revm::state::{AccountInfo, Bytecode};
-use revm::{Context, DatabaseRef as _, ExecuteCommitEvm as _, MainBuilder as _, MainContext as _};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -751,6 +752,7 @@ fn make_route_request(
         gas_price_wei,
         l1_base_fee_wei,
         exclude_protocols: ProtocolMask::NONE,
+        exclude_protocol_ids: hpm_domain::ProtocolIdMask::NONE,
         budget: SolveBudget::WallClock {
             ms: solve_budget_ms,
         },
@@ -1082,9 +1084,9 @@ fn build_revm_witness_and_request(
     (witness, sim_req, router_codehash, erc20_codehash)
 }
 
-/// Result from an independent raw `revm 43.0.3` execution bypassing `hpm-sim` entirely so
+/// Result from an independent raw `evm2 1.0.0` execution bypassing `hpm-sim` entirely so
 /// gas usage and post-execution storage deltas are cross-checked non-tautologically.
-struct IndependentRawRevmOutcome {
+struct IndependentRawEvmOutcome {
     gas_used: u64,
     usdc_debited: U256,
     weth_credited: U256,
@@ -1093,149 +1095,126 @@ struct IndependentRawRevmOutcome {
 }
 
 /// Executes the exact same mock-router swap calldata against a completely independent standalone
-/// raw `revm 43.0.3` `InMemoryDB` + `Context::mainnet()` (`SpecId::OSAKA`, matching Base Beryl's
+/// raw `evm2 1.0.0` `InMemoryDB` + `Evm::<BaseEvmTypes>` (`SpecId::OSAKA`, matching Base Beryl's
 /// underlying EVM opcode/calldata gas schedule) without invoking any `hpm-sim` code.
 #[expect(
     clippy::too_many_lines,
-    reason = "standalone raw revm 43.0.3 InMemoryDB + Context::mainnet execution bypassing hpm-sim"
+    reason = "standalone raw evm2 1.0.0 InMemoryDB + Evm execution bypassing hpm-sim"
 )]
-fn execute_independent_raw_revm_swap(
+fn execute_independent_raw_evm_swap(
     fixture: &BenchFixture,
     initial_usdc: U256,
     router_target: Address,
     calldata: &[u8],
     gas_limit: u64,
-) -> Result<IndependentRawRevmOutcome, String> {
+) -> Result<IndependentRawEvmOutcome, String> {
     let erc20_code = build_mock_erc20_bytecode();
     let router_code = build_mock_oneinch_router_bytecode();
-    let erc20_bc = Bytecode::new_raw_checked(RevmBytes::copy_from_slice(&erc20_code))
-        .map_err(|e| format!("raw revm erc20 bytecode: {e:?}"))?;
-    let router_bc = Bytecode::new_raw_checked(RevmBytes::copy_from_slice(&router_code))
-        .map_err(|e| format!("raw revm router bytecode: {e:?}"))?;
+    let erc20_bc = Bytecode::new_raw_checked(AlloyBytes::copy_from_slice(&erc20_code))
+        .map_err(|e| format!("raw evm2 erc20 bytecode: {e:?}"))?;
+    let router_bc = Bytecode::new_raw_checked(AlloyBytes::copy_from_slice(&router_code))
+        .map_err(|e| format!("raw evm2 router bytecode: {e:?}"))?;
 
     let mut raw_db = InMemoryDB::default();
     raw_db.insert_account_info(
-        TRADER_EOA,
-        AccountInfo {
-            balance: U256::from(10u128.saturating_mul(WAD)),
-            nonce: 0,
-            code_hash: revm::primitives::KECCAK_EMPTY,
-            code: None,
-            ..AccountInfo::default()
-        },
+        &TRADER_EOA,
+        AccountInfo::default().with_balance(U256::from(10u128.saturating_mul(WAD))),
     );
-    raw_db.insert_account_info(COINBASE, AccountInfo::default());
+    raw_db.insert_account_info(&COINBASE, AccountInfo::default());
     raw_db.insert_account_info(
-        fixture.usdc_addr,
-        AccountInfo {
-            balance: U256::ZERO,
-            nonce: 1,
-            code_hash: keccak256(&erc20_code),
-            code: Some(erc20_bc.clone()),
-            ..AccountInfo::default()
-        },
+        &fixture.usdc_addr,
+        AccountInfo::default()
+            .with_nonce(1)
+            .with_code(erc20_bc.clone()),
     );
     raw_db.insert_account_info(
-        fixture.weth_addr,
-        AccountInfo {
-            balance: U256::ZERO,
-            nonce: 1,
-            code_hash: keccak256(&erc20_code),
-            code: Some(erc20_bc),
-            ..AccountInfo::default()
-        },
+        &fixture.weth_addr,
+        AccountInfo::default().with_nonce(1).with_code(erc20_bc),
     );
     raw_db.insert_account_info(
-        router_target,
-        AccountInfo {
-            balance: U256::ZERO,
-            nonce: 1,
-            code_hash: keccak256(&router_code),
-            code: Some(router_bc),
-            ..AccountInfo::default()
-        },
+        &router_target,
+        AccountInfo::default().with_nonce(1).with_code(router_bc),
     );
 
     let trader_slot =
         U256::from_be_slice(B256::left_padding_from(TRADER_EOA.as_slice()).as_slice());
-    raw_db
-        .insert_account_storage(fixture.usdc_addr, trader_slot, initial_usdc)
-        .map_err(|e| format!("raw revm seed usdc storage: {e}"))?;
+    raw_db.insert_account_storage(&fixture.usdc_addr, &trader_slot, &initial_usdc);
 
-    let mut evm = Context::mainnet()
-        .with_db(raw_db)
-        .modify_cfg_chained(|cfg| {
-            cfg.chain_id = Chain::Base.chain_id().0;
-            cfg.spec = SpecId::OSAKA;
-        })
-        .modify_block_chained(|blk| {
-            blk.number = U256::from(fixture.header.block_number);
-            blk.timestamp = U256::from(fixture.header.timestamp);
-            blk.beneficiary = COINBASE;
-            blk.basefee = u64::try_from(fixture.header.base_fee_per_gas).unwrap_or(u64::MAX);
-            blk.prevrandao = Some(B256::repeat_byte(0x88));
-        })
-        .build_mainnet();
+    let mut version = Version::new(SpecId::OSAKA);
+    version.chain_id = Chain::Base.chain_id().0;
+    let exec_cfg = ExecutionConfig::for_spec_and_version(SpecId::OSAKA, version);
+    let block = BlockEnvExt {
+        number: U256::from(fixture.header.block_number),
+        timestamp: U256::from(fixture.header.timestamp),
+        beneficiary: COINBASE,
+        gas_limit: U256::from(150_000_000u64),
+        basefee: U256::from(u64::try_from(fixture.header.base_fee_per_gas).unwrap_or(u64::MAX)),
+        prevrandao: U256::from_be_bytes(B256::repeat_byte(0x88).0),
+        ..BlockEnvExt::default()
+    };
 
-    let tx = TxEnv::builder()
-        .caller(TRADER_EOA)
-        .kind(TxKind::Call(router_target))
-        .data(RevmBytes::copy_from_slice(calldata))
-        .value(U256::ZERO)
-        .gas_limit(gas_limit.max(250_000))
-        .gas_price(BASE_GAS_PRICE_WEI.saturating_mul(2))
-        .gas_priority_fee(Some(1_000_000))
-        .nonce(0)
-        .chain_id(Some(Chain::Base.chain_id().0))
-        .build()
-        .map_err(|e| format!("raw revm tx build: {e:?}"))?;
+    let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+        exec_cfg,
+        SpecId::OSAKA,
+        block,
+        ethereum_tx_registry(SpecId::OSAKA),
+        raw_db,
+        Precompiles::base(SpecId::OSAKA),
+    );
+
+    let tx = Recovered::new_unchecked(
+        TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: 0,
+            gas_limit: gas_limit.max(250_000),
+            max_fee_per_gas: BASE_GAS_PRICE_WEI.saturating_mul(2),
+            max_priority_fee_per_gas: 1_000_000,
+            to: TxKind::Call(router_target),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: AlloyBytes::copy_from_slice(calldata),
+        }),
+        TRADER_EOA,
+    );
 
     let exec_result = evm
-        .transact_commit(tx)
-        .map_err(|e| format!("raw revm transact_commit: {e:?}"))?;
+        .transact(&tx)
+        .map_err(|e| format!("raw evm2 transact: {e:?}"))?
+        .commit();
 
+    if !exec_result.is_success() {
+        return Err(format!(
+            "independent raw evm2 execution did not succeed: {exec_result:?}"
+        ));
+    }
     let gas_used = exec_result.tx_gas_used();
-    let ret_bytes = match exec_result {
-        ExecutionResult::Success {
-            output: Output::Call(bytes),
-            ..
-        } => bytes,
-        other => {
-            return Err(format!(
-                "independent raw revm execution did not succeed: {other:?}"
-            ));
-        }
-    };
+    let ret_bytes = exec_result.output;
 
     if ret_bytes.len() != 64 {
         return Err(format!(
-            "independent raw revm expected 64 return bytes, got {}",
+            "independent raw evm2 expected 64 return bytes, got {}",
             ret_bytes.len()
         ));
     }
     let out_slice = ret_bytes
         .get(0..32)
-        .ok_or_else(|| String::from("missing raw revm return amount_out"))?;
+        .ok_or_else(|| String::from("missing raw evm2 return amount_out"))?;
     let in_slice = ret_bytes
         .get(32..64)
-        .ok_or_else(|| String::from("missing raw revm return amount_in"))?;
+        .ok_or_else(|| String::from("missing raw evm2 return amount_in"))?;
     let returned_amount_out = U256::from_be_slice(out_slice);
     let returned_amount_in = U256::from_be_slice(in_slice);
 
     let post_usdc = evm
-        .ctx
-        .journaled_state
-        .database
-        .storage_ref(fixture.usdc_addr, trader_slot)
-        .map_err(|e| format!("raw revm read post usdc storage: {e}"))?;
+        .overlay_db_mut()
+        .get_storage(&fixture.usdc_addr, &trader_slot)
+        .map_err(|e| format!("raw evm2 read post usdc storage: {e}"))?;
     let post_weth = evm
-        .ctx
-        .journaled_state
-        .database
-        .storage_ref(fixture.weth_addr, trader_slot)
-        .map_err(|e| format!("raw revm read post weth storage: {e}"))?;
+        .overlay_db_mut()
+        .get_storage(&fixture.weth_addr, &trader_slot)
+        .map_err(|e| format!("raw evm2 read post weth storage: {e}"))?;
 
-    Ok(IndependentRawRevmOutcome {
+    Ok(IndependentRawEvmOutcome {
         gas_used,
         usdc_debited: initial_usdc.saturating_sub(post_usdc),
         weth_credited: post_weth,
@@ -1403,6 +1382,11 @@ fn format_venue_tag(tag: PoolKindTag, pool_id: PoolId) -> String {
         PoolKindTag::CurveNg => "CurveNg",
         PoolKindTag::Pendle => "Pendle",
         PoolKindTag::Erc4626 => "ERC4626",
+        PoolKindTag::CurveCrypto => "CurveCrypto",
+        PoolKindTag::GyroElliptic => "GyroElliptic",
+        PoolKindTag::DiscreteBin => "DiscreteBin",
+        PoolKindTag::ProactivePmm => "ProactivePmm",
+        PoolKindTag::ShiftedCp => "ShiftedCp",
     };
     format!("{name}#{}", pool_id.0)
 }
@@ -1429,12 +1413,12 @@ fn run_full_deterministic_comparison(
     let mut all_revm_parity_pass = true;
     let mut e4021_verified = false;
 
-    let base_gas_ctx = GasContext {
-        gas_price_wei: BASE_GAS_PRICE_WEI,
-        l1_base_fee_wei: Some(BASE_L1_DA_FEE_WEI),
-        base_currency: fixture.usdc_asset,
-        output_token_id: TokenId(0), // WETH
-    };
+    let base_gas_ctx = GasContext::new(
+        BASE_GAS_PRICE_WEI,
+        Some(BASE_L1_DA_FEE_WEI),
+        fixture.usdc_asset,
+        TokenId(0),
+    );
 
     // Use a generous deterministic budget (5,000 ms) in the offline exact-U256 comparison table so
     // results are 100% bit-for-bit deterministic regardless of host CPU load (Criterion benchmarks
@@ -1556,9 +1540,9 @@ fn run_full_deterministic_comparison(
             .verify_integrity()
             .map_err(|e| format!("receipt integrity failed for {label}: {e}"))?;
 
-        // Independent raw `revm 43.0.3` execution (bypassing `hpm-sim` completely) so gas &
+        // Independent raw `evm2 1.0.0` execution (bypassing `hpm-sim` completely) so gas &
         // storage delta equality are verified non-tautologically against raw EVM execution!
-        let raw_exec = execute_independent_raw_revm_swap(
+        let raw_exec = execute_independent_raw_evm_swap(
             fixture,
             initial_usdc,
             parsed_target,
@@ -1987,12 +1971,12 @@ fn run_criterion_benchmarks(fixture: &BenchFixture) -> Result<(), String> {
 
     // 2. Opt-in 1inch v6 local verification overhead benchmarks (100k USD representative trade).
     let amt_100k = U256::from(100_000u128.saturating_mul(USDC_SCALE));
-    let gas_ctx = GasContext {
-        gas_price_wei: BASE_GAS_PRICE_WEI,
-        l1_base_fee_wei: Some(BASE_L1_DA_FEE_WEI),
-        base_currency: fixture.usdc_asset,
-        output_token_id: TokenId(0),
-    };
+    let gas_ctx = GasContext::new(
+        BASE_GAS_PRICE_WEI,
+        Some(BASE_L1_DA_FEE_WEI),
+        fixture.usdc_asset,
+        TokenId(0),
+    );
     let synth_100k = solve_synthetic_10part_onchain_split(fixture, amt_100k, gas_ctx)?;
     let calldata_100k = encode_mock_oneinch_swap_calldata(
         fixture.usdc_addr,

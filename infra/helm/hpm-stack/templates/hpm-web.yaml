@@ -57,7 +57,7 @@ spec:
             timeoutSeconds: 5
           readinessProbe:
             httpGet:
-              path: /
+              path: /api/runtime-config
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10

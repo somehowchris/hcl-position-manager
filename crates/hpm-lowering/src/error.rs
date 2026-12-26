@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "warning", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LoweringWarning {
-    /// Target contracts under Multicall3 observe `msg.sender == multicall3`, not the originating EOA.
+    /// Target contracts observe the Multicall ABI executor as `msg.sender`.
     Multicall3CallerContext {
-        /// Canonical Multicall3 contract address.
+        /// Actual executor contract address.
         multicall3: Address,
         /// Number of sub-calls executed under Multicall3 caller context.
         call_count: usize,
@@ -97,6 +97,12 @@ pub enum LoweringError {
         code: DiagCode,
         /// Detailed explanation.
         detail: String,
+    },
+    /// The routed Makina program needs a governance-authorized active root.
+    #[error("[{code}] Makina route requires authorization under the active governance root")]
+    MakinaAuthorizationMissing {
+        /// Canonical Makina authorization diagnostic.
+        code: DiagCode,
     },
     /// Makina Merkle leaf + proof failed verification against the active onchain root (`E5015`).
     #[error(

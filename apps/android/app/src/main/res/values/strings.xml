@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Glacier Ledger</string>
+    <string name="app_wordmark">Glacier</string>
+    <string name="channel_sentinel_name">Sentinel Critical Shield</string>
+    <string name="channel_sentinel_desc">High-priority exploit detection and post-condition guard alerts.</string>
+    <string name="channel_signing_name">External Signing Handoff</string>
+    <string name="channel_signing_desc">Live Plan ID and TTL countdown visible over external wallet apps.</string>
+    <string name="channel_saga_name">Cross-Chain Sagas</string>
+    <string name="channel_saga_desc">RPC-verified bridge transit, finality confirmations, and Wave 1 re-simulation prompts.</string>
+    <string name="channel_tx_name">Transaction Inclusion</string>
+    <string name="channel_tx_desc">Pending transaction confirmation progress against settle_confirmations.</string>
+    <string name="channel_passive_name">Passive Summaries</string>
+    <string name="channel_passive_desc">Low-priority threshold policy and shadow mode summaries.</string>
+</resources>

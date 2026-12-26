@@ -16,16 +16,20 @@ use hpm_execution_ir::model::{
 use redb::{ReadableTable, Table as RedbTable};
 
 use super::codec::{
-    EARMARK_KEY_LEN, EarmarkRow, FinalEntry, ID_KEY_LEN, PendingRow, STORE_SCHEMA_VERSION,
-    binding_key, binding_prefix, check_version, decode, earmark_key, final_key, pending_key,
-    run_key,
+    ACTIVE_RUN_KEY_LEN, EARMARK_KEY_LEN, EarmarkRow, FinalEntry, ID_KEY_LEN, PendingRow,
+    STORE_SCHEMA_VERSION, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
+    check_version, decode, earmark_key, earmark_key_from_holder_index, final_key,
+    landed_pending_block_bounds, parse_landed_pending_key, pending_key, run_key,
 };
 use super::store::{
-    PendingMove, all_rows, chain_bindings, chain_earmarks, check_earmark, decode_row, get_row,
-    in_flight, is_open, keyed_address, normalized, pending_move, put, put_earmark, release_held,
-    run_holder, stored_version,
+    EarmarkTables, PendingMove, all_rows, chain_bindings, chain_earmarks, check_earmark,
+    decode_row, get_row, is_open, keyed_address, landed_at, normalized, pending_move, put,
+    release_held, run_holder, stored_version, sync_pending_indexes,
 };
-use super::tables::{BINDINGS, EARMARKS, META, PENDING, RUNS};
+use super::tables::{
+    BINDINGS, EARMARKS, IDX_ACTIVE_EARMARKS, IDX_ACTIVE_RUNS, IDX_INFLIGHT_PENDING,
+    IDX_LANDED_PENDING, META, PENDING, RUNS,
+};
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
 
 impl StateStore {
@@ -42,21 +46,6 @@ impl StateStore {
     /// Storage, decoding and version failures.
     pub fn unsettled_sources(&self) -> Result<Vec<(Chain, B256, u64)>, StateError> {
         self.read(|txn| {
-            let mut sources = Vec::new();
-            for binding in all_rows::<_, BindingRecord>(&txn.open_table(BINDINGS)?)? {
-                if let Finality::Settled { block, block_hash } = binding.finality {
-                    sources.push((binding.chain, block_hash, block));
-                }
-            }
-            for row in all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)? {
-                sources.extend(landed_at(&row));
-            }
-            for row in all_rows::<_, EarmarkRow>(&txn.open_table(EARMARKS)?)? {
-                let earmark = row.record;
-                if earmark.state != EarmarkState::Exhausted {
-                    sources.push((earmark.key.chain, earmark.block_hash, earmark.block));
-                }
-            }
             let meta = txn.open_table(META)?;
             let mut finals = BTreeMap::new();
             for chain in Chain::ALL {
@@ -64,7 +53,42 @@ impl StateStore {
                     finals.insert(chain, entry.block);
                 }
             }
-            sources.retain(|(chain, _, number)| finals.get(chain).is_none_or(|safe| number > safe));
+            let is_unsettled =
+                |chain: Chain, number: u64| finals.get(&chain).is_none_or(|&safe| number > safe);
+
+            let mut sources = Vec::new();
+            for binding in all_rows::<_, BindingRecord>(&txn.open_table(BINDINGS)?)? {
+                if let Finality::Settled { block, block_hash } = binding.finality
+                    && is_unsettled(binding.chain, block)
+                {
+                    sources.push((binding.chain, block_hash, block));
+                }
+            }
+            let landed_idx = txn.open_table(IDX_LANDED_PENDING)?;
+            for entry in landed_idx.iter()? {
+                let (idx_key, block) = entry?;
+                let block_number = block.value();
+                if let Some((chain, block_hash, _)) = parse_landed_pending_key(idx_key.value())
+                    && is_unsettled(chain, block_number)
+                {
+                    sources.push((chain, block_hash, block_number));
+                }
+            }
+            let earmarks_table = txn.open_table(EARMARKS)?;
+            let active_earmarks = txn.open_table(IDX_ACTIVE_EARMARKS)?;
+            for entry in active_earmarks.iter()? {
+                let (idx_key, _) = entry?;
+                if let Some(ek) = earmark_key_from_holder_index(idx_key.value())
+                    && let Some(row) = get_row::<_, EarmarkRow>(&earmarks_table, &ek)?
+                {
+                    let earmark = row.record;
+                    if earmark.state != EarmarkState::Exhausted
+                        && is_unsettled(earmark.key.chain, earmark.block)
+                    {
+                        sources.push((earmark.key.chain, earmark.block_hash, earmark.block));
+                    }
+                }
+            }
             sources.sort_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
             sources.dedup();
             Ok(sources)
@@ -105,14 +129,25 @@ impl StateStore {
     pub fn drop_reorged(&self, chain: Chain, block_hash: B256) -> Result<(), StateError> {
         self.write(|txn| {
             let mut pending = txn.open_table(PENDING)?;
-            let reorged: Vec<PendingRow> = all_rows::<_, PendingRow>(&pending)?
-                .into_iter()
-                .filter(|row| row.record.chain == chain && landed_in(row, block_hash))
-                .collect();
+            let mut inflight_idx = txn.open_table(IDX_INFLIGHT_PENDING)?;
+            let mut landed_idx = txn.open_table(IDX_LANDED_PENDING)?;
+            let (first, last) = landed_pending_block_bounds(chain, block_hash);
+            let mut reorged = Vec::new();
+            for entry in landed_idx.range(&first..=&last)? {
+                let (idx_key, _) = entry?;
+                if let Some((_, _, pk)) = parse_landed_pending_key(idx_key.value())
+                    && let Some(row) = get_row::<_, PendingRow>(&pending, &pk)?
+                    && row.record.chain == chain
+                    && landed_in(&row, block_hash)
+                {
+                    reorged.push(row);
+                }
+            }
             let txs: BTreeSet<B256> = reorged.iter().filter_map(|row| row.trail.tx_hash).collect();
             let mut reorged_min_step: BTreeMap<RunId, u16> = BTreeMap::new();
             let mut bindings = txn.open_table(BINDINGS)?;
             for mut row in reorged {
+                let old_landed = landed_at(&row);
                 let state = rebroadcast(&row)?;
                 if pending_move(&row.record.state, &state) != PendingMove::Allowed {
                     return Err(StateError::PendingTransition {
@@ -136,27 +171,31 @@ impl StateStore {
                     &pending_key(&row.record.executable),
                     &row,
                 )?;
+                sync_pending_indexes(&mut inflight_idx, &mut landed_idx, old_landed, &row)?;
             }
-            let mut earmarks = txn.open_table(EARMARKS)?;
+            drop(pending);
+            drop(landed_idx);
+
+            let mut earmarks = EarmarkTables::open(txn)?;
+            let mut active_runs = txn.open_table(IDX_ACTIVE_RUNS)?;
             let open_runs = if reorged_min_step.is_empty() {
-                all_rows::<_, ApplyRun>(&txn.open_table(RUNS)?)?
-                    .into_iter()
-                    .filter(|run| is_open(&run.state))
-                    .map(|run| run.run)
-                    .collect()
+                open_run_ids(&active_runs)?
             } else {
-                let runs_with_inflight: BTreeSet<RunId> = all_rows::<_, PendingRow>(&pending)?
-                    .into_iter()
-                    .filter(|row| in_flight(&row.record.state))
-                    .map(|row| row.record.run)
-                    .collect();
+                let mut runs_with_inflight: BTreeSet<RunId> = BTreeSet::new();
+                for entry in inflight_idx.iter()? {
+                    let (_, run_bytes) = entry?;
+                    runs_with_inflight.insert(RunId(B256::from(*run_bytes.value())));
+                }
                 reconcile_reorged_runs(
                     &mut txn.open_table(RUNS)?,
+                    &mut active_runs,
                     &mut earmarks,
                     &reorged_min_step,
                     &runs_with_inflight,
                 )?
             };
+            drop(active_runs);
+            drop(inflight_idx);
             drop_earmarks(&mut earmarks, chain, block_hash, &txs, &open_runs)?;
             drop_bindings(&mut bindings, chain, block_hash)
         })
@@ -232,23 +271,18 @@ fn final_entry(
     Ok(entry)
 }
 
-/// `(chain, block hash, number)` of the block a pending record is included or settled in.
-fn landed_at(row: &PendingRow) -> Option<(Chain, B256, u64)> {
-    match row.record.state {
-        PendingState::Included {
-            block, block_hash, ..
-        } => Some((row.record.chain, block_hash, block)),
-        PendingState::Settled { block } => row
-            .trail
-            .block_hash
-            .map(|block_hash| (row.record.chain, block_hash, block)),
-        PendingState::Written { .. }
-        | PendingState::Exported { .. }
-        | PendingState::Broadcast { .. }
-        | PendingState::Reverted { .. }
-        | PendingState::Dropped { .. }
-        | PendingState::Abandoned => None,
+/// Every currently open `RunId` read directly from `IDX_ACTIVE_RUNS` without JSON decoding.
+fn open_run_ids(
+    active_runs: &impl ReadableTable<&'static [u8; ACTIVE_RUN_KEY_LEN], ()>,
+) -> Result<BTreeSet<RunId>, StateError> {
+    let mut ids = BTreeSet::new();
+    for entry in active_runs.iter()? {
+        let (idx_key, _) = entry?;
+        if let Some(run_id) = active_run_id_from_key(idx_key.value()) {
+            ids.insert(run_id);
+        }
     }
+    Ok(ids)
 }
 
 /// Whether a pending record was included or settled in block `block_hash`.
@@ -286,11 +320,21 @@ fn restore_binding(
 /// in-flight pending records. Returns the set of open `RunId`s after reconciliation.
 fn reconcile_reorged_runs(
     runs_table: &mut RedbTable<'_, &'static [u8; ID_KEY_LEN], &'static [u8]>,
-    earmarks: &mut RedbTable<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    active_runs: &mut RedbTable<'_, &'static [u8; ACTIVE_RUN_KEY_LEN], ()>,
+    earmarks: &mut EarmarkTables<'_>,
     reorged_min_step: &BTreeMap<RunId, u16>,
     runs_with_inflight: &BTreeSet<RunId>,
 ) -> Result<BTreeSet<RunId>, StateError> {
-    let mut all = all_rows::<_, ApplyRun>(&*runs_table)?;
+    let mut relevant_ids = open_run_ids(&*active_runs)?;
+    relevant_ids.extend(reorged_min_step.keys().copied());
+    relevant_ids.extend(runs_with_inflight.iter().copied());
+
+    let mut all = Vec::with_capacity(relevant_ids.len());
+    for run_id in relevant_ids {
+        if let Some(run) = get_row::<_, ApplyRun>(&*runs_table, &run_key(&run_id))? {
+            all.push(run);
+        }
+    }
     let mut modified: BTreeSet<RunId> = BTreeSet::new();
 
     for run in &mut all {
@@ -358,11 +402,18 @@ fn reconcile_reorged_runs(
 
     let mut open_runs = BTreeSet::new();
     for run in &all {
-        if is_open(&run.state) {
+        let open = is_open(&run.state);
+        if open {
             open_runs.insert(run.run);
         }
         if modified.contains(&run.run) {
             put(runs_table, Table::Runs, &run_key(&run.run), run)?;
+            let key = active_run_key(run_holder(run), run.run);
+            if open {
+                active_runs.insert(&key, ())?;
+            } else {
+                active_runs.remove(&key)?;
+            }
         }
     }
 
@@ -379,17 +430,21 @@ fn reconcile_reorged_runs(
 /// tokens that never arrived keeps no earmark, and a transaction that spent one sits in a later
 /// block of the same branch: the receipt that lands again recreates it).
 fn drop_earmarks(
-    earmarks: &mut RedbTable<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    earmarks: &mut EarmarkTables<'_>,
     chain: Chain,
     block_hash: B256,
     txs: &BTreeSet<B256>,
     open_runs: &BTreeSet<RunId>,
 ) -> Result<(), StateError> {
-    for mut row in chain_earmarks(&*earmarks, chain)? {
+    for mut row in chain_earmarks(&earmarks.primary, chain)? {
         if row.record.block_hash == block_hash {
-            earmarks.remove(&earmark_key(&row.record.key))?;
+            earmarks.remove_row(&row)?;
             continue;
         }
+        if txs.is_empty() {
+            continue;
+        }
+        let prev_reserved = row.record.reserved.map(|(by, _)| by);
         let mut removed_by_run: BTreeMap<RunId, u128> = BTreeMap::new();
         let mut removed_any = false;
         let mut kept = Vec::with_capacity(row.record.spent.len());
@@ -428,7 +483,7 @@ fn drop_earmarks(
                 }
             }
             row.record = normalized(row.record)?;
-            put_earmark(earmarks, &row)?;
+            earmarks.put_row(&row, prev_reserved)?;
         }
     }
     Ok(())

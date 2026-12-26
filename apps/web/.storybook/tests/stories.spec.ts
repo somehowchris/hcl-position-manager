@@ -5,7 +5,7 @@ const axeTags = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"];
 
 async function captureCanvas(page: Page, info: TestInfo, name = "canvas.png") {
   await page.evaluate(async () => { await document.fonts.ready; });
-  await page.screenshot({ path: info.outputPath(name), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: info.outputPath(name), fullPage: true, animations: "disabled", scale: "css" });
 }
 
 async function analyzeStoryA11y(page: Page) {

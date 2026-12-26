@@ -10,19 +10,22 @@
     reason = "utoipa::path params macro generates qualified extractor paths in __path_* helper structs"
 )]
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt as _, StreamExt as _};
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _, stream};
 use hpm_domain::DiagCode;
 use hpm_hcl::{CompileMode, compile_str};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::broadcast;
+use tokio::time::{Instant as TokioInstant, Interval, MissedTickBehavior};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::dto::CompileResponse;
@@ -34,6 +37,7 @@ use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
 
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
 const X_ACCEL_BUFFERING_HEADER: HeaderName = HeaderName::from_static("x-accel-buffering");
+const SSE_KEEPALIVE_COMMENT: &[u8] = b": keepalive\n\n";
 
 /// Query parameters scoping `GET /v1/events` SSE stream subscriptions.
 #[derive(Clone, Debug, Default, Deserialize, IntoParams)]
@@ -95,7 +99,7 @@ pub enum WsServerMessage {
     /// Live or replayed telemetry event envelope.
     Event {
         /// Canonical [`StreamEventEnvelope`].
-        envelope: StreamEventEnvelope,
+        envelope: Box<StreamEventEnvelope>,
     },
     /// Structured WebSocket command error.
     Error {
@@ -104,6 +108,132 @@ pub enum WsServerMessage {
         /// Human-readable error detail.
         message: String,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeartbeatActivity {
+    Idle,
+    Active,
+}
+
+/// Zero-`dyn`, zero-copy SSE stream state pulling shared pre-formatted `Bytes` frames directly
+/// from `EventBus` via `try_recv()` fast-path + `tokio::select!` without a per-client
+/// `tokio::spawn` task, `mpsc` channel, or `ReusableBoxFuture` wrapper.
+struct SseStreamState {
+    state: ApiState,
+    session_key: String,
+    query: EventsQuery,
+    pending: VecDeque<Bytes>,
+    live_rx: broadcast::Receiver<Arc<StreamEventEnvelope>>,
+    heartbeat: Interval,
+    activity: HeartbeatActivity,
+    last_sent_seq: u64,
+    sent_count: usize,
+    done: bool,
+}
+
+impl Drop for SseStreamState {
+    fn drop(&mut self) {
+        self.state.metrics().adjust_sse_clients(-1);
+    }
+}
+
+impl SseStreamState {
+    fn record_event_sent(&mut self) {
+        self.sent_count = self.sent_count.saturating_add(1);
+        if self
+            .query
+            .max_events
+            .is_some_and(|max| self.sent_count >= max)
+        {
+            self.done = true;
+        }
+    }
+
+    async fn next_frame(&mut self) -> Option<Result<Bytes, Infallible>> {
+        if self.done {
+            return None;
+        }
+        if let Some(frame) = self.pending.pop_front() {
+            self.record_event_sent();
+            self.activity = HeartbeatActivity::Active;
+            return Some(Ok(frame));
+        }
+
+        // Synchronous `try_recv` fast path: lets Hyper pull burst-queued `Bytes` chunks into its
+        // vectored write buffer without async `select!` or boxed future overhead.
+        loop {
+            match self.live_rx.try_recv() {
+                Ok(ev) => {
+                    if ev.seq <= self.last_sent_seq
+                        || !ev.is_visible_to_session(self.session_key.as_str())
+                        || !matches_query(ev.as_ref(), &self.query)
+                    {
+                        continue;
+                    }
+                    self.last_sent_seq = ev.seq;
+                    self.record_event_sent();
+                    self.activity = HeartbeatActivity::Active;
+                    return Some(Ok(ev.sse_frame_bytes()));
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    let latest = self.state.events().latest_seq();
+                    let resync = resync_required_event(latest, latest, now_unix_ms());
+                    self.record_event_sent();
+                    self.activity = HeartbeatActivity::Active;
+                    return Some(Ok(resync.sse_frame_bytes()));
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    self.done = true;
+                    return None;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                recv = self.live_rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if ev.seq <= self.last_sent_seq
+                                || !ev.is_visible_to_session(self.session_key.as_str())
+                                || !matches_query(ev.as_ref(), &self.query)
+                            {
+                                continue;
+                            }
+                            self.last_sent_seq = ev.seq;
+                            self.record_event_sent();
+                            self.activity = HeartbeatActivity::Active;
+                            return Some(Ok(ev.sse_frame_bytes()));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let latest = self.state.events().latest_seq();
+                            let resync = resync_required_event(latest, latest, now_unix_ms());
+                            self.record_event_sent();
+                            self.activity = HeartbeatActivity::Active;
+                            return Some(Ok(resync.sse_frame_bytes()));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.done = true;
+                            return None;
+                        }
+                    }
+                }
+                _ = self.heartbeat.tick() => {
+                    let hb = heartbeat_event(self.state.events().latest_seq(), now_unix_ms());
+                    if self.activity == HeartbeatActivity::Idle {
+                        self.pending.push_back(hb.sse_frame_bytes());
+                        return Some(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT)));
+                    }
+                    self.activity = HeartbeatActivity::Idle;
+                    self.record_event_sent();
+                    return Some(Ok(hb.sse_frame_bytes()));
+                }
+            }
+        }
+    }
 }
 
 /// Server-Sent Events (SSE) telemetry stream (`GET /v1/events`).
@@ -119,10 +249,6 @@ pub enum WsServerMessage {
     responses(
         (status = 200, description = "text/event-stream Server-Sent Events telemetry stream", content_type = "text/event-stream", body = String)
     )
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "SSE task drives Last-Event-ID ring-buffer replay, stream.resync_required, live broadcast, and 15s keepalive"
 )]
 pub async fn get_events_sse(
     State(state): State<ApiState>,
@@ -140,7 +266,7 @@ pub async fn get_events_sse(
 
     // Subscribe to live broadcast BEFORE reading ring buffer so zero events are lost between
     // replay and live tailing!
-    let mut live_rx = state.events().subscribe();
+    let live_rx = state.events().subscribe();
     let replay_opt = last_event_id.map(|cursor| {
         state
             .events()
@@ -148,137 +274,80 @@ pub async fn get_events_sse(
     });
     let heartbeat_dur = state.config().sse_heartbeat();
 
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
-    tokio::spawn(async move {
-        struct SseClientGuard {
-            state: ApiState,
-        }
-        impl Drop for SseClientGuard {
-            fn drop(&mut self) {
-                self.state.metrics().adjust_sse_clients(-1);
-            }
-        }
-        state.metrics().adjust_sse_clients(1);
-        let guard = SseClientGuard { state };
+    let mut pending = VecDeque::new();
+    let mut last_sent_seq = last_event_id.unwrap_or(0);
 
-        let mut sent_count = 0usize;
-        let mut last_sent_seq = last_event_id.unwrap_or(0);
-
-        if let Some(replay) = replay_opt {
-            match replay {
-                ReplayResult::Events(missed) => {
-                    for ev in missed {
-                        if !matches_query(ev.as_ref(), &query) {
-                            continue;
-                        }
-                        if send_sse_envelope(&tx, ev.as_ref()).await.is_err() {
-                            return;
-                        }
-                        last_sent_seq = last_sent_seq.max(ev.seq);
-                        sent_count = sent_count.saturating_add(1);
-                        if query.max_events.is_some_and(|max| sent_count >= max) {
-                            return;
-                        }
+    if let Some(replay) = replay_opt {
+        match replay {
+            ReplayResult::Events(missed) => {
+                for ev in missed {
+                    if !matches_query(ev.as_ref(), &query) {
+                        continue;
+                    }
+                    last_sent_seq = last_sent_seq.max(ev.seq);
+                    pending.push_back(ev.sse_frame_bytes());
+                    if query.max_events.is_some_and(|max| pending.len() >= max) {
+                        break;
                     }
                 }
-                ReplayResult::ResyncRequired {
+            }
+            ReplayResult::ResyncRequired {
+                oldest_available_seq,
+                tail,
+            } => {
+                let resync = resync_required_event(
+                    oldest_available_seq.saturating_sub(1),
                     oldest_available_seq,
-                    tail,
-                } => {
-                    let resync = resync_required_event(
-                        oldest_available_seq.saturating_sub(1),
-                        oldest_available_seq,
-                        now_unix_ms(),
-                    );
-                    if send_sse_envelope(&tx, &resync).await.is_err() {
-                        return;
-                    }
-                    sent_count = sent_count.saturating_add(1);
-                    if query.max_events.is_some_and(|max| sent_count >= max) {
-                        return;
-                    }
+                    now_unix_ms(),
+                );
+                pending.push_back(resync.sse_frame_bytes());
+                if query.max_events.is_none_or(|max| pending.len() < max) {
                     for ev in tail {
                         if !matches_query(ev.as_ref(), &query) {
                             continue;
                         }
-                        if send_sse_envelope(&tx, ev.as_ref()).await.is_err() {
-                            return;
-                        }
                         last_sent_seq = last_sent_seq.max(ev.seq);
-                        sent_count = sent_count.saturating_add(1);
-                        if query.max_events.is_some_and(|max| sent_count >= max) {
-                            return;
+                        pending.push_back(ev.sse_frame_bytes());
+                        if query.max_events.is_some_and(|max| pending.len() >= max) {
+                            break;
                         }
-                    }
-                }
-            }
-        } else {
-            // Fresh connection without Last-Event-ID: emit an immediate heartbeat frame with current seq.
-            let hb = heartbeat_event(guard.state.events().latest_seq(), now_unix_ms());
-            if send_sse_envelope(&tx, &hb).await.is_err() {
-                return;
-            }
-            sent_count = sent_count.saturating_add(1);
-            if query.max_events.is_some_and(|max| sent_count >= max) {
-                return;
-            }
-        }
-
-        let mut ticker = tokio::time::interval(heartbeat_dur);
-        let _ = ticker.tick().await; // consume immediate first tick
-
-        loop {
-            tokio::select! {
-                recv = live_rx.recv() => {
-                    match recv {
-                        Ok(ev) => {
-                            if ev.seq <= last_sent_seq
-                                || !ev.is_visible_to_session(session_key.as_str())
-                                || !matches_query(ev.as_ref(), &query)
-                            {
-                                continue;
-                            }
-                            if send_sse_envelope(&tx, ev.as_ref()).await.is_err() {
-                                break;
-                            }
-                            last_sent_seq = ev.seq;
-                            sent_count = sent_count.saturating_add(1);
-                            if query.max_events.is_some_and(|max| sent_count >= max) {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let latest = guard.state.events().latest_seq();
-                            let resync = resync_required_event(latest, latest, now_unix_ms());
-                            if send_sse_envelope(&tx, &resync).await.is_err() {
-                                break;
-                            }
-                            sent_count = sent_count.saturating_add(1);
-                            if query.max_events.is_some_and(|max| sent_count >= max) {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = ticker.tick() => {
-                    let hb = heartbeat_event(guard.state.events().latest_seq(), now_unix_ms());
-                    if send_sse_envelope(&tx, &hb).await.is_err() {
-                        break;
-                    }
-                    sent_count = sent_count.saturating_add(1);
-                    if query.max_events.is_some_and(|max| sent_count >= max) {
-                        break;
                     }
                 }
             }
         }
+    } else {
+        // Fresh connection without Last-Event-ID: emit an immediate heartbeat frame with current seq.
+        let hb = heartbeat_event(state.events().latest_seq(), now_unix_ms());
+        pending.push_back(hb.sse_frame_bytes());
+    }
+
+    let mut heartbeat =
+        tokio::time::interval_at(TokioInstant::now() + heartbeat_dur, heartbeat_dur);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    state.metrics().adjust_sse_clients(1);
+    let stream_state = Box::new(SseStreamState {
+        state,
+        session_key,
+        query,
+        pending,
+        live_rx,
+        heartbeat,
+        activity: HeartbeatActivity::Idle,
+        last_sent_seq,
+        sent_count: 0,
+        done: false,
+    });
+    let stream = stream::unfold(stream_state, |mut st| async move {
+        let item = st.next_frame().await?;
+        Some((item, st))
     });
 
-    let stream = ReceiverStream::new(rx);
-    let sse =
-        Sse::new(stream).keep_alive(KeepAlive::new().interval(heartbeat_dur).text("keepalive"));
-    let mut resp = sse.into_response();
+    let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-transform"),
@@ -307,16 +376,35 @@ fn matches_query(ev: &StreamEventEnvelope, q: &EventsQuery) -> bool {
     true
 }
 
-async fn send_sse_envelope(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    ev: &StreamEventEnvelope,
-) -> Result<(), ()> {
-    let payload = serde_json::to_string(ev).map_err(|_| ())?;
-    let event = Event::default()
-        .id(format!("{}", ev.seq))
-        .event(ev.event.as_str())
-        .data(payload);
-    tx.send(Ok(event)).await.map_err(|_| ())
+/// Zero-copy borrowed serialization mirror of [`WsServerMessage`] for WebSocket fanout and
+/// replay without copying [`StreamEventEnvelope`] or [`CompileResponse`] payloads.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsServerMessageRef<'a> {
+    Connected { latest_seq: u64 },
+    Pong { timestamp_unix_ms: u64 },
+    CheckResult { result: &'a CompileResponse },
+    Event { envelope: &'a StreamEventEnvelope },
+    Error { code: &'a str, message: &'a str },
+}
+
+/// Encodes a WebSocket `event` frame reusing `ev.serialized_json` when pre-serialized (O(1)
+/// zero-reserialization fanout), falling back to borrowed [`WsServerMessageRef::Event`].
+fn encode_ws_event_frame(ev: &StreamEventEnvelope) -> Result<String, serde_json::Error> {
+    if !ev.serialized_json.is_empty() {
+        const PREFIX: &str = r#"{"type":"event","envelope":"#;
+        let mut frame = String::with_capacity(
+            PREFIX
+                .len()
+                .saturating_add(ev.serialized_json.len())
+                .saturating_add(1),
+        );
+        frame.push_str(PREFIX);
+        frame.push_str(ev.serialized_json.as_ref());
+        frame.push('}');
+        return Ok(frame);
+    }
+    serde_json::to_string(&WsServerMessageRef::Event { envelope: ev })
 }
 
 /// WebSocket live telemetry & HCL editor check endpoint (`GET /v1/ws`).
@@ -346,9 +434,6 @@ pub async fn get_ws(
     session_ext: Option<Extension<AuthenticatedSession>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let trace_id = extract_trace_id(ext.as_ref());
-    let session_key =
-        session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let Some(origin_header) = headers.get(header::ORIGIN) else {
         return Err(ApiError::Forbidden {
             diag_code: DiagCode::E5005,
@@ -357,7 +442,7 @@ pub async fn get_ws(
                 "WebSocket upgrade strictly requires an `Origin` header matching server allowed_origins (CSWSH protection)",
             ),
             instance: String::from("/v1/ws"),
-            trace_id,
+            trace_id: extract_trace_id(ext.as_ref()),
         });
     };
     let Ok(origin) = origin_header.to_str() else {
@@ -366,7 +451,7 @@ pub async fn get_ws(
             title: "Cross-Origin WebSocket Rejected",
             detail: String::from("malformed non-ASCII `Origin` header on WebSocket upgrade"),
             instance: String::from("/v1/ws"),
-            trace_id,
+            trace_id: extract_trace_id(ext.as_ref()),
         });
     };
     let allowed = state
@@ -382,9 +467,11 @@ pub async fn get_ws(
                 "WebSocket `Origin` `{origin}` is not present in server allowed_origins allowlist"
             ),
             instance: String::from("/v1/ws"),
-            trace_id,
+            trace_id: extract_trace_id(ext.as_ref()),
         });
     }
+    let session_key =
+        session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let max_bytes = state.config().ws_max_message_bytes;
     Ok(ws
         .max_message_size(max_bytes)
@@ -406,7 +493,7 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
     let (mut sender, mut receiver) = socket.split();
     let mut live_rx = guard.state.events().subscribe();
 
-    let hello = WsServerMessage::Connected {
+    let hello = WsServerMessageRef::Connected {
         latest_seq: guard.state.events().latest_seq(),
     };
     if send_ws_json(&mut sender, &hello).await.is_err() {
@@ -418,12 +505,16 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
             inbound = receiver.next() => {
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
-                        let response =
-                            process_ws_command(&guard.state, session_key.as_str(), text.as_str());
-                        for msg in response {
-                            if send_ws_json(&mut sender, &msg).await.is_err() {
-                                return;
-                            }
+                        if handle_ws_command(
+                            &guard.state,
+                            session_key.as_str(),
+                            text.as_str(),
+                            &mut sender,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -441,15 +532,14 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
                         if !ev.is_visible_to_session(session_key.as_str()) {
                             continue;
                         }
-                        let envelope = copy_stream_envelope(ev.as_ref());
-                        if send_ws_json(&mut sender, &WsServerMessage::Event { envelope }).await.is_err() {
+                        if send_ws_event(&mut sender, ev.as_ref()).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let latest = guard.state.events().latest_seq();
                         let envelope = resync_required_event(latest, latest, now_unix_ms());
-                        if send_ws_json(&mut sender, &WsServerMessage::Event { envelope }).await.is_err() {
+                        if send_ws_event(&mut sender, &envelope).await.is_err() {
                             break;
                         }
                     }
@@ -460,87 +550,208 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
     }
 }
 
-fn process_ws_command(state: &ApiState, session_key: &str, raw: &str) -> Vec<WsServerMessage> {
+async fn handle_ws_command(
+    state: &ApiState,
+    session_key: &str,
+    raw: &str,
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> Result<(), ()> {
     let parsed: Result<WsClientCommand, _> = serde_json::from_str(raw);
     match parsed {
-        Ok(WsClientCommand::Ping) => vec![WsServerMessage::Pong {
-            timestamp_unix_ms: now_unix_ms(),
-        }],
+        Ok(WsClientCommand::Ping) => {
+            send_ws_json(
+                sender,
+                &WsServerMessageRef::Pong {
+                    timestamp_unix_ms: now_unix_ms(),
+                },
+            )
+            .await
+        }
         Ok(WsClientCommand::CheckHcl { path, source }) => {
-            let opts = state
-                .protocol_modules()
-                .build_compile_options(CompileMode::Check);
-            let outcome = compile_str(
-                path.as_deref().unwrap_or("editor.hcl"),
-                source.as_str(),
-                Some(state.runtime().registry()),
-                &opts,
-            );
-            let compiled = CompileResponse::from_outcome(&outcome, source.as_str(), None);
-            vec![WsServerMessage::CheckResult {
-                result: Box::new(compiled),
-            }]
+            let Some(permit) = state.acquire_cpu_permit().await else {
+                return send_ws_json(
+                    sender,
+                    &WsServerMessageRef::Error {
+                        code: "HPM-E8001",
+                        message: "API CPU work queue unavailable",
+                    },
+                )
+                .await;
+            };
+            let worker_state = state.share();
+            let Ok(compiled) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let opts = worker_state.base_compile_options(CompileMode::Check);
+                let outcome = compile_str(
+                    path.as_deref().unwrap_or("editor.hcl"),
+                    source.as_str(),
+                    Some(worker_state.runtime().registry()),
+                    opts,
+                );
+                CompileResponse::from_outcome(&outcome, source.as_str(), None)
+            })
+            .await
+            else {
+                return send_ws_json(
+                    sender,
+                    &WsServerMessageRef::Error {
+                        code: "HPM-E8001",
+                        message: "live HCL check worker failed",
+                    },
+                )
+                .await;
+            };
+            send_ws_json(
+                sender,
+                &WsServerMessageRef::CheckResult { result: &compiled },
+            )
+            .await
         }
         Ok(WsClientCommand::Replay { since_seq }) => {
             match state
                 .events()
                 .replay_since_for_session(since_seq, session_key)
             {
-                ReplayResult::Events(events) => events
-                    .iter()
-                    .map(|ev| WsServerMessage::Event {
-                        envelope: copy_stream_envelope(ev.as_ref()),
-                    })
-                    .collect(),
+                ReplayResult::Events(events) => {
+                    for ev in &events {
+                        send_ws_event(sender, ev.as_ref()).await?;
+                    }
+                }
                 ReplayResult::ResyncRequired {
                     oldest_available_seq,
                     tail,
                 } => {
-                    let mut out = Vec::with_capacity(tail.len().saturating_add(1));
-                    out.push(WsServerMessage::Event {
-                        envelope: resync_required_event(
-                            oldest_available_seq.saturating_sub(1),
-                            oldest_available_seq,
-                            now_unix_ms(),
-                        ),
-                    });
-                    for ev in tail {
-                        out.push(WsServerMessage::Event {
-                            envelope: copy_stream_envelope(ev.as_ref()),
-                        });
+                    let resync = resync_required_event(
+                        oldest_available_seq.saturating_sub(1),
+                        oldest_available_seq,
+                        now_unix_ms(),
+                    );
+                    send_ws_event(sender, &resync).await?;
+                    for ev in &tail {
+                        send_ws_event(sender, ev.as_ref()).await?;
                     }
-                    out
                 }
             }
+            Ok(())
         }
-        Err(err) => vec![WsServerMessage::Error {
-            code: String::from("HPM-E1003"),
-            message: format!("invalid WebSocket command JSON: {err}"),
-        }],
+        Err(err) => {
+            let message = format!("invalid WebSocket command JSON: {err}");
+            send_ws_json(
+                sender,
+                &WsServerMessageRef::Error {
+                    code: "HPM-E1003",
+                    message: message.as_str(),
+                },
+            )
+            .await
+        }
     }
 }
 
-fn copy_stream_envelope(ev: &StreamEventEnvelope) -> StreamEventEnvelope {
-    let data = serde_json::to_value(&ev.data).unwrap_or(serde_json::Value::Null);
-    StreamEventEnvelope {
-        schema_version: String::from(ev.schema_version.as_str()),
-        seq: ev.seq,
-        event: String::from(ev.event.as_str()),
-        timestamp_unix_ms: ev.timestamp_unix_ms,
-        plan_id: ev.plan_id.as_deref().map(String::from),
-        run_id: ev.run_id.as_deref().map(String::from),
-        session_key: None,
-        data,
-    }
+async fn send_ws_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ev: &StreamEventEnvelope,
+) -> Result<(), ()> {
+    let text = encode_ws_event_frame(ev).map_err(|_| ())?;
+    sender
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| ())
 }
 
 async fn send_ws_json(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    msg: &WsServerMessage,
+    msg: &WsServerMessageRef<'_>,
 ) -> Result<(), ()> {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
     sender
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+mod ws_wire_tests {
+    use super::{WsServerMessage, WsServerMessageRef, encode_ws_event_frame};
+    use crate::events::{EventBus, heartbeat_event};
+
+    #[test]
+    fn ws_event_frame_matches_owned_ws_server_message_byte_for_byte() {
+        let bus = EventBus::new(16);
+        let _ = bus.publish_scoped(
+            "plan.created",
+            1_795_876_200_000,
+            Some(String::from("0x1234")),
+            None,
+            Some(String::from("session-secret")),
+            serde_json::json!({ "wave_count": 2 }),
+        );
+        let snap = bus.snapshot();
+        let Some(ev) = snap.first() else {
+            assert!(!snap.is_empty(), "snapshot must contain published event");
+            return;
+        };
+
+        let fast_frame = encode_ws_event_frame(ev.as_ref()).ok();
+        let owned_frame = serde_json::to_string(&WsServerMessage::Event {
+            envelope: Box::new((**ev).clone()),
+        })
+        .ok();
+        let borrowed_frame = serde_json::to_string(&WsServerMessageRef::Event {
+            envelope: ev.as_ref(),
+        })
+        .ok();
+
+        assert_eq!(
+            fast_frame, owned_frame,
+            "pre-serialized WS event frame must match owned WsServerMessage::Event byte-for-byte"
+        );
+        assert_eq!(
+            borrowed_frame, owned_frame,
+            "borrowed WsServerMessageRef::Event must match owned WsServerMessage::Event"
+        );
+
+        let hb = heartbeat_event(9, 1_795_876_205_000);
+        assert_eq!(
+            encode_ws_event_frame(&hb).ok(),
+            serde_json::to_string(&WsServerMessage::Event {
+                envelope: Box::new(hb),
+            })
+            .ok(),
+            "heartbeat WS frame must match owned WsServerMessage::Event"
+        );
+    }
+
+    #[test]
+    fn ws_control_message_refs_match_owned_variants_byte_for_byte() {
+        assert_eq!(
+            serde_json::to_string(&WsServerMessageRef::Connected { latest_seq: 42 }).ok(),
+            serde_json::to_string(&WsServerMessage::Connected { latest_seq: 42 }).ok(),
+            "Connected ref must match owned"
+        );
+        assert_eq!(
+            serde_json::to_string(&WsServerMessageRef::Pong {
+                timestamp_unix_ms: 99
+            })
+            .ok(),
+            serde_json::to_string(&WsServerMessage::Pong {
+                timestamp_unix_ms: 99
+            })
+            .ok(),
+            "Pong ref must match owned"
+        );
+        assert_eq!(
+            serde_json::to_string(&WsServerMessageRef::Error {
+                code: "HPM-E1003",
+                message: "bad json",
+            })
+            .ok(),
+            serde_json::to_string(&WsServerMessage::Error {
+                code: String::from("HPM-E1003"),
+                message: String::from("bad json"),
+            })
+            .ok(),
+            "Error ref must match owned"
+        );
+    }
 }

@@ -126,7 +126,7 @@ const CORE_EN = {
   "review.firnMarkLabel": "Accounting Mark · Firn",
   "review.realizableExit": "Realizable Exit",
   "review.iceExitLabel": "Realizable Exit · Ice",
-  "review.jointUnwind": "Joint portfolio unwind",
+  "review.jointUnwind": "Joint portfolio unwind · estimate",
   "review.soloUnwind": "Solo unwind",
   "review.activeBasisLabel": "Active basis",
   "review.certifiedBasisNote": "Certified execution basis: Solo unwind",
@@ -179,7 +179,7 @@ const CORE_EN = {
   "review.hazardCounterfactual": "If signed, you lose",
   "review.hazardOverrideLabel": "Policy override requires typing the verification phrase (paste allowed)",
   "review.viewModeMark": "Solo unwind",
-  "review.viewModeJoint": "Joint unwind",
+  "review.viewModeJoint": "Joint unwind · estimate",
   "review.colDirection": "Direction",
   "review.colChain": "Chain",
   "review.colAsset": "Asset",
@@ -253,6 +253,8 @@ const CORE_EN = {
   "review.disabled.expired": "Locked: the simulation certificate has expired.",
   "review.disabled.hazard": "Locked: a critical guard anomaly blocks this plan.",
   "review.disabled.digest": "Confirm the last 6 characters of the certificate binding digest to unlock export.",
+  "review.disabled.missing": "Missing or inconsistent certificate. Simulate again to verify this plan.",
+  "review.digestRejected": "Enter exactly six hexadecimal characters (0–9, A–F).",
   "review.disabled.notSignable": "Locked: the backend has not certified this plan as exportable.",
   "review.disabled.reverted": "Locked: the simulation reverted.",
   "review.export.verifying": "Verifying certificate…",
@@ -298,7 +300,7 @@ const CORE_EN = {
   "review.caution.exitIncomplete": "Exit route locked or unpriced — the oracle value is never substituted.",
   "review.caution.digestHint": "Confirm the certificate binding digest in the Sign Rail to unlock export.",
   "review.context.expired":
-    "The local simulation certificate has expired. Re-simulate to mint a fresh verifiable binding.",
+    "Dismiss any open wallet prompt. Simulate again for a new certificate.",
   "review.context.reverted": "The local simulation reverted. Inspect the plan in Strategy Editor, then re-simulate.",
   "review.context.exitLocked": "exit route locked or unpriced; the oracle value is never substituted.",
   "review.context.net": "Net",
@@ -374,6 +376,7 @@ const CORE_EN = {
   "strata.emptyDetail": "Connect local eRPC or simulate a strategy to populate nested position strata.",
 
   // Ledger Wall (/fleet)
+  "fleet.movesPending": "moves pending",
   "fleet.titleLead": "Portfolio Fleet",
   "fleet.titleContext":
     "Management by exception across multi-chain positions; virtualized dense ledger with composition bars.",
@@ -609,7 +612,7 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.hazardCounterfactual": "Bei Unterschrift droht Verlust von",
   "review.hazardOverrideLabel": "Ausnahme erfordert Eingabe der Prüfphrase (Einfügen erlaubt)",
   "review.viewModeMark": "Einzelausstieg",
-  "review.viewModeJoint": "Portfolio-Ausstieg",
+  "review.viewModeJoint": "Portfolio-Ausstieg · Schätzung",
   "review.colDirection": "Richtung",
   "review.colChain": "Kette",
   "review.colAsset": "Vermögenswert",
@@ -683,6 +686,8 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.disabled.expired": "Gesperrt: Das Simulationszertifikat ist abgelaufen.",
   "review.disabled.hazard": "Gesperrt: Eine kritische Schutzanomalie blockiert diesen Plan.",
   "review.disabled.digest": "Bestätigen Sie die letzten 6 Zeichen des Prüf-Digests, um den Export freizugeben.",
+  "review.disabled.missing": "Zertifikat fehlt oder ist widersprüchlich. Simulieren Sie den Plan erneut.",
+  "review.digestRejected": "Genau sechs Hexadezimalzeichen eingeben (0–9, A–F).",
   "review.disabled.notSignable": "Gesperrt: Das Backend hat diesen Plan nicht zum Export zertifiziert.",
   "review.disabled.reverted": "Gesperrt: Die Simulation wurde zurückgerollt.",
   "review.export.verifying": "Zertifikat wird geprüft…",
@@ -728,7 +733,7 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.caution.exitIncomplete": "Ausstiegspfad gesperrt oder ohne Preis — der Orakelwert wird nie ersetzt.",
   "review.caution.digestHint": "Bestätigen Sie den Prüf-Digest in der Signaturleiste, um den Export freizugeben.",
   "review.context.expired":
-    "Das lokale Simulationszertifikat ist abgelaufen. Simulieren Sie neu, um eine frische prüfbare Bindung zu erstellen.",
+    "Schliessen Sie offene Wallet-Anfragen. Simulieren Sie erneut für ein neues Zertifikat.",
   "review.context.reverted": "Die lokale Simulation wurde zurückgerollt. Prüfen Sie den Plan im Editor und simulieren Sie neu.",
   "review.context.exitLocked": "Ausstiegspfad gesperrt oder ohne Preis; der Orakelwert wird nie ersetzt.",
   "review.context.net": "Netto",
@@ -804,6 +809,7 @@ const CORE_DE: Record<CoreKey, string> = {
   "strata.emptyDetail": "Verbinden Sie lokales eRPC oder simulieren Sie eine Strategie für die Positionsstruktur.",
 
   // Ledger Wall (/fleet)
+  "fleet.movesPending": "Verschiebungen ausstehend",
   "fleet.titleLead": "Portfolio-Flotte",
   "fleet.titleContext":
     "Steuerung nach Ausnahmen über alle Ketten; virtualisierte Tabelle mit Zusammensetzungsbalken.",

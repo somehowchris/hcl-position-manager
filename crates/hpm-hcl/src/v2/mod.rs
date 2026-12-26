@@ -20,7 +20,9 @@ use hpm_execution_ir::model::DesiredState;
 use hpm_registry::ContractRegistry;
 
 use crate::ast::{AstArena, BlockKind, BlockNode, ExprKind};
-use crate::compiler::{CompileOptions, CompileOutcome, CompiledProgram, compile_parsed};
+use crate::compiler::{
+    CompileOptions, CompileOutcome, CompiledProgram, compile_parsed_returning_arena,
+};
 use crate::parser::{ParseOutput, parse_source};
 use crate::provider::ProviderLibrary;
 use crate::schema::{FileKind, check_block_tree, provider_block_in_strategy};
@@ -130,10 +132,25 @@ pub fn compile_any(
     options: &CompileOptions,
 ) -> CompileOutcomeAny {
     let parsed = parse_source(source);
+    compile_any_parsed(parsed, registry, options).0
+}
+
+/// Compiles a pre-parsed [`ParseOutput`] with the compiler its `workspace.schema_version` selects
+/// and returns the root [`AstArena`] back to the caller with zero cloning, enabling single-parse
+/// WASM / IDE pipelines.
+#[must_use]
+pub fn compile_any_parsed(
+    parsed: ParseOutput,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> (CompileOutcomeAny, AstArena) {
     match SchemaGeneration::of(&parsed.arena) {
-        SchemaGeneration::V1 => compile_parsed(parsed, registry, options).into(),
+        SchemaGeneration::V1 => {
+            let (outcome, arena) = compile_parsed_returning_arena(parsed, registry, options);
+            (outcome.into(), arena)
+        }
         SchemaGeneration::V2 { version_span } => {
-            compile_v2(parsed, version_span, registry, options)
+            compile_v2_returning_arena(parsed, version_span, registry, options)
         }
     }
 }
@@ -179,10 +196,20 @@ fn schema_version_literal<'a>(
 /// The schema 2.0.0 strategy compiler pass pipeline (design §3.2, §5.1).
 pub(crate) fn compile_v2(
     parsed: ParseOutput,
-    _version_span: SourceSpan,
+    version_span: SourceSpan,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> CompileOutcomeAny {
+    compile_v2_returning_arena(parsed, version_span, registry, options).0
+}
+
+/// The schema 2.0.0 strategy compiler pass pipeline returning the root [`AstArena`] intact.
+pub(crate) fn compile_v2_returning_arena(
+    parsed: ParseOutput,
+    _version_span: SourceSpan,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> (CompileOutcomeAny, AstArena) {
     let ParseOutput {
         arena,
         mut diagnostics,
@@ -199,7 +226,7 @@ pub(crate) fn compile_v2(
         strategy.map(|s| CompiledFile::V2(Box::new(s)))
     };
 
-    CompileOutcomeAny { file, diagnostics }
+    (CompileOutcomeAny { file, diagnostics }, arena)
 }
 
 /// `E1203`: a `position` without `type` is a schema 1.x position.

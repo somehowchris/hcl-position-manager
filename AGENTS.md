@@ -24,7 +24,31 @@
 | Compiled Rust SDK examples | `examples/rust/src/lib.rs` | Embedded in `apps/docs/docs/pages/guides/rust-sdk.mdx` |
 | Formal proofs (Z3 / Creusot / TLA+) | `verification/smt/verify-z3.sh`, `verification/creusot/check-kernel-sync.py`, `verification/tla/CrossChainSagaProofs.tla` | CI gates in `.github/workflows/evm-security.yml` |
 
+### Optional Cargo warm start for a new worktree
+
+On Unix with Python 3.11+ and Cargo 1.100, use a **trusted, idle local build
+of this same workspace**. Cached build scripts and procedural macros are
+executable code. Skip this step for unfamiliar sources or cold measurements.
+
+Before your first build, run
+`python3 scripts/seed-cargo-target.py /path/to/other/target ./target`.
+Use the actual new target directory if you set `CARGO_TARGET_DIR`. It must
+not exist. For a custom source target, pass `--source-lockfile` with the
+original workspace's lockfile. Use `--profile release` for release builds.
+
+Run the usual locked Cargo command afterwards, even if the helper skips a
+busy or incompatible source. It checks the compiler, lockfile, native
+layout and flags before copying third-party dependencies. It reports copy
+size and requires at least 1 GiB of remaining space. Cargo validates
+freshness and rebuilds the local packages.
+
 ## 3. Standard Verification Commands
+
+For a focused check on a cold target, use `cargo policy check-signer-isolation`,
+`cargo policy no-dyn`, `cargo policy verify-models`, or
+`cargo policy alloc-budget --fail-on-regression`. These run the same checks
+with a smaller, locked build of xtask in a separate Cargo profile. Use the
+standard commands below for the full suite or when xtask is already built.
 
 ```bash
 # Rust formatting, clippy, doctests, unit tests & SDK examples
@@ -54,3 +78,25 @@ cargo run --locked -p xtask -- docs assemble --base-path /hcl-position-manager
 ./scripts/verify-palette.sh
 npm --prefix apps/web run typecheck && npm --prefix apps/web run lint && npm --prefix apps/web run build
 ```
+
+For repeated local documentation builds on Linux with Cargo and rustc 1.100,
+you can append `--cache-rustdoc-deps` to the assembly command. Start each
+assembly with fresh Vocs output. This reuses third-party artifacts under
+`target/docs-rustdoc-build` and still regenerates the workspace documentation.
+The cache requires 4 GiB free and yields to an existing Cargo build directory
+override. If the toolchain, lockfile or build flags change, assembly falls
+back to an ordinary build. Move the old private cache aside before opting in
+with the new inputs. The default command does not use this cache.
+
+## 4. Code search in a fresh worktree
+
+Use `colgrep` for discovery and semantic ranking. Scope it to the relevant
+crate or directory from the map above when possible. A broad first query
+can spend minutes building an index in a fresh worktree.
+
+For an exact, case-sensitive literal in a **known tracked file**, the working
+tree already has everything needed. For example, to get the line number of
+the rustdoc helper without building or updating an index, run
+`git grep -nF 'fn build_and_mount_rustdoc' -- xtask/src/docs/assemble.rs`.
+This searches tracked files only. Use `colgrep` when you need related code
+or want to rank matches by meaning.

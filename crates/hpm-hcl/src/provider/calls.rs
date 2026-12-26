@@ -73,7 +73,7 @@ impl ProviderNamespaces {
             ));
         };
         let resolved = self.resolve(namespace, chain, *span)?;
-        let abi = Namespace::from_abi(resolved.abi());
+        let abi = Namespace::from_abi_for_expr(resolved.abi(), namespace, &expression);
         let mut call = recipe::typecheck_with_abi(&expression, env, namespace, &abi)?;
         check_mutability(arena, block, &call)?;
         let (target, pin) = self.compile_target(arena, block, chain, env, resolved)?;

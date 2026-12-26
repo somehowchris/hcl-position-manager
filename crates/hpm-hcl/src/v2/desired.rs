@@ -282,8 +282,8 @@ fn read_provider_source(
     options: &CompileOptions,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<String> {
-    if let Some(in_mem) = options.modules.get(decl.source.as_str()) {
-        return Some(String::from(in_mem.as_str()));
+    if let Some(in_mem) = options.get_module(decl.source.as_str()) {
+        return Some(String::from(in_mem));
     }
     if options.module_resolution == ModuleResolutionPolicy::RegistryOnly {
         diagnostics.push(

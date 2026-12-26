@@ -8,7 +8,7 @@
 
 use alloy_primitives::U256;
 use hpm_kernel::{KernelMathError, Rounding};
-use hpm_pool_state::VaultPauseState;
+use hpm_pool_state::{VaultPauseState, WrapperMode};
 
 use crate::error::ProtocolError;
 use crate::math::fixed::{BPS_DENOM, mul_div, mul_div_up};
@@ -47,9 +47,9 @@ pub struct Erc4626EdgeState {
     pub max_deposit: U256,
     /// Vault-wide available redeem liquidity in share units (NOT `maxRedeem(address(0))`).
     pub max_redeem: U256,
-    /// Entry fee in basis points (`0..=10_000`).
+    /// Entry spread in basis points of the gross deposit (`0..10_000`).
     pub entry_fee_bps: u16,
-    /// Exit / withdrawal fee in basis points (`0..=10_000`).
+    /// Exit spread in basis points of pre-fee redemption assets (`0..10_000`).
     pub exit_fee_bps: u16,
     /// Vault operational pause state.
     pub pause_state: VaultPauseState,
@@ -289,5 +289,77 @@ pub fn quote_erc4626_edge(
                 post_state: post,
             })
         }
+    }
+}
+
+/// Quotes an exact-input ERC-4626 / LST / Balancer buffer / Convex wrapper edge honoring its
+/// [`WrapperMode`]:
+/// - [`WrapperMode::Standard4626`]: standard bidirectional ERC-4626 (`deposit` / `redeem`)
+/// - [`WrapperMode::OneWayMintOnly`]: permits `Deposit` only; **fails closed** on `Redeem`
+///   (e.g., irreversible `CRV -> cvxCRV` via Convex `CrvDepositor`)
+/// - [`WrapperMode::LinearRate`]: fixed/oracle linear exchange rate (`total_assets / total_supply`,
+///   e.g., `wstETH`, `rETH`, Balancer v3 ERC-4626 buffers) preserving the oracle ratio across hops
+///   while decrementing instantaneous `max_deposit`/`max_redeem` caps
+/// - [`WrapperMode::ConvexCurveBooster`]: 1:1 `CurveLP <-> cvxDepositToken` wrap/unwrap enforcing
+///   pause states, caps, and entry/exit fees.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::InvalidParameters`] on reverse redemption of
+/// [`WrapperMode::OneWayMintOnly`], or propagates any error from [`quote_erc4626_edge`].
+pub fn quote_erc4626_with_mode(
+    state: &Erc4626EdgeState,
+    mode: WrapperMode,
+    direction: VaultDirection,
+    amount_in: U256,
+) -> Result<Erc4626Quote, ProtocolError> {
+    match mode {
+        WrapperMode::Standard4626 => quote_erc4626_edge(state, direction, amount_in),
+        WrapperMode::OneWayMintOnly => match direction {
+            VaultDirection::Deposit => {
+                quote_erc4626_edge(state, VaultDirection::Deposit, amount_in)
+            }
+            VaultDirection::Redeem => Err(ProtocolError::InvalidParameters(
+                "OneWayMintOnly wrapper does not permit reverse redemption",
+            )),
+        },
+        WrapperMode::LinearRate => {
+            // Preserve the fixed/oracle exchange rate `(total_assets, total_supply)` across
+            // sequential hops while enforcing pause states, caps, fees, and Rounding::Down.
+            let mut quote = quote_erc4626_edge(state, direction, amount_in)?;
+            quote.post_state.total_assets = state.total_assets;
+            quote.post_state.total_supply = state.total_supply;
+            Ok(quote)
+        }
+        WrapperMode::ConvexCurveBooster => {
+            // Convex Booster wraps/unwraps Curve LP tokens 1:1 (or at stored total_assets/total_supply
+            // when configured as a reward wrapper) with standard pause & capacity guards.
+            quote_erc4626_edge(state, direction, amount_in)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deposit_and_redeem_apply_their_own_spread() {
+        let state = Erc4626EdgeState {
+            total_assets: U256::from(20_000u32),
+            total_supply: U256::from(10_000u32),
+            max_deposit: U256::MAX,
+            max_redeem: U256::from(10_000u32),
+            entry_fee_bps: 100,
+            exit_fee_bps: 200,
+            pause_state: VaultPauseState::Active,
+        };
+        let input = U256::from(1_000u16);
+        let deposit = quote_erc4626_edge(&state, VaultDirection::Deposit, input).unwrap();
+        assert_eq!(deposit.fee_paid, U256::from(10u8));
+        assert_eq!(deposit.amount_out, U256::from(495u16));
+        let redeem = quote_erc4626_edge(&state, VaultDirection::Redeem, input).unwrap();
+        assert_eq!(redeem.fee_paid, U256::from(40u8));
+        assert_eq!(redeem.amount_out, U256::from(1_960u16));
     }
 }

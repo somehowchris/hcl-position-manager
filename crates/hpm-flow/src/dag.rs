@@ -563,8 +563,11 @@ pub enum FlowNodePayload {
         amount_in: u128,
         /// Expected output amount (isolated quote) in smallest units.
         expected_out: u128,
-        /// Individual child minimum acceptable output in smallest units.
+        /// Individual child minimum acceptable output in smallest units (`0` when unset or `> u128::MAX`).
         min_amount_out: u128,
+        /// Exact full-width `U256` minimum output floor from IR (never clamped to `u128::MAX`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact_min_amount_out: Option<U256>,
         /// Slippage policy cap in bps.
         max_slippage_bps: u32,
         /// Estimated isolated gas units.
@@ -608,6 +611,17 @@ pub enum FlowNodePayload {
         /// Action amount in smallest units.
         amount: u128,
     },
+    /// Position update metadata (e.g., Uniswap v4 tick-range update) preserving protocol,
+    /// target contract, and optional 32-byte pool/market identifier.
+    PositionUpdate {
+        /// Protocol identifier.
+        protocol: ProtocolId,
+        /// Target position manager or pool contract address.
+        target: Address,
+        /// Optional protocol-specific 32-byte pool/market identifier (e.g., Uniswap v4 `PoolId`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_id: Option<B256>,
+    },
     /// Explicit symbolic borrow-cap assertion lowered from `IrOp::CheckedMath("assert_borrow_cap")`
     /// (`M7` — NEVER treated as a no-op compile node; blocks approval until lowered into an
     /// on-chain `HpmPostConditionGuard.assertLendingInvariants` `DebtTokenCapCheck`!).
@@ -645,6 +659,8 @@ pub struct FlowVertex {
     pub chain: Chain,
     /// Optional owning logical position ID.
     pub position_id: Option<PositionId>,
+    /// Optional protocol-specific 32-byte pool/market identifier (e.g., Uniswap v4 `PoolId`).
+    pub pool_id: Option<B256>,
     /// Execution target backend for lowering.
     pub target: ExecutionTarget,
     /// Originating sender EOA.
@@ -670,13 +686,15 @@ pub struct FlowVertex {
     /// Optional beneficial custody scope.
     pub custody: Option<CustodyDomain>,
     /// Declared resource read/write locks.
-    pub resources: SmallVec<[ResourceAccess; 4]>,
+    pub resources: SmallVec<[ResourceAccess; 0]>,
     /// Declared ownership/liability entitlements.
-    pub entitlements: SmallVec<[EntitlementEffect; 2]>,
+    pub entitlements: SmallVec<[EntitlementEffect; 0]>,
     /// Input token quantities for display/accounting.
-    pub token_in: SmallVec<[TokenAmountDto; 2]>,
+    pub token_in: SmallVec<[TokenAmountDto; 0]>,
     /// Output token quantities for display/accounting.
-    pub token_out: SmallVec<[TokenAmountDto; 2]>,
+    pub token_out: SmallVec<[TokenAmountDto; 0]>,
+    /// Optional exact full-width minimum acceptable output floor for a swap leg.
+    pub min_amount_out: Option<TokenAmountDto>,
     /// Makina immutability lock status.
     pub makina_lock: MakinaLockStatus,
     /// Safety precondition bitset for `ParallelPreAsync` destination admission.
@@ -729,12 +747,18 @@ impl FlowVertex {
             kind: self.kind,
             chain: self.chain,
             position_id: self.position_id.clone(),
+            pool_id: self.pool_id,
             wave: self.wave,
             bundle_id: self.bundle_id,
             stage: self.stage,
             state: self.state,
             token_in: self.token_in.iter().cloned().collect(),
             token_out: self.token_out.iter().cloned().collect(),
+            min_amount_out: self.min_amount_out.as_ref().map(|t| TokenAmountDto {
+                asset: t.asset,
+                amount_raw: String::from(t.amount_raw.as_str()),
+                display: String::from(t.display.as_str()),
+            }),
             source_span: self.source_span,
         }
     }
@@ -802,6 +826,12 @@ impl FlowDagArena {
         }
     }
 
+    /// Reserves capacity for at least `additional_nodes` vertices and `additional_edges` edges.
+    pub fn reserve(&mut self, additional_nodes: usize, additional_edges: usize) {
+        self.vertices.reserve(additional_nodes);
+        self.edges.reserve(additional_edges);
+    }
+
     /// Optional source [`ProgramId`] attached when lifted from a compiled [`ProgramIr`].
     #[must_use]
     pub const fn program_id(&self) -> Option<ProgramId> {
@@ -814,6 +844,11 @@ impl FlowDagArena {
     pub const fn with_program_id(mut self, program_id: ProgramId) -> Self {
         self.program_id = Some(program_id);
         self
+    }
+
+    /// Sets the authoritative source [`ProgramId`] on this arena in place.
+    pub(crate) const fn set_program_id(&mut self, program_id: ProgramId) {
+        self.program_id = Some(program_id);
     }
 
     /// Number of vertices in the arena.
@@ -897,6 +932,9 @@ impl FlowDagArena {
 
     /// Deduplicates identical directed edges in `O(E log E)` preserving canonical first-seen order.
     pub fn deduplicate_edges(&mut self) {
+        if self.edges.len() <= 1 {
+            return;
+        }
         let mut seen = std::collections::BTreeSet::new();
         self.edges.retain(|e| {
             let key = (
@@ -987,19 +1025,25 @@ impl FlowDagArena {
     /// [`FlowGraphError::TopoVerificationFailed`] if kernel rank validation fails.
     pub fn topo_order_verified(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
         let n = self.vertices.len();
+        let edge_count = self.edges.len();
         let mut indegree = vec![0u32; n];
-        let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
-        let mut edge_pairs: Vec<(u32, u32)> = Vec::with_capacity(self.edges.len());
+        let mut out_offsets = vec![0usize; n.saturating_add(1)];
+        let mut edge_pairs: Vec<(u32, u32)> = Vec::with_capacity(edge_count);
 
         for edge in &self.edges {
             let from_u = usize::try_from(edge.from.0)
                 .map_err(|_| FlowGraphError::InvalidNode(edge.from, n))?;
             let to_u =
                 usize::try_from(edge.to.0).map_err(|_| FlowGraphError::InvalidNode(edge.to, n))?;
-            let neighbors = adj
-                .get_mut(from_u)
+            if from_u >= n {
+                return Err(FlowGraphError::InvalidNode(edge.from, n));
+            }
+            let out_slot = out_offsets
+                .get_mut(from_u.saturating_add(1))
                 .ok_or(FlowGraphError::InvalidNode(edge.from, n))?;
-            neighbors.push(edge.to.0);
+            *out_slot = out_slot
+                .checked_add(1)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
             let deg = indegree
                 .get_mut(to_u)
                 .ok_or(FlowGraphError::InvalidNode(edge.to, n))?;
@@ -1007,8 +1051,25 @@ impl FlowDagArena {
             edge_pairs.push((edge.from.0, edge.to.0));
         }
 
-        for neighbors in &mut adj {
-            neighbors.sort_unstable();
+        let mut running = 0usize;
+        for slot in &mut out_offsets {
+            running = running
+                .checked_add(*slot)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
+            *slot = running;
+        }
+        let mut out_targets = vec![0u32; edge_count];
+        let mut cursor: Vec<usize> = Vec::with_capacity(n);
+        cursor.extend(out_offsets.iter().take(n).copied());
+        for &(from_u32, to_u32) in &edge_pairs {
+            if let Ok(from_u) = usize::try_from(from_u32)
+                && let Some(pos) = cursor.get_mut(from_u)
+            {
+                if let Some(dst) = out_targets.get_mut(*pos) {
+                    *dst = to_u32;
+                }
+                *pos = pos.saturating_add(1);
+            }
         }
 
         let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
@@ -1028,7 +1089,11 @@ impl FlowDagArena {
                 *slot = rank;
             }
             order.push(GraphIdx(u));
-            if let Some(neighbors) = adj.get(u_idx) {
+            if let (Some(&start), Some(&end)) = (
+                out_offsets.get(u_idx),
+                out_offsets.get(u_idx.saturating_add(1)),
+            ) && let Some(neighbors) = out_targets.get(start..end)
+            {
                 for &v in neighbors {
                     let v_idx = usize::try_from(v).map_err(|_| FlowGraphError::CapacityExceeded)?;
                     if let Some(deg) = indegree.get_mut(v_idx) {
@@ -1042,6 +1107,17 @@ impl FlowDagArena {
         }
 
         if order.len() != n {
+            let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
+            for (u_idx, list) in adj.iter_mut().enumerate() {
+                if let (Some(&start), Some(&end)) = (
+                    out_offsets.get(u_idx),
+                    out_offsets.get(u_idx.saturating_add(1)),
+                ) && let Some(neighbors) = out_targets.get(start..end)
+                {
+                    list.extend_from_slice(neighbors);
+                    list.sort_unstable();
+                }
+            }
             let cycle_path = extract_minimal_cycle(&adj);
             return Err(FlowGraphError::CycleDetected {
                 node_count: n.saturating_sub(order.len()),
@@ -1135,6 +1211,13 @@ impl FlowDagArena {
     /// Independent sibling branches remain [`NodeStateDto::Ready`] (`FLOW-001` scenario).
     /// Returns the number of newly blocked descendant vertices.
     pub fn propagate_branch_failures(&mut self) -> usize {
+        if !self
+            .vertices
+            .iter()
+            .any(|v| v.state == NodeStateDto::Failed)
+        {
+            return 0;
+        }
         let n = self.vertices.len();
         let out_adj = self.build_out_adjacency();
         let mut queue = VecDeque::new();
@@ -1307,30 +1390,82 @@ impl ReachabilityScratch {
         false
     }
 
+    /// Bidirectional O(1)-short-circuited reachability check choosing forward vs backward BFS
+    /// based on endpoint degree (`in_adj[dst].len() < out_adj[src].len()`).
+    pub(crate) fn has_path_bidir(
+        &mut self,
+        out_adj: &[SmallVec<[usize; 4]>],
+        in_adj: &[SmallVec<[usize; 4]>],
+        src: usize,
+        dst: usize,
+    ) -> bool {
+        if src == dst {
+            return true;
+        }
+        let (Some(src_outs), Some(dst_ins)) = (out_adj.get(src), in_adj.get(dst)) else {
+            return false;
+        };
+        if src_outs.is_empty() || dst_ins.is_empty() {
+            return false;
+        }
+        if dst_ins.len() < src_outs.len() {
+            self.has_path(in_adj, dst, src)
+        } else {
+            self.has_path(out_adj, src, dst)
+        }
+    }
+
     /// Returns `true` iff there exists a directed path `src -> x -> ... -> dst` of length `>= 2`
     /// (passing through at least one distinct intermediate vertex `x != src, x != dst`).
     ///
     /// Contracting `{u, v}` in a DAG introduces a cycle if and only if `has_path_len_ge_2(u, v)`
-    /// or `has_path_len_ge_2(v, u)`.
+    /// or `has_path_len_ge_2(v, u)`. Short-circuits in O(1) whenever `out_adj[src]` or
+    /// `in_adj[dst]` is empty, and searches backward over `in_adj` when
+    /// `in_adj[dst].len() < out_adj[src].len()`.
     pub(crate) fn has_path_len_ge_2(
         &mut self,
-        adj: &[SmallVec<[usize; 4]>],
+        out_adj: &[SmallVec<[usize; 4]>],
+        in_adj: &[SmallVec<[usize; 4]>],
         src: usize,
         dst: usize,
     ) -> bool {
-        if src == dst || src >= adj.len() || dst >= adj.len() {
+        if src == dst
+            || src >= out_adj.len()
+            || dst >= out_adj.len()
+            || src >= in_adj.len()
+            || dst >= in_adj.len()
+        {
             return false;
         }
+        let (Some(src_outs), Some(dst_ins)) = (out_adj.get(src), in_adj.get(dst)) else {
+            return false;
+        };
+        if src_outs.is_empty() || dst_ins.is_empty() {
+            return false;
+        }
+        if dst_ins.len() < src_outs.len() {
+            self.has_path_len_ge_2_dir(in_adj, dst, src)
+        } else {
+            self.has_path_len_ge_2_dir(out_adj, src, dst)
+        }
+    }
+
+    fn has_path_len_ge_2_dir(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        start: usize,
+        target: usize,
+    ) -> bool {
         self.ensure_capacity(adj.len());
         self.next_epoch();
         self.queue.clear();
-        if let Some(s) = self.stamps.get_mut(src) {
+        if let Some(s) = self.stamps.get_mut(start) {
             *s = self.epoch;
         }
-        if let Some(first_hop) = adj.get(src) {
+        if let Some(first_hop) = adj.get(start) {
             for &mid in first_hop {
-                if mid == dst {
-                    // Direct length-1 edge src -> dst becomes a self-loop on contraction, not a cycle.
+                if mid == target {
+                    // Direct length-1 edge start -> target becomes a self-loop on contraction, not a cycle.
                     continue;
                 }
                 if let Some(stamp) = self.stamps.get_mut(mid)
@@ -1345,7 +1480,7 @@ impl ReachabilityScratch {
         while let Some(u) = self.queue.pop_front() {
             if let Some(neighbors) = adj.get(u) {
                 for &next in neighbors {
-                    if next == dst {
+                    if next == target {
                         return true;
                     }
                     if let Some(stamp) = self.stamps.get_mut(next)
@@ -1353,6 +1488,157 @@ impl ReachabilityScratch {
                     {
                         *stamp = self.epoch;
                         self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Marks every vertex reachable from `start` over `adj` in the primary epoch buffer.
+    pub(crate) fn mark_reachable(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        self.ensure_capacity(adj.len());
+        self.next_epoch();
+        if let Some(s) = self.stamps.get_mut(start) {
+            *s = self.epoch;
+        } else {
+            return;
+        }
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return;
+        }
+        self.queue.clear();
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if let Some(stamp) = self.stamps.get_mut(next)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Incrementally extends the current primary epoch reachability set from `start` without
+    /// advancing the epoch (amortized O(V + E) across all edges added from one source vertex).
+    pub(crate) fn extend_reachable(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        if self.stamps.get(start).copied() == Some(self.epoch) {
+            return;
+        }
+        if let Some(s) = self.stamps.get_mut(start) {
+            *s = self.epoch;
+        } else {
+            return;
+        }
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return;
+        }
+        self.queue.clear();
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if let Some(stamp) = self.stamps.get_mut(next)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff `idx` was visited in the current primary epoch.
+    #[must_use]
+    pub(crate) fn is_marked(&self, idx: usize) -> bool {
+        self.stamps.get(idx).copied() == Some(self.epoch)
+    }
+
+    /// Marks every vertex reachable from `start` over `adj` in the auxiliary epoch buffer.
+    pub(crate) fn mark_reachable_aux(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        self.ensure_capacity(adj.len());
+        self.next_aux_epoch();
+        if let Some(s) = self.aux_stamps.get_mut(start) {
+            *s = self.aux_epoch;
+        } else {
+            return;
+        }
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return;
+        }
+        self.queue.clear();
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if let Some(stamp) = self.aux_stamps.get_mut(next)
+                        && *stamp != self.aux_epoch
+                    {
+                        *stamp = self.aux_epoch;
+                        self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff `idx` was visited in the current auxiliary epoch.
+    #[must_use]
+    pub(crate) fn is_aux_marked(&self, idx: usize) -> bool {
+        self.aux_stamps.get(idx).copied() == Some(self.aux_epoch)
+    }
+
+    /// Zero-allocation reachability query checking whether `start` can reach ANY target in
+    /// `targets` (ignoring `start` itself) over `adj`.
+    pub(crate) fn can_reach_any_other(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        start: usize,
+        targets: &[u32],
+    ) -> bool {
+        if start >= adj.len() {
+            return true;
+        }
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return false;
+        }
+        self.ensure_capacity(adj.len());
+        self.next_aux_epoch();
+        let mut any_target = false;
+        for &t in targets {
+            if let Ok(t_i) = usize::try_from(t)
+                && t_i != start
+                && let Some(slot) = self.aux_stamps.get_mut(t_i)
+            {
+                *slot = self.aux_epoch;
+                any_target = true;
+            }
+        }
+        if !any_target {
+            return false;
+        }
+        self.next_epoch();
+        self.queue.clear();
+        if let Some(s) = self.stamps.get_mut(start) {
+            *s = self.epoch;
+        }
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = adj.get(u) {
+                for &v in nbrs {
+                    if self.aux_stamps.get(v).copied() == Some(self.aux_epoch) {
+                        return true;
+                    }
+                    if let Some(stamp) = self.stamps.get_mut(v)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(v);
                     }
                 }
             }
@@ -1963,17 +2249,30 @@ fn map_ir_op(
                 },
             )
         }
-        IrOp::Deposit { protocol, .. } => (
+        IrOp::Deposit {
+            protocol, pool_id, ..
+        } => (
             FlowNodeKind::Deposit,
-            lending_payload(
-                *protocol,
-                resolve_ir_input_asset(graph, ir).unwrap_or(native),
-                resolved_amt.unwrap_or(0),
-            ),
+            FlowNodePayload::LendingAction {
+                protocol: *protocol,
+                market: pool_id.unwrap_or(B256::ZERO),
+                asset: resolve_ir_input_asset(graph, ir).unwrap_or(native),
+                amount: resolved_amt.unwrap_or(0),
+            },
         ),
-        IrOp::Update { .. } | IrOp::ContractCall { .. } => {
-            (FlowNodeKind::Update, FlowNodePayload::Generic)
-        }
+        IrOp::Update {
+            protocol,
+            target,
+            pool_id,
+        } => (
+            FlowNodeKind::Update,
+            FlowNodePayload::PositionUpdate {
+                protocol: *protocol,
+                target: *target,
+                pool_id: *pool_id,
+            },
+        ),
+        IrOp::ContractCall { .. } => (FlowNodeKind::Update, FlowNodePayload::Generic),
         IrOp::Withdraw { protocol, .. } => (
             FlowNodeKind::Withdraw,
             lending_payload(
@@ -1986,6 +2285,7 @@ fn map_ir_op(
             asset_in,
             asset_out,
             max_slippage_bps,
+            min_amount_out,
         } => (
             FlowNodeKind::ConvexSwap,
             FlowNodePayload::SwapLeg {
@@ -1993,7 +2293,10 @@ fn map_ir_op(
                 asset_out: *asset_out,
                 amount_in: resolved_amt.unwrap_or(0),
                 expected_out: 0,
-                min_amount_out: 0,
+                min_amount_out: min_amount_out
+                    .and_then(|v| u128::try_from(v).ok())
+                    .unwrap_or(0),
+                exact_min_amount_out: *min_amount_out,
                 max_slippage_bps: *max_slippage_bps,
                 isolated_gas_units: 140_000,
             },
@@ -2079,10 +2382,7 @@ fn lift_ir_node(
 ) -> FlowVertex {
     let target = ir.execution_target.unwrap_or(default_target);
     let (kind, payload) = map_ir_op(graph, ir, const_amounts);
-    let makina_lock = match target {
-        ExecutionTarget::Makina { .. } => MakinaLockStatus::LockedInApprovedLeaf,
-        _ => MakinaLockStatus::Unlocked,
-    };
+    let makina_lock = MakinaLockStatus::Unlocked;
     let in_tx_avail = match ir.availability {
         Availability::InTx(b) => Some(b),
         _ => None,
@@ -2114,12 +2414,31 @@ fn lift_ir_node(
         }
     });
 
+    let pool_id = match &ir.op {
+        IrOp::Deposit { pool_id, .. } | IrOp::Update { pool_id, .. } => *pool_id,
+        _ => None,
+    };
+
+    let min_amount_out = match &ir.op {
+        IrOp::Swap {
+            asset_out,
+            min_amount_out: Some(min_out),
+            ..
+        } => Some(TokenAmountDto {
+            asset: *asset_out,
+            amount_raw: format!("{min_out}"),
+            display: format!("min_out {min_out}"),
+        }),
+        _ => None,
+    };
+
     FlowVertex {
         idx: GraphIdx(ir.id.0),
         label: ir.label.clone(),
         kind,
         chain: ir.chain,
         position_id: None,
+        pool_id,
         target,
         sender,
         executor,
@@ -2132,13 +2451,81 @@ fn lift_ir_node(
         availability: ir.availability,
         state: NodeStateDto::Ready,
         custody: ir.custody.clone(),
-        resources: ir.resources.clone(),
-        entitlements: ir.entitlements.clone(),
+        resources: SmallVec::from_slice(&ir.resources),
+        entitlements: SmallVec::from_slice(&ir.entitlements),
         token_in: SmallVec::new(),
         token_out: SmallVec::new(),
+        min_amount_out,
         makina_lock,
         pre_async_safety: PreAsyncSafetyFlags::default(),
         payload,
         source_span: ir.source_span,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_vertex_inline_footprint_is_compact() {
+        let size = size_of::<FlowVertex>();
+        assert!(
+            size <= 704,
+            "FlowVertex inline size regressed to {size} bytes (expected <= 704 bytes)"
+        );
+    }
+
+    #[test]
+    fn has_path_len_ge_2_forward_and_backward_agree_on_all_edge_cases() {
+        // DAG: 0 -> 1 (direct), 0 -> 2 -> 3, 0 -> 3 (direct + len 2), 0 -> 4, 0 -> 5, 4 -> 5
+        // Node 0 has high out-degree (5) while node 3 has in-degree 2 (triggers backward BFS),
+        // and node 1 has in-degree 1 (triggers backward BFS and skips direct length-1 edge).
+        let n = 6;
+        let edges = [
+            (0usize, 1usize),
+            (0, 2),
+            (2, 3),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (4, 5),
+        ];
+        let mut out_adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+        let mut in_adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+        for (u, v) in edges {
+            if let Some(o) = out_adj.get_mut(u) {
+                o.push(v);
+            }
+            if let Some(i) = in_adj.get_mut(v) {
+                i.push(u);
+            }
+        }
+
+        let mut scratch = ReachabilityScratch::with_nodes(n);
+        assert!(
+            !scratch.has_path_len_ge_2(&out_adj, &in_adj, 0, 1),
+            "direct length-1 edge 0 -> 1 must not report length >= 2"
+        );
+        assert!(
+            !scratch.has_path_len_ge_2(&out_adj, &in_adj, 1, 0),
+            "reverse of direct edge 0 -> 1 has no path"
+        );
+        assert!(
+            scratch.has_path_len_ge_2(&out_adj, &in_adj, 0, 3),
+            "0 -> 2 -> 3 must report length >= 2 even when direct edge 0 -> 3 also exists"
+        );
+        assert!(
+            !scratch.has_path_len_ge_2(&out_adj, &in_adj, 3, 0),
+            "node 0 has 0 in-degree; must short-circuit false"
+        );
+        assert!(
+            scratch.has_path_len_ge_2(&out_adj, &in_adj, 0, 5),
+            "0 -> 4 -> 5 must report length >= 2 alongside direct edge 0 -> 5"
+        );
+        assert!(
+            !scratch.has_path_len_ge_2(&out_adj, &in_adj, 2, 5),
+            "disconnected pair 2 -> 5 must report false"
+        );
     }
 }

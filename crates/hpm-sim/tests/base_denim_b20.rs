@@ -3,13 +3,11 @@
 //! - Denim resolves one hour after its activation, and a Base simulation there certifies.
 //! - Everest, Zenith and every upgrade the pinned mainnet schedule leaves unscheduled fail closed.
 //! - B20 `createB20`, `transfer`, `balanceOf`, `totalSupply` and `decimals` run inside `hpm-sim`'s
-//!   own EVM stack ([`base_evm_factory`], [`BaseSimContext::build_evm_env`], [`HpmInspector`],
-//!   [`SimBackendDb`]) over a synthetic database whose activation flags are seeded the way
-//!   `base-anvil` seeds them (`base_activation_seeds`), and are refused when the flags are absent.
-//!   The EVM is a hand-built mirror of the pipeline's `execute_single_tx`, not the pipeline
-//!   itself, because the pipeline reports gas for a whole bundle and these tests pin each step's
-//!   gas. The B20 path through `Simulator::simulate_bundle` is proven on a fork by
-//!   `hpm-fork-proofs`' `b20_read_parity`.
+//!   own engine-agnostic [`Evm2ReplaySession`] stack over a synthetic [`SimBackendDb`] whose
+//!   activation flags are seeded the way `base-anvil` seeds them (`base_activation_seeds`), and
+//!   are refused when the flags are absent. Every step preserves the exact gas measured by the D4
+//!   de-risk probe (`252,941` for `createB20`, `54,758` for `transfer`). The B20 path through
+//!   `Simulator::simulate_bundle` is proven on a fork by `hpm-fork-proofs`' `b20_read_parity`.
 
 #![expect(
     clippy::expect_used,
@@ -20,12 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use alloy_evm::{Evm, EvmFactory};
-use alloy_hardforks::{EthereumHardfork, EthereumHardforks, ForkCondition};
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, b256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, address, b256, keccak256};
 use alloy_sol_types::{SolCall, SolError, SolValue, sol};
-use base_common_chains::{ChainUpgrades, Upgrades};
-use base_common_evm::{BaseEvmFactory, BaseHaltReason, BaseSpecId, BaseUpgrade};
 use hpm_domain::{
     AssetId, BorrowAuthority, Bps, Chain, DiagCode, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
@@ -35,17 +29,13 @@ use hpm_registry::ContractRegistry;
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     AssetBasePrice, BASE_DENIM_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
-    BASE_OPERATOR_FEE_VAULT, BaseL1FeeConfig, BaseSimContext, ChainSimulator, EnvelopeFeeInput,
-    HpmInspector, OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement,
-    RegistryEnforcement, SimBackendDb, SimError, SimulationBlockMode, SimulationRequest, Simulator,
-    WitnessMissPolicy, base_evm_factory, encode_placeholder_eip1559_envelope,
-    is_supported_base_upgrade, resolve_base_spec,
+    BASE_OPERATOR_FEE_VAULT, BaseActivationCondition, BaseL1FeeConfig, BaseSimContext,
+    BaseUpgradeId, BaseUpgradeSchedule, ChainSimulator, DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+    Evm2ReplaySession, OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement,
+    RegistryEnforcement, ReplayOptions, ReplayTxOutcome, ReplayTxRequest, SimBackendDb, SimError,
+    SimStateRead, SimulationBlockMode, SimulationRequest, Simulator, WitnessMissPolicy,
+    is_supported_base_upgrade, resolve_base_upgrade,
 };
-use revm::DatabaseRef;
-use revm::context::TxEnv;
-use revm::context::result::{ExecutionResult, Output};
-use revm::database::CacheDB;
-use revm_inspectors::access_list::AccessListInspector;
 
 /// One hour after Denim activated on Base mainnet (`2026-11-05T19:00:00Z`).
 const DENIM_PLUS_ONE_HOUR: u64 = BASE_DENIM_TIMESTAMP + 3_600;
@@ -113,13 +103,6 @@ sol! {
 
 type TestResult<T> = Result<T, String>;
 
-/// The inspectors the pipeline's `execute_single_tx` attaches to every step.
-type StepInspector = (HpmInspector, AccessListInspector);
-
-/// A mirror of the EVM `execute_single_tx` builds for a Base step: the same factory, database
-/// overlay type and inspector pair.
-type SimBaseEvm = <BaseEvmFactory as EvmFactory>::Evm<CacheDB<SimBackendDb>, StepInspector>;
-
 const fn denim_header() -> SnapshotHeader {
     SnapshotHeader {
         chain: Chain::Base,
@@ -145,9 +128,7 @@ fn denim_context() -> TestResult<BaseSimContext> {
     .map_err(|e| format!("Denim header must resolve: {e}"))?;
     match chain_sim {
         ChainSimulator::BaseMainnet(ctx) => Ok(ctx.with_prevrandao(B256::repeat_byte(0xD3))),
-        ChainSimulator::EthereumMainnet(_) => {
-            Err("a Base header built a Mainnet context".to_owned())
-        }
+        _ => Err("a Base header built a Mainnet context".to_owned()),
     }
 }
 
@@ -258,8 +239,8 @@ fn transfer_request(
 fn denim_resolves_one_hour_after_activation_and_certifies() {
     let ctx = denim_context().expect("Denim + 1 h is inside the supported ceiling");
     assert_eq!(
-        ctx.spec_id.upgrade(),
-        BaseUpgrade::Denim,
+        ctx.upgrade,
+        BaseUpgradeId::Denim,
         "Denim + 1 h runs Denim rules"
     );
     assert_eq!(ctx.timestamp, DENIM_PLUS_ONE_HOUR);
@@ -302,52 +283,21 @@ fn denim_resolves_one_hour_after_activation_and_certifies() {
     assert_eq!(certificate.block_ref, header.to_block_ref());
 }
 
-/// Base mainnet schedule with one extra upgrade activated at `at`, for upgrades `ChainUpgrades`
-/// cannot schedule (Zenith is not on the execution ladder).
-#[derive(Debug)]
-struct MainnetPlus {
-    mainnet: ChainUpgrades,
-    extra: BaseUpgrade,
-    at: u64,
-}
-
-impl EthereumHardforks for MainnetPlus {
-    fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
-        self.mainnet.ethereum_fork_activation(fork)
-    }
-}
-
-impl Upgrades for MainnetPlus {
-    fn fork_condition(&self, fork: BaseUpgrade) -> ForkCondition {
-        if fork == self.extra {
-            ForkCondition::Timestamp(self.at)
-        } else {
-            self.mainnet.fork_condition(fork)
-        }
-    }
-}
-
 #[test]
 fn everest_zenith_and_unscheduled_upgrades_fail_closed() {
     let at = DENIM_PLUS_ONE_HOUR + 86_400;
-    for extra in [BaseUpgrade::Everest, BaseUpgrade::Zenith] {
+    for extra in [BaseUpgradeId::Everest, BaseUpgradeId::Zenith] {
         assert!(
             !is_supported_base_upgrade(extra),
             "{extra:?} is above the ceiling"
         );
-        let schedule = MainnetPlus {
-            mainnet: ChainUpgrades::mainnet(),
-            extra,
-            at,
-        };
+        let schedule = BaseUpgradeSchedule::mainnet().with_activation_timestamp(extra, Some(at));
         assert_eq!(
-            resolve_base_spec(&schedule, at - 1)
-                .map(BaseSpecId::upgrade)
-                .ok(),
-            Some(BaseUpgrade::Denim),
+            resolve_base_upgrade(&schedule, at - 1).ok(),
+            Some(BaseUpgradeId::Denim),
             "the second before {extra:?} still runs Denim"
         );
-        let refused = resolve_base_spec(&schedule, at);
+        let refused = resolve_base_upgrade(&schedule, at);
         assert!(
             matches!(
                 refused,
@@ -367,15 +317,15 @@ fn everest_zenith_and_unscheduled_upgrades_fail_closed() {
 
     // Every upgrade the pinned mainnet schedule leaves unscheduled is refused, so a re-pin that
     // schedules one cannot be certified before the allowlist is extended on purpose.
-    let mainnet = ChainUpgrades::mainnet();
-    let unscheduled: Vec<BaseUpgrade> = BaseUpgrade::VARIANTS
+    let mainnet = BaseUpgradeSchedule::mainnet();
+    let unscheduled: Vec<BaseUpgradeId> = BaseUpgradeId::VARIANTS
         .iter()
         .copied()
-        .filter(|upgrade| upgrade.is_execution() || *upgrade == BaseUpgrade::Zenith)
-        .filter(|upgrade| mainnet.fork_condition(*upgrade) == ForkCondition::Never)
+        .filter(|upgrade| upgrade.is_execution() || *upgrade == BaseUpgradeId::Zenith)
+        .filter(|upgrade| mainnet.activation(*upgrade) == BaseActivationCondition::Never)
         .collect();
     assert!(
-        unscheduled.contains(&BaseUpgrade::Everest),
+        unscheduled.contains(&BaseUpgradeId::Everest),
         "Everest is unscheduled at the pinned base commit"
     );
     for upgrade in unscheduled {
@@ -410,7 +360,7 @@ enum ActivationFlags {
     Unset,
 }
 
-fn b20_database(flags: ActivationFlags) -> TestResult<CacheDB<SimBackendDb>> {
+fn b20_backend(flags: ActivationFlags) -> TestResult<SimBackendDb> {
     let mut snapshot = OfflineWitnessSnapshot::pinned_to(denim_header());
     snapshot.insert_eoa(B20_CREATOR, U256::from(10u128.pow(20)), 0);
     // The registries hold `0xef` on mainnet (read at Base block 64,184,800); the factory holds
@@ -432,110 +382,102 @@ fn b20_database(flags: ActivationFlags) -> TestResult<CacheDB<SimBackendDb>> {
     }
     // A local Base node starts every other account empty, as `base-anvil` does without a fork.
     let db = OfflineWitnessDb::new(snapshot, WitnessMissPolicy::AllowEmptyAccountLookup);
-    Ok(SimBackendDb::OfflineWitness(db).into_candidate_overlay())
-}
-
-/// Builds a mirror of the EVM `execute_single_tx` builds for a Denim step: the factory (equal to
-/// the pipeline's `BaseEvmFactory::default()`), the context's env, the explicit L1 fee parameters
-/// and the `(HpmInspector, AccessListInspector)` pair.
-fn b20_evm(flags: ActivationFlags) -> TestResult<SimBaseEvm> {
-    let ctx = denim_context()?;
-    if ctx.spec_id.upgrade() != BaseUpgrade::Denim {
-        return Err(format!(
-            "expected Denim rules, got {:?}",
-            ctx.spec_id.upgrade()
-        ));
-    }
-    let mut evm = base_evm_factory().create_evm_with_inspector(
-        b20_database(flags)?,
-        ctx.build_evm_env(),
-        (
-            HpmInspector::new(MAX_CALL_FRAMES),
-            AccessListInspector::default(),
-        ),
-    );
-    if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
-        evm.ctx_mut().chain = l1_info.as_ref().clone();
-    }
-    Ok(evm)
+    Ok(SimBackendDb::OfflineWitness(db))
 }
 
 /// Outcome of one committed B20 step.
 #[derive(Debug)]
 enum StepOutcome {
-    Returned { output: Bytes, gas_used: u64 },
-    Reverted { output: Bytes },
+    Returned {
+        output: Bytes,
+        gas_used: u64,
+        outcome: Box<ReplayTxOutcome>,
+    },
+    Reverted {
+        output: Bytes,
+    },
 }
 
-/// Executes one call as the pipeline's `execute_single_tx` does: a Base transaction carrying an
-/// EIP-1559 envelope for the L1 data fee. Its state is then committed to the overlay, as the
-/// pipeline commits each step.
-fn step(evm: &mut SimBaseEvm, nonce: u64, to: Address, input: Vec<u8>) -> TestResult<StepOutcome> {
-    let input = Bytes::from(input);
-    let tx_env = TxEnv::builder()
-        .caller(B20_CREATOR)
-        .kind(TxKind::Call(to))
-        .data(input.clone())
-        .gas_limit(TX_GAS_LIMIT)
-        .max_fee_per_gas(MAX_FEE_PER_GAS)
-        .gas_priority_fee(Some(MAX_PRIORITY_FEE_PER_GAS))
-        .nonce(nonce)
-        .chain_id(Some(Chain::Base.chain_id().0))
-        .build()
-        .map_err(|e| format!("tx env: {e:?}"))?;
-    let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-        chain_id: Chain::Base.chain_id().0,
-        nonce,
-        gas_limit: TX_GAS_LIMIT,
-        max_fee_per_gas: MAX_FEE_PER_GAS,
-        max_priority_fee_per_gas: MAX_PRIORITY_FEE_PER_GAS,
+/// Executes one call through [`Evm2ReplaySession::execute_tx`]: a Base transaction carrying an
+/// EIP-1559 envelope for the L1 data fee, transparently dispatched to the quarantined Base B20
+/// fallback and committed to the session overlay.
+fn step(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    nonce: u64,
+    to: Address,
+    input: Vec<u8>,
+) -> TestResult<StepOutcome> {
+    let req = ReplayTxRequest::eip1559_call(
+        B20_CREATOR,
         to,
-        value: U256::ZERO,
-        input,
-    });
-    let base_tx = hpm_sim::chain_rules::build_base_transaction(tx_env, envelope)
-        .map_err(|e| format!("base tx: {e}"))?;
-    let result = evm
-        .transact_commit(base_tx)
-        .map_err(|e| format!("Base REVM error: {e}"))?;
-    classify(result)
-}
-
-fn classify(result: ExecutionResult<BaseHaltReason>) -> TestResult<StepOutcome> {
-    let gas_used = result.tx_gas_used();
-    match result {
-        ExecutionResult::Success {
-            output: Output::Call(output),
-            ..
-        } => Ok(StepOutcome::Returned { output, gas_used }),
-        ExecutionResult::Revert { output, .. } => Ok(StepOutcome::Reverted { output }),
-        other => Err(format!("unexpected execution result: {other:?}")),
+        U256::ZERO,
+        Bytes::from(input),
+        nonce,
+        TX_GAS_LIMIT,
+        MAX_FEE_PER_GAS,
+        MAX_PRIORITY_FEE_PER_GAS,
+    );
+    let outcome = session
+        .execute_tx(
+            &req,
+            ReplayOptions::full_certification(MAX_CALL_FRAMES, DEFAULT_SIM_MEMORY_LIMIT_BYTES),
+        )
+        .map_err(|e| format!("Base replay error: {e}"))?;
+    if outcome.is_success() {
+        let output = outcome.output.clone();
+        let gas_used = outcome.gas_used;
+        Ok(StepOutcome::Returned {
+            output,
+            gas_used,
+            outcome: Box::new(outcome),
+        })
+    } else if outcome.is_revert() {
+        Ok(StepOutcome::Reverted {
+            output: outcome.output,
+        })
+    } else {
+        Err(format!(
+            "unexpected execution result: {:?}",
+            outcome.stop_reason
+        ))
     }
 }
 
-fn returned(outcome: StepOutcome) -> TestResult<(Bytes, u64)> {
+fn returned(outcome: StepOutcome) -> TestResult<(Bytes, u64, Box<ReplayTxOutcome>)> {
     match outcome {
-        StepOutcome::Returned { output, gas_used } => Ok((output, gas_used)),
+        StepOutcome::Returned {
+            output,
+            gas_used,
+            outcome,
+        } => Ok((output, gas_used, outcome)),
         StepOutcome::Reverted { output } => Err(format!("call reverted: 0x{output:x}")),
     }
 }
 
-fn read_u256(evm: &mut SimBaseEvm, nonce: u64, token: Address, input: Vec<u8>) -> TestResult<U256> {
-    let (output, _) = returned(step(evm, nonce, token, input)?)?;
+fn read_u256(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    nonce: u64,
+    token: Address,
+    input: Vec<u8>,
+) -> TestResult<U256> {
+    let (output, _, _) = returned(step(session, nonce, token, input)?)?;
     U256::abi_decode(&output).map_err(|e| format!("decode uint256: {e}"))
 }
 
-/// Runtime code of `account` as committed to the overlay.
-fn committed_code(evm: &SimBaseEvm, account: Address) -> TestResult<Bytes> {
-    let db = evm.db();
-    let info = db
-        .basic_ref(account)
+/// Runtime code of `account` as committed to the session overlay.
+fn committed_code(
+    session: &Evm2ReplaySession<'_, SimBackendDb>,
+    account: Address,
+) -> TestResult<Bytes> {
+    let view = session.state_view();
+    let info = view
+        .basic_account(account)
         .map_err(|e| format!("basic {account}: {e}"))?
         .ok_or_else(|| format!("{account} does not exist"))?;
     let code = match info.code {
         Some(code) => code,
-        None => db
-            .code_by_hash_ref(info.code_hash)
+        None => view
+            .code_by_hash(info.code_hash)
             .map_err(|e| format!("code {}: {e}", info.code_hash))?,
     };
     Ok(code.original_bytes())
@@ -564,14 +506,33 @@ fn create_b20_call(supply: U256) -> createB20Call {
     }
 }
 
+fn assert_b20_static_view_balance(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    token: Address,
+    account: Address,
+    expected: U256,
+) {
+    let view_out = session
+        .static_view_call(token, Bytes::from(balanceOfCall { account }.abi_encode()))
+        .expect("B20 static_view_call balanceOf");
+    let view_bal = U256::abi_decode(&view_out.output).expect("decode static_view uint256");
+    assert_eq!(
+        view_bal, expected,
+        "static_view_call on B20 token matches committed balance"
+    );
+}
+
 #[test]
 fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
-    let mut evm = b20_evm(ActivationFlags::SeededAsBaseAnvil).expect("Denim B20 EVM");
+    let ctx = denim_context().expect("Denim context");
+    assert_eq!(ctx.upgrade, BaseUpgradeId::Denim);
+    let backend = b20_backend(ActivationFlags::SeededAsBaseAnvil).expect("Denim B20 DB");
+    let mut session = Evm2ReplaySession::new(ChainSimulator::BaseMainnet(ctx), &backend);
     let supply = U256::from(10u64).pow(U256::from(24u8)); // 1,000,000 tokens of 18 decimals
 
     // 1. Create an asset token through the factory precompile, minting the supply in initCalls.
-    let (output, create_gas) = step(
-        &mut evm,
+    let (output, create_gas, _) = step(
+        &mut session,
         0,
         B20_FACTORY,
         create_b20_call(supply).abi_encode(),
@@ -585,25 +546,22 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
         "B20 tokens carry the 0xb2 prefix"
     );
     assert_eq!(
-        committed_code(&evm, token).expect("token code").as_ref(),
+        committed_code(&session, token)
+            .expect("token code")
+            .as_ref(),
         NATIVE_PRECOMPILE_CODE,
         "a B20 token's code is the single byte 0xef, as on mainnet"
     );
 
-    // 2. Reads dispatched by the 0xb2 prefix lookup.
-    let balance = read_u256(
-        &mut evm,
-        1,
-        token,
-        balanceOfCall {
-            account: B20_CREATOR,
-        }
-        .abi_encode(),
-    )
-    .expect("balanceOf");
+    // 2. Reads dispatched by the 0xb2 prefix lookup (both tx execution and static_view_call).
+    let bal_call = balanceOfCall {
+        account: B20_CREATOR,
+    }
+    .abi_encode();
+    let balance = read_u256(&mut session, 1, token, bal_call.clone()).expect("balanceOf");
     let total_supply =
-        read_u256(&mut evm, 2, token, totalSupplyCall {}.abi_encode()).expect("totalSupply");
-    let (raw_decimals, _) = step(&mut evm, 3, token, decimalsCall {}.abi_encode())
+        read_u256(&mut session, 2, token, totalSupplyCall {}.abi_encode()).expect("totalSupply");
+    let (raw_decimals, _, _) = step(&mut session, 3, token, decimalsCall {}.abi_encode())
         .and_then(returned)
         .expect("decimals");
     let decimals = decimalsCall::abi_decode_returns(&raw_decimals).expect("uint8 decimals");
@@ -613,8 +571,8 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
 
     // 3. A state-changing transfer, then both balances again.
     let amount = U256::from(12_345u64);
-    let (raw_ok, transfer_gas) = step(
-        &mut evm,
+    let (raw_ok, transfer_gas, transfer_outcome) = step(
+        &mut session,
         4,
         token,
         transferCall {
@@ -629,18 +587,9 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
         transferCall::abi_decode_returns(&raw_ok).expect("bool"),
         "transfer returns true"
     );
-    let creator_after = read_u256(
-        &mut evm,
-        5,
-        token,
-        balanceOfCall {
-            account: B20_CREATOR,
-        }
-        .abi_encode(),
-    )
-    .expect("creator balance after");
+    let creator_after = read_u256(&mut session, 5, token, bal_call).expect("creator balance after");
     let receiver_after = read_u256(
-        &mut evm,
+        &mut session,
         6,
         token,
         balanceOfCall {
@@ -651,6 +600,7 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
     .expect("receiver balance after");
     assert_eq!(receiver_after, amount);
     assert_eq!(Some(creator_after), supply.checked_sub(amount));
+    assert_b20_static_view_balance(&mut session, token, B20_RECEIVER, amount);
 
     // The same calls measured 252,941 and 54,758 gas in the D4 de-risk probe, on revm 42 with
     // base v1.5.6 and on revm 43 with base 990694f alike.
@@ -664,10 +614,9 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
     );
 
     // hpm-sim's inspector saw the precompile frames.
-    let (hpm_inspector, _) = evm.inspector();
-    let frames = hpm_inspector.frames();
     assert!(
-        frames
+        transfer_outcome
+            .call_frames
             .iter()
             .any(|frame| frame.depth == 0 && frame.target == token && frame.succeeded),
         "HpmInspector records the top-level B20 call frames"
@@ -676,10 +625,12 @@ fn b20_create_transfer_and_balance_of_run_in_process_under_denim() {
 
 #[test]
 fn b20_factory_refuses_until_activation_flags_are_seeded() {
-    let mut evm = b20_evm(ActivationFlags::Unset).expect("Denim B20 EVM");
+    let ctx = denim_context().expect("Denim context");
+    let backend = b20_backend(ActivationFlags::Unset).expect("Denim B20 DB");
+    let mut session = Evm2ReplaySession::new(ChainSimulator::BaseMainnet(ctx), &backend);
     let supply = U256::from(1_000u64);
     let outcome = step(
-        &mut evm,
+        &mut session,
         0,
         B20_FACTORY,
         create_b20_call(supply).abi_encode(),

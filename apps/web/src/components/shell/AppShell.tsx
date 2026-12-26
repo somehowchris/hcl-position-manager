@@ -110,16 +110,90 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
 ];
 
+const ALIASES: Record<string, string> = { "/rail": "/rails", "/history": "/analytics/history", "/strata": "/positions" };
+
 const NAV_GROUPS = ["execution", "portfolio"] as const;
 const NAV_GROUP_LABELS = {
   execution: "nav.group.execution",
   portfolio: "nav.group.portfolio",
 } as const;
 
+const ConnectionStatusGlyph = React.memo(function ConnectionStatusGlyph({
+  connected,
+  className,
+}: {
+  readonly connected: boolean;
+  readonly className?: string;
+}) {
+  return (
+    <StatusGlyph
+      state={connected ? "live" : "not-started"}
+      size={16}
+      decorative
+      className={className}
+    />
+  );
+});
+
+/**
+ * Isolated SSE connection status leaf so high-frequency Flashblock / SSE ticks
+ * never reconcile root `<AppShell>`, its navigation links, toolbars, or `{children}`.
+ */
+export const TopbarConnectionStatus = React.memo(function TopbarConnectionStatus({
+  variant,
+}: {
+  readonly variant: "desktop" | "mobile";
+}) {
+  const { locale, t } = usePreferences();
+  const sse = useSseStore();
+  const desktop = variant === "desktop";
+
+  const connectionLabel = (
+    <span className="workbench-connection-label">
+      <span
+        aria-hidden={!sse.connected}
+        data-testid={desktop && sse.connected ? "sse-mode-label" : undefined}
+      >
+        {t("topbar.live")}
+      </span>
+      <span
+        aria-hidden={sse.connected}
+        data-testid={desktop && !sse.connected ? "sse-mode-label" : undefined}
+      >
+        {t("topbar.offline")}
+      </span>
+    </span>
+  );
+
+  if (desktop) {
+    return (
+      <div
+        data-slot="snapshot-pin"
+        className="hidden md:flex min-w-0 items-center gap-1.5 type-caption text-ink-2"
+      >
+        <ConnectionStatusGlyph connected={sse.connected} />
+        {connectionLabel}
+        {sse.latestBlock !== null && (
+          <span className="sr-only" data-ui-number="true">
+            {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
+            {sse.latestChain ? ` · ${sse.latestChain}` : ""}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
+      <ConnectionStatusGlyph connected={sse.connected} className="shrink-0" />
+      {connectionLabel}
+    </div>
+  );
+});
+
 export function AppShell({ children }: { readonly children: React.ReactNode }) {
   const pathname = usePathname();
   const { scheme, cvd, locale, setScheme, setCvd, setLocale, t } = usePreferences();
-  const sse = useSseStore();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const headerRef = useRef<HTMLElement>(null);
@@ -178,7 +252,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
-                  aria-current={pathname === item.href ? "page" : undefined}
+                  aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
                 >
@@ -198,46 +272,48 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
       className={
         isMobileDrawer
           ? "flex flex-wrap items-center gap-3 pt-3 mt-3 border-t border-rule"
-          : "hidden md:flex items-center gap-3 shrink-0"
+          : "hidden md:flex items-center gap-2 shrink-0"
       }
       data-slot="toolbar"
     >
-      <QuietToggleGroup
-        label={t("topbar.schemeLabel")}
-        value={scheme === "dark" ? "dark" : "light"}
-        onChange={(next) => setScheme(next, { reason: "user-toggle", source: "mouse" })}
-        options={[
-          {
-            value: "light",
-            label: t("topbar.schemeLight"),
-            testId: isMobileDrawer ? undefined : "scheme-light-btn",
-          },
-          {
-            value: "dark",
-            label: t("topbar.schemeDark"),
-            testId: isMobileDrawer ? undefined : "scheme-dark-btn",
-          },
-        ]}
-      />
+      <div className={isMobileDrawer ? "flex flex-wrap items-center gap-3" : "workbench-utility-outline flex items-center gap-2"}>
+        <QuietToggleGroup
+          label={t("topbar.schemeLabel")}
+          value={scheme === "dark" ? "dark" : "light"}
+          onChange={(next) => setScheme(next, { reason: "user-toggle", source: "mouse" })}
+          options={[
+            {
+              value: "light",
+              label: t("topbar.schemeLight"),
+              testId: isMobileDrawer ? undefined : "scheme-light-btn",
+            },
+            {
+              value: "dark",
+              label: t("topbar.schemeDark"),
+              testId: isMobileDrawer ? undefined : "scheme-dark-btn",
+            },
+          ]}
+        />
 
-      <ToggleDivider />
+        <ToggleDivider />
 
-      <button
-        type="button"
-        data-testid={isMobileDrawer ? undefined : "cvd-toggle-btn"}
-        aria-pressed={cvd === "plus"}
-        aria-label={t("topbar.cvdLabel")}
-        data-text={t("topbar.cvdShort")}
-        onClick={() =>
-          setCvd(cvd === "plus" ? "off" : "plus", {
-            reason: "user-toggle",
-            source: "mouse",
-          })
-        }
-        className="firn-toggle type-caption"
-      >
-        {t("topbar.cvdShort")}
-      </button>
+        <button
+          type="button"
+          data-testid={isMobileDrawer ? undefined : "cvd-toggle-btn"}
+          aria-pressed={cvd === "plus"}
+          aria-label={t("topbar.cvdLabel")}
+          data-text={t("topbar.cvdShort")}
+          onClick={() =>
+            setCvd(cvd === "plus" ? "off" : "plus", {
+              reason: "user-toggle",
+              source: "mouse",
+            })
+          }
+          className="firn-toggle type-caption"
+        >
+          {t("topbar.cvdShort")}
+        </button>
+      </div>
 
       <ToggleDivider />
 
@@ -261,7 +337,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
         className={
           isMobileDrawer
             ? "min-h-11 border-0 border-b border-rule bg-transparent px-2 type-caption font-medium text-ink"
-            : "min-h-8 border-0 border-b border-rule bg-transparent px-1.5 type-caption font-medium text-ink"
+            : "workbench-utility-solid min-h-8 px-1.5 type-caption font-medium"
         }
       >
         <option value="en-US">en-US</option>
@@ -271,27 +347,14 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     </div>
   );
 
-  const connectionLabel = (desktop: boolean) => (
-    <span className="workbench-connection-label">
-      {(["live", "offline"] as const).map((mode) => {
-        const active = (mode === "live") === sse.connected;
-        return (
-          <span key={mode} aria-hidden={!active} data-testid={desktop && active ? "sse-mode-label" : undefined}>
-            {t(mode === "live" ? "topbar.live" : "topbar.offline")}
-          </span>
-        );
-      })}
-    </span>
-  );
-
   return (
     <GlowProvider>
       <GlyphSetProvider variant="outlined">
-        <div className="min-h-dvh flex flex-col bg-paper text-ink">
+        <div className="workbench-root min-h-dvh flex flex-col bg-paper text-ink">
           {/* WCAG 2.4.1 Skip to Main Content */}
           <a
             href="#main-content"
-            className="sr-only focus:not-sr-only focus:fixed focus:start-3 focus:top-3 focus:z-50 focus:rounded-full focus:bg-raised focus:px-4 focus:py-2 focus:text-ink focus:firn-popover"
+            className="workbench-skip sr-only focus:not-sr-only focus:fixed focus:start-3 focus:top-3 focus:z-50 focus:rounded-action focus:bg-raised focus:px-4 focus:py-2 focus:text-ink focus:firn-popover"
           >
             {t("app.skipToContent")}
           </a>
@@ -299,6 +362,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
           <header
             ref={headerRef}
             data-slot="topbar"
+            data-review={pathname === "/"}
             className="workbench-header sticky top-0 z-30 shrink-0 border-b border-rule bg-sheet"
           >
             <div className="workbench-topbar">
@@ -310,7 +374,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   aria-expanded={mobileNavOpen}
                   aria-controls="mobile-nav-drawer"
                   aria-label={t("topbar.menuToggle")}
-                  className="lg:hidden inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
+                  className="lg:hidden inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-action border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
                 >
                   <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                     <path
@@ -333,23 +397,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   </span>
                 </Link>
 
-                <div
-                  data-slot="snapshot-pin"
-                  className="hidden md:flex min-w-0 items-center gap-1.5 type-caption text-ink-2"
-                >
-                  <StatusGlyph
-                    state={sse.connected ? "live" : "not-started"}
-                    size={16}
-                    decorative
-                  />
-                  {connectionLabel(true)}
-                  {sse.latestBlock !== null && (
-                    <span className="sr-only" data-ui-number="true">
-                      {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
-                      {sse.latestChain ? ` · ${sse.latestChain}` : ""}
-                    </span>
-                  )}
-                </div>
+                <TopbarConnectionStatus variant="desktop" />
               </div>
 
               <nav aria-label={t("nav.primaryLabel")} className="workbench-desktop-nav">
@@ -357,15 +405,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               </nav>
 
               <div className="workbench-utilities">
-                <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
-                  <StatusGlyph
-                    state={sse.connected ? "live" : "not-started"}
-                    size={16}
-                    decorative
-                    className="shrink-0"
-                  />
-                  {connectionLabel(false)}
-                </div>
+                <TopbarConnectionStatus variant="mobile" />
                 {renderUtilityControls(false)}
               </div>
             </div>

@@ -742,6 +742,10 @@ fn makina_core_v2_caliber_solidity_chisel_verified_golden_vector() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Management, read-only paired Accounting, Harvest, FlashLoan, and MakinaX selectors end-to-end"
+)]
 #[test]
 fn makina_dispatches_manage_position_harvest_flashloan_and_makinax_entrypoints() {
     let policy = LoweringPolicy::default();
@@ -750,8 +754,25 @@ fn makina_dispatches_manage_position_harvest_flashloan_and_makinax_entrypoints()
     let calls = vec![sample_transfer_call(1_000_000, bounded), guard.guard_call];
     let encoded = encode_weiroll_program(&calls, &policy).unwrap();
     let bitmap = compute_slot_index_bitmap(&encoded.commitments, encoded.state.len()).unwrap();
+    let acct_calls = vec![LoweringCall {
+        target: WETH_ETH,
+        selector: Some([0x70, 0xa0, 0x82, 0x31]), // ERC-20 balanceOf(address)
+        call_kind: CallKind::StaticCall,
+        native_value: U256::ZERO,
+        args: vec![CallArg::pinned_address(
+            Address::repeat_byte(0x11),
+            CallArgRole::TargetAddress,
+        )],
+        raw_calldata_override: None,
+        return_mode: ReturnCaptureMode::Discard,
+        caller_context: CallerContextRequirement::ContextAgnostic,
+        failure_mode: CallFailureMode::MustSucceed,
+    }];
+    let acct_encoded = encode_weiroll_program(&acct_calls, &policy).unwrap();
+    let acct_bitmap =
+        compute_slot_index_bitmap(&acct_encoded.commitments, acct_encoded.state.len()).unwrap();
 
-    // Build leaves for Management, Accounting (paired), Harvest, and FlashLoanManagement!
+    // Build leaves for Management, Accounting (paired, strictly read-only StaticCall), Harvest, and FlashLoanManagement!
     let mgmt_leaf = compute_makina_core_v2_leaf(
         U256::from(7u64),
         DebtPositionKind::Asset,
@@ -771,9 +792,9 @@ fn makina_dispatches_manage_position_harvest_flashloan_and_makinax_entrypoints()
         MakinaInstructionType::Accounting,
         &[WETH_ETH],
         &[WETH_ETH],
-        &encoded.commands,
-        &encoded.state,
-        bitmap,
+        &acct_encoded.commands,
+        &acct_encoded.state,
+        acct_bitmap,
     )
     .unwrap();
     let harvest_leaf = compute_makina_core_v2_leaf(
@@ -826,9 +847,9 @@ fn makina_dispatches_manage_position_harvest_flashloan_and_makinax_entrypoints()
                     group_id: U256::from(1u64),
                     affected_tokens: vec![WETH_ETH],
                     position_tokens: vec![WETH_ETH],
-                    commands: encoded.commands,
-                    state: encoded.state,
-                    state_bitmap: bitmap,
+                    commands: acct_encoded.commands,
+                    state: acct_encoded.state,
+                    state_bitmap: acct_bitmap,
                     merkle_proof: tree.proof(1).unwrap(),
                 }),
             },

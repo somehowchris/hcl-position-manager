@@ -1,19 +1,33 @@
 /*
- * hpm docs theme for Vocs 2.14.1, unified with the Glacier Ledger Gonuova Dusk-Plum x
- * Poppy-Vermilion x Lonser Boxy Architecture x Alpine Sunset Glass visual language.
+ * hpm docs theme for Vocs 2.14.1, unified with the Glacier Ledger flat editorial visual language
+ * in the canonical Swiss ultramarine, paper and sand palette.
  *
  * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
  * Every rule in Vocs' main stylesheet sits in a cascade layer, so the plain rules below win
  * without important flags, except against Vocs' own important declarations. `docs assemble`
  * checks that premise: the layering, the audited list of those declarations, and the Vocs version.
- * Colours come only from Glacier Ledger tokens (var(--gl-*), generated from
- * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). The build compiles each
+ * Colours come from the generated Glacier Ledger and Vocs tokens. The build compiles each
  * light-dark() pair to var(--lightningcss-light, …) var(--lightningcss-dark, …) and defines
  * neither switch: Vocs' stylesheet flips them on :root, for a dark OS and for [data-vocs-theme].
  * `cargo run -p xtask -- docs check` lints this file; `docs assemble` checks the built site,
  * those switches included.
  */
 @import '../glacier-tokens.generated.css';
+
+@font-face {
+  font-family: 'Geist Mono';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../fonts/GeistMono-Variable.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Instrument Serif';
+  font-weight: 400;
+  font-style: italic;
+  font-display: optional;
+  src: url('../fonts/instrument-serif-400-italic-latin.woff2') format('woff2');
+}
 
 /* 1. Theme tokens: Vocs semantic tokens mapped onto Glacier Ledger -------------------------- */
 
@@ -23,29 +37,25 @@
   --vocs-background-color-surfaceMuted: var(--gl-well);
   --vocs-background-color-surfaceTint: light-dark(var(--gl-well), var(--gl-raised));
   --vocs-background-color-code-block: var(--gl-surface);
-  /* The quiet literal wash: ink at 5.5% in light and 7.5% in dark, visible on every surface. */
-  --vocs-background-color-inline-code: light-dark(
-    color-mix(in oklch, var(--gl-ink) 5.5%, transparent),
-    color-mix(in oklch, var(--gl-ink) 7.5%, transparent)
-  );
+  --vocs-font-family-mono: 'Geist Mono', ui-monospace, monospace;
+  --vocs-background-color-inline-code: var(--gl-well);
   --vocs-background-color-code-highlighted: var(--gl-signal-wash);
   /* The OpenAPI deep-link flash, a Vocs grey under 3.5:1 behind secondary text, as that wash. */
   --vocs-openapi-flash-bg: var(--gl-signal-wash);
 
   --vocs-text-color-primary: var(--gl-ink);
   --vocs-text-color-heading: var(--gl-ink);
-  --vocs-text-color-link: var(--gl-ink);
-  --vocs-text-color-link-hover: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  --vocs-text-color-link: var(--gl-brand);
   --vocs-text-color-secondary: var(--gl-ink-2);
   --vocs-text-color-quote: var(--gl-ink-2);
   --vocs-text-color-muted: var(--gl-ink-3);
 
   /* Status text & semantic tints on Vocs badges (OpenAPI methods, response codes, "Required"). */
-  --vocs-color-blue: var(--gl-signal-ink);
+  --vocs-color-blue: var(--gl-tone-cobalt-fg);
   --vocs-color-green: var(--gl-lagoon-ink);
   --vocs-color-yellow: var(--gl-saffron-ink);
   --vocs-color-red: var(--gl-ember-ink);
-  --vocs-color-info: var(--gl-signal-ink);
+  --vocs-color-info: var(--gl-tone-cobalt-fg);
   --vocs-color-success: var(--gl-lagoon-ink);
   --vocs-color-warning: var(--gl-saffron-ink);
   --vocs-color-destructive: var(--gl-ember-ink);
@@ -59,7 +69,7 @@
   --vocs-leading-h2: 1.25;
   --vocs-leading-h3: 1.25;
   --vocs-leading-table: 1.6;
-  --vocs-text-code-block: 13px;
+  --vocs-text-code-block: 0.8125rem;
 
   caret-color: var(--gl-signal-ink);
   accent-color: var(--gl-glacier);
@@ -80,16 +90,17 @@
 
 html {
   background-color: var(--gl-canvas);
+  overflow-x: clip;
 }
 
-/* 2. Chrome: Alpine Sunset Glass topbar, warm recessed sidebar, warm paper canvas ----------- */
+body {
+  overflow-x: clip;
+}
 
-/* Frosted glass topbar with crisp Lonser architectural hairline across all viewports. */
+/* 2. Opaque masthead with a cobalt rule and recessed sidebar. */
 [data-v-gutter-top] {
-  background-color: color-mix(in oklch, var(--gl-canvas) 84%, transparent);
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
-  border-bottom: 1px solid var(--gl-line-hair);
+  background-color: var(--gl-canvas);
+  border-bottom: 2px solid var(--gl-brand);
 }
 
 [data-v-gutter-logo] {
@@ -119,7 +130,7 @@ html {
   display: none;
 }
 
-/* Active sidebar row: boxy dusk-plum / poppy-coral highlight + Vocs accent8 text. */
+/* Active sidebar row: cobalt selection. */
 [data-v-sidebar-item][data-active] {
   background-color: light-dark(
     color-mix(in oklch, var(--gl-glacier) 8%, transparent),
@@ -135,9 +146,9 @@ html {
   padding-top: 0.5rem;
 }
 
-/* Active topnav tab speaks in poppy-vermilion (light) and luminous poppy-coral (dark). */
+/* Active top navigation. */
 a[data-v-active='true'] {
-  border-bottom-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  border-bottom-color: var(--gl-brand);
   color: var(--gl-ink);
   font-weight: 600;
 }
@@ -156,7 +167,7 @@ a[data-v-active][target='_blank'] > svg {
   color: var(--vocs-text-color-muted);
 }
 
-/* 3. Prose & Boxy Code Blocks --------------------------------------------------------------- */
+/* 3. Prose & Flat Hairline Code Blocks ------------------------------------------------------ */
 
 /* Sections are separated by space (Vocs keeps its mt-10 gap), not by a hairline. */
 article[data-v-content] > h2[data-v] {
@@ -167,14 +178,28 @@ article[data-v-content] > h2[data-v] {
 /* Running text stops at a readable measure; code, tables and figures keep the full column. */
 article[data-v-content] > :is(p, ul, ol, blockquote) {
   max-width: 68ch;
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
 }
 
-/* Editorial prose links: dusk-plum ink with warm poppy-vermilion/coral underline & hover. */
+article[data-v-content] :is(p, li)[data-v] {
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
+}
+
+:focus-visible {
+  outline: 2px solid var(--gl-action);
+  outline-offset: 3px;
+}
+
+/* Underlines keep links identifiable without relying on hue. */
 article[data-v-content] a[data-v],
 article[data-v-content] [data-v-link] {
+  color: var(--gl-brand);
+  text-decoration-line: underline;
   text-decoration-color: color-mix(
     in oklch,
-    light-dark(var(--gl-ember-ink), var(--gl-glacier)) 52%,
+    var(--gl-brand) 52%,
     var(--gl-line-hair)
   );
   text-underline-offset: 3px;
@@ -182,19 +207,23 @@ article[data-v-content] [data-v-link] {
 
 article[data-v-content] a[data-v]:hover,
 article[data-v-content] [data-v-link]:hover {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
   text-decoration-color: currentColor;
   text-decoration-style: solid;
 }
 
-/* Lonser boxy code blocks: crisp alabaster / dusk-plum surface with specular top edge. */
+/* Flat hairline code blocks: clean surface, subtle 1px rule, zero drop-shadow. */
+pre[data-v], pre[data-v] code {
+  font-family: var(--vocs-font-family-mono);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+}
+
 pre[data-v] {
   background-color: var(--gl-surface);
   border: 1px solid var(--gl-line-hair);
-  border-radius: 0.5rem;
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 65%, transparent),
-    0 1px 2px color-mix(in oklch, var(--gl-glacier-field) 5%, transparent);
+  border-radius: 0.375rem;
+  box-shadow: none;
 }
 
 /* 4. Inline code ---------------------------------------------------------------------------- */
@@ -429,25 +458,25 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 .hpm-badge-supported {
   background-color: var(--gl-lagoon-wash);
   color: var(--gl-lagoon-ink);
-  border: 1px solid color-mix(in oklch, var(--gl-lagoon-ink) 24%, transparent);
+  border: 1px solid var(--gl-tone-lagoon-border);
 }
 
 .hpm-badge-roadmap {
   background-color: var(--gl-saffron-wash);
   color: var(--gl-saffron-ink);
-  border: 1px solid color-mix(in oklch, var(--gl-saffron-ink) 28%, transparent);
+  border: 1px solid var(--gl-tone-saffron-border);
 }
 
 [data-v-badge] {
   border-radius: 0.375rem;
 }
 
-/* Boxy architectural OpenAPI panels in warm alabaster / dusk-plum surfaces. */
+/* Flat, opaque OpenAPI panels. */
 [data-v-openapi-overview] {
   background-color: var(--gl-surface);
   border-color: var(--gl-line-hair);
-  border-radius: 0.625rem;
-  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 60%, transparent);
+  border-radius: 0.375rem;
+  box-shadow: none;
 }
 
 [data-v-openapi-overview] [data-v-openapi-disclosure-trigger]:hover {
@@ -458,7 +487,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 [data-v-openapi-endpoint] {
   background-color: var(--gl-surface);
   border-color: var(--gl-line-hair);
-  border-radius: 0.5rem;
+  border-radius: 0.375rem;
 }
 
 [data-v-openapi-overview-endpoint]:hover {
@@ -474,9 +503,9 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   display: block;
   width: 100%;
   height: auto;
-  border-radius: 0.625rem;
+  border-radius: 0.375rem;
   border: 1px solid var(--gl-line-hair);
-  box-shadow: 0 14px 34px -20px color-mix(in oklch, var(--gl-glacier-field) 32%, transparent);
+  box-shadow: none;
 }
 
 .hpm-screenshot-figure figcaption {
@@ -496,7 +525,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-outline-link:hover {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
 }
 
 /*
@@ -508,99 +537,109 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   font-style: italic;
 }
 
-/* 7. Landing: Gonuova Velvet Dusk-Plum Panorama Hero & Lonser Boxy Directory ---------------- */
+/* 7. Landing: Cobalt masthead and reference directory -------- */
 
 [data-layout='minimal'] article[data-v-content] {
   max-width: 68rem;
+  padding-top: 0;
 }
 
 .hpm-hero {
-  margin: 0.5rem 0 2.75rem;
+  margin: 0 0 2rem;
 }
 
 .hpm-hero-chamber {
+  position: relative;
+  width: 100vw;
+  margin-inline: calc(50% - 50vw);
   background-color: var(--gl-glacier-field);
   color: var(--gl-on-glacier);
-  border: 1px solid color-mix(in oklch, var(--gl-on-glacier) 18%, var(--gl-glacier-field));
-  border-radius: 0.75rem;
+  border: 0;
+  border-radius: 0;
   overflow: hidden;
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--gl-on-glacier) 18%, transparent),
-    0 24px 52px -26px color-mix(in oklch, var(--gl-glacier-field) 56%, transparent);
+  box-shadow: none;
 }
 
 .hpm-hero-body {
-  padding: clamp(2.5rem, 5vw, 3.75rem) clamp(1.5rem, 4.5vw, 3.5rem) 0.25rem;
+  position: relative;
+  z-index: 2;
+  max-width: 68rem;
+  margin-inline: auto;
+  padding: clamp(2.25rem, 4.2vw, 3.5rem) clamp(1.25rem, 4vw, 3rem) 0;
   text-align: center;
 }
 
 .hpm-hero-title {
-  margin: 0 auto 1rem;
-  max-width: 22ch;
-  font-size: clamp(2.35rem, 4.8vw, 3.65rem);
+  margin: 0 auto 0.85rem;
+  max-width: 20ch;
+  font-size: clamp(2.25rem, 5.2vw, 3.25rem);
   font-weight: 500;
-  line-height: 1.04;
-  letter-spacing: -0.032em;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
   color: var(--gl-on-glacier);
   text-wrap: balance;
 }
 
+.hpm-hero-title em {
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+
 .hpm-hero-desc {
-  margin: 0 auto 2rem;
-  max-width: 56ch;
-  font-size: clamp(1rem, 1.45vw, 1.125rem);
-  line-height: 1.65;
-  color: color-mix(in oklch, var(--gl-on-glacier) 82%, var(--gl-glacier-field));
+  margin: 0 auto 1.35rem;
+  max-width: 50ch;
+  font-size: clamp(0.9375rem, 1.35vw, 1.0625rem);
+  line-height: 1.55;
+  color: var(--gl-field-dim);
   text-wrap: pretty;
 }
 
 .hpm-hero-actions {
+  position: relative;
+  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 0.75rem;
+  gap: 0.65rem;
+  margin-bottom: -3.25rem;
 }
 
-/* Lonser twin boxy tactile CTAs inside the dusk-plum chamber. */
+/* Invert the primary action on the cobalt field in both schemes. */
 .hpm-btn-primary,
 .hpm-btn-secondary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 2.75rem;
-  padding: 0 1.4rem;
-  border-radius: 0.375rem;
+  padding: 0 1.5rem;
+  border-radius: 0.125rem;
+  border: 0;
   font-size: 0.875rem;
   font-weight: 500;
   letter-spacing: -0.005em;
   text-decoration: none;
-  transition-property: opacity, transform, border-color, background-color;
-  transition-duration: 140ms;
+  transition-property: box-shadow;
+  transition-duration: 120ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hpm-btn-primary {
-  background-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
-  color: light-dark(var(--gl-on-glacier), var(--gl-canvas));
-  border: 1px solid color-mix(in oklch, var(--gl-on-glacier) 22%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-on-glacier) 24%, transparent);
-}
-
-.hpm-btn-primary:hover {
-  opacity: 0.94;
-  transform: translateY(-1px);
+  background-color: var(--gl-field-ink);
+  color: var(--gl-field);
+  border: 1px solid var(--gl-field);
 }
 
 .hpm-btn-secondary {
-  background-color: var(--gl-on-glacier);
-  color: var(--gl-glacier-field);
-  border: 1px solid color-mix(in oklch, var(--gl-on-glacier) 88%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-on-glacier) 98%, transparent);
+  background-color: var(--gl-field);
+  color: var(--gl-field-ink);
+  border: 1px solid var(--gl-field-stroke);
 }
 
+.hpm-btn-primary:hover,
 .hpm-btn-secondary:hover {
-  opacity: 0.94;
-  transform: translateY(-1px);
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .hpm-btn-primary:focus-visible,
@@ -610,37 +649,70 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-hero-horizon-wrap {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   overflow: hidden;
   line-height: 0;
+  background-color: var(--gl-canvas);
 }
 
 .hpm-hero-horizon {
   display: block;
   width: 100%;
-  height: clamp(13rem, 30vw, 23.5rem);
+  height: clamp(18rem, 40vw, 37rem);
   object-fit: cover;
-  object-position: center top;
+  object-position: center 62%;
 }
 
-/* Quiet protocol & quick-link strip directly below the hero chamber. */
+.hpm-hero-horizon-dark {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .hpm-hero-horizon-wrap:not(.hpm-horizon-light-active) .hpm-hero-horizon-light {
+    display: none;
+  }
+
+  .hpm-hero-horizon-wrap:not(.hpm-horizon-light-active) .hpm-hero-horizon-dark {
+    display: block;
+  }
+}
+
+.hpm-horizon-dark-active .hpm-hero-horizon-light {
+  display: none;
+}
+
+.hpm-horizon-dark-active .hpm-hero-horizon-dark {
+  display: block;
+}
+
+.hpm-horizon-light-active .hpm-hero-horizon-light {
+  display: block;
+}
+
+.hpm-horizon-light-active .hpm-hero-horizon-dark {
+  display: none;
+}
+
+/* Monochrome protocol stack & quick-link strip directly below the dissolved stipple horizon. */
 .hpm-hero-strip {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem 1.5rem;
-  padding: 1.1rem 0.25rem 0;
+  gap: 0.85rem;
+  padding: 0.85rem 0.25rem 1.35rem;
   border-bottom: 1px solid var(--gl-line-hair);
-  padding-bottom: 1.1rem;
+  text-align: center;
 }
 
 .hpm-hero-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem 0.65rem;
+  justify-content: center;
+  gap: 0.25rem 0.75rem;
   margin: 0;
   font-size: 0.875rem;
   font-weight: 500;
@@ -648,11 +720,11 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-hero-links a {
-  color: var(--gl-ink);
+  color: var(--gl-brand);
   text-decoration-line: underline;
   text-decoration-color: color-mix(
     in oklch,
-    light-dark(var(--gl-ember-ink), var(--gl-glacier)) 48%,
+    var(--gl-brand) 48%,
     var(--gl-line-hair)
   );
   text-decoration-thickness: 1px;
@@ -661,7 +733,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-hero-links a:hover {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
   text-decoration-color: currentColor;
 }
 
@@ -669,20 +741,21 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.35rem 0.6rem;
+  justify-content: center;
+  gap: 0.4rem 1.25rem;
   list-style: none;
   margin: 0;
   padding: 0;
-  font-size: 0.8125rem;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  color: light-dark(color-mix(in oklch, var(--gl-glacier) 84%, var(--gl-ink)), var(--gl-ink-2));
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: light-dark(color-mix(in oklch, var(--gl-glacier) 88%, var(--gl-ink)), var(--gl-ink-2));
 }
 
 .hpm-hero-protocol-item {
   display: inline-flex;
   align-items: center;
-  gap: 0.6rem;
+  gap: 1.25rem;
   white-space: nowrap;
 }
 
@@ -690,37 +763,46 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   color: var(--gl-ink-3);
 }
 
-/* Lonser boxy architectural 2x2 directory cards. */
+.hpm-editorial-cue {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 1.35rem;
+  color: var(--gl-glacier);
+}
+
+/* Flat hairline-ruled 2x2 editorial directory (zero boxed cards). */
+.hpm-directory-section {
+  margin: 0 0 2.75rem;
+}
+
 .hpm-directory {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.15rem;
-  margin: 0 0 3rem;
+  gap: 0 2.5rem;
+  margin: 0;
 }
 
 .hpm-directory-item {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.55rem;
-  background-color: var(--gl-surface);
-  border: 1px solid var(--gl-line-hair);
-  border-radius: 0.625rem;
-  padding: 1.35rem 1.5rem;
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 60%, transparent),
-    0 1px 2px color-mix(in oklch, var(--gl-glacier-field) 5%, transparent);
-  transition-property: border-color, box-shadow, transform;
+  gap: 0.45rem;
+  background-color: transparent;
+  border: 0;
+  border-top: 1px solid var(--gl-line-hair);
+  border-radius: 0;
+  padding: 1.35rem 0;
+  box-shadow: none;
+  transition-property: border-color;
   transition-duration: 140ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hpm-directory-item:hover,
 .hpm-directory-item:focus-within {
-  border-color: var(--gl-glacier);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 72%, transparent),
-    0 12px 26px -18px color-mix(in oklch, var(--gl-glacier-field) 32%, transparent);
+  border-top-color: var(--gl-brand);
+  background-color: transparent;
+  box-shadow: none;
 }
 
 .hpm-directory-head {
@@ -740,19 +822,21 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-directory-link {
-  color: var(--gl-ink);
-  text-decoration: none;
+  color: var(--gl-brand);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 140ms;
+}
+
+.hpm-directory-item:hover .hpm-directory-link {
+  color: var(--gl-brand);
 }
 
 .hpm-directory-link::after {
   content: '';
   position: absolute;
   inset: 0;
-  border-radius: 0.625rem;
-}
-
-.hpm-directory-link:focus-visible {
-  outline: none;
+  border-radius: 0;
 }
 
 .hpm-directory-item:focus-within {
@@ -768,7 +852,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 
 .hpm-directory-item:hover .hpm-directory-arrow,
 .hpm-directory-item:focus-within .hpm-directory-arrow {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
   transform: translateX(3px);
 }
 
@@ -779,7 +863,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   color: var(--vocs-text-color-secondary);
 }
 
-/* Landing "Core guarantees" architectural 3-column ledger row (pure Markdown in index.mdx). */
+/* Landing "Core guarantees" flat 3-column editorial ledger row (pure Markdown in index.mdx). */
 [data-layout='minimal'] article[data-v-content] > h2[data-v] {
   border-top: 1px solid var(--gl-line-hair);
   padding-top: 2rem;
@@ -793,7 +877,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 [data-layout='minimal'] article[data-v-content] > ul[data-v] {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1.15rem;
+  gap: 1.5rem 2.25rem;
   max-width: none;
   list-style: none;
   padding-inline-start: 0;
@@ -802,14 +886,14 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 
 [data-layout='minimal'] article[data-v-content] > ul[data-v] > li[data-v] {
   margin-bottom: 0;
-  background-color: var(--gl-surface);
-  border: 1px solid var(--gl-line-hair);
-  border-radius: 0.625rem;
-  padding: 1.2rem 1.35rem;
+  background-color: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
   font-size: 0.9375rem;
-  line-height: 1.6;
+  line-height: 1.65;
   color: var(--gl-ink-2);
-  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--gl-raised) 60%, transparent);
+  box-shadow: none;
 }
 
 [data-layout='minimal'] article[data-v-content] > ul[data-v] strong[data-v] {
@@ -833,6 +917,10 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
     grid-template-columns: 1fr;
     gap: 0.9rem;
   }
+
+  .hpm-hero-actions {
+    margin-bottom: -1.1rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -843,9 +931,25 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
     transition-duration: 0ms;
   }
 
-  .hpm-btn-primary:hover,
-  .hpm-btn-secondary:hover,
   .hpm-directory-item:hover .hpm-directory-arrow {
     transform: none;
   }
+}
+
+
+@media (prefers-contrast: more) {
+  :root {
+    --gl-ink-3: var(--gl-ink-2);
+    --gl-line-hair: var(--gl-ink-2);
+    --gl-line-control: var(--gl-ink-2);
+    --gl-tone-cobalt-fg: var(--gl-ink);
+    --gl-tone-signal-fg: var(--gl-ink);
+    --gl-tone-lagoon-fg: var(--gl-ink);
+    --gl-tone-saffron-fg: var(--gl-ink);
+    --gl-tone-ember-fg: var(--gl-ink);
+    --gl-tone-garnet-fg: var(--gl-ink);
+    --gl-tone-slate-fg: var(--gl-ink);
+    --gl-tone-lilac-fg: var(--gl-ink);
+  }
+  :is(.hpm-btn-primary, .hpm-btn-secondary, [data-v-badge]) { border-width: 2px; }
 }

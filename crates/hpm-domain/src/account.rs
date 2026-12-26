@@ -283,19 +283,38 @@ fn serialize_owner_pairs<S: Serializer>(
 }
 
 /// Deserialises Safe owners from `[address, code]` pairs in any order, rejecting a repeated owner.
+///
+/// Streams pairs directly into the `BTreeMap` via a custom visitor, avoiding an intermediate
+/// `Vec<(Address, AccountCode)>` allocation.
 fn deserialize_owner_pairs<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<Address, AccountCode>, D::Error> {
-    let pairs = Vec::<(Address, AccountCode)>::deserialize(deserializer)?;
-    let mut owners = BTreeMap::new();
-    for (owner, code) in pairs {
-        if owners.insert(owner, code).is_some() {
-            return Err(de::Error::custom(format_args!(
-                "duplicate Safe owner {owner}"
-            )));
+    struct OwnerPairsVisitor;
+
+    impl<'de> de::Visitor<'de> for OwnerPairsVisitor {
+        type Value = BTreeMap<Address, AccountCode>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("a sequence of [address, code] owner pairs")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            let mut owners = BTreeMap::new();
+            while let Some((owner, code)) = seq.next_element::<(Address, AccountCode)>()? {
+                if owners.insert(owner, code).is_some() {
+                    return Err(de::Error::custom(format_args!(
+                        "duplicate Safe owner {owner}"
+                    )));
+                }
+            }
+            Ok(owners)
         }
     }
-    Ok(owners)
+
+    deserializer.deserialize_seq(OwnerPairsVisitor)
 }
 
 /// A Safe holder and the EOA that submits its transactions.
@@ -951,5 +970,91 @@ mod tests {
             let text = serde_json::to_string(&value).expect("serialises");
             assert_eq!(serde_json::from_str::<Atomicity>(&text).ok(), Some(value));
         }
+    }
+
+    #[test]
+    fn account_safe_streaming_owner_pairs_error_and_order_parity() {
+        // Duplicate owner reports exact diagnostic message with the offending address.
+        let dup_json = safe_json(|safe| {
+            safe.insert(
+                "owners".to_owned(),
+                serde_json::json!([
+                    [OWNER_LOW, AccountCode::Empty],
+                    [OWNER_HIGH, AccountCode::Empty],
+                    [OWNER_LOW, AccountCode::Delegated7702(DELEGATE)]
+                ]),
+            );
+        });
+        let err = serde_json::from_str::<AccountStack>(&dup_json).expect_err("duplicate owner");
+        assert!(
+            err.to_string()
+                .contains(&format!("duplicate Safe owner {OWNER_LOW}")),
+            "expected exact duplicate Safe owner message, got: {err}"
+        );
+
+        // Non-sequence, malformed tuple arity, and bad types are rejected.
+        for (why, bad) in [
+            ("object instead of array", serde_json::json!({})),
+            ("integer instead of array", serde_json::json!(42)),
+            ("1-element pair", serde_json::json!([[OWNER_LOW]])),
+            (
+                "3-element pair",
+                serde_json::json!([[OWNER_LOW, AccountCode::Empty, "extra"]]),
+            ),
+            (
+                "invalid code variant",
+                serde_json::json!([[OWNER_LOW, "not_a_code"]]),
+            ),
+        ] {
+            let raw = safe_json(|safe| {
+                safe.insert("owners".to_owned(), bad.clone());
+            });
+            assert!(
+                serde_json::from_str::<AccountStack>(&raw).is_err(),
+                "streaming visitor must reject {why}: {bad}"
+            );
+        }
+
+        // Empty and large unsorted owner lists round-trip cleanly in canonical ascending order.
+        let empty = safe_json(|safe| {
+            safe.insert("owners".to_owned(), serde_json::json!([]));
+        });
+        let parsed_empty: AccountStack = serde_json::from_str(&empty).expect("empty owners");
+        assert!(
+            matches!(parsed_empty, AccountStack::Safe(ref s) if s.safe().owners.is_empty()),
+            "empty owners list parses to empty map"
+        );
+
+        let mut expected_map = BTreeMap::new();
+        let mut unsorted_pairs = Vec::new();
+        for i in (0u32..64).rev() {
+            let mut bytes = [0u8; 20];
+            if let Some(first) = bytes.first_mut() {
+                *first = 0x33;
+            }
+            if let Some(tail) = bytes.get_mut(16..20) {
+                tail.copy_from_slice(&i.to_be_bytes());
+            }
+            let owner = Address::from(bytes);
+            let code = if i.checked_rem(2) == Some(0) {
+                AccountCode::Empty
+            } else {
+                AccountCode::Delegated7702(DELEGATE)
+            };
+            expected_map.insert(owner, code);
+            unsorted_pairs.push(serde_json::json!([owner, code]));
+        }
+        let unsorted_json = safe_json(|safe| {
+            safe.insert(
+                "owners".to_owned(),
+                serde_json::Value::Array(unsorted_pairs),
+            );
+        });
+        let parsed_large: AccountStack =
+            serde_json::from_str(&unsorted_json).expect("unsorted 64 owners");
+        assert!(
+            matches!(parsed_large, AccountStack::Safe(ref s) if s.safe().owners == expected_map),
+            "streaming visitor must produce canonical ascending BTreeMap"
+        );
     }
 }

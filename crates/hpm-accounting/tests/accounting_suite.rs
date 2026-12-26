@@ -208,6 +208,115 @@ fn fc09_pledged_receipt_deduplicated_across_branches_and_bounded_by_exit_capacit
     );
 }
 
+#[test]
+fn unattributed_custody_root_retains_full_residual_conservation_record() {
+    // Regression test (A-10): a registered custody root holding nonzero balance (100 units)
+    // with zero primary attributions must still produce a verification record with
+    // `total_attributed = 0` and `rounding_residual = 100` in both `verify_all_attributions()`
+    // and `DeduplicatedNavSummary.verified_attributions`.
+    let base = AssetId::erc20(Chain::Base, WETH_BASE);
+    let mut graph = ClaimGraph::new(base);
+    let unattributed_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::MorphoBlue,
+        receipt_asset: AssetId::erc20(Chain::Base, WETH_BASE),
+        token_id: None,
+    };
+    graph
+        .upsert_claim(OwnershipClaim {
+            root: unattributed_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(100u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(100u64),
+            realizable_value_base: U256::from(100u64),
+        })
+        .expect("register unattributed root");
+
+    let expected_hash = unattributed_root.canonical_hash();
+    let verified = graph.verify_all_attributions().expect("verify all");
+    assert_eq!(
+        verified.len(),
+        1,
+        "unattributed root must appear in verify_all_attributions()"
+    );
+    let rec = verified.first().expect("one verification record");
+    assert_eq!(rec.root_hash, expected_hash, "root hash matches");
+    assert_eq!(
+        rec.observed_quantity,
+        U256::from(100u64),
+        "observed quantity preserved"
+    );
+    assert_eq!(rec.total_attributed, U256::ZERO, "zero attributed");
+    assert_eq!(
+        rec.rounding_residual,
+        U256::from(100u64),
+        "full balance recorded as residual"
+    );
+
+    let summary = graph.compute_deduplicated_nav().expect("deduplicated nav");
+    assert_eq!(
+        summary.verified_attributions.len(),
+        1,
+        "unattributed root must appear in DeduplicatedNavSummary.verified_attributions"
+    );
+    assert_eq!(
+        summary.verified_attributions.first(),
+        Some(rec),
+        "summary matches verify_all_attributions record"
+    );
+
+    // Also verify when another root carries a primary attribution while this root remains
+    // unattributed (or carries only a LookThroughOnly attribution).
+    let attributed_root = CustodyRootKey {
+        chain: Chain::Base,
+        owner: OWNER,
+        protocol: ProtocolId::AaveV3,
+        receipt_asset: AssetId::erc20(Chain::Base, WSTETH_BASE),
+        token_id: None,
+    };
+    graph
+        .upsert_claim(OwnershipClaim {
+            root: attributed_root,
+            standard: ReceiptStandard::Erc20Fungible,
+            observed_quantity: U256::from(50u64),
+            exit_capacity_quantity: None,
+            custody_mode: CustodyNodeMode::Held,
+            pledged_into: None,
+            mark_value_base: U256::from(50u64),
+            realizable_value_base: U256::from(50u64),
+        })
+        .expect("register attributed root");
+    graph
+        .add_attribution(ClaimAttribution {
+            root: attributed_root,
+            position_id: PositionId::new("attributed_pos").expect("id"),
+            branch_tag: "primary".to_owned(),
+            quantity: U256::from(40u64),
+            branch_mode: CustodyNodeMode::Held,
+        })
+        .expect("add held attribution");
+
+    let verified_mixed = graph.verify_all_attributions().expect("verify mixed");
+    assert_eq!(
+        verified_mixed.len(),
+        2,
+        "both unattributed and attributed custody roots must appear"
+    );
+    let rec_unattr = verified_mixed
+        .iter()
+        .find(|v| v.root_hash == expected_hash)
+        .expect("unattributed root present in mixed graph");
+    assert_eq!(rec_unattr.total_attributed, U256::ZERO);
+    assert_eq!(rec_unattr.rounding_residual, U256::from(100u64));
+
+    let summary_mixed = graph.compute_deduplicated_nav().expect("nav mixed");
+    assert_eq!(summary_mixed.verified_attributions, verified_mixed);
+}
+
 fn make_simple_dv(
     base: AssetId,
     mark: u128,

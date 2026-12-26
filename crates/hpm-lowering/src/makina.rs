@@ -12,23 +12,29 @@
 //!   and `MakinaXModule.sol` matching the exact same `IWeirollComponent.Instruction` verifier
 //!   preimage and module entrypoints.
 
-use alloy_primitives::{Address, B256, I256, U256, keccak256};
-use alloy_sol_types::{SolCall, SolValue, sol};
+pub use crate::swap_batch::lower_swap_batch_to_makina;
+
+use alloy_primitives::{Address, B256, I256, Keccak256, U256, keccak256};
+use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 pub use hpm_domain::merkle::{
     compute_merkle_root_from_proof, hash_sorted_pair, verify_merkle_proof,
 };
 use hpm_domain::{DiagCode, MakinaDialect};
-use hpm_execution_ir::{BackendCapFlags, LoweredPayload, backend_capabilities};
+use hpm_execution_ir::{
+    BackendCapFlags, LoweredPayload, MakinaAccountingDispatch, MakinaCaliberDispatch,
+    MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, backend_capabilities,
+};
 
 use crate::error::{LoweringError, LoweringWarning};
 use crate::spec::{
-    ArgMutability, LoweringPolicy, LoweringRequest, MakinaContext, MakinaDispatchSpec,
+    ArgMutability, CallList, LoweringPolicy, LoweringRequest, MakinaContext, MakinaDispatchSpec,
     MakinaInstructionMetadata, MakinaInstructionType, MakinaPairedAccounting, MakinaSwapOrderSpec,
     require_caller_context,
 };
 use crate::weiroll::{
-    SlotCommitment, WEIROLL_MAX_STATE_SLOTS, WeirollDialect, compile_weiroll_program_for_dialect,
+    SlotCommitment, WEIROLL_MAX_STATE_SLOTS, WeirollDialect,
+    compile_weiroll_program_for_dialect_list,
 };
 
 /// Odd-layer padding sentinel for legacy `MediciV1` Merkle trees (`0xFFFF...FFFF`).
@@ -238,11 +244,23 @@ pub fn compute_slot_index_bitmap(
 /// Computes `commands_hash = keccak256(abi.encodePacked(commands))` (32 bytes per `bytes32`).
 #[must_use]
 pub fn compute_commands_hash(commands: &[B256]) -> B256 {
-    let mut buf = Vec::with_capacity(commands.len().saturating_mul(32));
-    for cmd in commands {
-        buf.extend_from_slice(cmd.as_slice());
+    if commands.len() <= 8 {
+        let mut buf = [0u8; 256];
+        let mut offset = 0usize;
+        for cmd in commands {
+            let next = offset.saturating_add(32);
+            if let Some(dst) = buf.get_mut(offset..next) {
+                dst.copy_from_slice(cmd.as_slice());
+            }
+            offset = next;
+        }
+        return keccak256(buf.get(..offset).unwrap_or(&[]));
     }
-    keccak256(&buf)
+    let mut hasher = Keccak256::new();
+    for cmd in commands {
+        hasher.update(cmd.as_slice());
+    }
+    hasher.finalize()
 }
 
 /// Computes Solidity `keccak256(abi.encodePacked(address[]))`.
@@ -251,12 +269,32 @@ pub fn compute_commands_hash(commands: &[B256]) -> B256 {
 /// `abi.encodePacked(address[])` are padded to 32 bytes each (12 leading zero bytes + 20-byte address).
 #[must_use]
 pub fn compute_packed_address_array_hash(tokens: &[Address]) -> B256 {
-    let mut buf = Vec::with_capacity(tokens.len().saturating_mul(32));
-    for token in tokens {
-        buf.extend_from_slice(&[0u8; 12]);
-        buf.extend_from_slice(token.as_slice());
+    if let [only] = tokens {
+        let mut word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(only.as_slice());
+        }
+        return keccak256(word);
     }
-    keccak256(&buf)
+    if tokens.len() <= 8 {
+        let mut buf = [0u8; 256];
+        let mut offset = 0usize;
+        for token in tokens {
+            let addr_start = offset.saturating_add(12);
+            let next = offset.saturating_add(32);
+            if let Some(dst) = buf.get_mut(addr_start..next) {
+                dst.copy_from_slice(token.as_slice());
+            }
+            offset = next;
+        }
+        return keccak256(buf.get(..offset).unwrap_or(&[]));
+    }
+    let mut hasher = Keccak256::new();
+    for token in tokens {
+        hasher.update([0u8; 12]);
+        hasher.update(token.as_slice());
+    }
+    hasher.finalize()
 }
 
 /// Computes the legacy **`MediciV1`** masked state hash concatenating raw checked slot bytes:
@@ -280,7 +318,7 @@ pub fn compute_masked_state_hash(
         return Ok(B256::ZERO);
     }
 
-    let mut checked_bytes = Vec::new();
+    let mut hasher = Keccak256::new();
     for (idx, slot) in state.iter().enumerate() {
         let idx_u32 = u32::try_from(idx).map_err(|_| LoweringError::StateCapacityExceeded {
             code: DiagCode::E4008,
@@ -295,10 +333,10 @@ pub fn compute_masked_state_hash(
                 max_slots: WEIROLL_MAX_STATE_SLOTS,
             })?;
         if (checked_bitmap & (1u128 << shift)) != 0 {
-            checked_bytes.extend_from_slice(slot);
+            hasher.update(slot);
         }
     }
-    Ok(keccak256(&checked_bytes))
+    Ok(hasher.finalize())
 }
 
 /// Computes the exact pinned **`MakinaCoreV2` (`Caliber.sol:906-922`)** and **`MakinaX`
@@ -325,7 +363,36 @@ pub fn compute_caliber_masked_state_hash(
         return Ok(B256::ZERO);
     }
 
-    let mut hash_input = Vec::new();
+    if checked_bitmap.count_ones() <= 8 {
+        let mut buf = [0u8; 256];
+        let mut offset = 0usize;
+        for (idx, slot) in state.iter().enumerate() {
+            let idx_u32 = u32::try_from(idx).map_err(|_| LoweringError::StateCapacityExceeded {
+                code: DiagCode::E4008,
+                requested: state.len(),
+                max_slots: WEIROLL_MAX_STATE_SLOTS,
+            })?;
+            let shift =
+                127u32
+                    .checked_sub(idx_u32)
+                    .ok_or(LoweringError::StateCapacityExceeded {
+                        code: DiagCode::E4008,
+                        requested: state.len(),
+                        max_slots: WEIROLL_MAX_STATE_SLOTS,
+                    })?;
+            if (checked_bitmap & (1u128 << shift)) != 0 {
+                let slot_hash = keccak256(slot);
+                let next = offset.saturating_add(32);
+                if let Some(dst) = buf.get_mut(offset..next) {
+                    dst.copy_from_slice(slot_hash.as_slice());
+                }
+                offset = next;
+            }
+        }
+        return Ok(keccak256(buf.get(..offset).unwrap_or(&[])));
+    }
+
+    let mut hasher = Keccak256::new();
     for (idx, slot) in state.iter().enumerate() {
         let idx_u32 = u32::try_from(idx).map_err(|_| LoweringError::StateCapacityExceeded {
             code: DiagCode::E4008,
@@ -341,10 +408,10 @@ pub fn compute_caliber_masked_state_hash(
             })?;
         if (checked_bitmap & (1u128 << shift)) != 0 {
             let slot_hash = keccak256(slot);
-            hash_input.extend_from_slice(slot_hash.as_slice());
+            hasher.update(slot_hash.as_slice());
         }
     }
-    Ok(keccak256(&hash_input))
+    Ok(hasher.finalize())
 }
 
 // ============================================================================
@@ -366,10 +433,16 @@ pub fn compute_medici_v1_leaf(
     let state_hash = compute_masked_state_hash(state, checked_bitmap)?;
 
     let mut preimage = [0u8; 96];
-    preimage[0..32].copy_from_slice(commands_hash.as_slice());
-    preimage[32..64].copy_from_slice(state_hash.as_slice());
+    if let Some(dst) = preimage.get_mut(0..32) {
+        dst.copy_from_slice(commands_hash.as_slice());
+    }
+    if let Some(dst) = preimage.get_mut(32..64) {
+        dst.copy_from_slice(state_hash.as_slice());
+    }
     // abi.encode(uint128(bitmap)) is 16 leading zero bytes + 16 big-endian bytes.
-    preimage[80..96].copy_from_slice(&checked_bitmap.to_be_bytes());
+    if let Some(dst) = preimage.get_mut(80..96) {
+        dst.copy_from_slice(&checked_bitmap.to_be_bytes());
+    }
     Ok(keccak256(preimage))
 }
 
@@ -425,22 +498,41 @@ pub fn compute_makina_core_v2_leaf(
     let state_hash = compute_caliber_masked_state_hash(state, checked_bitmap)?;
     let affected_tokens_hash = compute_packed_address_array_hash(affected_tokens);
     let position_tokens_hash = compute_packed_address_array_hash(position_tokens);
-    let is_debt_flag = matches!(is_debt_mode, DebtPositionKind::Debt);
+    let is_debt_byte = u8::from(matches!(is_debt_mode, DebtPositionKind::Debt));
 
-    let inner_encoded = CaliberLeafPreimage {
-        commandsHash: commands_hash,
-        stateHash: state_hash,
-        stateBitmap: checked_bitmap,
-        positionId: position_id,
-        isDebt: is_debt_flag,
-        groupId: group_id,
-        affectedTokensHash: affected_tokens_hash,
-        positionTokensHash: position_tokens_hash,
-        instructionType: instruction_type.as_u8(),
+    // Pack the exact 9-word (288-byte) ABI encoding of `CaliberLeafPreimage` on the stack and
+    // run one-shot `keccak256` (hitting `keccak_asm::digest_const` with zero heap allocation),
+    // then double-hash `bytes32(inner_hash)`.
+    let mut preimage = [0u8; 288];
+    if let Some(dst) = preimage.get_mut(0..32) {
+        dst.copy_from_slice(commands_hash.as_slice());
     }
-    .abi_encode_params();
-    let inner_hash = keccak256(&inner_encoded);
-    Ok(keccak256(inner_hash.abi_encode()))
+    if let Some(dst) = preimage.get_mut(32..64) {
+        dst.copy_from_slice(state_hash.as_slice());
+    }
+    if let Some(dst) = preimage.get_mut(80..96) {
+        dst.copy_from_slice(&checked_bitmap.to_be_bytes());
+    }
+    if let Some(dst) = preimage.get_mut(96..128) {
+        dst.copy_from_slice(&position_id.to_be_bytes::<32>());
+    }
+    if let Some(slot) = preimage.get_mut(159) {
+        *slot = is_debt_byte;
+    }
+    if let Some(dst) = preimage.get_mut(160..192) {
+        dst.copy_from_slice(&group_id.to_be_bytes::<32>());
+    }
+    if let Some(dst) = preimage.get_mut(192..224) {
+        dst.copy_from_slice(affected_tokens_hash.as_slice());
+    }
+    if let Some(dst) = preimage.get_mut(224..256) {
+        dst.copy_from_slice(position_tokens_hash.as_slice());
+    }
+    if let Some(slot) = preimage.get_mut(287) {
+        *slot = instruction_type.as_u8();
+    }
+    let inner_hash = keccak256(preimage);
+    Ok(keccak256(inner_hash.as_slice()))
 }
 
 /// Computes the exact **`MakinaX`** (`WeirollComponent.sol:260-285`) `OpenZeppelin` double-hashed
@@ -550,10 +642,23 @@ pub fn compute_makina_leaf(
 }
 
 /// Clean-room binary Merkle tree builder producing OpenZeppelin-compatible proofs.
+///
+/// Stores all tree levels contiguously in a single flat pre-sized `Vec<B256>` allocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MakinaMerkleTree {
-    levels: Vec<Vec<B256>>,
+    nodes: Vec<B256>,
+    leaf_count: usize,
     padding: MerkleOddPadding,
+}
+
+const fn total_merkle_nodes(leaf_count: usize) -> usize {
+    let mut total = leaf_count;
+    let mut level_len = leaf_count;
+    while level_len > 1 {
+        level_len = level_len.div_ceil(2);
+        total = total.saturating_add(level_len);
+    }
+    total
 }
 
 impl MakinaMerkleTree {
@@ -569,40 +674,51 @@ impl MakinaMerkleTree {
             ));
         }
 
-        let mut levels: Vec<Vec<B256>> = vec![leaves.to_vec()];
+        let leaf_count = leaves.len();
+        let mut nodes = Vec::with_capacity(total_merkle_nodes(leaf_count));
+        nodes.extend_from_slice(leaves);
 
-        while let Some(current) = levels.last()
-            && current.len() > 1
-        {
-            let mut next_level = Vec::with_capacity(current.len().div_ceil(2));
+        let mut level_start = 0usize;
+        let mut level_len = leaf_count;
+        while level_len > 1 {
             let mut idx = 0usize;
-            while idx < current.len() {
-                let left = current.get(idx).copied().unwrap_or(B256::ZERO);
-                if let Some(&right) = current.get(idx.saturating_add(1)) {
-                    next_level.push(hash_sorted_pair(left, right));
+            while idx < level_len {
+                let left = nodes
+                    .get(level_start.saturating_add(idx))
+                    .copied()
+                    .unwrap_or(B256::ZERO);
+                let right_pos = idx.saturating_add(1);
+                if right_pos < level_len {
+                    let right = nodes
+                        .get(level_start.saturating_add(right_pos))
+                        .copied()
+                        .unwrap_or(B256::ZERO);
+                    nodes.push(hash_sorted_pair(left, right));
                 } else {
                     match padding {
-                        MerkleOddPadding::PromoteOdd => next_level.push(left),
+                        MerkleOddPadding::PromoteOdd => nodes.push(left),
                         MerkleOddPadding::PadWithSentinel(sentinel) => {
-                            next_level.push(hash_sorted_pair(left, sentinel));
+                            nodes.push(hash_sorted_pair(left, sentinel));
                         }
                     }
                 }
                 idx = idx.saturating_add(2);
             }
-            levels.push(next_level);
+            level_start = level_start.saturating_add(level_len);
+            level_len = level_len.div_ceil(2);
         }
 
-        Ok(Self { levels, padding })
+        Ok(Self {
+            nodes,
+            leaf_count,
+            padding,
+        })
     }
 
     /// Returns the Merkle root.
     #[must_use]
     pub fn root(&self) -> B256 {
-        self.levels
-            .last()
-            .and_then(|top| top.first().copied())
-            .unwrap_or(B256::ZERO)
+        self.nodes.last().copied().unwrap_or(B256::ZERO)
     }
 
     /// Generates the sibling proof for `leaf_index`.
@@ -611,29 +727,362 @@ impl MakinaMerkleTree {
     ///
     /// Returns [`LoweringError::InvalidCallSpec`] if `leaf_index` is out of bounds.
     pub fn proof(&self, leaf_index: usize) -> Result<Vec<B256>, LoweringError> {
-        let leaf_count = self.levels.first().map_or(0, Vec::len);
-        if leaf_index >= leaf_count {
+        if leaf_index >= self.leaf_count {
             return Err(LoweringError::InvalidCallSpec(format!(
-                "Merkle leaf index {leaf_index} out of bounds (len {leaf_count})"
+                "Merkle leaf index {leaf_index} out of bounds (len {})",
+                self.leaf_count
             )));
         }
 
-        let mut proof = Vec::new();
+        let max_depth = usize::try_from(
+            usize::BITS.saturating_sub(self.leaf_count.saturating_sub(1).leading_zeros()),
+        )
+        .unwrap_or(0);
+        let mut proof = Vec::with_capacity(max_depth);
+        let mut level_start = 0usize;
+        let mut level_len = self.leaf_count;
         let mut idx = leaf_index;
-        let last_level = self.levels.len().saturating_sub(1);
 
-        for level in self.levels.iter().take(last_level) {
+        while level_len > 1 {
             let sibling_idx = idx ^ 1;
-            if let Some(&sibling) = level.get(sibling_idx) {
-                proof.push(sibling);
+            if sibling_idx < level_len {
+                if let Some(&sibling) = self.nodes.get(level_start.saturating_add(sibling_idx)) {
+                    proof.push(sibling);
+                }
             } else if let MerkleOddPadding::PadWithSentinel(sentinel) = self.padding {
                 proof.push(sentinel);
             }
+            level_start = level_start.saturating_add(level_len);
+            level_len = level_len.div_ceil(2);
             idx /= 2;
         }
 
         Ok(proof)
     }
+}
+
+// ============================================================================
+// Single-Allocation Solidity ABI Encoders for Makina / Weiroll Envelopes
+// ============================================================================
+
+/// Rounds `len` up to the next 32-byte ABI word boundary without overflow panics.
+#[must_use]
+pub(crate) const fn abi_padded_len(len: usize) -> usize {
+    let rem = len % 32;
+    if rem == 0 {
+        len
+    } else {
+        len.saturating_add(32usize.saturating_sub(rem))
+    }
+}
+
+/// Computes the exact ABI byte length of a `CaliberInstruction` tuple body (without outer offset).
+#[must_use]
+pub(crate) const fn caliber_instruction_abi_size(
+    affected_tokens_len: usize,
+    position_tokens_len: usize,
+    commands_len: usize,
+    state_len: usize,
+    state_tail_bytes: usize,
+    merkle_proof_len: usize,
+) -> usize {
+    // 10 head words (320B) + 5 dynamic array length words (160B) = 480B,
+    // plus 32B per element across the 5 arrays, plus padded `bytes[] state` element tails.
+    480usize
+        .saturating_add(
+            affected_tokens_len
+                .saturating_add(position_tokens_len)
+                .saturating_add(commands_len)
+                .saturating_add(state_len)
+                .saturating_add(merkle_proof_len)
+                .saturating_mul(32),
+        )
+        .saturating_add(state_tail_bytes)
+}
+
+#[inline]
+pub(crate) fn write_abi_usize(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+}
+
+#[inline]
+pub(crate) fn write_abi_address(out: &mut Vec<u8>, addr: Address) {
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(addr.as_slice());
+}
+
+#[inline]
+pub(crate) fn write_abi_bytes_padded(out: &mut Vec<u8>, data: &[u8]) {
+    write_abi_usize(out, data.len());
+    out.extend_from_slice(data);
+    let rem = data.len() % 32;
+    if rem != 0 {
+        let pad = 32usize.saturating_sub(rem);
+        if let Some(zeros) = [0u8; 32].get(..pad) {
+            out.extend_from_slice(zeros);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StateSlots<'a> {
+    Bytes(&'a [Bytes]),
+    AlloyBytes(&'a [alloy_primitives::Bytes]),
+}
+
+impl<'a> StateSlots<'a> {
+    const fn len(self) -> usize {
+        match self {
+            Self::Bytes(slots) => slots.len(),
+            Self::AlloyBytes(slots) => slots.len(),
+        }
+    }
+
+    fn get(self, idx: usize) -> Option<&'a [u8]> {
+        match self {
+            Self::Bytes(slots) => slots.get(idx).map(Bytes::as_ref),
+            Self::AlloyBytes(slots) => slots.get(idx).map(alloy_primitives::Bytes::as_ref),
+        }
+    }
+
+    fn tail_bytes(self) -> usize {
+        let mut total = 0usize;
+        let len = self.len();
+        let mut idx = 0usize;
+        while idx < len {
+            if let Some(slot) = self.get(idx) {
+                total = total
+                    .saturating_add(32)
+                    .saturating_add(abi_padded_len(slot.len()));
+            }
+            idx = idx.saturating_add(1);
+        }
+        total
+    }
+
+    fn write_abi_array(self, out: &mut Vec<u8>) {
+        let len = self.len();
+        write_abi_usize(out, len);
+        let mut cursor = len.saturating_mul(32);
+        let mut idx = 0usize;
+        while idx < len {
+            write_abi_usize(out, cursor);
+            if let Some(slot) = self.get(idx) {
+                cursor = cursor
+                    .saturating_add(32)
+                    .saturating_add(abi_padded_len(slot.len()));
+            }
+            idx = idx.saturating_add(1);
+        }
+        let mut tail_idx = 0usize;
+        while tail_idx < len {
+            if let Some(slot) = self.get(tail_idx) {
+                write_abi_bytes_padded(out, slot);
+            }
+            tail_idx = tail_idx.saturating_add(1);
+        }
+    }
+}
+
+struct CaliberInstructionRef<'a> {
+    position_id: U256,
+    debt_kind: DebtPositionKind,
+    group_id: U256,
+    instruction_type: u8,
+    affected_tokens: &'a [Address],
+    position_tokens: &'a [Address],
+    commands: &'a [B256],
+    state: StateSlots<'a>,
+    state_bitmap: u128,
+    merkle_proof: &'a [B256],
+}
+
+impl<'a> CaliberInstructionRef<'a> {
+    const EMPTY: Self = Self {
+        position_id: U256::ZERO,
+        debt_kind: DebtPositionKind::Asset,
+        group_id: U256::ZERO,
+        instruction_type: 0,
+        affected_tokens: &[],
+        position_tokens: &[],
+        commands: &[],
+        state: StateSlots::Bytes(&[]),
+        state_bitmap: 0,
+        merkle_proof: &[],
+    };
+
+    fn from_instruction(inst: &'a CaliberInstruction) -> Self {
+        Self {
+            position_id: inst.positionId,
+            debt_kind: if inst.isDebt {
+                DebtPositionKind::Debt
+            } else {
+                DebtPositionKind::Asset
+            },
+            group_id: inst.groupId,
+            instruction_type: inst.instructionType,
+            affected_tokens: &inst.affectedTokens,
+            position_tokens: &inst.positionTokens,
+            commands: &inst.commands,
+            state: StateSlots::AlloyBytes(&inst.state),
+            state_bitmap: inst.stateBitmap,
+            merkle_proof: &inst.merkleProof,
+        }
+    }
+
+    fn body_size(&self) -> (usize, usize) {
+        let state_tail_bytes = self.state.tail_bytes();
+        let size = caliber_instruction_abi_size(
+            self.affected_tokens.len(),
+            self.position_tokens.len(),
+            self.commands.len(),
+            self.state.len(),
+            state_tail_bytes,
+            self.merkle_proof.len(),
+        );
+        (size, state_tail_bytes)
+    }
+
+    fn encode_body(&self, out: &mut Vec<u8>, state_tail_bytes: usize) {
+        let affected_size = 32usize.saturating_add(self.affected_tokens.len().saturating_mul(32));
+        let position_size = 32usize.saturating_add(self.position_tokens.len().saturating_mul(32));
+        let commands_size = 32usize.saturating_add(self.commands.len().saturating_mul(32));
+        let state_size = 32usize
+            .saturating_add(self.state.len().saturating_mul(32))
+            .saturating_add(state_tail_bytes);
+
+        let off_affected = 320usize;
+        let off_position = off_affected.saturating_add(affected_size);
+        let off_commands = off_position.saturating_add(position_size);
+        let off_state = off_commands.saturating_add(commands_size);
+        let off_proof = off_state.saturating_add(state_size);
+
+        // 10-word tuple head
+        out.extend_from_slice(&self.position_id.to_be_bytes::<32>());
+        out.extend_from_slice(&[0u8; 31]);
+        out.push(u8::from(matches!(self.debt_kind, DebtPositionKind::Debt)));
+        out.extend_from_slice(&self.group_id.to_be_bytes::<32>());
+        out.extend_from_slice(&[0u8; 31]);
+        out.push(self.instruction_type);
+        write_abi_usize(out, off_affected);
+        write_abi_usize(out, off_position);
+        write_abi_usize(out, off_commands);
+        write_abi_usize(out, off_state);
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&self.state_bitmap.to_be_bytes());
+        write_abi_usize(out, off_proof);
+
+        // Tail 1: address[] affectedTokens
+        write_abi_usize(out, self.affected_tokens.len());
+        for &addr in self.affected_tokens {
+            write_abi_address(out, addr);
+        }
+
+        // Tail 2: address[] positionTokens
+        write_abi_usize(out, self.position_tokens.len());
+        for &addr in self.position_tokens {
+            write_abi_address(out, addr);
+        }
+
+        // Tail 3: bytes32[] commands
+        write_abi_usize(out, self.commands.len());
+        for cmd in self.commands {
+            out.extend_from_slice(cmd.as_slice());
+        }
+
+        // Tail 4: bytes[] state
+        self.state.write_abi_array(out);
+
+        // Tail 5: bytes32[] merkleProof
+        write_abi_usize(out, self.merkle_proof.len());
+        for node in self.merkle_proof {
+            out.extend_from_slice(node.as_slice());
+        }
+    }
+}
+
+fn encode_account_for_position_ref(selector: [u8; 4], inst: &CaliberInstructionRef<'_>) -> Bytes {
+    let (body_size, state_tail_bytes) = inst.body_size();
+    let mut out = Vec::with_capacity(36usize.saturating_add(body_size));
+    out.extend_from_slice(&selector);
+    write_abi_usize(&mut out, 32);
+    inst.encode_body(&mut out, state_tail_bytes);
+    Bytes::from(out)
+}
+
+fn encode_manage_position_ref(
+    mgmt: &CaliberInstructionRef<'_>,
+    acct: &CaliberInstructionRef<'_>,
+) -> Bytes {
+    let (mgmt_size, mgmt_state_tail) = mgmt.body_size();
+    let (acct_size, acct_state_tail) = acct.body_size();
+    let mut out = Vec::with_capacity(68usize.saturating_add(mgmt_size).saturating_add(acct_size));
+    out.extend_from_slice(&managePositionCall::SELECTOR);
+    write_abi_usize(&mut out, 64);
+    write_abi_usize(&mut out, 64usize.saturating_add(mgmt_size));
+    mgmt.encode_body(&mut out, mgmt_state_tail);
+    acct.encode_body(&mut out, acct_state_tail);
+    Bytes::from(out)
+}
+
+fn encode_harvest_ref(
+    inst: &CaliberInstructionRef<'_>,
+    swap_orders: &[MakinaSwapOrderSpec],
+) -> Bytes {
+    let (inst_size, inst_state_tail) = inst.body_size();
+    let mut orders_tails_size = 0usize;
+    for order in swap_orders {
+        orders_tails_size = orders_tails_size
+            .saturating_add(224)
+            .saturating_add(abi_padded_len(order.data.len()));
+    }
+    let orders_section_size = 32usize
+        .saturating_add(swap_orders.len().saturating_mul(32))
+        .saturating_add(orders_tails_size);
+    let mut out = Vec::with_capacity(
+        68usize
+            .saturating_add(inst_size)
+            .saturating_add(orders_section_size),
+    );
+    out.extend_from_slice(&harvestCall::SELECTOR);
+    write_abi_usize(&mut out, 64);
+    write_abi_usize(&mut out, 64usize.saturating_add(inst_size));
+    inst.encode_body(&mut out, inst_state_tail);
+
+    write_abi_usize(&mut out, swap_orders.len());
+    let mut cursor = swap_orders.len().saturating_mul(32);
+    for order in swap_orders {
+        write_abi_usize(&mut out, cursor);
+        cursor = cursor
+            .saturating_add(224)
+            .saturating_add(abi_padded_len(order.data.len()));
+    }
+    for order in swap_orders {
+        out.extend_from_slice(&[0u8; 30]);
+        out.extend_from_slice(&order.swapper_id.to_be_bytes());
+        write_abi_usize(&mut out, 192);
+        write_abi_address(&mut out, order.input_token);
+        write_abi_address(&mut out, order.output_token);
+        out.extend_from_slice(&order.input_amount.to_be_bytes::<32>());
+        out.extend_from_slice(&order.min_output_amount.to_be_bytes::<32>());
+        write_abi_bytes_padded(&mut out, &order.data);
+    }
+    Bytes::from(out)
+}
+
+fn encode_manage_flash_loan_ref(
+    inst: &CaliberInstructionRef<'_>,
+    token: Address,
+    amount: U256,
+) -> Bytes {
+    let (inst_size, inst_state_tail) = inst.body_size();
+    let mut out = Vec::with_capacity(100usize.saturating_add(inst_size));
+    out.extend_from_slice(&manageFlashLoanCall::SELECTOR);
+    write_abi_usize(&mut out, 96);
+    write_abi_address(&mut out, token);
+    out.extend_from_slice(&amount.to_be_bytes::<32>());
+    inst.encode_body(&mut out, inst_state_tail);
+    Bytes::from(out)
 }
 
 // ============================================================================
@@ -648,80 +1097,101 @@ pub fn encode_medici_v1_calldata(
     checked_bitmap: u128,
     merkle_proof: &[B256],
 ) -> Bytes {
-    let call = executeAndReturnData11818653Call {
-        commands: commands.to_vec(),
-        state: state
-            .iter()
-            .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
-            .collect(),
-        bitmap: checked_bitmap,
-        proof: merkle_proof.to_vec(),
-    };
-    Bytes::from(call.abi_encode())
+    let slots = StateSlots::Bytes(state);
+    let state_tail_bytes = slots.tail_bytes();
+    let commands_size = 32usize.saturating_add(commands.len().saturating_mul(32));
+    let state_size = 32usize
+        .saturating_add(state.len().saturating_mul(32))
+        .saturating_add(state_tail_bytes);
+    let proof_size = 32usize.saturating_add(merkle_proof.len().saturating_mul(32));
+    let total_size = 132usize
+        .saturating_add(commands_size)
+        .saturating_add(state_size)
+        .saturating_add(proof_size);
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(&executeAndReturnData11818653Call::SELECTOR);
+    write_abi_usize(&mut out, 128);
+    write_abi_usize(&mut out, 128usize.saturating_add(commands_size));
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&checked_bitmap.to_be_bytes());
+    write_abi_usize(
+        &mut out,
+        128usize
+            .saturating_add(commands_size)
+            .saturating_add(state_size),
+    );
+
+    write_abi_usize(&mut out, commands.len());
+    for cmd in commands {
+        out.extend_from_slice(cmd.as_slice());
+    }
+    slots.write_abi_array(&mut out);
+    write_abi_usize(&mut out, merkle_proof.len());
+    for node in merkle_proof {
+        out.extend_from_slice(node.as_slice());
+    }
+    Bytes::from(out)
 }
 
 /// Encodes `Caliber.accountForPosition(ICaliber.Instruction)` / `MakinaXModule.accountForPosition`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly from borrowed views"
+)]
 #[must_use]
 pub fn encode_caliber_account_for_position_calldata(instruction: CaliberInstruction) -> Bytes {
-    let call = accountForPositionCall { instruction };
-    Bytes::from(call.abi_encode())
+    let view = CaliberInstructionRef::from_instruction(&instruction);
+    encode_account_for_position_ref(accountForPositionCall::SELECTOR, &view)
 }
 
 /// Encodes `Caliber.managePosition(mgmtInstruction, acctInstruction)` / `MakinaXModule.managePosition`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly from borrowed views"
+)]
 #[must_use]
 pub fn encode_caliber_manage_position_calldata(
     mgmt_instruction: CaliberInstruction,
     acct_instruction: CaliberInstruction,
 ) -> Bytes {
-    let call = managePositionCall {
-        mgmtInstruction: mgmt_instruction,
-        acctInstruction: acct_instruction,
-    };
-    Bytes::from(call.abi_encode())
+    let mgmt = CaliberInstructionRef::from_instruction(&mgmt_instruction);
+    let acct = CaliberInstructionRef::from_instruction(&acct_instruction);
+    encode_manage_position_ref(&mgmt, &acct)
 }
 
 /// Encodes `Caliber.harvest(instruction, swapOrders)` / `MakinaXModule.harvest`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly from borrowed views"
+)]
 #[must_use]
 pub fn encode_caliber_harvest_calldata(
     instruction: CaliberInstruction,
     swap_orders: &[MakinaSwapOrderSpec],
 ) -> Bytes {
-    let encoded_orders: Vec<CaliberSwapOrder> = swap_orders
-        .iter()
-        .map(|o| CaliberSwapOrder {
-            swapperId: o.swapper_id,
-            data: alloy_primitives::Bytes::from(o.data.slice(..)),
-            inputToken: o.input_token,
-            outputToken: o.output_token,
-            inputAmount: o.input_amount,
-            minOutputAmount: o.min_output_amount,
-        })
-        .collect();
-    let call = harvestCall {
-        instruction,
-        swapOrders: encoded_orders,
-    };
-    Bytes::from(call.abi_encode())
+    let view = CaliberInstructionRef::from_instruction(&instruction);
+    encode_harvest_ref(&view, swap_orders)
 }
 
 /// Encodes `Caliber.manageFlashLoan(instruction, token, amount)` / `MakinaXModule.manageFlashLoan`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly from borrowed views"
+)]
 #[must_use]
 pub fn encode_caliber_manage_flash_loan_calldata(
     instruction: CaliberInstruction,
     token: Address,
     amount: U256,
 ) -> Bytes {
-    let call = manageFlashLoanCall {
-        instruction,
-        token,
-        amount,
-    };
-    Bytes::from(call.abi_encode())
+    let view = CaliberInstructionRef::from_instruction(&instruction);
+    encode_manage_flash_loan_ref(&view, token, amount)
 }
 
 fn validate_makina_capabilities_and_value(
     request: &LoweringRequest,
-    calls: &[crate::spec::LoweringCall],
+    calls: CallList<'_>,
     dialect: MakinaDialect,
 ) -> Result<(), LoweringError> {
     let caps = backend_capabilities(request.target);
@@ -776,21 +1246,14 @@ fn validate_makina_capabilities_and_value(
 }
 
 /// Encodes `MakinaXModule.accountForPosition(instruction)` calldata (1-word `uint256` return).
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly from borrowed views"
+)]
 #[must_use]
 pub fn encode_makina_x_account_for_position_calldata(instruction: CaliberInstruction) -> Bytes {
-    let instruction = makina_x_abi::MakinaXInstruction {
-        positionId: instruction.positionId,
-        isDebt: instruction.isDebt,
-        groupId: instruction.groupId,
-        instructionType: instruction.instructionType,
-        affectedTokens: instruction.affectedTokens,
-        positionTokens: instruction.positionTokens,
-        commands: instruction.commands,
-        state: instruction.state,
-        stateBitmap: instruction.stateBitmap,
-        merkleProof: instruction.merkleProof,
-    };
-    Bytes::from(makina_x_abi::accountForPositionCall { instruction }.abi_encode())
+    let view = CaliberInstructionRef::from_instruction(&instruction);
+    encode_account_for_position_ref(makina_x_abi::accountForPositionCall::SELECTOR, &view)
 }
 
 /// Decodes the 2-word `(uint256, int256)` return data of `Caliber.accountForPosition`.
@@ -832,6 +1295,7 @@ pub fn decode_makina_x_account_for_position_return(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "dispatches verified Caliber/MakinaX instruction into its exact Solidity entrypoint"
 )]
 fn encode_caliber_or_makinax_envelope(
@@ -848,7 +1312,8 @@ fn encode_caliber_or_makinax_envelope(
     checked_bitmap: u128,
     merkle_proof: &[B256],
     expected_root: B256,
-) -> Result<Bytes, LoweringError> {
+    policy: &LoweringPolicy,
+) -> Result<(Bytes, Option<Box<MakinaCaliberDispatch>>), LoweringError> {
     if dispatch.expected_instruction_type() != instruction_type {
         return Err(LoweringError::InvalidCallSpec(format!(
             "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
@@ -856,53 +1321,146 @@ fn encode_caliber_or_makinax_envelope(
         )));
     }
 
-    let primary = CaliberInstruction {
-        positionId: position_id,
-        isDebt: matches!(debt_kind, DebtPositionKind::Debt),
-        groupId: group_id,
-        instructionType: instruction_type.as_u8(),
-        affectedTokens: affected_tokens.to_vec(),
-        positionTokens: position_tokens.to_vec(),
-        commands: commands.to_vec(),
-        state: state
-            .iter()
-            .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
-            .collect(),
-        stateBitmap: checked_bitmap,
-        merkleProof: merkle_proof.to_vec(),
+    let primary = CaliberInstructionRef {
+        position_id,
+        debt_kind,
+        group_id,
+        instruction_type: instruction_type.as_u8(),
+        affected_tokens,
+        position_tokens,
+        commands,
+        state: StateSlots::Bytes(state),
+        state_bitmap: checked_bitmap,
+        merkle_proof,
     };
 
-    match dispatch {
-        MakinaDispatchSpec::AccountForPosition => match dialect {
-            MakinaDialect::MakinaX => Ok(encode_makina_x_account_for_position_calldata(primary)),
-            MakinaDialect::MakinaCoreV2 | MakinaDialect::MediciV1 => {
-                Ok(encode_caliber_account_for_position_calldata(primary))
-            }
-        },
+    let (envelope, entrypoint) = match dispatch {
+        MakinaDispatchSpec::AccountForPosition => (
+            match dialect {
+                MakinaDialect::MakinaX => encode_account_for_position_ref(
+                    makina_x_abi::accountForPositionCall::SELECTOR,
+                    &primary,
+                ),
+                MakinaDialect::MakinaCoreV2 | MakinaDialect::MediciV1 => {
+                    encode_account_for_position_ref(accountForPositionCall::SELECTOR, &primary)
+                }
+            },
+            MakinaCaliberEntrypoint::AccountForPosition,
+        ),
         MakinaDispatchSpec::ManagePosition { paired_accounting } => {
-            let acct = if let Some(paired) = paired_accounting {
-                build_verified_paired_accounting(position_id, debt_kind, paired, expected_root)?
+            let (envelope, paired_dispatch) = if let Some(paired) = paired_accounting.as_ref() {
+                verify_paired_accounting(position_id, debt_kind, paired, expected_root, policy)?;
+                let acct = CaliberInstructionRef {
+                    position_id,
+                    debt_kind,
+                    group_id: paired.group_id,
+                    instruction_type: MakinaInstructionType::Accounting.as_u8(),
+                    affected_tokens: &paired.affected_tokens,
+                    position_tokens: &paired.position_tokens,
+                    commands: &paired.commands,
+                    state: StateSlots::Bytes(&paired.state),
+                    state_bitmap: paired.state_bitmap,
+                    merkle_proof: &paired.merkle_proof,
+                };
+                let envelope = encode_manage_position_ref(&primary, &acct);
+                let paired_dispatch = Box::new(MakinaAccountingDispatch {
+                    group_id: paired.group_id,
+                    affected_tokens: paired.affected_tokens.clone(),
+                    position_tokens: paired.position_tokens.clone(),
+                    commands: paired.commands.clone(),
+                    state: paired.state.iter().map(|slot| slot.slice(..)).collect(),
+                    state_bitmap: paired.state_bitmap,
+                    merkle_proof: paired.merkle_proof.clone(),
+                });
+                (envelope, Some(paired_dispatch))
             } else {
-                CaliberInstruction::default()
+                (
+                    encode_manage_position_ref(&primary, &CaliberInstructionRef::EMPTY),
+                    None,
+                )
             };
-            Ok(encode_caliber_manage_position_calldata(primary, acct))
+            (
+                envelope,
+                MakinaCaliberEntrypoint::ManagePosition {
+                    paired_accounting: paired_dispatch,
+                },
+            )
         }
         MakinaDispatchSpec::Harvest { swap_orders } => {
-            Ok(encode_caliber_harvest_calldata(primary, swap_orders))
+            if swap_orders
+                .iter()
+                .any(|order| !order.input_amount.is_zero() && order.min_output_amount.is_zero())
+            {
+                return Err(LoweringError::PolicyViolation {
+                    code: DiagCode::E5005,
+                    detail: String::from(
+                        "Makina Harvest swap order with nonzero input requires a positive min_output_amount floor",
+                    ),
+                });
+            }
+            (
+                encode_harvest_ref(&primary, swap_orders),
+                MakinaCaliberEntrypoint::Harvest {
+                    swap_orders: swap_orders
+                        .iter()
+                        .map(|order| MakinaDispatchSwapOrder {
+                            swapper_id: order.swapper_id,
+                            data: order.data.slice(..),
+                            input_token: order.input_token,
+                            output_token: order.output_token,
+                            input_amount: order.input_amount,
+                            min_output_amount: order.min_output_amount,
+                        })
+                        .collect(),
+                },
+            )
         }
-        MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
+        MakinaDispatchSpec::ManageFlashLoan { .. } => return Err(LoweringError::InvalidCallSpec(
             "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
                 .to_owned(),
         )),
-    }
+    };
+    Ok((
+        envelope,
+        Some(Box::new(MakinaCaliberDispatch {
+            position_id,
+            is_debt: matches!(debt_kind, DebtPositionKind::Debt),
+            group_id,
+            affected_tokens: affected_tokens.to_vec(),
+            position_tokens: position_tokens.to_vec(),
+            entrypoint,
+        })),
+    ))
 }
 
-fn build_verified_paired_accounting(
+fn verify_paired_accounting(
     position_id: U256,
     debt_kind: DebtPositionKind,
     paired: &MakinaPairedAccounting,
     expected_root: B256,
-) -> Result<CaliberInstruction, LoweringError> {
+    policy: &LoweringPolicy,
+) -> Result<(), LoweringError> {
+    crate::weiroll::validate_weiroll_program_for_dialect(
+        &paired.commands,
+        &paired.state,
+        WeirollDialect::MakinaVerifiedVm,
+        policy,
+    )?;
+    let mut cmd_iter = paired.commands.iter().copied();
+    while let Some(word) = cmd_iter.next() {
+        let decoded = crate::weiroll::decode_weiroll_command_word(word);
+        if decoded.call_kind != crate::spec::CallKind::StaticCall {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: String::from(
+                    "FC-03 violation: Makina paired accounting commands must be read-only StaticCall",
+                ),
+            });
+        }
+        if decoded.is_extended() {
+            let _ = cmd_iter.next();
+        }
+    }
     let acct_leaf = compute_makina_core_v2_leaf(
         position_id,
         debt_kind,
@@ -922,22 +1480,7 @@ fn build_verified_paired_accounting(
             computed_root,
         });
     }
-    Ok(CaliberInstruction {
-        positionId: position_id,
-        isDebt: matches!(debt_kind, DebtPositionKind::Debt),
-        groupId: paired.group_id,
-        instructionType: MakinaInstructionType::Accounting.as_u8(),
-        affectedTokens: paired.affected_tokens.clone(),
-        positionTokens: paired.position_tokens.clone(),
-        commands: paired.commands.clone(),
-        state: paired
-            .state
-            .iter()
-            .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
-            .collect(),
-        stateBitmap: paired.state_bitmap,
-        merkleProof: paired.merkle_proof.clone(),
-    })
+    Ok(())
 }
 
 /// Lowers a [`LoweringRequest`] targeting `ExecutionTarget::Makina { dialect }`, verifying:
@@ -956,16 +1499,183 @@ fn build_verified_paired_accounting(
 /// mismatch, `FC-03` violation, `E4008` state overflow, or `E5015` Merkle root mismatch.
 pub(crate) fn lower_makina(
     request: &LoweringRequest,
-    calls: &[crate::spec::LoweringCall],
+    calls: CallList<'_>,
     dialect: MakinaDialect,
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
-    let ctx: &MakinaContext = request.makina.as_ref().ok_or_else(|| {
-        LoweringError::InvalidCallSpec(
-            "ExecutionTarget::Makina requires LoweringRequest::makina context".to_owned(),
-        )
-    })?;
+    let ctx = require_makina_authorization(request)?;
+    validate_makina_capabilities_and_value(request, calls, dialect)?;
+    encode_makina_program(calls, dialect, ctx, policy)
+}
 
+pub(crate) fn require_makina_authorization(
+    request: &LoweringRequest,
+) -> Result<&MakinaContext, LoweringError> {
+    request
+        .makina
+        .as_ref()
+        .filter(|context| !context.expected_root.is_zero())
+        .ok_or(LoweringError::MakinaAuthorizationMissing {
+            code: DiagCode::E5015,
+        })
+}
+
+/// Verifies full Makina Weiroll `FC-03` constraints, slot-index bitmap, Merkle leaf & proof root
+/// match (including paired accounting instruction for `managePosition`), and dispatch invariants,
+/// returning the exact ABI-encoded outer envelope byte length without materializing the envelope
+/// buffer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "mirrors encode_makina_program authorization checks with closed-form ABI sizing"
+)]
+pub(crate) fn verify_makina_program_and_estimate_len(
+    calls: CallList<'_>,
+    ctx: &MakinaContext,
+    policy: &LoweringPolicy,
+) -> Result<usize, LoweringError> {
+    if ctx.expected_root.is_zero() {
+        return Err(LoweringError::MakinaAuthorizationMissing {
+            code: DiagCode::E5015,
+        });
+    }
+    let encoded =
+        compile_weiroll_program_for_dialect_list(calls, WeirollDialect::MakinaVerifiedVm, policy)?;
+    let checked_bitmap = compute_slot_index_bitmap(&encoded.commitments, encoded.state.len())?;
+    let merkle_leaf = compute_makina_leaf(
+        &ctx.metadata,
+        &encoded.commands,
+        &encoded.state,
+        checked_bitmap,
+    )?;
+    let computed_root = compute_merkle_root_from_proof(merkle_leaf, &ctx.merkle_proof);
+    if computed_root != ctx.expected_root {
+        return Err(LoweringError::MerkleRootMismatch {
+            code: DiagCode::E5015,
+            expected_root: ctx.expected_root,
+            computed_root,
+        });
+    }
+    let state_tail_bytes = StateSlots::Bytes(&encoded.state).tail_bytes();
+    match &ctx.metadata {
+        MakinaInstructionMetadata::MediciV1 => {
+            // 4B selector + 128B head + 3*32B array lens + (cmds + state + proof)*32B + state tails
+            Ok(228usize
+                .saturating_add(
+                    encoded
+                        .commands
+                        .len()
+                        .saturating_add(encoded.state.len())
+                        .saturating_add(ctx.merkle_proof.len())
+                        .saturating_mul(32),
+                )
+                .saturating_add(state_tail_bytes))
+        }
+        MakinaInstructionMetadata::MakinaCoreV2 {
+            position_id,
+            is_debt,
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        }
+        | MakinaInstructionMetadata::MakinaX {
+            position_id,
+            is_debt,
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        } => {
+            if dispatch.expected_instruction_type() != *instruction_type {
+                return Err(LoweringError::InvalidCallSpec(format!(
+                    "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
+                    dispatch.expected_instruction_type()
+                )));
+            }
+            let primary_size = caliber_instruction_abi_size(
+                affected_tokens.len(),
+                position_tokens.len(),
+                encoded.commands.len(),
+                encoded.state.len(),
+                state_tail_bytes,
+                ctx.merkle_proof.len(),
+            );
+            match dispatch {
+                MakinaDispatchSpec::AccountForPosition => Ok(36usize.saturating_add(primary_size)),
+                MakinaDispatchSpec::ManagePosition { paired_accounting } => {
+                    let acct_size = if let Some(paired) = paired_accounting.as_ref() {
+                        let debt_kind = if *is_debt {
+                            DebtPositionKind::Debt
+                        } else {
+                            DebtPositionKind::Asset
+                        };
+                        verify_paired_accounting(
+                            *position_id,
+                            debt_kind,
+                            paired,
+                            ctx.expected_root,
+                            policy,
+                        )?;
+                        let paired_state_tail = StateSlots::Bytes(&paired.state).tail_bytes();
+                        caliber_instruction_abi_size(
+                            paired.affected_tokens.len(),
+                            paired.position_tokens.len(),
+                            paired.commands.len(),
+                            paired.state.len(),
+                            paired_state_tail,
+                            paired.merkle_proof.len(),
+                        )
+                    } else {
+                        caliber_instruction_abi_size(0, 0, 0, 0, 0, 0)
+                    };
+                    Ok(68usize
+                        .saturating_add(primary_size)
+                        .saturating_add(acct_size))
+                }
+                MakinaDispatchSpec::Harvest { swap_orders } => {
+                    if swap_orders.iter().any(|order| {
+                        !order.input_amount.is_zero() && order.min_output_amount.is_zero()
+                    }) {
+                        return Err(LoweringError::PolicyViolation {
+                            code: DiagCode::E5005,
+                            detail: String::from(
+                                "Makina Harvest swap order with nonzero input requires a positive min_output_amount floor",
+                            ),
+                        });
+                    }
+                    let orders_tails = swap_orders.iter().fold(0usize, |acc, order| {
+                        acc.saturating_add(224)
+                            .saturating_add(abi_padded_len(order.data.len()))
+                    });
+                    let orders_size = 32usize
+                        .saturating_add(swap_orders.len().saturating_mul(32))
+                        .saturating_add(orders_tails);
+                    Ok(68usize
+                        .saturating_add(primary_size)
+                        .saturating_add(orders_size))
+                }
+                MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
+                    "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
+                        .to_owned(),
+                )),
+            }
+        }
+    }
+}
+
+pub(crate) fn encode_makina_program(
+    calls: CallList<'_>,
+    dialect: MakinaDialect,
+    ctx: &MakinaContext,
+    policy: &LoweringPolicy,
+) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
+    if ctx.expected_root.is_zero() {
+        return Err(LoweringError::MakinaAuthorizationMissing {
+            code: DiagCode::E5015,
+        });
+    }
     if ctx.metadata.dialect() != dialect {
         return Err(LoweringError::InvalidCallSpec(format!(
             "Makina dialect mismatch: target={dialect:?}, metadata={:?}",
@@ -973,10 +1683,8 @@ pub(crate) fn lower_makina(
         )));
     }
 
-    validate_makina_capabilities_and_value(request, calls, dialect)?;
-
     let encoded =
-        compile_weiroll_program_for_dialect(calls, WeirollDialect::MakinaVerifiedVm, policy)?;
+        compile_weiroll_program_for_dialect_list(calls, WeirollDialect::MakinaVerifiedVm, policy)?;
     let checked_bitmap = compute_slot_index_bitmap(&encoded.commitments, encoded.state.len())?;
     let merkle_leaf = compute_makina_leaf(
         &ctx.metadata,
@@ -994,12 +1702,15 @@ pub(crate) fn lower_makina(
         });
     }
 
-    let envelope = match &ctx.metadata {
-        MakinaInstructionMetadata::MediciV1 => encode_medici_v1_calldata(
-            &encoded.commands,
-            &encoded.state,
-            checked_bitmap,
-            &ctx.merkle_proof,
+    let (envelope, dispatch) = match &ctx.metadata {
+        MakinaInstructionMetadata::MediciV1 => (
+            encode_medici_v1_calldata(
+                &encoded.commands,
+                &encoded.state,
+                checked_bitmap,
+                &ctx.merkle_proof,
+            ),
+            None,
         ),
         MakinaInstructionMetadata::MakinaCoreV2 {
             position_id,
@@ -1037,6 +1748,7 @@ pub(crate) fn lower_makina(
             checked_bitmap,
             &ctx.merkle_proof,
             ctx.expected_root,
+            policy,
         )?,
     };
 
@@ -1048,7 +1760,307 @@ pub(crate) fn lower_makina(
         merkle_leaf,
         merkle_proof: ctx.merkle_proof.clone(),
         expected_root: ctx.expected_root,
+        dispatch,
     };
 
     Ok((payload, envelope, Vec::new()))
+}
+
+#[cfg(test)]
+mod zero_alloc_parity_tests {
+    use alloy_primitives::{Address, B256, U256, keccak256};
+    use alloy_sol_types::{SolCall, SolValue};
+    use bytes::Bytes;
+
+    use super::{
+        CaliberInstruction, CaliberLeafPreimage, CaliberSwapOrder, DebtPositionKind,
+        MEDICI_V1_ODD_SENTINEL, MakinaMerkleTree, MerkleOddPadding, accountForPositionCall,
+        compute_caliber_masked_state_hash, compute_commands_hash, compute_makina_core_v2_leaf,
+        compute_packed_address_array_hash, encode_caliber_account_for_position_calldata,
+        encode_caliber_harvest_calldata, encode_caliber_manage_flash_loan_calldata,
+        encode_caliber_manage_position_calldata, encode_makina_x_account_for_position_calldata,
+        encode_medici_v1_calldata, executeAndReturnData11818653Call, harvestCall, hash_sorted_pair,
+        makina_x_abi, manageFlashLoanCall, managePositionCall, verify_merkle_proof,
+    };
+    use crate::spec::{MakinaInstructionType, MakinaSwapOrderSpec};
+
+    #[test]
+    fn streaming_makina_v2_leaf_matches_abi_encode_params_reference() {
+        let affected = [Address::repeat_byte(0x11), Address::repeat_byte(0x22)];
+        let position = [Address::repeat_byte(0x33)];
+        let commands = [B256::repeat_byte(0xaa), B256::repeat_byte(0xbb)];
+        let state = [
+            Bytes::from_static(&[1u8; 32]),
+            Bytes::from_static(&[2u8; 17]),
+            Bytes::from_static(&[3u8; 64]),
+        ];
+        let bitmap = (1u128 << 127) | (1u128 << 125);
+
+        for debt_kind in [DebtPositionKind::Asset, DebtPositionKind::Debt] {
+            let streaming = compute_makina_core_v2_leaf(
+                U256::from(42u64),
+                debt_kind,
+                U256::from(9u64),
+                MakinaInstructionType::Management,
+                &affected,
+                &position,
+                &commands,
+                &state,
+                bitmap,
+            );
+            let state_hash = compute_caliber_masked_state_hash(&state, bitmap);
+            assert!(state_hash.is_ok(), "caliber masked state hash must succeed");
+            if let Ok(state_hash) = state_hash {
+                let inner = CaliberLeafPreimage {
+                    commandsHash: compute_commands_hash(&commands),
+                    stateHash: state_hash,
+                    stateBitmap: bitmap,
+                    positionId: U256::from(42u64),
+                    isDebt: matches!(debt_kind, DebtPositionKind::Debt),
+                    groupId: U256::from(9u64),
+                    affectedTokensHash: compute_packed_address_array_hash(&affected),
+                    positionTokensHash: compute_packed_address_array_hash(&position),
+                    instructionType: MakinaInstructionType::Management.as_u8(),
+                }
+                .abi_encode_params();
+                let expected = keccak256(keccak256(&inner).abi_encode());
+                assert_eq!(
+                    streaming.ok(),
+                    Some(expected),
+                    "streaming MakinaCoreV2 leaf must match Solidity abi.encode reference"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flat_merkle_tree_matches_reference_across_odd_and_even_sizes() {
+        for padding in [
+            MerkleOddPadding::PromoteOdd,
+            MerkleOddPadding::PadWithSentinel(MEDICI_V1_ODD_SENTINEL),
+        ] {
+            for count in 1usize..=35 {
+                let leaves: Vec<B256> = (0..count).map(|i| keccak256(i.to_be_bytes())).collect();
+                let tree = MakinaMerkleTree::build(&leaves, padding);
+                assert!(tree.is_ok(), "tree build must succeed for non-empty leaves");
+                if let Ok(tree) = tree {
+                    let mut ref_levels: Vec<Vec<B256>> = vec![leaves.clone()];
+                    while let Some(cur) = ref_levels.last()
+                        && cur.len() > 1
+                    {
+                        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+                        let mut i = 0usize;
+                        while i < cur.len() {
+                            let left = cur.get(i).copied().unwrap_or(B256::ZERO);
+                            if let Some(&right) = cur.get(i.saturating_add(1)) {
+                                next.push(hash_sorted_pair(left, right));
+                            } else {
+                                match padding {
+                                    MerkleOddPadding::PromoteOdd => next.push(left),
+                                    MerkleOddPadding::PadWithSentinel(s) => {
+                                        next.push(hash_sorted_pair(left, s));
+                                    }
+                                }
+                            }
+                            i = i.saturating_add(2);
+                        }
+                        ref_levels.push(next);
+                    }
+                    let ref_root = ref_levels
+                        .last()
+                        .and_then(|top| top.first().copied())
+                        .unwrap_or(B256::ZERO);
+                    assert_eq!(
+                        tree.root(),
+                        ref_root,
+                        "flat Merkle root mismatch for count={count}, padding={padding:?}"
+                    );
+
+                    for (idx, &leaf) in leaves.iter().enumerate() {
+                        let proof = tree.proof(idx);
+                        assert!(proof.is_ok(), "proof generation must succeed");
+                        if let Ok(proof) = proof {
+                            assert!(
+                                verify_merkle_proof(leaf, &proof, tree.root()),
+                                "flat Merkle proof must verify for count={count}, idx={idx}, padding={padding:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sample_caliber_instruction(
+        debt_kind: DebtPositionKind,
+        inst_type: u8,
+    ) -> CaliberInstruction {
+        CaliberInstruction {
+            positionId: U256::from(123u64),
+            isDebt: matches!(debt_kind, DebtPositionKind::Debt),
+            groupId: U256::from(456u64),
+            instructionType: inst_type,
+            affectedTokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+            positionTokens: vec![Address::repeat_byte(0x03)],
+            commands: vec![B256::repeat_byte(0x11), B256::repeat_byte(0x22)],
+            state: vec![
+                alloy_primitives::Bytes::new(),
+                alloy_primitives::Bytes::from_static(&[0xaa]),
+                alloy_primitives::Bytes::from_static(&[0xbb; 31]),
+                alloy_primitives::Bytes::from_static(&[0xcc; 32]),
+                alloy_primitives::Bytes::from_static(&[0xdd; 33]),
+                alloy_primitives::Bytes::from_static(&[0xee; 65]),
+            ],
+            stateBitmap: 0xdead_beef_cafe_babe_0123_4567_89ab_cdefu128,
+            merkleProof: vec![B256::repeat_byte(0x77), B256::repeat_byte(0x88)],
+        }
+    }
+
+    #[test]
+    fn single_alloc_medici_and_account_encoders_match_sol_call() {
+        let commands = vec![B256::repeat_byte(0x11), B256::repeat_byte(0x22)];
+        let state_raw = vec![
+            Bytes::new(),
+            Bytes::from_static(&[0xaa]),
+            Bytes::from_static(&[0xbb; 31]),
+            Bytes::from_static(&[0xcc; 32]),
+            Bytes::from_static(&[0xdd; 33]),
+            Bytes::from_static(&[0xee; 65]),
+        ];
+        let proof = vec![B256::repeat_byte(0x77), B256::repeat_byte(0x88)];
+        let bitmap = 0xdead_beef_cafe_babe_0123_4567_89ab_cdefu128;
+
+        let medici_fast = encode_medici_v1_calldata(&commands, &state_raw, bitmap, &proof);
+        let medici_sol = executeAndReturnData11818653Call {
+            commands,
+            state: state_raw
+                .iter()
+                .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
+                .collect(),
+            bitmap,
+            proof,
+        }
+        .abi_encode();
+        assert_eq!(
+            medici_fast.as_ref(),
+            medici_sol.as_slice(),
+            "MediciV1 ABI mismatch"
+        );
+
+        let inst = sample_caliber_instruction(DebtPositionKind::Debt, 1);
+        let caliber_fast = encode_caliber_account_for_position_calldata(inst.clone());
+        let caliber_sol = accountForPositionCall {
+            instruction: inst.clone(),
+        }
+        .abi_encode();
+        assert_eq!(
+            caliber_fast.as_ref(),
+            caliber_sol.as_slice(),
+            "Caliber accountForPosition mismatch"
+        );
+
+        let makinax_fast = encode_makina_x_account_for_position_calldata(inst.clone());
+        let makinax_sol = makina_x_abi::accountForPositionCall {
+            instruction: makina_x_abi::MakinaXInstruction {
+                positionId: inst.positionId,
+                isDebt: inst.isDebt,
+                groupId: inst.groupId,
+                instructionType: inst.instructionType,
+                affectedTokens: inst.affectedTokens,
+                positionTokens: inst.positionTokens,
+                commands: inst.commands,
+                state: inst.state,
+                stateBitmap: inst.stateBitmap,
+                merkleProof: inst.merkleProof,
+            },
+        }
+        .abi_encode();
+        assert_eq!(
+            makinax_fast.as_ref(),
+            makinax_sol.as_slice(),
+            "MakinaX accountForPosition mismatch"
+        );
+    }
+
+    #[test]
+    fn single_alloc_manage_harvest_and_flashloan_encoders_match_sol_call() {
+        for acct_inst in [
+            CaliberInstruction::default(),
+            sample_caliber_instruction(DebtPositionKind::Asset, 1),
+        ] {
+            let mgmt_inst = sample_caliber_instruction(DebtPositionKind::Debt, 0);
+            let manage_fast =
+                encode_caliber_manage_position_calldata(mgmt_inst.clone(), acct_inst.clone());
+            let manage_sol = managePositionCall {
+                mgmtInstruction: mgmt_inst,
+                acctInstruction: acct_inst,
+            }
+            .abi_encode();
+            assert_eq!(
+                manage_fast.as_ref(),
+                manage_sol.as_slice(),
+                "Caliber managePosition mismatch"
+            );
+        }
+
+        let orders = [
+            MakinaSwapOrderSpec {
+                swapper_id: 1,
+                data: Bytes::new(),
+                input_token: Address::repeat_byte(0x11),
+                output_token: Address::repeat_byte(0x22),
+                input_amount: U256::from(100u64),
+                min_output_amount: U256::from(99u64),
+            },
+            MakinaSwapOrderSpec {
+                swapper_id: 512,
+                data: Bytes::from_static(&[0xab; 33]),
+                input_token: Address::repeat_byte(0x33),
+                output_token: Address::repeat_byte(0x44),
+                input_amount: U256::from(500u64),
+                min_output_amount: U256::from(450u64),
+            },
+        ];
+        for slice in [&[][..], orders.as_slice()] {
+            let h_inst = sample_caliber_instruction(DebtPositionKind::Asset, 2);
+            let harvest_fast = encode_caliber_harvest_calldata(h_inst.clone(), slice);
+            let harvest_sol = harvestCall {
+                instruction: h_inst,
+                swapOrders: slice
+                    .iter()
+                    .map(|o| CaliberSwapOrder {
+                        swapperId: o.swapper_id,
+                        data: alloy_primitives::Bytes::from(o.data.slice(..)),
+                        inputToken: o.input_token,
+                        outputToken: o.output_token,
+                        inputAmount: o.input_amount,
+                        minOutputAmount: o.min_output_amount,
+                    })
+                    .collect(),
+            }
+            .abi_encode();
+            assert_eq!(
+                harvest_fast.as_ref(),
+                harvest_sol.as_slice(),
+                "Caliber harvest mismatch"
+            );
+        }
+
+        let fl_inst = sample_caliber_instruction(DebtPositionKind::Asset, 0);
+        let fl_token = Address::repeat_byte(0x99);
+        let fl_amount = U256::from(999_999u64);
+        let flash_fast =
+            encode_caliber_manage_flash_loan_calldata(fl_inst.clone(), fl_token, fl_amount);
+        let flash_sol = manageFlashLoanCall {
+            instruction: fl_inst,
+            token: fl_token,
+            amount: fl_amount,
+        }
+        .abi_encode();
+        assert_eq!(
+            flash_fast.as_ref(),
+            flash_sol.as_slice(),
+            "Caliber manageFlashLoan mismatch"
+        );
+    }
 }

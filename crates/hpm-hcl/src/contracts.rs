@@ -27,8 +27,8 @@ use smallvec::SmallVec;
 use crate::ast::{AstArena, BlockKind, BlockNode};
 use crate::eval::{ConstValue, EvalPayload, EvalScope, TypedValue, eval_expr_in_scope};
 use crate::schema::{
-    allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal, parse_chain_slug,
-    parse_checked_address, parse_selector_literal, require_single_label,
+    BlockLabel, allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal,
+    parse_chain_slug, parse_checked_address, parse_selector_literal, require_single_label,
 };
 
 /// Closed enum for contract interface & verification source (`SPEC-01 §3.4`, zero `dyn`).
@@ -160,7 +160,10 @@ pub(crate) fn compile_contract_block(
     check_allowed_attributes(
         arena,
         block,
-        &format!("contract \"{alias}\""),
+        BlockLabel::Named {
+            kind: "contract",
+            name: alias,
+        },
         allowed_attrs_for_block(BlockKind::Contract),
         diagnostics,
     );
@@ -364,7 +367,7 @@ fn resolve_mode_a(
         }
     }
 
-    let abi: JsonAbi = match serde_json::from_slice(&raw_bytes) {
+    let abi = match parse_mode_a_json_abi_cached(actual_sha, &raw_bytes) {
         Ok(parsed) => parsed,
         Err(err) => {
             diagnostics.push(
@@ -404,7 +407,350 @@ fn resolve_mode_a(
         expected_codehash,
         proxy_mode: proxy_mode.clone(),
     };
-    Some((source, Arc::new(abi), proxy_mode))
+    Some((source, abi, proxy_mode))
+}
+
+const MODE_A_ABI_CACHE_CAPACITY: usize = 128;
+
+struct ModeAAbiCache {
+    entries: std::collections::BTreeMap<B256, Arc<JsonAbi>>,
+    order: std::collections::VecDeque<B256>,
+}
+
+impl ModeAAbiCache {
+    const fn new() -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, sha: &B256) -> Option<Arc<JsonAbi>> {
+        self.entries.get(sha).map(Arc::clone)
+    }
+
+    fn insert(&mut self, sha: B256, abi: Arc<JsonAbi>) {
+        if self.entries.contains_key(&sha) {
+            return;
+        }
+        while self.entries.len() >= MODE_A_ABI_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                let _ = self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let _ = self.entries.insert(sha, abi);
+        self.order.push_back(sha);
+    }
+}
+
+thread_local! {
+    static MODE_A_ABI_CACHE: std::cell::RefCell<ModeAAbiCache> =
+        const { std::cell::RefCell::new(ModeAAbiCache::new()) };
+}
+
+/// Parses a Mode A JSON ABI payload with a bounded thread-local FIFO cache keyed strictly by the
+/// cryptographic SHA-256 digest of `raw_bytes`. Only the immutable, content-addressed
+/// `Arc<JsonAbi>` is cached; contract-specific metadata (`alias`, `chain`, `address`, `span`,
+/// `proxy_mode`, `expected_codehash`, `commitment_digest`) is always built per declaration.
+fn parse_mode_a_json_abi_cached(
+    actual_sha: B256,
+    raw_bytes: &[u8],
+) -> Result<Arc<JsonAbi>, serde_json::Error> {
+    if let Some(hit) =
+        MODE_A_ABI_CACHE.with(|cache| cache.try_borrow().ok().and_then(|c| c.get(&actual_sha)))
+    {
+        return Ok(hit);
+    }
+    let parsed: JsonAbi = serde_json::from_slice(raw_bytes)?;
+    let abi = Arc::new(parsed);
+    MODE_A_ABI_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            guard.insert(actual_sha, Arc::clone(&abi));
+        }
+    });
+    Ok(abi)
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_shares_abi_across_distinct_contracts_without_metadata_cross_contamination()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let abi_path = dir.path().join("shared.json");
+    let abi_raw = br#"[{"type":"function","name":"totalSupply","inputs":[],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+    std::fs::write(&abi_path, abi_raw).map_err(|e| format!("write abi: {e}"))?;
+    let sha_hex = format!("0x{}", hex::encode(Sha256::digest(abi_raw)));
+
+    let hcl = format!(
+        r#"workspace "shared_mode_a_check" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}}
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+contract "pool_alpha" {{
+  chain      = "base"
+  address    = "0x1111111111111111111111111111111111111111"
+  abi_file   = "shared.json"
+  abi_sha256 = "{sha_hex}"
+}}
+contract "pool_beta" {{
+  chain      = "mainnet"
+  address    = "0x2222222222222222222222222222222222222222"
+  abi_file   = "shared.json"
+  abi_sha256 = "{sha_hex}"
+}}
+"#
+    );
+
+    let opts = crate::CompileOptions {
+        mode: crate::CompileMode::Check,
+        contracts_dir: Some(dir.path().to_path_buf()),
+        ..crate::CompileOptions::default()
+    };
+    let outcome = crate::compile_str("shared.hcl", hcl, None, &opts);
+    if outcome.diagnostics.has_errors() {
+        return Err(format!(
+            "compile errors: {:?}",
+            outcome.diagnostics.diagnostics
+        ));
+    }
+    let program = outcome
+        .program
+        .ok_or_else(|| String::from("missing compiled program"))?;
+    let alpha = program
+        .contracts
+        .get("pool_alpha")
+        .ok_or_else(|| String::from("missing pool_alpha"))?;
+    let beta = program
+        .contracts
+        .get("pool_beta")
+        .ok_or_else(|| String::from("missing pool_beta"))?;
+
+    if !Arc::ptr_eq(&alpha.abi, &beta.abi) {
+        return Err(String::from(
+            "two Mode A contracts with identical ABI SHA-256 must share cached Arc<JsonAbi>",
+        ));
+    }
+    if alpha.alias == beta.alias
+        || alpha.chain == beta.chain
+        || alpha.address == beta.address
+        || alpha.span == beta.span
+        || alpha.commitment_digest == beta.commitment_digest
+    {
+        return Err(String::from(
+            "contract-specific metadata cross-contaminated between Mode A contracts",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_misses_immediately_when_abi_content_changes() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let abi_path = dir.path().join("mutable.json");
+    let abi_v1 = br#"[{"type":"function","name":"alphaView","inputs":[],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+    let abi_v2 = br#"[{"type":"function","name":"betaView","inputs":[],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+
+    let hcl = r#"workspace "mutable_mode_a" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "mutable_target" {
+  chain    = "base"
+  address  = "0x1111111111111111111111111111111111111111"
+  abi_file = "mutable.json"
+}
+"#;
+    let opts = crate::CompileOptions {
+        mode: crate::CompileMode::Check,
+        contracts_dir: Some(dir.path().to_path_buf()),
+        ..crate::CompileOptions::default()
+    };
+
+    std::fs::write(&abi_path, abi_v1).map_err(|e| format!("write v1: {e}"))?;
+    let p1 = crate::compile_str("mutable.hcl", hcl, None, &opts)
+        .program
+        .ok_or_else(|| String::from("compile v1 failed"))?;
+    let c1 = p1
+        .contracts
+        .get("mutable_target")
+        .ok_or_else(|| String::from("missing c1"))?;
+    if !c1.abi.functions.contains_key("alphaView") || c1.abi.functions.contains_key("betaView") {
+        return Err(String::from("v1 ABI should expose only alphaView"));
+    }
+
+    std::fs::write(&abi_path, abi_v2).map_err(|e| format!("write v2: {e}"))?;
+    let p2 = crate::compile_str("mutable.hcl", hcl, None, &opts)
+        .program
+        .ok_or_else(|| String::from("compile v2 failed"))?;
+    let c2 = p2
+        .contracts
+        .get("mutable_target")
+        .ok_or_else(|| String::from("missing c2"))?;
+    if !c2.abi.functions.contains_key("betaView") || c2.abi.functions.contains_key("alphaView") {
+        return Err(String::from(
+            "v2 ABI change must miss SHA-256 cache and expose only betaView",
+        ));
+    }
+    if Arc::ptr_eq(&c1.abi, &c2.abi) {
+        return Err(String::from("distinct ABI content must not share Arc"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_fifo_eviction_bounds_capacity_at_128() -> Result<(), String> {
+    MODE_A_ABI_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            guard.entries.clear();
+            guard.order.clear();
+        }
+    });
+
+    let total = MODE_A_ABI_CACHE_CAPACITY.saturating_add(16);
+    let mut keys = Vec::with_capacity(total);
+    let mut arcs = Vec::with_capacity(total);
+
+    for idx in 0..total {
+        let raw = format!(
+            r#"[{{"type":"function","name":"fn_{idx}","inputs":[],"outputs":[],"stateMutability":"view"}}]"#
+        );
+        let sha = B256::from_slice(&Sha256::digest(raw.as_bytes()));
+        let abi = parse_mode_a_json_abi_cached(sha, raw.as_bytes())
+            .map_err(|e| format!("parse abi {idx}: {e}"))?;
+        keys.push(sha);
+        arcs.push(abi);
+    }
+
+    let (len, order_len) = MODE_A_ABI_CACHE.with(|cache| {
+        let guard = cache.borrow();
+        (guard.entries.len(), guard.order.len())
+    });
+    if len != MODE_A_ABI_CACHE_CAPACITY || order_len != MODE_A_ABI_CACHE_CAPACITY {
+        return Err(format!(
+            "cache size must stay bounded at {MODE_A_ABI_CACHE_CAPACITY}, got entries={len}, order={order_len}"
+        ));
+    }
+
+    for (idx, sha) in keys.iter().enumerate() {
+        let cached = MODE_A_ABI_CACHE.with(|cache| cache.borrow().get(sha));
+        if idx < 16 {
+            if cached.is_some() {
+                return Err(format!("oldest entry {idx} should have been FIFO-evicted"));
+            }
+        } else {
+            let Some(hit) = cached else {
+                return Err(format!("recent entry {idx} should remain cached"));
+            };
+            let orig = arcs
+                .get(idx)
+                .ok_or_else(|| format!("missing original arc {idx}"))?;
+            if !Arc::ptr_eq(&hit, orig) {
+                return Err(format!("cached entry {idx} pointer mismatch"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_matches_uncached_compilation_blake3_parity() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let abi_raw = br#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"},{"type":"function","name":"balanceOf","inputs":[{"name":"owner","type":"address"}],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+    std::fs::write(dir.path().join("weth_mini.json"), abi_raw)
+        .map_err(|e| format!("write abi: {e}"))?;
+    let sha_hex = format!("0x{}", hex::encode(Sha256::digest(abi_raw)));
+    let hcl = format!(
+        r#"workspace "parity_mode_a" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}}
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+contract "weth_a" {{
+  chain      = "base"
+  address    = "0x4200000000000000000000000000000000000006"
+  abi_file   = "weth_mini.json"
+  abi_sha256 = "{sha_hex}"
+}}
+"#
+    );
+    let opts = crate::CompileOptions {
+        mode: crate::CompileMode::Check,
+        contracts_dir: Some(dir.path().to_path_buf()),
+        ..crate::CompileOptions::default()
+    };
+
+    let digest_of = |prog: &crate::CompiledProgram| -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(prog.program_id.0.as_slice());
+        for (alias, c) in &prog.contracts {
+            hasher.update(alias.as_bytes());
+            hasher.update(c.address.as_slice());
+            hasher.update(c.commitment_digest.as_slice());
+            for (fname, fns) in &c.abi.functions {
+                hasher.update(fname.as_bytes());
+                for f in fns {
+                    hasher.update(&f.selector().0);
+                }
+            }
+        }
+        hasher.finalize()
+    };
+
+    MODE_A_ABI_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            guard.entries.clear();
+            guard.order.clear();
+        }
+    });
+    let cold = crate::compile_str("parity.hcl", hcl.as_str(), None, &opts)
+        .program
+        .ok_or_else(|| String::from("cold compile failed"))?;
+    let warm = crate::compile_str("parity.hcl", hcl.as_str(), None, &opts)
+        .program
+        .ok_or_else(|| String::from("warm compile failed"))?;
+
+    if digest_of(&cold) != digest_of(&warm) {
+        return Err(String::from("cold vs warm BLAKE3 digest mismatch"));
+    }
+    let cold_c = cold
+        .contracts
+        .get("weth_a")
+        .ok_or_else(|| String::from("missing cold contract"))?;
+    let warm_c = warm
+        .contracts
+        .get("weth_a")
+        .ok_or_else(|| String::from("missing warm contract"))?;
+    if !Arc::ptr_eq(&cold_c.abi, &warm_c.abi) {
+        return Err(String::from("warm compile must reuse cached Arc<JsonAbi>"));
+    }
+    let uncached_abi: JsonAbi =
+        serde_json::from_slice(abi_raw).map_err(|e| format!("uncached parse: {e}"))?;
+    if *warm_c.abi != uncached_abi {
+        return Err(String::from("cached JsonAbi differs from uncached parse"));
+    }
+    Ok(())
 }
 
 enum OptionalHashParse {
@@ -1272,7 +1618,7 @@ fn collect_diamond_facets(
         check_allowed_attributes(
             arena,
             child,
-            "facet block",
+            BlockLabel::Plain("facet block"),
             allowed_attrs_for_block(BlockKind::Facet),
             diagnostics,
         );
@@ -1313,8 +1659,10 @@ fn collect_diamond_facets(
     Some(facets)
 }
 
+type MatchedOverload<'a> = (&'a Function, SmallVec<[DynSolType; 4]>);
+
 struct OverloadMatch<'a> {
-    matching: SmallVec<[&'a Function; 2]>,
+    matching: SmallVec<[MatchedOverload<'a>; 2]>,
     first_mismatch: Option<(usize, String, Cow<'static, str>)>,
 }
 
@@ -1322,19 +1670,22 @@ fn match_abi_overloads<'a>(
     overloads: &'a [Function],
     arg_vals: &[TypedValue],
 ) -> OverloadMatch<'a> {
-    let mut matching: SmallVec<[&Function; 2]> = SmallVec::new();
+    let mut matching: SmallVec<[MatchedOverload<'a>; 2]> = SmallVec::new();
     let mut first_mismatch: Option<(usize, String, Cow<'static, str>)> = None;
 
     for func in overloads {
         if func.inputs.len() != arg_vals.len() {
             continue;
         }
+        let mut parsed_params: SmallVec<[DynSolType; 4]> = SmallVec::with_capacity(arg_vals.len());
         let mut all_ok = true;
         for (idx, (param, arg_val)) in func.inputs.iter().zip(arg_vals.iter()).enumerate() {
             let sol_type_str = param.selector_type();
-            let parsed_ok = DynSolType::parse(sol_type_str.as_ref())
-                .is_ok_and(|sol| typed_value_matches_sol_type(arg_val, &sol));
-            if !parsed_ok {
+            let matched_sol = parse_sol_type_opt(sol_type_str.as_ref())
+                .filter(|sol| typed_value_matches_sol_type(arg_val, sol));
+            if let Some(sol) = matched_sol {
+                parsed_params.push(sol);
+            } else {
                 if first_mismatch.is_none() {
                     first_mismatch = Some((
                         idx,
@@ -1347,7 +1698,7 @@ fn match_abi_overloads<'a>(
             }
         }
         if all_ok {
-            matching.push(func);
+            matching.push((func, parsed_params));
         }
     }
     OverloadMatch {
@@ -1475,7 +1826,7 @@ pub(crate) fn resolve_abi_call(
         return None;
     }
 
-    let selected = *matched.matching.first()?;
+    let (selected, param_sol_types) = matched.matching.into_iter().next()?;
     if context == CallContext::ReadOnly
         && !matches!(
             selected.state_mutability,
@@ -1506,6 +1857,7 @@ pub(crate) fn resolve_abi_call(
         &contract.alias,
         method_name,
         selected,
+        param_sol_types,
         call_span,
         diagnostics,
     )
@@ -1515,33 +1867,16 @@ fn build_resolved_abi_call(
     contract_alias: &str,
     method_name: &str,
     selected: &Function,
+    param_sol_types: SmallVec<[DynSolType; 4]>,
     call_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ResolvedAbiCall> {
-    let mut param_sol_types = SmallVec::new();
-    for param in &selected.inputs {
-        let sol_str = param.selector_type();
-        let Ok(parsed) = DynSolType::parse(sol_str.as_ref()) else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3001,
-                    format!(
-                        "unsupported Solidity ABI input type `{sol_str}` on `{contract_alias}::{method_name}`"
-                    ),
-                )
-                .with_span(call_span),
-            );
-            return None;
-        };
-        param_sol_types.push(parsed);
-    }
-
     let mut output_sol_types = SmallVec::new();
     let mut outputs = SmallVec::new();
     let mut output_names = SmallVec::new();
     for out in &selected.outputs {
         let sol_str = out.selector_type();
-        let Ok(parsed) = DynSolType::parse(sol_str.as_ref()) else {
+        let Some(parsed) = parse_sol_type_opt(sol_str.as_ref()) else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E3001,
@@ -1593,16 +1928,10 @@ fn fits_signed_bits(i: I256, bits: usize) -> bool {
 /// integer bit widths, fixed byte lengths, and recursive array/tuple shapes.
 #[must_use]
 pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Option<DynSolValue> {
-    match sol {
-        DynSolType::Address => match val {
-            ConstValue::Address(addr) => Some(DynSolValue::Address(*addr)),
-            _ => None,
-        },
-        DynSolType::Bool => match val {
-            ConstValue::Bool(b) => Some(DynSolValue::Bool(*b)),
-            _ => None,
-        },
-        DynSolType::Uint(bits) => {
+    match (sol, val) {
+        (DynSolType::Address, ConstValue::Address(addr)) => Some(DynSolValue::Address(*addr)),
+        (DynSolType::Bool, ConstValue::Bool(b)) => Some(DynSolValue::Bool(*b)),
+        (DynSolType::Uint(bits), val) => {
             let u = match val {
                 ConstValue::Uint256(u) => *u,
                 ConstValue::Quantity(q) => q.raw(),
@@ -1611,7 +1940,7 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
             };
             fits_unsigned_bits(u, *bits).then_some(DynSolValue::Uint(u, *bits))
         }
-        DynSolType::Int(bits) => {
+        (DynSolType::Int(bits), val) => {
             let i = match val {
                 ConstValue::Int256(i) => *i,
                 ConstValue::Tick(t) => I256::try_from(*t).ok()?,
@@ -1620,55 +1949,98 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
             };
             fits_signed_bits(i, *bits).then_some(DynSolValue::Int(i, *bits))
         }
-        DynSolType::FixedBytes(n) => match val {
-            ConstValue::Bytes32(word) if *n == 32 => Some(DynSolValue::FixedBytes(*word, 32)),
-            ConstValue::Bytes(raw) if raw.len() == *n && *n <= 32 => {
-                let mut padded = [0u8; 32];
-                padded.get_mut(..*n)?.copy_from_slice(raw);
-                Some(DynSolValue::FixedBytes(B256::from(padded), *n))
+        (DynSolType::FixedBytes(32), ConstValue::Bytes32(word)) => {
+            Some(DynSolValue::FixedBytes(*word, 32))
+        }
+        (DynSolType::FixedBytes(n), ConstValue::Bytes(raw)) if raw.len() == *n && *n <= 32 => {
+            let mut padded = [0u8; 32];
+            padded.get_mut(..*n)?.copy_from_slice(raw);
+            Some(DynSolValue::FixedBytes(B256::from(padded), *n))
+        }
+        (DynSolType::Bytes, ConstValue::Bytes(raw)) => Some(DynSolValue::Bytes(raw.to_vec())),
+        (DynSolType::Bytes, ConstValue::Bytes32(word)) => {
+            Some(DynSolValue::Bytes(word.as_slice().to_vec()))
+        }
+        (DynSolType::String, ConstValue::String(s)) => Some(DynSolValue::String(s.clone())),
+        (DynSolType::Array(inner), ConstValue::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(const_value_to_dyn_sol_value(item, inner)?);
             }
-            _ => None,
-        },
-        DynSolType::Bytes => match val {
-            ConstValue::Bytes(raw) => Some(DynSolValue::Bytes(raw.to_vec())),
-            ConstValue::Bytes32(word) => Some(DynSolValue::Bytes(word.as_slice().to_vec())),
-            _ => None,
-        },
-        DynSolType::String => match val {
-            ConstValue::String(s) => Some(DynSolValue::String(s.clone())),
-            _ => None,
-        },
-        DynSolType::Array(inner) => match val {
-            ConstValue::List(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(const_value_to_dyn_sol_value(item, inner)?);
-                }
-                Some(DynSolValue::Array(out))
+            Some(DynSolValue::Array(out))
+        }
+        (DynSolType::FixedArray(inner, len), ConstValue::List(items)) if items.len() == *len => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(const_value_to_dyn_sol_value(item, inner)?);
             }
-            _ => None,
-        },
-        DynSolType::FixedArray(inner, len) => match val {
-            ConstValue::List(items) if items.len() == *len => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(const_value_to_dyn_sol_value(item, inner)?);
-                }
-                Some(DynSolValue::FixedArray(out))
+            Some(DynSolValue::FixedArray(out))
+        }
+        (DynSolType::Tuple(elems), ConstValue::List(items)) if items.len() == elems.len() => {
+            let mut out = Vec::with_capacity(items.len());
+            for (item, ty) in items.iter().zip(elems.iter()) {
+                out.push(const_value_to_dyn_sol_value(item, ty)?);
             }
-            _ => None,
-        },
-        DynSolType::Tuple(elems) => match val {
-            ConstValue::List(items) if items.len() == elems.len() => {
-                let mut out = Vec::with_capacity(items.len());
-                for (item, ty) in items.iter().zip(elems.iter()) {
-                    out.push(const_value_to_dyn_sol_value(item, ty)?);
-                }
-                Some(DynSolValue::Tuple(out))
-            }
-            _ => None,
-        },
-        DynSolType::Function => None,
+            Some(DynSolValue::Tuple(out))
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation check verifying whether a Stage-0 [`ConstValue`] is assignable to `sol`.
+///
+/// Validates exact integer bit widths, fixed byte lengths, and recursive array/tuple shapes
+/// without constructing temporary [`DynSolValue`] trees.
+#[must_use]
+pub fn const_value_matches_sol_type(val: &ConstValue, sol: &DynSolType) -> bool {
+    match (sol, val) {
+        (DynSolType::Address, ConstValue::Address(_))
+        | (DynSolType::Bool, ConstValue::Bool(_))
+        | (DynSolType::FixedBytes(32), ConstValue::Bytes32(_))
+        | (DynSolType::Bytes, ConstValue::Bytes(_) | ConstValue::Bytes32(_))
+        | (DynSolType::String, ConstValue::String(_)) => true,
+        (DynSolType::Uint(bits), val) => {
+            let u = match val {
+                ConstValue::Uint256(u) => *u,
+                ConstValue::Quantity(q) => q.raw(),
+                ConstValue::Bps(b) => U256::from(b.raw()),
+                _ => return false,
+            };
+            fits_unsigned_bits(u, *bits)
+        }
+        (DynSolType::Int(bits), val) => {
+            let i = match val {
+                ConstValue::Int256(i) => *i,
+                ConstValue::Tick(t) => match I256::try_from(*t) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+                ConstValue::Uint256(u) => match I256::try_from(*u) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+                _ => return false,
+            };
+            fits_signed_bits(i, *bits)
+        }
+        (DynSolType::FixedBytes(n), ConstValue::Bytes(raw)) => raw.len() == *n && *n <= 32,
+        (DynSolType::Array(inner), ConstValue::List(items)) => items
+            .iter()
+            .all(|item| const_value_matches_sol_type(item, inner)),
+        (DynSolType::FixedArray(inner, len), ConstValue::List(items)) => {
+            items.len() == *len
+                && items
+                    .iter()
+                    .all(|item| const_value_matches_sol_type(item, inner))
+        }
+        (DynSolType::Tuple(elems), ConstValue::List(items)) => {
+            items.len() == elems.len()
+                && items
+                    .iter()
+                    .zip(elems.iter())
+                    .all(|(item, ty)| const_value_matches_sol_type(item, ty))
+        }
+        _ => false,
     }
 }
 
@@ -1679,11 +2051,11 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
 #[must_use]
 pub fn typed_value_matches_sol_type(val: &TypedValue, sol: &DynSolType) -> bool {
     if let Some(cv) = val.as_const() {
-        return const_value_to_dyn_sol_value(cv, sol).is_some();
+        return const_value_matches_sol_type(cv, sol);
     }
     if let Some(actual_sig) = val.abi_type.as_deref() {
-        return DynSolType::parse(actual_sig)
-            .is_ok_and(|actual| sol_type_assignable_to(&actual, sol));
+        return parse_sol_type_opt(actual_sig)
+            .is_some_and(|actual| sol_type_assignable_to(&actual, sol));
     }
     ir_type_matches_parsed_sol_type(val.ty, sol)
 }
@@ -1728,19 +2100,94 @@ const fn ir_type_matches_parsed_sol_type(ir_ty: IrType, parsed: &DynSolType) -> 
         DynSolType::FixedBytes(32) => matches!(ir_ty, IrType::Bytes32),
         DynSolType::Bytes => matches!(ir_ty, IrType::Bytes | IrType::Bytes32),
         DynSolType::String => matches!(ir_ty, IrType::Bytes),
-        DynSolType::FixedBytes(_)
-        | DynSolType::Array(_)
-        | DynSolType::FixedArray(_, _)
-        | DynSolType::Tuple(_)
-        | DynSolType::Function => false,
+        _ => false,
     }
+}
+
+/// Parses a canonical decimal integer bit-width in `8..=256` that is a multiple of 8, with no
+/// leading zeros or signs.
+#[inline]
+fn parse_canonical_int_bits(rest: &[u8]) -> Option<usize> {
+    match rest {
+        [b'8'] => Some(8),
+        [d0 @ b'1'..=b'9', d1 @ b'0'..=b'9'] => {
+            let val = usize::from(d0.saturating_sub(b'0'))
+                .saturating_mul(10)
+                .saturating_add(usize::from(d1.saturating_sub(b'0')));
+            val.is_multiple_of(8).then_some(val)
+        }
+        [d0 @ b'1'..=b'2', d1 @ b'0'..=b'9', d2 @ b'0'..=b'9'] => {
+            let val = usize::from(d0.saturating_sub(b'0'))
+                .saturating_mul(100)
+                .saturating_add(usize::from(d1.saturating_sub(b'0')).saturating_mul(10))
+                .saturating_add(usize::from(d2.saturating_sub(b'0')));
+            (val <= 256 && val.is_multiple_of(8)).then_some(val)
+        }
+        _ => None,
+    }
+}
+
+/// Parses a canonical decimal fixed-byte length in `1..=32`, with no leading zeros or signs.
+#[inline]
+fn parse_canonical_fixed_bytes_len(rest: &[u8]) -> Option<usize> {
+    match rest {
+        [d0 @ b'1'..=b'9'] => Some(usize::from(d0.saturating_sub(b'0'))),
+        [d0 @ b'1'..=b'3', d1 @ b'0'..=b'9'] => {
+            let val = usize::from(d0.saturating_sub(b'0'))
+                .saturating_mul(10)
+                .saturating_add(usize::from(d1.saturating_sub(b'0')));
+            (val <= 32).then_some(val)
+        }
+        _ => None,
+    }
+}
+
+/// Fast O(1) parser for canonical Solidity scalar ABI type strings before falling back to
+/// [`DynSolType::parse`].
+///
+/// Only exact canonical scalar spellings (`address`, `bool`, `string`, `bytes`, `bytes1`..=`bytes32`,
+/// `uint`, `int`, `uint8`..=`uint256`, `int8`..=`int256`) match here; whitespace, leading zeros,
+/// arrays, tuples, and invalid/exotic type strings return `None` so callers fall back to
+/// [`DynSolType::parse`] for 100% parity.
+#[inline]
+fn parse_scalar_sol_type_fast(sol_type: &str) -> Option<DynSolType> {
+    match sol_type.as_bytes() {
+        b"uint256" | b"uint" => Some(DynSolType::Uint(256)),
+        b"address" => Some(DynSolType::Address),
+        b"bool" => Some(DynSolType::Bool),
+        b"bytes32" => Some(DynSolType::FixedBytes(32)),
+        b"bytes" => Some(DynSolType::Bytes),
+        b"string" => Some(DynSolType::String),
+        b"int256" | b"int" => Some(DynSolType::Int(256)),
+        [b'u', b'i', b'n', b't', rest @ ..] => parse_canonical_int_bits(rest).map(DynSolType::Uint),
+        [b'i', b'n', b't', rest @ ..] => parse_canonical_int_bits(rest).map(DynSolType::Int),
+        [b'b', b'y', b't', b'e', b's', rest @ ..] => {
+            parse_canonical_fixed_bytes_len(rest).map(DynSolType::FixedBytes)
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_sol_type_slow(sol_type: &str) -> Option<DynSolType> {
+    DynSolType::parse(sol_type).ok()
+}
+
+#[inline]
+fn parse_sol_type_opt(sol_type: &str) -> Option<DynSolType> {
+    if let Some(parsed) = parse_scalar_sol_type_fast(sol_type) {
+        return Some(parsed);
+    }
+    parse_sol_type_slow(sol_type)
 }
 
 /// Checks compatibility between a symbolic HPM semantic [`IrType`] and a Solidity ABI parameter
 /// type string parsed via `alloy_dyn_abi::DynSolType`.
 #[must_use]
 pub fn ir_type_matches_sol_type(ir_ty: IrType, sol_type: &str) -> bool {
-    DynSolType::parse(sol_type).is_ok_and(|parsed| ir_type_matches_parsed_sol_type(ir_ty, &parsed))
+    parse_sol_type_opt(sol_type)
+        .is_some_and(|parsed| ir_type_matches_parsed_sol_type(ir_ty, &parsed))
 }
 
 const fn parsed_sol_type_to_ir_type(parsed: &DynSolType) -> IrType {
@@ -1759,7 +2206,7 @@ const fn parsed_sol_type_to_ir_type(parsed: &DynSolType) -> IrType {
 /// Maps a Solidity ABI output type string into a semantic [`IrType`].
 #[must_use]
 pub fn sol_type_to_ir_type(sol_type: &str) -> IrType {
-    DynSolType::parse(sol_type).map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
+    parse_sol_type_opt(sol_type).map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
 }
 
 fn read_safe_abi_file(
@@ -1768,6 +2215,7 @@ fn read_safe_abi_file(
     contracts_dir: Option<&Path>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Vec<u8>> {
+    #[cfg(unix)]
     use crate::template::ConfinedReadError;
 
     let Some(base) = contracts_dir else {
@@ -1786,6 +2234,7 @@ fn read_safe_abi_file(
     if let Some(stripped) = rel.strip_prefix("contracts/") {
         match crate::template::read_confined_regular_file_bytes(Some(base), stripped) {
             Ok(bytes) => return Some(bytes),
+            #[cfg(unix)]
             Err(ConfinedReadError::NotFound(_)) => {
                 // Only fall through to try `rel` beneath `base` directly on ENOENT.
             }
@@ -1991,6 +2440,169 @@ fn write_proxy_canonical(w: &mut CanonicalWriter, mode: &ProxyVerificationMode) 
             w.write_u8(8).write_u8(match class {
                 PrecompileClass::B20 => 0,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpm_domain::{AssetId, Chain};
+
+    fn sample_ir_types() -> Vec<IrType> {
+        let asset = AssetId::native(Chain::Base);
+        vec![
+            IrType::Address,
+            IrType::Bool,
+            IrType::Uint256,
+            IrType::Int256,
+            IrType::Bytes32,
+            IrType::Bytes,
+            IrType::SqrtPriceX96,
+            IrType::Tick,
+            IrType::Bps,
+            IrType::Quantity { asset },
+            IrType::Shares { vault: asset },
+            IrType::Debt { asset },
+            IrType::BaseValue { denom: asset },
+            IrType::ReceiptNft {
+                chain: Chain::Base,
+                collection: Address::ZERO,
+            },
+        ]
+    }
+
+    #[test]
+    fn parse_scalar_sol_type_fast_matches_all_canonical_scalars() {
+        let mut canonical_scalars = vec![
+            String::from("address"),
+            String::from("bool"),
+            String::from("string"),
+            String::from("bytes"),
+            String::from("uint"),
+            String::from("int"),
+        ];
+        for bits in (8..=256).step_by(8) {
+            canonical_scalars.push(format!("uint{bits}"));
+            canonical_scalars.push(format!("int{bits}"));
+        }
+        for len in 1..=32 {
+            canonical_scalars.push(format!("bytes{len}"));
+        }
+
+        let ir_types = sample_ir_types();
+
+        for s in &canonical_scalars {
+            let expected = DynSolType::parse(s).expect("canonical scalar parses");
+            assert_eq!(
+                parse_scalar_sol_type_fast(s),
+                Some(expected.clone()),
+                "fast parser mismatch on canonical scalar `{s}`"
+            );
+            assert_eq!(
+                sol_type_to_ir_type(s),
+                parsed_sol_type_to_ir_type(&expected),
+                "sol_type_to_ir_type mismatch on `{s}`"
+            );
+            for &ir_ty in &ir_types {
+                assert_eq!(
+                    ir_type_matches_sol_type(ir_ty, s),
+                    ir_type_matches_parsed_sol_type(ir_ty, &expected),
+                    "ir_type_matches_sol_type mismatch on ({ir_ty:?}, `{s}`)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_scalar_sol_type_fast_fallback_parity_on_non_canonical_and_compound_types() {
+        let ir_types = sample_ir_types();
+        let mut fallback_cases: Vec<String> = vec![
+            String::new(),
+            String::from(" "),
+            String::from(" address"),
+            String::from("address "),
+            String::from("uint256 "),
+            String::from(" uint256"),
+            String::from("uint256\n"),
+            String::from("bool\t"),
+            String::from("Address"),
+            String::from("BOOL"),
+            String::from("UINT256"),
+            String::from("byte"),
+            String::from("bytes0"),
+            String::from("bytes01"),
+            String::from("bytes001"),
+            String::from("bytes33"),
+            String::from("bytes64"),
+            String::from("bytes100"),
+            String::from("uint0"),
+            String::from("uint08"),
+            String::from("uint008"),
+            String::from("uint0256"),
+            String::from("uint+8"),
+            String::from("uint-8"),
+            String::from("uint257"),
+            String::from("uint264"),
+            String::from("uint512"),
+            String::from("int0"),
+            String::from("int08"),
+            String::from("int008"),
+            String::from("int+24"),
+            String::from("int-24"),
+            String::from("int264"),
+            String::from("uint256[]"),
+            String::from("uint256[2]"),
+            String::from("address[]"),
+            String::from("bytes32[4]"),
+            String::from("int56[]"),
+            String::from("tuple"),
+            String::from("tuple[]"),
+            String::from("(uint256,address)"),
+            String::from("(uint24,uint24,uint64,bool,uint24)"),
+            String::from("function"),
+            String::from("fixed128x18"),
+            String::from("ufixed128x18"),
+            String::from("not_a_type"),
+        ];
+        // Include every non-multiple-of-8 integer width in 1..=260.
+        for bits in 1..=260 {
+            if bits % 8 != 0 {
+                fallback_cases.push(format!("uint{bits}"));
+                fallback_cases.push(format!("int{bits}"));
+            }
+        }
+
+        for s in &fallback_cases {
+            assert_eq!(
+                parse_scalar_sol_type_fast(s),
+                None,
+                "non-canonical / non-scalar `{s}` must return None from fast path"
+            );
+            let reference = DynSolType::parse(s).ok();
+            assert_eq!(
+                parse_sol_type_opt(s),
+                reference,
+                "parse_sol_type_opt mismatch on `{s}`"
+            );
+            let ref_ir = reference
+                .as_ref()
+                .map_or(IrType::Bytes, parsed_sol_type_to_ir_type);
+            assert_eq!(
+                sol_type_to_ir_type(s),
+                ref_ir,
+                "sol_type_to_ir_type parity mismatch on `{s}`"
+            );
+            for &ir_ty in &ir_types {
+                let ref_match = reference
+                    .as_ref()
+                    .is_some_and(|p| ir_type_matches_parsed_sol_type(ir_ty, p));
+                assert_eq!(
+                    ir_type_matches_sol_type(ir_ty, s),
+                    ref_match,
+                    "ir_type_matches_sol_type parity mismatch on ({ir_ty:?}, `{s}`)"
+                );
+            }
         }
     }
 }

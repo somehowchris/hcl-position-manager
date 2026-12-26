@@ -1,11 +1,11 @@
 ╭─ HPM FLOW EXECUTION DAG ───────────────────────────────────────────────╮
-│ Plan: 0x60133721…c0d792 │ Strategy: parallel_pre_async (DEFAULT) │ Approval: ⏸ SIMULATION REQUIRED │
+│ Plan: 0x1a90ac00…982a1d │ Strategy: parallel_pre_async (DEFAULT) │ Approval: ⏸ SIMULATION REQUIRED │
 ├─ OPTIMIZATION TELEMETRY (5-PASS COMPILER) ───────────────────────────────────────────┤
 │  ● Pooled RPC reads: 0   │ Coalesced approvals: 0   │ Merged swaps: 0
 │  ● Netted flows: 0       │ Eliminated bridges: 0    │ Est. gas saved: 0 units
 ├─ FLOW GRAPH TOPOLOGY (14 nodes · 11 edges · 1 atomic bundles · 0 async boundaries) ─┤
 │  WAVE 0 — PRE-ASYNC (parallel_pre_async (DEFAULT))
-│  ┌─ ⟦ B0: base · Weiroll · Atomic · exec=0x52f76a12…2f8241 ⟧ ─┐
+│  ┌─ ⟦ B0: base · Weiroll · Atomic · exec=0x74af59e1…2bd7e7 ⟧ ─┐
 │  │  ├─▶ ● [#1] convex_swap: swap.fund_aero_usdt_leg
 │  │  ├─▶ ● [#3] deposit: deposit.deploy_aero_cl_10pct
 │  │  ├─▶ ● [#5] deposit: deposit.deploy_morpho_vault_50pct

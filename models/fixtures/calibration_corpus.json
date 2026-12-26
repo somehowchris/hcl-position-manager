@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Synthetic deterministic calibration summary for HPM SPEC-14 fixture models (zero real wallets, ADR-010 compliant)",
+  "temperature_q16": 65536,
+  "samples_per_class": 128,
+  "empirical_fpr_bps": 0,
+  "empirical_ece_bps": 42,
+  "max_fp32_drift_bps": 0,
+  "models": {
+    "hpm-sentinel-tier-a-v1": "52e06862c79c787e60f1c0e1bedaab09e486dcc5c36382dcd38bca1668f4b817",
+    "hpm-sentinel-tier-b-v1": "d2c268f8f51dfca871244a55be4bccdc587d0e912be6e9c644a926c79f6176b9"
+  }
+}

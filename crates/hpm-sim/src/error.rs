@@ -3,12 +3,21 @@
 use std::fmt;
 
 use alloy_primitives::{Address, B256};
+use evm2::interpreter::InstrStop;
+use evm2::registry::HandlerError;
 use hpm_domain::{Chain, DiagCode, DomainError, ExecutionId};
 use hpm_execution_ir::IrError;
 use hpm_kernel::KernelMathError;
-use revm::context::DBErrorMarker;
 
-/// Concrete error enum returned by all `hpm-sim` local REVM simulation operations (`SPEC-03 §2.1`).
+/// Sentinel fatal error message emitted by `HpmInspector` when execution hits `max_call_frames`.
+pub(crate) const HPM_MAX_CALL_FRAMES_FATAL: &str = "hpm:max_call_frames";
+
+/// Sentinel fatal error message emitted by `OpBasePrecompileProvider` when a Base transaction
+/// touches a Beryl/Cobalt/Denim B20 or native registry precompile and must re-run through the
+/// quarantined `base_b20_fallback` executor.
+pub(crate) const HPM_B20_FALLBACK_FATAL: &str = "hpm:b20_fallback_required";
+
+/// Concrete error enum returned by all `hpm-sim` local simulation operations (`SPEC-03 §2.1`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SimError {
@@ -101,8 +110,6 @@ pub enum SimError {
     Domain(#[from] DomainError),
 }
 
-impl DBErrorMarker for SimError {}
-
 /// Renders [`SimError::ScheduleUnverified`]'s horizon without allocating.
 struct HorizonText(Option<u64>);
 
@@ -137,6 +144,22 @@ impl From<IrError> for SimError {
 }
 
 impl SimError {
+    /// Returns `true` when this error is a fatal state/resource failure that MUST abort execution
+    /// immediately rather than turning into an EVM call revert or soft validation error.
+    ///
+    /// Used by `evm2::evm::DatabaseRef::is_fatal` so missing witnesses, eRPC failures, reorgs, and
+    /// resource exhaustion always fail closed.
+    #[must_use]
+    pub const fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingWitness { .. }
+                | Self::RpcUnavailable { .. }
+                | Self::ReorgDetected { .. }
+                | Self::ResourceBudgetExceeded
+        )
+    }
+
     /// Maps this simulation failure to its canonical HPM [`DiagCode`].
     #[must_use]
     pub const fn diag_code(&self) -> DiagCode {
@@ -154,5 +177,156 @@ impl SimError {
             | Self::Math(_)
             | Self::Domain(_) => DiagCode::E7001,
         }
+    }
+
+    /// Returns `true` if `err` is the internal sentinel signaling that a Base transaction touched
+    /// a Beryl/Cobalt/Denim B20 or native registry precompile and must re-execute via the
+    /// quarantined `base_b20_fallback` engine.
+    #[must_use]
+    pub(crate) fn is_b20_fallback_handler_error(err: &HandlerError) -> bool {
+        matches!(
+            err,
+            HandlerError::Fatal(fatal) if fatal.to_string().contains(HPM_B20_FALLBACK_FATAL)
+        )
+    }
+
+    /// Enforces simulation resource budgets against an `evm2` [`InstrStop`] reason.
+    ///
+    /// Maps [`InstrStop::MemoryLimitOOG`] to [`SimError::ResourceBudgetExceeded`] so hitting the
+    /// configured per-frame `Version::memory_limit` fails loudly instead of silently appearing as
+    /// a normal EVM revert.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ResourceBudgetExceeded`] when `stop == InstrStop::MemoryLimitOOG`.
+    pub(crate) const fn check_instr_stop_budget(stop: InstrStop) -> Result<(), Self> {
+        match stop {
+            InstrStop::MemoryLimitOOG => Err(Self::ResourceBudgetExceeded),
+            _ => Ok(()),
+        }
+    }
+
+    /// Maps an `evm2` [`HandlerError`] into a concrete [`SimError`], recovering the exact typed
+    /// database error from `db_error` (recorded by `SimDbAdapter` without any `dyn`/`downcast`).
+    #[must_use]
+    pub(crate) fn from_evm2_handler_error(err: HandlerError, db_error: Option<Self>) -> Self {
+        match err {
+            HandlerError::Database(db_err) => db_error
+                .unwrap_or_else(|| Self::EvmExecutionError(format!("database error: {db_err}"))),
+            HandlerError::Fatal(fatal) => {
+                let message = fatal.to_string();
+                if message.contains(HPM_MAX_CALL_FRAMES_FATAL) {
+                    Self::ResourceBudgetExceeded
+                } else if let Some(typed) = db_error {
+                    typed
+                } else {
+                    Self::EvmExecutionError(format!("fatal EVM error: {message}"))
+                }
+            }
+            HandlerError::External(external) => {
+                Self::EvmExecutionError(format!("custom handler error: {external}"))
+            }
+            HandlerError::UnsupportedTransactionType(_)
+            | HandlerError::WrongTransactionType { .. }
+            | HandlerError::InvalidNonce { .. }
+            | HandlerError::InvalidChainId { .. }
+            | HandlerError::MissingChainId
+            | HandlerError::IntrinsicGasTooLow { .. }
+            | HandlerError::GasLimitBelowFloor { .. }
+            | HandlerError::InsufficientFunds { .. }
+            | HandlerError::RejectCallerWithCode
+            | HandlerError::NonceOverflow
+            | HandlerError::GasLimitMoreThanBlock { .. }
+            | HandlerError::TxGasLimitGreaterThanCap { .. }
+            | HandlerError::IntrinsicGasGreaterThanCap { .. }
+            | HandlerError::CreateInitCodeSizeLimit { .. }
+            | HandlerError::FeeCapLessThanBaseFee { .. }
+            | HandlerError::EmptyAuthorizationList
+            | HandlerError::BlobFeeCapLessThanBlobBaseFee { .. }
+            | HandlerError::EmptyBlobs
+            | HandlerError::TooManyBlobs { .. }
+            | HandlerError::BlobVersionNotSupported
+            | HandlerError::PriorityFeeGreaterThanMaxFee => Self::InvalidTxEnv(err.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evm2::AnyError;
+
+    const fn assert_error_bounds<E: std::error::Error + Send + Sync + 'static>() {}
+
+    #[test]
+    fn sim_error_satisfies_evm2_database_error_bounds() {
+        assert_error_bounds::<SimError>();
+    }
+
+    #[test]
+    fn is_fatal_classifies_state_and_budget_failures_fail_closed() {
+        assert!(
+            SimError::MissingWitness {
+                key: "account:0x00".to_owned(),
+            }
+            .is_fatal()
+        );
+        assert!(
+            SimError::RpcUnavailable {
+                chain: Chain::EthereumMainnet,
+                block_hash: B256::ZERO,
+                reason: "timeout".to_owned(),
+            }
+            .is_fatal()
+        );
+        assert!(
+            SimError::ReorgDetected {
+                expected: B256::ZERO,
+                observed: B256::repeat_byte(1),
+            }
+            .is_fatal()
+        );
+        assert!(SimError::ResourceBudgetExceeded.is_fatal());
+
+        assert!(!SimError::InvalidTxEnv("bad nonce".to_owned()).is_fatal());
+        assert!(!SimError::EvmExecutionError("halt".to_owned()).is_fatal());
+    }
+
+    #[test]
+    fn instr_stop_memory_limit_maps_to_resource_budget_exceeded() {
+        assert_eq!(
+            SimError::check_instr_stop_budget(InstrStop::MemoryLimitOOG),
+            Err(SimError::ResourceBudgetExceeded)
+        );
+        assert_eq!(SimError::check_instr_stop_budget(InstrStop::Stop), Ok(()));
+        assert_eq!(SimError::check_instr_stop_budget(InstrStop::Revert), Ok(()));
+        assert_eq!(
+            SimError::check_instr_stop_budget(InstrStop::OutOfGas),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn handler_error_maps_max_call_frames_and_recovers_typed_db_error() {
+        let max_frames = HandlerError::Fatal(AnyError::from(HPM_MAX_CALL_FRAMES_FATAL));
+        assert_eq!(
+            SimError::from_evm2_handler_error(max_frames, None),
+            SimError::ResourceBudgetExceeded
+        );
+
+        let b20 = HandlerError::Fatal(AnyError::from(HPM_B20_FALLBACK_FATAL));
+        assert!(SimError::is_b20_fallback_handler_error(&b20));
+
+        let missing = SimError::MissingWitness {
+            key: "storage:0x01:0".to_owned(),
+        };
+        let db_err = evm2::DatabaseError::new(missing.clone(), true);
+        assert_eq!(
+            SimError::from_evm2_handler_error(
+                HandlerError::Database(db_err),
+                Some(missing.clone())
+            ),
+            missing
+        );
     }
 }

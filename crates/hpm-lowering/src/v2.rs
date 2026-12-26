@@ -3,9 +3,8 @@
 //!
 //! [`lower_round`] dispatches on the holder's [`AccountStack`]. A sequential holder (an EOA) gets
 //! one executable per call ([`crate::eoa`]); every bound of every step gets exactly one
-//! inclusion-time mode ([`crate::enforcement`]) or the round is refused. A Safe holder
-//! ([`Layering::SafeHolder`], `E1208`) and swap batches ([`RoundLoweringError::SwapBatchesReserved`],
-//! `E1212`) are refused until their lowering lands.
+//! inclusion-time mode ([`crate::enforcement`]) or the round is refused. Authorized Safe and
+//! delegated EOA accounts can also settle the whole round in one transaction.
 //!
 //! The executable id and the plan approval digest live in [`crate::seal::v2`]; they, the
 //! enforcement assignment and the cancel builder are re-exported here, so the whole v2 surface
@@ -24,7 +23,11 @@ use hpm_execution_ir::model::{
 
 use crate::enforcement::bound_label;
 use crate::eoa::lower_eoa_round;
+
+mod ordered;
+
 use crate::spec::LoweringPolicy;
+pub use ordered::{AtomicRoundContext, RoundSwapContext, RoundUnit};
 
 pub use crate::approval_allowance;
 pub use crate::enforcement::{Unenforceable, assign_balance_check, assign_enforcement};
@@ -33,8 +36,7 @@ pub use crate::seal::v2::{compute_approval_digest, compute_executable_id};
 
 /// Everything one round of lowering reads (design §5.8).
 ///
-/// The design's `guard` field (the deployed post-condition guard of a Safe batch) is added with
-/// the Safe lowering; a sequential holder has no guard.
+/// The order contains the call and swap-batch indices emitted by the binder.
 #[derive(Clone, Copy, Debug)]
 pub struct RoundLoweringRequest<'a> {
     /// The holder's account layers at the plan block.
@@ -49,8 +51,15 @@ pub struct RoundLoweringRequest<'a> {
     /// `ArgPath` decoding. Any call declaring a `BoundSource::Arg` bound without a matching
     /// entry fails closed with `E7100` (`NotInCalldata`).
     pub call_shapes: &'a BTreeMap<u16, AbiShape>,
-    /// Command-batch swaps of the round (refused until the swap-batch encoder lands).
+    /// Packed routed swaps of the round.
     pub swap_batches: &'a [SwapBatchSpec],
+    /// Binder execution order, required when swap batches are present. An empty order for a
+    /// calls-only round uses ascending call indices.
+    pub order: &'a [RoundUnit],
+    /// Code observations, balances and intent coverage for packed swap units.
+    pub swap_context: Option<RoundSwapContext<'a>>,
+    /// Verified Safe or holder-context private executor, when submitting one atomic transaction.
+    pub atomic: Option<AtomicRoundContext<'a>>,
     /// The approval's expiry (`plan block timestamp + validity`, §7.2): every declared deadline
     /// must equal it, and a step without a deadline argument is cancelled at it.
     pub deadline: u64,
@@ -90,33 +99,36 @@ pub enum LoweredRound {
 ///
 /// Returns [`RoundLoweringError`]: `E7100` when a mandatory bound has no inclusion-time
 /// enforcement, `E7101` when a step spends an unenforced credit of an earlier step, `E1208` for
-/// a Safe holder, `E1212` for swap batches, and the input-shape errors listed on the enum.
+/// an unauthorized account layering, and the input-shape errors listed on the enum.
 pub fn lower_round(req: &RoundLoweringRequest<'_>) -> Result<LoweredRound, RoundLoweringError> {
-    if !req.swap_batches.is_empty() {
-        return Err(RoundLoweringError::SwapBatchesReserved);
+    if req.swap_batches.is_empty() && req.order.is_empty() && req.atomic.is_none() {
+        return match req.stack {
+            AccountStack::Eoa(eoa) => lower_eoa_round(req, eoa.address).map(LoweredRound::Eoa),
+            AccountStack::Safe(_) => Err(RoundLoweringError::UnsupportedLayering(
+                Layering::SafeHolder,
+            )),
+        };
     }
-    match req.stack {
-        AccountStack::Eoa(eoa) => lower_eoa_round(req, eoa.address).map(LoweredRound::Eoa),
-        AccountStack::Safe(_) => Err(RoundLoweringError::UnsupportedLayering(
-            Layering::SafeHolder,
-        )),
-    }
+    ordered::lower_ordered(req)
 }
 
 /// An account layering lowering cannot handle (`E1208`).
 #[expect(clippy::exhaustive_enums, reason = "closed layering refusals")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Layering {
-    /// A Safe holder: its batch lowering is not part of this release.
+    /// A Safe holder without authorized atomic execution metadata.
     SafeHolder,
     /// A post-condition guard offered for a sequential holder, which has none (§6.1).
     GuardOnSequentialHolder,
+    /// An executor cannot preserve the observed holder's caller context.
+    UnauthorizedExecutor,
 }
 
 impl fmt::Display for Layering {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::SafeHolder => "Safe holders are not lowered in this release",
+            Self::SafeHolder => "Safe lowering requires verified batch authorization",
+            Self::UnauthorizedExecutor => "the atomic executor is not authorized for the holder",
             Self::GuardOnSequentialHolder => {
                 "a sequential holder has no post-condition guard; its bounds are native or gate-checked"
             }
@@ -171,9 +183,17 @@ pub enum RoundLoweringError {
     /// The account layering is not supported (`E1208`).
     #[error("{0}")]
     UnsupportedLayering(Layering),
-    /// Swap batches are not lowered in this release (`E1212`).
-    #[error("command-batch swaps are not lowered in this release")]
-    SwapBatchesReserved,
+    /// The sequence is not a permutation of the round's bound units.
+    #[error("invalid bound round execution order")]
+    InvalidUnitOrder,
+    /// The batch conflicts with its venue layout, authorization, or settlement constraints.
+    #[error("swap batch {batch}: {reason}")]
+    InvalidSwapBatch {
+        /// Index in the round's packed batches.
+        batch: u16,
+        /// Reason the batch cannot be lowered.
+        reason: &'static str,
+    },
     /// A call is not at its position in the round (`E8103`).
     #[error("the call at position {position} has round index {index}")]
     OutOfOrder {
@@ -230,10 +250,9 @@ impl RoundLoweringError {
             Self::UnenforceableBound { .. } | Self::UnpinnedTarget { .. } => DiagCode::E7100,
             Self::UnenforcedCreditSpent { .. } => DiagCode::E7101,
             Self::UnsupportedLayering(_) => DiagCode::E1208,
-            Self::SwapBatchesReserved => DiagCode::E1212,
-            Self::OutOfOrder { .. } => DiagCode::E8103,
+            Self::InvalidUnitOrder | Self::OutOfOrder { .. } => DiagCode::E8103,
+            Self::InvalidSwapBatch { .. } | Self::ApprovalMismatch { .. } => DiagCode::E3004,
             Self::WrongChain { .. } => DiagCode::E2109,
-            Self::ApprovalMismatch { .. } => DiagCode::E3004,
             Self::NonceOverflow { .. } => DiagCode::E8020,
             Self::PolicyRefused { .. } => DiagCode::E5005,
         }

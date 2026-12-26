@@ -21,6 +21,7 @@
  */
 
 import React from "react";
+import { AlpineHorizonVignette } from "./AlpineHorizonVignette";
 import { Separator } from "@/components/affectui/separator-clean";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
@@ -135,7 +136,7 @@ export function VerdictHeroBand({
           )}
           {headline}
         </h1>
-        <p className={`type-body-lg ${isGlacier ? "text-on-glacier opacity-90" : "text-ink-2"}`}>
+        <p className={`type-body-lg ${isGlacier ? "text-on-glacier" : "text-ink-2"}`}>
           {summary}
         </p>
 
@@ -148,7 +149,7 @@ export function VerdictHeroBand({
           </div>
         )}
       </div>
-      {layout === "panorama" && <div className="viz-verdict-horizon" data-testid="review-horizon" aria-hidden="true" />}
+      {layout === "panorama" && <AlpineHorizonVignette variant="on-glacier" />}
     </section>
   );
 }
@@ -173,14 +174,14 @@ export function HazardSlab({
       role="alert"
       data-slot="hazard-slab"
       data-testid="hazard-slab"
-      className="rounded-2xl border-2 border-garnet-ink bg-garnet-wash overflow-hidden"
+      className="rounded-none border-2 border-garnet-ink bg-garnet-wash overflow-hidden"
     >
       <div className="glacier-hazard-band w-full" aria-hidden="true" />
       <div className="p-6 sm:p-7 space-y-5">
         <div className="flex items-start gap-3.5">
           <StatusGlyph state="critical" size={20} className="mt-1.5" />
           <div className="min-w-0 flex-1 space-y-2">
-            <h1 className="type-verdict text-ink">{title}</h1>
+            <h1 className="text-page-mobile font-sans text-garnet-ink">{title}</h1>
             <p className="type-body-lg text-garnet-ink font-medium">{summary}</p>
             <p className="type-body text-ink">
               <span className="font-medium text-garnet-ink">{counterfactualLabel}: </span>
@@ -332,21 +333,21 @@ export interface StepItem {
   readonly state: StatusGlyphState;
 }
 
-const CURRENT_STATES: readonly StatusGlyphState[] = [
+const CURRENT_STATES = new Set<StatusGlyphState>([
   "live",
   "awaiting-approval",
   "critical",
   "caution",
   "failed",
-];
-const DONE_STATES: readonly StatusGlyphState[] = ["succeeded", "final-sealed"];
+]);
+const DONE_STATES = new Set<StatusGlyphState>(["succeeded", "final-sealed"]);
 
 /**
  * Lifecycle strip. Every step carries a real <StatusGlyph> shape + visible label + sr-only state
  * text (never colour-only dots). Exactly ONE step is `aria-current="step"`: the first step that is
  * live, awaiting confirmation, blocked or locked. `ghosted` renders the dormant onboarding strip.
  */
-export function StepStrip({
+export const StepStrip = React.memo(function StepStrip({
   steps,
   ariaLabel = "Execution lifecycle",
   ghosted = false,
@@ -356,13 +357,13 @@ export function StepStrip({
   readonly ghosted?: boolean;
 }) {
   const { t } = usePreferences();
-  const currentIdx = ghosted ? -1 : steps.findIndex((s) => CURRENT_STATES.includes(s.state));
+  const currentIdx = ghosted ? -1 : steps.findIndex((s) => CURRENT_STATES.has(s.state));
   const mobileIdx = currentIdx >= 0 ? currentIdx : ghosted ? 0 : steps.length - 1;
   const mobileStep = steps[mobileIdx];
 
   const stateText = (state: StatusGlyphState, isCurrent: boolean): string => {
     if (ghosted) return t("step.state.pending");
-    if (DONE_STATES.includes(state)) return t("step.state.done");
+    if (DONE_STATES.has(state)) return t("step.state.done");
     if (state === "critical") return t("step.state.blocked");
     if (state === "failed") return t("step.state.locked");
     if (state === "caution") return t("step.state.attention");
@@ -400,7 +401,7 @@ export function StepStrip({
       <ol className="hidden sm:flex flex-wrap items-center gap-x-2 gap-y-1.5 py-1">
         {steps.map((step, idx) => {
           const isCurrent = idx === currentIdx;
-          const isDone = !ghosted && DONE_STATES.includes(step.state);
+          const isDone = !ghosted && DONE_STATES.has(step.state);
           return (
             <li
               key={step.id}
@@ -434,7 +435,7 @@ export function StepStrip({
       </ol>
     </nav>
   );
-}
+});
 
 export interface FigureStripItem {
   readonly id: string;
@@ -482,7 +483,7 @@ export function FigureStrip({
             className={`min-w-0 py-4 pe-4 lg:pe-6 ${divider}`}
           >
             <dt className="type-caption text-ink-2">{item.label}</dt>
-            <dd className="mt-1 type-figure text-ink truncate" data-ui-number="true">
+            <dd className="mt-1 type-figure text-ink wrap-anywhere" data-ui-number="true">
               {item.value}
             </dd>
             {item.detail && (
@@ -516,12 +517,53 @@ const WATERFALL_TONES: Record<NonNullable<WaterfallStep["tone"]>, string> = {
   residual: "firn-fill-gap border-ink-3",
 };
 
+export interface WaterfallGeometry {
+  readonly totals: Float64Array;
+  readonly isDeductionCascade: boolean;
+  readonly normLo: number;
+  readonly range: number;
+  readonly zeroPct: number;
+}
+
+/**
+ * Single-pass `Float64Array` axis computation for `<HairlineWaterfall>` — zero intermediate span
+ * objects and zero `Math.min(...points)` / `Math.max(...points)` argument spreads (safe past 150k steps).
+ */
+export function computeWaterfallGeometry(
+  steps: readonly { readonly delta: number }[],
+): WaterfallGeometry {
+  const n = steps.length;
+  const totals = new Float64Array(n + 1);
+  let running = 0;
+  let lo = 0;
+  let hi = 0;
+  for (let i = 0; i < n; i += 1) {
+    running += steps[i]!.delta;
+    totals[i + 1] = running;
+    if (Number.isNaN(running)) {
+      lo = Number.NaN;
+      hi = Number.NaN;
+    } else {
+      if (running < lo) lo = running;
+      if (running > hi) hi = running;
+    }
+  }
+  // Deduction-only bridges (e.g. Review Proceeds Bridge where all running totals <= 0) flow
+  // naturally left-to-right from an explicit 0 baseline instead of floating right-to-left.
+  const isDeductionCascade = hi <= 0 && lo < 0;
+  const normLo = isDeductionCascade ? -hi : lo;
+  const normHi = isDeductionCascade ? -lo : hi;
+  const range = normHi - normLo > 0 ? normHi - normLo : 1;
+  const zeroPct = ((0 - normLo) / range) * 100;
+  return { totals, isDeductionCascade, normLo, range, zeroPct };
+}
+
 /**
  * Signed floating waterfall on hairline rows. The running total starts at 0; every bar spans
  * [running, running + delta] on ONE shared axis covering min..max of the running totals, so
  * magnitudes are exactly proportional and the cascade reads left-to-right.
  */
-export function HairlineWaterfall({
+export const HairlineWaterfall = React.memo(function HairlineWaterfall({
   openLabel,
   openValue,
   steps,
@@ -540,25 +582,8 @@ export function HairlineWaterfall({
   readonly ariaLabel?: string;
   readonly testId?: string;
 }) {
-  let running = 0;
-  const spans = steps.map((step) => {
-    const from = running;
-    running += step.delta;
-    return { from, to: running };
-  });
-  const points = [0, ...spans.map((s) => s.to)];
-  const lo = Math.min(...points);
-  const hi = Math.max(...points);
-  // Deduction-only bridges (e.g. Review Proceeds Bridge where all running totals <= 0) flow
-  // naturally left-to-right from an explicit 0 baseline instead of floating right-to-left.
-  const isDeductionCascade = hi <= 0 && lo < 0;
-  const norm = (v: number) => (isDeductionCascade ? -v : v);
-  const normPoints = points.map(norm);
-  const normLo = Math.min(...normPoints);
-  const normHi = Math.max(...normPoints);
-  const range = normHi - normLo > 0 ? normHi - normLo : 1;
-  const pct = (v: number) => ((norm(v) - normLo) / range) * 100;
-  const zeroPct = pct(0);
+  const { totals, isDeductionCascade, normLo, range, zeroPct } = computeWaterfallGeometry(steps);
+  const pct = (v: number) => (((isDeductionCascade ? -v : v) - normLo) / range) * 100;
 
   return (
     <div className="viz-waterfall" data-slot="hairline-waterfall" data-testid={testId} aria-label={ariaLabel} role={ariaLabel ? "group" : undefined}>
@@ -568,9 +593,10 @@ export function HairlineWaterfall({
       </div>
       <ul className="divide-y divide-rule">
         {steps.map((step, idx) => {
-          const span = spans[idx] ?? { from: 0, to: 0 };
-          const pFrom = pct(span.from);
-          const pTo = pct(span.to);
+          const from = totals[idx] ?? 0;
+          const to = totals[idx + 1] ?? 0;
+          const pFrom = pct(from);
+          const pTo = pct(to);
           const start = Math.min(pFrom, pTo);
           const width = Math.abs(pTo - pFrom);
           const tone = step.tone ?? (step.delta < 0 ? "cost" : "gain");
@@ -613,7 +639,7 @@ export function HairlineWaterfall({
       </div>
     </div>
   );
-}
+});
 
 export interface QuietToggleOption<T extends string> {
   readonly value: T;

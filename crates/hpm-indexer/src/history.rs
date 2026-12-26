@@ -1859,30 +1859,7 @@ fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize
     for (tx_key, mut candidates) in by_tx {
         // 1. Exact 1:1 matching against decoded protocol lifecycle legs (most specific first).
         if let Some(proto_legs) = footprint.protocol_legs.get(&tx_key) {
-            let mut leg_used = vec![false; proto_legs.len()];
-            for target_rank in [2u8, 1u8] {
-                for (leg_idx, &leg) in proto_legs.iter().enumerate() {
-                    if leg.specificity_rank() != target_rank
-                        || leg_used.get(leg_idx).copied().unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    if let Some(cand) = candidates.iter_mut().find(|c| {
-                        !c.suppressed
-                            && leg.matches_erc20_transfer(
-                                c.direction,
-                                c.token,
-                                c.counterparty,
-                                c.amount,
-                            )
-                    }) {
-                        cand.suppressed = true;
-                        if let Some(slot) = leg_used.get_mut(leg_idx) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
+            match_protocol_legs_in_tx(proto_legs, &mut candidates);
         }
 
         // 2. Exact 1:1 matching of opposing-token transfer pairs corroborated by an actual decoded
@@ -1903,52 +1880,397 @@ fn select_external_cashflow_indices(footprint: &WalletLogFootprint) -> Vec<usize
     kept
 }
 
+const CASHFLOW_INDEX_MIN_CANDIDATES: usize = 9;
+const CASHFLOW_PROTO_INDEX_MIN_LEGS: usize = 3;
+const CASHFLOW_SWAP_INDEX_MIN_SWAPS: usize = 2;
+const NO_NEXT_CANDIDATE: usize = usize::MAX;
+
+type SwapLegKey = (Address, Address, U256);
+
+#[derive(Clone, Copy, Debug)]
+struct SwapLegQuery {
+    token: Address,
+    primary_cp: Address,
+    alt_cp: Option<Address>,
+    amount: U256,
+}
+
+fn push_intrusive_bucket<K: Eq + std::hash::Hash>(
+    buckets: &mut hashbrown::HashMap<K, (usize, usize)>,
+    next_in_bucket: &mut [usize],
+    key: K,
+    idx: usize,
+) {
+    match buckets.entry(key) {
+        hashbrown::hash_map::Entry::Vacant(slot) => {
+            slot.insert((idx, idx));
+        }
+        hashbrown::hash_map::Entry::Occupied(mut slot) => {
+            let (_, tail) = slot.get_mut();
+            if let Some(link) = next_in_bucket.get_mut(*tail) {
+                *link = idx;
+            }
+            *tail = idx;
+        }
+    }
+}
+
+fn unlink_intrusive_node(
+    head: &mut usize,
+    next_in_bucket: &mut [usize],
+    prev: Option<usize>,
+    next: usize,
+) {
+    if let Some(prev_idx) = prev {
+        if let Some(slot) = next_in_bucket.get_mut(prev_idx) {
+            *slot = next;
+        }
+    } else {
+        *head = next;
+    }
+}
+
+fn match_protocol_legs_linear(
+    proto_legs: &[crate::discovery::ProtocolLifecycleLeg],
+    candidates: &mut [Erc20LegCandidate],
+) {
+    for target_rank in [2u8, 1u8] {
+        for &leg in proto_legs {
+            if leg.specificity_rank() != target_rank {
+                continue;
+            }
+            if let Some(cand) = candidates.iter_mut().find(|c| {
+                !c.suppressed
+                    && leg.matches_erc20_transfer(c.direction, c.token, c.counterparty, c.amount)
+            }) {
+                cand.suppressed = true;
+            }
+        }
+    }
+}
+
+fn match_protocol_legs_in_tx(
+    proto_legs: &[crate::discovery::ProtocolLifecycleLeg],
+    candidates: &mut [Erc20LegCandidate],
+) {
+    if proto_legs.is_empty() || candidates.is_empty() {
+        return;
+    }
+    if candidates.len() < CASHFLOW_INDEX_MIN_CANDIDATES
+        || proto_legs.len() < CASHFLOW_PROTO_INDEX_MIN_LEGS
+    {
+        match_protocol_legs_linear(proto_legs, candidates);
+        return;
+    }
+
+    let mut active_legs = 0usize;
+    let mut all_active_fix_token = true;
+    for &leg in proto_legs {
+        if leg.specificity_rank() >= 1 && !leg.amount.is_zero() {
+            active_legs += 1;
+            if leg.token.is_none() {
+                all_active_fix_token = false;
+            }
+        }
+    }
+    if active_legs == 0 {
+        return;
+    }
+    if active_legs < CASHFLOW_PROTO_INDEX_MIN_LEGS {
+        match_protocol_legs_linear(proto_legs, candidates);
+        return;
+    }
+
+    if all_active_fix_token {
+        match_protocol_legs_indexed(
+            proto_legs,
+            candidates,
+            |c| (c.direction, c.token, c.amount),
+            |leg| leg.token.map(|tok| (leg.direction, tok, leg.amount)),
+        );
+    } else {
+        match_protocol_legs_indexed(
+            proto_legs,
+            candidates,
+            |c| (c.direction, c.amount),
+            |leg| Some((leg.direction, leg.amount)),
+        );
+    }
+}
+
+#[inline(never)]
+fn match_protocol_legs_indexed<K, FC, FL>(
+    proto_legs: &[crate::discovery::ProtocolLifecycleLeg],
+    candidates: &mut [Erc20LegCandidate],
+    cand_key: FC,
+    leg_key: FL,
+) where
+    K: Eq + std::hash::Hash,
+    FC: Fn(Erc20LegCandidate) -> K,
+    FL: Fn(crate::discovery::ProtocolLifecycleLeg) -> Option<K>,
+{
+    let mut next_in_bucket = vec![NO_NEXT_CANDIDATE; candidates.len()];
+    let mut buckets: hashbrown::HashMap<K, (usize, usize)> =
+        hashbrown::HashMap::with_capacity(candidates.len());
+    for (idx, &cand) in candidates.iter().enumerate() {
+        if !cand.suppressed {
+            push_intrusive_bucket(&mut buckets, &mut next_in_bucket, cand_key(cand), idx);
+        }
+    }
+
+    for target_rank in [2u8, 1u8] {
+        for &leg in proto_legs {
+            if leg.specificity_rank() != target_rank || leg.amount.is_zero() {
+                continue;
+            }
+            let Some(key) = leg_key(leg) else {
+                continue;
+            };
+            let Some((head, _)) = buckets.get_mut(&key) else {
+                continue;
+            };
+            let mut prev: Option<usize> = None;
+            let mut cur = *head;
+            while cur != NO_NEXT_CANDIDATE {
+                let next = next_in_bucket
+                    .get(cur)
+                    .copied()
+                    .unwrap_or(NO_NEXT_CANDIDATE);
+                if let Some(cand) = candidates.get_mut(cur) {
+                    if cand.suppressed {
+                        unlink_intrusive_node(head, &mut next_in_bucket, prev, next);
+                        cur = next;
+                        continue;
+                    }
+                    if leg.matches_erc20_transfer(
+                        cand.direction,
+                        cand.token,
+                        cand.counterparty,
+                        cand.amount,
+                    ) {
+                        cand.suppressed = true;
+                        unlink_intrusive_node(head, &mut next_in_bucket, prev, next);
+                        break;
+                    }
+                }
+                prev = Some(cur);
+                cur = next;
+            }
+        }
+    }
+}
+
+fn swap_has_valid_bounds(swap: crate::discovery::DexSwapEvidence) -> bool {
+    swap.token_in != Address::ZERO
+        && swap.token_out != Address::ZERO
+        && swap.token_in != swap.token_out
+        && !swap.amount_in.is_zero()
+        && !swap.amount_out.is_zero()
+}
+
+fn swap_matches_outflow(swap: crate::discovery::DexSwapEvidence, cand: Erc20LegCandidate) -> bool {
+    if cand.suppressed
+        || cand.direction != InteractionDirection::Outflow
+        || cand.token != swap.token_in
+        || cand.amount != swap.amount_in
+    {
+        return false;
+    }
+    cand.counterparty
+        .filter(|&addr| addr != Address::ZERO)
+        .is_some_and(|addr| addr == swap.out_cp_primary || swap.out_cp_alt == Some(addr))
+}
+
+fn peek_unsuppressed_swap_leg(
+    buckets: &mut hashbrown::HashMap<SwapLegKey, (usize, usize)>,
+    next_in_bucket: &[usize],
+    candidates: &[Erc20LegCandidate],
+    key: SwapLegKey,
+) -> Option<usize> {
+    if key.1 == Address::ZERO {
+        return None;
+    }
+    let (head, _) = buckets.get_mut(&key)?;
+    let mut cur = *head;
+    while cur != NO_NEXT_CANDIDATE {
+        if candidates.get(cur).is_some_and(|cand| !cand.suppressed) {
+            *head = cur;
+            return Some(cur);
+        }
+        cur = next_in_bucket
+            .get(cur)
+            .copied()
+            .unwrap_or(NO_NEXT_CANDIDATE);
+    }
+    *head = NO_NEXT_CANDIDATE;
+    None
+}
+
+fn peek_best_swap_leg(
+    buckets: &mut hashbrown::HashMap<SwapLegKey, (usize, usize)>,
+    next_in_bucket: &[usize],
+    candidates: &[Erc20LegCandidate],
+    query: SwapLegQuery,
+) -> Option<usize> {
+    let primary_idx = peek_unsuppressed_swap_leg(
+        buckets,
+        next_in_bucket,
+        candidates,
+        (query.token, query.primary_cp, query.amount),
+    );
+    let alt_idx = query
+        .alt_cp
+        .filter(|&alt| alt != Address::ZERO && alt != query.primary_cp)
+        .and_then(|alt| {
+            peek_unsuppressed_swap_leg(
+                buckets,
+                next_in_bucket,
+                candidates,
+                (query.token, alt, query.amount),
+            )
+        });
+    match (primary_idx, alt_idx) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+#[inline(never)]
+fn match_corroborated_dex_swaps_indexed(
+    swaps: &[crate::discovery::DexSwapEvidence],
+    candidates: &mut [Erc20LegCandidate],
+) {
+    let mut outflow_count = 0usize;
+    let mut inflow_count = 0usize;
+    for &cand in candidates.iter() {
+        if cand.suppressed || cand.counterparty.is_none_or(|addr| addr == Address::ZERO) {
+            continue;
+        }
+        match cand.direction {
+            InteractionDirection::Outflow => outflow_count += 1,
+            InteractionDirection::Inflow => inflow_count += 1,
+            InteractionDirection::Neutral => {}
+        }
+    }
+    if outflow_count == 0 || inflow_count == 0 {
+        return;
+    }
+
+    let mut next_in_bucket = vec![NO_NEXT_CANDIDATE; candidates.len()];
+    let mut outflows: hashbrown::HashMap<SwapLegKey, (usize, usize)> =
+        hashbrown::HashMap::with_capacity(outflow_count);
+    let mut inflows: hashbrown::HashMap<SwapLegKey, (usize, usize)> =
+        hashbrown::HashMap::with_capacity(inflow_count);
+
+    for (idx, &cand) in candidates.iter().enumerate() {
+        if cand.suppressed {
+            continue;
+        }
+        let Some(cp) = cand.counterparty.filter(|&addr| addr != Address::ZERO) else {
+            continue;
+        };
+        let key = (cand.token, cp, cand.amount);
+        match cand.direction {
+            InteractionDirection::Outflow => {
+                push_intrusive_bucket(&mut outflows, &mut next_in_bucket, key, idx);
+            }
+            InteractionDirection::Inflow => {
+                push_intrusive_bucket(&mut inflows, &mut next_in_bucket, key, idx);
+            }
+            InteractionDirection::Neutral => {}
+        }
+    }
+
+    for &swap in swaps {
+        if !swap_has_valid_bounds(swap) {
+            continue;
+        }
+        let Some(out_i) = peek_best_swap_leg(
+            &mut outflows,
+            &next_in_bucket,
+            candidates,
+            SwapLegQuery {
+                token: swap.token_in,
+                primary_cp: swap.out_cp_primary,
+                alt_cp: swap.out_cp_alt,
+                amount: swap.amount_in,
+            },
+        ) else {
+            continue;
+        };
+        let Some(in_i) = peek_best_swap_leg(
+            &mut inflows,
+            &next_in_bucket,
+            candidates,
+            SwapLegQuery {
+                token: swap.token_out,
+                primary_cp: swap.in_cp_primary,
+                alt_cp: swap.in_cp_alt,
+                amount: swap.amount_out,
+            },
+        ) else {
+            continue;
+        };
+        if out_i == in_i {
+            continue;
+        }
+        if let Some(slot) = candidates.get_mut(out_i) {
+            slot.suppressed = true;
+        }
+        if let Some(slot) = candidates.get_mut(in_i) {
+            slot.suppressed = true;
+        }
+    }
+}
+
 fn match_corroborated_dex_swaps(
     swaps: &[crate::discovery::DexSwapEvidence],
     candidates: &mut [Erc20LegCandidate],
 ) {
-    let len = candidates.len();
-    let mut swap_used = vec![false; swaps.len()];
-    for (swap_idx, &swap) in swaps.iter().enumerate() {
-        if swap_used.get(swap_idx).copied().unwrap_or(true) {
+    if swaps.is_empty() || candidates.len() < 2 {
+        return;
+    }
+    if candidates.len() >= CASHFLOW_INDEX_MIN_CANDIDATES
+        && swaps.len() >= CASHFLOW_SWAP_INDEX_MIN_SWAPS
+    {
+        match_corroborated_dex_swaps_indexed(swaps, candidates);
+        return;
+    }
+    for &swap in swaps {
+        if !swap_has_valid_bounds(swap) {
             continue;
         }
-        let mut matched_pair: Option<(usize, usize)> = None;
-        for out_i in 0..len {
-            let Some(out_c) = candidates.get(out_i).copied() else {
-                continue;
-            };
-            if out_c.suppressed || out_c.direction != InteractionDirection::Outflow {
-                continue;
-            }
-            if let Some(in_i) = (0..len).find(|&in_i| {
-                candidates.get(in_i).is_some_and(|in_c| {
-                    !in_c.suppressed
-                        && in_c.direction == InteractionDirection::Inflow
-                        && swap.corroborates_pair(
-                            out_c.token,
-                            out_c.counterparty,
-                            out_c.amount,
-                            in_c.token,
-                            in_c.counterparty,
-                            in_c.amount,
-                        )
-                })
-            }) {
-                matched_pair = Some((out_i, in_i));
-                break;
-            }
+        let Some(out_i) = candidates
+            .iter()
+            .position(|&cand| swap_matches_outflow(swap, cand))
+        else {
+            continue;
+        };
+        let Some(out_c) = candidates.get(out_i).copied() else {
+            continue;
+        };
+        let Some(in_i) = candidates.iter().enumerate().find_map(|(in_i, &in_c)| {
+            (in_i != out_i
+                && !in_c.suppressed
+                && in_c.direction == InteractionDirection::Inflow
+                && swap.corroborates_pair(
+                    out_c.token,
+                    out_c.counterparty,
+                    out_c.amount,
+                    in_c.token,
+                    in_c.counterparty,
+                    in_c.amount,
+                ))
+            .then_some(in_i)
+        }) else {
+            continue;
+        };
+        if let Some(slot) = candidates.get_mut(out_i) {
+            slot.suppressed = true;
         }
-        if let Some((out_i, in_i)) = matched_pair {
-            if let Some(slot) = candidates.get_mut(out_i) {
-                slot.suppressed = true;
-            }
-            if let Some(slot) = candidates.get_mut(in_i) {
-                slot.suppressed = true;
-            }
-            if let Some(slot) = swap_used.get_mut(swap_idx) {
-                *slot = true;
-            }
+        if let Some(slot) = candidates.get_mut(in_i) {
+            slot.suppressed = true;
         }
     }
 }
@@ -2799,7 +3121,569 @@ pub fn classify_archive_error(err: &RpcError) -> UnavailableReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::{ClmmPositionObservation, LendingAccountObservation};
+    use crate::discovery::{
+        ClmmPositionObservation, DexSwapEvidence, LendingAccountObservation, ProtocolLifecycleLeg,
+        TransferCounterpartyMeta,
+    };
+
+    fn test_addr(tag: u64) -> Address {
+        let mut bytes = [0u8; 20];
+        let b = tag.to_be_bytes();
+        if let Some(tail) = bytes.get_mut(12..20) {
+            tail.copy_from_slice(&b);
+        }
+        Address::from(bytes)
+    }
+
+    fn push_test_erc20_transfer(
+        fp: &mut WalletLogFootprint,
+        loc: (u64, u64, u64),
+        direction: InteractionDirection,
+        token: Address,
+        counterparty: Option<Address>,
+        amount: U256,
+    ) {
+        let (block, tx_idx, log_idx) = loc;
+        let mut tx_bytes = [0u8; 32];
+        if let Some(blk_slice) = tx_bytes.get_mut(16..24) {
+            blk_slice.copy_from_slice(&block.to_be_bytes());
+        }
+        if let Some(tx_slice) = tx_bytes.get_mut(24..32) {
+            tx_slice.copy_from_slice(&tx_idx.to_be_bytes());
+        }
+        fp.interactions.push(DiscoveredInteraction {
+            block_number: block,
+            tx_hash: B256::from(tx_bytes),
+            tx_index: tx_idx,
+            log_index: log_idx,
+            emitter: token,
+            protocol: ProtocolId::UniswapV3,
+            event_name: "ERC20.Transfer",
+            direction,
+            asset: token,
+            amount,
+            token_id: None,
+        });
+        let meta = match direction {
+            InteractionDirection::Outflow => TransferCounterpartyMeta {
+                from: None,
+                to: counterparty,
+            },
+            InteractionDirection::Inflow => TransferCounterpartyMeta {
+                from: counterparty,
+                to: None,
+            },
+            InteractionDirection::Neutral => TransferCounterpartyMeta {
+                from: None,
+                to: None,
+            },
+        };
+        fp.erc20_transfer_meta.insert(loc, meta);
+    }
+
+    fn reference_naive_select_external_cashflow_indices(
+        footprint: &WalletLogFootprint,
+    ) -> Vec<usize> {
+        let mut by_tx: BTreeMap<TxLogKey, Vec<Erc20LegCandidate>> = BTreeMap::new();
+        for (idx, inter) in footprint.interactions.iter().enumerate() {
+            if inter.event_name != "ERC20.Transfer"
+                || inter.amount.is_zero()
+                || inter.direction == InteractionDirection::Neutral
+            {
+                continue;
+            }
+            let counterparty = transfer_counterparty(footprint, inter);
+            by_tx
+                .entry(interaction_tx_key(inter))
+                .or_default()
+                .push(Erc20LegCandidate {
+                    interaction_idx: idx,
+                    direction: inter.direction,
+                    token: inter.asset,
+                    counterparty,
+                    amount: inter.amount,
+                    suppressed: false,
+                });
+        }
+
+        let mut kept = Vec::new();
+        for (tx_key, mut candidates) in by_tx {
+            if let Some(proto_legs) = footprint.protocol_legs.get(&tx_key) {
+                for target_rank in [2u8, 1u8] {
+                    for &leg in proto_legs {
+                        if leg.specificity_rank() != target_rank {
+                            continue;
+                        }
+                        if let Some(cand) = candidates.iter_mut().find(|c| {
+                            !c.suppressed
+                                && leg.matches_erc20_transfer(
+                                    c.direction,
+                                    c.token,
+                                    c.counterparty,
+                                    c.amount,
+                                )
+                        }) {
+                            cand.suppressed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(swaps) = footprint.dex_swaps.get(&tx_key) {
+                let len = candidates.len();
+                for &swap in swaps {
+                    let mut matched_pair: Option<(usize, usize)> = None;
+                    for out_i in 0..len {
+                        let Some(out_c) = candidates.get(out_i).copied() else {
+                            continue;
+                        };
+                        if out_c.suppressed || out_c.direction != InteractionDirection::Outflow {
+                            continue;
+                        }
+                        if let Some(in_i) = (0..len).find(|&in_i| {
+                            candidates.get(in_i).is_some_and(|in_c| {
+                                !in_c.suppressed
+                                    && in_c.direction == InteractionDirection::Inflow
+                                    && swap.corroborates_pair(
+                                        out_c.token,
+                                        out_c.counterparty,
+                                        out_c.amount,
+                                        in_c.token,
+                                        in_c.counterparty,
+                                        in_c.amount,
+                                    )
+                            })
+                        }) {
+                            matched_pair = Some((out_i, in_i));
+                            break;
+                        }
+                    }
+                    if let Some((out_i, in_i)) = matched_pair {
+                        if let Some(slot) = candidates.get_mut(out_i) {
+                            slot.suppressed = true;
+                        }
+                        if let Some(slot) = candidates.get_mut(in_i) {
+                            slot.suppressed = true;
+                        }
+                    }
+                }
+            }
+            for cand in candidates {
+                if !cand.suppressed {
+                    kept.push(cand.interaction_idx);
+                }
+            }
+        }
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn cashflow_matching_matches_naive_on_normal_multi_tx_workload() {
+        let mut normal = WalletLogFootprint::default();
+        for tx in 0..16u64 {
+            let block = 10_000 + tx;
+            let tok_a = test_addr(10 + (tx % 4));
+            let tok_b = test_addr(20 + (tx % 4));
+            let pool = test_addr(100 + tx);
+            let vault = test_addr(200 + tx);
+            push_test_erc20_transfer(
+                &mut normal,
+                (block, 0, 0),
+                InteractionDirection::Outflow,
+                tok_a,
+                Some(pool),
+                U256::from(1_000 + tx),
+            );
+            push_test_erc20_transfer(
+                &mut normal,
+                (block, 0, 1),
+                InteractionDirection::Inflow,
+                tok_b,
+                Some(pool),
+                U256::from(2_000 + tx),
+            );
+            push_test_erc20_transfer(
+                &mut normal,
+                (block, 0, 2),
+                InteractionDirection::Outflow,
+                tok_a,
+                Some(vault),
+                U256::from(3_000 + tx),
+            );
+            push_test_erc20_transfer(
+                &mut normal,
+                (block, 0, 3),
+                InteractionDirection::Inflow,
+                tok_b,
+                Some(test_addr(300 + tx)),
+                U256::from(4_000 + tx),
+            );
+            let key = interaction_tx_key(normal.interactions.last().unwrap());
+            normal
+                .dex_swaps
+                .entry(key)
+                .or_default()
+                .push(DexSwapEvidence {
+                    emitter: pool,
+                    out_cp_primary: pool,
+                    out_cp_alt: None,
+                    in_cp_primary: pool,
+                    in_cp_alt: None,
+                    token_in: tok_a,
+                    token_out: tok_b,
+                    amount_in: U256::from(1_000 + tx),
+                    amount_out: U256::from(2_000 + tx),
+                });
+            normal
+                .protocol_legs
+                .entry(key)
+                .or_default()
+                .push(ProtocolLifecycleLeg {
+                    direction: InteractionDirection::Outflow,
+                    token: Some(tok_a),
+                    counterparty: Some(vault),
+                    alt_counterparty: None,
+                    amount: U256::from(3_000 + tx),
+                });
+        }
+        assert_eq!(
+            select_external_cashflow_indices(&normal),
+            reference_naive_select_external_cashflow_indices(&normal)
+        );
+    }
+
+    #[test]
+    fn cashflow_matching_matches_naive_on_batch_mev_tx() {
+        let mut batch = WalletLogFootprint::default();
+        let router = test_addr(9_999);
+        let mut log_idx = 0u64;
+        let mut swaps = Vec::new();
+        let mut proto_legs = Vec::new();
+        for i in 0..20u64 {
+            let pool = test_addr(2_000 + i);
+            swaps.push(DexSwapEvidence {
+                emitter: pool,
+                out_cp_primary: pool,
+                out_cp_alt: Some(router),
+                in_cp_primary: pool,
+                in_cp_alt: None,
+                token_in: test_addr(10 + (i % 5)),
+                token_out: test_addr(30 + (i % 5)),
+                amount_in: U256::from(99_000 + i),
+                amount_out: U256::from(88_000 + i),
+            });
+        }
+        for i in 0..60u64 {
+            let (tok_a, tok_b) = (test_addr(10 + (i % 5)), test_addr(30 + (i % 5)));
+            let pool = test_addr(1_000 + (i % 8));
+            let (amt_in, amt_out) = (U256::from(10_000 + (i % 10)), U256::from(20_000 + (i % 10)));
+            let out_cp = if i % 3 == 0 { router } else { pool };
+            let in_cp = if i % 4 == 0 { router } else { pool };
+            push_test_erc20_transfer(
+                &mut batch,
+                (20_000, 0, log_idx),
+                InteractionDirection::Outflow,
+                tok_a,
+                Some(out_cp),
+                amt_in,
+            );
+            push_test_erc20_transfer(
+                &mut batch,
+                (20_000, 0, log_idx + 1),
+                InteractionDirection::Inflow,
+                tok_b,
+                Some(in_cp),
+                amt_out,
+            );
+            log_idx += 2;
+            swaps.push(DexSwapEvidence {
+                emitter: pool,
+                out_cp_primary: pool,
+                out_cp_alt: Some(router),
+                in_cp_primary: pool,
+                in_cp_alt: Some(router),
+                token_in: tok_a,
+                token_out: tok_b,
+                amount_in: amt_in,
+                amount_out: amt_out,
+            });
+        }
+        for i in 0..20u64 {
+            let (tok, vault) = (test_addr(50 + (i % 4)), test_addr(3_000 + (i % 5)));
+            let amt = U256::from(50_000 + (i % 4));
+            push_test_erc20_transfer(
+                &mut batch,
+                (20_000, 0, log_idx),
+                InteractionDirection::Outflow,
+                tok,
+                Some(vault),
+                amt,
+            );
+            push_test_erc20_transfer(
+                &mut batch,
+                (20_000, 0, log_idx + 1),
+                InteractionDirection::Inflow,
+                tok,
+                Some(test_addr(4_000 + i)),
+                amt,
+            );
+            log_idx += 2;
+            proto_legs.push(ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: (i % 4 != 0).then_some(tok),
+                counterparty: Some(vault),
+                alt_counterparty: Some(router),
+                amount: amt,
+            });
+        }
+        let key = interaction_tx_key(batch.interactions.first().unwrap());
+        batch.dex_swaps.insert(key, swaps);
+        batch.protocol_legs.insert(key, proto_legs);
+        assert_eq!(
+            select_external_cashflow_indices(&batch),
+            reference_naive_select_external_cashflow_indices(&batch)
+        );
+    }
+
+    fn build_edge_case_protocol_legs(
+        tok_c: Address,
+        vault: Address,
+        amt: U256,
+    ) -> Vec<ProtocolLifecycleLeg> {
+        vec![
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: None,
+                counterparty: None,
+                alt_counterparty: None,
+                amount: amt,
+            },
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: Some(tok_c),
+                counterparty: None,
+                alt_counterparty: None,
+                amount: amt,
+            },
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: Some(tok_c),
+                counterparty: Some(vault),
+                alt_counterparty: None,
+                amount: amt,
+            },
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Outflow,
+                token: None,
+                counterparty: Some(vault),
+                alt_counterparty: None,
+                amount: amt,
+            },
+            ProtocolLifecycleLeg {
+                direction: InteractionDirection::Inflow,
+                token: Some(tok_c),
+                counterparty: Some(Address::ZERO),
+                alt_counterparty: None,
+                amount: amt,
+            },
+        ]
+    }
+
+    fn build_edge_case_swaps(
+        tok_a: Address,
+        tok_b: Address,
+        pool: Address,
+        router: Address,
+        amt: U256,
+    ) -> Vec<DexSwapEvidence> {
+        vec![
+            DexSwapEvidence {
+                emitter: pool,
+                out_cp_primary: pool,
+                out_cp_alt: Some(router),
+                in_cp_primary: pool,
+                in_cp_alt: Some(router),
+                token_in: tok_a,
+                token_out: tok_a,
+                amount_in: amt,
+                amount_out: amt,
+            },
+            DexSwapEvidence {
+                emitter: pool,
+                out_cp_primary: pool,
+                out_cp_alt: Some(router),
+                in_cp_primary: pool,
+                in_cp_alt: None,
+                token_in: tok_a,
+                token_out: tok_b,
+                amount_in: amt,
+                amount_out: U256::from(999_999u64),
+            },
+            DexSwapEvidence {
+                emitter: pool,
+                out_cp_primary: Address::ZERO,
+                out_cp_alt: Some(router),
+                in_cp_primary: Address::ZERO,
+                in_cp_alt: Some(router),
+                token_in: tok_a,
+                token_out: tok_b,
+                amount_in: amt,
+                amount_out: amt,
+            },
+            DexSwapEvidence {
+                emitter: pool,
+                out_cp_primary: pool,
+                out_cp_alt: Some(router),
+                in_cp_primary: pool,
+                in_cp_alt: Some(router),
+                token_in: tok_a,
+                token_out: tok_b,
+                amount_in: amt,
+                amount_out: amt,
+            },
+        ]
+    }
+
+    #[test]
+    fn cashflow_matching_edge_cases_match_naive_bit_for_bit() {
+        let (tok_a, tok_b, tok_c) = (test_addr(1), test_addr(2), test_addr(3));
+        let (pool, router, vault) = (test_addr(10), test_addr(11), test_addr(12));
+        let amt = U256::from(500u64);
+
+        let mut fp = WalletLogFootprint::default();
+        let legs = [
+            (InteractionDirection::Outflow, tok_a, Some(Address::ZERO)),
+            (InteractionDirection::Inflow, tok_b, None),
+            (InteractionDirection::Outflow, tok_a, Some(router)),
+            (InteractionDirection::Outflow, tok_a, Some(pool)),
+            (InteractionDirection::Outflow, tok_a, Some(pool)),
+            (InteractionDirection::Inflow, tok_b, Some(router)),
+            (InteractionDirection::Inflow, tok_b, Some(pool)),
+            (InteractionDirection::Inflow, tok_b, Some(pool)),
+            (InteractionDirection::Outflow, tok_c, Some(vault)),
+            (InteractionDirection::Outflow, tok_c, Some(router)),
+            (InteractionDirection::Outflow, tok_a, Some(vault)),
+            (InteractionDirection::Inflow, tok_c, Some(Address::ZERO)),
+        ];
+        for (idx, (dir, tok, cp)) in legs.into_iter().enumerate() {
+            let log_idx = u64::try_from(idx).unwrap();
+            push_test_erc20_transfer(&mut fp, (30_000, 0, log_idx), dir, tok, cp, amt);
+        }
+
+        let key = interaction_tx_key(fp.interactions.first().unwrap());
+        fp.protocol_legs
+            .insert(key, build_edge_case_protocol_legs(tok_c, vault, amt));
+        fp.dex_swaps
+            .insert(key, build_edge_case_swaps(tok_a, tok_b, pool, router, amt));
+
+        let actual = select_external_cashflow_indices(&fp);
+        let expected = reference_naive_select_external_cashflow_indices(&fp);
+        assert_eq!(actual, expected);
+        assert_eq!(actual, vec![0, 1, 4, 7]);
+    }
+
+    fn build_fuzz_footprint(seed: u64, rng: &mut u64) -> WalletLogFootprint {
+        let mut next = || -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        };
+        let tokens = [Address::ZERO, test_addr(1), test_addr(2), test_addr(3)];
+        let cps = [
+            None,
+            Some(Address::ZERO),
+            Some(test_addr(10)),
+            Some(test_addr(11)),
+            Some(test_addr(12)),
+        ];
+        let amounts = [
+            U256::ZERO,
+            U256::from(100u64),
+            U256::from(200u64),
+            U256::from(300u64),
+        ];
+        let mut fp = WalletLogFootprint::default();
+        let n_xfers = usize::try_from(1 + (next() % 28)).unwrap();
+        let n_legs = usize::try_from(next() % 10).unwrap();
+        let n_swaps = usize::try_from(next() % 12).unwrap();
+
+        for i in 0..n_xfers {
+            let dir = match next() % 3 {
+                0 => InteractionDirection::Outflow,
+                1 => InteractionDirection::Inflow,
+                _ => InteractionDirection::Neutral,
+            };
+            let tok = *tokens
+                .get(usize::try_from(1 + (next() % 3)).unwrap())
+                .unwrap();
+            let cp = *cps.get(usize::try_from(next() % 5).unwrap()).unwrap();
+            let amt = *amounts.get(usize::try_from(next() % 4).unwrap()).unwrap();
+            push_test_erc20_transfer(
+                &mut fp,
+                (40_000 + seed, 0, u64::try_from(i).unwrap()),
+                dir,
+                tok,
+                cp,
+                amt,
+            );
+        }
+
+        let key = interaction_tx_key(fp.interactions.first().unwrap());
+        let proto_legs = (0..n_legs)
+            .map(|_| ProtocolLifecycleLeg {
+                direction: if next() % 2 == 0 {
+                    InteractionDirection::Outflow
+                } else {
+                    InteractionDirection::Inflow
+                },
+                token: (next() % 4 != 0).then(|| {
+                    *tokens
+                        .get(usize::try_from(1 + (next() % 3)).unwrap())
+                        .unwrap()
+                }),
+                counterparty: *cps.get(usize::try_from(next() % 5).unwrap()).unwrap(),
+                alt_counterparty: *cps.get(usize::try_from(next() % 5).unwrap()).unwrap(),
+                amount: *amounts.get(usize::try_from(next() % 4).unwrap()).unwrap(),
+            })
+            .collect();
+        fp.protocol_legs.insert(key, proto_legs);
+
+        let pick_cp = |v: u64| match v % 4 {
+            0 => Address::ZERO,
+            1 => test_addr(10),
+            2 => test_addr(11),
+            _ => test_addr(12),
+        };
+        let swaps = (0..n_swaps)
+            .map(|_| DexSwapEvidence {
+                emitter: test_addr(10),
+                out_cp_primary: pick_cp(next()),
+                out_cp_alt: (next() % 2 == 0).then(|| pick_cp(next())),
+                in_cp_primary: pick_cp(next()),
+                in_cp_alt: (next() % 2 == 0).then(|| pick_cp(next())),
+                token_in: *tokens.get(usize::try_from(next() % 4).unwrap()).unwrap(),
+                token_out: *tokens.get(usize::try_from(next() % 4).unwrap()).unwrap(),
+                amount_in: *amounts.get(usize::try_from(next() % 4).unwrap()).unwrap(),
+                amount_out: *amounts.get(usize::try_from(next() % 4).unwrap()).unwrap(),
+            })
+            .collect();
+        fp.dex_swaps.insert(key, swaps);
+        fp
+    }
+
+    #[test]
+    fn cashflow_matching_deterministic_differential_fuzz_matches_naive() {
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for seed in 0..64u64 {
+            let fp = build_fuzz_footprint(seed, &mut rng);
+            assert_eq!(
+                select_external_cashflow_indices(&fp),
+                reference_naive_select_external_cashflow_indices(&fp),
+                "differential mismatch on seed {seed}"
+            );
+        }
+    }
 
     #[test]
     fn archived_known_u256_roundtrips_every_variant_losslessly() {

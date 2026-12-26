@@ -1,0 +1,4 @@
+# Fixture: Reth ExEx host manifests still cannot depend on the typed Anvil crate directly.
+[dependencies]
+# ruleid: hpm-deps-no-anvil-cheat-api
+alloy-rpc-types-anvil = "2.5.0"

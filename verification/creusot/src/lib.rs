@@ -17,6 +17,10 @@
 //!   (`deviation_exceeds`, `share_within_tolerance`) as 256-bit cross products, bucket-round
 //!   conservation, cooldown gates, and harvest economics (`fee_drag_within_bps`,
 //!   `min_economic_amount`, `compound_threshold_met`).
+//! - [`kernel_e_protection_math`]: exact zero-float protection cost-optimization math
+//!   (`SPEC-14 §3.3`), strict `(I1)` economic margin, `(I2)` hard cost ceiling with bounded
+//!   catastrophic override, `(I3)` joint optimal bribe ceiling, conservative rounding conversions,
+//!   bid-tier selection, and rolling 24-hour anti-griefing budget checks.
 
 #![no_std]
 
@@ -24,6 +28,7 @@ pub mod kernel_a_fixed_point_guards;
 pub mod kernel_b_allocation_nav;
 pub mod kernel_c_schedule_approval;
 pub mod kernel_d_policy_math;
+pub mod kernel_e_protection_math;
 
 pub use kernel_a_fixed_point_guards::{
     BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u64, checked_mul_div_u128,
@@ -37,12 +42,20 @@ pub use kernel_b_allocation_nav::{
     verify_flow_rewrite, verify_netting_rewrite,
 };
 pub use kernel_c_schedule_approval::{
-    ApprovalCheckResult, ReceiptGate, evaluate_approval_gate, verify_approval_gate,
-    verify_topo_order,
+    ApprovalCheckResult, GateFreshness, ReceiptGate, evaluate_approval_gate,
+    evaluate_gate_freshness, verify_approval_gate, verify_topo_order,
 };
 pub use kernel_d_policy_math::{
     ExactAllocationCheck, TimeGate, check_exact_allocation, compound_threshold_met,
     deviation_exceeds, evaluate_time_gate, fee_drag_within_bps, min_economic_amount,
     share_within_tolerance, split_exact_u128, verify_round_conservation,
 };
-pub use kernel_c_schedule_approval::{GateFreshness, evaluate_gate_freshness};
+pub use kernel_e_protection_math::{
+    BPS_SQUARED_DENOMINATOR, BidTierCandidateU128, CatastrophicOverride, ConfirmationTier,
+    ProtectionCostInputsU128, ProtectionDecisionU128, SelectedBidTierU128, SuppressReason,
+    TIER0_DEFAULT_SAFETY_MULT_BPS, TIER1_DEFAULT_SAFETY_MULT_BPS, TIER2_DEFAULT_SAFETY_MULT_BPS,
+    base_units_to_wei_floor_u128, default_safety_mult_bps, evaluate_protection_trigger_u128,
+    expected_loss_saved_floor_u128, griefing_budget_exceeded_u128, max_bribe_ceiling_i3_u128,
+    meets_cost_ceiling_i2_u128, meets_economic_margin_i1_u128, reentry_buffer_ceil_u128,
+    select_optimal_bid_tier_u128, wei_to_base_units_ceil_u128,
+};

@@ -17,13 +17,16 @@ use crate::contracts::{
 };
 use crate::eval::{EvalEnv, EvalScope};
 use crate::recipe::{Env, Site};
-use crate::schema::{check_allowed_attributes, parse_b256_literal, require_single_label};
+use crate::schema::{
+    BlockLabel, check_allowed_attributes, parse_b256_literal, require_single_label,
+};
 
 /// All manifest-backed names declared by one provider. A name has only one meaning.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderNamespaces {
     interfaces: BTreeMap<String, Interface>,
     contracts: BTreeMap<String, CompiledContract>,
+    contracts_by_id: BTreeMap<Chain, BTreeMap<String, String>>,
     deployments: BTreeMap<String, BTreeMap<Chain, String>>,
 }
 
@@ -91,14 +94,8 @@ impl ProviderNamespaces {
     /// Looks up a compiled contract on `chain` by its manifest contract id string.
     #[must_use]
     pub(crate) fn contract_by_id_str(&self, id: &str, chain: Chain) -> Option<&CompiledContract> {
-        self.contracts.values().find(|c| {
-            c.chain == chain
-                && matches!(
-                    &c.source,
-                    ContractSource::VerifiedHash { contract_id, .. }
-                        if contract_id.as_str() == id
-                )
-        })
+        let alias = self.contracts_by_id.get(&chain)?.get(id)?;
+        self.contracts.get(alias.as_str())
     }
 
     /// Iterates `(alias, address)` for every `contract` declared on `chain`.
@@ -273,7 +270,13 @@ pub(super) fn compile(
             }
             BlockKind::Deployment => pending_deployments.push((name, block)),
             BlockKind::Interface => {
-                check_allowed_attributes(arena, block, kind, &["abi", "abi_sha256"], diagnostics);
+                check_allowed_attributes(
+                    arena,
+                    block,
+                    BlockLabel::Plain(kind),
+                    &["abi", "abi_sha256"],
+                    diagnostics,
+                );
                 match compile_interface(arena, block, registry, diagnostics) {
                     Ok(Some(interface)) => {
                         results.interfaces.insert(String::from(name), interface);
@@ -283,6 +286,16 @@ pub(super) fn compile(
                 }
             }
             _ => {}
+        }
+    }
+    for (alias, contract) in &results.contracts {
+        if let ContractSource::VerifiedHash { contract_id, .. } = &contract.source {
+            results
+                .contracts_by_id
+                .entry(contract.chain)
+                .or_default()
+                .entry(String::from(contract_id.as_str()))
+                .or_insert_with(|| String::from(alias.as_str()));
         }
     }
     for (name, block) in pending_deployments {
@@ -384,4 +397,84 @@ fn compile_deployment(
         ));
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use hpm_domain::{Chain, ContractId, FileId, SourceFile};
+    use hpm_registry::ContractRegistry;
+
+    use crate::provider::compile_provider_namespaces;
+
+    #[test]
+    fn contract_by_id_str_matches_lexicographical_alias_order_and_chain() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry =
+            ContractRegistry::load_from_dir(&root.join("contracts")).expect("load registry");
+        let weth_base = registry
+            .get_by_id(&ContractId::new("weth_base").expect("weth_base"))
+            .expect("weth_base entry");
+        let weth_eth = registry
+            .get_by_id(&ContractId::new("weth_eth").expect("weth_eth"))
+            .expect("weth_eth entry");
+
+        // Declare alias `z_alias` BEFORE `a_alias` for the same manifest contract id:
+        // indexed lookup must still pick `a_alias` (lexicographically first in `contracts`).
+        let src = format!(
+            r#"
+contract "z_alias" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "weth_base"
+  verified_hash = "{:#x}"
+}}
+
+contract "a_alias" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "weth_base"
+  verified_hash = "{:#x}"
+}}
+
+contract "eth_only" {{
+  chain         = "mainnet"
+  address       = "{}"
+  registry_ref  = "weth_eth"
+  verified_hash = "{:#x}"
+}}
+"#,
+            weth_base.address.to_checksum(None),
+            weth_base.codehash,
+            weth_base.address.to_checksum(None),
+            weth_base.codehash,
+            weth_eth.address.to_checksum(None),
+            weth_eth.codehash,
+        );
+
+        let sf = SourceFile::new(FileId(1), "ns.hcl", src).expect("source");
+        let ns = compile_provider_namespaces(&sf, &registry).expect("namespaces compile");
+
+        let found_base = ns
+            .contract_by_id_str("weth_base", Chain::Base)
+            .expect("weth_base found on Base");
+        assert_eq!(
+            found_base.alias, "a_alias",
+            "contracts_by_id index must preserve lexicographical alias precedence"
+        );
+        assert!(
+            ns.contract_by_id_str("weth_base", Chain::EthereumMainnet)
+                .is_none(),
+            "chain mismatch must return None"
+        );
+        let found_eth = ns
+            .contract_by_id_str("weth_eth", Chain::EthereumMainnet)
+            .expect("weth_eth found on Ethereum");
+        assert_eq!(found_eth.alias, "eth_only");
+        assert!(
+            ns.contract_by_id_str("nonexistent", Chain::Base).is_none(),
+            "unknown contract id must return None"
+        );
+    }
 }

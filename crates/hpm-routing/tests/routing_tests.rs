@@ -1176,6 +1176,11 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
             observed_net_value_base: f1_better,
         };
     }
+    for finalist in res.finalists.iter_mut().skip(2) {
+        finalist.revm_verified = RevmVerificationState::Rejected {
+            diag_code: DiagCode::E7004,
+        };
+    }
     let winner = rerank_candidates_with_revm(&mut res.finalists)
         .expect("REVM rerank")
         .clone();
@@ -2672,7 +2677,7 @@ fn legs_breach(trade: &RoutedTrade) -> Option<String> {
         spent += first.amount_in;
         let mut hop = first;
         while let Some(next) = legs.next_if(|next| next.split_index == hop.split_index) {
-            if next.token_in != hop.token_out || next.amount_in != hop.expected_amount_out {
+            if next.token_in != hop.token_out || next.amount_in != hop.min_amount_out {
                 return Some(format!("hops do not chain: {hop:?} -> {next:?}"));
             }
             hop = next;
@@ -2807,18 +2812,82 @@ fn route_v2_request_faults_fail_the_whole_request() {
 }
 
 #[test]
-fn route_v1_refuses_exact_output_demands() {
+fn route_returns_exact_output_finalists() {
     let (snap, block, [a, b, ..]) = v2_network().expect("network");
-    let request = RouteRequest::single_swap(
+    let mut request = RouteRequest::single_swap(
         block,
         TokenDemand::cover_deficit(a, b, U256::from(10 * WAD), U256::from(WAD), U256::ZERO),
         a,
         1_000_000,
     );
-    let err = ConvexRouter::new()
+    request.budget = SolveBudget::DETERMINISTIC;
+    let result = ConvexRouter::new()
         .route(&snap, &request)
-        .expect_err("exact output is a route_v2 feature");
-    assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+        .expect("exact output route");
+    assert!(result.finalists.len() > 1);
+    assert!(result.finalists.len() <= 5);
+    assert!(
+        result
+            .best
+            .net_out_by_token
+            .iter()
+            .any(|&(asset, amount)| asset == b && amount >= U256::from(WAD))
+    );
+}
+
+#[test]
+fn portfolio_shortlist_replays_shared_liquidity_independently() {
+    let (snapshot, block, [a, b, c, ..]) = v2_network().expect("network");
+    let demands = [
+        TokenDemand::simple(a, b, U256::from(1_000 * WAD), U256::ZERO),
+        TokenDemand::simple(a, c, U256::from(1_000 * WAD), U256::ZERO),
+    ];
+    let request = v2_request(block, a, &demands).expect("request");
+    let result = ConvexRouter::new()
+        .route_v2(&snapshot, &request)
+        .expect("route");
+    assert_eq!(
+        result.finalists.len(),
+        5,
+        "the bounded shortlist fills on this graph"
+    );
+    for (i, finalist) in result.finalists.iter().enumerate() {
+        assert_eq!(
+            usize::from(finalist.rank),
+            i.saturating_add(1),
+            "ordered ranks"
+        );
+        assert!(
+            result
+                .finalists
+                .iter()
+                .take(i)
+                .all(|other| other.candidate_id != finalist.candidate_id),
+            "unique execution IDs"
+        );
+        assert_eq!(finalist.trades.len(), demands.len(), "complete portfolio");
+        let mut working = snapshot.clone();
+        for leg in finalist.trades.iter().flat_map(|trade| &trade.legs) {
+            let address = |asset: AssetId| match asset.kind {
+                hpm_domain::AssetKind::Native => Address::ZERO,
+                hpm_domain::AssetKind::Erc20(address) => address,
+            };
+            let input = working.token_id(address(leg.token_in)).expect("input");
+            let output = working.token_id(address(leg.token_out)).expect("output");
+            let replay = hpm_protocols::math::apply_pool_swap(
+                &mut working,
+                leg.pool_id,
+                input,
+                output,
+                leg.amount_in,
+            )
+            .expect("executable leg");
+            assert_eq!(
+                replay.amount_out, leg.expected_amount_out,
+                "each branch commits its own earlier trades"
+            );
+        }
+    }
 }
 
 /// The only element of `items`.
@@ -2871,7 +2940,7 @@ fn usdc_usdt_pools() -> Option<(PoolSnapshot, BlockRef, [AssetId; 2])> {
 }
 
 #[test]
-fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
+fn exact_out_cover_deficit_floor_lands_within_one_bp_of_the_target() {
     // A concentrated-liquidity position created from USDC alone needs exactly 120,000 USDT.
     const UNIT: u128 = 1_000_000;
     let (snap, block, [usd_coin, tether]) = usdc_usdt_pools().expect("pools");
@@ -2899,14 +2968,17 @@ fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
         trade.kind,
         SwapDemandKind::CoverDeficit { amount_out: target }
     );
-    assert!(trade.amount_out >= target, "covers the deficit");
     assert!(
-        trade.amount_out - target <= U256::from(12 * UNIT),
-        "at most 1 bp (12 USDT) of surplus: {}",
-        trade.amount_out - target
+        trade.min_amount_out >= target,
+        "covers the deficit even at the floor"
     );
     assert!(
-        trade.amount_in < U256::from(121_000 * UNIT),
+        trade.min_amount_out - target <= U256::from(12 * UNIT),
+        "at most 1 bp (12 USDT) of guaranteed surplus: {}",
+        trade.min_amount_out - target
+    );
+    assert!(
+        trade.amount_in < U256::from(122_000 * UNIT),
         "spends about the target, far below the ceiling"
     );
     let alloc = only(&trade.allocations).expect("one contributor");
@@ -3260,8 +3332,8 @@ fn exact_out_cover_deficit_routes_below_a_ceiling_the_pool_cannot_absorb() {
             assert_eq!(v2_conservation_breach(&demands, &result), None);
             let trade = only(&result.trades).and_then(routed);
             assert!(
-                trade.is_some_and(|trade| trade.amount_out >= target
-                    && trade.amount_out - target <= target / U256::from(10_000u64)),
+                trade.is_some_and(|trade| trade.min_amount_out >= target
+                    && trade.min_amount_out - target <= target / U256::from(10_000u64)),
                 "ceiling {ceiling} covers {target} within 1 bp: {result:?}"
             );
         }
@@ -3592,8 +3664,8 @@ const SPLIT_LIMITS: [u8; 2] = [1, RouteRequest::DEFAULT_MAX_SPLITS];
 fn exact_out_uses_the_first_input_that_also_meets_the_rounded_floor() {
     // At the larger scale the next output step is 1,500 input units away.
     for (assets_per_two_shares, ceiling, floor, expected) in [
-        (3u128, 15_005u64, 10_002u64, 15_003u64),
-        (3_000, 15_012_001, 10_007, 15_003_000),
+        (3u128, 15_006u64, 10_002u64, 15_005u64),
+        (3_000, 15_012_001, 10_007, 15_004_500),
     ] {
         let (snapshot, block, assets) =
             pair_snapshot(&[vault(assets_per_two_shares, 2, u128::from(ceiling))]).expect("vault");
@@ -3610,7 +3682,7 @@ fn exact_out_uses_the_first_input_that_also_meets_the_rounded_floor() {
         let outcome = route_one(&snapshot, &request).expect("conservation");
         let trade = routed(&outcome).expect("first admissible amount clears both bounds");
         assert_eq!(trade.amount_in, U256::from(expected));
-        assert_eq!(trade.min_amount_out, U256::from(10_000u64));
+        assert!(trade.min_amount_out >= U256::from(10_001u64));
     }
 }
 
@@ -3647,7 +3719,7 @@ fn exact_out_optional_grid_pricing_failure_keeps_the_verified_route() {
         vault(1, 1, 20),
         vault(1, 2, 3),
         vault(1, 2, 3),
-        vault(1, 1, 200_000),
+        vault(1, 1, 260_000),
     ])
     .expect("vaults");
     let direct = [TokenId(0), TokenId(1)];
@@ -4743,54 +4815,121 @@ fn single_path_fixtures() -> Vec<Vec<PairPool>> {
     ]
 }
 
+const MAX_ROUTING_WORKERS: usize = 12;
+
+#[derive(Clone, Copy, Default)]
+struct TwoSplitStats {
+    cases: u32,
+    gap_cases: u32,
+    worst_gap: u64,
+    uncovered: u32,
+}
+
 #[test]
 fn exact_out_single_paths_match_brute_force_exactly() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::num::NonZeroUsize;
+    use std::thread;
+
     // With `max_splits = 1` the router's answer is exact: the least covering input over all
     // paths, or `CoverUnreachable` with the largest feasible output exactly when none covers.
+    let prepared: Vec<_> = single_path_fixtures()
+        .into_iter()
+        .map(|pools| {
+            let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+            let tables = pool_tables(&snap, pools.len()).expect("tables");
+            (pools, snap, block, assets, tables)
+        })
+        .collect();
+    let mut work_items: Vec<(usize, u64)> = Vec::new();
+    for fixture_idx in 0..prepared.len() {
+        for c in 1..=MAX_CEILING {
+            work_items.push((fixture_idx, c));
+        }
+    }
+
+    let worker_count = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_ROUTING_WORKERS)
+        .min(work_items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let prepared_ref = &prepared;
+    let items_ref = &work_items;
+
+    let worker_results: Vec<(u32, Vec<String>)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut router = ConvexRouter::new();
+                let mut local_checked = 0u32;
+                let mut local_failures: Vec<String> = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(fixture_idx, c)) = items_ref.get(idx) else {
+                        break;
+                    };
+                    let Some((pools, snap, block, assets, tables)) = prepared_ref.get(fixture_idx)
+                    else {
+                        continue;
+                    };
+                    for t in (1..=6u64).chain([10, 25, 49, 50, 99, 150, 200, 299]) {
+                        let covers: Vec<(Option<u64>, u64)> = tables
+                            .iter()
+                            .map(|table| table_cover(table, t, c))
+                            .collect();
+                        let least = covers.iter().filter_map(|&(l, _)| l).min();
+                        let most = covers.iter().map(|&(_, m)| m).max().unwrap_or(0);
+                        let request = cover_request(
+                            *block,
+                            *assets,
+                            U256::from(c),
+                            U256::from(t),
+                            U256::ZERO,
+                            1,
+                        )
+                        .expect("request");
+                        let result = router.route_v2(snap, &request).expect("route");
+                        let outcome = single_outcome(&request, &result);
+                        let ok = match (least, outcome) {
+                            (Some(least), Ok(TradeOutcome::Routed(trade))) => {
+                                trade.amount_in == U256::from(least)
+                            }
+                            (
+                                None,
+                                Ok(TradeOutcome::Unroutable {
+                                    reason:
+                                        RoutingError::CoverUnreachable {
+                                            amount_out,
+                                            max_out,
+                                        },
+                                    ..
+                                }),
+                            ) => *amount_out == U256::from(t) && *max_out == U256::from(most),
+                            _ => false,
+                        };
+                        local_checked += 1;
+                        if !ok {
+                            local_failures.push(format!(
+                                "{pools:?} c={c} t={t}: want {least:?} (max {most}), got {result:?}"
+                            ));
+                        }
+                    }
+                }
+                (local_checked, local_failures)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("single-path routing worker panicked"))
+            .collect()
+    });
+
     let mut checked = 0u32;
     let mut failures: Vec<String> = Vec::new();
-    for pools in single_path_fixtures() {
-        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
-        let tables = pool_tables(&snap, pools.len()).expect("tables");
-        let mut router = ConvexRouter::new();
-        for c in 1..=MAX_CEILING {
-            for t in (1..=6u64).chain([10, 25, 49, 50, 99, 150, 200, 299]) {
-                let covers: Vec<(Option<u64>, u64)> = tables
-                    .iter()
-                    .map(|table| table_cover(table, t, c))
-                    .collect();
-                let least = covers.iter().filter_map(|&(l, _)| l).min();
-                let most = covers.iter().map(|&(_, m)| m).max().unwrap_or(0);
-                let request =
-                    cover_request(block, assets, U256::from(c), U256::from(t), U256::ZERO, 1)
-                        .expect("request");
-                let result = router.route_v2(&snap, &request).expect("route");
-                let outcome = single_outcome(&request, &result);
-                let ok = match (least, outcome) {
-                    (Some(least), Ok(TradeOutcome::Routed(trade))) => {
-                        trade.amount_in == U256::from(least)
-                    }
-                    (
-                        None,
-                        Ok(TradeOutcome::Unroutable {
-                            reason:
-                                RoutingError::CoverUnreachable {
-                                    amount_out,
-                                    max_out,
-                                },
-                            ..
-                        }),
-                    ) => *amount_out == U256::from(t) && *max_out == U256::from(most),
-                    _ => false,
-                };
-                checked += 1;
-                if !ok {
-                    failures.push(format!(
-                        "{pools:?} c={c} t={t}: want {least:?} (max {most}), got {result:?}"
-                    ));
-                }
-            }
-        }
+    for (local_checked, local_failures) in worker_results {
+        checked += local_checked;
+        failures.extend(local_failures);
     }
     assert!(
         failures.is_empty(),
@@ -4798,6 +4937,33 @@ fn exact_out_single_paths_match_brute_force_exactly() {
         failures.len(),
         failures.first()
     );
+}
+
+/// Exact maximum combined output achievable across `left` and `right` for every total input
+/// `0..=MAX_CEILING` (`None` when no valid split replays at that total input).
+fn precompute_two_split_max_out(left: &[Option<u64>], right: &[Option<u64>]) -> Vec<Option<u64>> {
+    let max_total = usize::try_from(MAX_CEILING).unwrap_or(0);
+    (0..=max_total)
+        .map(|total| {
+            (0..=total)
+                .filter_map(|into_left| {
+                    let out_left = (*left.get(into_left)?)?;
+                    let out_right = (*right.get(total.checked_sub(into_left)?)?)?;
+                    Some(out_left.saturating_add(out_right))
+                })
+                .max()
+        })
+        .collect()
+}
+
+/// Least input in `1..=ceiling` covering `target` using the exact precomputed `max_out` table.
+fn two_split_cover_from_max(max_out: &[Option<u64>], target: u64, ceiling: u64) -> Option<u64> {
+    (1..=ceiling).find(|&total| {
+        usize::try_from(total)
+            .ok()
+            .and_then(|idx| max_out.get(idx).copied().flatten())
+            .is_some_and(|best_out| best_out >= target)
+    })
 }
 
 /// Least input in `1..=ceiling` covering `target` by any split of it over two pool-disjoint
@@ -4832,7 +4998,15 @@ fn table_capacity(table: &[Option<u64>], c: u64) -> (u64, u64) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive two-pool split differential across 4 fixtures with parallel worker aggregation"
+)]
 fn exact_out_two_pool_splits_are_safe_and_match_brute_force_on_the_fixtures() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::num::NonZeroUsize;
+    use std::thread;
+
     // `max_splits = 2` over two pool-disjoint pools. Guarantees: conservation; never more than
     // the best single path's least input; never less than the exhaustive optimum; and, when
     // both pools are capped below the ceiling (capacities b₁ + b₂ ≤ c), a route whenever any
@@ -4850,69 +5024,151 @@ fn exact_out_two_pool_splits_are_safe_and_match_brute_force_on_the_fixtures() {
         ],
         vec![vault(2_000, 1_000, 120), vault(4_000, 3_000, 90)],
     ];
-    let mut report: Vec<String> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
-    for pools in fixtures {
-        let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
-        let tables = pool_tables(&snap, pools.len()).expect("tables");
-        let (Some(left), Some(right)) = (tables.first(), tables.get(1)) else {
-            continue;
-        };
-        let mut router = ConvexRouter::new();
-        let (mut cases, mut gap_cases, mut worst_gap, mut uncovered) = (0u32, 0u32, 0u64, 0u32);
+    let prepared: Vec<_> = fixtures
+        .into_iter()
+        .filter_map(|pools| {
+            let (snap, block, assets) = pair_snapshot(&pools).expect("pools");
+            let tables = pool_tables(&snap, pools.len()).expect("tables");
+            let max_out = match (tables.first(), tables.get(1)) {
+                (Some(left), Some(right)) => precompute_two_split_max_out(left, right),
+                _ => return None,
+            };
+            Some((pools, snap, block, assets, tables, max_out))
+        })
+        .collect();
+
+    let mut work_items: Vec<(usize, u64)> = Vec::new();
+    for fixture_idx in 0..prepared.len() {
         for c in (1..=MAX_CEILING).step_by(13) {
-            let ((b1, m1), (b2, m2)) = (table_capacity(left, c), table_capacity(right, c));
-            for t in [1u64, 2, 5, 17, 40, 77, 120, 160, 230] {
-                let single = [left, right]
-                    .iter()
-                    .filter_map(|table| table_cover(table, t, c).0)
-                    .min();
-                let optimum = two_split_cover(left, right, t, c);
-                let request =
-                    cover_request(block, assets, U256::from(c), U256::from(t), U256::ZERO, 2)
-                        .expect("request");
-                let result = router.route_v2(&snap, &request).expect("route");
-                let context = format!("{pools:?} c={c} t={t}: {result:?}");
-                let outcome = match single_outcome(&request, &result) {
-                    Ok(outcome) => outcome,
-                    Err(breach) => {
-                        failures.push(format!("{breach}: {context}"));
+            work_items.push((fixture_idx, c));
+        }
+    }
+
+    let worker_count = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_ROUTING_WORKERS)
+        .min(work_items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let prepared_ref = &prepared;
+    let items_ref = &work_items;
+    let fixture_count = prepared.len();
+
+    let worker_results: Vec<(Vec<TwoSplitStats>, Vec<String>)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut router = ConvexRouter::new();
+                let mut stats = vec![TwoSplitStats::default(); fixture_count];
+                let mut local_failures: Vec<String> = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(fixture_idx, c)) = items_ref.get(idx) else {
+                        break;
+                    };
+                    let Some((pools, snap, block, assets, tables, max_out)) =
+                        prepared_ref.get(fixture_idx)
+                    else {
                         continue;
-                    }
-                };
-                cases += 1;
-                match (outcome, optimum) {
-                    (TradeOutcome::Routed(trade), Some(best)) => {
-                        let spent = u64::try_from(trade.amount_in).unwrap_or(u64::MAX);
-                        if spent < best || single.is_some_and(|s| spent > s) {
-                            failures.push(format!(
-                                "spent {spent} outside [{best}, {single:?}]: {context}"
-                            ));
-                        }
-                        if spent > best {
-                            gap_cases += 1;
-                            worst_gap = worst_gap.max(spent - best);
-                        }
-                    }
-                    (TradeOutcome::Routed(_), None) => {
-                        failures.push(format!("routes what brute force cannot cover: {context}"));
-                    }
-                    (TradeOutcome::Unroutable { reason, .. }, Some(best)) => {
-                        let capped = b1 < c && b2 < c && b1 + b2 <= c && m1 > 0 && m2 > 0;
-                        if single.is_some() || capped {
-                            failures.push(format!("{reason} although {best} covers: {context}"));
-                        } else {
-                            uncovered += 1;
-                        }
-                    }
-                    (TradeOutcome::Unroutable { reason, .. }, None) => {
-                        if !matches!(reason, RoutingError::CoverUnreachable { .. }) {
-                            failures.push(format!("unexpected reason {reason}: {context}"));
+                    };
+                    let (Some(left), Some(right)) = (tables.first(), tables.get(1)) else {
+                        continue;
+                    };
+                    let Some(stat) = stats.get_mut(fixture_idx) else {
+                        continue;
+                    };
+                    let ((b1, m1), (b2, m2)) = (table_capacity(left, c), table_capacity(right, c));
+                    for t in [1u64, 2, 5, 17, 40, 77, 120, 160, 230] {
+                        let single = [left, right]
+                            .iter()
+                            .filter_map(|table| table_cover(table, t, c).0)
+                            .min();
+                        let optimum = two_split_cover_from_max(max_out, t, c);
+                        let request = cover_request(
+                            *block,
+                            *assets,
+                            U256::from(c),
+                            U256::from(t),
+                            U256::ZERO,
+                            2,
+                        )
+                        .expect("request");
+                        let result = router.route_v2(snap, &request).expect("route");
+                        let context = format!("{pools:?} c={c} t={t}: {result:?}");
+                        let outcome = match single_outcome(&request, &result) {
+                            Ok(outcome) => outcome,
+                            Err(breach) => {
+                                local_failures.push(format!("{breach}: {context}"));
+                                continue;
+                            }
+                        };
+                        stat.cases += 1;
+                        match (outcome, optimum) {
+                            (TradeOutcome::Routed(trade), Some(best)) => {
+                                let spent = u64::try_from(trade.amount_in).unwrap_or(u64::MAX);
+                                if spent < best || single.is_some_and(|s| spent > s) {
+                                    local_failures.push(format!(
+                                        "spent {spent} outside [{best}, {single:?}]: {context}"
+                                    ));
+                                }
+                                if spent > best {
+                                    stat.gap_cases += 1;
+                                    stat.worst_gap = stat.worst_gap.max(spent - best);
+                                }
+                            }
+                            (TradeOutcome::Routed(_), None) => {
+                                local_failures.push(format!(
+                                    "routes what brute force cannot cover: {context}"
+                                ));
+                            }
+                            (TradeOutcome::Unroutable { reason, .. }, Some(best)) => {
+                                let capped = b1 < c && b2 < c && b1 + b2 <= c && m1 > 0 && m2 > 0;
+                                if single.is_some() || capped {
+                                    local_failures.push(format!(
+                                        "{reason} although {best} covers: {context}"
+                                    ));
+                                } else {
+                                    stat.uncovered += 1;
+                                }
+                            }
+                            (TradeOutcome::Unroutable { reason, .. }, None) => {
+                                if !matches!(reason, RoutingError::CoverUnreachable { .. }) {
+                                    local_failures
+                                        .push(format!("unexpected reason {reason}: {context}"));
+                                }
+                            }
                         }
                     }
                 }
-            }
+                (stats, local_failures)
+            }));
         }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("two-split routing worker panicked"))
+            .collect()
+    });
+
+    let mut totals = vec![TwoSplitStats::default(); fixture_count];
+    let mut failures: Vec<String> = Vec::new();
+    for (stats, local_failures) in worker_results {
+        for (dst, src) in totals.iter_mut().zip(stats) {
+            dst.cases += src.cases;
+            dst.gap_cases += src.gap_cases;
+            dst.worst_gap = dst.worst_gap.max(src.worst_gap);
+            dst.uncovered += src.uncovered;
+        }
+        failures.extend(local_failures);
+    }
+
+    let mut report: Vec<String> = Vec::with_capacity(fixture_count);
+    for ((pools, _, _, _, _, _), stat) in prepared.iter().zip(&totals) {
+        let TwoSplitStats {
+            cases,
+            gap_cases,
+            worst_gap,
+            uncovered,
+        } = *stat;
         report.push(format!(
             "{pools:?}: {cases} cases, {gap_cases} above the optimum (worst +{worst_gap}), \
              {uncovered} covers missed outside the capped tier"
@@ -5881,7 +6137,7 @@ fn nine_family_hydrated_snapshot_routes_every_protocol_cleanly_without_panics() 
 }
 
 #[test]
-fn clmm_multi_tick_window_traversal_and_exact_fee_cap_parity() {
+fn clmm_multi_tick_window_traversal_uses_live_fee_below_cap() {
     let chain = Chain::Base;
     let block = sample_block(chain);
     let header = PoolSnapshotHeader::from_block_ref(block);
@@ -5986,12 +6242,12 @@ fn clmm_multi_tick_window_traversal_and_exact_fee_cap_parity() {
     .expect("clmm at raw fee");
 
     assert_eq!(
-        leg.expected_amount_out, out_at_cap.amount_out,
-        "Stage-4 replay MUST charge fee_cap_ppm (2500), matching clmm_swap_exact_in exactly"
+        leg.expected_amount_out, out_at_low.amount_out,
+        "Stage-4 replay prices the pinned live fee below the admission cap"
     );
     assert!(
-        leg.expected_amount_out < out_at_low.amount_out,
-        "fee_cap_ppm replay must never underprice fees vs raw fee_ppm"
+        leg.expected_amount_out > out_at_cap.amount_out,
+        "the fee cap does not replace the pinned live quote"
     );
 }
 

@@ -10,7 +10,7 @@
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
     AssetId, BlockRef, CostBasisMethod, HistoricalAnalyticsExport, HistoricalCheckpointRow,
     HistoricalPerformanceSummary, PositionId, SCHEMA_VERSION, ValuationCompleteness,
@@ -19,7 +19,7 @@ use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding};
 
 use crate::dual_valuation::compute_gap_bps_u256;
 use crate::error::AccountingError;
-use crate::signed_math::{SignedU256, checked_mul_div_u256_val};
+use crate::signed_math::{SignedU256, checked_mul_div_u256_val, format_u256_raw};
 
 /// Fixed-point scaling factor for Time-Weighted Return compounding (`10^18`).
 const TWR_SCALE: u128 = 1_000_000_000_000_000_000;
@@ -34,15 +34,24 @@ const FP_SCALE_I128: i128 = 1_000_000_000_000_000_000_000_000_000;
 const LN2_SCALED: i128 = 693_147_180_559_945_309_417_232_121;
 
 /// `sqrt(2) * 10^27` for symmetric natural-log range reduction `m in [sqrt(1/2), sqrt(2)]`.
+#[cfg(test)]
 const SQRT2_SCALED: u128 = 1_414_213_562_373_095_048_801_688_724;
 
 /// `sqrt(1/2) * 10^27` for symmetric natural-log range reduction `m in [sqrt(1/2), sqrt(2)]`.
+#[cfg(test)]
 const INV_SQRT2_SCALED: u128 = 707_106_781_186_547_524_400_844_362;
 
 /// Lower MWR bisection bound: `-99.99%` = `-9_999` bps.
 const MWR_MIN_BPS: i64 = -9_999;
 /// Upper MWR bisection bound: `+10,000%` = `+1_000_000` bps.
 const MWR_MAX_BPS: i64 = 1_000_000;
+
+/// Precomputed exact fixed-point `ln(1 + MWR_MIN_BPS / 10_000) * 10^27` (`ln(0.0001) * 10^27`),
+/// verified against `fp_ln` by unit test `precomputed_mwr_u_bounds_match_fp_ln`.
+const MWR_U_MIN: i128 = -9_210_340_371_976_182_736_071_965_801;
+/// Precomputed exact fixed-point `ln(1 + MWR_MAX_BPS / 10_000) * 10^27` (`ln(101) * 10^27`),
+/// verified against `fp_ln` by unit test `precomputed_mwr_u_bounds_match_fp_ln`.
+const MWR_U_MAX: i128 = 4_615_120_516_841_259_450_884_198_277;
 
 /// Canonical RFC 4180 CSV header matching `SPEC-04 §4.4` 1:1.
 pub const HISTORICAL_CSV_HEADER: &str = "timestamp_utc,chain_id,block_number,block_hash,position_id,protocol,layer_depth,base_currency,onchain_mark_base,swap_realizable_base,spread_bps,external_cashflow_base,principal_base,native_yield_base,swap_fees_base,incentives_base,protocol_fees_base,gas_fees_base,realized_pnl_base,unrealized_pnl_base,twr_bps,mwr_bps,completeness";
@@ -323,8 +332,8 @@ fn build_portfolio_row(
         position_id: None,
         protocol: None,
         layer_depth: None,
-        onchain_mark_base_raw: cp.onchain_mark_base.map(|v| v.to_string()),
-        swap_realizable_base_raw: cp.swap_realizable_base.map(|v| v.to_string()),
+        onchain_mark_base_raw: cp.onchain_mark_base.map(format_u256_raw),
+        swap_realizable_base_raw: cp.swap_realizable_base.map(format_u256_raw),
         inefficiency_gap_bps: spread_bps,
         external_cashflow_base_raw: cp.external_cashflow_base.to_raw_signed_string(),
         principal_base_raw: cp.principal_base.to_raw_signed_string(),
@@ -357,8 +366,8 @@ fn build_layer_row(
         position_id: Some(layer.position_id.clone()),
         protocol: Some(layer.protocol.clone()),
         layer_depth: Some(layer.layer_depth),
-        onchain_mark_base_raw: layer.onchain_mark_base.map(|v| v.to_string()),
-        swap_realizable_base_raw: layer.swap_realizable_base.map(|v| v.to_string()),
+        onchain_mark_base_raw: layer.onchain_mark_base.map(format_u256_raw),
+        swap_realizable_base_raw: layer.swap_realizable_base.map(format_u256_raw),
         inefficiency_gap_bps: layer_spread,
         external_cashflow_base_raw: layer.external_cashflow_base.to_raw_signed_string(),
         principal_base_raw: layer.principal_base.to_raw_signed_string(),
@@ -471,8 +480,8 @@ pub fn build_historical_analytics_export(
     }
 
     let summary = HistoricalPerformanceSummary {
-        start_nav_base_raw: first_nav_opt.map(|v| v.to_string()),
-        end_nav_base_raw: last_nav_opt.map(|v| v.to_string()),
+        start_nav_base_raw: first_nav_opt.map(format_u256_raw),
+        end_nav_base_raw: last_nav_opt.map(format_u256_raw),
         net_external_cashflow_base_raw: acc.net_external_cf.to_raw_signed_string(),
         total_pnl_base_raw: total_pnl_opt.map(SignedU256::to_raw_signed_string),
         cumulative_twr_bps: window_twr_bps,
@@ -607,9 +616,7 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
         MwrHorizon::Annualized365Days => 31_536_000, // 365 * 86_400
     };
 
-    let Some((u_min, u_max)) = compute_mwr_u_bounds() else {
-        return MwrOutcome::NumericOverflow;
-    };
+    let (u_min, u_max) = compute_mwr_u_bounds();
 
     let roots_u = match isolate_dirichlet_roots(&terms, t_span, period_secs, u_min, u_max, 0) {
         Ok(r) => r,
@@ -803,7 +810,12 @@ fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>
     Ok(deriv)
 }
 
-fn compute_mwr_u_bounds() -> Option<(i128, i128)> {
+const fn compute_mwr_u_bounds() -> (i128, i128) {
+    (MWR_U_MIN, MWR_U_MAX)
+}
+
+#[cfg(test)]
+fn compute_mwr_u_bounds_via_fp_ln() -> Option<(i128, i128)> {
     let unit_bps_scale = FP_SCALE.checked_div(u128::from(BPS_DENOMINATOR))?; // 10^23
     let min_bps_sum = i128::from(BPS_DENOMINATOR).checked_add(i128::from(MWR_MIN_BPS))?;
     let max_bps_sum = i128::from(BPS_DENOMINATOR).checked_add(i128::from(MWR_MAX_BPS))?;
@@ -916,8 +928,9 @@ fn isolate_dirichlet_roots(
                 && !prev_val.is_zero()
                 && prev_val.is_negative() != val.is_negative()
             {
-                let root_u = bisect_dirichlet_u(&norm, t_span, period_secs, prev_u, pt, prev_val)
-                    .ok_or(MwrOutcome::NumericOverflow)?;
+                let root_u =
+                    bisect_dirichlet_u(&norm, t_span, period_secs, (prev_u, prev_val), (pt, val))
+                        .ok_or(MwrOutcome::NumericOverflow)?;
                 push_distinct_u_root(&mut roots, root_u);
             }
             prev_pt = Some((pt, val));
@@ -931,37 +944,186 @@ fn bisect_dirichlet_u(
     norm: &[(i128, SignedU256)],
     t_span: i128,
     period_secs: i128,
-    mut lo: i128,
-    mut hi: i128,
-    lo_val: SignedU256,
+    lo_endpoint: (i128, SignedU256),
+    hi_endpoint: (i128, SignedU256),
 ) -> Option<i128> {
     // Stop once bracket width <= 10^12 (`10^-15` in `u`, i.e., `10^-9 bps` even at `r = 100`).
     const U_BISECT_TOL: i128 = 1_000_000_000_000;
-    let lo_neg = lo_val.is_negative();
-    let mut iter: u32 = 0;
-    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 80 {
-        let diff = hi.checked_sub(lo)?;
-        let half = diff.checked_div(2)?;
-        let mid = lo.checked_add(half)?;
-        let (val_mid, abs_mid) = evaluate_dirichlet_u(norm, t_span, period_secs, mid)?;
-        if is_approx_zero(val_mid, abs_mid) {
-            return Some(mid);
+    let (mut lo, mut f_lo) = lo_endpoint;
+    let (mut hi, mut f_hi) = hi_endpoint;
+    let lo_neg = f_lo.is_negative();
+
+    // Split across `u = 0` first so the entire bracket uses a single smooth objective (`NPV` for
+    // `u >= 0` or `FV` for `u < 0`) during safeguarded Newton-Raphson steps.
+    if lo < 0 && hi > 0 {
+        let (val_zero, abs_zero) = evaluate_dirichlet_u(norm, t_span, period_secs, 0)?;
+        if is_approx_zero(val_zero, abs_zero) {
+            return Some(0);
         }
-        if val_mid.is_negative() == lo_neg {
-            lo = mid;
+        if val_zero.is_negative() == lo_neg {
+            lo = 0;
+            f_lo = val_zero;
         } else {
-            hi = mid;
+            hi = 0;
+            f_hi = val_zero;
         }
+    }
+
+    let mut next_probe = lo.checked_add(hi.checked_sub(lo)?.checked_div(2)?)?;
+    let mut stalled_steps: u8 = 0;
+    let mut iter: u32 = 0;
+    // Cap at 180 (>= 3 * 54 halvings needed to shrink `[MWR_U_MIN, 0]` to `U_BISECT_TOL`) so even
+    // worst-case 1-ULP quantization stalling (1 forced bisection per 3 steps) always reaches
+    // `U_BISECT_TOL` with zero overhead on fast-converging inputs.
+    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 180 {
+        let prev_width = hi.checked_sub(lo)?;
+        let u = if next_probe > lo && next_probe < hi {
+            next_probe
+        } else {
+            lo.checked_add(prev_width.checked_div(2)?)?
+        };
+        let (val, deriv, abs_sum) = evaluate_dirichlet_u_and_deriv(norm, t_span, period_secs, u)?;
+        if is_approx_zero(val, abs_sum) {
+            return Some(u);
+        }
+        if val.is_negative() == lo_neg {
+            lo = u;
+            f_lo = val;
+        } else {
+            hi = u;
+            f_hi = val;
+        }
+        let new_width = hi.checked_sub(lo)?;
+        if new_width <= U_BISECT_TOL {
+            break;
+        }
+
+        // Guard against slow one-sided Newton convergence by falling back to bisection midpoint
+        // whenever two consecutive steps fail to shrink the bracket by at least 25%.
+        if new_width.checked_mul(4) > prev_width.checked_mul(3) {
+            stalled_steps = stalled_steps.saturating_add(1);
+        } else {
+            stalled_steps = 0;
+        }
+
+        let mid = lo.checked_add(new_width.checked_div(2)?)?;
+        next_probe = if stalled_steps >= 2 {
+            stalled_steps = 0;
+            mid
+        } else if let Some(d) = deriv
+            && let Some(cand) = safeguarded_newton_step(u, val, d, lo, hi)
+        {
+            cand
+        } else {
+            mid
+        };
         iter = iter.saturating_add(1);
     }
 
-    let (final_lo, _) = evaluate_dirichlet_u(norm, t_span, period_secs, lo)?;
-    let (final_hi, _) = evaluate_dirichlet_u(norm, t_span, period_secs, hi)?;
-    if final_lo.magnitude() <= final_hi.magnitude() {
+    if f_lo.magnitude() <= f_hi.magnitude() {
         Some(lo)
     } else {
         Some(hi)
     }
+}
+
+/// Computes a strictly bracketed fixed-point Newton candidate `u - f(u) / f'(u)` inside `(lo, hi)`.
+fn safeguarded_newton_step(
+    u: i128,
+    val: SignedU256,
+    deriv: SignedU256,
+    lo: i128,
+    hi: i128,
+) -> Option<i128> {
+    if deriv.is_zero() {
+        return None;
+    }
+    let step_mag_u256 = checked_mul_div_u256_val(
+        val.magnitude(),
+        U256::from(FP_SCALE),
+        deriv.magnitude(),
+        Rounding::Down,
+    )
+    .ok()?;
+    let step_mag = i128::try_from(step_mag_u256).ok()?;
+    // `-f(u) / f'(u)` is negative when `f` and `f'` share the same sign.
+    let cand = if val.is_negative() == deriv.is_negative() {
+        u.checked_sub(step_mag)?
+    } else {
+        u.checked_add(step_mag)?
+    };
+    (cand > lo && cand < hi).then_some(cand)
+}
+
+/// Evaluates `(f(u), Option<f'(u)>, abs_l1_sum)` in one single pass reusing the exact `fp_exp`
+/// factors of [`evaluate_dirichlet_u`]:
+/// - For `u >= 0`: `f(u) = sum_j c_j * exp(-(dt_j/P)*u)`, `f'(u) = -sum_j c_j * (dt_j/P) * exp(...)`
+/// - For `u < 0`: `FV(u) = sum_j c_j * exp(((t_span-dt_j)/P)*u)`, `FV'(u) = sum_j c_j * ((t_span-dt_j)/P) * exp(...)`
+///
+/// If any derivative term overflows `U256` while `f(u)` stays in range, degrades `f'(u)` to `None`
+/// so callers fall back cleanly to bisection midpoint with exact domain parity.
+fn evaluate_dirichlet_u_and_deriv(
+    norm: &[(i128, SignedU256)],
+    t_span: i128,
+    period_secs: i128,
+    u_scaled: i128,
+) -> Option<(SignedU256, Option<SignedU256>, U256)> {
+    if period_secs <= 0 {
+        return None;
+    }
+    let period_u256 = U256::from(period_secs.unsigned_abs());
+    let mut total = SignedU256::ZERO;
+    let mut deriv_total: Option<SignedU256> = Some(SignedU256::ZERO);
+    let mut abs_sum = U256::ZERO;
+    for &(dt, amt) in norm {
+        if amt.is_zero() {
+            continue;
+        }
+        let (factor, coeff_dt, deriv_neg_rel): (u128, i128, bool) = if u_scaled >= 0 {
+            if dt == 0 {
+                (FP_SCALE, 0, true)
+            } else {
+                let exp_arg = fp_mul_div(dt, u_scaled, period_secs)?.checked_neg()?;
+                (fp_exp(exp_arg)?, dt, true)
+            }
+        } else {
+            let rem = t_span.checked_sub(dt)?;
+            if rem == 0 {
+                (FP_SCALE, 0, false)
+            } else {
+                let exp_arg = fp_mul_div(rem, u_scaled, period_secs)?;
+                (fp_exp(exp_arg)?, rem, false)
+            }
+        };
+        let term_mag = amt.magnitude().checked_mul(U256::from(factor))?;
+        let term = if amt.is_negative() {
+            SignedU256::negative(term_mag)
+        } else {
+            SignedU256::positive(term_mag)
+        };
+        total = total.checked_add(term).ok()?;
+        abs_sum = abs_sum.checked_add(term_mag)?;
+        if coeff_dt != 0
+            && let Some(acc) = deriv_total
+        {
+            deriv_total = checked_mul_div_u256_val(
+                term_mag,
+                U256::from(coeff_dt.unsigned_abs()),
+                period_u256,
+                Rounding::Down,
+            )
+            .ok()
+            .and_then(|deriv_mag| {
+                let deriv_term = if amt.is_negative() ^ deriv_neg_rel {
+                    SignedU256::negative(deriv_mag)
+                } else {
+                    SignedU256::positive(deriv_mag)
+                };
+                acc.checked_add(deriv_term).ok()
+            });
+        }
+    }
+    Some((total, deriv_total, abs_sum))
 }
 
 /// Evaluates a strictly sign-preserving 27-digit fixed-point Dirichlet objective directly in
@@ -1017,6 +1179,7 @@ fn evaluate_dirichlet_u(
 
 /// Deterministic checked 27-digit fixed-point natural logarithm `ln(x / FP_SCALE) * FP_SCALE` for
 /// `x > 0` (zero floats, single-step power-of-two reduction, symmetric `[sqrt(1/2), sqrt(2)]` range).
+#[cfg(test)]
 fn fp_ln(x: u128) -> Option<i128> {
     if x == 0 {
         return None;
@@ -1099,14 +1262,18 @@ fn fp_exp(y: i128) -> Option<u128> {
             .checked_neg()?
     };
     let r = clamped_y.checked_sub(k.checked_mul(LN2_SCALED)?)?;
-    let r_abs = r.unsigned_abs();
-    let r_neg = r < 0;
+    // Reduce `|r| <= ln(2)/2 ~ 0.3466` by 16x -> `|r_small| <= 0.02166` so the Taylor series
+    // converges to full 27-digit precision in <= 12 terms, then square 4 times and apply the
+    // exact tiny remainder `rem = r - 16 * r_small` (`|rem| <= 15` out of `10^27`).
+    let r_small = r.checked_div(16)?;
+    let r_rem = r.checked_sub(r_small.checked_mul(16)?)?;
+    let r_abs = r_small.unsigned_abs();
+    let r_neg = r_small < 0;
 
-    // Taylor series: exp(r) = sum_{n=0}^{26} r^n / n! — full 27-digit accuracy.
     let mut sum: i128 = FP_SCALE_I128;
     let mut term_mag: u128 = FP_SCALE;
     let mut n: u128 = 1;
-    while n <= 26 {
+    while n <= 16 {
         term_mag =
             hpm_kernel::checked_mul_div_u128(term_mag, r_abs, FP_SCALE, Rounding::Down).ok()?;
         term_mag = term_mag.checked_div(n)?;
@@ -1122,7 +1289,25 @@ fn fp_exp(y: i128) -> Option<u128> {
         n = n.checked_add(1)?;
     }
 
-    let sum_u128 = u128::try_from(sum).ok()?;
+    let mut sum_u128 = u128::try_from(sum).ok()?;
+    for _ in 0..4 {
+        sum_u128 =
+            hpm_kernel::checked_mul_div_u128(sum_u128, sum_u128, FP_SCALE, Rounding::Down).ok()?;
+    }
+    if r_rem != 0 {
+        let corr = hpm_kernel::checked_mul_div_u128(
+            sum_u128,
+            r_rem.unsigned_abs(),
+            FP_SCALE,
+            Rounding::Down,
+        )
+        .ok()?;
+        sum_u128 = if r_rem > 0 {
+            sum_u128.checked_add(corr)?
+        } else {
+            sum_u128.checked_sub(corr)?
+        };
+    }
     if k >= 0 {
         let shift = u32::try_from(k).ok()?;
         sum_u128.checked_shl(shift)
@@ -1182,57 +1367,98 @@ fn wealth_index_to_return_bps(wealth: U256) -> Result<i64, AccountingError> {
 }
 
 /// Renders a [`HistoricalAnalyticsExport`] into deterministic RFC 4180 CSV (`CRLF` line endings,
-/// exact column schema from `SPEC-04 §4.4`, RFC 4180 quoting).
+/// exact column schema from `SPEC-04 §4.4`, RFC 4180 quoting) with zero per-row heap allocations.
 #[must_use]
 pub fn export_historical_csv(export: &HistoricalAnalyticsExport) -> String {
     let mut out = String::with_capacity(
         HISTORICAL_CSV_HEADER
             .len()
-            .saturating_add(export.series.len().saturating_mul(256)),
+            .saturating_add(2)
+            .saturating_add(export.series.len().saturating_mul(300)),
     );
     out.push_str(HISTORICAL_CSV_HEADER);
     out.push_str("\r\n");
 
-    let base_currency_str = export.base_currency.to_string();
+    let mut base_currency_str = String::with_capacity(64);
+    let _ = write!(&mut base_currency_str, "{}", export.base_currency);
 
     for row in &export.series {
-        let fields = [
-            format_unix_secs_utc(row.timestamp_unix_secs),
-            row.chain.chain_id().0.to_string(),
-            row.block_number.to_string(),
-            row.block_hash.to_string(),
-            row.position_id
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string),
-            row.protocol.clone().unwrap_or_default(),
-            row.layer_depth.map_or_else(String::new, |d| d.to_string()),
-            base_currency_str.clone(),
-            row.onchain_mark_base_raw.clone().unwrap_or_default(),
-            row.swap_realizable_base_raw.clone().unwrap_or_default(),
-            row.inefficiency_gap_bps
-                .map_or_else(String::new, |b| b.to_string()),
-            row.external_cashflow_base_raw.clone(),
-            row.principal_base_raw.clone(),
-            row.native_yield_base_raw.clone(),
-            row.swap_fees_base_raw.clone(),
-            row.incentives_base_raw.clone(),
-            row.protocol_fees_base_raw.clone(),
-            row.gas_fees_base_raw.clone(),
-            row.realized_pnl_base_raw.clone(),
-            row.unrealized_pnl_base_raw.clone(),
-            row.cumulative_twr_bps
-                .map_or_else(String::new, |t| t.to_string()),
-            row.cumulative_mwr_bps
-                .map_or_else(String::new, |m| m.to_string()),
-            completeness_slug(row.completeness).to_owned(),
-        ];
-
-        for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_rfc4180_field(&mut out, field);
+        // 1. timestamp_utc (ISO-8601 UTC — guaranteed RFC 4180 safe)
+        write_unix_secs_utc(&mut out, row.timestamp_unix_secs);
+        // 2. chain_id
+        out.push(',');
+        write_u64_into(&mut out, row.chain.chain_id().0);
+        // 3. block_number
+        out.push(',');
+        write_u64_into(&mut out, row.block_number);
+        // 4. block_hash (`0x` + 64 lowercase hex digits — guaranteed RFC 4180 safe)
+        out.push(',');
+        write_b256_lower_hex(&mut out, row.block_hash);
+        // 5. position_id
+        out.push(',');
+        if let Some(ref pid) = row.position_id {
+            write_rfc4180_field(&mut out, pid.as_str());
         }
+        // 6. protocol
+        out.push(',');
+        if let Some(ref proto) = row.protocol {
+            write_rfc4180_field(&mut out, proto.as_str());
+        }
+        // 7. layer_depth
+        out.push(',');
+        if let Some(depth) = row.layer_depth {
+            write_u64_into(&mut out, u64::from(depth));
+        }
+        // 8. base_currency (`<chain_id>:native` or `<chain_id>:<EIP-55>` — guaranteed RFC 4180 safe)
+        out.push(',');
+        out.push_str(&base_currency_str);
+        // 9. onchain_mark_base
+        out.push(',');
+        if let Some(ref mark) = row.onchain_mark_base_raw {
+            write_rfc4180_field(&mut out, mark.as_str());
+        }
+        // 10. swap_realizable_base
+        out.push(',');
+        if let Some(ref real) = row.swap_realizable_base_raw {
+            write_rfc4180_field(&mut out, real.as_str());
+        }
+        // 11. spread_bps
+        out.push(',');
+        if let Some(bps) = row.inefficiency_gap_bps {
+            write_u64_into(&mut out, u64::from(bps));
+        }
+        // 12–20. raw signed numeric attribution / PnL columns
+        out.push(',');
+        write_rfc4180_field(&mut out, row.external_cashflow_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.principal_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.native_yield_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.swap_fees_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.incentives_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.protocol_fees_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.gas_fees_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.realized_pnl_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.unrealized_pnl_base_raw.as_str());
+        // 21. twr_bps
+        out.push(',');
+        if let Some(twr) = row.cumulative_twr_bps {
+            write_i64_into(&mut out, twr);
+        }
+        // 22. mwr_bps
+        out.push(',');
+        if let Some(mwr) = row.cumulative_mwr_bps {
+            write_i64_into(&mut out, mwr);
+        }
+        // 23. completeness (closed ASCII slug — guaranteed RFC 4180 safe)
+        out.push(',');
+        out.push_str(completeness_slug(row.completeness));
         out.push_str("\r\n");
     }
 
@@ -1250,9 +1476,67 @@ pub fn export_historical_json(
     serde_json::to_string_pretty(export).map_err(|e| AccountingError::Serialization(e.to_string()))
 }
 
+const CSV_DEC_LUT: [u8; 200] = *b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+fn write_u64_into(out: &mut String, mut val: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos: usize = 20;
+    while val >= 100 {
+        let rem = usize::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        val = val.checked_div(100).unwrap_or(0);
+        let lut_idx = rem.saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            CSV_DEC_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if val >= 10 {
+        let lut_idx = usize::try_from(val).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            CSV_DEC_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        let d = u8::try_from(val).unwrap_or(0);
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(d);
+        }
+    }
+    if let Some(bytes) = buf.get(pos..)
+        && let Ok(s) = core::str::from_utf8(bytes)
+    {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_i64_into(out: &mut String, val: i64) {
+    if val < 0 {
+        out.push('-');
+    }
+    write_u64_into(out, val.unsigned_abs());
+}
+
+#[inline]
+fn write_b256_lower_hex(out: &mut String, hash: B256) {
+    let mut hex_buf = alloy_primitives::hex::Buffer::<32, true>::new();
+    out.push_str(hex_buf.format(&hash.0));
+}
+
+#[inline]
 fn write_rfc4180_field(out: &mut String, field: &str) {
-    let needs_quotes =
-        field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r');
+    let needs_quotes = field
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
     if !needs_quotes {
         out.push_str(field);
         return;
@@ -1276,10 +1560,9 @@ const fn completeness_slug(c: ValuationCompleteness) -> &'static str {
     }
 }
 
-/// Converts Unix seconds since `1970-01-01T00:00:00Z` into ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ`
-/// using Howard Hinnant's exact checked civil-from-days integer algorithm.
-#[must_use]
-pub fn format_unix_secs_utc(unix_secs: u64) -> String {
+/// Appends ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ` for `unix_secs` directly into `out` without
+/// intermediate allocations using Howard Hinnant's exact checked civil-from-days integer algorithm.
+fn write_unix_secs_utc(out: &mut String, unix_secs: u64) {
     const SECS_PER_DAY: u64 = 86_400;
     let days = i64::try_from(unix_secs.checked_div(SECS_PER_DAY).unwrap_or(0)).unwrap_or(0);
     let secs_of_day = unix_secs.checked_rem(SECS_PER_DAY).unwrap_or(0);
@@ -1326,10 +1609,246 @@ pub fn format_unix_secs_utc(unix_secs: u64) -> String {
         y = y.saturating_add(1);
     }
 
-    let mut buf = String::with_capacity(20);
+    if let (Ok(y_u16), Ok(m_u8), Ok(d_u8), Ok(h_u8), Ok(min_u8), Ok(sec_u8)) = (
+        u16::try_from(y),
+        u8::try_from(m),
+        u8::try_from(d),
+        u8::try_from(hour),
+        u8::try_from(minute),
+        u8::try_from(second),
+    ) && y_u16 <= 9_999
+    {
+        let tens = |v: u8| b'0'.saturating_add(v.checked_div(10).unwrap_or(0));
+        let ones = |v: u8| b'0'.saturating_add(v.checked_rem(10).unwrap_or(0));
+        let y_hi = u8::try_from(y_u16.checked_div(100).unwrap_or(0)).unwrap_or(0);
+        let y_lo = u8::try_from(y_u16.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        let buf: [u8; 20] = [
+            tens(y_hi),
+            ones(y_hi),
+            tens(y_lo),
+            ones(y_lo),
+            b'-',
+            tens(m_u8),
+            ones(m_u8),
+            b'-',
+            tens(d_u8),
+            ones(d_u8),
+            b'T',
+            tens(h_u8),
+            ones(h_u8),
+            b':',
+            tens(min_u8),
+            ones(min_u8),
+            b':',
+            tens(sec_u8),
+            ones(sec_u8),
+            b'Z',
+        ];
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            out.push_str(s);
+            return;
+        }
+    }
+
     let _ = write!(
-        buf,
+        out,
         "{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z"
     );
+}
+
+/// Converts Unix seconds since `1970-01-01T00:00:00Z` into ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ`
+/// using Howard Hinnant's exact checked civil-from-days integer algorithm.
+#[must_use]
+pub fn format_unix_secs_utc(unix_secs: u64) -> String {
+    let mut buf = String::with_capacity(20);
+    write_unix_secs_utc(&mut buf, unix_secs);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precomputed_mwr_u_bounds_match_fp_ln() {
+        let computed = compute_mwr_u_bounds_via_fp_ln().expect("fp_ln bounds");
+        assert_eq!(
+            compute_mwr_u_bounds(),
+            computed,
+            "precomputed MWR_U_MIN / MWR_U_MAX must match fp_ln bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn streaming_b256_hex_matches_display() {
+        let samples = [
+            B256::ZERO,
+            B256::repeat_byte(0xAA),
+            B256::repeat_byte(0x0f),
+            B256::from_slice(&[
+                0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76,
+                0x54, 0x32, 0x10, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
+                0xbb, 0xcc, 0xdd, 0xee,
+            ]),
+        ];
+        for sample in samples {
+            let mut streamed = String::new();
+            write_b256_lower_hex(&mut streamed, sample);
+            assert_eq!(
+                streamed,
+                sample.to_string(),
+                "streaming B256 hex must match Display"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_integers_match_display() {
+        for v in [0u64, 1, 9, 10, 99, 100, 8453, 42_161, u64::MAX] {
+            let mut s = String::new();
+            write_u64_into(&mut s, v);
+            assert_eq!(s, v.to_string(), "write_u64_into parity");
+        }
+        for v in [i64::MIN, -10_000, -1, 0, 1, 10_000, i64::MAX] {
+            let mut s = String::new();
+            write_i64_into(&mut s, v);
+            assert_eq!(s, v.to_string(), "write_i64_into parity");
+        }
+    }
+
+    #[test]
+    fn fp_exp_halving_squaring_matches_domain_identities() {
+        // exp(0) == 1.0, exp(ln(2)) == 2.0, exp(-ln(2)) == 0.5, exp(u) * exp(-u) == 1.0
+        assert_eq!(fp_exp(0), Some(FP_SCALE));
+        let e_ln2 = fp_exp(LN2_SCALED).expect("exp(ln2)");
+        assert!(e_ln2.abs_diff(FP_SCALE.saturating_mul(2)) <= 100);
+        let e_neg_ln2 = fp_exp(-LN2_SCALED).expect("exp(-ln2)");
+        assert!(e_neg_ln2.abs_diff(FP_SCALE / 2) <= 100);
+        for &u in &[
+            MWR_U_MIN,
+            -5_000_000_000_000_000_000_000_000_000i128,
+            -346_573_590_279_972_654_708_616_060i128,
+            -123_456_789_012_345_678_901_234_567i128,
+            123_456_789_012_345_678_901_234_567i128,
+            346_573_590_279_972_654_708_616_060i128,
+            MWR_U_MAX,
+        ] {
+            let pos = fp_exp(u).expect("exp(u)");
+            let neg = fp_exp(-u).expect("exp(-u)");
+            let prod =
+                hpm_kernel::checked_mul_div_u128(pos, neg, FP_SCALE, Rounding::Down).expect("mul");
+            assert!(
+                prod.abs_diff(FP_SCALE) <= 10_000_000,
+                "exp(u)*exp(-u) drifted for u={u}: prod={prod}"
+            );
+        }
+    }
+
+    #[test]
+    fn bisect_dirichlet_u_converges_within_tolerance_under_quantization_floor() {
+        // 2-term 10-year Annualized365Days cashflow whose root lies strictly between two adjacent
+        // quantized `fp_exp(10*u)` ULPs (`192_875` and `192_876`, around `u* ~= -5.0` where
+        // `tau * |u*| ~= 50 > 16.8`). `FV(u)` jumps from `+1e27` to `-1e27` (`|val|/abs_sum ~= 1e-6
+        // >> 1e-20`), so `is_approx_zero` never fires and the solver MUST shrink the full
+        // `[MWR_U_MIN, 0]` bracket (`~9.21e27`) all the way to `<= U_TOL` (`1e12`).
+        const U_TOL: i128 = 1_000_000_000_000;
+        let period_secs: i128 = 31_536_000;
+        let t_span: i128 = period_secs.saturating_mul(10);
+        let norm = [
+            (
+                0i128,
+                SignedU256::negative(U256::from(FP_SCALE).saturating_mul(U256::from(2u64))),
+            ),
+            (t_span, SignedU256::positive(U256::from(385_751u64))),
+        ];
+        let (f_lo, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, MWR_U_MIN).expect("f_lo");
+        let (f_hi, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, 0).expect("f_hi");
+        assert_ne!(f_lo.is_negative(), f_hi.is_negative(), "must bracket root");
+
+        // Pure reference bisection over `[MWR_U_MIN, 0]` until bracket <= U_TOL.
+        let mut ref_lo = MWR_U_MIN;
+        let mut ref_hi = 0i128;
+        let lo_neg = f_lo.is_negative();
+        while ref_hi.saturating_sub(ref_lo) > U_TOL {
+            let half = ref_hi
+                .checked_sub(ref_lo)
+                .and_then(|d| d.checked_div(2))
+                .expect("half");
+            let mid = ref_lo.checked_add(half).expect("mid");
+            let (val, abs_sum) =
+                evaluate_dirichlet_u(&norm, t_span, period_secs, mid).expect("mid");
+            if is_approx_zero(val, abs_sum) {
+                ref_lo = mid;
+                ref_hi = mid;
+                break;
+            }
+            if val.is_negative() == lo_neg {
+                ref_lo = mid;
+            } else {
+                ref_hi = mid;
+            }
+        }
+        let u_ref = ref_lo
+            .checked_add(
+                ref_hi
+                    .checked_sub(ref_lo)
+                    .and_then(|d| d.checked_div(2))
+                    .expect("half"),
+            )
+            .expect("u_ref");
+        let u_got = bisect_dirichlet_u(&norm, t_span, period_secs, (MWR_U_MIN, f_lo), (0, f_hi))
+            .expect("bisect_dirichlet_u converged");
+        let diff = u_got.abs_diff(u_ref);
+        assert!(
+            diff <= u128::try_from(U_TOL).expect("tol").saturating_mul(2),
+            "bisect_dirichlet_u exited prematurely under quantization floor: got={u_got}, ref={u_ref}, diff={diff}"
+        );
+    }
+
+    #[test]
+    fn evaluate_dirichlet_u_and_deriv_degrades_gracefully_on_derivative_overflow() {
+        // Multi-term 10-year Annualized365Days cashflow whose term magnitudes stay below
+        // `U256::MAX / 4` (so `evaluate_dirichlet_u` succeeds) while `term_mag * (t_span / P)`
+        // overflows `U256` in the derivative accumulator. Must degrade `deriv` to `None` and
+        // converge via bisection midpoint rather than failing with `NumericOverflow`.
+        let period_secs: i128 = 31_536_000;
+        let t_span: i128 = period_secs.saturating_mul(10);
+        let big_amt = U256::MAX
+            .checked_div(U256::from(FP_SCALE))
+            .expect("div")
+            .checked_div(U256::from(4u64))
+            .expect("div");
+        let half_amt = big_amt.checked_div(U256::from(2u64)).expect("half");
+        let norm = [
+            (0i128, SignedU256::negative(half_amt)),
+            (t_span, SignedU256::positive(big_amt)),
+        ];
+        // At `u = 10^25` (> 0): `dt = t_span` has `coeff_dt / period = 10`, and `exp(-0.1) ~= 0.905`,
+        // so `term_mag ~= 0.226 * U256::MAX` (valid) while `deriv_mag ~= 2.26 * U256::MAX` (overflows U256).
+        let probe_u: i128 = 10_000_000_000_000_000_000_000_000;
+        let (val_ref, abs_ref) =
+            evaluate_dirichlet_u(&norm, t_span, period_secs, probe_u).expect("value succeeds");
+        let (val, deriv, abs_sum) =
+            evaluate_dirichlet_u_and_deriv(&norm, t_span, period_secs, probe_u)
+                .expect("must not overflow when derivative overflows");
+        assert_eq!(val, val_ref, "value must match evaluate_dirichlet_u");
+        assert_eq!(abs_sum, abs_ref, "abs_sum must match evaluate_dirichlet_u");
+        assert!(
+            deriv.is_none(),
+            "overflowing derivative must degrade cleanly to None"
+        );
+
+        // Bracket `[0, MWR_U_MAX]` must converge via midpoint fallback without NumericOverflow.
+        let (f_lo, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, 0).expect("f_lo");
+        let (f_hi, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, MWR_U_MAX).expect("f_hi");
+        assert_ne!(f_lo.is_negative(), f_hi.is_negative(), "must bracket root");
+        let root = bisect_dirichlet_u(&norm, t_span, period_secs, (0, f_lo), (MWR_U_MAX, f_hi))
+            .expect("bisect_dirichlet_u must succeed via bisection fallback");
+        // Exact root of `-0.5 + 1.0 * exp(-10 * u) = 0` is `u = ln(2) / 10`.
+        let expected_u = LN2_SCALED.checked_div(10).expect("div");
+        assert!(
+            root.abs_diff(expected_u) <= 5_000_000_000_000,
+            "root={root} should match ln(2)/10={expected_u}"
+        );
+    }
 }

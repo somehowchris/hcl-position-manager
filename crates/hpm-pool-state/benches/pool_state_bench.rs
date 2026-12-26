@@ -114,6 +114,22 @@ fn bench_pool_state(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("rkyv_zero_copy_prevalidated_10k_pools", |b| {
+        b.iter(|| {
+            PoolSnapshot::access_archived_prevalidated(black_box(rkyv_bytes.as_slice()))
+                .ok()
+                .and_then(|archived| archived.csr.pools_for_token(TokenId(0)).map(<[_]>::len))
+        });
+    });
+
+    group.bench_function("from_rkyv_bytes_owned_10k_pools", |b| {
+        b.iter(|| {
+            PoolSnapshot::from_rkyv_bytes(black_box(rkyv_bytes.as_slice()))
+                .ok()
+                .map(|s| black_box(s.csr.num_pools))
+        });
+    });
+
     group.finish();
 }
 

@@ -180,6 +180,7 @@
         "receipt_standard",
         "receipt_asset",
         "pool_address",
+        "pool_id",
         "yield_sources",
         "incentives",
         "market"
@@ -289,6 +290,7 @@
         "asset_out",
         "amount_in",
         "amount_out",
+        "min_amount_out",
         "router",
         "max_slippage_bps",
         "max_hops",
@@ -858,9 +860,9 @@
     {
       "name": "raw",
       "return_type": "Uint256 | Quantity<AssetId>",
-      "signature": "raw(value: string | uint, asset?: AssetRef)",
+      "signature": "raw(value: string | uint | Quantity, asset?: AssetRef)",
       "stage": "Stage 0 (Const)",
-      "summary": "Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided)."
+      "summary": "Parses an exact decimal or 0x-hex integer into a U256 (or asset-tagged Quantity when asset is provided), or extracts the raw smallest-unit U256 from a 1-arg Quantity<AssetId>."
     },
     {
       "name": "bps",

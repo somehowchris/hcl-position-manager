@@ -31,7 +31,6 @@ use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256, address, keccak256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionReceipt, TransactionRequest};
 use alloy_sol_types::SolCall;
-use base_common_evm::L1BlockInfo;
 use hpm_domain::{
     AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, ProtocolId, RawCalldataPolicy, RiskMandate,
@@ -56,9 +55,9 @@ use hpm_runtime::{
     LowerAndSimulateRequest, RuntimeConfig, SimulationContextInput,
 };
 use hpm_sim::{
-    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1FeeConfig, BaseSimContext, EnvelopeFeeInput,
-    PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode, TrackedBalanceQuery,
-    encode_placeholder_eip1559_envelope,
+    AssetBasePrice, BASE_L1_BLOCK_PREDEPLOY, BaseL1BlockInfo, BaseL1FeeConfig, BaseSimContext,
+    EnvelopeFeeInput, PostConditionEnforcement, RegistryEnforcement, SimulationBlockMode,
+    TrackedBalanceQuery, encode_placeholder_eip1559_envelope,
 };
 use tempfile::TempDir;
 use url::Url;
@@ -76,7 +75,8 @@ use crate::link::{
     LinkError, NodeLink, NodeMethod, Retirement, decode, listener_inspection_available,
 };
 use crate::node::{
-    AnvilLaunchConfig, ForkSource, Frozen, NodeProcess, PinnedForkBlock, Stopped, lost_port_race,
+    AnvilLaunchConfig, ForkSource, Frozen, NodeProcess, PinnedForkBlock, PollBackoff, Stopped,
+    lost_port_race,
 };
 use crate::pins::NodeExecutable;
 use crate::writes::{ChainWrites, WritePermit, WriteRefusal, WriteTurn, submit};
@@ -89,6 +89,12 @@ const PORT_ATTEMPTS: u8 = 5;
 /// Funding transactions use it too (design §11.3): node estimates for router swaps came out too
 /// low in the DS-0 spike, and a low estimate fails as out of gas.
 pub const PROOF_TX_GAS_LIMIT: u64 = 5_000_000;
+
+/// Maximum polling interval when waiting for a transaction receipt.
+const RECEIPT_POLL_CAP_MS: u64 = 25;
+
+/// Maximum polling interval when waiting for node startup readiness.
+const READY_POLL_CAP_MS: u64 = 20;
 
 /// How long the harness waits for a receipt from a node without an upstream.
 const LOCAL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -799,6 +805,7 @@ impl EphemeralAnvilHarness {
     ) -> Result<TransactionReceipt, ForkProofError> {
         self.writes.require_usable()?;
         let start = Instant::now();
+        let mut backoff = PollBackoff::new(1, RECEIPT_POLL_CAP_MS);
         loop {
             let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
@@ -829,7 +836,7 @@ impl EphemeralAnvilHarness {
                     detail: format!("timed out waiting for receipt of tx {tx_hash}"),
                 });
             };
-            tokio::time::sleep(Duration::from_millis(25).min(sleep_rem)).await;
+            tokio::time::sleep(backoff.next_delay(sleep_rem)).await;
         }
     }
 
@@ -1127,7 +1134,7 @@ impl EphemeralAnvilHarness {
         &self,
         header: &SnapshotHeader,
         target_block_number: u64,
-    ) -> Result<L1BlockInfo, ForkProofError> {
+    ) -> Result<BaseL1BlockInfo, ForkProofError> {
         if self.chain != Chain::Base {
             return Err(ForkProofError::AssertionFailed {
                 detail: format!(
@@ -1141,7 +1148,7 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::L1_BASE_FEE_SLOT,
+                BaseL1BlockInfo::L1_BASE_FEE_SLOT,
             )
             .await?;
         let ecotone_scalars_word = self
@@ -1149,7 +1156,7 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
+                BaseL1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
             )
             .await?;
         let blob_base_fee_word = self
@@ -1157,7 +1164,7 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
+                BaseL1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
             )
             .await?;
         let operator_word = self
@@ -1165,31 +1172,31 @@ impl EphemeralAnvilHarness {
             .get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
-                L1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
+                BaseL1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
             )
             .await?;
 
         let scalars_bytes = ecotone_scalars_word.as_slice();
         let base_fee_scalar_slice = scalars_bytes
             .get(
-                L1BlockInfo::BASE_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Ecotone base fee scalar byte range"),
             })?;
         let blob_fee_scalar_slice = scalars_bytes
             .get(
-                L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Ecotone blob fee scalar byte range"),
             })?;
         let combined_scalars = scalars_bytes
             .get(
-                L1BlockInfo::BASE_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::BLOB_BASE_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid combined Ecotone scalar byte range"),
@@ -1197,28 +1204,28 @@ impl EphemeralAnvilHarness {
         let op_bytes = operator_word.as_slice();
         let op_scalar_slice = op_bytes
             .get(
-                L1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET
-                    ..L1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET.saturating_add(4),
+                BaseL1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET
+                    ..BaseL1BlockInfo::OPERATOR_FEE_SCALAR_OFFSET.saturating_add(4),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Isthmus operator fee scalar byte range"),
             })?;
         let op_const_slice = op_bytes
             .get(
-                L1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET
-                    ..L1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET.saturating_add(8),
+                BaseL1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET
+                    ..BaseL1BlockInfo::OPERATOR_FEE_CONSTANT_OFFSET.saturating_add(8),
             )
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: String::from("invalid Isthmus operator fee constant byte range"),
             })?;
         let da_scalar_bytes = [
             *op_bytes
-                .get(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET)
+                .get(BaseL1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET)
                 .ok_or_else(|| ForkProofError::AssertionFailed {
                     detail: String::from("invalid Jovian DA footprint scalar byte 0"),
                 })?,
             *op_bytes
-                .get(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET.saturating_add(1))
+                .get(BaseL1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET.saturating_add(1))
                 .ok_or_else(|| ForkProofError::AssertionFailed {
                     detail: String::from("invalid Jovian DA footprint scalar byte 1"),
                 })?,
@@ -1227,14 +1234,14 @@ impl EphemeralAnvilHarness {
         let l1_base_fee_scalar = U256::from_be_slice(base_fee_scalar_slice);
         let l1_blob_base_fee_scalar = U256::from_be_slice(blob_fee_scalar_slice);
         let empty_ecotone_scalars =
-            l1_blob_base_fee_scalar.is_zero() && combined_scalars == L1BlockInfo::EMPTY_SCALARS;
+            l1_blob_base_fee_scalar.is_zero() && combined_scalars == BaseL1BlockInfo::EMPTY_SCALARS;
         let l1_fee_overhead = if empty_ecotone_scalars {
             let overhead_word = self
                 .erpc
                 .get_storage_at_pinned(
                     header,
                     BASE_L1_BLOCK_PREDEPLOY,
-                    L1BlockInfo::L1_OVERHEAD_SLOT,
+                    BaseL1BlockInfo::L1_OVERHEAD_SLOT,
                 )
                 .await?;
             Some(U256::from_be_bytes(overhead_word.0))
@@ -1242,8 +1249,8 @@ impl EphemeralAnvilHarness {
             None
         };
 
-        Ok(L1BlockInfo {
-            l2_block: Some(U256::from(target_block_number)),
+        Ok(BaseL1BlockInfo {
+            l2_block: Some(target_block_number),
             l1_base_fee: U256::from_be_bytes(l1_base_fee_word.0),
             l1_fee_overhead,
             l1_base_fee_scalar,
@@ -1253,7 +1260,6 @@ impl EphemeralAnvilHarness {
             operator_fee_constant: Some(U256::from_be_slice(op_const_slice)),
             da_footprint_gas_scalar: Some(u16::from_be_bytes(da_scalar_bytes)),
             empty_ecotone_scalars,
-            tx_l1_cost: None,
         })
     }
 
@@ -1424,7 +1430,13 @@ impl EphemeralAnvilHarness {
     ) -> Result<Readiness, ForkProofError> {
         let start = Instant::now();
         let reserved = format!("127.0.0.1:{port}");
+        let mut ready_backoff = PollBackoff::new(1, READY_POLL_CAP_MS);
         loop {
+            // Register Notify waiter BEFORE checking exit_status/listening_on so no wakeup
+            // from drain_stdout can be lost between the check and await.
+            let notified = self.node.listening_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(status) = self.node.exit_status()? {
                 return self.exited_early(status);
             }
@@ -1441,16 +1453,21 @@ impl EphemeralAnvilHarness {
                     ),
                 });
             }
-            if start.elapsed() >= timeout {
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
                     detail: format!(
                         "ephemeral anvil pid {} did not report listening on {reserved} within {timeout:?}",
                         self.node.pid()
                     ),
                 });
+            };
+            tokio::select! {
+                biased;
+                () = notified => {}
+                () = tokio::time::sleep(ready_backoff.next_delay(remaining)) => {}
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let mut head_backoff = PollBackoff::new(1, READY_POLL_CAP_MS);
         loop {
             let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
                 if let Some(status) = self.node.exit_status()? {
@@ -1487,7 +1504,7 @@ impl EphemeralAnvilHarness {
                     ),
                 });
             };
-            tokio::time::sleep(Duration::from_millis(20).min(sleep_rem)).await;
+            tokio::time::sleep(head_backoff.next_delay(sleep_rem)).await;
         }
     }
 
@@ -1686,19 +1703,7 @@ pub fn build_authorised_proof_mandate(chain: Chain) -> Result<RiskMandate, ForkP
 /// gas accounting for exact 0-wei ETH parity while running genuine `BaseEvm` / Beryl rules.
 #[must_use]
 pub fn zero_l1_fee_base_config(block_number: u64) -> BaseL1FeeConfig {
-    BaseL1FeeConfig::explicit(L1BlockInfo {
-        l2_block: Some(U256::from(block_number)),
-        l1_base_fee: U256::ZERO,
-        l1_fee_overhead: None,
-        l1_base_fee_scalar: U256::ZERO,
-        l1_blob_base_fee: Some(U256::ZERO),
-        l1_blob_base_fee_scalar: Some(U256::ZERO),
-        operator_fee_scalar: Some(U256::ZERO),
-        operator_fee_constant: Some(U256::ZERO),
-        da_footprint_gas_scalar: Some(0),
-        empty_ecotone_scalars: false,
-        tx_l1_cost: None,
-    })
+    BaseL1FeeConfig::zero(block_number)
 }
 
 /// Resolves the workspace root directory from `CARGO_MANIFEST_DIR`.
@@ -3066,6 +3071,47 @@ mod tests {
                 }
             ),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_until_ready_aborts_on_early_exit_and_honors_short_timeout() {
+        // 1. Immediate non-zero exit wakes via Notify EOF instead of waiting for startup_timeout.
+        let (_dir1, mut cfg1) = scripted_node("#!/bin/sh\necho 'boom' >&2\nexit 7\n");
+        cfg1.startup_timeout = Duration::from_secs(5);
+        let exe1 = Arc::new(cfg1.node.qualify().unwrap());
+        let port1 = reserve_loopback_port().unwrap();
+        let started = Instant::now();
+        let err1 = EphemeralAnvilHarness::launch(&cfg1, &exe1, port1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err1, ForkProofError::AnvilProcess { ref detail } if detail.contains("boom")),
+            "expected early-exit AnvilProcess error with stderr, got {err1:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "early exit should abort promptly via Notify, took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Silent child strictly honors a short startup_timeout without overshooting.
+        let (_dir2, mut cfg2) = scripted_node("#!/bin/sh\nexec sleep 5\n");
+        cfg2.startup_timeout = Duration::from_millis(80);
+        let exe2 = Arc::new(cfg2.node.qualify().unwrap());
+        let port2 = reserve_loopback_port().unwrap();
+        let timeout_start = Instant::now();
+        let err2 = EphemeralAnvilHarness::launch(&cfg2, &exe2, port2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, ForkProofError::Timeout { .. }),
+            "expected Timeout for silent child, got {err2:?}"
+        );
+        assert!(
+            timeout_start.elapsed() < Duration::from_secs(2),
+            "short startup_timeout should return promptly, took {:?}",
+            timeout_start.elapsed()
         );
     }
 }

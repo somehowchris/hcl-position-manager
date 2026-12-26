@@ -7,16 +7,14 @@
 //! attribution conservation via `hpm-kernel`, excludes `LookThroughOnly` / pledged layers via
 //! `hpm-kernel::aggregate_tree_nav`, and bounds realizable value by actual exit capacity.
 
+use core::fmt::{self, Write as _};
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
     AssetId, CanonicalWriter, Chain, Debt, Health, PositionId, ProtocolId, ReceiptStandard,
 };
-use hpm_kernel::{
-    CustodyNodeMode, FlatTreeNode, KernelMathError, Rounding, aggregate_tree_nav,
-    verify_claim_attribution,
-};
+use hpm_kernel::{CustodyNodeMode, KernelMathError, Rounding, verify_claim_attribution};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AccountingError;
@@ -76,6 +74,37 @@ pub struct CustodyRootKey {
     pub token_id: Option<U256>,
 }
 
+/// Fixed-capacity stack byte buffer implementing [`fmt::Write`] for zero-heap formatting of
+/// bounded canonical keys such as [`AssetId`].
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let next_len = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+        let dst = self.buf.get_mut(self.len..next_len).ok_or(fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = next_len;
+        Ok(())
+    }
+}
+
 impl CustodyRootKey {
     /// Computes the canonical, domain-separated BLAKE3 digest uniquely identifying this custody root.
     #[must_use]
@@ -83,8 +112,15 @@ impl CustodyRootKey {
         let mut w = CanonicalWriter::new("hpm.dev/v1/custody-root");
         w.write_u64(self.chain.chain_id().0)
             .write_address(self.owner)
-            .write_str(self.protocol.tag())
-            .write_str(&self.receipt_asset.to_string());
+            .write_str(self.protocol.tag());
+        let mut asset_buf = StackBuf::<80>::new();
+        if write!(&mut asset_buf, "{}", self.receipt_asset).is_ok() {
+            w.write_bytes(asset_buf.as_bytes());
+        } else {
+            let mut fallback = String::new();
+            let _ = write!(&mut fallback, "{}", self.receipt_asset);
+            w.write_str(&fallback);
+        }
         match self.token_id {
             Some(id) => {
                 w.write_u8(1).write_u256(id);
@@ -220,6 +256,38 @@ pub struct VerifiedRootAttribution {
     pub rounding_residual: U256,
 }
 
+/// Deduplicated portfolio NAV totals without per-root `canonical_hash()` attribution vectors.
+///
+/// Enforces the exact same acyclicity, conservation, capacity-bounding, and non-double-subtracted
+/// liability invariants as [`DeduplicatedNavSummary`] while skipping per-root EIP-55/BLAKE3
+/// hashing when callers only consume aggregate NAV totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeduplicatedNavTotals {
+    /// Portfolio denominator currency.
+    pub base_currency: AssetId,
+    /// Number of unique effectively held custody roots counted in NAV.
+    pub held_root_count: usize,
+    /// Number of look-through or pledged roots excluded from NAV sum to prevent double counting.
+    pub excluded_look_through_count: usize,
+    /// Gross mark-to-model value across unique held custody roots.
+    pub gross_mark_base: U256,
+    /// Gross capacity-bounded realizable unwind value across unique held custody roots.
+    pub gross_realizable_base: U256,
+    /// Total liabilities NOT already repaid inside unwinds.
+    pub deducted_liabilities_base: U256,
+    /// Net mark-to-model portfolio NAV (`gross_mark - deducted_liabilities`, floored at 0).
+    pub net_mark_base: U256,
+    /// Net realizable portfolio NAV (`gross_realizable - deducted_liabilities`, floored at 0).
+    pub net_realizable_base: U256,
+    /// Mark-to-model insolvency deficit (`deducted_liabilities - gross_mark`, or `0` when solvent).
+    pub mark_insolvency_deficit_base: U256,
+    /// Realizable insolvency deficit (`deducted_liabilities - gross_realizable`, or `0` when
+    /// solvent).
+    pub realizable_insolvency_deficit_base: U256,
+    /// Total capacity shortfall where `observed_quantity > exit_capacity_quantity` (`FC-09`).
+    pub capacity_haircut_base: U256,
+}
+
 /// Deduplicated portfolio NAV summary produced by [`ClaimGraph::compute_deduplicated_nav`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeduplicatedNavSummary {
@@ -295,6 +363,18 @@ impl ClaimGraph {
         Self {
             base_currency,
             claims: Vec::new(),
+            root_index: BTreeMap::new(),
+            attributions: Vec::new(),
+            liabilities: Vec::new(),
+        }
+    }
+
+    /// Creates an empty [`ClaimGraph`] pre-sized for `claim_capacity` custody claims.
+    #[must_use]
+    pub fn with_capacity(base_currency: AssetId, claim_capacity: usize) -> Self {
+        Self {
+            base_currency,
+            claims: Vec::with_capacity(claim_capacity),
             root_index: BTreeMap::new(),
             attributions: Vec::new(),
             liabilities: Vec::new(),
@@ -431,6 +511,18 @@ impl ClaimGraph {
         self.claims.get(idx)
     }
 
+    /// Looks up a registered [`OwnershipClaim`] along with its dense [`ClaimNodeId`].
+    #[must_use]
+    pub fn get_claim_with_id(
+        &self,
+        root: &CustodyRootKey,
+    ) -> Option<(ClaimNodeId, &OwnershipClaim)> {
+        let &id = self.root_index.get(root)?;
+        let idx = usize::try_from(id.0).ok()?;
+        let claim = self.claims.get(idx)?;
+        Some((id, claim))
+    }
+
     /// Verifies that the `pledged_into` graph is strictly acyclic and has no dangling outer
     /// custody root references using O(N) indexed 3-color DFS traversal.
     ///
@@ -499,8 +591,10 @@ impl ClaimGraph {
     }
 
     /// Verifies attribution conservation (`sum(held_attributions) + residual == observed_quantity`)
-    /// for EVERY custody root, delegating directly to `hpm_kernel::verify_claim_attribution` when
-    /// quantities fit in `u128` (and checked `U256` arithmetic for full 256-bit quantities).
+    /// for EVERY registered custody root (including unattributed roots with `total_attributed = 0`
+    /// and `rounding_residual = observed_quantity`), delegating directly to
+    /// `hpm_kernel::verify_claim_attribution` when quantities fit in `u128` (and checked `U256`
+    /// arithmetic for full 256-bit quantities).
     ///
     /// Note: Look-through display branches (`branch_mode == LookThroughOnly`) may inspect the same
     /// receipt for nested UI attribution without violating primary custody conservation, while
@@ -511,40 +605,264 @@ impl ClaimGraph {
     /// Returns [`AccountingError::AttributionExceedsClaim`] if primary attributions for any custody
     /// root exceed its observed onchain balance.
     pub fn verify_all_attributions(&self) -> Result<Vec<VerifiedRootAttribution>, AccountingError> {
-        let mut per_root: BTreeMap<CustodyRootKey, Vec<U256>> = BTreeMap::new();
-        for attr in &self.attributions {
-            if attr.branch_mode == CustodyNodeMode::Held {
-                per_root.entry(attr.root).or_default().push(attr.quantity);
+        Ok(self
+            .verify_all_attributions_indexed()?
+            .into_iter()
+            .map(|(_, verified)| verified)
+            .collect())
+    }
+
+    fn verify_all_attributions_indexed(
+        &self,
+    ) -> Result<Vec<(usize, VerifiedRootAttribution)>, AccountingError> {
+        let mut results = Vec::with_capacity(self.claims.len());
+        if self.attributions.is_empty() {
+            for (idx, claim) in self.claims.iter().enumerate() {
+                results.push((
+                    idx,
+                    VerifiedRootAttribution {
+                        root_hash: claim.root.canonical_hash(),
+                        observed_quantity: claim.observed_quantity,
+                        total_attributed: U256::ZERO,
+                        rounding_residual: claim.observed_quantity,
+                    },
+                ));
             }
+            return Ok(results);
         }
 
-        let mut results = Vec::with_capacity(self.claims.len());
-        for claim in &self.claims {
+        let (offsets, packed) = self.pack_held_attributions()?;
+        let mut scratch_u128: Vec<u128> = Vec::new();
+        for (idx, claim) in self.claims.iter().enumerate() {
             let root_hash = claim.root.canonical_hash();
-            let items = per_root.get(&claim.root).map_or(&[][..], Vec::as_slice);
-            if !claim.is_effectively_held() && !items.is_empty() {
+            let start = offsets.get(idx).copied().unwrap_or(0);
+            let end = offsets.get(idx.saturating_add(1)).copied().unwrap_or(start);
+            let items = packed.get(start..end).unwrap_or(&[]);
+            if items.is_empty() {
+                results.push((
+                    idx,
+                    VerifiedRootAttribution {
+                        root_hash,
+                        observed_quantity: claim.observed_quantity,
+                        total_attributed: U256::ZERO,
+                        rounding_residual: claim.observed_quantity,
+                    },
+                ));
+                continue;
+            }
+            if !claim.is_effectively_held() {
                 return Err(AccountingError::InvalidInput(format!(
                     "pledged or look-through custody root {root_hash} cannot carry primary Held attributions"
                 )));
             }
-            let (total_attributed, residual) =
-                verify_single_root_conservation(root_hash, claim.observed_quantity, items)?;
-            results.push(VerifiedRootAttribution {
-                root_hash,
-                observed_quantity: claim.observed_quantity,
-                total_attributed,
-                rounding_residual: residual,
-            });
+            let (total_attributed, residual) = verify_single_root_conservation(
+                || root_hash,
+                claim.observed_quantity,
+                items,
+                &mut scratch_u128,
+            )?;
+            results.push((
+                idx,
+                VerifiedRootAttribution {
+                    root_hash,
+                    observed_quantity: claim.observed_quantity,
+                    total_attributed,
+                    rounding_residual: residual,
+                },
+            ));
         }
         Ok(results)
+    }
+
+    fn verify_all_attributions_conservation_only(&self) -> Result<(), AccountingError> {
+        if self.attributions.is_empty() {
+            return Ok(());
+        }
+        let (offsets, packed) = self.pack_held_attributions()?;
+        let mut scratch_u128: Vec<u128> = Vec::new();
+        for (idx, claim) in self.claims.iter().enumerate() {
+            let start = offsets.get(idx).copied().unwrap_or(0);
+            let end = offsets.get(idx.saturating_add(1)).copied().unwrap_or(start);
+            let items = packed.get(start..end).unwrap_or(&[]);
+            if items.is_empty() {
+                continue;
+            }
+            if !claim.is_effectively_held() {
+                let root_hash = claim.root.canonical_hash();
+                return Err(AccountingError::InvalidInput(format!(
+                    "pledged or look-through custody root {root_hash} cannot carry primary Held attributions"
+                )));
+            }
+            let _ = verify_single_root_conservation(
+                || claim.root.canonical_hash(),
+                claim.observed_quantity,
+                items,
+                &mut scratch_u128,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Packs primary `Held` attribution quantities by dense [`ClaimNodeId`] using CSR counting
+    /// offsets so conservation checks avoid `BTreeMap<CustodyRootKey, Vec<U256>>` allocations.
+    fn pack_held_attributions(&self) -> Result<(Vec<usize>, Vec<U256>), AccountingError> {
+        let n = self.claims.len();
+        let mut counts = vec![0usize; n];
+        let mut held_total = 0usize;
+        for attr in &self.attributions {
+            if attr.branch_mode != CustodyNodeMode::Held {
+                continue;
+            }
+            let Some(&claim_id) = self.root_index.get(&attr.root) else {
+                return Err(AccountingError::InvalidInput(format!(
+                    "attribution references unregistered custody root {}",
+                    attr.root.canonical_hash()
+                )));
+            };
+            let idx = usize::try_from(claim_id.0)
+                .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+            let count = counts
+                .get_mut(idx)
+                .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
+            *count = count
+                .checked_add(1)
+                .ok_or(AccountingError::Math(KernelMathError::Overflow))?;
+            held_total = held_total
+                .checked_add(1)
+                .ok_or(AccountingError::Math(KernelMathError::Overflow))?;
+        }
+
+        let mut offsets = Vec::with_capacity(n.saturating_add(1));
+        let mut cursors = Vec::with_capacity(n);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for &c in &counts {
+            cursors.push(acc);
+            acc = acc
+                .checked_add(c)
+                .ok_or(AccountingError::Math(KernelMathError::Overflow))?;
+            offsets.push(acc);
+        }
+
+        let mut packed = vec![U256::ZERO; held_total];
+        for attr in &self.attributions {
+            if attr.branch_mode != CustodyNodeMode::Held {
+                continue;
+            }
+            if let Some(&claim_id) = self.root_index.get(&attr.root)
+                && let Ok(idx) = usize::try_from(claim_id.0)
+                && let Some(cursor) = cursors.get_mut(idx)
+            {
+                let pos = *cursor;
+                *cursor = pos.saturating_add(1);
+                if let Some(slot) = packed.get_mut(pos) {
+                    *slot = attr.quantity;
+                }
+            }
+        }
+        Ok((offsets, packed))
+    }
+
+    /// Computes strictly deduplicated portfolio NAV totals across unique held custody roots
+    /// without materializing per-root `canonical_hash()` attribution summaries.
+    ///
+    /// Enforces identical acyclicity, attribution conservation, capacity-bounding, and liability
+    /// invariants as [`Self::compute_deduplicated_nav`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError`] on pledge cycle, attribution conservation breach, or overflow.
+    pub fn compute_deduplicated_nav_totals(
+        &self,
+    ) -> Result<DeduplicatedNavTotals, AccountingError> {
+        self.compute_scoped_nav_totals(None, None)
+    }
+
+    /// Computes strictly deduplicated scoped NAV totals without materializing per-root
+    /// `canonical_hash()` attribution summaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError`] on pledge cycle, attribution conservation breach, or overflow.
+    pub fn compute_scoped_nav_totals(
+        &self,
+        chain_filter: Option<Chain>,
+        protocol_filter: Option<&str>,
+    ) -> Result<DeduplicatedNavTotals, AccountingError> {
+        self.verify_acyclic_pledges()?;
+        self.verify_all_attributions_conservation_only()?;
+        self.aggregate_scoped_nav_totals_unchecked(chain_filter, protocol_filter)
+    }
+
+    fn aggregate_scoped_nav_totals_unchecked(
+        &self,
+        chain_filter: Option<Chain>,
+        protocol_filter: Option<&str>,
+    ) -> Result<DeduplicatedNavTotals, AccountingError> {
+        let mut held_root_count: usize = 0;
+        let mut excluded_look_through_count: usize = 0;
+        let mut gross_mark_u256 = U256::ZERO;
+        let mut gross_realizable_u256 = U256::ZERO;
+        let mut capacity_haircut_base = U256::ZERO;
+
+        for claim in &self.claims {
+            let chain_ok = chain_filter.is_none_or(|c| claim.root.chain == c);
+            let proto_ok =
+                protocol_filter.is_none_or(|p| claim.root.protocol.tag().eq_ignore_ascii_case(p));
+            if !(chain_ok && proto_ok) {
+                continue;
+            }
+            if claim.is_effectively_held() {
+                held_root_count = held_root_count.saturating_add(1);
+                let bounded_realizable = claim.capacity_bounded_realizable_base()?;
+                gross_mark_u256 = gross_mark_u256
+                    .checked_add(claim.mark_value_base)
+                    .ok_or(KernelMathError::Overflow)?;
+                gross_realizable_u256 = gross_realizable_u256
+                    .checked_add(bounded_realizable)
+                    .ok_or(KernelMathError::Overflow)?;
+                let haircut = claim
+                    .realizable_value_base
+                    .saturating_sub(bounded_realizable);
+                capacity_haircut_base = capacity_haircut_base
+                    .checked_add(haircut)
+                    .ok_or(KernelMathError::Overflow)?;
+            } else {
+                excluded_look_through_count = excluded_look_through_count.saturating_add(1);
+            }
+        }
+
+        let deducted_liabilities_base =
+            sum_scoped_deducted_liabilities(&self.liabilities, chain_filter, protocol_filter)?;
+
+        let net_mark_base = gross_mark_u256.saturating_sub(deducted_liabilities_base);
+        let net_realizable_base = gross_realizable_u256.saturating_sub(deducted_liabilities_base);
+        let mark_insolvency_deficit_base =
+            deducted_liabilities_base.saturating_sub(gross_mark_u256);
+        let realizable_insolvency_deficit_base =
+            deducted_liabilities_base.saturating_sub(gross_realizable_u256);
+
+        Ok(DeduplicatedNavTotals {
+            base_currency: self.base_currency,
+            held_root_count,
+            excluded_look_through_count,
+            gross_mark_base: gross_mark_u256,
+            gross_realizable_base: gross_realizable_u256,
+            deducted_liabilities_base,
+            net_mark_base,
+            net_realizable_base,
+            mark_insolvency_deficit_base,
+            realizable_insolvency_deficit_base,
+            capacity_haircut_base,
+        })
     }
 
     /// Computes strictly deduplicated portfolio NAV across unique held custody roots (`FC-09`),
     /// enforcing:
     /// 1. Acyclic pledge lineage (`verify_acyclic_pledges`).
     /// 2. Conservation of all primary claim attributions (`verify_all_attributions`).
-    /// 3. Anti-double-counting tree NAV aggregation via `hpm_kernel::aggregate_tree_nav`
-    ///    (excluding every `LookThroughOnly` and pledged inner receipt!).
+    /// 3. Anti-double-counting checked NAV aggregation (excluding every `LookThroughOnly` and
+    ///    pledged inner receipt!).
     /// 4. Exit capacity bounding (`capacity_bounded_realizable_base`).
     /// 5. Non-double-subtracted liability deduction (`DeductFromGrossNav` only).
     ///
@@ -568,105 +886,84 @@ impl ClaimGraph {
         protocol_filter: Option<&str>,
     ) -> Result<DeduplicatedNavSummary, AccountingError> {
         self.verify_acyclic_pledges()?;
-        let all_verified = self.verify_all_attributions()?;
+        let all_verified = self.verify_all_attributions_indexed()?;
+        let totals = self.aggregate_scoped_nav_totals_unchecked(chain_filter, protocol_filter)?;
 
-        let mut held_root_count: usize = 0;
-        let mut excluded_look_through_count: usize = 0;
-        let mut flat_mark_nodes: Vec<FlatTreeNode> = Vec::with_capacity(self.claims.len());
-        let mut flat_realizable_nodes: Vec<FlatTreeNode> = Vec::with_capacity(self.claims.len());
         let mut verified_attributions: Vec<VerifiedRootAttribution> =
-            Vec::with_capacity(self.claims.len());
-        let mut gross_mark_u256 = U256::ZERO;
-        let mut gross_realizable_u256 = U256::ZERO;
-        let mut capacity_haircut_base = U256::ZERO;
-        let mut all_fit_u128 = true;
-
-        for (claim, verified) in self.claims.iter().zip(all_verified) {
-            let chain_ok = chain_filter.is_none_or(|c| claim.root.chain == c);
-            let proto_ok =
-                protocol_filter.is_none_or(|p| claim.root.protocol.tag().eq_ignore_ascii_case(p));
-            if !(chain_ok && proto_ok) {
-                continue;
-            }
-            verified_attributions.push(verified);
-            let effective_mode = if claim.is_effectively_held() {
-                held_root_count = held_root_count.saturating_add(1);
-                CustodyNodeMode::Held
-            } else {
-                excluded_look_through_count = excluded_look_through_count.saturating_add(1);
-                CustodyNodeMode::LookThroughOnly
-            };
-
-            let bounded_realizable = claim.capacity_bounded_realizable_base()?;
-            if effective_mode == CustodyNodeMode::Held {
-                gross_mark_u256 = gross_mark_u256
-                    .checked_add(claim.mark_value_base)
-                    .ok_or(KernelMathError::Overflow)?;
-                gross_realizable_u256 = gross_realizable_u256
-                    .checked_add(bounded_realizable)
-                    .ok_or(KernelMathError::Overflow)?;
-                let haircut = claim
-                    .realizable_value_base
-                    .saturating_sub(bounded_realizable);
-                capacity_haircut_base = capacity_haircut_base
-                    .checked_add(haircut)
-                    .ok_or(KernelMathError::Overflow)?;
-            }
-
-            if let (Ok(m128), Ok(r128)) = (
-                u128::try_from(claim.mark_value_base),
-                u128::try_from(bounded_realizable),
-            ) {
-                flat_mark_nodes.push(FlatTreeNode {
-                    nav_base: m128,
-                    custody_mode: effective_mode,
-                });
-                flat_realizable_nodes.push(FlatTreeNode {
-                    nav_base: r128,
-                    custody_mode: effective_mode,
-                });
-            } else {
-                all_fit_u128 = false;
+            Vec::with_capacity(all_verified.len());
+        for (idx, verified) in all_verified {
+            if let Some(claim) = self.claims.get(idx) {
+                let chain_ok = chain_filter.is_none_or(|c| claim.root.chain == c);
+                let proto_ok = protocol_filter
+                    .is_none_or(|p| claim.root.protocol.tag().eq_ignore_ascii_case(p));
+                if chain_ok && proto_ok {
+                    verified_attributions.push(verified);
+                }
             }
         }
-
-        // Cross-check held NAV sum directly against `hpm_kernel::aggregate_tree_nav`
-        // (checked kernel arithmetic verified via property & differential testing) whenever all
-        // nodes fit in `u128`!
-        if all_fit_u128 {
-            let kernel_mark = aggregate_tree_nav(&flat_mark_nodes)?;
-            let kernel_realizable = aggregate_tree_nav(&flat_realizable_nodes)?;
-            if U256::from(kernel_mark) != gross_mark_u256
-                || U256::from(kernel_realizable) != gross_realizable_u256
-            {
-                return Err(AccountingError::Math(KernelMathError::InvalidInput));
-            }
-        }
-
-        let deducted_liabilities_base =
-            sum_scoped_deducted_liabilities(&self.liabilities, chain_filter, protocol_filter)?;
-
-        let net_mark_base = gross_mark_u256.saturating_sub(deducted_liabilities_base);
-        let net_realizable_base = gross_realizable_u256.saturating_sub(deducted_liabilities_base);
-        let mark_insolvency_deficit_base =
-            deducted_liabilities_base.saturating_sub(gross_mark_u256);
-        let realizable_insolvency_deficit_base =
-            deducted_liabilities_base.saturating_sub(gross_realizable_u256);
 
         Ok(DeduplicatedNavSummary {
-            base_currency: self.base_currency,
-            held_root_count,
-            excluded_look_through_count,
-            gross_mark_base: gross_mark_u256,
-            gross_realizable_base: gross_realizable_u256,
-            deducted_liabilities_base,
-            net_mark_base,
-            net_realizable_base,
-            mark_insolvency_deficit_base,
-            realizable_insolvency_deficit_base,
-            capacity_haircut_base,
+            base_currency: totals.base_currency,
+            held_root_count: totals.held_root_count,
+            excluded_look_through_count: totals.excluded_look_through_count,
+            gross_mark_base: totals.gross_mark_base,
+            gross_realizable_base: totals.gross_realizable_base,
+            deducted_liabilities_base: totals.deducted_liabilities_base,
+            net_mark_base: totals.net_mark_base,
+            net_realizable_base: totals.net_realizable_base,
+            mark_insolvency_deficit_base: totals.mark_insolvency_deficit_base,
+            realizable_insolvency_deficit_base: totals.realizable_insolvency_deficit_base,
+            capacity_haircut_base: totals.capacity_haircut_base,
             verified_attributions,
         })
+    }
+}
+
+/// Immutable [`ClaimGraph`] whose pledge acyclicity and attribution conservation were verified once.
+///
+/// Allows read-only scoped NAV queries without re-running full graph validation or per-root
+/// hashing on every read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedClaimGraph {
+    graph: ClaimGraph,
+}
+
+impl ValidatedClaimGraph {
+    /// Validates pledge acyclicity and primary attribution conservation once and wraps `graph`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError`] if pledge acyclicity or attribution conservation fails.
+    pub fn validate(graph: ClaimGraph) -> Result<Self, AccountingError> {
+        graph.verify_acyclic_pledges()?;
+        graph.verify_all_attributions_conservation_only()?;
+        Ok(Self { graph })
+    }
+
+    /// Borrows the underlying immutable [`ClaimGraph`].
+    #[must_use]
+    pub const fn graph(&self) -> &ClaimGraph {
+        &self.graph
+    }
+
+    /// Unwraps the underlying [`ClaimGraph`].
+    #[must_use]
+    pub fn into_inner(self) -> ClaimGraph {
+        self.graph
+    }
+
+    /// Computes strictly deduplicated scoped NAV totals reusing the one-time graph validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError::Math`] on 256-bit overflow.
+    pub fn compute_scoped_nav_totals(
+        &self,
+        chain_filter: Option<Chain>,
+        protocol_filter: Option<&str>,
+    ) -> Result<DeduplicatedNavTotals, AccountingError> {
+        self.graph
+            .aggregate_scoped_nav_totals_unchecked(chain_filter, protocol_filter)
     }
 }
 
@@ -690,13 +987,14 @@ fn sum_scoped_deducted_liabilities(
 }
 
 fn verify_single_root_conservation(
-    root_hash: B256,
+    root_hash_lazy: impl FnOnce() -> B256,
     observed: U256,
     items: &[U256],
+    items_128: &mut Vec<u128>,
 ) -> Result<(U256, U256), AccountingError> {
     // Use `hpm_kernel::verify_claim_attribution` directly when values fit in `u128`.
     if let Ok(obs_128) = u128::try_from(observed) {
-        let mut items_128 = Vec::with_capacity(items.len());
+        items_128.clear();
         let mut all_128 = true;
         for &v in items {
             if let Ok(v128) = u128::try_from(v) {
@@ -707,7 +1005,7 @@ fn verify_single_root_conservation(
             }
         }
         if all_128 {
-            match verify_claim_attribution(obs_128, &items_128) {
+            match verify_claim_attribution(obs_128, items_128) {
                 Ok(rem) => {
                     let attributed = obs_128.checked_sub(rem).ok_or(KernelMathError::Underflow)?;
                     return Ok((U256::from(attributed), U256::from(rem)));
@@ -718,7 +1016,7 @@ fn verify_single_root_conservation(
                         sum = sum.checked_add(v).ok_or(KernelMathError::Overflow)?;
                     }
                     return Err(AccountingError::AttributionExceedsClaim {
-                        root_hash,
+                        root_hash: root_hash_lazy(),
                         observed,
                         attributed: sum,
                     });
@@ -733,12 +1031,13 @@ fn verify_single_root_conservation(
     for &item in items {
         total = total.checked_add(item).ok_or(KernelMathError::Overflow)?;
     }
-    let residual = observed
-        .checked_sub(total)
-        .ok_or(AccountingError::AttributionExceedsClaim {
-            root_hash,
-            observed,
-            attributed: total,
-        })?;
+    let residual =
+        observed
+            .checked_sub(total)
+            .ok_or_else(|| AccountingError::AttributionExceedsClaim {
+                root_hash: root_hash_lazy(),
+                observed,
+                attributed: total,
+            })?;
     Ok((total, residual))
 }

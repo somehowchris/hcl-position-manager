@@ -52,6 +52,13 @@ export interface FormatDecimalOptions {
   prefixAtLeast?: boolean;
 }
 
+function countSignificantFractionDigits(trimmed: string): number {
+  const dotIdx = trimmed.indexOf(".");
+  if (dotIdx < 0) return 0;
+  const frac = trimmed.slice(dotIdx + 1).replace(/0+$/, "");
+  return frac.length;
+}
+
 export function formatDecimalString(
   decimalStr: string,
   options: FormatDecimalOptions,
@@ -60,7 +67,7 @@ export function formatDecimalString(
     locale,
     signed = false,
     minimumFractionDigits = 2,
-    maximumFractionDigits = 2,
+    maximumFractionDigits,
     compact = false,
     prefixAtLeast = false,
   } = options;
@@ -72,19 +79,27 @@ export function formatDecimalString(
   }
 
   // Strictly suppress signed zero ("+0.00" / "−0.00" -> "0.00")
-  const isZero = numericVal === 0 || Math.abs(numericVal) < 1e-12;
+  const isZero = numericVal === 0;
   const normalizedZero = isZero ? 0 : numericVal;
 
+  const sigFrac = countSignificantFractionDigits(trimmed);
+  const resolvedMaxFrac =
+    maximumFractionDigits !== undefined
+      ? Math.max(minimumFractionDigits, maximumFractionDigits)
+      : Math.min(6, Math.max(minimumFractionDigits, sigFrac));
+
   const absVal = Math.abs(normalizedZero);
-  if (absVal > 0 && absVal < 0.0001 && maximumFractionDigits <= 4 && !compact) {
+  const smallThreshold = resolvedMaxFrac <= 4 ? 0.0001 : 10 ** -resolvedMaxFrac;
+  if (absVal > 0 && absVal < smallThreshold && !compact) {
     const signPrefix = normalizedZero < 0 ? UNICODE_MINUS : signed ? "+" : "";
-    return `${prefixAtLeast ? "≥ " : ""}${signPrefix}<0.0001`;
+    const thresholdText = resolvedMaxFrac <= 4 ? "<0.0001" : `<0.${"0".repeat(resolvedMaxFrac - 1)}1`;
+    return `${prefixAtLeast ? "≥ " : ""}${signPrefix}${thresholdText}`;
   }
 
   const nf = new Intl.NumberFormat(intlLocaleFor(locale), {
     minimumFractionDigits: compact ? 2 : minimumFractionDigits,
-    maximumFractionDigits: compact ? 2 : maximumFractionDigits,
-    signDisplay: signed && !isZero ? "always" : "auto",
+    maximumFractionDigits: compact ? 2 : resolvedMaxFrac,
+    signDisplay: signed ? "exceptZero" : "negative",
     notation: compact ? "compact" : "standard",
   });
 
@@ -160,31 +175,108 @@ export function truncateAddress(address: string, head = 6, tail = 4): string {
   return `${address.slice(0, head + 2)}…${address.slice(-tail)}`;
 }
 
+const TWO_DIGIT: readonly string[] = Array.from({ length: 60 }, (_, i) =>
+  i < 10 ? `0${i}` : String(i),
+);
+const UTC_ISO_DAY_CACHE_MAX = 2048;
+const utcIsoDayCache = new Map<number, string>();
+/** Exclusive upper bound for 4-digit UTC years (`9999-12-31T23:59:59.999Z` -> `253402300800`). */
+const UTC_YEAR_10000_UNIX_SECS = 253_402_300_800;
+const UTC_YEAR_10000_UNIX_MS = UTC_YEAR_10000_UNIX_SECS * 1000;
+
+/**
+ * Mirrors ECMAScript `TimeClip(ToIntegerOrInfinity(unixSecs * 1000))` for `[1970..9999]` UTC.
+ * Any non-finite, negative (pre-1970), or >= year-10000 timestamp returns `null` so callers
+ * fall back directly to `new Date(unixSecs * 1000)` for 100% bit-exact parity.
+ */
+function toFastUtcSeconds(unixSecs: number): number | null {
+  if (!Number.isFinite(unixSecs) || unixSecs < 0 || unixSecs >= UTC_YEAR_10000_UNIX_SECS) {
+    return null;
+  }
+  if (Number.isInteger(unixSecs)) {
+    return unixSecs === 0 ? 0 : unixSecs;
+  }
+  const ms = Math.trunc(unixSecs * 1000);
+  if (ms < 0 || ms >= UTC_YEAR_10000_UNIX_MS) {
+    return null;
+  }
+  return Math.floor(ms / 1000);
+}
+
+function formatUtcIsoDay(daysSinceEpoch: number): string {
+  const cached = utcIsoDayCache.get(daysSinceEpoch);
+  if (cached !== undefined) return cached;
+  // Howard Hinnant's proleptic Gregorian `civil_from_days` (exact parity with ECMAScript UTC Date)
+  const z = daysSinceEpoch + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365,
+  );
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp + (mp < 10 ? 3 : -9);
+  const year = y + (month <= 2 ? 1 : 0);
+  const formatted = `${year}-${TWO_DIGIT[month]}-${TWO_DIGIT[day]}`;
+  if (utcIsoDayCache.size >= UTC_ISO_DAY_CACHE_MAX) {
+    const oldest = utcIsoDayCache.keys().next().value;
+    if (oldest !== undefined) utcIsoDayCache.delete(oldest);
+  }
+  utcIsoDayCache.set(daysSinceEpoch, formatted);
+  return formatted;
+}
+
 export function formatUtcTimestamp(unixSecs: number): string {
-  const d = new Date(unixSecs * 1000);
-  const yyyy = d.getUTCFullYear();
-  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(d.getUTCDate()).padStart(2, "0");
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const min = String(d.getUTCMinutes()).padStart(2, "0");
-  const sec = String(d.getUTCSeconds()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec} UTC`;
+  const totalSecs = toFastUtcSeconds(unixSecs);
+  if (totalSecs === null) {
+    const d = new Date(unixSecs * 1000);
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const min = String(d.getUTCMinutes()).padStart(2, "0");
+    const sec = String(d.getUTCSeconds()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec} UTC`;
+  }
+  const days = Math.floor(totalSecs / 86400);
+  const daySecs = totalSecs - days * 86400;
+  const hh = (daySecs / 3600) | 0;
+  const rem = daySecs - hh * 3600;
+  const min = (rem / 60) | 0;
+  const sec = rem - min * 60;
+  return `${formatUtcIsoDay(days)} ${TWO_DIGIT[hh]}:${TWO_DIGIT[min]}:${TWO_DIGIT[sec]} UTC`;
 }
 
 export function formatUtcIsoDate(unixSecs: number): string {
-  const d = new Date(unixSecs * 1000);
-  const yyyy = d.getUTCFullYear();
-  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(d.getUTCDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+  const totalSecs = toFastUtcSeconds(unixSecs);
+  if (totalSecs === null) {
+    const d = new Date(unixSecs * 1000);
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  return formatUtcIsoDay(Math.floor(totalSecs / 86400));
 }
 
 export function formatUtcTimeOnly(unixSecs: number): string {
-  const d = new Date(unixSecs * 1000);
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const min = String(d.getUTCMinutes()).padStart(2, "0");
-  const sec = String(d.getUTCSeconds()).padStart(2, "0");
-  return `${hh}:${min}:${sec} UTC`;
+  const totalSecs = toFastUtcSeconds(unixSecs);
+  if (totalSecs === null) {
+    const d = new Date(unixSecs * 1000);
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const min = String(d.getUTCMinutes()).padStart(2, "0");
+    const sec = String(d.getUTCSeconds()).padStart(2, "0");
+    return `${hh}:${min}:${sec} UTC`;
+  }
+  const days = Math.floor(totalSecs / 86400);
+  const daySecs = totalSecs - days * 86400;
+  const hh = (daySecs / 3600) | 0;
+  const rem = daySecs - hh * 3600;
+  const min = (rem / 60) | 0;
+  const sec = rem - min * 60;
+  return `${TWO_DIGIT[hh]}:${TWO_DIGIT[min]}:${TWO_DIGIT[sec]} UTC`;
 }
 
 export function formatDurationMinSec(totalSeconds: number): string {

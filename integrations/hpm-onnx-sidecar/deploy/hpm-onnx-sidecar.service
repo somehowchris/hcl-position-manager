@@ -1,0 +1,80 @@
+# HPM ONNX Sentinel Sidecar systemd Unit (SPEC-14 §4.1 / ADR-030)
+# Isolated OS process:
+#   - 512 MiB RAM hard cap, 2 CPUs via cgroups v2 (`hpm-onnx-sidecar.slice`)
+#   - Zero network egress (`PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`)
+#   - Local UDS only (`/run/hpm/onnx-sidecar.sock`, mode 0600, SO_PEERCRED UID 65532)
+#   - Fail-closed startup SHA-256 + golden-vector + dual-engine parity attestation (E9121)
+
+[Unit]
+Description=HPM Isolated ONNX Inference Sidecar (SPEC-14 Subsystem B)
+After=local-fs.target
+PartOf=hpm-sentinel.target
+
+[Service]
+Type=simple
+Slice=hpm-onnx-sidecar.slice
+User=65532
+Group=65532
+UMask=0077
+RuntimeDirectory=hpm
+RuntimeDirectoryMode=0700
+
+Environment=RUST_LOG=info
+Environment=HPM_ONNX_MANIFEST=/etc/hpm/models/manifest.toml
+Environment=HPM_ONNX_BASE_DIR=/etc/hpm
+Environment=HPM_ONNX_SOCKET=/run/hpm/onnx-sidecar.sock
+Environment=HPM_ONNX_ALLOWED_UIDS=65532
+Environment=HPM_ONNX_JSON_LOGS=true
+# Optional when built with `--features ort-dynamic` for air-gapped C++ ONNX Runtime:
+# Environment=ORT_DYLIB_PATH=/usr/lib/hpm/libonnxruntime.so
+
+ExecStart=/usr/local/bin/hpm-onnx-sidecar
+
+# Fast supervisor auto-restart on OOM/SIGKILL; Sentinel degrades cleanly (W9151)
+# without ever blocking Reth ExExEvent::FinishedHeight.
+Restart=always
+RestartSec=500ms
+StartLimitIntervalSec=30
+StartLimitBurst=10
+TimeoutStopSec=5s
+
+# --- Cgroups v2 Hard Ceilings (belt-and-suspenders alongside Slice) ---
+MemoryHigh=448M
+MemoryMax=512M
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=32
+
+# --- Zero Network Egress (ADR-001 / STM-05) ---
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# --- Filesystem & Privilege Sandboxing ---
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/etc/hpm/models
+ReadWritePaths=/run/hpm
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

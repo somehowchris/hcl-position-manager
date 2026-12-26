@@ -1,5 +1,5 @@
-//! Stable diagnostic code registry (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`, `W6xxx`), structured
-//! diagnostics, and machine-applicable text remediations (`SPEC-01 §8.3`).
+//! Stable diagnostic code registry (`E0xxx..E9xxx`, `W2xxx`, `W3xxx`, `W5xxx`, `W6xxx`, `W9xxx`),
+//! structured diagnostics, and machine-applicable text remediations (`SPEC-01 §8.3`, `ADR-030`).
 
 use core::fmt;
 
@@ -362,6 +362,86 @@ pub enum DiagCode {
     E8108,
     /// Irreversible effect was not accepted.
     E8109,
+
+    // === Schema 2.1.0: Reth ExEx live protection, ONNX sentinel & state indexing (ADR-030) ===
+
+    // --- E90xx: Shared ExEx Core & Arbitrum Nitro Adapter (ADR-030, SPEC-14 §5.4, SPEC-15 §5.5) ---
+    /// `ExEx` WAL or durable checkpoint is corrupt or unreadable (`ExExWalOrCheckpointCorrupt`).
+    E9001,
+    /// Canonical chain reorganization depth exceeded retained `ExEx` undo history (`ExExReorgDepthExceeded`).
+    E9002,
+    /// Canonical block parent hash or height does not continue the pinned overlay state (`OverlayPinContinuityMismatch`).
+    E9003,
+    /// Arbitrum Nitro sequencer feed sequence gap or transport disconnect detected (`NitroFeedSequenceGapOrDisconnect`).
+    E9004,
+    /// `ExEx` durable `FinishedHeight` watermark stalled behind the chain tip (`ExExFinishedHeightStalled`).
+    E9005,
+    /// Arbitrum Nitro sequencer feed message failed signature verification (`NitroFeedSignatureInvalid`).
+    E9006,
+    /// `ExEx` local IPC frame failed magic, CRC32C, or rkyv bytecheck validation (`ExExIpcFramingOrBytecheckError`).
+    E9007,
+
+    // --- E91xx: ExEx #1 Sentinel Hard Errors (SPEC-14 §5.4) ---
+    /// Protection policy weakens or violates the strategy risk mandate (`ProtectPolicyMandateViolation`).
+    E9100,
+    /// Protection policy basis-point threshold or safety multiplier is out of bounds (`ProtectPolicyInvalidThresholdBps`).
+    E9101,
+    /// Protection policy exit recipient is neither the holder nor an allowed mandate recipient (`ProtectPolicyForeignRecipient`).
+    E9102,
+    /// No valid hot exit route or unwind plan is available for the triggered position (`SentinelHotExitRouteUnavailable`).
+    E9110,
+    /// Unconfirmed threat transaction failed Layer-1 anti-bait credibility verification (`SentinelAntiBaitCredibilityFailed`).
+    E9111,
+    /// Rolling 24-hour protection cost budget exhausted; automated exits paused (`SentinelGriefingBudgetExhausted`).
+    E9112,
+    /// ONNX inference sidecar returned a protocol or transport error (`SentinelOnnxSidecarProtocolError`).
+    E9120,
+    /// ONNX model SHA-256 digest or golden-vector self-test mismatched manifest pin (`SentinelOnnxManifestMismatch`).
+    E9121,
+    /// ONNX sidecar verdict probabilities are malformed or do not sum to 10,000 bps (`SentinelOnnxInvalidVerdict`).
+    E9122,
+    /// Guardian execution IPC peer credentials, HMAC authentication, or intent sequence check failed (`SentinelGuardianIpcAuthFailed`).
+    E9130,
+
+    // --- W91xx: ExEx #1 Sentinel Non-Blocking Warnings (SPEC-14 §5.4) ---
+    /// Protection trigger fired in shadow mode; logged without dispatching execution (`SentinelShadowModeAlert`).
+    W9150,
+    /// ONNX inference sidecar unavailable or timed out; degraded to deterministic mode (`SentinelOnnxSidecarDegraded`).
+    W9151,
+    /// Preconfirmation subblock parent hash mismatched canonical Layer-0 tip; discarded (`SentinelPreconfBaseMismatch`).
+    W9152,
+    /// Sentinel watchlist revision is not yet acknowledged by the `ExEx` indexer (`SentinelWatchlistUnsynced`).
+    W9153,
+    /// Sentinel speculative simulation queue saturated; oldest lower-priority candidate dropped (`SentinelSimQueueBackpressure`).
+    W9154,
+    /// ONNX verdict uncertainty exceeded threshold; forced to alert-only handling (`SentinelHighUncertaintyAlertOnly`).
+    W9155,
+
+    // --- E92xx: ExEx #2 Universal Discovery & State Indexer Errors (SPEC-15 §5.5) ---
+    /// Direct storage-slot decoder drifted from local REVM view check; switched to Tier-B fallback (`SlotDecoderDriftDetected`).
+    E9201,
+    /// Required Channel-3 selective REVM deep-call trace failed on a watched target (`SelectiveTraceRequiredTargetFailed`).
+    E9202,
+    /// Protocol factory creation log payload could not be decoded cleanly (`FactoryCreationLogCorrupt`).
+    E9203,
+    /// Required auxiliary undo delta is missing for a committed block in the `ExEx` journal (`UndoJournalAuxDeltaMissing`).
+    E9204,
+    /// Candidate `PoolSnapshot` v8 failed pre-publication invariant validation (`PoolSnapshotV8InvariantViolation`).
+    E9205,
+    /// Bootstrap snapshot block hash or state root mismatched the local execution node (`BackfillBootstrapStateRootMismatch`).
+    E9206,
+    /// Critical bridge pause, ISM change, ARM curse, or disputed root anomaly detected (`BridgeCriticalRiskAnomaly`).
+    E9207,
+
+    // --- W92xx: ExEx #2 Universal Discovery & State Indexer Warnings (SPEC-15 §5.5) ---
+    /// Newly deployed contract matched heuristic pool fingerprint and was quarantined from active routing (`UnknownContractQuarantinedHeuristic`).
+    W9250,
+    /// Channel-3 selective REVM trace budget exceeded; trimmed lower-priority traces while retaining exact post-block state (`SelectiveTraceBudgetTrimmed`).
+    W9251,
+    /// Slow `ExEx` IPC subscriber lagged on lane 1; intermediate snapshot notifications coalesced (`SlowIpcSubscriberCoalesced`).
+    W9252,
+    /// Local node lacks historical receipts for cold start; fell back to local eRPC bootstrap (`PrunedNodeErpcBootstrapFallback`).
+    W9253,
 }
 
 impl DiagCode {
@@ -516,6 +596,40 @@ impl DiagCode {
         Self::E8107,
         Self::E8108,
         Self::E8109,
+        Self::E9001,
+        Self::E9002,
+        Self::E9003,
+        Self::E9004,
+        Self::E9005,
+        Self::E9006,
+        Self::E9007,
+        Self::E9100,
+        Self::E9101,
+        Self::E9102,
+        Self::E9110,
+        Self::E9111,
+        Self::E9112,
+        Self::E9120,
+        Self::E9121,
+        Self::E9122,
+        Self::E9130,
+        Self::W9150,
+        Self::W9151,
+        Self::W9152,
+        Self::W9153,
+        Self::W9154,
+        Self::W9155,
+        Self::E9201,
+        Self::E9202,
+        Self::E9203,
+        Self::E9204,
+        Self::E9205,
+        Self::E9206,
+        Self::E9207,
+        Self::W9250,
+        Self::W9251,
+        Self::W9252,
+        Self::W9253,
     ];
 
     /// Returns the canonical diagnostic code string (e.g., `"E3032"`).
@@ -674,6 +788,40 @@ impl DiagCode {
             Self::E8107 => "E8107",
             Self::E8108 => "E8108",
             Self::E8109 => "E8109",
+            Self::E9001 => "E9001",
+            Self::E9002 => "E9002",
+            Self::E9003 => "E9003",
+            Self::E9004 => "E9004",
+            Self::E9005 => "E9005",
+            Self::E9006 => "E9006",
+            Self::E9007 => "E9007",
+            Self::E9100 => "E9100",
+            Self::E9101 => "E9101",
+            Self::E9102 => "E9102",
+            Self::E9110 => "E9110",
+            Self::E9111 => "E9111",
+            Self::E9112 => "E9112",
+            Self::E9120 => "E9120",
+            Self::E9121 => "E9121",
+            Self::E9122 => "E9122",
+            Self::E9130 => "E9130",
+            Self::W9150 => "W9150",
+            Self::W9151 => "W9151",
+            Self::W9152 => "W9152",
+            Self::W9153 => "W9153",
+            Self::W9154 => "W9154",
+            Self::W9155 => "W9155",
+            Self::E9201 => "E9201",
+            Self::E9202 => "E9202",
+            Self::E9203 => "E9203",
+            Self::E9204 => "E9204",
+            Self::E9205 => "E9205",
+            Self::E9206 => "E9206",
+            Self::E9207 => "E9207",
+            Self::W9250 => "W9250",
+            Self::W9251 => "W9251",
+            Self::W9252 => "W9252",
+            Self::W9253 => "W9253",
         }
     }
 
@@ -687,7 +835,17 @@ impl DiagCode {
             | Self::W6109
             | Self::W6110
             | Self::W6111
-            | Self::W6114 => Severity::Warning,
+            | Self::W6114
+            | Self::W9150
+            | Self::W9151
+            | Self::W9152
+            | Self::W9153
+            | Self::W9154
+            | Self::W9155
+            | Self::W9250
+            | Self::W9251
+            | Self::W9252
+            | Self::W9253 => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -882,6 +1040,94 @@ impl DiagCode {
             Self::E8107 => "Outstanding Safe transaction at this nonce.",
             Self::E8108 => "Transfer to a recipient never paid before was not accepted.",
             Self::E8109 => "Irreversible effect was not accepted.",
+            Self::E9001 => "ExEx WAL or durable checkpoint is corrupt or unreadable.",
+            Self::E9002 => {
+                "Canonical chain reorganization depth exceeded retained ExEx undo history."
+            }
+            Self::E9003 => {
+                "Canonical block parent hash or height does not continue the pinned overlay state."
+            }
+            Self::E9004 => {
+                "Arbitrum Nitro sequencer feed sequence gap or transport disconnect detected."
+            }
+            Self::E9005 => "ExEx durable FinishedHeight watermark stalled behind the chain tip.",
+            Self::E9006 => "Arbitrum Nitro sequencer feed message failed signature verification.",
+            Self::E9007 => {
+                "ExEx local IPC frame failed magic, CRC32C, or rkyv bytecheck validation."
+            }
+            Self::E9100 => "Protection policy weakens or violates the strategy risk mandate.",
+            Self::E9101 => {
+                "Protection policy basis-point threshold or safety multiplier is out of bounds."
+            }
+            Self::E9102 => {
+                "Protection policy exit recipient is neither the holder nor an allowed mandate recipient."
+            }
+            Self::E9110 => {
+                "No valid hot exit route or unwind plan is available for the triggered position."
+            }
+            Self::E9111 => {
+                "Unconfirmed threat transaction failed Layer-1 anti-bait credibility verification."
+            }
+            Self::E9112 => {
+                "Rolling 24-hour protection cost budget exhausted; automated exits paused."
+            }
+            Self::E9120 => "ONNX inference sidecar returned a protocol or transport error.",
+            Self::E9121 => {
+                "ONNX model SHA-256 digest or golden-vector self-test mismatched manifest pin."
+            }
+            Self::E9122 => {
+                "ONNX sidecar verdict probabilities are malformed or do not sum to 10,000 bps."
+            }
+            Self::E9130 => {
+                "Guardian execution IPC peer credentials, HMAC authentication, or intent sequence check failed."
+            }
+            Self::W9150 => {
+                "Protection trigger fired in shadow mode; logged without dispatching execution."
+            }
+            Self::W9151 => {
+                "ONNX inference sidecar unavailable or timed out; degraded to deterministic mode."
+            }
+            Self::W9152 => {
+                "Preconfirmation subblock parent hash mismatched canonical Layer-0 tip; discarded."
+            }
+            Self::W9153 => {
+                "Sentinel watchlist revision is not yet acknowledged by the ExEx indexer."
+            }
+            Self::W9154 => {
+                "Sentinel speculative simulation queue saturated; oldest lower-priority candidate dropped."
+            }
+            Self::W9155 => {
+                "ONNX verdict uncertainty exceeded threshold; forced to alert-only handling."
+            }
+            Self::E9201 => {
+                "Direct storage-slot decoder drifted from local REVM view check; switched to Tier-B fallback."
+            }
+            Self::E9202 => {
+                "Required Channel-3 selective REVM deep-call trace failed on a watched target."
+            }
+            Self::E9203 => "Protocol factory creation log payload could not be decoded cleanly.",
+            Self::E9204 => {
+                "Required auxiliary undo delta is missing for a committed block in the ExEx journal."
+            }
+            Self::E9205 => "Candidate PoolSnapshot v8 failed pre-publication invariant validation.",
+            Self::E9206 => {
+                "Bootstrap snapshot block hash or state root mismatched the local execution node."
+            }
+            Self::E9207 => {
+                "Critical bridge pause, ISM change, ARM curse, or disputed root anomaly detected."
+            }
+            Self::W9250 => {
+                "Newly deployed contract matched heuristic pool fingerprint and was quarantined from active routing."
+            }
+            Self::W9251 => {
+                "Channel-3 selective REVM trace budget exceeded; trimmed lower-priority traces while retaining exact post-block state."
+            }
+            Self::W9252 => {
+                "Slow ExEx IPC subscriber lagged on lane 1; intermediate snapshot notifications coalesced."
+            }
+            Self::W9253 => {
+                "Local node lacks historical receipts for cold start; fell back to local eRPC bootstrap."
+            }
         }
     }
 
@@ -1038,6 +1284,40 @@ impl DiagCode {
             | Self::E8107
             | Self::E8108
             | Self::E8109 => "I/O, CLI & Execution",
+            Self::E9001
+            | Self::E9002
+            | Self::E9003
+            | Self::E9004
+            | Self::E9005
+            | Self::E9006
+            | Self::E9007
+            | Self::E9100
+            | Self::E9101
+            | Self::E9102
+            | Self::E9110
+            | Self::E9111
+            | Self::E9112
+            | Self::E9120
+            | Self::E9121
+            | Self::E9122
+            | Self::E9130
+            | Self::W9150
+            | Self::W9151
+            | Self::W9152
+            | Self::W9153
+            | Self::W9154
+            | Self::W9155
+            | Self::E9201
+            | Self::E9202
+            | Self::E9203
+            | Self::E9204
+            | Self::E9205
+            | Self::E9206
+            | Self::E9207
+            | Self::W9250
+            | Self::W9251
+            | Self::W9252
+            | Self::W9253 => "ExEx Live Protection & Indexing",
         }
     }
 
@@ -1199,16 +1479,81 @@ impl DiagCode {
             | Self::E8107
             | Self::E8108
             | Self::E8109 => DiagSchema::V2,
+            Self::E9001
+            | Self::E9002
+            | Self::E9003
+            | Self::E9004
+            | Self::E9005
+            | Self::E9006
+            | Self::E9007
+            | Self::E9100
+            | Self::E9101
+            | Self::E9102
+            | Self::E9110
+            | Self::E9111
+            | Self::E9112
+            | Self::E9120
+            | Self::E9121
+            | Self::E9122
+            | Self::E9130
+            | Self::W9150
+            | Self::W9151
+            | Self::W9152
+            | Self::W9153
+            | Self::W9154
+            | Self::W9155
+            | Self::E9201
+            | Self::E9202
+            | Self::E9203
+            | Self::E9204
+            | Self::E9205
+            | Self::E9206
+            | Self::E9207
+            | Self::W9250
+            | Self::W9251
+            | Self::W9252
+            | Self::W9253 => DiagSchema::V21,
         }
     }
 
     /// Numeric part of the code (`E2103` → `2103`): the order of
     /// [`DiagnosticEnvelope::sort_canonical`] (`SPEC-01 §1`).
-    fn number(self) -> u16 {
-        self.as_str()
-            .get(1..)
-            .and_then(|digits| digits.parse().ok())
-            .unwrap_or(u16::MAX)
+    #[inline]
+    const fn number(self) -> u16 {
+        let &[_, b0, b1, b2, b3] = self.as_str().as_bytes() else {
+            return u16::MAX;
+        };
+        let d0 = b0.wrapping_sub(b'0');
+        let d1 = b1.wrapping_sub(b'0');
+        let d2 = b2.wrapping_sub(b'0');
+        let d3 = b3.wrapping_sub(b'0');
+        if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+            return u16::MAX;
+        }
+        let n0 = u16::from_le_bytes([d0, 0]);
+        let n1 = u16::from_le_bytes([d1, 0]);
+        let n2 = u16::from_le_bytes([d2, 0]);
+        let n3 = u16::from_le_bytes([d3, 0]);
+        n0.wrapping_mul(1000)
+            .wrapping_add(n1.wrapping_mul(100))
+            .wrapping_add(n2.wrapping_mul(10))
+            .wrapping_add(n3)
+    }
+
+    #[inline]
+    fn cmp_canonical(self, other: Self) -> core::cmp::Ordering {
+        if self == other {
+            return core::cmp::Ordering::Equal;
+        }
+        self.number().cmp(&other.number()).then_with(|| {
+            let a_str = self.as_str();
+            let b_str = other.as_str();
+            a_str
+                .as_bytes()
+                .first()
+                .cmp(&b_str.as_bytes().first())
+                .then_with(|| a_str.cmp(b_str))
+        })
     }
 }
 
@@ -1223,15 +1568,18 @@ pub enum DiagSchema {
     V1,
     /// Schema 2.0.0 (`"2.0.0"`), the desired-state strategies, rolling out in DS-1 to DS-4b.
     V2,
+    /// Schema 2.1.0 (`"2.1.0"`), Reth `ExEx` live protection, ONNX sentinel, and state indexing (`ADR-030`).
+    V21,
 }
 
 impl DiagSchema {
-    /// Version string as `diagnostics.json` writes it (`"1.0.0"` or `"2.0.0"`).
+    /// Version string as `diagnostics.json` writes it (`"1.0.0"`, `"2.0.0"`, or `"2.1.0"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::V1 => "1.0.0",
             Self::V2 => "2.0.0",
+            Self::V21 => "2.1.0",
         }
     }
 }
@@ -1290,7 +1638,7 @@ pub struct Remediation {
 /// Concrete structured diagnostic (zero `miette` dependency in `hpm-domain`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
-    /// Stable diagnostic code (`E0xxx..E8xxx`, `W2xxx`, `W3xxx`, `W6xxx`).
+    /// Stable diagnostic code (`E0xxx..E9xxx`, `W2xxx`, `W3xxx`, `W5xxx`, `W6xxx`, `W9xxx`).
     pub code: DiagCode,
     /// Severity level.
     pub severity: Severity,
@@ -1389,8 +1737,7 @@ impl DiagnosticEnvelope {
             let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
             key_a
                 .cmp(&key_b)
-                .then_with(|| a.code.number().cmp(&b.code.number()))
-                .then_with(|| a.code.as_str().cmp(b.code.as_str()))
+                .then_with(|| a.code.cmp_canonical(b.code))
                 .then_with(|| a.message.cmp(&b.message))
         });
     }
@@ -1467,6 +1814,7 @@ mod tests {
             "6" => Some("Offchain Runtime & Routing"),
             "7" => Some("Simulation & Fork Proofs"),
             "8" => Some("I/O, CLI & Execution"),
+            "9" => Some("ExEx Live Protection & Indexing"),
             _ => None,
         }
     }
@@ -1525,12 +1873,18 @@ mod tests {
 
     #[test]
     fn diag_schema_v2_codes_are_appended_once() {
-        let split = DiagCode::ALL
+        let split_v2 = DiagCode::ALL
             .iter()
             .position(|&c| c == DiagCode::E8020)
             .and_then(|last_v1| last_v1.checked_add(1))
             .expect("E8020 is the last schema 1.x code");
-        let (v1, v2) = DiagCode::ALL.split_at(split);
+        let split_v21 = DiagCode::ALL
+            .iter()
+            .position(|&c| c == DiagCode::E8109)
+            .and_then(|last_v2| last_v2.checked_add(1))
+            .expect("E8109 is the last schema 2.0.0 code");
+        let (v1, rest) = DiagCode::ALL.split_at(split_v2);
+        let (v2, v21) = rest.split_at(split_v21.saturating_sub(split_v2));
         assert!(
             v1.iter().all(|c| c.since_schema() == DiagSchema::V1),
             "schema 1.x codes"
@@ -1539,6 +1893,10 @@ mod tests {
             v2.iter().all(|c| c.since_schema() == DiagSchema::V2),
             "schema 2.0.0 codes"
         );
+        assert!(
+            v21.iter().all(|c| c.since_schema() == DiagSchema::V21),
+            "schema 2.1.0 ExEx codes"
+        );
         let v2_names: Vec<&str> = v2.iter().map(|c| c.as_str()).collect();
         let design_rows = design_v2_rows();
         let design_names: Vec<&str> = design_rows.iter().map(|(code, _)| code.as_str()).collect();
@@ -1546,6 +1904,45 @@ mod tests {
             v2_names, design_names,
             "the schema 2.0.0 codes are design §3.7's"
         );
+    }
+
+    #[test]
+    fn diag_exex_v21_codes_cover_core_sentinel_and_indexer_bands() {
+        let v21: Vec<DiagCode> = DiagCode::ALL
+            .iter()
+            .copied()
+            .filter(|c| c.since_schema() == DiagSchema::V21)
+            .collect();
+        let names: Vec<&str> = v21.iter().map(|c| c.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "E9001", "E9002", "E9003", "E9004", "E9005", "E9006", "E9007", "E9100", "E9101",
+                "E9102", "E9110", "E9111", "E9112", "E9120", "E9121", "E9122", "E9130", "W9150",
+                "W9151", "W9152", "W9153", "W9154", "W9155", "E9201", "E9202", "E9203", "E9204",
+                "E9205", "E9206", "E9207", "W9250", "W9251", "W9252", "W9253",
+            ],
+            "ADR-030 / SPEC-14 / SPEC-15 exact E9xxx and W9xxx registry"
+        );
+        let nums: Vec<u16> = v21.iter().map(|c| c.number()).collect();
+        assert!(
+            nums.windows(2).all(|pair| pair.first() < pair.get(1)),
+            "schema 2.1.0 codes are appended in strictly increasing numeric order"
+        );
+        let warnings: Vec<&str> = v21
+            .iter()
+            .filter(|c| c.default_severity() == Severity::Warning)
+            .map(|c| c.as_str())
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "W9150", "W9151", "W9152", "W9153", "W9154", "W9155", "W9250", "W9251", "W9252",
+                "W9253",
+            ],
+            "all W91xx and W92xx codes carry Warning severity"
+        );
+        assert_eq!(DiagSchema::V21.as_str(), "2.1.0");
     }
 
     #[test]
@@ -1658,5 +2055,84 @@ mod tests {
             let back: DiagCode = serde_json::from_str(&text).expect("deserialises");
             assert_eq!(back, code);
         }
+    }
+
+    #[test]
+    fn diag_code_const_number_matches_str_parse_for_every_variant() {
+        const CONST_E0001: u16 = DiagCode::E0001.number();
+        const CONST_E2103: u16 = DiagCode::E2103.number();
+        const CONST_W9253: u16 = DiagCode::W9253.number();
+        assert_eq!(CONST_E0001, 1, "const evaluation of E0001");
+        assert_eq!(CONST_E2103, 2103, "const evaluation of E2103");
+        assert_eq!(CONST_W9253, 9253, "const evaluation of W9253");
+
+        for &code in DiagCode::ALL {
+            let parsed = code
+                .as_str()
+                .get(1..)
+                .and_then(|digits| digits.parse::<u16>().ok())
+                .expect("every DiagCode ends with 4 ASCII decimal digits");
+            assert_eq!(
+                code.number(),
+                parsed,
+                "const DiagCode::number() must match str::parse::<u16>() for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn diag_sort_canonical_matches_reference_comparator_for_all_codes() {
+        let span_a = SourceSpan {
+            file_id: crate::source::FileId(0),
+            start: 10,
+            end: 20,
+        };
+        let span_b = SourceSpan {
+            file_id: crate::source::FileId(1),
+            start: 0,
+            end: 5,
+        };
+
+        let mut env = DiagnosticEnvelope::new();
+        for (idx, &code) in DiagCode::ALL.iter().rev().enumerate() {
+            let d1 = Diagnostic::new(code, format!("msg-b-{idx}"));
+            let d2 = Diagnostic::new(code, format!("msg-a-{idx}")).with_span(span_a);
+            let d3 = Diagnostic::new(code, format!("msg-c-{idx}")).with_span(span_b);
+            env.push(d3);
+            env.push(d2);
+            env.push(d1);
+        }
+        // Add duplicate codes on the exact same span to exercise `a.code == b.code` fast path.
+        env.push(Diagnostic::new(DiagCode::E2103, "zeta").with_span(span_a));
+        env.push(Diagnostic::new(DiagCode::E2103, "alpha").with_span(span_a));
+
+        let mut reference = env.clone();
+        reference.diagnostics.sort_by(|a, b| {
+            let key_a = a.primary_span.map(|s| (s.file_id.0, s.start, s.end));
+            let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
+            let num_a = a
+                .code
+                .as_str()
+                .get(1..)
+                .and_then(|d| d.parse::<u16>().ok())
+                .unwrap_or(u16::MAX);
+            let num_b = b
+                .code
+                .as_str()
+                .get(1..)
+                .and_then(|d| d.parse::<u16>().ok())
+                .unwrap_or(u16::MAX);
+            key_a
+                .cmp(&key_b)
+                .then_with(|| num_a.cmp(&num_b))
+                .then_with(|| a.code.as_str().cmp(b.code.as_str()))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+
+        env.sort_canonical();
+        assert_eq!(
+            env.diagnostics, reference.diagnostics,
+            "sort_canonical must match reference str::parse comparator bit-for-bit"
+        );
     }
 }

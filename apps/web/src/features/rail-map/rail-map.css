@@ -1,6 +1,6 @@
 /* Execution Rail Map stylesheet — 100% canonical OKLCH tokens (zero raw hex/rgb). */
 .rail-workbench {
-  --rail-stage: color-mix(in oklch, var(--paper) 62%, var(--sheet));
+  --rail-stage: var(--canvas);
   --rail-focus-surface: var(--sheet);
   --rail-focus-ink: var(--ink);
   --rail-focus-meta: var(--ink-2);
@@ -20,22 +20,23 @@
 }
 
 .rail-preview-banner {
-  padding: .65rem 1rem;
-  border: 1px solid var(--saffron-ink);
-  border-radius: .625rem;
+  padding: .6rem .85rem;
+  border: 0;
+  border-block: var(--border-width) solid var(--tone-saffron-border);
+  border-radius: 0;
   background: var(--saffron-wash);
 }
 
-/* Boxy Alpine Sunset Glass selected-step bar with Velvet Dusk-Plum top accent chrome. */
+/* Flat unboxed selected-step header strip directly on the canvas. */
 .rail-selection {
   grid-area: selection;
   min-inline-size: 0;
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--rail-focus-surface);
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   color: var(--rail-focus-ink);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  box-shadow: none;
 }
 
 .rail-selection-chrome {
@@ -44,26 +45,14 @@
   align-items: center;
   justify-content: space-between;
   gap: .4rem 1rem;
-  padding: .45rem 1.15rem;
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-  color: var(--field-ink);
-  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-}
-
-[data-scheme="dark"] .rail-selection-chrome {
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  padding: 0 0 .25rem;
+  background: transparent;
+  color: var(--ink-2);
+  border: 0;
 }
 
 .rail-selection-meta {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .rail-selection-body {
@@ -72,7 +61,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: .5rem 1.25rem;
-  padding: .75rem 1.15rem;
+  padding: .1rem 0 .85rem;
 }
 
 .rail-selection-title {
@@ -117,11 +106,10 @@
   align-items: center;
   justify-content: space-between;
   column-gap: .4rem;
-  padding: .3rem .55rem .3rem .95rem;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
-  border-block-end: 0;
-  border-radius: .625rem .625rem 0 0;
-  background: color-mix(in oklch, var(--well) 56%, var(--sheet));
+  padding: 0 0 .45rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .rail-map-help {
@@ -136,10 +124,11 @@
   overflow: clip;
   isolation: isolate;
   user-select: none;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
-  border-radius: 0 0 .625rem .625rem;
-  background: var(--rail-stage);
-  box-shadow: var(--shadow-card);
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .rail-stage:focus-visible {
@@ -150,33 +139,35 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+.rail-world-layer {
+  will-change: transform;
+}
+
+.rail-lane-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 20;
+  will-change: transform;
+}
+
 .rail-lane {
   border-block-end: 1px solid var(--rail-line);
 }
 
 .rail-lane[data-active="true"] {
-  background-color: color-mix(in oklch, var(--viz-selection) 40%, transparent);
+  background-color: var(--canvas);
 }
 
 .rail-lane-name {
   color: var(--ink-2);
+  inset-inline-start: 0;
 }
 
+.rail-lane-name[data-active="true"],
 .rail-lane[data-active="true"] .rail-lane-name {
   color: var(--glacier);
   font-weight: 600;
-}
-
-.rail-focus-field {
-  position: absolute;
-  pointer-events: none;
-  transform: translate(-50%, -50%);
-  background: radial-gradient(
-    ellipse,
-    color-mix(in oklch, var(--glacier) 11%, transparent),
-    color-mix(in oklch, var(--lagoon-mark) 6%, transparent) 48%,
-    transparent 74%
-  );
 }
 
 .rail-bundle {
@@ -187,84 +178,66 @@
   color: var(--glacier);
 }
 
-.rail-edge {
-  --rail-edge-color: var(--ink-2);
-  color: var(--rail-edge-color);
-}
-
-.rail-edge[data-kind="guard"] {
-  --rail-edge-color: var(--lagoon-ink);
-}
-
-.rail-edge:is([data-kind="async_bridge"], [data-kind="order"]) {
-  --rail-edge-color: var(--glacier);
-}
-
-.rail-edge[data-rail-direction="context"] {
-  color: color-mix(in oklch, var(--rail-edge-color) 62%, var(--rail-stage));
-}
+.rail-edge { color: var(--brand); }
+.rail-edge[data-rail-direction="context"] { color: var(--line-control); }
+.rail-edge[data-live="true"] { color: var(--tone-signal-fg); }
 
 .rail-edge-line,
 .rail-edge-arrow {
-  stroke-width: 2.25;
+  stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .rail-edge[data-rail-direction="context"] :is(.rail-edge-line, .rail-edge-arrow) {
-  stroke-width: 1.25;
+  stroke-width: 1;
 }
 
 .rail-edge[data-kind="async_bridge"] .rail-edge-line {
   stroke-dasharray: 5 4;
 }
 
+.rail-edge[data-kind="guard"] .rail-edge-line,
 .rail-edge[data-kind="order"] .rail-edge-line {
   stroke-dasharray: 2 4;
 }
 
 .rail-node {
-  border: 1px solid var(--rail-line);
-  border-radius: .625rem;
-  background-color: var(--sheet);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
   color: var(--ink);
+  contain: layout style;
   transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
 }
-
-.rail-node[data-relation="remote"] {
-  border-color: var(--rule);
-  background-color: color-mix(in oklch, var(--rail-stage) 66%, var(--sheet));
+.rail-node[data-tier="full"] { border-radius: 2rem; padding-inline: 1.25rem; }
+.rail-node[data-tier="compact"] { padding-inline: 1.25rem; }
+.rail-node:is(:hover, :focus-visible, [data-relation="inbound"], [data-relation="outbound"]) {
+  border-color: var(--brand);
 }
-
-.rail-node:is([data-relation="inbound"], [data-relation="outbound"]) {
-  border-color: var(--line-control);
-}
-
-.rail-node:is(:hover, :focus-visible),
 .rail-node[data-relation="selected"] {
-  border-color: var(--glacier);
+  --ink: var(--field-ink);
+  --ink-2: var(--field-dim);
+  --ink-3: var(--field-dim);
+  --rule: var(--field-stroke);
+  background: var(--field);
+  color: var(--field-ink);
+  border-color: var(--field-stroke);
 }
-
-.rail-node:focus-visible {
-  outline-offset: 3px;
+.rail-node[data-relation="selected"] [data-status-glyph] { color: var(--field-ink); }
+.rail-node[data-relation="selected"] [data-state="live"] { color: var(--tone-signal-solid); }
+.rail-node[data-relation="selected"] [data-state="critical"] {
+  background: var(--tone-garnet-bg);
+  color: var(--tone-garnet-fg);
 }
-
-.rail-node[data-relation="selected"] {
-  border-width: 2px;
-  background-color: var(--viz-selection);
-  box-shadow:
-    0 0 0 3px color-mix(in oklch, var(--ember-mark) 18%, transparent),
-    var(--shadow-card);
-}
-
 .rail-node[data-glow="true"] {
   box-shadow: var(--glow-shadow);
 }
 
 .rail-boundary {
-  border: 1px solid var(--glacier);
-  border-radius: .375rem;
-  background-color: var(--signal-wash);
+  border: 1px solid color-mix(in oklch, var(--glacier) 32%, var(--rule));
+  border-radius: .25rem;
+  background-color: var(--tone-cobalt-bg);
 }
 
 .rail-legend {
@@ -272,15 +245,16 @@
 }
 
 .rail-steps-card {
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
 }
 
 .rail-steps-head {
-  background: color-mix(in oklch, var(--glacier) 9%, var(--well));
+  background: var(--paper);
 }
 
 .rail-step-row[aria-selected="true"] > td:first-child::before {
@@ -288,7 +262,7 @@
   position: absolute;
   inset-block: 0;
   inset-inline-start: 0;
-  border-inline-start: 3px solid var(--ember-ink);
+  border-inline-start: 3px solid var(--brand);
   pointer-events: none;
 }
 
@@ -302,18 +276,32 @@
 }
 
 .rail-step-row:not([aria-selected="true"]):hover {
-  background-color: color-mix(in oklch, var(--well) 45%, var(--sheet));
+  background-color: color-mix(in oklch, var(--well) 45%, transparent);
 }
 
-/* Full-width balanced boxy Inspector card with Velvet Dusk-Plum architectural header strip. */
+/* Flat open Inspector section directly on canvas below a hairline rule. */
 .rail-inspector {
   grid-area: inspector;
   min-inline-size: 0;
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background-color: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  padding: 1rem;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sheet);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.rail-mobile-evidence { display: none; }
+@media (width < 48rem) {
+  .rail-mobile-evidence {
+    display: grid;
+    gap: .3rem;
+    padding: .75rem;
+    background: var(--surface);
+    border-block-start: 1px solid var(--hairline);
+  }
+  .rail-mobile-evidence > div { display: flex; justify-content: space-between; gap: .75rem; }
+  .rail-mobile-evidence dt { color: var(--ink-2); }
+  .rail-mobile-evidence dd { text-align: end; overflow-wrap: anywhere; }
+  .rail-workbench .operate-glass-tray { gap: .25rem 1rem; }
 }
 
 .rail-inspector-heading {
@@ -322,36 +310,24 @@
   align-items: center;
   justify-content: space-between;
   gap: .75rem 1.25rem;
-  padding: .95rem 1.25rem;
-  background: linear-gradient(
-    145deg,
-    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-  color: var(--field-ink);
-  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-}
-
-[data-scheme="dark"] .rail-inspector-heading {
-  background: linear-gradient(
-    145deg,
-    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  padding: 0 0 .9rem;
+  background: transparent;
+  color: var(--ink);
+  border-block-end: 1px solid var(--rule);
 }
 
 .rail-inspector-heading h2 {
-  color: var(--field-ink);
+  color: var(--ink);
 }
 
 .rail-inspector-sub {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .rail-inspector-body {
   display: grid;
   gap: 1rem;
-  padding: 1.25rem;
+  padding: 1rem 0 0;
   min-inline-size: 0;
 }
 
@@ -392,7 +368,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-@container rail-workbench (min-width: 48rem) {
+@container rail-workbench (48rem <= width < 78rem) {
   .rail-inspector-evidence,
   .rail-relationships {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -483,3 +459,22 @@
     color: Highlight;
   }
 }
+
+@container rail-workbench (min-width: 78rem) {
+  .rail-workspace {
+    grid-template-columns: minmax(0, 1fr) clamp(21rem, 27cqw, 25rem);
+    grid-template-areas: "schedule schedule" "selection inspector" "map inspector";
+    grid-template-rows: auto auto 1fr;
+    column-gap: 1.5rem;
+  }
+  .rail-inspector { padding: 1.25rem; }
+  .rail-inspector-heading { gap: .25rem; padding-block-end: .5rem; }
+  .rail-inspector-evidence { gap: 1rem; }
+  .rail-stage { min-block-size: 25rem; }
+}
+
+.rail-node:not([data-relation="selected"]) [data-state="simulated"],
+.rail-legend [data-state="simulated"], .rail-step-row [data-state="simulated"] { color: var(--ink-2); }
+.rail-workspace:not(:has(.rail-schedule)) { row-gap: .5rem; }
+.rail-workbench .workbench-route-content { padding-block-start: 1rem; }
+.rail-mobile-evidence dd { font-variant-numeric: tabular-nums; }

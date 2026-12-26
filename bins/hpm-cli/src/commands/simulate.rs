@@ -34,6 +34,9 @@ pub struct SimulateArgs {
     /// Optional execution backend override (`weiroll`, `makina`, `multicall3`, `raw_calldata`).
     #[arg(long)]
     pub backend: Option<String>,
+    /// Backend deployment and route validation options.
+    #[command(flatten)]
+    pub execution: crate::lowering_bridge::ExecutionOptions,
     /// Optional sender EOA address override (`0x...`).
     #[arg(long)]
     pub sender: Option<String>,
@@ -140,6 +143,7 @@ pub async fn run(
         erpc_base_url,
         base_currency_raw,
         nonce_override: None,
+        execution: Some(&args.execution),
     })
     .await?;
 

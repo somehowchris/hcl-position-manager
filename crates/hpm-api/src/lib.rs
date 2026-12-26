@@ -39,8 +39,8 @@ pub use config::{
     default_allowed_origins, generate_session_token, is_valid_caller_sid,
 };
 pub use error::{
-    ApiError, PROBLEM_JSON_CONTENT_TYPE, ProblemDetailsDto, build_problem,
-    find_forbidden_custody_field, redact_secrets,
+    ApiError, CustodyScanOutcome, PROBLEM_JSON_CONTENT_TYPE, ProblemDetailsDto, build_problem,
+    find_forbidden_custody_field, redact_secrets, scan_json_bytes_for_forbidden_custody_field,
 };
 pub use events::{
     EventBus, ReplayResult, StreamEventEnvelope, heartbeat_event, resync_required_event,
@@ -53,8 +53,8 @@ pub use state::{
 };
 pub use telemetry::{
     AuthenticatedSession, CompletedHttpSpan, OtlpSpanExporter, REQUEST_ID_HEADER, SESSION_HEADER,
-    TRACE_ID_HEADER, TRACEPARENT_HEADER, TraceContext, encode_otlp_json_batch, init_tracing,
-    now_unix_ms, now_unix_nanos, now_unix_secs, parse_w3c_traceparent,
+    TRACE_ID_HEADER, TRACEPARENT_HEADER, TraceContext, ZeroCustodyVerified, encode_otlp_json_batch,
+    init_tracing, now_unix_ms, now_unix_nanos, now_unix_secs, parse_w3c_traceparent,
 };
 
 /// Canonical `OpenAPI` schema version served by `hpm-api`.

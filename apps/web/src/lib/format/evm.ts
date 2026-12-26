@@ -35,17 +35,94 @@ export const UNLIMITED_UINT256_LABEL = "Unlimited (2²⁵⁶ − 1)";
  * Long digit runs that equal 2²⁵⁶−1 (with or without grouping) are also caught.
  */
 export function humanizeUint256Max(text: string, label: string = UNLIMITED_UINT256_LABEL): string {
-  return text
-    .replace(/type\(uint256\)\.max/gi, label)
-    .replace(/2\s*(?:\^|\*\*)\s*256\s*-\s*1/g, label)
-    .replace(/0x[fF]{64}\b/g, label)
-    .replace(/\b1[0-9_,’' ]{76,110}\b/g, (match) => (isUint256Max(match) ? label : match));
+  // Fast ASCII rejection path: none of the 4 uint256.max spellings can match unless the text
+  // contains "256", "0x", or a >=77-char run containing '1'.
+  const has256 = text.includes("256");
+  const hasHex = text.includes("0x");
+  const hasLongDecimal = text.length >= 77 && text.includes("1");
+  if (!has256 && !hasHex && !hasLongDecimal) {
+    return text;
+  }
+  let out = text;
+  if (has256) {
+    out = out
+      .replace(/type\(uint256\)\.max/gi, label)
+      .replace(/2\s*(?:\^|\*\*)\s*256\s*-\s*1/g, label);
+  }
+  if (hasHex) {
+    out = out.replace(/0x[fF]{64}\b/g, label);
+  }
+  if (hasLongDecimal) {
+    out = out.replace(/\b1[0-9_,’' ]{76,110}\b/g, (match) => (isUint256Max(match) ? label : match));
+  }
+  return out;
 }
 
 export interface DecodedCallParts {
   readonly fn: string;
   readonly args: readonly { readonly key: string | null; readonly value: string }[];
   readonly trailing: string;
+}
+
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isIdentContinue(code: number): boolean {
+  return (
+    isIdentStart(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 46
+  );
+}
+
+function isAsciiWord(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+}
+
+function parseCallArgSlice(
+  text: string,
+  rawStart: number,
+  rawEnd: number,
+): { readonly key: string | null; readonly value: string } {
+  let start = rawStart;
+  let end = rawEnd;
+  while (start < end && text.charCodeAt(start) <= 32) start += 1;
+  while (end > start && text.charCodeAt(end - 1) <= 32) end -= 1;
+
+  // Find first '=' (61) or ':' (58), validating an identifier key prefix in one scan (zero regex).
+  let sep = -1;
+  for (let i = start; i < end; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 61 || code === 58) {
+      sep = i;
+      break;
+    }
+  }
+  if (sep > start) {
+    let keyEnd = sep;
+    while (keyEnd > start && text.charCodeAt(keyEnd - 1) <= 32) {
+      keyEnd -= 1;
+    }
+    if (keyEnd > start && isIdentStart(text.charCodeAt(start))) {
+      let valid = true;
+      for (let i = start + 1; i < keyEnd; i += 1) {
+        if (!isIdentContinue(text.charCodeAt(i))) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        let valStart = sep + 1;
+        while (valStart < end && text.charCodeAt(valStart) <= 32) valStart += 1;
+        return {
+          key: text.slice(start, keyEnd),
+          value: text.slice(valStart, end),
+        };
+      }
+    }
+  }
+  return { key: null, value: text.slice(start, end) };
 }
 
 /**
@@ -56,44 +133,72 @@ export function splitDecodedCall(raw: string): DecodedCallParts | null {
   const text = raw.trim();
   const open = text.indexOf("(");
   if (open <= 0) return null;
+  const len = text.length;
+  const hasQuote = text.indexOf('"') !== -1 || text.indexOf("'") !== -1;
+
+  // Single-pass scan from `open`: simultaneously locate the matching closing `)` and slice args.
+  const args: { readonly key: string | null; readonly value: string }[] = [];
   let depth = 0;
   let close = -1;
-  for (let i = open; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-    else if (ch === ")" || ch === "]" || ch === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        close = i;
-        break;
+  let start = open + 1;
+
+  if (!hasQuote) {
+    for (let i = open; i < len; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code === 40 || code === 91 || code === 123) {
+        depth += 1;
+      } else if (code === 41 || code === 93 || code === 125) {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      } else if (code === 44 && depth === 1) {
+        args.push(parseCallArgSlice(text, start, i));
+        start = i + 1;
+      }
+    }
+  } else {
+    let quote = 0;
+    for (let i = open; i < len; i += 1) {
+      const code = text.charCodeAt(i);
+      if (quote !== 0) {
+        if (code === 92) {
+          i += 1;
+        } else if (code === quote) {
+          quote = 0;
+        }
+        continue;
+      }
+      if (code === 34 || (code === 39 && (i === start || i === open || !isAsciiWord(text.charCodeAt(i - 1))))) {
+        quote = code;
+        continue;
+      }
+      if (code === 40 || code === 91 || code === 123) {
+        depth += 1;
+      } else if (code === 41 || code === 93 || code === 125) {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      } else if (code === 44 && depth === 1) {
+        args.push(parseCallArgSlice(text, start, i));
+        start = i + 1;
       }
     }
   }
+
   if (close < 0) return null;
-  const fn = text.slice(0, open).trim();
-  const inner = text.slice(open + 1, close);
-  const trailing = text.slice(close + 1).trim();
-  const parts: string[] = [];
-  let buf = "";
-  depth = 0;
-  for (const ch of inner) {
-    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-    if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
-    if (ch === "," && depth === 0) {
-      parts.push(buf.trim());
-      buf = "";
-    } else {
-      buf += ch;
-    }
+  let tailStart = start;
+  let tailEnd = close;
+  while (tailStart < tailEnd && text.charCodeAt(tailStart) <= 32) tailStart += 1;
+  while (tailEnd > tailStart && text.charCodeAt(tailEnd - 1) <= 32) tailEnd -= 1;
+  if (tailStart < tailEnd) {
+    args.push(parseCallArgSlice(text, tailStart, tailEnd));
   }
-  if (buf.trim()) parts.push(buf.trim());
-  const args = parts.map((part) => {
-    const eq = part.search(/[=:]/);
-    if (eq > 0 && /^[A-Za-z_][\w.]*$/.test(part.slice(0, eq).trim())) {
-      return { key: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() };
-    }
-    return { key: null, value: part };
-  });
+  const fn = text.slice(0, open).trim();
+  const trailing = close + 1 < len ? text.slice(close + 1).trim() : "";
   return { fn, args, trailing };
 }
 
@@ -126,19 +231,34 @@ const ACRONYMS: Record<string, string> = {
   v4: "v4",
 };
 
+const HUMANIZE_CACHE_MAX = 512;
+const humanizeCache = new Map<string, string>();
+
 /** `clmm_narrow_tick_band` → "CLMM narrow tick band"; `onchain_weth` → "Onchain WETH". */
 export function humanizeIdentifier(raw: string): string {
+  const cached = humanizeCache.get(raw);
+  if (cached !== undefined) return cached;
   const words = raw
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .split(/[\s_-]+/)
     .filter(Boolean)
     .map((w) => ACRONYMS[w.toLowerCase()] ?? w.toLowerCase());
-  if (words.length === 0) return raw;
-  const first = words[0] ?? "";
-  const head =
-    first === first.toLowerCase() ? first.charAt(0).toUpperCase() + first.slice(1) : first;
-  return [head, ...words.slice(1)].join(" ");
+  let out: string;
+  if (words.length === 0) {
+    out = raw;
+  } else {
+    const first = words[0] ?? "";
+    const head =
+      first === first.toLowerCase() ? first.charAt(0).toUpperCase() + first.slice(1) : first;
+    out = [head, ...words.slice(1)].join(" ");
+  }
+  if (humanizeCache.size >= HUMANIZE_CACHE_MAX) {
+    const oldest = humanizeCache.keys().next().value;
+    if (oldest !== undefined) humanizeCache.delete(oldest);
+  }
+  humanizeCache.set(raw, out);
+  return out;
 }
 
 /** English plural helper: `pluralize(1, "receipt")` → "1 receipt", `(3)` → "3 receipts". */

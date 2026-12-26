@@ -87,4 +87,8 @@ pub enum RuntimeError {
     /// Historical wallet reconstruction produced zero checkpoints for analytics export.
     #[error("wallet history reconstruction produced zero checkpoints")]
     EmptyHistoryCheckpoints,
+    /// Deterministic swap-leg venue resolution failed fail-closed (missing verified router,
+    /// invalid snapshot metadata, or unsupported native/hook configuration).
+    #[error("swap venue resolution failed: {0}")]
+    VenueResolution(String),
 }

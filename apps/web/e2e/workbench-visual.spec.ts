@@ -37,7 +37,18 @@ const profiles: readonly VisualProfile[] = [
   { label: "1440-forced-colors", width: 1440, height: 900, forcedColors: "active" },
 ];
 
-async function capture(page: Page, info: TestInfo, profile: VisualProfile, view: string) {
+interface CapturedAttachment {
+  readonly name: string;
+  readonly path: string;
+}
+
+async function capture(
+  page: Page,
+  info: TestInfo,
+  profile: VisualProfile,
+  view: string,
+  attachments: CapturedAttachment[],
+) {
   await page.evaluate(async () => { await document.fonts.ready; });
   const screenshot = info.outputPath(`${view}-${profile.label}.png`);
   await page.screenshot({
@@ -46,7 +57,7 @@ async function capture(page: Page, info: TestInfo, profile: VisualProfile, view:
     caret: "hide",
     scale: "css",
   });
-  await info.attach(`${view} at ${profile.label}`, { path: screenshot, contentType: "image/png" });
+  attachments.push({ name: `${view} at ${profile.label}`, path: screenshot });
 }
 
 async function expectUncovered(target: Locator) {
@@ -78,7 +89,12 @@ async function populateHistory(page: Page) {
   await chart.scrollIntoViewIfNeeded();
 }
 
-async function captureRailGraph(page: Page, info: TestInfo, profile: VisualProfile) {
+async function captureRailGraph(
+  page: Page,
+  info: TestInfo,
+  profile: VisualProfile,
+  attachments: CapturedAttachment[],
+) {
   await expect(page.getByTestId("rails-view-steps")).toHaveAttribute("aria-pressed", "true");
   const canvas = page.getByTestId("rails-view-canvas");
   await canvas.press("Enter");
@@ -87,7 +103,7 @@ async function captureRailGraph(page: Page, info: TestInfo, profile: VisualProfi
   const stage = page.getByTestId("rail-map-canvas");
   await expect(stage).toBeVisible();
   await stage.scrollIntoViewIfNeeded();
-  await capture(page, info, profile, "rail-graph");
+  await capture(page, info, profile, "rail-graph", attachments);
 
   const inspector = page.getByTestId("rail-node-inspector");
   const relation = inspector.getByTestId("rail-relationships").locator('button[data-rail-direction="outbound"]').first();
@@ -98,7 +114,7 @@ async function captureRailGraph(page: Page, info: TestInfo, profile: VisualProfi
   await expect(selected).not.toHaveText(previous);
   await expectVisibleFocus(page.locator("#rail-selected-step"));
   await inspector.getByTestId("rail-relationships").scrollIntoViewIfNeeded();
-  await capture(page, info, profile, "rail-selected-dependencies");
+  await capture(page, info, profile, "rail-selected-dependencies", attachments);
 }
 
 for (const profile of profiles) {
@@ -108,118 +124,141 @@ for (const profile of profiles) {
     if (!baseURL) throw new Error("Visual evidence requires a running workbench base URL");
     const { width, height, scheme = "light", cvd = "off", forcedColors = "none", reducedMotion = "reduce" } = profile;
     const contrast = cvd === "plus" ? "more" : "standard";
-    await page.setViewportSize({ width, height });
-    await page.emulateMedia({ colorScheme: scheme, forcedColors, reducedMotion });
-    await page.context().addCookies([
+    const context = page.context();
+    await context.addCookies([
       { name: "hpm_scheme", value: scheme, url: baseURL },
       { name: "hpm_cvd", value: cvd, url: baseURL },
       { name: "hpm_contrast", value: contrast, url: baseURL },
     ]);
-    await page.clock.setFixedTime(new Date(FROZEN_ISO));
-    await installFixtureRoutes(page, { positionsKind: "strata" });
 
-    for (const { name, path, heading } of routes) {
-      await test.step(name, async () => {
-        if (name === "fleet") {
-          await page.unroute("**/api/hpm/**");
-          await installFixtureRoutes(page, { positionsKind: "fleet" });
-        }
-        if (name === "score") await installCatalogFixture(page);
-        await page.goto(path, { waitUntil: "domcontentloaded" });
-        await expect(page.locator('[data-app-ready="true"]')).toBeAttached();
-        const title = page.getByRole("heading", { level: 1, name: heading });
-        await expect(title).toBeVisible();
-        await expect(title).toBeInViewport();
-        const root = page.locator("html");
-        await expect(root).toHaveAttribute("data-scheme", scheme);
-        await expect(root).toHaveAttribute("data-cvd", cvd);
-        await expect(root).toHaveAttribute("data-contrast", contrast);
-        await expect.poll(() => root.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(width + 1);
+    const extraPages = await Promise.all(
+      Array.from({ length: routes.length - 1 }, () => context.newPage()),
+    );
+    const routePages: readonly Page[] = [page, ...extraPages];
 
-        if (name === "review") {
-          const decision = page.getByTestId("review-decision");
-          const horizon = page.getByTestId("review-horizon");
-          await expect(decision.getByTestId("certificate-expiry-box")).toBeVisible();
-          await expect(decision.getByTestId("rail-exit-figure")).toBeVisible();
-          await expect(page.getByRole("navigation", { name: "Review evidence" }).getByRole("link")).toHaveCount(4);
-          const decisionBounds = await decision.boundingBox();
-          if (!decisionBounds) throw new Error("Certificate needs a visible layout box");
-          expect(Math.abs(decisionBounds.x + decisionBounds.width / 2 - width / 2)).toBeLessThan(3);
-          if (forcedColors === "none") {
-            await expect(horizon).toBeInViewport({ ratio: 0.4 });
-            const titleBounds = await title.boundingBox();
-            const horizonBounds = await horizon.boundingBox();
-            if (!titleBounds || !horizonBounds) throw new Error("Review verdict and horizon need visible layout boxes");
-            expect(Math.abs(titleBounds.x + titleBounds.width / 2 - width / 2)).toBeLessThan(3);
-            expect(horizonBounds.width).toBeGreaterThanOrEqual(width - 1);
-            expect(horizonBounds.y).toBeGreaterThan(titleBounds.y + titleBounds.height);
-            expect(decisionBounds.y).toBeGreaterThanOrEqual(horizonBounds.y + horizonBounds.height);
-            const artLoaded = await horizon.evaluate(async (element) => {
-              const source = /url\("([^"]+)"\)/.exec(getComputedStyle(element, "::before").backgroundImage)?.[1];
-              if (!source) return false;
-              const image = new Image();
-              image.src = source;
-              await image.decode();
-              return image.naturalWidth > 0 && image.naturalHeight > 0;
-            });
-            expect(artLoaded).toBe(true);
-          } else {
-            await expect(horizon).toBeHidden();
-          }
+    try {
+      const routeAttachments = await Promise.all(
+        routes.map(async ({ name, path, heading }, routeIdx) => {
+          const routePage = routePages[routeIdx]!;
+          const attachments: CapturedAttachment[] = [];
 
-          if (width <= 390) {
-            const action = page.getByTestId("mobile-export-btn");
-            await expect(action).toBeEnabled();
-            await expect.poll(() => action.evaluate((element) => {
-              const { top, bottom } = element.getBoundingClientRect();
-              return top >= 0 && bottom <= window.innerHeight;
-            }), { message: "certified action is fully visible in the phone's first fold" }).toBe(true);
-            await expectUncovered(action);
-          }
-        }
+          await routePage.setViewportSize({ width, height });
+          await routePage.emulateMedia({ colorScheme: scheme, forcedColors, reducedMotion });
+          await routePage.clock.setFixedTime(new Date(FROZEN_ISO));
+          await installFixtureRoutes(routePage, {
+            positionsKind: name === "fleet" ? "fleet" : "strata",
+          });
+          if (name === "score") await installCatalogFixture(routePage);
 
-        if (name === "score") {
-          const editor = page.getByRole("textbox", { name: "HCL strategy source editor" });
-          await expect(editor).toBeVisible();
-          if (width === 390) await expect(editor).toBeInViewport();
-        }
-
-        if (name === "history") {
-          await expect(page.getByTestId("history-address-input")).toBeInViewport();
-          await capture(page, info, profile, "history-first-fold");
-          await populateHistory(page);
+          await routePage.goto(path, { waitUntil: "domcontentloaded" });
+          await expect(routePage.locator('[data-app-ready="true"]')).toBeAttached();
+          const title = routePage.getByRole("heading", { level: 1, name: heading });
+          await expect(title).toBeVisible();
+          await expect(title).toBeInViewport();
+          const root = routePage.locator("html");
+          await expect(root).toHaveAttribute("data-scheme", scheme);
+          await expect(root).toHaveAttribute("data-cvd", cvd);
+          await expect(root).toHaveAttribute("data-contrast", contrast);
           await expect.poll(() => root.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(width + 1);
-        }
 
-        await capture(page, info, profile, name);
+          if (name === "review") {
+            const decision = routePage.getByTestId("review-decision");
+            const horizon = routePage.getByTestId("review-horizon");
+            await expect(decision.getByTestId("certificate-expiry-box")).toBeVisible();
+            await expect(decision.getByTestId("rail-exit-figure")).toBeVisible();
+            await expect(routePage.getByRole("navigation", { name: "Review evidence" }).getByRole("link")).toHaveCount(4);
+            const decisionBounds = await decision.boundingBox();
+            if (!decisionBounds) throw new Error("Certificate needs a visible layout box");
+            expect(Math.abs(decisionBounds.x + decisionBounds.width / 2 - width / 2)).toBeLessThan(3);
+            if (forcedColors === "none") {
+              await expect(horizon).toBeInViewport({ ratio: 0.4 });
+              const titleBounds = await title.boundingBox();
+              const horizonBounds = await horizon.boundingBox();
+              if (!titleBounds || !horizonBounds) throw new Error("Review verdict and horizon need visible layout boxes");
+              expect(Math.abs(titleBounds.x + titleBounds.width / 2 - width / 2)).toBeLessThan(3);
+              expect(horizonBounds.width).toBeGreaterThanOrEqual(width - 1);
+              expect(horizonBounds.y).toBeGreaterThan(titleBounds.y + titleBounds.height);
+              expect(decisionBounds.y).toBeGreaterThanOrEqual(horizonBounds.y + horizonBounds.height);
+              const artLoaded = await horizon.evaluate(async (element) => {
+                const source = /url\("([^"]+)"\)/.exec(getComputedStyle(element, "::before").backgroundImage)?.[1];
+                if (!source) return false;
+                const image = new Image();
+                image.src = source;
+                await image.decode();
+                return image.naturalWidth > 0 && image.naturalHeight > 0;
+              });
+              expect(artLoaded).toBe(true);
+            } else {
+              await expect(horizon).toBeHidden();
+            }
 
-        if (name === "review") {
-          if (width === 1440 && scheme === "light" && forcedColors === "none") {
-            await page.setViewportSize({ width, height: 1460 });
-            await capture(page, info, profile, "review-composition");
-            await page.setViewportSize({ width, height });
+            if (width <= 390) {
+              const action = routePage.getByTestId("mobile-export-btn");
+              await expect(action).toBeEnabled();
+              await expect.poll(() => action.evaluate((element) => {
+                const { top, bottom } = element.getBoundingClientRect();
+                return top >= 0 && bottom <= window.innerHeight;
+              }), { message: "certified action is fully visible in the phone's first fold" }).toBe(true);
+              await expectUncovered(action);
+            }
           }
-          await page.getByRole("link", { name: "View certificate", exact: true }).click();
-          await expect(page.getByRole("heading", { name: "Unsigned export" })).toBeFocused();
-          await capture(page, info, profile, "review-certificate");
-          const valuation = page.getByRole("tab", { name: "Valuation", exact: true });
-          const flowTab = page.getByRole("tab", { name: "Flow", exact: true });
-          await valuation.press("ArrowRight");
-          await expect(flowTab).toHaveAttribute("aria-selected", "true");
-          await expectVisibleFocus(flowTab);
-          await page.getByTestId("dual-band-sankey").scrollIntoViewIfNeeded();
-          await capture(page, info, profile, "review-flow");
+
+          if (name === "score") {
+            const editor = routePage.getByRole("textbox", { name: "HCL strategy source editor" });
+            await expect(editor).toBeVisible();
+            if (width === 390) await expect(editor).toBeInViewport();
+          }
+
+          if (name === "history") {
+            await expect(routePage.getByTestId("history-address-input")).toBeInViewport();
+            await capture(routePage, info, profile, "history-first-fold", attachments);
+            await populateHistory(routePage);
+            await expect.poll(() => root.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(width + 1);
+          }
+
+          await capture(routePage, info, profile, name, attachments);
+
+          if (name === "review") {
+            if (width === 1440 && scheme === "light" && forcedColors === "none") {
+              await routePage.setViewportSize({ width, height: 1460 });
+              await capture(routePage, info, profile, "review-composition", attachments);
+              await routePage.setViewportSize({ width, height });
+            }
+            await routePage.getByRole("link", { name: "View certificate", exact: true }).click();
+            await expect(routePage.getByRole("heading", { name: "Unsigned export" })).toBeFocused();
+            await capture(routePage, info, profile, "review-certificate", attachments);
+            const valuation = routePage.getByRole("tab", { name: "Valuation", exact: true });
+            const flowTab = routePage.getByRole("tab", { name: "Flow", exact: true });
+            await valuation.press("ArrowRight");
+            await expect(flowTab).toHaveAttribute("aria-selected", "true");
+            await expectVisibleFocus(flowTab);
+            await routePage.getByTestId("dual-band-sankey").scrollIntoViewIfNeeded();
+            await capture(routePage, info, profile, "review-flow", attachments);
+          }
+          if (name === "rail" && width === 390) await captureRailGraph(routePage, info, profile, attachments);
+          if (name === "history" && forcedColors === "active") {
+            const checkpoint = routePage.getByTestId("history-checkpoint-selector");
+            await checkpoint.press("Home");
+            await expectVisibleFocus(checkpoint);
+            await checkpoint.press("Enter");
+            await expect(routePage.getByTestId("history-pin-summary")).toContainText("2026-09-01");
+            await capture(routePage, info, profile, "history-checkpoint-focus", attachments);
+          }
+
+          return attachments;
+        }),
+      );
+
+      for (const attachments of routeAttachments) {
+        for (const attachment of attachments) {
+          await info.attach(attachment.name, {
+            path: attachment.path,
+            contentType: "image/png",
+          });
         }
-        if (name === "rail" && width === 390) await captureRailGraph(page, info, profile);
-        if (name === "history" && forcedColors === "active") {
-          const checkpoint = page.getByTestId("history-checkpoint-selector");
-          await checkpoint.press("Home");
-          await expectVisibleFocus(checkpoint);
-          await checkpoint.press("Enter");
-          await expect(page.getByTestId("history-pin-summary")).toContainText("2026-09-01");
-          await capture(page, info, profile, "history-checkpoint-focus");
-        }
-      });
+      }
+    } finally {
+      await Promise.allSettled(extraPages.map((extraPage) => extraPage.close()));
     }
   });
 }

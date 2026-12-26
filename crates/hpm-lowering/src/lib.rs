@@ -20,13 +20,17 @@ pub mod seal;
 pub mod spec;
 pub mod weiroll;
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "approval policy is shared across backends and stays crate-private"
+)]
+mod approval;
 pub mod enforcement;
 pub mod eoa;
 pub mod swap_batch;
 pub mod v2;
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, sol};
@@ -39,24 +43,32 @@ use hpm_execution_ir::{
 };
 use hpm_registry::ProxyKind;
 
-use crate::makina::lower_makina;
+use crate::guard::{DecodedGuardLookup, GUARD_INDEX_THRESHOLD};
+use crate::makina::{abi_padded_len, lower_makina, write_abi_bytes_padded, write_abi_usize};
 use crate::multicall3::{encode_static_calldata, lower_multicall3};
 use crate::raw::lower_raw_calldata;
+use crate::spec::{CallList, default_policy};
 
 /// Canonical schema version for lowered execution envelopes (`"1.0.0"`).
 pub const LOWERING_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 
 pub use error::{LoweringError, LoweringWarning};
 pub use guard::{
-    ALLOWLISTED_GUARD_SELECTORS, AaveHealthCheck, BalanceDeltaCheck, BalanceFloorCheck,
-    BeaconCodehashCheck, CodehashCheck, CompoundLiquidityCheck, DebtTokenCapCheck,
-    DecodedGuardChecks, DecodedGuardDetails, DiamondFacetCheck, MaxSpendCheck, PostConditionBundle,
-    ZeroAllowanceCheck, assertBalanceDeltasCall, assertBalanceFloorsCall, assertCodehashesCall,
-    assertDeadlineCall, assertLendingInvariantsCall, assertMaxSpendsCall, assertPostConditionsCall,
+    ALLOWLISTED_GUARD_SELECTORS, ALLOWLISTED_GUARD_V2_PRECONDITION_SELECTORS, AaveHealthCheck,
+    BalanceDeltaCheck, BalanceFloorCheck, BeaconCodehashCheck, CodehashChangedCheck, CodehashCheck,
+    CompoundLiquidityCheck, DebtTokenCapCheck, DecodedGuardChecks, DecodedGuardDetails,
+    DiamondFacetCheck, Erc20BalanceAtMostCheck, Erc4626ShareRateAtMostCheck, MaxSpendCheck,
+    PostConditionBundle, PreconditionBundle, StaticCallIntAbsDiffGeCheck, StaticCallUintGeCheck,
+    StaticCallUintLeCheck, ZeroAllowanceCheck, assertBalanceDeltasCall, assertBalanceFloorsCall,
+    assertCodehashChangedCall, assertCodehashesCall, assertDeadlineCall,
+    assertErc20BalanceAtMostCall, assertErc4626ShareRateAtMostCall, assertLendingInvariantsCall,
+    assertMaxSpendsCall, assertPostConditionsCall, assertPreconditionsCall,
+    assertStaticCallIntAbsDiffGeCall, assertStaticCallUintGeCall, assertStaticCallUintLeCall,
     assertZeroAllowancesCall, build_assert_deadline_guard_spec,
     build_assert_lending_invariants_call, build_assert_post_conditions_call,
-    build_post_condition_guard_spec, decode_and_verify_guard_calldata,
-    decode_and_verify_guard_details, is_allowlisted_guard_selector,
+    build_assert_preconditions_call, build_post_condition_guard_spec,
+    decode_and_verify_guard_calldata, decode_and_verify_guard_details,
+    is_allowlisted_guard_selector, is_allowlisted_guard_v2_precondition_selector,
 };
 pub use makina::{
     CaliberInstruction, CaliberSwapOrder, DebtPositionKind, MEDICI_V1_ODD_SENTINEL,
@@ -79,8 +91,8 @@ pub use multicall3::{
 };
 pub use seal::{
     BroadcastReceiptStatus, SealedBundle, attach_sealed_to_atomic_bundle, compute_approval_digest,
-    compute_policy_proof_hash, seal_lowered_bundle, verify_execution_id_byte_identity,
-    verify_sealed_bundle_for_broadcast,
+    compute_policy_proof_hash, compute_seal_digests, seal_lowered_bundle,
+    verify_execution_id_byte_identity, verify_sealed_bundle_for_broadcast,
 };
 pub use spec::{
     ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
@@ -105,19 +117,35 @@ pub use weiroll::{
 pub use enforcement::{Unenforceable, assign_balance_check, assign_enforcement};
 pub use eoa::build_cancel;
 pub use swap_batch::{
-    AEROCL_EXACT_INPUT_SINGLE_SELECTOR, AEROV2_SWAP_EXACT_TOKENS_SELECTOR,
-    BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR, CURVE_NG_EXCHANGE_5ARG_SELECTOR,
-    DEFAULT_SWAP_BATCH_EXECUTOR, ERC4626_DEPOSIT_SELECTOR, ERC4626_REDEEM_SELECTOR,
-    EncodedSwapBatch, PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR,
-    PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR, SwapApprovalPlan, SwapBatchError, SwapBatchLeg,
-    SwapBatchLowering, SwapBatchPlan, SwapOutputFloor, SwapVenueEncoding,
-    UNIV2_SWAP_EXACT_TOKENS_SELECTOR, UNIV3_EXACT_INPUT_SINGLE_SELECTOR,
-    UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR, encode_lowering_call_calldata,
-    encode_route_plan_calls, encode_swap_leg_call, resolve_manifest_router,
+    AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN, AERO_METAROUTER_CMD_V2_SWAP_EXACT_IN,
+    AERO_METAROUTER_EXECUTE_SELECTOR, AEROCL_EXACT_INPUT_SINGLE_SELECTOR,
+    AEROV2_SWAP_EXACT_TOKENS_SELECTOR, ALGEBRA_V3_EXACT_INPUT_SINGLE_SELECTOR,
+    AMBIENT_CROC_SWAP_SELECTOR, AMBIENT_CROC_USER_CMD_SELECTOR, BALANCER_V2_VAULT_SWAP_SELECTOR,
+    BALANCER_V3_SWAP_SINGLE_EXACT_IN_SELECTOR, BANCOR_V3_TRADE_BY_SOURCE_SELECTOR,
+    CANONICAL_PERMIT2_ADDRESS, CARBON_TRADE_BY_SOURCE_SELECTOR, CONVEX_BOOSTER_DEPOSIT_SELECTOR,
+    CONVEX_BOOSTER_WITHDRAW_SELECTOR, COW_AMM_SWAP_EXACT_AMOUNT_IN_SELECTOR,
+    CURVE_CRYPTO_EXCHANGE_5ARG_SELECTOR, CURVE_EXCHANGE_UNDERLYING_4ARG_SELECTOR,
+    CURVE_NG_EXCHANGE_5ARG_SELECTOR, CURVE_V1_EXCHANGE_INT128_SELECTOR,
+    CURVE_V2_EXCHANGE_UINT256_SELECTOR, CurveLiquidityAbi, CurveSelectorKind,
+    DEFAULT_SWAP_BATCH_EXECUTOR, DODO_V2_PROXY_SWAP_SELECTOR, EKUBO_CORE_SWAP_SELECTOR,
+    ERC4626_DEPOSIT_SELECTOR, ERC4626_REDEEM_SELECTOR, EncodedSwapBatch,
+    FLUID_DEX_SWAP_IN_SELECTOR, KYBER_DMM_SWAP_EXACT_TOKENS_SELECTOR,
+    LIQUIDITY_BOOK_SWAP_EXACT_TOKENS_SELECTOR, MAVERICK_V2_EXACT_INPUT_SINGLE_SELECTOR,
+    PENDLE_SWAP_EXACT_PT_FOR_SY_SELECTOR, PENDLE_SWAP_EXACT_SY_FOR_PT_SIMPLE_SELECTOR,
+    PERMIT2_APPROVE_SELECTOR, RoutedSwapProgram, ShiftedWireKind, SwapApprovalPlan,
+    SwapBatchBackend, SwapBatchEnvelopeEstimate, SwapBatchError, SwapBatchLeg, SwapBatchLowering,
+    SwapBatchPlan, SwapIntermediateCheck, SwapOutputCapture, SwapOutputFloor,
+    SwapPermit2ApprovalPlan, SwapVenueEncoding, SwapVmConfig, UNIV2_SWAP_EXACT_TOKENS_SELECTOR,
+    UNIV3_EXACT_INPUT_SINGLE_SELECTOR, UNIV3_V1_EXACT_INPUT_SINGLE_SELECTOR,
+    UNIV4_UNIVERSAL_ROUTER_EXECUTE_SELECTOR, WOOFI_ROUTER_SWAP_SELECTOR,
+    encode_lowering_call_calldata, encode_route_plan_calls, encode_swap_leg_call,
+    estimate_swap_batch_envelope, lower_ordered_swap_batches, lower_swap_batch_to_holder,
+    lower_swap_batch_to_makina, lower_swap_batch_to_multicall, lower_swap_batch_to_weiroll,
+    prepare_vm_swap_batch, resolve_manifest_router,
 };
 pub use v2::{
-    ChainSubject, Layering, LoweredRound, PolicyRule, RoundLoweringError, RoundLoweringRequest,
-    lower_round,
+    AtomicRoundContext, ChainSubject, Layering, LoweredRound, PolicyRule, RoundLoweringError,
+    RoundLoweringRequest, RoundSwapContext, RoundUnit, lower_round,
 };
 
 sol! {
@@ -148,6 +176,18 @@ pub fn lower_bundle(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
 ) -> Result<SealedBundle, LoweringError> {
+    lower_bundle_inner(request, policy, false)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "distinguishes compiler-generated route wiring from generic calls"
+)]
+fn lower_bundle_inner(
+    request: &LoweringRequest,
+    policy: &LoweringPolicy,
+    internally_wired_route: bool,
+) -> Result<SealedBundle, LoweringError> {
     let _span = tracing::debug_span!(
         "hpm_lowering.lower_bundle",
         bundle_id = request.bundle_id,
@@ -157,14 +197,29 @@ pub fn lower_bundle(
     )
     .entered();
 
-    let (effective_calls, active_guard) = prepare_calls_with_mandatory_guard(request, policy)?;
+    let (effective_calls, active_guard) =
+        prepare_calls_with_mandatory_guard(request, policy, internally_wired_route)?;
+    if request.target_address == MULTICALL3_ADDRESS
+        && request.target != ExecutionTarget::RawCalldata
+        && let Some((index, _)) = effective_calls
+            .iter()
+            .enumerate()
+            .find(|(_, call)| call.selector.is_some_and(approval::is_signature_transfer))
+    {
+        return Err(approval::public_multicall3_refusal(index));
+    }
 
     let (payload, encoded_envelope, warnings) = match request.target {
-        ExecutionTarget::Weiroll => lower_weiroll_target(request, &effective_calls, policy)?,
+        ExecutionTarget::Weiroll => lower_weiroll_target(request, effective_calls, policy)?,
         ExecutionTarget::Makina { dialect } => {
-            lower_makina(request, &effective_calls, dialect, policy)?
+            lower_makina(request, effective_calls, dialect, policy)?
         }
-        ExecutionTarget::Multicall3 => lower_multicall3(request, &effective_calls, policy)?,
+        ExecutionTarget::Multicall3 => lower_multicall3(
+            request,
+            effective_calls,
+            policy,
+            active_guard.as_ref().map(|g| &g.encoded_calldata),
+        )?,
         ExecutionTarget::RawCalldata => lower_raw_calldata(request, policy)?,
     };
 
@@ -236,7 +291,7 @@ fn build_sealed_tx_envelopes(
                     to: tx.to,
                     value: tx.value,
                     nonce,
-                    data: tx.call_data.clone(),
+                    data: tx.call_data.slice(..),
                 });
             }
             Ok(out)
@@ -253,7 +308,7 @@ fn build_sealed_tx_envelopes(
                 to: request.target_address,
                 value: request.native_value,
                 nonce: request.nonce,
-                data: encoded_envelope.clone(),
+                data: encoded_envelope.slice(..),
             }])
         }
     }
@@ -318,10 +373,15 @@ fn build_postcondition_commitment(
 /// Validates and appends the mandatory terminal `HpmPostConditionGuard` `STATICCALL` for any
 /// state-changing bundle (`FC-10`) and enforces `M2` on-chain economic bounds for any unpinned
 /// `MutableBounded` or numeric `RuntimeReturn` slot.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "distinguishes compiler-generated route wiring from generic calls"
+)]
 fn prepare_calls_with_mandatory_guard<'a>(
     request: &'a LoweringRequest,
     policy: &LoweringPolicy,
-) -> Result<(Cow<'a, [LoweringCall]>, Option<VerifiedGuardContext<'a>>), LoweringError> {
+    internally_wired_route: bool,
+) -> Result<(CallList<'a>, Option<VerifiedGuardContext<'a>>), LoweringError> {
     let has_state_change = request
         .calls
         .iter()
@@ -330,14 +390,14 @@ fn prepare_calls_with_mandatory_guard<'a>(
         weiroll::bundle_uses_unpinned_or_runtime_numeric_slots(&request.calls);
 
     if !has_state_change && !uses_unpinned_or_runtime {
-        return Ok((Cow::Borrowed(&request.calls), None));
+        return Ok((CallList::from_slice(&request.calls), None));
     }
 
     if policy.post_condition_guard_policy == PostConditionGuardPolicy::AllowUnguardedSequential
         && request.post_condition_guard.is_none()
         && !uses_unpinned_or_runtime
     {
-        return Ok((Cow::Borrowed(&request.calls), None));
+        return Ok((CallList::from_slice(&request.calls), None));
     }
 
     // State-changing bundle under MandatoryForStateChanges (default): require atomic guard!
@@ -381,18 +441,19 @@ fn prepare_calls_with_mandatory_guard<'a>(
                     .to_owned(),
             });
         }
-        verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
+        // Route-generated slots are sourced from a unique production leg, and the route's
+        // snapshot guard restores the starting balance of every dynamically spent intermediate.
+        // Generic user-provided calls always need the per-argument verification.
+        if !internally_wired_route {
+            verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
+        }
     }
 
-    // Avoid cloning when the caller already appended the exact identical terminal guard call
-    // (common for pre-signed Makina Merkle leaves whose leaf commits the terminal guard!).
+    // Borrow `&request.calls` plus optional trailing `&guard.guard_call` with zero call cloning.
     let effective = if request.calls.last() == Some(&guard.guard_call) {
-        Cow::Borrowed(request.calls.as_slice())
+        CallList::from_slice(&request.calls)
     } else {
-        let mut owned = Vec::with_capacity(request.calls.len().saturating_add(1));
-        owned.extend_from_slice(&request.calls);
-        owned.push(guard.guard_call.clone());
-        Cow::Owned(owned)
+        CallList::with_tail(&request.calls, &guard.guard_call)
     };
     Ok((
         effective,
@@ -455,7 +516,6 @@ enum DerivedCallTarget {
     },
 }
 
-const PERMIT2_APPROVE_SELECTOR: [u8; 4] = [0x87, 0x51, 0x7c, 0x45];
 const ERC4626_MINT_SELECTOR: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
 const ERC4626_WITHDRAW_SELECTOR: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
 const AAVE_SUPPLY_SELECTOR: [u8; 4] = [0x61, 0x7b, 0xa0, 0x37];
@@ -710,6 +770,64 @@ fn binding_matches_canonical_call(derived: &DerivedCallTarget, target: GuardBoun
     }
 }
 
+/// Adaptive lookup over `guard.slot_bindings`: zero-allocation slice scan for small slices,
+/// `O(1)` first-match hash map for large slices.
+enum SlotBindingLookup<'a> {
+    Direct(&'a [MutableSlotGuardBinding]),
+    Indexed(HashMap<(usize, usize), GuardBoundTarget>),
+}
+
+impl<'a> SlotBindingLookup<'a> {
+    fn adaptive(bindings: &'a [MutableSlotGuardBinding]) -> Self {
+        if bindings.len() > GUARD_INDEX_THRESHOLD {
+            let mut map = HashMap::with_capacity(bindings.len());
+            for b in bindings {
+                // Preserve first-match semantics of `bindings.iter().find(...)`.
+                map.entry((b.call_index, b.arg_index)).or_insert(b.target);
+            }
+            Self::Indexed(map)
+        } else {
+            Self::Direct(bindings)
+        }
+    }
+
+    fn find(&self, call_index: usize, arg_index: usize) -> Option<GuardBoundTarget> {
+        match self {
+            Self::Direct(bindings) => bindings
+                .iter()
+                .find(|b| b.call_index == call_index && b.arg_index == arg_index)
+                .map(|b| b.target),
+            Self::Indexed(map) => map.get(&(call_index, arg_index)).copied(),
+        }
+    }
+}
+
+/// Returns `true` iff `calls` (excluding `guard_call`) contains at least two mutable or runtime
+/// arguments, justifying `O(G)` / `O(B)` index construction over a single linear scan.
+fn has_multiple_unpinned_slots(calls: &[LoweringCall], guard_call: &LoweringCall) -> bool {
+    let mut count = 0usize;
+    for call in calls {
+        if call == guard_call {
+            continue;
+        }
+        for arg in &call.args {
+            if matches!(
+                arg,
+                CallArg::StaticWord {
+                    mutability: ArgMutability::MutableBounded { .. },
+                    ..
+                } | CallArg::RuntimeReturn { .. }
+            ) {
+                count = count.saturating_add(1);
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Enforces `M2` call-derived per-slot bound matching: EVERY unpinned `MutableBounded` or numeric
 /// `RuntimeReturn` argument MUST match an economic target derived directly from `call` itself AND
 /// be enforced by a matching non-vacuous decoded `HpmPostConditionGuard` check.
@@ -719,6 +837,18 @@ fn verify_mutable_and_runtime_slot_bindings(
     guard: &PostConditionGuardSpec,
     decoded: &DecodedGuardDetails,
 ) -> Result<(), LoweringError> {
+    let use_indexes = has_multiple_unpinned_slots(&request.calls, &guard.guard_call);
+    let guard_lookup = if use_indexes {
+        DecodedGuardLookup::adaptive(decoded)
+    } else {
+        DecodedGuardLookup::Direct(decoded)
+    };
+    let slot_lookup = if use_indexes {
+        SlotBindingLookup::adaptive(&guard.slot_bindings)
+    } else {
+        SlotBindingLookup::Direct(&guard.slot_bindings)
+    };
+
     for (call_idx, call) in request.calls.iter().enumerate() {
         if call == &guard.guard_call {
             continue;
@@ -729,11 +859,25 @@ fn verify_mutable_and_runtime_slot_bindings(
                     mutability: ArgMutability::MutableBounded { min, max },
                     ..
                 } => verify_mutable_slot_binding(
-                    request, policy, guard, decoded, call_idx, arg_idx, call, *min, *max,
+                    request,
+                    policy,
+                    &slot_lookup,
+                    &guard_lookup,
+                    call_idx,
+                    arg_idx,
+                    call,
+                    *min,
+                    *max,
                 )?,
                 CallArg::RuntimeReturn { .. } => {
                     verify_runtime_return_binding(
-                        request, policy, guard, decoded, call_idx, arg_idx, call,
+                        request,
+                        policy,
+                        &slot_lookup,
+                        &guard_lookup,
+                        call_idx,
+                        arg_idx,
+                        call,
                     )?;
                 }
                 _ => {}
@@ -750,8 +894,8 @@ fn verify_mutable_and_runtime_slot_bindings(
 fn verify_mutable_slot_binding(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
-    guard: &PostConditionGuardSpec,
-    decoded: &DecodedGuardDetails,
+    slot_lookup: &SlotBindingLookup<'_>,
+    decoded: &DecodedGuardLookup<'_>,
     call_idx: usize,
     arg_idx: usize,
     call: &LoweringCall,
@@ -767,12 +911,8 @@ fn verify_mutable_slot_binding(
         });
     };
 
-    if let Some(binding) = guard
-        .slot_bindings
-        .iter()
-        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
-    {
-        let bound_matches_interval = match binding.target {
+    if let Some(target) = slot_lookup.find(call_idx, arg_idx) {
+        let bound_matches_interval = match target {
             GuardBoundTarget::OutputFloorOrDelta { min_bound, .. } => {
                 !min_bound.is_zero() && min_bound >= min
             }
@@ -787,9 +927,9 @@ fn verify_mutable_slot_binding(
                 ..
             } => !min_health_or_liquidity.is_zero(),
         };
-        if binding_matches_derived_call(&derived, binding.target)
+        if binding_matches_derived_call(&derived, target)
             && bound_matches_interval
-            && decoded.satisfies_bound_target(binding.target)
+            && decoded.satisfies_bound_target(target)
             && verify_derived_transfer_bounds(&derived, decoded, min, max)
         {
             return Ok(());
@@ -797,8 +937,7 @@ fn verify_mutable_slot_binding(
         return Err(LoweringError::PolicyViolation {
             code: DiagCode::E5005,
             detail: format!(
-                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
-                binding.target
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {target:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check"
             ),
         });
     }
@@ -818,8 +957,8 @@ fn verify_mutable_slot_binding(
 fn verify_runtime_return_binding(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
-    guard: &PostConditionGuardSpec,
-    decoded: &DecodedGuardDetails,
+    slot_lookup: &SlotBindingLookup<'_>,
+    decoded: &DecodedGuardLookup<'_>,
     call_idx: usize,
     arg_idx: usize,
     call: &LoweringCall,
@@ -833,21 +972,15 @@ fn verify_runtime_return_binding(
         });
     };
 
-    if let Some(binding) = guard
-        .slot_bindings
-        .iter()
-        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
-    {
-        if binding_matches_derived_call(&derived, binding.target)
-            && decoded.satisfies_bound_target(binding.target)
+    if let Some(target) = slot_lookup.find(call_idx, arg_idx) {
+        if binding_matches_derived_call(&derived, target) && decoded.satisfies_bound_target(target)
         {
             return Ok(());
         }
         return Err(LoweringError::PolicyViolation {
             code: DiagCode::E5005,
             detail: format!(
-                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
-                binding.target
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {target:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check"
             ),
         });
     }
@@ -866,7 +999,7 @@ fn verify_runtime_return_binding(
 
 fn verify_derived_transfer_bounds(
     derived: &DerivedCallTarget,
-    decoded: &DecodedGuardDetails,
+    decoded: &DecodedGuardLookup<'_>,
     min: U256,
     max: U256,
 ) -> bool {
@@ -914,7 +1047,7 @@ fn extract_pinned_address_arg(call: &LoweringCall, idx: usize) -> Option<Address
 
 fn verify_derived_canonical_mutable(
     derived: &DerivedCallTarget,
-    decoded: &DecodedGuardDetails,
+    decoded: &DecodedGuardLookup<'_>,
     min: U256,
     max: U256,
 ) -> bool {
@@ -1001,7 +1134,7 @@ fn verify_derived_canonical_mutable(
 
 fn verify_derived_canonical_runtime(
     derived: &DerivedCallTarget,
-    decoded: &DecodedGuardDetails,
+    decoded: &DecodedGuardLookup<'_>,
 ) -> bool {
     let max_non_vacuous = U256::MAX.saturating_sub(U256::from(1u64));
     let any_spend = |token: Address, account: Address| -> bool {
@@ -1152,7 +1285,7 @@ fn validate_post_condition_guard_spec(
         0,
         &guard.guard_call,
         ExecutionTarget::Multicall3,
-        &LoweringPolicy::default(),
+        default_policy(),
     )?;
     let decoded_details = decode_and_verify_guard_details(&encoded_calldata)?;
     let decoded = decoded_details.summary;
@@ -1180,7 +1313,7 @@ fn validate_post_condition_guard_spec(
 
 fn lower_weiroll_target(
     request: &LoweringRequest,
-    calls: &[LoweringCall],
+    calls: CallList<'_>,
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
     let caps = backend_capabilities(ExecutionTarget::Weiroll);
@@ -1205,23 +1338,55 @@ fn lower_weiroll_target(
         });
     }
 
-    let encoded = compile_weiroll_program_for_dialect(calls, WeirollDialect::EnsoPinnedVm, policy)?;
-    let envelope = Bytes::from(
-        executeCall {
-            commands: encoded.commands.clone(),
-            state: encoded
-                .state
-                .iter()
-                .map(|s| alloy_primitives::Bytes::from(s.slice(..)))
-                .collect(),
-        }
-        .abi_encode(),
-    );
+    let encoded = weiroll::compile_weiroll_program_for_dialect_list(
+        calls,
+        WeirollDialect::EnsoPinnedVm,
+        policy,
+    )?;
+    let envelope = encode_weiroll_envelope(&encoded.commands, &encoded.state);
     let payload = LoweredPayload::Weiroll {
         commands: encoded.commands,
         state: encoded.state,
     };
     Ok((payload, envelope, Vec::new()))
+}
+
+fn encode_weiroll_envelope(commands: &[B256], state: &[Bytes]) -> Bytes {
+    let commands_size = 32usize.saturating_add(commands.len().saturating_mul(32));
+    let mut state_tail_bytes = 0usize;
+    for slot in state {
+        state_tail_bytes = state_tail_bytes
+            .saturating_add(32)
+            .saturating_add(abi_padded_len(slot.len()));
+    }
+    let state_size = 32usize
+        .saturating_add(state.len().saturating_mul(32))
+        .saturating_add(state_tail_bytes);
+    let mut out = Vec::with_capacity(
+        68usize
+            .saturating_add(commands_size)
+            .saturating_add(state_size),
+    );
+    out.extend_from_slice(&executeCall::SELECTOR);
+    write_abi_usize(&mut out, 64);
+    write_abi_usize(&mut out, 64usize.saturating_add(commands_size));
+
+    write_abi_usize(&mut out, commands.len());
+    for cmd in commands {
+        out.extend_from_slice(cmd.as_slice());
+    }
+    write_abi_usize(&mut out, state.len());
+    let mut cursor = state.len().saturating_mul(32);
+    for slot in state {
+        write_abi_usize(&mut out, cursor);
+        cursor = cursor
+            .saturating_add(32)
+            .saturating_add(abi_padded_len(slot.len()));
+    }
+    for slot in state {
+        write_abi_bytes_padded(&mut out, slot);
+    }
+    Bytes::from(out)
 }
 
 /// Populates pinned contract, proxy implementation, and complete [`SealedCodePin`] expectations
@@ -1356,11 +1521,16 @@ fn pin_registry_codehashes_inner(
     for (key, hash) in staged_impl_hashes {
         let _ = request.verified_impl_codehashes.insert(key, hash);
     }
-    for code_pin in staged_pins {
-        request
-            .sealed_code_pins
-            .retain(|p| p.address != code_pin.address);
-        request.sealed_code_pins.push(code_pin);
+    if !staged_pins.is_empty() {
+        if !request.sealed_code_pins.is_empty() {
+            // `staged_pins` is strictly ascending by `address` because `addrs` was sorted and deduped.
+            request.sealed_code_pins.retain(|p| {
+                staged_pins
+                    .binary_search_by_key(&p.address, |pin| pin.address)
+                    .is_err()
+            });
+        }
+        request.sealed_code_pins.extend(staged_pins);
     }
     Ok(bound)
 }
@@ -1464,5 +1634,280 @@ fn build_sealed_proxy_expectation(
             })
         }
         ProxyKind::NativePrecompile => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod weiroll_envelope_parity_tests {
+    use alloy_primitives::B256;
+    use alloy_sol_types::SolCall;
+    use bytes::Bytes;
+
+    use super::{encode_weiroll_envelope, executeCall};
+
+    #[test]
+    fn single_alloc_weiroll_envelope_matches_sol_call() {
+        let commands = vec![B256::repeat_byte(0x11), B256::repeat_byte(0x22)];
+        let state = vec![
+            Bytes::new(),
+            Bytes::from_static(&[0xaa; 1]),
+            Bytes::from_static(&[0xbb; 32]),
+            Bytes::from_static(&[0xcc; 33]),
+            Bytes::from_static(&[0xdd; 96]),
+        ];
+        let fast = encode_weiroll_envelope(&commands, &state);
+        let sol = executeCall {
+            commands,
+            state: state
+                .iter()
+                .map(|slot| alloy_primitives::Bytes::from(slot.slice(..)))
+                .collect(),
+        }
+        .abi_encode();
+        assert_eq!(
+            fast.as_ref(),
+            sol.as_slice(),
+            "single-alloc encode_weiroll_envelope must match executeCall::abi_encode"
+        );
+    }
+
+    const fn test_guard_addr(tag: u8, id: u16) -> alloy_primitives::Address {
+        let [hi, lo] = id.to_be_bytes();
+        alloy_primitives::Address::new([
+            tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo,
+        ])
+    }
+
+    fn build_mutable_transfer_call(
+        token: alloy_primitives::Address,
+        recipient: alloy_primitives::Address,
+        min_val: alloy_primitives::U256,
+        max_val: alloy_primitives::U256,
+    ) -> crate::LoweringCall {
+        use alloy_primitives::U256;
+
+        use crate::{
+            ArgMutability, CallArg, CallArgRole, CallFailureMode, CallKind,
+            CallerContextRequirement, ERC20_TRANSFER_SELECTOR, LoweringCall, ReturnCaptureMode,
+        };
+
+        LoweringCall {
+            target: token,
+            selector: Some(ERC20_TRANSFER_SELECTOR),
+            raw_calldata_override: None,
+            call_kind: CallKind::Call,
+            native_value: U256::ZERO,
+            args: vec![
+                CallArg::pinned_address(recipient, CallArgRole::Recipient),
+                CallArg::u256(
+                    U256::from(500u64),
+                    CallArgRole::BoundedAmount,
+                    ArgMutability::bounded(min_val, max_val),
+                ),
+            ],
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        }
+    }
+
+    fn build_large_multicall3_mutable_fixture(
+        count: usize,
+    ) -> (crate::LoweringRequest, crate::PostConditionGuardSpec) {
+        use std::collections::BTreeMap;
+
+        use alloy_primitives::U256;
+        use hpm_domain::{BlockRef, Chain, ExecutionTarget, ProgramId};
+
+        use crate::{
+            AtomicityRequirement, BalanceFloorCheck, CodehashCheck, GuardBoundTarget,
+            LoweringRequest, MaxSpendCheck, MutableSlotGuardBinding, PostConditionBundle,
+            build_post_condition_guard_spec,
+        };
+
+        let (sender, executor, recipient, guard_addr) = (
+            test_guard_addr(0x01, 1),
+            test_guard_addr(0x02, 1),
+            test_guard_addr(0x03, 1),
+            test_guard_addr(0x04, 1),
+        );
+        let (min_val, max_val) = (U256::from(100u64), U256::from(1_000u64));
+        let mut calls = Vec::with_capacity(count);
+        let mut max_spends = Vec::with_capacity(count);
+        let mut balance_floors = Vec::with_capacity(count);
+        let mut slot_bindings = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let token = test_guard_addr(0x50, u16::try_from(i.saturating_add(1)).expect("id"));
+            calls.push(build_mutable_transfer_call(
+                token, recipient, min_val, max_val,
+            ));
+            max_spends.push(MaxSpendCheck {
+                token,
+                account: executor,
+                preBalance: U256::from(10_000u64),
+                maxSpend: max_val,
+            });
+            balance_floors.push(BalanceFloorCheck {
+                token,
+                account: recipient,
+                minPostBal: min_val,
+            });
+            slot_bindings.push(MutableSlotGuardBinding {
+                call_index: i,
+                arg_index: 1,
+                target: GuardBoundTarget::MaxSpend {
+                    token,
+                    account: executor,
+                    max_bound: max_val,
+                },
+            });
+        }
+
+        let mut guard = build_post_condition_guard_spec(
+            guard_addr,
+            &PostConditionBundle {
+                deadline: U256::from(1_800_000_000u64),
+                codeChecks: vec![CodehashCheck {
+                    target: test_guard_addr(0x50, 1),
+                    expectedHash: B256::repeat_byte(0xAA),
+                }],
+                balanceFloors: balance_floors,
+                maxSpends: max_spends,
+                ..PostConditionBundle::default()
+            },
+        );
+        guard.slot_bindings = slot_bindings;
+
+        let req = LoweringRequest {
+            bundle_id: 7,
+            program_id: ProgramId(B256::repeat_byte(0xBB)),
+            wave: 0,
+            required_boundaries: Vec::new(),
+            chain: Chain::EthereumMainnet,
+            target: ExecutionTarget::Multicall3,
+            sender,
+            executor,
+            target_address: executor,
+            native_value: U256::ZERO,
+            nonce: 1,
+            max_fee_per_gas: 25_000_000_000,
+            max_priority_fee_per_gas: 1_500_000_000,
+            gas_limit: 10_000_000,
+            block_ref: BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: 26_514_793,
+                hash: B256::repeat_byte(0x01),
+                parent_hash: B256::repeat_byte(0x02),
+                state_root: B256::repeat_byte(0x03),
+                timestamp: 1_795_000_000,
+            },
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            sealed_code_pins: Vec::new(),
+            mandate_hash: B256::repeat_byte(0xCC),
+            expires_at_unix_secs: 1_800_000_000,
+            atomicity: AtomicityRequirement::AtomicSingleTx,
+            calls,
+            post_condition_guard: Some(guard.clone()),
+            makina: None,
+        };
+        (req, guard)
+    }
+
+    #[test]
+    fn large_multicall3_mutable_guard_indexed_matches_direct_verification() {
+        use alloy_primitives::U256;
+
+        use crate::guard::{DecodedGuardIndex, DecodedGuardLookup};
+        use crate::{
+            GuardBoundTarget, LoweringPolicy, MutableSlotGuardBinding, SafeErc20ReturnPolicy,
+            SlotBindingLookup, lower_bundle, validate_post_condition_guard_spec,
+            verify_mutable_slot_binding,
+        };
+
+        let (req, guard) = build_large_multicall3_mutable_fixture(96);
+        let policy = LoweringPolicy {
+            erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+            ..LoweringPolicy::default()
+        };
+
+        let sealed_with_bindings =
+            lower_bundle(&req, &policy).expect("large bundle with slot_bindings must lower");
+        let mut req_canonical = req.clone();
+        if let Some(g) = req_canonical.post_condition_guard.as_mut() {
+            g.slot_bindings.clear();
+        }
+        let sealed_canonical =
+            lower_bundle(&req_canonical, &policy).expect("large canonical bundle must lower");
+        assert_eq!(
+            sealed_with_bindings.execution_id, sealed_canonical.execution_id,
+            "execution_id must be byte-identical"
+        );
+        assert_eq!(
+            sealed_with_bindings.encoded_envelope, sealed_canonical.encoded_envelope,
+            "encoded_envelope must be byte-identical"
+        );
+
+        let mut dup_guard = guard;
+        dup_guard.slot_bindings.insert(
+            0,
+            MutableSlotGuardBinding {
+                call_index: 50,
+                arg_index: 1,
+                target: GuardBoundTarget::MaxSpend {
+                    token: test_guard_addr(0x50, 999),
+                    account: req.executor,
+                    max_bound: U256::from(1_000u64),
+                },
+            },
+        );
+        let (decoded, _) =
+            validate_post_condition_guard_spec(&dup_guard).expect("guard spec decodes");
+        let direct_slots = SlotBindingLookup::Direct(&dup_guard.slot_bindings);
+        let indexed_slots = SlotBindingLookup::adaptive(&dup_guard.slot_bindings);
+        let direct_guard = DecodedGuardLookup::Direct(&decoded);
+        let indexed_guard =
+            DecodedGuardLookup::Indexed(Box::new(DecodedGuardIndex::from_details(&decoded)));
+
+        for (call_idx, call) in req.calls.iter().enumerate() {
+            let direct_res = verify_mutable_slot_binding(
+                &req,
+                &policy,
+                &direct_slots,
+                &direct_guard,
+                call_idx,
+                1,
+                call,
+                U256::from(100u64),
+                U256::from(1_000u64),
+            );
+            let indexed_res = verify_mutable_slot_binding(
+                &req,
+                &policy,
+                &indexed_slots,
+                &indexed_guard,
+                call_idx,
+                1,
+                call,
+                U256::from(100u64),
+                U256::from(1_000u64),
+            );
+            assert_eq!(
+                indexed_res, direct_res,
+                "indexed vs direct guard verification diverged at call #{call_idx}"
+            );
+            if call_idx == 50 {
+                assert!(
+                    indexed_res.is_err(),
+                    "duplicate slot_binding must preserve first-match refusal at call #50"
+                );
+            } else {
+                assert!(
+                    indexed_res.is_ok(),
+                    "valid call #{call_idx} must pass both indexed and direct verification"
+                );
+            }
+        }
     }
 }

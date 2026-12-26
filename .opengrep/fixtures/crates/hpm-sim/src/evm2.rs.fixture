@@ -1,0 +1,30 @@
+// Fixture: simulation keeps every evm2 EvmFeatures check fidelity needs (TM-22).
+pub fn configure_evm2(version: &mut Version) {
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features.remove(EvmFeatures::EIP3607);
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features.remove(EvmFeatures::LOG_COLLECTION | EvmFeatures::BALANCE_CHECK);
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features.set(EvmFeatures::BASE_FEE_CHECK, false);
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features &= !EvmFeatures::BLOCK_GAS_LIMIT_CHECK;
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features = version.features & !(EvmFeatures::LOG_COLLECTION | EvmFeatures::EIP3607);
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features.remove(
+        EvmFeatures::BALANCE_CHECK,
+    );
+
+    // ok: hpm-rust-no-global-revm-check-disabling
+    version.features.remove(EvmFeatures::LOG_COLLECTION);
+    // ok: hpm-rust-no-global-revm-check-disabling
+    version.features.set(EvmFeatures::BASE_FEE_CHECK, true);
+    // ok: hpm-rust-no-global-revm-check-disabling
+    version.features.insert(EvmFeatures::BALANCE_CHECK);
+    // ok: hpm-rust-no-global-revm-check-disabling
+    let _missing = !version.features.contains(EvmFeatures::EIP3607);
+    // ok: hpm-rust-no-global-revm-check-disabling
+    version.features &= !EvmFeatures::LOG_COLLECTION;
+    // ok: hpm-rust-no-global-revm-check-disabling
+    // Never call version.features.remove(EvmFeatures::BALANCE_CHECK);
+}

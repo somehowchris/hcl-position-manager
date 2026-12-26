@@ -1091,6 +1091,112 @@ impl Namespace {
         namespace
     }
 
+    /// Builds a namespace containing only the overloads of `fn_name` from `abi`.
+    ///
+    /// Queries only `abi.functions.get(fn_name)` (`O(log F)` in the number of functions) rather
+    /// than hashing and parsing every function in a large ABI when type-checking a single call.
+    #[must_use]
+    pub fn from_abi_for_function(abi: &JsonAbi, fn_name: &str) -> Self {
+        let mut namespace = Self::default();
+        namespace.insert_abi_function(abi, fn_name);
+        namespace
+    }
+
+    /// Inserts all overloads of `fn_name` from `abi` if not already loaded into this namespace.
+    pub(crate) fn insert_abi_function(&mut self, abi: &JsonAbi, fn_name: &str) {
+        if self.functions.contains_key(fn_name) || self.unsupported.contains_key(fn_name) {
+            return;
+        }
+        let Some(overloads) = abi.functions.get(fn_name) else {
+            return;
+        };
+        for function in overloads {
+            match AbiFunction::from_function(function) {
+                Ok(function) => self.insert(function),
+                Err(err) => {
+                    self.unsupported
+                        .entry(String::from(function.name.as_str()))
+                        .or_insert(err);
+                }
+            }
+        }
+    }
+
+    /// Builds a namespace containing only the functions referenced under `target_ns` inside `expr`.
+    #[must_use]
+    pub(crate) fn from_abi_for_expr(abi: &JsonAbi, target_ns: &str, expr: &RecipeExpr) -> Self {
+        let mut namespace = Self::default();
+        namespace.collect_abi_functions_for_expr(abi, target_ns, expr);
+        namespace
+    }
+
+    fn collect_abi_functions_for_expr(
+        &mut self,
+        abi: &JsonAbi,
+        target_ns: &str,
+        expr: &RecipeExpr,
+    ) {
+        match expr {
+            RecipeExpr::Literal { .. } | RecipeExpr::Root { .. } | RecipeExpr::Local { .. } => {}
+            RecipeExpr::Field { base, .. }
+            | RecipeExpr::Position { base, .. }
+            | RecipeExpr::Unary { operand: base, .. } => {
+                self.collect_abi_functions_for_expr(abi, target_ns, base);
+            }
+            RecipeExpr::Index { base, key, .. } => {
+                self.collect_abi_functions_for_expr(abi, target_ns, base);
+                self.collect_abi_functions_for_expr(abi, target_ns, key);
+            }
+            RecipeExpr::Binary { lhs, rhs, .. } => {
+                self.collect_abi_functions_for_expr(abi, target_ns, lhs);
+                self.collect_abi_functions_for_expr(abi, target_ns, rhs);
+            }
+            RecipeExpr::Conditional {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => {
+                self.collect_abi_functions_for_expr(abi, target_ns, condition);
+                self.collect_abi_functions_for_expr(abi, target_ns, then);
+                self.collect_abi_functions_for_expr(abi, target_ns, otherwise);
+            }
+            RecipeExpr::List { items, .. } | RecipeExpr::Builtin { args: items, .. } => {
+                for item in items {
+                    self.collect_abi_functions_for_expr(abi, target_ns, item);
+                }
+            }
+            RecipeExpr::Object { fields, .. } => {
+                for (_, val) in fields {
+                    self.collect_abi_functions_for_expr(abi, target_ns, val);
+                }
+            }
+            RecipeExpr::For(comprehension) => {
+                self.collect_abi_functions_for_expr(abi, target_ns, &comprehension.collection);
+                if let Some(key) = &comprehension.key {
+                    self.collect_abi_functions_for_expr(abi, target_ns, key);
+                }
+                self.collect_abi_functions_for_expr(abi, target_ns, &comprehension.value);
+                if let Some(filter) = &comprehension.filter {
+                    self.collect_abi_functions_for_expr(abi, target_ns, filter);
+                }
+            }
+            RecipeExpr::Call {
+                namespace,
+                function,
+                args,
+                ..
+            } => {
+                if namespace == target_ns {
+                    self.insert_abi_function(abi, function);
+                }
+                for arg in args {
+                    self.collect_abi_functions_for_expr(abi, target_ns, arg);
+                }
+            }
+        }
+    }
+
     /// Adds one function (an overload when the name exists).
     pub fn insert(&mut self, function: AbiFunction) {
         self.functions
@@ -3829,6 +3935,52 @@ mod typecheck {
         assert_eq!(
             check_call_provenance(&not_a_call, &[]).map_err(|diag| diag.code),
             Err(DiagCode::E3107)
+        );
+    }
+
+    #[test]
+    fn from_abi_for_function_loads_only_requested_function_with_exact_parity() {
+        let abi: JsonAbi = serde_json::from_str(
+            r#"[
+              {"type":"function","name":"transfer","stateMutability":"nonpayable",
+               "inputs":[{"name":"to","type":"address"},{"name":"amount","type":"uint256"}],
+               "outputs":[{"name":"","type":"bool"}]},
+              {"type":"function","name":"transfer","stateMutability":"nonpayable",
+               "inputs":[{"name":"to","type":"address"},{"name":"amount","type":"uint256"},{"name":"memo","type":"bytes"}],
+               "outputs":[{"name":"","type":"bool"}]},
+              {"type":"function","name":"balanceOf","stateMutability":"view",
+               "inputs":[{"name":"account","type":"address"}],
+               "outputs":[{"name":"","type":"uint256"}]},
+              {"type":"function","name":"badShape","stateMutability":"view",
+               "inputs":[{"name":"x","type":"fixed128x18"}],
+               "outputs":[]}
+            ]"#,
+        )
+        .expect("ABI JSON parses");
+
+        let full = Namespace::from_abi(&abi);
+        let lazy_transfer = Namespace::from_abi_for_function(&abi, "transfer");
+        assert_eq!(
+            lazy_transfer.overloads("transfer"),
+            full.overloads("transfer"),
+            "lazy transfer overloads must match full Namespace::from_abi"
+        );
+        assert!(
+            lazy_transfer.overloads("balanceOf").is_empty(),
+            "unrelated ABI functions must not be parsed eagerly"
+        );
+
+        let lazy_bad = Namespace::from_abi_for_function(&abi, "badShape");
+        assert_eq!(
+            lazy_bad.unsupported("badShape"),
+            full.unsupported("badShape"),
+            "unsupported ABI shape diagnostic must match full Namespace::from_abi"
+        );
+
+        let lazy_missing = Namespace::from_abi_for_function(&abi, "nonexistent");
+        assert!(
+            lazy_missing.overloads("nonexistent").is_empty(),
+            "missing function must yield empty overloads"
         );
     }
 }

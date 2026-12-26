@@ -21,6 +21,10 @@ hpm simulate [OPTIONS] <FILE>
 | Option | Description |
 | :--- | :--- |
 | `--backend` | Execution backend override: `weiroll`, `makina`, `multicall3`, `raw_calldata` |
+| `--finalists` | Maximum number of route finalists to validate (1–16) (default `5`) |
+| `--executor` | Deployed private Multicall3 executor, Weiroll VM, or Makina executor |
+| `--makina-context` | JSON file containing the active Makina root, instruction metadata, and Merkle proof |
+| `--delta-math` | Verified pure subtraction contract for piping balance-delta outputs into VM swaps |
 | `--sender` | Sender address override |
 | `--guard-address` | Address of a deployed `HpmPostConditionGuard` |
 | `--rpc-url` | RPC URL for a live fork simulation |

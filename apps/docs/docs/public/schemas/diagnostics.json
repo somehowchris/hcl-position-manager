@@ -1,5 +1,5 @@
 {
-  "count": 148,
+  "count": 182,
   "diagnostics": [
     {
       "category": "Parse & Lex",
@@ -1036,6 +1036,244 @@
       "severity": "error",
       "since_schema": "2.0.0",
       "summary": "Irreversible effect was not accepted."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9001",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "ExEx WAL or durable checkpoint is corrupt or unreadable."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9002",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Canonical chain reorganization depth exceeded retained ExEx undo history."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9003",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Canonical block parent hash or height does not continue the pinned overlay state."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9004",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Arbitrum Nitro sequencer feed sequence gap or transport disconnect detected."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9005",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "ExEx durable FinishedHeight watermark stalled behind the chain tip."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9006",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Arbitrum Nitro sequencer feed message failed signature verification."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9007",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "ExEx local IPC frame failed magic, CRC32C, or rkyv bytecheck validation."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9100",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Protection policy weakens or violates the strategy risk mandate."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9101",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Protection policy basis-point threshold or safety multiplier is out of bounds."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9102",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Protection policy exit recipient is neither the holder nor an allowed mandate recipient."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9110",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "No valid hot exit route or unwind plan is available for the triggered position."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9111",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Unconfirmed threat transaction failed Layer-1 anti-bait credibility verification."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9112",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Rolling 24-hour protection cost budget exhausted; automated exits paused."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9120",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "ONNX inference sidecar returned a protocol or transport error."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9121",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "ONNX model SHA-256 digest or golden-vector self-test mismatched manifest pin."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9122",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "ONNX sidecar verdict probabilities are malformed or do not sum to 10,000 bps."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9130",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Guardian execution IPC peer credentials, HMAC authentication, or intent sequence check failed."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9150",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Protection trigger fired in shadow mode; logged without dispatching execution."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9151",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "ONNX inference sidecar unavailable or timed out; degraded to deterministic mode."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9152",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Preconfirmation subblock parent hash mismatched canonical Layer-0 tip; discarded."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9153",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Sentinel watchlist revision is not yet acknowledged by the ExEx indexer."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9154",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Sentinel speculative simulation queue saturated; oldest lower-priority candidate dropped."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9155",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "ONNX verdict uncertainty exceeded threshold; forced to alert-only handling."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9201",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Direct storage-slot decoder drifted from local REVM view check; switched to Tier-B fallback."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9202",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Required Channel-3 selective REVM deep-call trace failed on a watched target."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9203",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Protocol factory creation log payload could not be decoded cleanly."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9204",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Required auxiliary undo delta is missing for a committed block in the ExEx journal."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9205",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Candidate PoolSnapshot v8 failed pre-publication invariant validation."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9206",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Bootstrap snapshot block hash or state root mismatched the local execution node."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "E9207",
+      "severity": "error",
+      "since_schema": "2.1.0",
+      "summary": "Critical bridge pause, ISM change, ARM curse, or disputed root anomaly detected."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9250",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Newly deployed contract matched heuristic pool fingerprint and was quarantined from active routing."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9251",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Channel-3 selective REVM trace budget exceeded; trimmed lower-priority traces while retaining exact post-block state."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9252",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Slow ExEx IPC subscriber lagged on lane 1; intermediate snapshot notifications coalesced."
+    },
+    {
+      "category": "ExEx Live Protection & Indexing",
+      "code": "W9253",
+      "severity": "warning",
+      "since_schema": "2.1.0",
+      "summary": "Local node lacks historical receipts for cold start; fell back to local eRPC bootstrap."
     }
   ],
   "schema_version": "1.0.0"

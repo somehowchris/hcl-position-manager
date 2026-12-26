@@ -386,6 +386,96 @@ pub fn all_position_log_filters() -> Vec<LogTopicFilterSpec> {
     ]
 }
 
+fn factory_event_and_pool_kind(
+    protocol: ProtocolId,
+    archetype: ProtocolArchetype,
+    id_str: &str,
+) -> (Option<B256>, Option<PoolKindTag>) {
+    match protocol {
+        ProtocolId::AeroMetaDex => match archetype {
+            ProtocolArchetype::ClmmSolidly if id_str.contains("factory") => (
+                Some(solidly_cl_abi::PoolCreated::SIGNATURE_HASH),
+                Some(PoolKindTag::AeroCl),
+            ),
+            ProtocolArchetype::SolidlyAmm | ProtocolArchetype::SolidlyFactoryRegistry => (
+                Some(solidly_v2_abi::PoolCreated::SIGNATURE_HASH),
+                Some(PoolKindTag::AeroV2),
+            ),
+            // DynamicSwapFeeHook, gauge factories, etc. are returned for discovery wiring
+            // without flagging them as pool-enumeration factories.
+            _ => (None, None),
+        },
+        ProtocolId::UniswapV2
+        | ProtocolId::SushiSwapV2
+        | ProtocolId::PancakeSwapV2
+        | ProtocolId::CamelotV2
+        | ProtocolId::AlienBaseV2
+        | ProtocolId::BaseSwapV2
+        | ProtocolId::SwapBasedV2
+        | ProtocolId::Fraxswap => (
+            Some(uni_v2_abi::PairCreated::SIGNATURE_HASH),
+            Some(PoolKindTag::UniV2),
+        ),
+        ProtocolId::AerodromeV2
+        | ProtocolId::VelodromeV2
+        | ProtocolId::RamsesV1
+        | ProtocolId::Equalizer => (
+            Some(solidly_v2_abi::PoolCreated::SIGNATURE_HASH),
+            Some(PoolKindTag::AeroV2),
+        ),
+        ProtocolId::UniswapV3
+        | ProtocolId::SushiSwapV3
+        | ProtocolId::PancakeSwapV3
+        | ProtocolId::KyberSwapElastic
+        | ProtocolId::Ambient
+        | ProtocolId::CamelotV3
+        | ProtocolId::RamsesCl
+        | ProtocolId::AlienBaseV3
+        | ProtocolId::BaseSwapV3
+        | ProtocolId::SwapBasedV3
+        | ProtocolId::Ekubo => (
+            Some(uni_v3_abi::PoolCreated::SIGNATURE_HASH),
+            Some(PoolKindTag::UniV3),
+        ),
+        ProtocolId::AerodromeSlipstream | ProtocolId::VelodromeSlipstream => (
+            Some(solidly_cl_abi::PoolCreated::SIGNATURE_HASH),
+            Some(PoolKindTag::AeroCl),
+        ),
+        ProtocolId::UniswapV4 | ProtocolId::PancakeSwapInfinity => (
+            Some(uni_v4_abi::Initialize::SIGNATURE_HASH),
+            Some(PoolKindTag::UniV4),
+        ),
+        ProtocolId::CurveStableSwapNg
+        | ProtocolId::CurveStableV1
+        | ProtocolId::PancakeSwapStable => (
+            Some(tier2_abi::PlainPoolDeployed::SIGNATURE_HASH),
+            Some(PoolKindTag::CurveNg),
+        ),
+        ProtocolId::CurveCryptoSwap | ProtocolId::SpectraV2 => {
+            (None, Some(PoolKindTag::CurveCrypto))
+        }
+        ProtocolId::BalancerV2 | ProtocolId::BalancerV3 | ProtocolId::CowAmm => {
+            (None, Some(PoolKindTag::Balancer))
+        }
+        ProtocolId::Gyroscope => (None, Some(PoolKindTag::GyroElliptic)),
+        ProtocolId::TraderJoeLb | ProtocolId::MaverickV1 | ProtocolId::MaverickV2 => {
+            (None, Some(PoolKindTag::DiscreteBin))
+        }
+        ProtocolId::Dodo | ProtocolId::WooFi => (None, Some(PoolKindTag::ProactivePmm)),
+        ProtocolId::FluidDex
+        | ProtocolId::KyberSwapClassic
+        | ProtocolId::SmarDex
+        | ProtocolId::BancorV3
+        | ProtocolId::CarbonDefi => (None, Some(PoolKindTag::ShiftedCp)),
+        ProtocolId::PendleV4 => (
+            Some(pendle_abi::CreateNewMarket::SIGNATURE_HASH),
+            Some(PoolKindTag::Pendle),
+        ),
+        ProtocolId::Convex => (None, Some(PoolKindTag::Erc4626)),
+        _ => (None, None),
+    }
+}
+
 /// Extracts all verified factory & registry descriptors on `chain` directly from [`ContractRegistry`].
 #[must_use]
 pub fn factories_for_chain(registry: &ContractRegistry, chain: Chain) -> Vec<FactoryDescriptor> {
@@ -405,6 +495,7 @@ pub fn factories_for_chain(registry: &ContractRegistry, chain: Chain) -> Vec<Fac
             || id_str.contains("registry")
             || id_str.contains("pool_manager")
             || id_str.contains("comptroller")
+            || id_str.contains("dynamic_swap_fee_hook")
             || matches!(
                 entry.archetype,
                 ProtocolArchetype::SolidlyFactoryRegistry
@@ -417,38 +508,8 @@ pub fn factories_for_chain(registry: &ContractRegistry, chain: Chain) -> Vec<Fac
             continue;
         }
 
-        let (creation_event_topic0, pool_kind) = match protocol {
-            ProtocolId::UniswapV2 => (
-                Some(uni_v2_abi::PairCreated::SIGNATURE_HASH),
-                Some(PoolKindTag::UniV2),
-            ),
-            ProtocolId::AerodromeV2 | ProtocolId::VelodromeV2 => (
-                Some(solidly_v2_abi::PoolCreated::SIGNATURE_HASH),
-                Some(PoolKindTag::AeroV2),
-            ),
-            ProtocolId::UniswapV3 => (
-                Some(uni_v3_abi::PoolCreated::SIGNATURE_HASH),
-                Some(PoolKindTag::UniV3),
-            ),
-            ProtocolId::AerodromeSlipstream | ProtocolId::VelodromeSlipstream => (
-                Some(solidly_cl_abi::PoolCreated::SIGNATURE_HASH),
-                Some(PoolKindTag::AeroCl),
-            ),
-            ProtocolId::UniswapV4 => (
-                Some(uni_v4_abi::Initialize::SIGNATURE_HASH),
-                Some(PoolKindTag::UniV4),
-            ),
-            ProtocolId::CurveStableSwapNg => (
-                Some(tier2_abi::PlainPoolDeployed::SIGNATURE_HASH),
-                Some(PoolKindTag::CurveNg),
-            ),
-            ProtocolId::BalancerV2 | ProtocolId::BalancerV3 => (None, Some(PoolKindTag::Balancer)),
-            ProtocolId::PendleV4 => (
-                Some(pendle_abi::CreateNewMarket::SIGNATURE_HASH),
-                Some(PoolKindTag::Pendle),
-            ),
-            _ => (None, None),
-        };
+        let (creation_event_topic0, pool_kind) =
+            factory_event_and_pool_kind(protocol, entry.archetype, id_str);
 
         out.push(FactoryDescriptor {
             protocol,

@@ -2,10 +2,14 @@
 //! zero-custody (`INV-CLI-06`) secret-field rejection, and telemetry secret redaction
 //! (`SPEC-09 §4.2`).
 
+use std::borrow::Cow;
+use std::fmt;
+
 use axum::Json;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hpm_domain::{DiagCode, Diagnostic, SCHEMA_VERSION};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -111,6 +115,17 @@ pub enum ApiError {
     PayloadTooLarge {
         /// Maximum allowed bytes.
         max_bytes: usize,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Request `Content-Type` header is missing or not a supported JSON media type
+    /// (`415 Unsupported Media Type`).
+    #[error("unsupported media type: {detail}")]
+    UnsupportedMediaType {
+        /// Sanitized detail message.
+        detail: String,
         /// Request path.
         instance: String,
         /// Active trace ID.
@@ -297,6 +312,22 @@ impl ApiError {
                     ),
                 )
             }
+            Self::UnsupportedMediaType {
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                build_problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    DiagCode::E1003,
+                    "Unsupported Media Type",
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
             Self::ZeroCustodyViolation { instance, trace_id } => {
                 let mut problem = build_problem(
                     StatusCode::BAD_REQUEST,
@@ -513,6 +544,770 @@ pub fn sanitize_diagnostic_dto(mut dto: crate::dto::DiagnosticDto) -> crate::dto
     dto
 }
 
+const _: () = assert!(
+    FORBIDDEN_CUSTODY_FIELDS.len() == 17,
+    "update is_forbidden_custody_key_bytes lead-byte dispatcher when FORBIDDEN_CUSTODY_FIELDS changes"
+);
+
+#[inline]
+fn starts_with_ascii_ci(tail: &[u8], needle_lower_ascii: &[u8]) -> bool {
+    tail.get(..needle_lower_ascii.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle_lower_ascii))
+}
+
+/// Returns `true` iff raw UTF-8 key bytes match any forbidden `INV-CLI-06` custody field name
+/// using a single-pass ASCII lead-byte dispatcher (zero heap allocations).
+#[must_use]
+fn is_forbidden_custody_key_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let limit = bytes.len().saturating_sub(3);
+    let Some(scan_slice) = bytes.get(..limit) else {
+        return false;
+    };
+    for (idx, &b) in scan_slice.iter().enumerate() {
+        let Some(tail) = bytes.get(idx..) else {
+            break;
+        };
+        // Covers all 17 `FORBIDDEN_CUSTODY_FIELDS` case-insensitively in one pass:
+        // `seed` subsumes `seed_phrase` / `seedphrase`; `keystore` subsumes `keystore_json`.
+        let matched = match b | 0x20 {
+            b's' => {
+                starts_with_ascii_ci(tail, b"seed")
+                    || starts_with_ascii_ci(tail, b"secret_key")
+                    || starts_with_ascii_ci(tail, b"secretkey")
+                    || starts_with_ascii_ci(tail, b"signing_key")
+            }
+            b'p' => {
+                starts_with_ascii_ci(tail, b"privkey")
+                    || starts_with_ascii_ci(tail, b"priv_key")
+                    || starts_with_ascii_ci(tail, b"privatekey")
+                    || starts_with_ascii_ci(tail, b"private_key")
+                    || starts_with_ascii_ci(tail, b"password")
+                    || starts_with_ascii_ci(tail, b"passphrase")
+            }
+            b'm' => starts_with_ascii_ci(tail, b"mnemonic"),
+            b'k' => starts_with_ascii_ci(tail, b"keystore"),
+            b'r' => starts_with_ascii_ci(tail, b"raw_key"),
+            b'w' => starts_with_ascii_ci(tail, b"wallet_secret"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff JSON object key `key` matches any forbidden `INV-CLI-06` custody field name
+/// (zero heap allocations).
+#[must_use]
+fn is_forbidden_custody_key(key: &str) -> bool {
+    is_forbidden_custody_key_bytes(key.as_bytes())
+}
+
+/// Result of streaming zero-allocation `INV-CLI-06` custody-field scanning over raw JSON bytes.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-variant INV-CLI-06 streaming JSON custody scan outcome"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustodyScanOutcome {
+    /// Valid JSON payload contained zero forbidden secret-bearing field names.
+    Clean,
+    /// Valid JSON payload contained at least one forbidden secret-bearing field name (`INV-CLI-06`).
+    ForbiddenFieldDetected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustodyKeyVerdict {
+    Safe,
+    Forbidden,
+}
+
+/// Zero-allocation JSON object key visitor borrowing `&'de str` directly on standard unescaped keys
+/// (via `Cow::Borrowed`) and inspecting escaped keys without allocating per-key `String`s.
+struct CustodyKeyChecker;
+
+impl<'de> DeserializeSeed<'de> for CustodyKeyChecker {
+    type Value = CustodyKeyVerdict;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CustodyKeyChecker {
+    type Value = CustodyKeyVerdict;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object key string")
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        let key: Cow<'de, str> = Cow::Borrowed(v);
+        if is_forbidden_custody_key(key.as_ref()) {
+            Ok(CustodyKeyVerdict::Forbidden)
+        } else {
+            Ok(CustodyKeyVerdict::Safe)
+        }
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if is_forbidden_custody_key(v) {
+            Ok(CustodyKeyVerdict::Forbidden)
+        } else {
+            Ok(CustodyKeyVerdict::Safe)
+        }
+    }
+}
+
+/// Streaming zero-allocation `serde::de::Visitor` that scans arbitrarily nested JSON objects and
+/// arrays for `FORBIDDEN_CUSTODY_FIELDS` without allocating a `serde_json::Value` DOM, `Map`, or
+/// per-key lowercase `String` (`INV-CLI-06`).
+struct ZeroCustodyScanner<'a> {
+    found: &'a mut bool,
+}
+
+impl ZeroCustodyScanner<'_> {
+    const fn reborrow(&mut self) -> ZeroCustodyScanner<'_> {
+        ZeroCustodyScanner { found: self.found }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ZeroCustodyScanner<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ZeroCustodyScanner<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        loop {
+            if *self.found {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
+            if seq.next_element_seed(self.reborrow())?.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some(verdict) = map.next_key_seed(CustodyKeyChecker)? {
+            if verdict == CustodyKeyVerdict::Forbidden {
+                *self.found = true;
+            }
+            if *self.found {
+                let _ = map.next_value::<IgnoredAny>()?;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
+            map.next_value_seed(self.reborrow())?;
+            if *self.found {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns `true` iff `headers` carries a JSON `Content-Type` matching Axum's `Json` extractor
+/// (`application/json` or `application/*+json`, with optional RFC 9110 media-type parameters such
+/// as `; charset=utf-8`).
+#[must_use]
+pub fn has_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mut segments = raw.split(';');
+    let Some(essence) = segments.next().map(str::trim) else {
+        return false;
+    };
+    let Some((media_type, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    if !media_type.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    let is_tchar = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    };
+    if subtype.is_empty() || !subtype.bytes().all(is_tchar) {
+        return false;
+    }
+    let subtype_is_json = subtype.eq_ignore_ascii_case("json")
+        || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
+            !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+        });
+    if !subtype_is_json {
+        return false;
+    }
+    for param in segments {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once('=') else {
+            return false;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() || !name.bytes().all(is_tchar) {
+            return false;
+        }
+    }
+    true
+}
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_CTRL_MASK: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// Conservative nesting cap safely below `serde_json`'s 128-frame recursion limit; deeper payloads
+/// delegate to `serde_json` for bit-identical acceptance or recursion-limit diagnostics.
+const MAX_FAST_NESTING_DEPTH: u8 = 120;
+
+/// Stack scratch size for decoding JSON-escaped object keys without heap allocation; escaped keys
+/// exceeding this bound fall back to `serde_json`.
+const ESCAPED_KEY_STACK_CAPACITY: usize = 256;
+
+#[inline]
+const fn swar_has_zero_byte(v: u64) -> u64 {
+    v.wrapping_sub(SWAR_LO) & !v & SWAR_HI
+}
+
+#[inline]
+fn first_swar_lane_offset(mask: u64) -> usize {
+    usize::from(u8::try_from(mask.trailing_zeros() >> 3).unwrap_or(0))
+}
+
+/// Safe 8-byte SWAR zero-allocation RFC 8259 JSON scanner (`INV-CLI-06`).
+///
+/// Validates full JSON syntax, UTF-8, escapes, UTF-16 surrogate pairs, finite numbers, nesting
+/// depth `<= 120`, and EOF trailing bytes without unescaping non-key string values into heap
+/// buffers. Any syntax error, range/depth edge case, or `>256 B` escaped key returns `None` so
+/// [`scan_json_bytes_for_forbidden_custody_field`] falls back to [`ZeroCustodyScanner`] for
+/// bit-identical `serde_json::Error` diagnostics and edge-case parity.
+struct FastCustodyByteScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    found: bool,
+}
+
+impl<'a> FastCustodyByteScanner<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            found: false,
+        }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos = self.pos.saturating_add(1);
+        }
+    }
+
+    /// Advances `self.pos` past unescaped, non-control bytes using safe 8-byte SWAR
+    /// (`slice::as_chunks::<8>` + `u64::from_le_bytes`), stopping at `< 0x20`, `'"'`, `'\\'`, or
+    /// EOF. Returns `true` iff any scanned chunk/byte contained a non-ASCII byte (`>= 0x80`).
+    fn advance_plain_string_segment(&mut self) -> bool {
+        let Some(rest) = self.bytes.get(self.pos..) else {
+            return false;
+        };
+        let (chunks, remainder) = rest.as_chunks::<8>();
+        let mut saw_non_ascii = 0u64;
+        let mut advanced = 0usize;
+
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            saw_non_ascii |= word & SWAR_HI;
+            let ctrl = swar_has_zero_byte(word & SWAR_CTRL_MASK);
+            let quote = swar_has_zero_byte(word ^ SWAR_QUOTE);
+            let slash = swar_has_zero_byte(word ^ SWAR_BACKSLASH);
+            let hit = ctrl | quote | slash;
+            if hit != 0 {
+                advanced = advanced.saturating_add(first_swar_lane_offset(hit));
+                self.pos = self.pos.saturating_add(advanced);
+                return saw_non_ascii != 0;
+            }
+            advanced = advanced.saturating_add(8);
+        }
+
+        for &b in remainder {
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                break;
+            }
+            if b >= 0x80 {
+                saw_non_ascii = 1;
+            }
+            advanced = advanced.saturating_add(1);
+        }
+
+        self.pos = self.pos.saturating_add(advanced);
+        saw_non_ascii != 0
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let end = self.pos.checked_add(4)?;
+        let quad = self.bytes.get(self.pos..end)?;
+        let mut val = 0u16;
+        for &b in quad {
+            let digit = match b {
+                b'0'..=b'9' => b.saturating_sub(b'0'),
+                b'a'..=b'f' => b.saturating_sub(b'a').saturating_add(10),
+                b'A'..=b'F' => b.saturating_sub(b'A').saturating_add(10),
+                _ => return None,
+            };
+            val = (val << 4) | u16::from(digit);
+        }
+        self.pos = end;
+        Some(val)
+    }
+
+    fn decode_escape(&mut self) -> Option<char> {
+        let esc = *self.bytes.get(self.pos)?;
+        self.pos = self.pos.checked_add(1)?;
+        match esc {
+            b'"' => Some('"'),
+            b'\\' => Some('\\'),
+            b'/' => Some('/'),
+            b'b' => Some(char::from(0x08_u8)),
+            b'f' => Some(char::from(0x0C_u8)),
+            b'n' => Some('\n'),
+            b'r' => Some('\r'),
+            b't' => Some('\t'),
+            b'u' => {
+                let code = self.parse_hex4()?;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    let next_esc_end = self.pos.checked_add(2)?;
+                    if self.bytes.get(self.pos..next_esc_end) != Some(b"\\u") {
+                        return None;
+                    }
+                    self.pos = next_esc_end;
+                    let low = self.parse_hex4()?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    let combined = 0x10000_u32
+                        | (u32::from(code.saturating_sub(0xD800)) << 10)
+                        | u32::from(low.saturating_sub(0xDC00));
+                    char::from_u32(combined)
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    None
+                } else {
+                    char::from_u32(u32::from(code))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Validates a JSON string value in place without copying or unescaping bytes into a buffer.
+    fn skip_string(&mut self) -> Option<()> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos = self.pos.checked_add(1)?;
+        loop {
+            let seg_start = self.pos;
+            let saw_non_ascii = self.advance_plain_string_segment();
+            if saw_non_ascii {
+                let segment = self.bytes.get(seg_start..self.pos)?;
+                let _ = std::str::from_utf8(segment).ok()?;
+            }
+            match self.bytes.get(self.pos)? {
+                b'"' => {
+                    self.pos = self.pos.checked_add(1)?;
+                    return Some(());
+                }
+                b'\\' => {
+                    self.pos = self.pos.checked_add(1)?;
+                    let _ = self.decode_escape()?;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Scans a JSON object key: borrows unescaped keys directly, decodes escaped keys into a
+    /// 256-byte stack buffer, and falls back (`None`) on `>256 B` escaped keys or syntax errors.
+    fn scan_object_key(&mut self) -> Option<()> {
+        if self.found {
+            return self.skip_string();
+        }
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos = self.pos.checked_add(1)?;
+        let key_start = self.pos;
+        let first_non_ascii = self.advance_plain_string_segment();
+        let first_segment = self.bytes.get(key_start..self.pos)?;
+        if first_non_ascii {
+            let _ = std::str::from_utf8(first_segment).ok()?;
+        }
+        match self.bytes.get(self.pos)? {
+            b'"' => {
+                if is_forbidden_custody_key_bytes(first_segment) {
+                    self.found = true;
+                }
+                self.pos = self.pos.checked_add(1)?;
+                Some(())
+            }
+            b'\\' => self.scan_escaped_object_key(first_segment),
+            _ => None,
+        }
+    }
+
+    fn scan_escaped_object_key(&mut self, initial_segment: &[u8]) -> Option<()> {
+        let mut buf = [0u8; ESCAPED_KEY_STACK_CAPACITY];
+        let mut len = initial_segment.len();
+        buf.get_mut(..len)?.copy_from_slice(initial_segment);
+
+        loop {
+            match self.bytes.get(self.pos)? {
+                b'"' => {
+                    self.pos = self.pos.checked_add(1)?;
+                    if is_forbidden_custody_key_bytes(buf.get(..len)?) {
+                        self.found = true;
+                    }
+                    return Some(());
+                }
+                b'\\' => {
+                    self.pos = self.pos.checked_add(1)?;
+                    let decoded = self.decode_escape()?;
+                    let mut utf8 = [0u8; 4];
+                    let encoded = decoded.encode_utf8(&mut utf8).as_bytes();
+                    let next_len = len.checked_add(encoded.len())?;
+                    buf.get_mut(len..next_len)?.copy_from_slice(encoded);
+                    len = next_len;
+                }
+                _ => return None,
+            }
+
+            let seg_start = self.pos;
+            let saw_non_ascii = self.advance_plain_string_segment();
+            let seg = self.bytes.get(seg_start..self.pos)?;
+            if saw_non_ascii {
+                let _ = std::str::from_utf8(seg).ok()?;
+            }
+            if !seg.is_empty() {
+                let next_len = len.checked_add(seg.len())?;
+                buf.get_mut(len..next_len)?.copy_from_slice(seg);
+                len = next_len;
+            }
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos = self.pos.checked_add(1)?;
+        }
+        let first = *self.bytes.get(self.pos)?;
+        let mut int_digits = 0usize;
+        if first == b'0' {
+            self.pos = self.pos.checked_add(1)?;
+            int_digits = 1;
+            if self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+        } else if (b'1'..=b'9').contains(&first) {
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos = self.pos.checked_add(1)?;
+                int_digits = int_digits.saturating_add(1);
+            }
+        } else {
+            return None;
+        }
+        if int_digits > 19 {
+            return None;
+        }
+
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos = self.pos.checked_add(1)?;
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            let mut frac_digits = 0usize;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos = self.pos.checked_add(1)?;
+                frac_digits = frac_digits.saturating_add(1);
+            }
+            if frac_digits > 20 {
+                return None;
+            }
+        }
+
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos = self.pos.checked_add(1)?;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos = self.pos.checked_add(1)?;
+            }
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            let mut exp_mag: u32 = 0;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                self.pos = self.pos.checked_add(1)?;
+                exp_mag = exp_mag
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(b.saturating_sub(b'0')));
+            }
+            if exp_mag > 280 {
+                return None;
+            }
+        }
+
+        Some(())
+    }
+
+    fn scan_object_entry_key(&mut self) -> Option<()> {
+        self.skip_ws();
+        self.scan_object_key()?;
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b':') {
+            return None;
+        }
+        self.pos = self.pos.checked_add(1)?;
+        Some(())
+    }
+
+    fn scan(&mut self) -> Option<CustodyScanOutcome> {
+        let mut containers: u128 = 0;
+        let mut depth: u8 = 0;
+
+        'expect_value: loop {
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b'{' => {
+                    self.pos = self.pos.checked_add(1)?;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b'}') {
+                        self.pos = self.pos.checked_add(1)?;
+                    } else {
+                        if depth >= MAX_FAST_NESTING_DEPTH {
+                            return None;
+                        }
+                        containers |= 1u128 << u32::from(depth);
+                        depth = depth.saturating_add(1);
+                        self.scan_object_entry_key()?;
+                        continue 'expect_value;
+                    }
+                }
+                b'[' => {
+                    self.pos = self.pos.checked_add(1)?;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b']') {
+                        self.pos = self.pos.checked_add(1)?;
+                    } else {
+                        if depth >= MAX_FAST_NESTING_DEPTH {
+                            return None;
+                        }
+                        containers &= !(1u128 << u32::from(depth));
+                        depth = depth.saturating_add(1);
+                        continue 'expect_value;
+                    }
+                }
+                b'"' => self.skip_string()?,
+                b't' => {
+                    let end = self.pos.checked_add(4)?;
+                    if self.bytes.get(self.pos..end) != Some(b"true") {
+                        return None;
+                    }
+                    self.pos = end;
+                }
+                b'f' => {
+                    let end = self.pos.checked_add(5)?;
+                    if self.bytes.get(self.pos..end) != Some(b"false") {
+                        return None;
+                    }
+                    self.pos = end;
+                }
+                b'n' => {
+                    let end = self.pos.checked_add(4)?;
+                    if self.bytes.get(self.pos..end) != Some(b"null") {
+                        return None;
+                    }
+                    self.pos = end;
+                }
+                b'-' | b'0'..=b'9' => self.skip_number()?,
+                _ => return None,
+            }
+
+            loop {
+                self.skip_ws();
+                if depth == 0 {
+                    if self.pos != self.bytes.len() {
+                        return None;
+                    }
+                    return Some(if self.found {
+                        CustodyScanOutcome::ForbiddenFieldDetected
+                    } else {
+                        CustodyScanOutcome::Clean
+                    });
+                }
+                let top_bit = 1u128 << u32::from(depth.saturating_sub(1));
+                let in_object = (containers & top_bit) != 0;
+                match *self.bytes.get(self.pos)? {
+                    b',' => {
+                        self.pos = self.pos.checked_add(1)?;
+                        if in_object {
+                            self.scan_object_entry_key()?;
+                        }
+                        continue 'expect_value;
+                    }
+                    b'}' if in_object => {
+                        self.pos = self.pos.checked_add(1)?;
+                        depth = depth.saturating_sub(1);
+                    }
+                    b']' if !in_object => {
+                        self.pos = self.pos.checked_add(1)?;
+                        depth = depth.saturating_sub(1);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+}
+
+fn scan_json_bytes_serde_fallback(bytes: &[u8]) -> Result<CustodyScanOutcome, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut found = false;
+    ZeroCustodyScanner { found: &mut found }.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    if found {
+        Ok(CustodyScanOutcome::ForbiddenFieldDetected)
+    } else {
+        Ok(CustodyScanOutcome::Clean)
+    }
+}
+
+/// Streams raw JSON `bytes` to detect forbidden secret-material keys without allocating a DOM
+/// (`INV-CLI-06`).
+///
+/// Uses the zero-allocation safe-SWAR RFC 8259 scanner on well-formed payloads and falls back to
+/// `serde_json` on syntax, range, depth, or oversized escaped-key edge cases to preserve
+/// bit-identical diagnostics.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if `bytes` is not valid JSON (including trailing garbage or
+/// recursion depth limit exhaustion), preserving identical malformed-JSON handling to
+/// `serde_json::from_slice`.
+pub fn scan_json_bytes_for_forbidden_custody_field(
+    bytes: &[u8],
+) -> Result<CustodyScanOutcome, serde_json::Error> {
+    if let Some(outcome) = FastCustodyByteScanner::new(bytes).scan() {
+        return Ok(outcome);
+    }
+    scan_json_bytes_serde_fallback(bytes)
+}
+
 /// Recursively inspects a raw JSON value and returns the first forbidden secret-material key name
 /// found anywhere in the payload (`INV-CLI-06`).
 #[must_use]
@@ -520,11 +1315,7 @@ pub fn find_forbidden_custody_field(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                let normalized = k.to_ascii_lowercase();
-                if FORBIDDEN_CUSTODY_FIELDS
-                    .iter()
-                    .any(|forbidden| normalized == *forbidden || normalized.contains(forbidden))
-                {
+                if is_forbidden_custody_key(k.as_str()) {
                     return Some(String::from(k.as_str()));
                 }
                 if let Some(nested) = find_forbidden_custody_field(v) {
@@ -1653,6 +2444,477 @@ mod redaction_tests {
                     "nested path URL secret `{leaked}` leaked in `{nested_path}` (from `{sample}`)"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod zero_custody_scanner_tests {
+    use super::{
+        CustodyScanOutcome, FORBIDDEN_CUSTODY_FIELDS, find_forbidden_custody_field,
+        scan_json_bytes_for_forbidden_custody_field,
+    };
+
+    #[test]
+    fn streaming_scanner_accepts_clean_payloads_including_large_escaped_hcl_bodies() {
+        let large_hcl = format!(
+            "workspace \"bench\" {{\n  schema_version = \"1.0.0\"\n}}\n{}",
+            "position \"p\" {\n  chain = \"base\"\n  comment = \"private_key mentioned in string value is allowed\"\n}\n"
+                .repeat(200)
+        );
+        let payload = serde_json::json!({
+            "path": "strategies/large.hcl",
+            "source": large_hcl,
+            "mode": "check",
+            "input_bindings": {
+                "amount": "1000000",
+                "recipient": "0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38"
+            },
+            "nested": [
+                null,
+                true,
+                false,
+                42,
+                -7,
+                1.25,
+                {"ok": ["a", "b", {"deep": "safe"}]}
+            ]
+        });
+        let raw = payload.to_string();
+        assert_eq!(
+            scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
+            Some(CustodyScanOutcome::Clean),
+            "clean payload with large escaped HCL body must pass"
+        );
+        assert!(
+            find_forbidden_custody_field(&payload).is_none(),
+            "Value scanner parity must agree on clean payload"
+        );
+    }
+
+    #[test]
+    fn streaming_scanner_rejects_all_forbidden_fields_case_insensitively_and_as_substrings() {
+        for forbidden in FORBIDDEN_CUSTODY_FIELDS {
+            let upper = forbidden.to_ascii_uppercase();
+            let wrapped = format!("user_{upper}_backup");
+            for key in [forbidden, upper.as_str(), wrapped.as_str()] {
+                let raw = format!(r#"{{"source":"ok","{key}":"0xabc"}}"#);
+                assert_eq!(
+                    scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
+                    Some(CustodyScanOutcome::ForbiddenFieldDetected),
+                    "scanner must reject forbidden key `{key}`"
+                );
+            }
+        }
+    }
+
+    fn json_unicode_escape(ch: u8) -> String {
+        format!("{}u{:04x}", '\\', u32::from(ch))
+    }
+
+    #[test]
+    fn streaming_scanner_rejects_escaped_keys_deeply_nested_objects_and_arrays() {
+        let escaped_underscore_key = format!(
+            r#"{{"source":"ok","private{}key":"0xdead"}}"#,
+            json_unicode_escape(b'_')
+        );
+        let escaped_upper_mnemonic = format!(
+            r#"{{"{}NEMONIC":"abandon abandon"}}"#,
+            json_unicode_escape(b'M')
+        );
+        let cases = [
+            // Unicode-escaped underscore in `private_key`
+            escaped_underscore_key.as_str(),
+            // Unicode-escaped uppercase letter in `MNEMONIC`
+            escaped_upper_mnemonic.as_str(),
+            // Escaped quote inside key containing `seed`
+            r#"{"my\"seed\"field":"abc"}"#,
+            // Deeply nested inside arrays of objects
+            r#"{"outer":[{"a":1},[null,{"level2":[{"level3":{"Wallet_Secret":"s"}}]}]]}"#,
+            // Forbidden key followed by huge trailing payload (skipped via IgnoredAny)
+            r#"{"keystore_json":"{}","trailing":{"big":[1,2,3,"escaped\n\"text\""]}}"#,
+            // Duplicate outer key shadowing earlier object containing forbidden key
+            r#"{"shadow":{"private_key":"0x1234"},"shadow":1}"#,
+        ];
+
+        for raw in cases {
+            assert_eq!(
+                scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
+                Some(CustodyScanOutcome::ForbiddenFieldDetected),
+                "scanner must detect forbidden field in `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn has_json_content_type_matches_axum_json_media_type_rules() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        use super::has_json_content_type;
+
+        assert!(
+            !has_json_content_type(&HeaderMap::new()),
+            "missing Content-Type must be rejected"
+        );
+        for valid in [
+            "application/json",
+            "APPLICATION/JSON",
+            "application/json; charset=utf-8",
+            r#"application/json; charset="utf-8""#,
+            "application/problem+json",
+            "application/vnd.api+json; charset=utf-8",
+        ] {
+            let mut headers = HeaderMap::new();
+            let _ = headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(valid).unwrap());
+            assert!(
+                has_json_content_type(&headers),
+                "expected `{valid}` to be accepted as JSON media type"
+            );
+        }
+        for invalid in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "text/json",
+            "application/octet-stream",
+            "application/+json",
+            "application/json extra",
+            "application/json; malformed_param",
+        ] {
+            let mut headers = HeaderMap::new();
+            let _ = headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(invalid).unwrap(),
+            );
+            assert!(
+                !has_json_content_type(&headers),
+                "expected `{invalid}` to be rejected as non-JSON media type"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_scanner_preserves_malformed_json_errors() {
+        let malformed_cases = [
+            "",
+            "{",
+            r#"{"source": "unterminated"#,
+            r#"{"source": "ok"} trailing"#,
+            r#"{"private_key": "0x123""#,
+            r#"{"private_key": "0x123"} garbage"#,
+            r#"{123: "bad_key"}"#,
+        ];
+
+        for raw in malformed_cases {
+            assert!(
+                scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).is_err(),
+                "malformed JSON `{raw}` must return serde_json::Error"
+            );
+        }
+
+        // Deeply nested JSON exceeding serde_json recursion limit returns Err instead of overflowing.
+        let mut deeply_nested = String::with_capacity(600);
+        for _ in 0..200 {
+            deeply_nested.push_str(r#"{"a":"#);
+        }
+        deeply_nested.push('1');
+        for _ in 0..200 {
+            deeply_nested.push('}');
+        }
+        assert!(
+            scan_json_bytes_for_forbidden_custody_field(deeply_nested.as_bytes()).is_err(),
+            "excessive nesting depth must fail closed with serde_json::Error"
+        );
+    }
+
+    fn assert_fast_matches_serde_parity(label: &str, bytes: &[u8], expect_fast_hit: Option<bool>) {
+        let fast_raw = super::FastCustodyByteScanner::new(bytes).scan();
+        if let Some(should_hit) = expect_fast_hit {
+            assert_eq!(
+                fast_raw.is_some(),
+                should_hit,
+                "case `{label}` fast-path hit expectation mismatch (got {fast_raw:?})"
+            );
+        }
+        let actual = scan_json_bytes_for_forbidden_custody_field(bytes);
+        let reference = super::scan_json_bytes_serde_fallback(bytes);
+        match (actual, reference) {
+            (Ok(a), Ok(r)) => assert_eq!(
+                a, r,
+                "case `{label}` Ok outcome mismatch between fast scanner and ZeroCustodyScanner"
+            ),
+            (Err(a), Err(r)) => {
+                assert_eq!(
+                    (a.line(), a.column(), a.classify(), a.to_string()),
+                    (r.line(), r.column(), r.classify(), r.to_string()),
+                    "case `{label}` serde_json::Error diagnostic mismatch"
+                );
+            }
+            (a, r) => {
+                assert_eq!(
+                    a.ok(),
+                    r.ok(),
+                    "case `{label}` Ok/Err parity mismatch between fast scanner and ZeroCustodyScanner"
+                );
+            }
+        }
+    }
+
+    fn nested_json_objects(depth: usize, leaf_key: &str) -> Vec<u8> {
+        let mut s = String::with_capacity(depth.saturating_mul(8).saturating_add(32));
+        for _ in 0..depth.saturating_sub(1) {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push('{');
+        s.push('"');
+        s.push_str(leaf_key);
+        s.push_str(r#"":1"#);
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s.into_bytes()
+    }
+
+    #[test]
+    fn fast_swar_scanner_matches_serde_bit_exact_on_all_forbidden_and_escaped_keys() {
+        // 1. All 17 forbidden keys: exact, uppercase, mixed case, wrapped, and non-matching prefixes.
+        for forbidden in FORBIDDEN_CUSTODY_FIELDS {
+            let mixed: String = forbidden
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let wrapped = format!("prefix_{mixed}_suffix");
+            for key in [forbidden, mixed.as_str(), wrapped.as_str()] {
+                let raw = format!(r#"{{"safe":"value","{key}":"0x1234","tail":[1,2,true]}}"#);
+                assert_fast_matches_serde_parity(key, raw.as_bytes(), Some(true));
+            }
+        }
+        for safe_key in [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "priv",
+            "privilege",
+            "key",
+            "pass",
+            "secret",
+            "see",
+            "raw",
+            "wallet",
+            "signing",
+            "key_store",
+        ] {
+            let raw = format!(r#"{{"{safe_key}":"private_key_in_value_is_safe"}}"#);
+            assert_fast_matches_serde_parity(safe_key, raw.as_bytes(), Some(true));
+        }
+
+        // 2. Unicode-escaped keys, surrogate-pair prefixes, and >256B escaped key fallback.
+        let esc_p = json_unicode_escape(b'p');
+        let esc_underscore = json_unicode_escape(b'_');
+        let esc_upper_s = json_unicode_escape(b'S');
+        let esc_upper_e = json_unicode_escape(b'E');
+        let esc_upper_d = json_unicode_escape(b'D');
+        let smile_surrogate = format!("{}uD83D{}uDE00", '\\', '\\');
+
+        let escaped_cases = [
+            (
+                "unicode_escaped_private_key",
+                format!(r#"{{"{esc_p}rivate{esc_underscore}key":"x"}}"#),
+                Some(true),
+            ),
+            (
+                "unicode_escaped_seed_uppercase",
+                format!(r#"{{"{esc_upper_s}{esc_upper_e}{esc_upper_e}{esc_upper_d}":"x"}}"#),
+                Some(true),
+            ),
+            (
+                "surrogate_pair_prefix_forbidden_key",
+                format!(r#"{{"{smile_surrogate}private_key":"x"}}"#),
+                Some(true),
+            ),
+            (
+                "surrogate_pair_prefix_safe_key_and_value",
+                format!(r#"{{"{smile_surrogate}safe_key":"val {smile_surrogate} ok"}}"#),
+                Some(true),
+            ),
+            (
+                "escaped_key_over_256_bytes_forbidden_fallback",
+                format!(r#"{{"{}{}private_key":"x"}}"#, "a".repeat(260), r"\\"),
+                Some(false),
+            ),
+            (
+                "escaped_key_over_256_bytes_clean_fallback",
+                format!(r#"{{"{}{}safe_tail":"x"}}"#, "b".repeat(260), r#"\""#),
+                Some(false),
+            ),
+            (
+                "all_json_escapes_in_value_and_key",
+                r#"{"k\"\\\/\b\f\n\r\t":"v\"\\\/\b\f\n\r\t"}"#.to_owned(),
+                Some(true),
+            ),
+        ];
+        for (label, json, expect_fast) in escaped_cases {
+            assert_fast_matches_serde_parity(label, json.as_bytes(), expect_fast);
+        }
+    }
+
+    #[test]
+    fn fast_swar_scanner_matches_serde_bit_exact_on_syntax_numbers_utf8_and_depth() {
+        let high_surrogate = format!("{}uD800", '\\');
+        let low_surrogate = format!("{}uDC00", '\\');
+        let ascii_a_escape = json_unicode_escape(b'A');
+
+        // 1. Forbidden-key-before-syntax-error MUST match ZeroCustodyScanner (Err, not Ok!).
+        let forbidden_then_bad: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "forbidden_then_bad_token",
+                br#"{"private_key": "x", bad}"#.to_vec(),
+            ),
+            (
+                "forbidden_then_trailing_comma",
+                br#"{"private_key": "x",}"#.to_vec(),
+            ),
+            (
+                "forbidden_then_trailing_bytes",
+                br#"{"private_key": "x"} trailing"#.to_vec(),
+            ),
+            (
+                "forbidden_then_huge_exp",
+                br#"{"private_key": 1e999}"#.to_vec(),
+            ),
+            (
+                "forbidden_then_lone_surrogate",
+                format!(r#"{{"private_key": "{high_surrogate}"}}"#).into_bytes(),
+            ),
+            (
+                "forbidden_then_raw_ctrl",
+                vec![
+                    b'{', b'"', b's', b'e', b'e', b'd', b'"', b':', b'"', 0x01, b'"', b'}',
+                ],
+            ),
+            // 2. Lone surrogates & invalid escapes.
+            (
+                "lone_high_surrogate_val",
+                format!(r#"{{"a":"{high_surrogate}"}}"#).into_bytes(),
+            ),
+            (
+                "lone_high_then_non_low",
+                format!(r#"{{"a":"{high_surrogate}{ascii_a_escape}"}}"#).into_bytes(),
+            ),
+            (
+                "lone_low_surrogate_val",
+                format!(r#"{{"a":"{low_surrogate}"}}"#).into_bytes(),
+            ),
+            (
+                "lone_high_surrogate_key",
+                format!(r#"{{"{high_surrogate}":1}}"#).into_bytes(),
+            ),
+            ("invalid_single_quote_escape", br#"{"a":"\'x"}"#.to_vec()),
+            ("truncated_unicode_escape", br#"{"a":"\u123"}"#.to_vec()),
+            // 3. Raw control chars (< 0x20) at multiple SWAR chunk alignments.
+            (
+                "raw_nul_in_val",
+                vec![b'{', b'"', b'a', b'"', b':', b'"', 0x00, b'"', b'}'],
+            ),
+            (
+                "raw_tab_at_swar_offset_5",
+                vec![
+                    b'{', b'"', b'a', b'"', b':', b'"', b'1', b'2', b'3', b'4', b'5', 0x09, b'6',
+                    b'7', b'8', b'"', b'}',
+                ],
+            ),
+            (
+                "raw_us_0x1f_in_key",
+                vec![b'{', b'"', b'k', 0x1f, b'"', b':', b'1', b'}'],
+            ),
+            // 4. Invalid numbers (`01`, `1.`, `1e`, `1e999`, `+1`, `.5`, etc.).
+            ("num_leading_zero", br#"{"n":01}"#.to_vec()),
+            ("num_neg_leading_zero", br#"{"n":-01}"#.to_vec()),
+            ("num_trailing_dot", br#"{"n":1.}"#.to_vec()),
+            ("num_dot_then_exp", br#"{"n":1.e2}"#.to_vec()),
+            ("num_bare_exp", br#"{"n":1e}"#.to_vec()),
+            ("num_exp_plus_only", br#"{"n":1e+}"#.to_vec()),
+            ("num_exp_overflow_1e999", br#"{"n":1e999}"#.to_vec()),
+            ("num_exp_overflow_neg", br#"{"n":-1e309}"#.to_vec()),
+            ("num_leading_plus", br#"{"n":+1}"#.to_vec()),
+            ("num_leading_dot", br#"{"n":.5}"#.to_vec()),
+            ("num_bare_minus", br#"{"n":-}"#.to_vec()),
+            // 5. Trailing bytes & invalid UTF-8 & BOM.
+            ("trailing_bytes_after_obj", br#"{"a":1} extra"#.to_vec()),
+            ("trailing_comma_array", br"[1,2,]".to_vec()),
+            (
+                "invalid_utf8_in_val",
+                vec![
+                    b'{', b'"', b'a', b'"', b':', b'"', b'h', b'i', 0xC3, 0x28, b'o', b'k', b'"',
+                    b'}',
+                ],
+            ),
+            (
+                "invalid_utf8_in_key",
+                vec![b'{', b'"', b'k', 0x80, b'y', b'"', b':', b'1', b'}'],
+            ),
+            (
+                "utf8_bom_prefix",
+                vec![0xEF, 0xBB, 0xBF, b'{', b'"', b'a', b'"', b':', b'1', b'}'],
+            ),
+            ("empty_input", b"".to_vec()),
+            ("literal_true_suffix", br#"{"a":truee}"#.to_vec()),
+            ("missing_colon", br#"{"a" 1}"#.to_vec()),
+        ];
+        for (label, bytes) in &forbidden_then_bad {
+            assert_fast_matches_serde_parity(label, bytes, Some(false));
+        }
+    }
+
+    #[test]
+    fn fast_swar_scanner_matches_serde_bit_exact_on_valid_numbers_utf8_and_depth_boundaries() {
+        for (label, bytes, expect_fast) in [
+            (
+                "valid_numbers_fast",
+                br#"{"z":0,"nz":-0,"f":0.25,"n":-42,"e":1e18,"en":1.5E-6}"#.as_slice(),
+                Some(true),
+            ),
+            (
+                "valid_u64_max_fallback",
+                br#"{"u":18446744073709551615,"tiny":1e-999}"#.as_slice(),
+                Some(false),
+            ),
+            (
+                "valid_multibyte_utf8_across_swar_chunks",
+                "{\"clé_é\":\"héllo 日本語 🚀 1234567890\"}".as_bytes(),
+                Some(true),
+            ),
+        ] {
+            assert_fast_matches_serde_parity(label, bytes, expect_fast);
+        }
+
+        // Depth 120 (fast path), 125 & 128 (fallback valid/edge), 135 (fallback Err).
+        assert_fast_matches_serde_parity(
+            "depth_120_clean",
+            &nested_json_objects(120, "ok"),
+            Some(true),
+        );
+        assert_fast_matches_serde_parity(
+            "depth_120_forbidden",
+            &nested_json_objects(120, "private_key"),
+            Some(true),
+        );
+        for depth in [125usize, 128, 135] {
+            let clean = nested_json_objects(depth, "ok");
+            let bad = nested_json_objects(depth, "seed");
+            assert_fast_matches_serde_parity(&format!("depth_{depth}_clean"), &clean, Some(false));
+            assert_fast_matches_serde_parity(
+                &format!("depth_{depth}_forbidden"),
+                &bad,
+                Some(false),
+            );
         }
     }
 }

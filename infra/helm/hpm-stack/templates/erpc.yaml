@@ -49,6 +49,12 @@ data:
             connector: memory-cache
             ttl: 6s
           - network: "*"
+            method: "eth_call|eth_getCode|eth_getStorageAt|eth_getBalance|eth_getTransactionCount|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionByHash|eth_getBlockReceipts|eth_getLogs|eth_getProof"
+            finality: unknown
+            empty: ignore
+            connector: memory-cache
+            ttl: 6s
+          - network: "*"
             method: "*"
             finality: finalized
             empty: allow
@@ -144,6 +150,10 @@ data:
             - "admin_*"
             - "anvil_*"
             - "hardhat_*"
+          jsonRpc:
+            supportsBatch: true
+            batchMaxSize: 50
+            batchMaxWait: 2ms
           evm:
             statePollerInterval: 2s
         networks:
@@ -292,6 +302,7 @@ data:
             rateLimitBudget: {{ .rateLimitBudget }}
             evm:
               chainId: 1
+              statePollerInterval: 6s
               {{- if .maxAvailableRecentBlocks }}
               maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
               {{- end }}

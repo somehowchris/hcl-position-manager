@@ -1,21 +1,55 @@
 //! Protocol-partitioned Structure-of-Arrays (`SoA`) pool state buffers.
 //!
-//! Covers all 9 supported pool families (`UniV2`, `AeroV2`, `UniV3`, `AeroCL`, `UniV4`,
-//! `CurveNg`, `Balancer`, `Pendle`, `ERC4626`) plus sparse initialized-tick pages (`SPEC-06 §3.3`).
+//! Covers all 14 supported pool families (`UniV2`, `AeroV2`, `UniV3`, `AeroCL`, `UniV4`,
+//! `CurveNg`, `Balancer`, `Pendle`, `ERC4626`, `CurveCrypto`, `GyroElliptic`, `DiscreteBin`,
+//! `ProactivePmm`, `ShiftedCp`) plus sparse initialized-tick and discrete-bin pages (`SPEC-06 §3.3`).
 
 #![expect(
     clippy::exhaustive_enums,
     reason = "closed pool-state curve/pause ontologies and rkyv Archive-generated mirror enums"
 )]
 
+use alloy_primitives::U256;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AddressBytes, HookPolicy, PoolId, PoolKindTag, PoolStateError, RangeU32, TokenId, U256Bytes,
+    AddressBytes, B256Bytes, HookPolicy, I256Bytes, PoolId, PoolKindTag, PoolStateError, RangeU32,
+    TokenId, U256Bytes,
 };
 
-/// Constant-product AMM (`x*y=k`) `SoA` table (Uniswap v2, `SushiSwap` v2, `PancakeSwap` v2).
+/// Sentinel value indicating no linked base/underlying pool ID (`u32::MAX`).
+pub const NO_LINKED_POOL: u32 = u32::MAX;
+
+/// Distinguishes standard `UniV2` pools from asymmetric-fee and TWAMM variants.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UniV2Flavor {
+    /// Standard symmetric-fee constant-product pair (`x*y=k`).
+    #[default]
+    Standard = 0,
+    /// Directional asymmetric-fee pair (e.g., Camelot v2 `fee_ppm_01` / `fee_ppm_10`).
+    AsymmetricFee = 1,
+    /// Fraxswap TWAMM pair carrying pending virtual-order reserve offsets.
+    FraxswapTwamm = 2,
+}
+
+/// Constant-product AMM (`x*y=k`) `SoA` table (Uniswap v2, `SushiSwap` v2, `PancakeSwap` v2,
+/// Camelot v2, `BaseSwap` v2, `AlienBase` v2, `SwapBased` v2, Fraxswap TWAMM).
 #[derive(
     Clone,
     Debug,
@@ -41,13 +75,70 @@ pub struct UniV2SoA {
     pub fee_bps: Vec<u16>,
     /// Estimated swap gas overhead.
     pub gas_overhead: Vec<u32>,
+    /// Optional exact `0 -> 1` fee in ppm (`1_000_000 = 100%`); empty falls back to `fee_bps * 100`.
+    #[serde(default)]
+    pub fee_ppm_01: Vec<u32>,
+    /// Optional asymmetric `1 -> 0` fee in ppm (`1_000_000 = 100%`); empty equals `fee_ppm_01`.
+    #[serde(default)]
+    pub fee_ppm_10: Vec<u32>,
+    /// Optional curve flavor column; empty defaults to [`UniV2Flavor::Standard`].
+    #[serde(default)]
+    pub flavor: Vec<UniV2Flavor>,
+    /// Optional signed Fraxswap TWAMM virtual reserve0 offset; empty defaults to `0`.
+    #[serde(default)]
+    pub twamm_virtual_offset0: Vec<i128>,
+    /// Optional signed Fraxswap TWAMM virtual reserve1 offset; empty defaults to `0`.
+    #[serde(default)]
+    pub twamm_virtual_offset1: Vec<i128>,
 }
 
 impl UniV2SoA {
-    /// Returns the static swap fee in ppm (`fee_bps * 100`) for `row`, if present.
+    /// Returns the static `0 -> 1` swap fee in ppm for `row`, preferring `fee_ppm_01` when
+    /// populated and otherwise converting `fee_bps * 100`.
     #[must_use]
     pub fn fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.fee_ppm_01_at(row)
+    }
+
+    /// Returns the `0 -> 1` swap fee in ppm for `row`.
+    #[must_use]
+    pub fn fee_ppm_01_at(&self, row: usize) -> Option<u32> {
+        if !self.fee_ppm_01.is_empty() {
+            return self.fee_ppm_01.get(row).copied();
+        }
         self.fee_bps.get(row).copied().map(bps_to_ppm)
+    }
+
+    /// Returns the `1 -> 0` swap fee in ppm for `row` (falls back to `0 -> 1` fee when symmetric).
+    #[must_use]
+    pub fn fee_ppm_10_at(&self, row: usize) -> Option<u32> {
+        if !self.fee_ppm_10.is_empty() {
+            return self.fee_ppm_10.get(row).copied();
+        }
+        self.fee_ppm_01_at(row)
+    }
+
+    /// Returns the [`UniV2Flavor`] for `row`, defaulting to [`UniV2Flavor::Standard`] when the
+    /// optional `flavor` column is omitted.
+    #[must_use]
+    pub fn flavor_at(&self, row: usize) -> Option<UniV2Flavor> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.flavor.is_empty() {
+            Some(UniV2Flavor::Standard)
+        } else {
+            self.flavor.get(row).copied()
+        }
+    }
+
+    /// Returns the signed Fraxswap TWAMM virtual reserve offsets `(offset0, offset1)` for `row`.
+    #[must_use]
+    pub fn twamm_offsets_at(&self, row: usize) -> (i128, i128) {
+        (
+            self.twamm_virtual_offset0.get(row).copied().unwrap_or(0),
+            self.twamm_virtual_offset1.get(row).copied().unwrap_or(0),
+        )
     }
 }
 
@@ -103,9 +194,7 @@ pub struct AeroV2SoA {
     pub dec1_scale: Vec<U256Bytes>,
     /// Fee in parts per million (`1_000_000 = 100%`).
     ///
-    /// A Solidly v2 pool has no fee getter (its factory prices each swap), so hydration never
-    /// reads this fee: under fail-closed hydration it is the pool's supplied fee cap, unchecked
-    /// against any read, and under seed fallback it is the seed's fee.
+    /// Hydration can obtain the live fee from the pool's factory.
     pub fee_ppm: Vec<u32>,
     /// Fee cap per row (see [`FeeCaps`]); empty when the table records no caps.
     #[serde(default)]
@@ -113,10 +202,10 @@ pub struct AeroV2SoA {
 }
 
 impl AeroV2SoA {
-    /// Fee in ppm that a local replay of `row` charges: [`FeeCaps::replay_fee_ppm`].
+    /// Hydrated swap fee charged in local replay.
     #[must_use]
     pub fn replay_fee_ppm(&self, row: usize) -> Option<u32> {
-        self.fee_caps().replay_fee_ppm(row)
+        self.fee_ppm.get(row).copied()
     }
 
     /// Borrows the fee and fee-cap columns.
@@ -273,7 +362,37 @@ impl TickPageStore {
     }
 }
 
-/// Concentrated-liquidity `SoA` table (used for both `UniV3` and `AeroCL` Slipstream).
+/// Concentrated-liquidity algebraic flavor for [`ClmmSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ClmmFlavor {
+    /// Standard Q64.96 `sqrtPriceX96` CLMM (Uniswap v3, Slipstream, `SushiSwap` v3, `PancakeSwap` v3).
+    #[default]
+    UniV3Q96 = 0,
+    /// Algebra v1.9 / Integral dynamic directional fee CLMM (`fee_ppm` = Zto, `fee_otz_ppm` = Otz).
+    AlgebraDynFee = 1,
+    /// Ambient / `CrocSwap` CLMM combining concentrated liquidity with full-range `ambient_liq`.
+    AmbientL = 2,
+    /// Ekubo Q128.128 sqrt-ratio (`1.000001^tick`) concentrated liquidity pool.
+    EkuboQ128 = 3,
+}
+
+/// Concentrated-liquidity `SoA` table (used for `UniV3`, `AeroCL` Slipstream, `UniV4`, Algebra,
+/// Ambient, and Ekubo).
 #[derive(
     Clone,
     Debug,
@@ -291,13 +410,13 @@ pub struct ClmmSoA {
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses (or `PoolManager` for `UniV4`).
     pub addresses: Vec<AddressBytes>,
-    /// Current `sqrtPriceX96` (`uint160` encoded in 32 bytes).
+    /// Current `sqrtPriceX96` (or Q128.128 sqrt-ratio for [`ClmmFlavor::EkuboQ128`]).
     pub sqrt_price_x96: Vec<U256Bytes>,
     /// Current active tick index.
     pub tick: Vec<i32>,
-    /// Current in-range active liquidity `L`.
+    /// Current in-range active concentrated liquidity `L`.
     pub liquidity: Vec<u128>,
-    /// Pool swap fee in parts per million.
+    /// Pool swap fee (or `zero_to_one` fee for Algebra) in parts per million.
     pub fee_ppm: Vec<u32>,
     /// Fee cap per row (see [`FeeCaps`]); empty when the table records no caps.
     #[serde(default)]
@@ -310,19 +429,110 @@ pub struct ClmmSoA {
     pub hydrated_word_bounds: Vec<TickWordCoverage>,
     /// Shared contiguous initialized-tick pages.
     pub ticks: TickPageStore,
+    /// Optional CLMM curve flavor per row; empty defaults to [`ClmmFlavor::UniV3Q96`].
+    #[serde(default)]
+    pub flavor: Vec<ClmmFlavor>,
+    /// Optional `one_to_zero` dynamic fee in ppm (Algebra Integral); empty equals `fee_ppm`.
+    #[serde(default)]
+    pub fee_otz_ppm: Vec<u32>,
+    /// Optional Ambient baseline full-range liquidity `L_amb`; empty defaults to `0`.
+    #[serde(default)]
+    pub ambient_liq: Vec<u128>,
+    /// Optional extended unsigned tick spacing (Ekubo / Ambient); empty falls back to `tick_spacing`.
+    #[serde(default)]
+    pub tick_spacing_ext: Vec<u32>,
+    /// Native singleton pool ID (for example, Infinity CL's full pool key hash).
+    #[serde(default)]
+    pub pool_key_id: Vec<B256Bytes>,
+    /// Ambient pool index for the row's ordered base and quote tokens.
+    #[serde(default)]
+    pub ambient_pool_idx: Vec<u128>,
+    /// Native Ambient query contract for this row's singleton.
+    #[serde(default)]
+    pub ambient_query: Vec<AddressBytes>,
+    /// Native Q0.64 Ekubo fee from the pool key. Other CLMM families have no value.
+    #[serde(default)]
+    pub ekubo_fee_q64: Vec<Option<u64>>,
+    /// Ekubo extension address (zero identifies a pool without extensions).
+    #[serde(default)]
+    pub ekubo_extension: Vec<AddressBytes>,
+    /// Native `PancakeSwap` Infinity key; other pool families have no value.
+    #[serde(default)]
+    pub pancake_infinity_key: Vec<Option<PancakeInfinityPoolKey>>,
+    /// Directional protocol fee in ppm for swaps from token 0 to token 1.
+    #[serde(default)]
+    pub protocol_fee_01_ppm: Vec<u32>,
+    /// Directional protocol fee in ppm for swaps from token 1 to token 0.
+    #[serde(default)]
+    pub protocol_fee_10_ppm: Vec<u32>,
+    /// Ambient protocol share of the swap fee in units of 1/256.
+    #[serde(default)]
+    pub protocol_take: Vec<u8>,
 }
 
 impl ClmmSoA {
-    /// Fee in ppm that a local replay of `row` charges: [`FeeCaps::replay_fee_ppm`].
+    /// Returns the native Ekubo fee. Zero is a valid fee.
+    #[must_use]
+    pub fn ekubo_fee_q64_at(&self, row: usize) -> Option<u64> {
+        self.ekubo_fee_q64.get(row).copied().flatten()
+    }
+
+    /// Hydrated swap fee charged in local replay.
     #[must_use]
     pub fn replay_fee_ppm(&self, row: usize) -> Option<u32> {
-        self.fee_caps().replay_fee_ppm(row)
+        self.fee_ppm.get(row).copied()
     }
 
     /// Borrows the fee and fee-cap columns.
     #[must_use]
     pub fn fee_caps(&self) -> FeeCaps<'_> {
         FeeCaps::new(&self.fee_ppm, &self.fee_cap_ppm)
+    }
+
+    /// Returns the [`ClmmFlavor`] for `row`, defaulting to [`ClmmFlavor::UniV3Q96`] when omitted.
+    #[must_use]
+    pub fn flavor_at(&self, row: usize) -> Option<ClmmFlavor> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.flavor.is_empty() {
+            Some(ClmmFlavor::UniV3Q96)
+        } else {
+            self.flavor.get(row).copied()
+        }
+    }
+
+    /// Returns the `one_to_zero` fee in ppm for `row`, falling back to `fee_ppm` when symmetric.
+    #[must_use]
+    pub fn fee_otz_ppm_at(&self, row: usize) -> Option<u32> {
+        if !self.fee_otz_ppm.is_empty() {
+            return self.fee_otz_ppm.get(row).copied();
+        }
+        self.fee_ppm.get(row).copied()
+    }
+
+    /// Returns the live one-to-zero swap fee charged in local replay.
+    #[must_use]
+    pub fn replay_fee_otz_ppm(&self, row: usize) -> Option<u32> {
+        self.fee_otz_ppm_at(row)
+    }
+
+    /// Returns the Ambient full-range baseline liquidity `L_amb` for `row` (`0` when omitted).
+    #[must_use]
+    pub fn ambient_liq_at(&self, row: usize) -> u128 {
+        self.ambient_liq.get(row).copied().unwrap_or(0)
+    }
+
+    /// Returns the unsigned tick spacing for `row`, preferring `tick_spacing_ext` when populated.
+    #[must_use]
+    pub fn tick_spacing_ext_at(&self, row: usize) -> Option<u32> {
+        if !self.tick_spacing_ext.is_empty() {
+            return self.tick_spacing_ext.get(row).copied();
+        }
+        self.tick_spacing
+            .get(row)
+            .copied()
+            .and_then(|s| u32::try_from(s).ok())
     }
 }
 
@@ -465,6 +675,12 @@ impl<'a> FeeCaps<'a> {
             .map(|&fee_cap_ppm| fee_cap_ppm.max(fee_ppm))
     }
 
+    /// Explicit slippage bound for this row, when hydration or policy supplied one.
+    #[must_use]
+    pub fn fee_cap_ppm_at(self, row: usize) -> Option<u32> {
+        self.fee_cap_ppm.get(row).copied()
+    }
+
     /// Checks that the `kind` table records a cap for every row or for none, and that every cap
     /// obeys [`Self::check_cap`].
     ///
@@ -510,6 +726,35 @@ impl<'a> FeeCaps<'a> {
     }
 }
 
+/// Full `PancakeSwap` Infinity CL or Bin key as supplied to the protocol router.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct PancakeInfinityPoolKey {
+    /// Canonically ordered first currency.
+    pub currency0: AddressBytes,
+    /// Canonically ordered second currency.
+    pub currency1: AddressBytes,
+    /// Pool hook address.
+    pub hooks: AddressBytes,
+    /// Native CL or Bin pool manager address.
+    pub pool_manager: AddressBytes,
+    /// Key fee including the dynamic fee flag, as a uint24.
+    pub fee: u32,
+    /// Packed hook permissions and tick spacing or bin step.
+    pub parameters: B256Bytes,
+}
+
 /// Full Uniswap v4 singleton `PoolKey` (`SPEC-05 §4.10`).
 #[derive(
     Clone,
@@ -537,7 +782,33 @@ pub struct UniV4PoolKey {
     pub hooks: AddressBytes,
 }
 
-/// Uniswap v4 singleton `SoA` table pairing full `PoolKey` + [`HookPolicy`] with CLMM tick pages.
+/// Singleton pool-manager flavor for [`UniV4SoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SingletonVariant {
+    /// Uniswap v4 singleton `PoolManager`.
+    #[default]
+    UniV4 = 0,
+    /// `PancakeSwap` Infinity concentrated-liquidity singleton `CLPoolManager`.
+    PancakeInfinityCl = 1,
+}
+
+/// Uniswap v4 / `PancakeSwap` Infinity CL singleton `SoA` table pairing full `PoolKey` +
+/// [`HookPolicy`] with CLMM tick pages and dynamic-fee bounds.
 #[derive(
     Clone,
     Debug,
@@ -557,9 +828,100 @@ pub struct UniV4SoA {
     pub hook_policy: Vec<HookPolicy>,
     /// Underlying CLMM state and sparse initialized ticks.
     pub clmm: ClmmSoA,
+    /// Optional singleton manager variant; empty defaults to [`SingletonVariant::UniV4`].
+    #[serde(default)]
+    pub singleton_variant: Vec<SingletonVariant>,
+    /// Optional hydrated live `lpFee` in ppm for dynamic-fee (`0x800000`) pools.
+    #[serde(default)]
+    pub dynamic_lp_fee_ppm: Vec<u32>,
+    /// Optional deterministic dynamic-fee upper bound in ppm (`< PPM_DENOMINATOR`).
+    #[serde(default)]
+    pub fee_cap_ppm: Vec<u32>,
+    /// Directional protocol fee in ppm for swaps from token 0 to token 1.
+    #[serde(default)]
+    pub protocol_fee_01_ppm: Vec<u32>,
+    /// Directional protocol fee in ppm for swaps from token 1 to token 0.
+    #[serde(default)]
+    pub protocol_fee_10_ppm: Vec<u32>,
 }
 
-/// Curve StableSwap-NG / `CryptoSwap` `SoA` table with flattened multi-coin slices.
+impl UniV4SoA {
+    /// Returns the [`SingletonVariant`] for `row`, defaulting to [`SingletonVariant::UniV4`].
+    #[must_use]
+    pub fn singleton_variant_at(&self, row: usize) -> Option<SingletonVariant> {
+        if row >= self.clmm.pool_ids.len() {
+            return None;
+        }
+        if self.singleton_variant.is_empty() {
+            Some(SingletonVariant::UniV4)
+        } else {
+            self.singleton_variant.get(row).copied()
+        }
+    }
+
+    /// Returns the hydrated live dynamic LP fee in ppm if populated for `row`.
+    #[must_use]
+    pub fn dynamic_lp_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.dynamic_lp_fee_ppm.get(row).copied()
+    }
+
+    /// Returns the hydrated LP fee in ppm. Static pools use the CLMM fee column.
+    #[must_use]
+    pub fn live_lp_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.dynamic_lp_fee_ppm_at(row)
+            .filter(|_| {
+                self.pool_keys
+                    .get(row)
+                    .is_some_and(|key| key.fee & 0x0080_0000 != 0)
+            })
+            .or_else(|| self.clmm.replay_fee_ppm(row))
+    }
+
+    /// Returns the conservative LP fee bound in ppm.
+    #[must_use]
+    pub fn effective_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        let mut fee = self.clmm.fee_caps().replay_fee_ppm(row)?;
+        if let Some(&dyn_fee) = self.dynamic_lp_fee_ppm.get(row) {
+            fee = fee.max(dyn_fee);
+        }
+        if let Some(&cap) = self.fee_cap_ppm.get(row) {
+            fee = fee.max(cap);
+        }
+        Some(fee)
+    }
+}
+
+/// Curve `StableSwap` curve generation / composition flavor for [`CurveNgSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveStableFlavor {
+    /// Curve v1 plain pool (static fee, `A_PRECISION = 1` or `100`).
+    V1Plain = 0,
+    /// Curve StableSwap-NG (`A_PRECISION = 100`, dynamic `offpeg_fee_multiplier`).
+    #[default]
+    StableNg = 1,
+    /// Curve `MetaPool` pairing a coin with a base pool LP token (`base_pool_id`, `base_virtual_price`).
+    MetaPool = 2,
+    /// Curve lending / interest-bearing underlying pool (`exchange_underlying`).
+    LendingUnderlying = 3,
+}
+
+/// Curve `StableSwap` v1 / StableSwap-NG / `MetaPool` / `PancakeSwap` `StableSwap` `SoA` table
+/// with flattened multi-coin slices.
 #[derive(
     Clone,
     Debug,
@@ -597,6 +959,22 @@ pub struct CurveNgSoA {
     pub offpeg_fee_multiplier: Vec<u64>,
     /// Admin fee fraction (`1e10` scale).
     pub admin_fee: Vec<u64>,
+    /// Optional Curve `StableSwap` flavor per row; empty defaults to [`CurveStableFlavor::StableNg`].
+    #[serde(default)]
+    pub flavor: Vec<CurveStableFlavor>,
+    /// Optional `A_PRECISION` divisor (`1` for v1 unscaled, `100` for NG); empty defaults to `100`.
+    #[serde(default)]
+    pub a_precision: Vec<u64>,
+    /// Optional linked base pool `PoolId` raw `u32` for [`CurveStableFlavor::MetaPool`]
+    /// ([`NO_LINKED_POOL`] when none).
+    #[serde(default)]
+    pub base_pool_id: Vec<u32>,
+    /// Optional base pool virtual price (`1e18` WAD) for [`CurveStableFlavor::MetaPool`].
+    #[serde(default)]
+    pub base_virtual_price: Vec<U256Bytes>,
+    /// Pinned LP token total supply, used when a metapool links to this base pool.
+    #[serde(default)]
+    pub lp_total_supply: Vec<U256Bytes>,
 }
 
 impl CurveNgSoA {
@@ -607,9 +985,83 @@ impl CurveNgSoA {
         let offpeg = self.offpeg_fee_multiplier.get(row).copied()?;
         curve_fee_to_ppm_ceil(fee, offpeg)
     }
+
+    /// Returns the [`CurveStableFlavor`] for `row`, defaulting to [`CurveStableFlavor::StableNg`].
+    #[must_use]
+    pub fn flavor_at(&self, row: usize) -> Option<CurveStableFlavor> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.flavor.is_empty() {
+            Some(CurveStableFlavor::StableNg)
+        } else {
+            self.flavor.get(row).copied()
+        }
+    }
+
+    /// Returns `A_PRECISION` for `row`, defaulting to `100` when the optional column is empty.
+    #[must_use]
+    pub fn a_precision_at(&self, row: usize) -> Option<u64> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.a_precision.is_empty() {
+            Some(100)
+        } else {
+            self.a_precision.get(row).copied()
+        }
+    }
+
+    /// Returns the linked base pool [`PoolId`] for `row` if present and `!= NO_LINKED_POOL`.
+    #[must_use]
+    pub fn base_pool_id_at(&self, row: usize) -> Option<PoolId> {
+        self.base_pool_id
+            .get(row)
+            .copied()
+            .filter(|&id| id != NO_LINKED_POOL)
+            .map(PoolId)
+    }
+
+    /// Returns the base pool virtual price (`1e18` WAD) for `row` if populated.
+    #[must_use]
+    pub fn base_virtual_price_at(&self, row: usize) -> Option<U256Bytes> {
+        self.base_virtual_price.get(row).copied()
+    }
 }
 
-/// Balancer v2 / v3 weighted & stable pool `SoA` table with flattened token arrays.
+/// Curve flavor discriminator for [`BalancerSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BalancerFlavor {
+    /// Constant-mean weighted pool (Balancer v2/v3 Weighted & `CoW` AMM 0-fee weighted).
+    #[default]
+    Weighted = 0,
+    /// `ComposableStable` / `MetaStable` / v3 `Stable` pool.
+    Stable = 1,
+    /// Balancer v3 `StableSurge` dynamic surge-fee hook pool.
+    StableSurge = 2,
+    /// Balancer v3 `ReClamm` virtual-balance concentrated constant-product pool.
+    ReClamm = 3,
+    /// Native `CoW` AMM `BPool` weighted math with its own fee and input limit.
+    CowBPool = 4,
+}
+
+/// Balancer v2 / v3 weighted, stable, `StableSurge`, `ReClamm`, and `CoW` AMM `SoA` table with
+/// flattened token arrays.
 #[derive(
     Clone,
     Debug,
@@ -627,11 +1079,13 @@ pub struct BalancerSoA {
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses.
     pub addresses: Vec<AddressBytes>,
-    /// Slice range per pool into flattened `balances`, `weights_wad`, and `scaling_factors`.
+    /// Slice into the flattened swap tokens' balances, weights and scales.
+    /// Composable Stable swaps omit the pool's own BPT from all three columns.
     pub token_range: Vec<RangeU32>,
     /// Flattened token balances.
     pub balances: Vec<U256Bytes>,
-    /// Flattened normalized weights (`1e18` WAD sum = `1e18`).
+    /// Flattened normalized weights (`1e18` WAD sum = `1e18`). May be empty when
+    /// the table has no weighted pools.
     pub weights_wad: Vec<U256Bytes>,
     /// Flattened token scaling factors (`1e18` WAD).
     pub scaling_factors: Vec<U256Bytes>,
@@ -639,6 +1093,31 @@ pub struct BalancerSoA {
     pub swap_fee_wad: Vec<u64>,
     /// Optional stable-pool amplification (`0` for weighted pools).
     pub amplification: Vec<u64>,
+    /// Optional Balancer pool flavor; empty infers `Stable` when `amplification > 0`, else `Weighted`.
+    #[serde(default)]
+    pub flavor: Vec<BalancerFlavor>,
+    /// Optional owning Balancer Vault version (`2` or `3`); empty defaults to `3`.
+    #[serde(default)]
+    pub vault_version: Vec<u8>,
+    /// Optional Balancer v2 `bytes32` pool ID; empty defaults to zero bytes.
+    #[serde(default)]
+    pub v2_pool_id: Vec<B256Bytes>,
+    /// Optional amplification precision divisor (`1_000` for Balancer `getAmplificationParameter()`);
+    /// empty defaults to `1` (legacy unscaled `amplification`).
+    #[serde(default)]
+    pub amp_precision: Vec<u64>,
+    /// Optional Balancer v3 `StableSurge` maximum surge fee (`1e18` WAD).
+    #[serde(default)]
+    pub max_surge_fee_wad: Vec<u64>,
+    /// Optional Balancer v3 `StableSurge` imbalance threshold (`1e18` WAD).
+    #[serde(default)]
+    pub surge_threshold_wad: Vec<u64>,
+    /// Optional Balancer v3 `ReClamm` virtual balance for token 0.
+    #[serde(default)]
+    pub virtual_balance_0: Vec<U256Bytes>,
+    /// Optional Balancer v3 `ReClamm` virtual balance for token 1.
+    #[serde(default)]
+    pub virtual_balance_1: Vec<U256Bytes>,
 }
 
 impl BalancerSoA {
@@ -649,6 +1128,57 @@ impl BalancerSoA {
             .get(row)
             .copied()
             .and_then(wad_fee_to_ppm_ceil)
+    }
+
+    /// Returns the [`BalancerFlavor`] for `row`, inferring `Stable` vs. `Weighted` from
+    /// `amplification` when the optional `flavor` column is omitted.
+    #[must_use]
+    pub fn flavor_at(&self, row: usize) -> Option<BalancerFlavor> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if !self.flavor.is_empty() {
+            return self.flavor.get(row).copied();
+        }
+        let amp = self.amplification.get(row).copied()?;
+        if amp > 0 {
+            Some(BalancerFlavor::Stable)
+        } else {
+            Some(BalancerFlavor::Weighted)
+        }
+    }
+
+    /// Returns the Balancer Vault version (`2` or `3`) for `row`, defaulting to `3`.
+    #[must_use]
+    pub fn vault_version_at(&self, row: usize) -> Option<u8> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.vault_version.is_empty() {
+            Some(3)
+        } else {
+            self.vault_version.get(row).copied()
+        }
+    }
+
+    /// Returns the Balancer v2 `bytes32` pool ID for `row`, if populated.
+    #[must_use]
+    pub fn v2_pool_id_at(&self, row: usize) -> Option<B256Bytes> {
+        self.v2_pool_id.get(row).copied()
+    }
+
+    /// Returns the amplification precision divisor for `row`, defaulting to `1` for legacy
+    /// unscaled rows when the optional column is omitted.
+    #[must_use]
+    pub fn amp_precision_at(&self, row: usize) -> Option<u64> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.amp_precision.is_empty() {
+            Some(1)
+        } else {
+            self.amp_precision.get(row).copied()
+        }
     }
 }
 
@@ -739,7 +1269,36 @@ pub enum VaultPauseState {
     FullyPaused,
 }
 
-/// Directed ERC-4626 / LST conversion edge `SoA` table (`asset <-> share`).
+/// Conversion mode discriminator for [`Erc4626EdgeSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapperMode {
+    /// Standard bidirectional ERC-4626 vault (`deposit` / `redeem`).
+    #[default]
+    Standard4626 = 0,
+    /// Irreversible one-way deposit/mint only (e.g., `cvxCRV` `CrvDepositor`).
+    OneWayMintOnly = 1,
+    /// Linear fixed/oracle exchange-rate wrapper (e.g., `wstETH`, `rETH`, Balancer v3 buffer).
+    LinearRate = 2,
+    /// Convex `Booster` / `ConvexWrapper` edge linked to an underlying Curve pool.
+    ConvexCurveBooster = 3,
+}
+
+/// Directed ERC-4626 / LST / Balancer buffer / Convex conversion edge `SoA` table (`asset <-> share`).
 #[derive(
     Clone,
     Debug,
@@ -755,7 +1314,7 @@ pub enum VaultPauseState {
 pub struct Erc4626EdgeSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
-    /// Vault or LST contract addresses.
+    /// Vault, buffer, LST, or Convex wrapper contract addresses.
     pub vault_addresses: Vec<AddressBytes>,
     /// Underlying asset [`TokenId`].
     pub asset_token: Vec<TokenId>,
@@ -775,6 +1334,16 @@ pub struct Erc4626EdgeSoA {
     pub exit_fee_bps: Vec<u16>,
     /// Operational pause state.
     pub pause_state: Vec<VaultPauseState>,
+    /// Optional wrapper mode per row; empty defaults to [`WrapperMode::Standard4626`].
+    #[serde(default)]
+    pub mode: Vec<WrapperMode>,
+    /// Optional linked underlying pool `PoolId` raw `u32` (e.g., Curve pool behind Convex);
+    /// [`NO_LINKED_POOL`] when none.
+    #[serde(default)]
+    pub linked_pool_id: Vec<u32>,
+    /// Optional Convex `Booster` pool ID (`pid`); `0` when unused.
+    #[serde(default)]
+    pub booster_pid: Vec<u32>,
 }
 
 impl Erc4626EdgeSoA {
@@ -784,6 +1353,723 @@ impl Erc4626EdgeSoA {
         let entry = self.entry_fee_bps.get(row).copied()?;
         let exit = self.exit_fee_bps.get(row).copied()?;
         Some(bps_to_ppm(entry.max(exit)))
+    }
+
+    /// Returns the [`WrapperMode`] for `row`, defaulting to [`WrapperMode::Standard4626`].
+    #[must_use]
+    pub fn mode_at(&self, row: usize) -> Option<WrapperMode> {
+        if row >= self.pool_ids.len() {
+            return None;
+        }
+        if self.mode.is_empty() {
+            Some(WrapperMode::Standard4626)
+        } else {
+            self.mode.get(row).copied()
+        }
+    }
+
+    /// Returns the linked underlying [`PoolId`] for `row` if present and `!= NO_LINKED_POOL`.
+    #[must_use]
+    pub fn linked_pool_id_at(&self, row: usize) -> Option<PoolId> {
+        self.linked_pool_id
+            .get(row)
+            .copied()
+            .filter(|&id| id != NO_LINKED_POOL)
+            .map(PoolId)
+    }
+
+    /// Returns the hydrated Convex `Booster` pool ID (`pid`) for `row`. Zero is valid.
+    #[must_use]
+    pub fn booster_pid_at(&self, row: usize) -> Option<u32> {
+        self.booster_pid
+            .get(row)
+            .copied()
+            .filter(|&pid| pid != u32::MAX)
+    }
+}
+
+/// Curve `CryptoSwap` v2 / TwoCrypto-NG / TriCrypto-NG `SoA` table (2-coin or 3-coin volatile
+/// invariant with dynamic `price_scale`, `gamma`, and `fee_gamma`).
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct CurveCryptoSoA {
+    /// Global [`PoolId`] for each row.
+    pub pool_ids: Vec<PoolId>,
+    /// Pool contract addresses.
+    pub addresses: Vec<AddressBytes>,
+    /// Number of coins in each pool (`2` or `3`).
+    pub token_count: Vec<u8>,
+    /// Slice range per pool into flattened `balances`, `price_scale`, and `precisions`
+    /// (`len == token_count`).
+    pub coin_range: Vec<RangeU32>,
+    /// Flattened raw coin balances across all pools.
+    pub balances: Vec<U256Bytes>,
+    /// Flattened coin price scales (`1e18` precision; coin 0 = `1e18`, coin `k >= 1` = `price_scale(k - 1)`).
+    pub price_scale: Vec<U256Bytes>,
+    /// Flattened decimal precision multipliers (`10^(18 - decimals)`).
+    pub precisions: Vec<U256Bytes>,
+    /// Hydrated `A()` (Vyper `ANN`, including `N^N * A_MULTIPLIER`).
+    pub a: Vec<U256Bytes>,
+    /// Curve `CryptoSwap` `gamma` parameter (`1e18` precision).
+    pub gamma: Vec<U256Bytes>,
+    /// Cached invariant `D` (`1e18` precision).
+    pub d: Vec<U256Bytes>,
+    /// Mid-peg swap fee (`1e10` scale).
+    pub mid_fee: Vec<u64>,
+    /// Out-of-peg swap fee (`1e10` scale).
+    pub out_fee: Vec<u64>,
+    /// Dynamic fee transition parameter `fee_gamma` (`1e18` precision).
+    pub fee_gamma: Vec<U256Bytes>,
+    /// Admin fee fraction (`1e10` scale).
+    pub admin_fee: Vec<u64>,
+    /// Ramp end timestamp. An absent column or zero indicates no active A/gamma ramp.
+    #[serde(default)]
+    pub future_a_gamma_time: Vec<u64>,
+}
+
+impl CurveCryptoSoA {
+    /// Returns the pinned A/gamma ramp end timestamp, or zero for older rows.
+    #[must_use]
+    pub fn future_a_gamma_time_at(&self, row: usize) -> u64 {
+        self.future_a_gamma_time
+            .get(row)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Conservative worst-case fee in ppm for `row` (`max(mid_fee, out_fee)` in `1e10` units).
+    #[must_use]
+    pub fn effective_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        let mid = self.mid_fee.get(row).copied()?;
+        let out = self.out_fee.get(row).copied()?;
+        curve_fee_to_ppm_ceil(mid.max(out), 0)
+    }
+}
+
+/// Gyroscope elliptic concentrated-liquidity pool flavor for [`GyroSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GyroFlavor {
+    /// 2-CLP concentrated constant product (`sqrt_alpha` in `alpha`, `sqrt_beta` in `beta`).
+    Gyro2 = 0,
+    /// 3-CLP symmetric 3-token concentrated pool (`root3_alpha` in `alpha`).
+    Gyro3 = 1,
+    /// E-CLP asymmetric rotated/stretched elliptic pool (`c`, `s`, `alpha`, `beta`, `lambda`, derived constants).
+    #[default]
+    GyroE = 2,
+}
+
+impl GyroFlavor {
+    /// Expected coin count for this Gyro flavor (`2` for `Gyro2`/`GyroE`, `3` for `Gyro3`).
+    #[must_use]
+    pub const fn expected_token_count(self) -> u32 {
+        match self {
+            Self::Gyro2 | Self::GyroE => 2,
+            Self::Gyro3 => 3,
+        }
+    }
+}
+
+/// Gyroscope 2-CLP / 3-CLP / E-CLP `SoA` table (Balancer v2 & v3 Vault backed).
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct GyroSoA {
+    /// Global [`PoolId`] for each row.
+    pub pool_ids: Vec<PoolId>,
+    /// Gyro pool contract addresses.
+    pub addresses: Vec<AddressBytes>,
+    /// Gyro curve flavor (`Gyro2`, `Gyro3`, or `GyroE`).
+    pub flavor: Vec<GyroFlavor>,
+    /// Slice range per pool into flattened `balances` and `scaling_factors` (`2` or `3`).
+    pub token_range: Vec<RangeU32>,
+    /// Flattened raw token balances.
+    pub balances: Vec<U256Bytes>,
+    /// Flattened token scaling factors (`1e18` WAD).
+    pub scaling_factors: Vec<U256Bytes>,
+    /// Swap fee (`1e18` WAD).
+    pub swap_fee_wad: Vec<u64>,
+    /// Owning Balancer Vault version (`2` or `3`).
+    pub vault_version: Vec<u8>,
+    /// Balancer v2 `bytes32` pool ID (`B256Bytes::default()` for v3).
+    pub v2_pool_id: Vec<B256Bytes>,
+    /// E-CLP rotation cosine `c` (`1e18` signed fixed-point).
+    pub c: Vec<I256Bytes>,
+    /// E-CLP rotation sine `s` (`1e18` signed fixed-point).
+    pub s: Vec<I256Bytes>,
+    /// Lower price bound `alpha` (`1e18`; `sqrt_alpha` for `Gyro2`, `root3_alpha` for `Gyro3`).
+    pub alpha: Vec<I256Bytes>,
+    /// Upper price bound `beta` (`1e18`; `sqrt_beta` for `Gyro2`).
+    pub beta: Vec<I256Bytes>,
+    /// E-CLP stretching parameter `lambda` (`1e18`).
+    pub lambda: Vec<I256Bytes>,
+    /// E-CLP derived `tauAlpha.x` (`1e38`).
+    pub tau_alpha_x: Vec<I256Bytes>,
+    /// E-CLP derived `tauAlpha.y` (`1e38`).
+    pub tau_alpha_y: Vec<I256Bytes>,
+    /// E-CLP derived `tauBeta.x` (`1e38`).
+    pub tau_beta_x: Vec<I256Bytes>,
+    /// E-CLP derived `tauBeta.y` (`1e38`).
+    pub tau_beta_y: Vec<I256Bytes>,
+    /// E-CLP derived `u` (`1e38`).
+    pub u: Vec<I256Bytes>,
+    /// E-CLP derived `v` (`1e38`).
+    pub v: Vec<I256Bytes>,
+    /// E-CLP derived `w` (`1e38`).
+    pub w: Vec<I256Bytes>,
+    /// E-CLP derived `z` (`1e38`).
+    pub z: Vec<I256Bytes>,
+    /// E-CLP derived `dSq` (`1e38`).
+    pub d_sq: Vec<I256Bytes>,
+}
+
+impl GyroSoA {
+    /// Returns the ceiling-rounded swap fee in ppm for `row`.
+    #[must_use]
+    pub fn fee_ppm_at(&self, row: usize) -> Option<u32> {
+        self.swap_fee_wad
+            .get(row)
+            .copied()
+            .and_then(wad_fee_to_ppm_ceil)
+    }
+}
+
+/// Discrete-bin AMM flavor for [`DiscreteBinSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BinFlavor {
+    /// Trader Joe / LFJ Liquidity Book v2.0–v2.2 (`bin_id` in `0..2^24`, `2^23` = 1.0).
+    #[default]
+    LiquidityBook = 0,
+    /// Maverick v1 / v2 discrete tick bins (`bin_id` = signed tick, directional fees).
+    MaverickV1V2 = 1,
+    /// `PancakeSwap` Infinity Bin singleton (`BinPoolManager`, LB-style bins with `pool_key_id`).
+    PancakeInfinityBin = 2,
+}
+
+/// Sparse hydrated discrete-bin storage shared across [`DiscreteBinSoA`] pools.
+///
+/// Each pool's hydrated active bin window is stored as a contiguous strictly ascending slice
+/// addressed by [`RangeU32`] — zero pointer chasing and deterministic bin walking.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct BinPageStore {
+    /// Strictly ascending bin IDs (`0..2^24` for LB/Infinity Bin, signed tick for Maverick).
+    pub bin_id: Vec<i32>,
+    /// Reserve of token X (token 0) in each bin.
+    pub reserve_x: Vec<u128>,
+    /// Reserve of token Y (token 1) in each bin.
+    pub reserve_y: Vec<u128>,
+}
+
+impl BinPageStore {
+    /// Appends a sorted slice of `(bin_id, reserve_x, reserve_y)` entries and returns its [`RangeU32`].
+    pub fn push_page(&mut self, entries: &[(i32, u128, u128)]) -> Option<RangeU32> {
+        let start = u32::try_from(self.bin_id.len()).ok()?;
+        let len = u32::try_from(entries.len()).ok()?;
+        let _end = start.checked_add(len)?;
+        self.bin_id.reserve(entries.len());
+        self.reserve_x.reserve(entries.len());
+        self.reserve_y.reserve(entries.len());
+        for &(id, rx, ry) in entries {
+            self.bin_id.push(id);
+            self.reserve_x.push(rx);
+            self.reserve_y.push(ry);
+        }
+        Some(RangeU32 { start, len })
+    }
+
+    /// Borrows the sorted `(bin_id, reserve_x, reserve_y)` parallel slices for `range`.
+    #[must_use]
+    pub fn page(&self, range: RangeU32) -> Option<(&[i32], &[u128], &[u128])> {
+        let start = usize::try_from(range.start).ok()?;
+        let len = usize::try_from(range.len).ok()?;
+        let end = start.checked_add(len)?;
+        Some((
+            self.bin_id.get(start..end)?,
+            self.reserve_x.get(start..end)?,
+            self.reserve_y.get(start..end)?,
+        ))
+    }
+}
+
+/// Discrete constant-sum bin AMM `SoA` table (Trader Joe / LFJ Liquidity Book v2.0–v2.2,
+/// Maverick v1/v2, `PancakeSwap` Infinity Bin).
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct DiscreteBinSoA {
+    /// Global [`PoolId`] for each row.
+    pub pool_ids: Vec<PoolId>,
+    /// Pool contract address (or `BinPoolManager` for `PancakeSwap` Infinity Bin).
+    pub addresses: Vec<AddressBytes>,
+    /// Optional 32-byte pool key ID (`PancakeSwap` Infinity Bin; zero for standalone pools).
+    pub pool_key_id: Vec<B256Bytes>,
+    /// Discrete-bin flavor (`LiquidityBook`, `MaverickV1V2`, or `PancakeInfinityBin`).
+    pub flavor: Vec<BinFlavor>,
+    /// Current active bin ID (`0..2^24` for LB/Infinity Bin, signed tick for Maverick).
+    pub active_id: Vec<i32>,
+    /// Bin step in bps (LB / Infinity Bin) or tick spacing (Maverick).
+    pub bin_step: Vec<u16>,
+    /// LB static base fee factor (`baseFactor`).
+    pub base_factor: Vec<u16>,
+    /// LB variable fee control (`variableFeeControl`).
+    pub var_fee_ctl: Vec<u32>,
+    /// LB current volatility accumulator (`volatilityAccumulator`).
+    pub vol_accum: Vec<u32>,
+    /// Directional `A -> B` (`X -> Y`) swap fee in ppm (`1_000_000 = 100%`).
+    pub fee_a_in_ppm: Vec<u32>,
+    /// Directional `B -> A` (`Y -> X`) swap fee in ppm (`1_000_000 = 100%`).
+    pub fee_b_in_ppm: Vec<u32>,
+    /// Slice range into [`Self::bins`] covering hydrated active bins in ascending `bin_id` order.
+    pub bin_page_range: Vec<RangeU32>,
+    /// Shared contiguous hydrated discrete-bin pages.
+    pub bins: BinPageStore,
+    /// Pinned Liquidity Book index reference stored by the pair.
+    #[serde(default)]
+    pub id_reference: Vec<i32>,
+    /// Pinned Liquidity Book volatility reference.
+    #[serde(default)]
+    pub volatility_reference: Vec<u32>,
+    /// Protocol cap on the Liquidity Book volatility accumulator.
+    #[serde(default)]
+    pub max_volatility_accumulator: Vec<u32>,
+    /// Native `PancakeSwap` Infinity key; other pool families have no value.
+    #[serde(default)]
+    pub pancake_infinity_key: Vec<Option<PancakeInfinityPoolKey>>,
+    /// Liquidity Book minimum interval between reference updates, in seconds.
+    #[serde(default)]
+    pub filter_period: Vec<u16>,
+    /// Liquidity Book interval after which the volatility reference resets, in seconds.
+    #[serde(default)]
+    pub decay_period: Vec<u16>,
+    /// Liquidity Book volatility carried into the next update, in basis points.
+    #[serde(default)]
+    pub reduction_factor: Vec<u16>,
+    /// Timestamp of the last Liquidity Book reference update.
+    #[serde(default)]
+    pub time_of_last_update: Vec<u64>,
+    /// Directional protocol fee in ppm for swaps from token 0 to token 1.
+    #[serde(default)]
+    pub protocol_fee_01_ppm: Vec<u32>,
+    /// Directional protocol fee in ppm for swaps from token 1 to token 0.
+    #[serde(default)]
+    pub protocol_fee_10_ppm: Vec<u32>,
+    /// Protocol share of the swap fee, in basis points (LFJ and Maverick).
+    #[serde(default)]
+    pub protocol_share_bps: Vec<u16>,
+}
+
+impl DiscreteBinSoA {
+    /// Returns the larger of directional `A -> B` and `B -> A` fees in ppm for `row`.
+    #[must_use]
+    pub fn max_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        let a = self.fee_a_in_ppm.get(row).copied()?;
+        let b = self.fee_b_in_ppm.get(row).copied()?;
+        Some(a.max(b))
+    }
+}
+
+/// Proactive / oracle-guided market maker flavor for [`ProactivePmmSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PmmFlavor {
+    /// DODO v1 / v2 proactive market maker (DVM / DPP / DSP).
+    #[default]
+    Dodo = 0,
+    /// `WOOFi` sPMM v2.1 synthetic proactive market maker.
+    WooFiSpmm = 1,
+}
+
+/// Additional base token in a three-token `WooPPV2` row ordered [base, quote, second base].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct WooFiSecondBase {
+    /// Reserve in raw token units.
+    pub reserve: U256Bytes,
+    /// Raw price as returned by Wooracle.
+    pub oracle_price: U256Bytes,
+    /// Decimals of the raw oracle price.
+    pub oracle_decimals: u8,
+    /// Token fee rate in units of 1/100,000.
+    pub fee_rate_e5: u16,
+    /// Oracle spread in WAD.
+    pub spread_e18: u64,
+    /// Oracle price impact coefficient in WAD per whole quote token.
+    pub coeff_e18: u64,
+    /// Maximum permitted gamma in WAD, including zero.
+    pub max_gamma_e18: u64,
+    /// Maximum notional swap size in raw quote units.
+    pub max_notional_swap: U256Bytes,
+}
+
+/// Proactive / oracle-guided market maker `SoA` table (DODO DVM/DPP/DSP and `WOOFi` sPMM v2.1).
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct ProactivePmmSoA {
+    /// Global [`PoolId`] for each row.
+    pub pool_ids: Vec<PoolId>,
+    /// Pool / `WooPP` contract addresses.
+    pub addresses: Vec<AddressBytes>,
+    /// PMM flavor (`Dodo` vs. `WooFiSpmm`).
+    pub flavor: Vec<PmmFlavor>,
+    /// Current base / token0 reserve (`B`).
+    pub reserve0: Vec<U256Bytes>,
+    /// Current quote / token1 reserve (`Q`).
+    pub reserve1: Vec<U256Bytes>,
+    /// DODO guide price in WAD or raw Wooracle price scaled by the oracle decimal column.
+    pub guide_price_e18: Vec<U256Bytes>,
+    /// DODO slippage curvature parameter `k` (`1e18`).
+    pub k_e18: Vec<U256Bytes>,
+    /// DODO target base reserve `B0`.
+    pub b0: Vec<U256Bytes>,
+    /// DODO target quote reserve `Q0`.
+    pub q0: Vec<U256Bytes>,
+    /// DODO inventory state `R` (`0 = ONE`, `1 = ABOVE_ONE`, `2 = BELOW_ONE`).
+    pub r_state: Vec<u8>,
+    /// LP swap fee rate (`1e18` WAD).
+    pub lp_fee_e18: Vec<u64>,
+    /// Maintainer / protocol fee rate (`1e18` WAD).
+    pub mt_fee_e18: Vec<u64>,
+    /// `WOOFi` sPMM oracle spread `s` (`1e18` WAD).
+    pub spread_e18: Vec<u64>,
+    /// `WOOFi` sPMM price impact coefficient `c` (`1e18` WAD).
+    pub coeff_e18: Vec<u64>,
+    /// `WOOFi` sPMM maximum price impact cap `maxGamma` (`1e18` WAD).
+    pub max_gamma_e18: Vec<u64>,
+    /// Decimals of the pinned Wooracle price. An empty column means the price was stored in WAD.
+    #[serde(default)]
+    pub oracle_decimals: Vec<u8>,
+    /// `WooPPV2` token fee rate in units of 1/100,000 (ten units per basis point).
+    #[serde(default)]
+    pub fee_rate_e5: Vec<u16>,
+    /// `WooPPV2` maximum notional trade size in raw quote units.
+    #[serde(default)]
+    pub max_notional_swap: Vec<U256Bytes>,
+    /// Optional second `WOOFi` base. Its token decimals come from the third CSR token.
+    #[serde(default)]
+    pub woofi_second_base: Vec<Option<WooFiSecondBase>>,
+}
+
+impl ProactivePmmSoA {
+    /// Returns the total swap fee (`lp_fee + mt_fee`) ceiling-rounded to ppm for `row`.
+    #[must_use]
+    pub fn total_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        if self.flavor.get(row) == Some(&PmmFlavor::WooFiSpmm)
+            && let Some(&fee) = self.fee_rate_e5.get(row)
+        {
+            let max_rate = self
+                .woofi_second_base
+                .get(row)
+                .and_then(Option::as_ref)
+                .map_or(fee, |base| fee.max(base.fee_rate_e5));
+            return Some(u32::from(max_rate) * 10);
+        }
+        let lp = self.lp_fee_e18.get(row).copied()?;
+        let mt = self.mt_fee_e18.get(row).copied()?;
+        wad_fee_to_ppm_ceil(lp.checked_add(mt)?)
+    }
+}
+
+/// Shifted / virtual-reserve constant-product flavor for [`ShiftedCpSoA`] rows.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ShiftedFlavor {
+    /// Instadapp Fluid DEX smart-collateral / smart-debt shifted constant product.
+    #[default]
+    FluidDex = 0,
+    /// `KyberSwap` Classic DMM amplified virtual reserves.
+    KyberDmm = 1,
+    /// `SmarDex` fictitious-reserve constant product.
+    SmardexFictitious = 2,
+    /// Bancor v3 virtual-reserve pool.
+    BancorV3 = 3,
+    /// Bancor Carbon `DeFi` asymmetric shifted range curve.
+    CarbonAsym = 4,
+}
+
+/// One Carbon order selling inventory of the token at the corresponding pair index.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct CarbonOrder {
+    /// Current sell-side inventory in raw token units.
+    pub y: u128,
+    /// Inventory at full capacity in raw token units.
+    pub z: u128,
+    /// Expanded curve parameter A with 48 fractional bits.
+    pub a: u128,
+    /// Expanded curve parameter B with 48 fractional bits.
+    pub b: u128,
+}
+
+/// Fluid DEX T1 collateral and debt curves in the core's adjusted 12-decimal units.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct FluidDualCurve {
+    /// Collateral imaginary reserve for token0.
+    pub col_r0: U256Bytes,
+    /// Collateral imaginary reserve for token1.
+    pub col_r1: U256Bytes,
+    /// Available collateral withdrawal for token0.
+    pub col_max_out_0: U256Bytes,
+    /// Available collateral withdrawal for token1.
+    pub col_max_out_1: U256Bytes,
+    /// Debt imaginary reserve for token0.
+    pub debt_r0: U256Bytes,
+    /// Debt imaginary reserve for token1.
+    pub debt_r1: U256Bytes,
+    /// Available debt borrow for token0.
+    pub debt_max_out_0: U256Bytes,
+    /// Available debt borrow for token1.
+    pub debt_max_out_1: U256Bytes,
+    /// Protocol enablement bits. Zero output caps represent no directional liquidity.
+    pub flags: u8,
+    /// Share of the swap fee retained as protocol revenue, in whole percent.
+    #[serde(default)]
+    pub revenue_cut_percent: u8,
+}
+
+impl FluidDualCurve {
+    /// The collateral curve is enabled.
+    pub const COLLATERAL_ENABLED: u8 = 1;
+    /// The debt curve is enabled.
+    pub const DEBT_ENABLED: u8 = 2;
+}
+
+/// Shifted / virtual-reserve constant-product `SoA` table (`(x + v_x)(y + v_y) = k`, output
+/// capped by real withdrawable reserves).
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct ShiftedCpSoA {
+    /// Global [`PoolId`] for each row.
+    pub pool_ids: Vec<PoolId>,
+    /// Pool contract addresses.
+    pub addresses: Vec<AddressBytes>,
+    /// Shifted constant-product flavor.
+    pub flavor: Vec<ShiftedFlavor>,
+    /// Real withdrawable token0 reserve (`x_real`), in token0 atomic units.
+    pub real_r0: Vec<U256Bytes>,
+    /// Real withdrawable token1 reserve (`y_real`), in token1 atomic units.
+    pub real_r1: Vec<U256Bytes>,
+    /// Virtual token0 shift (`v_x`), in token0 atomic units.
+    pub virtual_r0: Vec<U256Bytes>,
+    /// Virtual token1 shift (`v_y`), in token1 atomic units.
+    pub virtual_r1: Vec<U256Bytes>,
+    /// Swap fee for `0 -> 1` in ppm (`1_000_000 = 100%`).
+    pub fee_ppm_01: Vec<u32>,
+    /// Swap fee for `1 -> 0` in ppm (`1_000_000 = 100%`).
+    pub fee_ppm_10: Vec<u32>,
+    /// Carbon strategy ID forwarded to execution. Zero or absent is not executable.
+    #[serde(default)]
+    pub strategy_id: Vec<u64>,
+    /// Full-width Carbon strategy ID, which includes the pair ID in the upper 128 bits.
+    #[serde(default)]
+    pub carbon_strategy_id: Vec<U256Bytes>,
+    /// Fluid output limit for token0 in its raw decimals. Zero has no additional cap.
+    #[serde(default)]
+    pub max_out_0: Vec<U256Bytes>,
+    /// Fluid output limit for token1 in its raw decimals. Zero has no additional cap.
+    #[serde(default)]
+    pub max_out_1: Vec<U256Bytes>,
+    /// Carbon orders in token order, each selling its own token.
+    #[serde(default)]
+    pub carbon_orders: Vec<Option<[CarbonOrder; 2]>>,
+    /// Fluid's two separately capped imaginary reserve curves.
+    #[serde(default)]
+    pub fluid_curves: Vec<Option<FluidDualCurve>>,
+    /// Native `SmarDex` fictitious reserves in token order.
+    #[serde(default)]
+    pub smardex_fictitious: Vec<Option<[U256Bytes; 2]>>,
+}
+
+impl ShiftedCpSoA {
+    /// Returns the pair of Carbon orders for an executable strategy.
+    #[must_use]
+    pub fn carbon_orders_at(&self, row: usize) -> Option<[CarbonOrder; 2]> {
+        self.carbon_orders.get(row).copied().flatten()
+    }
+
+    /// Returns native Fluid curves, when present.
+    #[must_use]
+    pub fn fluid_curves_at(&self, row: usize) -> Option<FluidDualCurve> {
+        self.fluid_curves.get(row).copied().flatten()
+    }
+
+    /// Returns the full-width Carbon strategy ID, using the compact column when absent.
+    #[must_use]
+    pub fn strategy_id_at(&self, row: usize) -> U256 {
+        self.carbon_strategy_id.get(row).map_or_else(
+            || U256::from(self.strategy_id.get(row).copied().unwrap_or_default()),
+            |id| id.to_u256(),
+        )
+    }
+
+    /// Returns the output limits in token order. Legacy tables use two zero limits.
+    /// A partial pair of limit columns has no executable interpretation.
+    #[must_use]
+    pub fn output_limits_at(&self, row: usize) -> Option<[U256; 2]> {
+        if self.max_out_0.is_empty() && self.max_out_1.is_empty() {
+            return self.pool_ids.get(row).map(|_| [U256::ZERO; 2]);
+        }
+        Some([
+            self.max_out_0.get(row)?.to_u256(),
+            self.max_out_1.get(row)?.to_u256(),
+        ])
+    }
+
+    /// Returns the larger of `0 -> 1` and `1 -> 0` fees in ppm for `row`.
+    #[must_use]
+    pub fn max_fee_ppm_at(&self, row: usize) -> Option<u32> {
+        let f01 = self.fee_ppm_01.get(row).copied()?;
+        let f10 = self.fee_ppm_10.get(row).copied()?;
+        Some(f01.max(f10))
     }
 }
 
@@ -972,14 +2258,15 @@ mod tests {
             fee_cap_ppm: vec![2_500],
             ..ClmmSoA::default()
         };
-        assert_eq!(clmm.replay_fee_ppm(0), Some(2_500));
+        assert_eq!(clmm.replay_fee_ppm(0), Some(500));
         assert_eq!(clmm.fee_caps(), FeeCaps::new(&[500], &[2_500]));
         let solidly = AeroV2SoA {
             fee_ppm: vec![3_000],
+            fee_cap_ppm: vec![5_000],
             ..AeroV2SoA::default()
         };
         assert_eq!(solidly.replay_fee_ppm(0), Some(3_000));
-        assert_eq!(solidly.fee_caps(), FeeCaps::new(&[3_000], &[]));
+        assert_eq!(solidly.fee_caps(), FeeCaps::new(&[3_000], &[5_000]));
     }
 
     /// Two tokens, one CLMM pool and one Solidly pool, each with a fee cap above its fee.
@@ -1083,8 +2370,14 @@ mod tests {
             restored.aero_v2, snap.aero_v2,
             "Solidly table survives the archive"
         );
-        assert_eq!(restored.aero_cl.replay_fee_ppm(0), Some(4_000));
-        assert_eq!(restored.aero_v2.replay_fee_ppm(0), Some(10_000));
+        assert_eq!(
+            restored.aero_cl.replay_fee_ppm(0),
+            restored.aero_cl.fee_ppm.first().copied()
+        );
+        assert_eq!(
+            restored.aero_v2.replay_fee_ppm(0),
+            restored.aero_v2.fee_ppm.first().copied()
+        );
         assert_eq!(restored.uni_v3.replay_fee_ppm(0), None);
     }
 }

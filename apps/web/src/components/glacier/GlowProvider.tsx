@@ -19,6 +19,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -28,16 +29,63 @@ export type GlowClaimKind =
   | "now-marker"
   | "active-selection";
 
-const GLOW_PRIORITY: Record<GlowClaimKind, number> = {
-  "armed-sign": 4,
-  "live-node": 3,
-  "now-marker": 2,
-  "active-selection": 1,
-};
+const PRIORITY_ORDER: readonly GlowClaimKind[] = [
+  "armed-sign",
+  "live-node",
+  "now-marker",
+  "active-selection",
+];
 
-interface GlowClaim {
-  readonly id: string;
-  readonly kind: GlowClaimKind;
+/**
+ * O(1) deterministic single-glow arbitrator backed by a `Map<id, kind>` and 4 insertion-ordered
+ * priority `Set` buckets (strict priority order, FIFO registration tie-breaking within each tier).
+ */
+export class GlowArbitrator {
+  private readonly kinds = new Map<string, GlowClaimKind>();
+  private readonly buckets: Record<GlowClaimKind, Set<string>> = {
+    "armed-sign": new Set<string>(),
+    "live-node": new Set<string>(),
+    "now-marker": new Set<string>(),
+    "active-selection": new Set<string>(),
+  };
+  private currentWinner: string | null = null;
+
+  get winnerId(): string | null {
+    return this.currentWinner;
+  }
+
+  register(id: string, kind: GlowClaimKind): string | null {
+    const prevKind = this.kinds.get(id);
+    if (prevKind === kind) return this.currentWinner;
+    if (prevKind !== undefined) {
+      this.buckets[prevKind].delete(id);
+    }
+    this.kinds.set(id, kind);
+    this.buckets[kind].add(id);
+    this.recomputeWinner();
+    return this.currentWinner;
+  }
+
+  unregister(id: string): string | null {
+    const prevKind = this.kinds.get(id);
+    if (prevKind === undefined) return this.currentWinner;
+    this.kinds.delete(id);
+    this.buckets[prevKind].delete(id);
+    this.recomputeWinner();
+    return this.currentWinner;
+  }
+
+  private recomputeWinner(): void {
+    for (let i = 0; i < PRIORITY_ORDER.length; i += 1) {
+      const bucket = this.buckets[PRIORITY_ORDER[i]!];
+      if (bucket.size > 0) {
+        const first = bucket.values().next().value;
+        this.currentWinner = first ?? null;
+        return;
+      }
+    }
+    this.currentWinner = null;
+  }
 }
 
 interface GlowContextValue {
@@ -49,33 +97,21 @@ interface GlowContextValue {
 const GlowContext = createContext<GlowContextValue | null>(null);
 
 export function GlowProvider({ children }: { readonly children: React.ReactNode }) {
-  const [claims, setClaims] = useState<readonly GlowClaim[]>([]);
+  const arbitratorRef = useRef<GlowArbitrator | null>(null);
+  if (arbitratorRef.current === null) {
+    arbitratorRef.current = new GlowArbitrator();
+  }
+  const [winnerId, setWinnerId] = useState<string | null>(null);
 
   const register = useCallback((id: string, kind: GlowClaimKind) => {
-    setClaims((prev) => {
-      const existing = prev.find((c) => c.id === id);
-      if (existing && existing.kind === kind) return prev;
-      const filtered = prev.filter((c) => c.id !== id);
-      return [...filtered, { id, kind }];
-    });
+    const next = arbitratorRef.current!.register(id, kind);
+    setWinnerId((prev) => (prev === next ? prev : next));
   }, []);
 
   const unregister = useCallback((id: string) => {
-    setClaims((prev) => {
-      if (!prev.some((c) => c.id === id)) return prev;
-      return prev.filter((c) => c.id !== id);
-    });
+    const next = arbitratorRef.current!.unregister(id);
+    setWinnerId((prev) => (prev === next ? prev : next));
   }, []);
-
-  const winnerId = useMemo(() => {
-    let best: GlowClaim | null = null;
-    for (const c of claims) {
-      if (!best || GLOW_PRIORITY[c.kind] > GLOW_PRIORITY[best.kind]) {
-        best = c;
-      }
-    }
-    return best?.id ?? null;
-  }, [claims]);
 
   const value = useMemo<GlowContextValue>(
     () => ({ winnerId, register, unregister }),

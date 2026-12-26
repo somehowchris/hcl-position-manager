@@ -23,10 +23,12 @@ pub use config::{DEFAULT_MAX_CALL_FRAMES, DEFAULT_MAX_STALE_BLOCKS, RuntimeConfi
 pub use error::RuntimeError;
 pub use runtime::{
     AccountingEvaluationInput, AdvanceSagaRequest, AnalyzeWalletHistoryRequest,
-    ExternalQuoteCompareOutput, ExternalQuoteCompareRequest, HpmRuntime, LowerAndSimulateOutput,
-    LowerAndSimulateRequest, PlanAndRouteOutput, PlanAndRouteRequest, PlanInput,
-    PostAsyncReapproval, PostAsyncResimAndApproval, SagaAdvanceOutcome, SimulationContextInput,
-    WalletAnalyticsBundle,
+    DesiredRouteValidationRequest, ExternalQuoteCompareOutput, ExternalQuoteCompareRequest,
+    HpmRuntime, LiveRouteRequest, LowerAndSimulateOutput, LowerAndSimulateRequest,
+    PlanAndRouteOutput, PlanAndRouteRequest, PlanInput, PostAsyncReapproval,
+    PostAsyncResimAndApproval, RouteValidationOutput, RouteValidationRequest, SagaAdvanceOutcome,
+    SimulationContextInput, WalletAnalyticsBundle, compiled_bundle_route_request,
+    compiled_bundle_swaps, resolve_swap_leg_venue_strict, resolve_swap_leg_venue_with,
 };
 #[cfg(feature = "execution")]
 pub use runtime::{ApprovalGrant, ExecuteApprovedRequest, ExecutionSigningInput};

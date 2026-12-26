@@ -65,10 +65,10 @@ pub fn source_file_from_bytes(
 /// are preserved relative to `source`, and all diagnostics are accumulated in canonical order.
 #[must_use]
 pub fn parse_source(source: &SourceFile) -> ParseOutput {
-    let mut arena = AstArena::new();
+    let text = source.text();
+    let mut arena = AstArena::with_source_len(text.len());
     let mut diagnostics = DiagnosticEnvelope::new();
 
-    let text = source.text();
     match hcl_edit::parser::parse_body(text) {
         Ok(body) => {
             lower_top_body(source, &body, 0, &mut arena, &mut diagnostics);
@@ -599,6 +599,9 @@ fn find_oversized_unquoted_integers(chunk_text: &str) -> Vec<(usize, usize)> {
     found
 }
 
+/// Hard recursion limit for HCL AST lowering (prevents stack overflow on `wasm32`).
+const MAX_AST_DEPTH: usize = 128;
+
 fn lower_top_body(
     source: &SourceFile,
     body: &Body,
@@ -610,13 +613,14 @@ fn lower_top_body(
         match structure {
             Structure::Block(block) => {
                 if let Some(block_id) =
-                    lower_block(source, block, None, base_offset, arena, diagnostics)
+                    lower_block(source, block, None, base_offset, 0, arena, diagnostics)
                 {
                     arena.top_blocks.push(block_id);
                 }
             }
             Structure::Attribute(attr) => {
-                if let Some(attr_id) = lower_attr(source, attr, base_offset, arena, diagnostics) {
+                if let Some(attr_id) = lower_attr(source, attr, base_offset, 0, arena, diagnostics)
+                {
                     arena.top_attrs.push(attr_id);
                 }
             }
@@ -630,9 +634,22 @@ fn lower_block(
     block: &Block,
     parent: Option<BlockKind>,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<BlockId> {
+    if depth >= MAX_AST_DEPTH {
+        let block_span = translate_span(source.id(), block.span(), base_offset);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E0001,
+                "HCL block nesting exceeds maximum depth (128)",
+            )
+            .with_span(block_span),
+        );
+        return None;
+    }
+    let next_depth = depth.saturating_add(1);
     let ident_str = block.ident.as_str();
     let ident_sym = match arena.intern(ident_str) {
         Ok(s) => s,
@@ -671,14 +688,22 @@ fn lower_block(
     for structure in &block.body {
         match structure {
             Structure::Attribute(attr) => {
-                if let Some(id) = lower_attr(source, attr, base_offset, arena, diagnostics) {
+                if let Some(id) =
+                    lower_attr(source, attr, base_offset, next_depth, arena, diagnostics)
+                {
                     attr_buf.push(id);
                 }
             }
             Structure::Block(nested) => {
-                if let Some(id) =
-                    lower_block(source, nested, Some(kind), base_offset, arena, diagnostics)
-                {
+                if let Some(id) = lower_block(
+                    source,
+                    nested,
+                    Some(kind),
+                    base_offset,
+                    next_depth,
+                    arena,
+                    diagnostics,
+                ) {
                     child_block_buf.push(id);
                 }
             }
@@ -705,13 +730,14 @@ fn lower_attr(
     source: &SourceFile,
     attr: &Attribute,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<AttrId> {
     let key_sym = arena.intern(attr.key.as_str()).ok()?;
     let key_span = translate_span(source.id(), attr.key.span(), base_offset);
     let attr_span = translate_span(source.id(), attr.span(), base_offset);
-    let value = lower_expr(source, &attr.value, base_offset, arena, diagnostics)?;
+    let value = lower_expr(source, &attr.value, base_offset, depth, arena, diagnostics)?;
     arena
         .push_attr(AttrNode {
             key: key_sym,
@@ -722,39 +748,94 @@ fn lower_attr(
         .ok()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive match over every hcl-edit Expression variant with bounded recursion depth"
+)]
 fn lower_expr(
     source: &SourceFile,
     expr: &Expression,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprId> {
     let span = translate_span(source.id(), expr.span(), base_offset);
+    if depth >= MAX_AST_DEPTH {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E0001,
+                "HCL expression nesting exceeds maximum depth (128)",
+            )
+            .with_span(span),
+        );
+        return None;
+    }
+    let next_depth = depth.saturating_add(1);
     let kind = match expr {
         Expression::Null(_) => ExprKind::Null,
         Expression::Bool(b) => ExprKind::Bool(*b.value()),
         Expression::Number(num) => lower_number_expr(source, num, span, arena)?,
         Expression::String(s) => ExprKind::String(arena.intern(s.value()).ok()?),
         Expression::StringTemplate(t) => {
-            lower_template_expr(source, t, base_offset, arena, diagnostics)?
+            lower_template_expr(source, t, base_offset, next_depth, arena, diagnostics)?
         }
-        Expression::HeredocTemplate(h) => {
-            lower_template_expr(source, &h.template, base_offset, arena, diagnostics)?
-        }
+        Expression::HeredocTemplate(h) => lower_template_expr(
+            source,
+            &h.template,
+            base_offset,
+            next_depth,
+            arena,
+            diagnostics,
+        )?,
         Expression::Parenthesis(p) => {
-            return lower_expr(source, p.inner(), base_offset, arena, diagnostics);
+            return lower_expr(
+                source,
+                p.inner(),
+                base_offset,
+                next_depth,
+                arena,
+                diagnostics,
+            );
         }
         Expression::Variable(v) => ExprKind::Var(arena.intern(v.as_str()).ok()?),
-        Expression::Array(arr) => lower_array_expr(source, arr, base_offset, arena, diagnostics)?,
-        Expression::Object(obj) => lower_object_expr(source, obj, base_offset, arena, diagnostics)?,
-        Expression::Traversal(trav) => {
-            lower_traversal_expr(source, trav, base_offset, arena, diagnostics)?
+        Expression::Array(arr) => {
+            lower_array_expr(source, arr, base_offset, next_depth, arena, diagnostics)?
         }
-        Expression::FuncCall(fc) => lower_func_call(source, fc, base_offset, arena, diagnostics)?,
+        Expression::Object(obj) => {
+            lower_object_expr(source, obj, base_offset, next_depth, arena, diagnostics)?
+        }
+        Expression::Traversal(trav) => {
+            lower_traversal_expr(source, trav, base_offset, next_depth, arena, diagnostics)?
+        }
+        Expression::FuncCall(fc) => {
+            lower_func_call(source, fc, base_offset, next_depth, arena, diagnostics)?
+        }
         Expression::Conditional(cond) => {
-            let c = lower_expr(source, &cond.cond_expr, base_offset, arena, diagnostics)?;
-            let t = lower_expr(source, &cond.true_expr, base_offset, arena, diagnostics)?;
-            let f = lower_expr(source, &cond.false_expr, base_offset, arena, diagnostics)?;
+            let c = lower_expr(
+                source,
+                &cond.cond_expr,
+                base_offset,
+                next_depth,
+                arena,
+                diagnostics,
+            )?;
+            let t = lower_expr(
+                source,
+                &cond.true_expr,
+                base_offset,
+                next_depth,
+                arena,
+                diagnostics,
+            )?;
+            let f = lower_expr(
+                source,
+                &cond.false_expr,
+                base_offset,
+                next_depth,
+                arena,
+                diagnostics,
+            )?;
             ExprKind::Conditional {
                 cond: c,
                 then_expr: t,
@@ -762,7 +843,7 @@ fn lower_expr(
             }
         }
         Expression::UnaryOp(u) => {
-            let inner = lower_expr(source, &u.expr, base_offset, arena, diagnostics)?;
+            let inner = lower_expr(source, &u.expr, base_offset, next_depth, arena, diagnostics)?;
             let op = match *u.operator.value() {
                 UnaryOperator::Neg => UnaryOpKind::Neg,
                 UnaryOperator::Not => UnaryOpKind::Not,
@@ -770,15 +851,31 @@ fn lower_expr(
             ExprKind::Unary { op, expr: inner }
         }
         Expression::BinaryOp(b) => {
-            let lhs = lower_expr(source, &b.lhs_expr, base_offset, arena, diagnostics)?;
-            let rhs = lower_expr(source, &b.rhs_expr, base_offset, arena, diagnostics)?;
+            let lhs = lower_expr(
+                source,
+                &b.lhs_expr,
+                base_offset,
+                next_depth,
+                arena,
+                diagnostics,
+            )?;
+            let rhs = lower_expr(
+                source,
+                &b.rhs_expr,
+                base_offset,
+                next_depth,
+                arena,
+                diagnostics,
+            )?;
             ExprKind::Binary {
                 op: map_binary_op(*b.operator.value()),
                 lhs,
                 rhs,
             }
         }
-        Expression::ForExpr(fe) => lower_for_expr(source, fe, base_offset, arena, diagnostics)?,
+        Expression::ForExpr(fe) => {
+            lower_for_expr(source, fe, base_offset, next_depth, arena, diagnostics)?
+        }
     };
 
     arena.push_expr(ExprNode { kind, span }).ok()
@@ -806,12 +903,20 @@ fn lower_array_expr(
     source: &SourceFile,
     arr: &hcl_edit::expr::Array,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
     let mut ids: SmallVec<[ExprId; 8]> = SmallVec::new();
     for item in arr {
-        ids.push(lower_expr(source, item, base_offset, arena, diagnostics)?);
+        ids.push(lower_expr(
+            source,
+            item,
+            base_offset,
+            depth,
+            arena,
+            diagnostics,
+        )?);
     }
     Some(ExprKind::Array(arena.push_expr_list(&ids).ok()?))
 }
@@ -820,6 +925,7 @@ fn lower_object_expr(
     source: &SourceFile,
     obj: &hcl_edit::expr::Object,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
@@ -828,11 +934,16 @@ fn lower_object_expr(
         let key_span = translate_span(source.id(), k.span(), base_offset);
         let key = match k {
             ObjectKey::Ident(id) => ObjectKeyKind::Ident(arena.intern(id.as_str()).ok()?),
-            ObjectKey::Expression(ke) => {
-                ObjectKeyKind::Expr(lower_expr(source, ke, base_offset, arena, diagnostics)?)
-            }
+            ObjectKey::Expression(ke) => ObjectKeyKind::Expr(lower_expr(
+                source,
+                ke,
+                base_offset,
+                depth,
+                arena,
+                diagnostics,
+            )?),
         };
-        let value = lower_expr(source, v.expr(), base_offset, arena, diagnostics)?;
+        let value = lower_expr(source, v.expr(), base_offset, depth, arena, diagnostics)?;
         entries.push(ObjectEntry {
             key,
             key_span,
@@ -846,10 +957,11 @@ fn lower_traversal_expr(
     source: &SourceFile,
     trav: &hcl_edit::expr::Traversal,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
-    let root = lower_expr(source, &trav.expr, base_offset, arena, diagnostics)?;
+    let root = lower_expr(source, &trav.expr, base_offset, depth, arena, diagnostics)?;
     let mut ops: SmallVec<[TraversalOpNode; 4]> = SmallVec::new();
     for op in &trav.operators {
         let op_span = translate_span(source.id(), op.span(), base_offset);
@@ -861,6 +973,7 @@ fn lower_traversal_expr(
                 source,
                 idx_expr,
                 base_offset,
+                depth,
                 arena,
                 diagnostics,
             )?),
@@ -963,6 +1076,7 @@ fn lower_func_call(
     source: &SourceFile,
     fc: &hcl_edit::expr::FuncCall,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
@@ -1003,7 +1117,14 @@ fn lower_func_call(
     }
     let mut arg_ids: SmallVec<[ExprId; 4]> = SmallVec::new();
     for arg in &fc.args {
-        arg_ids.push(lower_expr(source, arg, base_offset, arena, diagnostics)?);
+        arg_ids.push(lower_expr(
+            source,
+            arg,
+            base_offset,
+            depth,
+            arena,
+            diagnostics,
+        )?);
     }
     let args = arena.push_expr_list(&arg_ids).ok()?;
     Some(ExprKind::FuncCall {
@@ -1042,6 +1163,7 @@ fn lower_template_expr(
     source: &SourceFile,
     template: &hcl_edit::template::Template,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
@@ -1069,7 +1191,8 @@ fn lower_template_expr(
                 parts.push(id);
             }
             TemplateElement::Interpolation(interp) => {
-                let expr_id = lower_expr(source, &interp.expr, base_offset, arena, diagnostics)?;
+                let expr_id =
+                    lower_expr(source, &interp.expr, base_offset, depth, arena, diagnostics)?;
                 parts.push(expr_id);
             }
             TemplateElement::Directive(dir) => {
@@ -1092,6 +1215,7 @@ fn lower_for_expr(
     source: &SourceFile,
     fe: &hcl_edit::expr::ForExpr,
     base_offset: usize,
+    depth: usize,
     arena: &mut AstArena,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ExprKind> {
@@ -1114,19 +1238,35 @@ fn lower_for_expr(
         source,
         &fe.intro.collection_expr,
         base_offset,
+        depth,
         arena,
         diagnostics,
     )?;
     let key_expr = match &fe.key_expr {
-        Some(ke) => Some(lower_expr(source, ke, base_offset, arena, diagnostics)?),
+        Some(ke) => Some(lower_expr(
+            source,
+            ke,
+            base_offset,
+            depth,
+            arena,
+            diagnostics,
+        )?),
         None => None,
     };
-    let value_expr = lower_expr(source, &fe.value_expr, base_offset, arena, diagnostics)?;
+    let value_expr = lower_expr(
+        source,
+        &fe.value_expr,
+        base_offset,
+        depth,
+        arena,
+        diagnostics,
+    )?;
     let cond = match &fe.cond {
         Some(c) => Some(lower_expr(
             source,
             &c.expr,
             base_offset,
+            depth,
             arena,
             diagnostics,
         )?),

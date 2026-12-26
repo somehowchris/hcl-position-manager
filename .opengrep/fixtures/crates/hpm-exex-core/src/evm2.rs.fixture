@@ -1,0 +1,7 @@
+// Fixture: Phase-7 ExEx crates also keep every evm2 EvmFeatures check enabled (TM-22).
+pub fn configure_exex_replay(version: &mut Version) {
+    // ruleid: hpm-rust-no-global-revm-check-disabling
+    version.features.remove(evm2::EvmFeatures::BASE_FEE_CHECK);
+    // ok: hpm-rust-no-global-revm-check-disabling
+    version.features.remove(evm2::EvmFeatures::LOG_COLLECTION);
+}

@@ -7,7 +7,8 @@
 //!   `approval_digest`, and unexpired `SimulationCertificate`; rejects ANY private key/mnemonic/
 //!   passphrase fields; returns strictly **unsigned EIP-1559 transaction payloads**!).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +16,9 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, AtomicBundle, BlockRef, BorrowAuthority, Bps,
     Chain, DiagCode, DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown,
@@ -49,22 +53,26 @@ use hpm_sim::{
     OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, TrackedBalanceQuery, WitnessMissPolicy,
 };
+use serde::Serialize;
 use url::Url;
 
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
-    ApprovalVerificationMetadataDto, ClaimGraphSummaryDto, CompileRequest, CompileResponse,
-    DiagnosticEnvelopeDto, DiffRequest, DiffResponse, DualValuationDto, ExecuteRequest,
-    ExecuteUnsignedResponse, GuardPinReceiptDto, LatestReviewResponse, PlanApiResponse,
-    PlanRequest, PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
+    ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto, DiffRequest,
+    DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse, GuardPinReceiptDto,
+    LatestReviewResponse, ObservedPositionInput, PlanApiResponse, PlanRequest,
+    PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
     SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
 };
-use crate::error::{ApiError, ProblemDetailsDto, find_forbidden_custody_field, map_runtime_error};
+use crate::error::{
+    ApiError, CustodyScanOutcome, ProblemDetailsDto, has_json_content_type, map_runtime_error,
+    scan_json_bytes_for_forbidden_custody_field,
+};
 use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{ApiState, CachedExecution, CachedPlan, LatestReviewRecord};
-use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
+use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
 /// Canonical Multicall3 deployment address across Ethereum Mainnet and Base.
 const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
@@ -132,36 +140,56 @@ pub async fn post_compile(
     }
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state.protocol_modules().build_compile_options(mode);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
-    let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
-        SourceFile::new(FileId(0), path, req.source.as_str())
-            .ok()
-            .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
-    } else {
-        None
-    };
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let worker_state = state.share();
+    let compiled = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let path = req.path.as_deref().unwrap_or("strategy.hcl");
+        let outcome = if req.input_bindings.is_empty() {
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                worker_state.base_compile_options(mode),
+            )
+        } else {
+            let opts = worker_state.compile_options_with_bindings(mode, req.input_bindings);
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                &opts,
+            )
+        };
+        let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered)
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("HCL compilation worker failed: {err}"),
+        instance,
+        trace_id,
+    })?;
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_hcl_compile(elapsed_us);
 
-    Ok(Json(CompileResponse::from_outcome(
-        &outcome,
-        req.source.as_str(),
-        rendered,
-    )))
+    Ok(Json(compiled))
 }
 
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
@@ -211,190 +239,246 @@ pub async fn post_plan(
         });
     }
 
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed During Planning",
-            detail: format!(
-                "strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    };
-
-    let target = if let Some(raw_backend) = req.backend.as_deref() {
-        let Some(parsed) = parse_execution_target_label(raw_backend) else {
-            return Err(ApiError::BadRequest {
-                diag_code: DiagCode::E1003,
-                title: "Unsupported Execution Backend",
-                detail: format!("unrecognized backend `{raw_backend}`"),
-                instance,
-                trace_id,
-            });
-        };
-        Some(parsed)
-    } else {
-        Some(program.workspace.default_backend)
-    };
-
-    let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
-        parse_async_strategy(raw_async, &instance, &trace_id)?
-    } else {
-        program.workspace.async_strategy
-    };
-
-    let sender = if let Some(raw_sender) = req.sender.as_deref() {
-        parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
-    } else {
-        program
-            .workspace
-            .default_owner
-            .unwrap_or(DEFAULT_SIM_SENDER)
-    };
-    let executor = if let Some(raw_exec) = req.executor.as_deref() {
-        parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
-    } else {
-        CANONICAL_MULTICALL3
-    };
-
-    let base_currency = program
-        .workspace
-        .base_currency
-        .unwrap_or_else(|| state.runtime().config().base_currency);
-    let mut planner_cfg = FlowPlannerConfig::new(base_currency);
-    planner_cfg.async_strategy = async_strategy;
-    // Provide non-zero balance reservations for declared positions/chains so offline planning
-    // produces a full Flow DAG preview without spuriously tripping E6005 before RPC hydration.
-    for chain in Chain::ALL {
-        let _ = planner_cfg
-            .observed_balances
-            .insert((chain, sender, AssetId::native(chain)), u128::MAX / 4);
-        let _ = planner_cfg
-            .observed_balances
-            .insert((chain, sender, base_currency), u128::MAX / 4);
-    }
-    for asset_def in program.assets.values() {
-        let _ = planner_cfg.observed_balances.insert(
-            (asset_def.asset_id.chain, sender, asset_def.asset_id),
-            u128::MAX / 4,
-        );
-    }
-
-    let planned = state
-        .runtime()
-        .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::Compiled {
-                program: &program,
-                default_target: target,
-                default_sender: sender,
-                default_executor: executor,
-            },
-            planner_config: Some(planner_cfg),
-            initial_diagnostics: outcome.diagnostics.diagnostics,
-            route_request: None,
-            pool_snapshot: None,
-        })
-        .map_err(|e| {
-            map_runtime_error(
-                e,
-                String::from(instance.as_str()),
-                String::from(trace_id.as_str()),
-            )
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
         })?;
+    let worker_state = state.share();
+    let err_instance = String::from(instance.as_str());
+    let err_trace_id = String::from(trace_id.as_str());
+    let response =
+        tokio::task::spawn_blocking(move || -> Result<Arc<PlanApiResponse>, ApiError> {
+            let _permit = permit;
+            let state = worker_state;
+            let path = req.path.as_deref().unwrap_or("strategy.hcl");
+            let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+                let outcome = compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(state.runtime().registry()),
+                    state.base_compile_options(CompileMode::Check),
+                );
+                (outcome, req.input_bindings)
+            } else {
+                let opts =
+                    state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                let outcome = compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(state.runtime().registry()),
+                    &opts,
+                );
+                (outcome, opts.input_bindings)
+            };
+            if outcome.diagnostics.has_errors() {
+                return Err(ApiError::Unprocessable {
+                    diag_code: outcome
+                        .diagnostics
+                        .diagnostics
+                        .first()
+                        .map_or(DiagCode::E0001, |d| d.code),
+                    title: "HCL Compilation Failed During Planning",
+                    detail: format!(
+                        "strategy failed compilation with {} diagnostic(s)",
+                        outcome.diagnostics.diagnostics.len()
+                    ),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            }
+            let Some(program) = outcome.program else {
+                return Err(ApiError::Unprocessable {
+                    diag_code: DiagCode::E0001,
+                    title: "HCL Compilation Produced No Program",
+                    detail: String::from("compiler returned no CompiledProgram"),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            };
+            let program = Arc::new(program);
 
-    let preview_dv = DualValuationDto::from_domain(&DualValuation {
-        base_currency,
-        mark_outcome: ValuationOutcome::Unpriced,
-        unwind_outcome: ValuationOutcome::Unpriced,
-        onchain_mark_base: None,
-        swap_realizable_base: None,
-        joint_realizable_base: None,
-        inefficiency_gap_base: None,
-        inefficiency_gap_bps: None,
-        friction_breakdown: FrictionBreakdown {
-            slippage_base: String::from("0"),
-            protocol_exit_fees_base: String::from("0"),
-            gas_cost_base: String::from("0"),
-            unexplained_leak_base: String::from("0"),
-        },
-        status: InefficiencyStatus::Incomplete,
-        completeness: ValuationCompleteness::Partial,
-    });
+            let target = if let Some(raw_backend) = req.backend.as_deref() {
+                let Some(parsed) = parse_execution_target_label(raw_backend) else {
+                    return Err(ApiError::BadRequest {
+                        diag_code: DiagCode::E1003,
+                        title: "Unsupported Execution Backend",
+                        detail: format!("unrecognized backend `{raw_backend}`"),
+                        instance,
+                        trace_id,
+                    });
+                };
+                Some(parsed)
+            } else {
+                Some(program.workspace.default_backend)
+            };
 
-    let response = Arc::new(PlanApiResponse::from_domain(
-        &planned.plan.response,
-        program.program_id,
-        preview_dv,
-        Some(req.source.as_str()),
-    ));
+            let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
+                parse_async_strategy(raw_async, &instance, &trace_id)?
+            } else {
+                program.workspace.async_strategy
+            };
 
-    let plan_id_str = String::from(response.plan_id.as_str());
-    let wave_count = response.wave_count;
-    let bundle_count = response.dag.atomic_bundles.len();
-    let boundary_count = response.dag.async_boundaries.len();
+            let sender = if let Some(raw_sender) = req.sender.as_deref() {
+                parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
+            } else {
+                program
+                    .workspace
+                    .default_owner
+                    .unwrap_or(DEFAULT_SIM_SENDER)
+            };
+            let executor = if target == Some(ExecutionTarget::RawCalldata) {
+                sender
+            } else if let Some(raw_exec) = req.executor.as_deref() {
+                parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
+            } else if target == Some(ExecutionTarget::Multicall3)
+                && program
+                    .ir
+                    .graph
+                    .nodes()
+                    .iter()
+                    .any(|node| matches!(node.op, IrOp::Swap { .. }))
+            {
+                sender
+            } else {
+                CANONICAL_MULTICALL3
+            };
 
-    state.cache_plan(
-        session_key.as_str(),
-        plan_id_str.as_str(),
-        CachedPlan {
-            path: String::from(path),
-            source: req.source,
-            input_bindings: req.input_bindings,
-            sender,
-            executor,
-            backend: target.unwrap_or(program.workspace.default_backend),
-            async_strategy,
-            base_currency,
-            response: Arc::clone(&response),
-        },
-    );
+            let base_currency = program
+                .workspace
+                .base_currency
+                .unwrap_or_else(|| state.runtime().config().base_currency);
+            let mut planner_cfg = FlowPlannerConfig::new(base_currency);
+            planner_cfg.async_strategy = async_strategy;
+            // Provide non-zero balance reservations for declared positions/chains so offline planning
+            // produces a full Flow DAG preview without spuriously tripping E6005 before RPC hydration.
+            for chain in Chain::ALL {
+                let _ = planner_cfg
+                    .observed_balances
+                    .insert((chain, sender, AssetId::native(chain)), u128::MAX / 4);
+                let _ = planner_cfg
+                    .observed_balances
+                    .insert((chain, sender, base_currency), u128::MAX / 4);
+            }
+            for asset_def in program.assets.values() {
+                let _ = planner_cfg.observed_balances.insert(
+                    (asset_def.asset_id.chain, sender, asset_def.asset_id),
+                    u128::MAX / 4,
+                );
+            }
 
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    state.metrics().record_plan(elapsed_us);
-    let _ = state.publish_session_event(
-        session_key.as_str(),
-        "plan.created",
-        Some(plan_id_str),
-        None,
-        serde_json::json!({
-            "wave_count": wave_count,
-            "atomic_bundle_count": bundle_count,
-            "async_boundary_count": boundary_count
-        }),
-    );
+            let has_compile_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
+            let planned = state
+                .runtime()
+                .plan_and_route(PlanAndRouteRequest {
+                    input: PlanInput::for_backend(
+                        &program,
+                        target.unwrap_or(program.workspace.default_backend),
+                        sender,
+                        executor,
+                    )
+                    .map_err(|e| {
+                        map_runtime_error(
+                            e,
+                            String::from(instance.as_str()),
+                            String::from(trace_id.as_str()),
+                        )
+                    })?,
+                    planner_config: Some(planner_cfg),
+                    initial_diagnostics: outcome.diagnostics.diagnostics,
+                    route_request: None,
+                    pool_snapshot: None,
+                })
+                .map_err(|e| {
+                    map_runtime_error(
+                        e,
+                        String::from(instance.as_str()),
+                        String::from(trace_id.as_str()),
+                    )
+                })?;
+
+            let preview_dv = DualValuationDto::from_domain(&DualValuation {
+                base_currency,
+                mark_outcome: ValuationOutcome::Unpriced,
+                unwind_outcome: ValuationOutcome::Unpriced,
+                onchain_mark_base: None,
+                swap_realizable_base: None,
+                joint_realizable_base: None,
+                inefficiency_gap_base: None,
+                inefficiency_gap_bps: None,
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("0"),
+                    protocol_exit_fees_base: String::from("0"),
+                    gas_cost_base: String::from("0"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Incomplete,
+                completeness: ValuationCompleteness::Partial,
+            });
+
+            let response = Arc::new(PlanApiResponse::from_domain(
+                &planned.plan.response,
+                program.program_id,
+                preview_dv,
+                Some(req.source.as_str()),
+            ));
+
+            let plan_id_str = String::from(response.plan_id.as_str());
+            let wave_count = response.wave_count;
+            let bundle_count = response.dag.atomic_bundles.len();
+            let boundary_count = response.dag.async_boundaries.len();
+
+            let default_backend = program.workspace.default_backend;
+            state.cache_plan(
+                session_key.as_str(),
+                plan_id_str.as_str(),
+                CachedPlan {
+                    path: String::from(path),
+                    source: req.source,
+                    input_bindings,
+                    sender,
+                    executor,
+                    backend: target.unwrap_or(default_backend),
+                    async_strategy,
+                    base_currency,
+                    program: if has_compile_diagnostics {
+                        None
+                    } else {
+                        Some(program)
+                    },
+                    response: Arc::clone(&response),
+                },
+            );
+
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics().record_plan(elapsed_us);
+            let _ = state.publish_session_event(
+                session_key.as_str(),
+                "plan.created",
+                Some(plan_id_str),
+                None,
+                serde_json::json!({
+                    "wave_count": wave_count,
+                    "atomic_bundle_count": bundle_count,
+                    "async_boundary_count": boundary_count
+                }),
+            );
+
+            Ok(response)
+        })
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: format!("strategy planning worker failed: {err}"),
+            instance: err_instance,
+            trace_id: err_trace_id,
+        })??;
 
     Ok(Json(response))
 }
@@ -440,9 +524,8 @@ pub async fn post_simulate(
 
     // 1. Resolve source/plan inputs first so cached plan parameters (backend, sender, executor,
     //    async_strategy, base_currency) are preserved verbatim when simulating by `plan_id`.
-    let (path_owned, source_owned, effective_bindings, cached_plan) = if let Some(src) =
-        req.source.as_deref()
-    {
+    //    Borrow `path`, `source`, and `input_bindings` directly without copying cached strings.
+    let cached_plan = if let Some(src) = req.source.as_deref() {
         if src.trim().is_empty() {
             return Err(ApiError::BadRequest {
                 diag_code: DiagCode::E0001,
@@ -452,12 +535,7 @@ pub async fn post_simulate(
                 trace_id,
             });
         }
-        (
-            String::from(req.path.as_deref().unwrap_or("strategy.hcl")),
-            String::from(src),
-            req.input_bindings,
-            None,
-        )
+        None
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
             return Err(ApiError::NotFound {
@@ -477,15 +555,24 @@ pub async fn post_simulate(
                 trace_id,
             });
         }
-        let mut restored_bindings = BTreeMap::new();
-        for (k, v) in &cached.input_bindings {
-            let _ = restored_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
-        }
+        Some(cached)
+    } else {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Missing Simulation Input",
+            detail: String::from("provide either `source` (HCL) or `plan_id` from POST /v1/plan"),
+            instance,
+            trace_id,
+        });
+    };
+
+    let (path_ref, source_ref, cached_bindings) = if let Some(src) = req.source.as_deref() {
+        (req.path.as_deref().unwrap_or("strategy.hcl"), src, None)
+    } else if let Some(cached) = cached_plan.as_deref() {
         (
-            String::from(cached.path.as_str()),
-            String::from(cached.source.as_str()),
-            restored_bindings,
-            Some(cached),
+            cached.path.as_str(),
+            cached.source.as_str(),
+            Some(&cached.input_bindings),
         )
     } else {
         return Err(ApiError::BadRequest {
@@ -497,44 +584,70 @@ pub async fn post_simulate(
         });
     };
 
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in effective_bindings {
-        let _ = opts.input_bindings.insert(k, v);
-    }
-    let outcome = compile_str(
-        path_owned.as_str(),
-        source_owned.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed Before Simulation",
-            detail: format!(
-                "strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
+    let (program, initial_diagnostics): (Arc<CompiledProgram>, Vec<hpm_domain::Diagnostic>) = if req
+        .source
+        .is_none()
+        && let Some(cached) = cached_plan.as_deref()
+        && let Some(cached_program) = cached.program.as_ref()
+    {
+        (Arc::clone(cached_program), Vec::new())
+    } else {
+        let outcome = if !req.input_bindings.is_empty() {
+            let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                &opts,
+            )
+        } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
+            let mut restored = BTreeMap::new();
+            for (k, v) in bindings_ref {
+                let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
+            }
+            let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                &opts,
+            )
+        } else {
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                state.base_compile_options(CompileMode::Check),
+            )
+        };
+        if outcome.diagnostics.has_errors() {
+            return Err(ApiError::Unprocessable {
+                diag_code: outcome
+                    .diagnostics
+                    .diagnostics
+                    .first()
+                    .map_or(DiagCode::E0001, |d| d.code),
+                title: "HCL Compilation Failed Before Simulation",
+                detail: format!(
+                    "strategy failed compilation with {} diagnostic(s)",
+                    outcome.diagnostics.diagnostics.len()
+                ),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        }
+        let Some(compiled_program) = outcome.program else {
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E0001,
+                title: "HCL Compilation Produced No Program",
+                detail: String::from("compiler returned no CompiledProgram"),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        };
+        (Arc::new(compiled_program), outcome.diagnostics.diagnostics)
     };
 
     // 2. Honor explicit backend override, cached plan backend, or workspace `default_backend`
@@ -569,20 +682,18 @@ pub async fn post_simulate(
     } else {
         program.workspace.default_backend
     };
-    let effective_target = match requested_target {
-        ExecutionTarget::Multicall3 => ExecutionTarget::Multicall3,
-        other => {
-            return Err(ApiError::BadRequest {
-                diag_code: DiagCode::E1003,
-                title: "Unsupported Concrete Lowering Backend",
-                detail: format!(
-                    "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
-                ),
-                instance,
-                trace_id,
-            });
-        }
-    };
+    let effective_target = requested_target;
+    let raw = effective_target == ExecutionTarget::RawCalldata;
+    let vm = matches!(
+        effective_target,
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
+    );
+    let has_swaps = program
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .any(|node| matches!(node.op, IrOp::Swap { .. }));
 
     let target_chain = if let Some(raw_chain) = req.chain.as_deref() {
         let Some(parsed) = parse_chain_param(raw_chain) else {
@@ -600,21 +711,18 @@ pub async fn post_simulate(
             .contract_calls
             .first()
             .map(|c| c.chain)
+            .or_else(|| {
+                program
+                    .ir
+                    .graph
+                    .nodes()
+                    .iter()
+                    .find(|node| matches!(node.op, IrOp::Swap { .. }))
+                    .map(|node| node.chain)
+            })
             .or_else(|| program.positions.first().map(|p| p.chain))
             .unwrap_or(Chain::EthereumMainnet)
     };
-    if !matches!(target_chain, Chain::EthereumMainnet | Chain::Base) {
-        return Err(ApiError::BadRequest {
-            diag_code: DiagCode::E1003,
-            title: "Unsupported Local REVM Chain Rules",
-            detail: format!(
-                "local REVM 43 chain rules currently support `mainnet` and `base`, got `{}`",
-                target_chain.slug()
-            ),
-            instance,
-            trace_id,
-        });
-    }
     let sim_chain = target_chain;
 
     // Resolve and validate governing risk mandate (runtime config intersected with compiled HCL
@@ -656,9 +764,67 @@ pub async fn post_simulate(
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let executor = cached_plan
-        .as_ref()
-        .map_or(CANONICAL_MULTICALL3, |cached| cached.executor);
+    let explicit_executor = req
+        .executor
+        .as_deref()
+        .map(|addr| parse_evm_address(addr, "executor", &instance, &trace_id))
+        .transpose()?;
+    if let Some(executor) = explicit_executor
+        && cached_plan
+            .as_ref()
+            .is_some_and(|cached| cached.executor != executor)
+    {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Conflicting Simulation Executor",
+            detail: String::from("executor conflicts with the cached plan"),
+            instance,
+            trace_id,
+        });
+    }
+    let executor = if raw {
+        sender
+    } else {
+        explicit_executor
+            .or_else(|| cached_plan.as_ref().map(|cached| cached.executor))
+            .unwrap_or(if has_swaps && !vm {
+                sender
+            } else {
+                CANONICAL_MULTICALL3
+            })
+    };
+    if vm && (executor == CANONICAL_MULTICALL3 || req.guard_address.is_none()) {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Missing VM Deployment",
+            detail: String::from("VM simulation requires a deployed executor and guard_address"),
+            instance,
+            trace_id,
+        });
+    }
+    let needs_guard = !(raw || has_swaps && !vm && executor == sender);
+    let makina: Option<hpm_lowering::MakinaContext> = req
+        .makina_context
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Invalid Makina Context",
+            detail: err.to_string(),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let target_address = match makina.as_ref().map(|context| &context.metadata) {
+        Some(hpm_lowering::MakinaInstructionMetadata::MakinaX { module_address, .. }) => {
+            *module_address
+        }
+        _ => executor,
+    };
+    let delta_math = req
+        .delta_math
+        .as_deref()
+        .map(|address| parse_evm_address(address, "delta_math", &instance, &trace_id))
+        .transpose()?;
     let async_strategy = cached_plan
         .as_ref()
         .map_or(program.workspace.async_strategy, |cached| {
@@ -682,7 +848,7 @@ pub async fn post_simulate(
         .or_else(|| crate::handlers::portfolio::canonical_token_decimals(sim_chain, base_currency))
         .unwrap_or(18);
 
-    if program.contract_calls.is_empty() {
+    if program.contract_calls.is_empty() && !has_swaps {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
             title: "Strategy Contains Zero Lowerable Calls",
@@ -716,14 +882,17 @@ pub async fn post_simulate(
     let mut planned = state
         .runtime()
         .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::Compiled {
-                program: &program,
-                default_target: Some(effective_target),
-                default_sender: sender,
-                default_executor: executor,
-            },
+            input: PlanInput::for_backend(&program, effective_target, sender, executor).map_err(
+                |e| {
+                    map_runtime_error(
+                        e,
+                        String::from(instance.as_str()),
+                        String::from(trace_id.as_str()),
+                    )
+                },
+            )?,
             planner_config: Some(planner_cfg),
-            initial_diagnostics: outcome.diagnostics.diagnostics,
+            initial_diagnostics,
             route_request: None,
             pool_snapshot: None,
         })
@@ -761,8 +930,15 @@ pub async fn post_simulate(
         &trace_id,
     )?;
     let lowering_calls = translated.calls;
-    let target_selectors = translated.target_selectors;
+    let mut target_selectors = translated.target_selectors;
+    if needs_guard && executor != CANONICAL_MULTICALL3 {
+        target_selectors.entry(executor).or_default();
+        target_selectors.entry(target_address).or_default();
+    }
     let total_native_value = translated.total_native_value;
+    let routed = hpm_runtime::compiled_bundle_swaps(&program, selected_bundle)
+        .next()
+        .is_some();
     let plan_id = planned.plan.response.plan_id;
 
     let explicit_guard_addr = if let Some(raw_guard) = req.guard_address.as_deref() {
@@ -807,6 +983,8 @@ pub async fn post_simulate(
         nonce_override: req.nonce,
         guard_address,
         explicit_guard: explicit_guard_addr.is_some(),
+        needs_guard,
+        use_multicall: executor == CANONICAL_MULTICALL3,
         guard_bytes,
         guard_hash,
         multicall3_bytes: &bytecodes.multicall3,
@@ -817,15 +995,18 @@ pub async fn post_simulate(
         trace_id: &trace_id,
     };
 
-    let sim_env = if let Some(ref parsed_url) = custom_rpc_url {
-        let erpc_client = build_sim_erpc_for_url(parsed_url, sim_chain, &instance, &trace_id)?;
+    let custom_erpc = custom_rpc_url
+        .as_ref()
+        .map(|url| build_sim_erpc_for_url(url, sim_chain, &instance, &trace_id).map(Arc::new))
+        .transpose()?;
+    let sim_env = if let (Some(erpc), Some(parsed_url)) = (&custom_erpc, &custom_rpc_url) {
         prepare_live_or_offline_sim_env(
-            &erpc_client,
+            erpc,
             LiveForkBuilder::CustomLoopbackUrl(parsed_url),
             &env_params,
         )
         .await?
-    } else if let Some(erpc_arc) = server_erpc {
+    } else if let Some(erpc_arc) = &server_erpc {
         prepare_live_or_offline_sim_env(
             erpc_arc.as_ref(),
             LiveForkBuilder::ServerRuntime(state.runtime()),
@@ -851,19 +1032,27 @@ pub async fn post_simulate(
         ..PostConditionBundle::default()
     };
 
+    let routing_rpc = custom_erpc.as_ref().or(server_erpc.as_ref());
+    let gas_quote = if !routed && simulation_mode == "live_fork" {
+        if let Some(rpc) = routing_rpc {
+            Some(rpc.fetch_pinned_gas_quote(&header).await.map_err(|e| {
+                map_runtime_error(
+                    e.into(),
+                    String::from(instance.as_str()),
+                    String::from(trace_id.as_str()),
+                )
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let max_priority = gas_quote.map_or(0, |quote| quote.priority_fee_wei);
     let max_fee = header
         .base_fee_per_gas
         .saturating_mul(2)
-        .max(if sim_chain == Chain::Base {
-            50_000_000
-        } else {
-            2_000_000_000
-        });
-    let max_priority = if sim_chain == Chain::Base {
-        10_000_000u128.min(max_fee)
-    } else {
-        1_000_000_000u128.min(max_fee)
-    };
+        .saturating_add(max_priority);
 
     // B1: Insert ONLY the base-currency identity price (`1:1`), exact mathematical 1:1 ETH/WETH
     // identity when `base_currency` is canonical WETH on `sim_chain`, plus verified onchain
@@ -884,7 +1073,11 @@ pub async fn post_simulate(
     let mut tracked_balances = Vec::new();
     for &addr in sim_env.verified_codehashes.keys() {
         let _ = allowed_recipients.insert(addr);
-        if addr != CANONICAL_MULTICALL3 && addr != guard_address {
+        if addr != CANONICAL_MULTICALL3
+            && addr != guard_address
+            && addr != executor
+            && addr != target_address
+        {
             tracked_balances.push(TrackedBalanceQuery {
                 account: sender,
                 token: addr,
@@ -896,7 +1089,11 @@ pub async fn post_simulate(
         }
     }
 
-    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
+    let gas_limit = if routed {
+        2_000_000
+    } else {
+        estimate_bundle_gas_limit(&lowering_calls)
+    };
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
@@ -906,7 +1103,7 @@ pub async fn post_simulate(
         target: effective_target,
         sender,
         executor,
-        target_address: executor,
+        target_address,
         native_value: total_native_value,
         nonce: sim_env.nonce,
         max_fee_per_gas: max_fee,
@@ -918,72 +1115,144 @@ pub async fn post_simulate(
         sealed_code_pins: sim_env.sealed_code_pins,
         mandate_hash: mandate.canonical_hash(),
         expires_at_unix_secs: expires_at,
-        atomicity: AtomicityRequirement::AtomicSingleTx,
+        atomicity: if raw {
+            AtomicityRequirement::SequentialAllowed
+        } else {
+            AtomicityRequirement::AtomicSingleTx
+        },
         calls: lowering_calls,
-        post_condition_guard: Some(build_post_condition_guard_spec(
-            guard_address,
-            &guard_bundle,
-        )),
-        makina: None,
+        post_condition_guard: (needs_guard && !routed)
+            .then(|| build_post_condition_guard_spec(guard_address, &guard_bundle)),
+        makina,
     };
 
     let lowering_policy = LoweringPolicy {
         erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+        post_condition_guard_policy: if raw {
+            hpm_lowering::PostConditionGuardPolicy::AllowUnguardedSequential
+        } else {
+            hpm_lowering::PostConditionGuardPolicy::MandatoryForStateChanges
+        },
         ..LoweringPolicy::default()
     };
 
-    let sim_out = state
-        .runtime()
-        .lower_and_simulate(LowerAndSimulateRequest {
-            lowering_request: &lowering_req,
-            lowering_policy: Some(&lowering_policy),
-            backend: sim_env.backend,
-            sim_context: SimulationContextInput {
-                plan_id,
-                header,
-                block_mode: SimulationBlockMode::HistoricalReplay,
-                beneficiary: DEFAULT_SIM_COINBASE,
-                prevrandao: header.prevrandao.unwrap_or(b256!(
-                    "0x5e1a9d74b2c8f6039a5e1d74c2b8f3067d4a9e15b2c8603f5e9d4a1b2c7086f3"
-                )),
-                base_l1_fee_config: sim_env.base_l1_fee_config,
-                mandate,
-                base_currency: Some(base_currency),
-                postcondition_enforcement: Some(
-                    PostConditionEnforcement::MandatoryForStateChanging,
-                ),
-                registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
-                contract_checks: Vec::new(),
-                tracked_balances,
-                tracked_allowances: Vec::new(),
-                allowed_spenders: BTreeSet::new(),
-                allowed_recipients,
-                managed_accounts: BTreeSet::new(),
-                void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(
-                    sim_chain,
-                ),
-                expected_safe_module: None,
-                asset_prices,
-                realizable_unwind_override_base: None,
-                health_readings: Vec::new(),
-                health_probes: Vec::new(),
-                expected_outputs: Vec::new(),
-                max_call_frames: None,
-            },
-            // Authoritative REVM `DualValuation` from real execution (NEVER overwrite with
-            // synthetic `1e18` mark or hardcoded spread — matches `hpm-cli` `lowering_bridge.rs`!).
-            accounting: None,
-            plan_output: Some(&mut planned.plan),
-            expected_approval_digest: None,
-            now_unix_secs: now_secs,
+    let sim_context = SimulationContextInput {
+        plan_id,
+        header,
+        block_mode: SimulationBlockMode::HistoricalReplay,
+        beneficiary: DEFAULT_SIM_COINBASE,
+        prevrandao: header.prevrandao.unwrap_or(b256!(
+            "0x5e1a9d74b2c8f6039a5e1d74c2b8f3067d4a9e15b2c8603f5e9d4a1b2c7086f3"
+        )),
+        base_l1_fee_config: sim_env.base_l1_fee_config,
+        mandate,
+        base_currency: Some(base_currency),
+        postcondition_enforcement: Some(if needs_guard {
+            PostConditionEnforcement::MandatoryForStateChanging
+        } else {
+            PostConditionEnforcement::AllowUnguardedDryRun
+        }),
+        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+        contract_checks: Vec::new(),
+        tracked_balances,
+        tracked_allowances: Vec::new(),
+        allowed_spenders: BTreeSet::new(),
+        allowed_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(sim_chain),
+        expected_safe_module: None,
+        asset_prices,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: None,
+    };
+
+    let runtime_error = |error| {
+        map_runtime_error(
+            error,
+            String::from(instance.as_str()),
+            String::from(trace_id.as_str()),
+        )
+    };
+    let (program, planned, sim_out) = if routed {
+        let rpc = routing_rpc
+            .filter(|_| simulation_mode == "live_fork")
+            .map(Arc::clone)
+            .ok_or_else(|| ApiError::Unprocessable {
+                diag_code: DiagCode::E7002,
+                title: "Routed Simulation Requires Live State",
+                detail: String::from("routed swaps require a live pinned REVM witness"),
+                instance: String::from(instance.as_str()),
+                trace_id: String::from(trace_id.as_str()),
+                diagnostics: Vec::new(),
+            })?;
+        let worker_state = state.share();
+        tokio::task::spawn_blocking(move || {
+            let io = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    hpm_runtime::RuntimeError::InvalidRequest(std::borrow::Cow::Owned(format!(
+                        "cannot start pinned route worker: {err}"
+                    )))
+                })?;
+            let bundle = planned
+                .plan
+                .response
+                .dag
+                .atomic_bundles
+                .iter()
+                .find(|bundle| bundle.bundle_id == bundle_id);
+            let validated = io.block_on(worker_state.runtime().validate_live_routes(
+                hpm_runtime::LiveRouteRequest {
+                    program: &program,
+                    bundle,
+                    route: None,
+                    snapshot: None,
+                    rpc: &rpc,
+                    backend: sim_env.backend,
+                    lowering: &lowering_req,
+                    holder: sender,
+                    vm: Some(hpm_lowering::SwapVmConfig {
+                        guard: guard_address,
+                        delta_math,
+                    }),
+                    simulation: &sim_context,
+                    limit: hpm_routing::FinalistLimit::DEFAULT,
+                },
+            ))?;
+            let output = validated.into_winner(&mut planned.plan, now_secs)?;
+            Ok::<_, Box<hpm_runtime::RuntimeError>>((program, planned, output))
         })
-        .map_err(|e| {
-            map_runtime_error(
-                e,
-                String::from(instance.as_str()),
-                String::from(trace_id.as_str()),
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E7002,
+            detail: format!("pinned route worker failed: {err}"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?
+        .map_err(|error| runtime_error(*error))?
+    } else {
+        let output = state
+            .runtime()
+            .lower_and_simulate_with_gas_quote(
+                LowerAndSimulateRequest {
+                    lowering_request: &lowering_req,
+                    lowering_policy: Some(&lowering_policy),
+                    backend: sim_env.backend,
+                    sim_context,
+                    accounting: None,
+                    plan_output: Some(&mut planned.plan),
+                    expected_approval_digest: None,
+                    now_unix_secs: now_secs,
+                },
+                gas_quote,
             )
-        })?;
+            .map_err(runtime_error)?;
+        (program, planned, output)
+    };
 
     let execution_id_hex = format!("{:#x}", sim_out.sealed.execution_id.0);
     let approval_digest_hex = format!("{:#x}", sim_out.simulation.report.approval_digest);
@@ -1169,7 +1438,7 @@ pub async fn post_simulate(
         &planned.plan.response,
         program.program_id,
         plan_preview_dv,
-        Some(source_owned.as_str()),
+        Some(source_ref),
     ));
 
     let sim_response = Arc::new(SimulateResponse {
@@ -1297,13 +1566,13 @@ pub async fn get_latest_review(
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "compiles desired HCL positions, resolves observed state, runs hpm_flow::reconcile_positions, and formats Terraform-style deltas"
+    reason = "compiles desired HCL positions, resolves pre-indexed or explicit observed state, runs hpm_flow::reconcile_positions, and serializes Terraform-style deltas"
 )]
 pub async fn post_diff(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     Json(req): Json<DiffRequest>,
-) -> Result<Json<DiffResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = String::from("/v1/diff");
 
@@ -1317,142 +1586,272 @@ pub async fn post_diff(
         });
     }
 
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed During Diff",
-            detail: format!(
-                "target strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    };
-
-    // Build observed lookup map from explicit input OR server's active PortfolioSnapshot.
-    let mut observed_specs: Vec<ObservedPositionState> = Vec::new();
-    let mut observed_meta: BTreeMap<String, (String, String, String, U256)> = BTreeMap::new();
-
-    if let Some(explicit) = &req.observed_positions {
-        for item in explicit {
-            let Ok(pos_id) = PositionId::new(item.position_id.as_str()) else {
-                continue;
-            };
-            let amount =
-                U256::from_str_radix(item.receipt_amount_raw.trim(), 10).unwrap_or(U256::ZERO);
-            let _ = observed_meta.insert(
-                String::from(item.position_id.as_str()),
-                (
-                    String::from(item.chain.as_str()),
-                    String::from(item.protocol.as_str()),
-                    String::from(item.receipt_asset.as_str()),
-                    amount,
-                ),
-            );
-            observed_specs.push(ObservedPositionState {
-                position_id: pos_id,
-                observed_amount: Known::Known(amount),
-                params_hash: B256::ZERO,
-            });
-        }
-    } else {
-        let portfolio = state.portfolio();
-        for pos in &portfolio.positions {
-            let Ok(pos_id) = PositionId::new(pos.position_id.as_str()) else {
-                continue;
-            };
-            let amount =
-                U256::from_str_radix(pos.receipt_quantity_raw.trim(), 10).unwrap_or(U256::ZERO);
-            let _ = observed_meta.insert(
-                String::from(pos.position_id.as_str()),
-                (
-                    String::from(pos.chain.as_str()),
-                    String::from(pos.protocol.as_str()),
-                    String::from(pos.receipt_asset.as_str()),
-                    amount,
-                ),
-            );
-            observed_specs.push(ObservedPositionState {
-                position_id: pos_id,
-                observed_amount: Known::Known(amount),
-                params_hash: B256::ZERO,
-            });
-        }
-    }
-
-    let desired_targets = derive_desired_position_targets(&program);
-    let mut desired_specs: Vec<DesiredPositionSpec> = Vec::with_capacity(program.positions.len());
-    let mut desired_ids: BTreeSet<String> = BTreeSet::new();
-    let mut desired_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
-
-    for pos in &program.positions {
-        let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
-        let proto_label = pos
-            .protocol_slug
-            .as_deref()
-            .map_or_else(|| format!("{proto}"), String::from);
-        let Ok(pid) = PositionId::new(pos.id.as_str()) else {
-            continue;
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let worker_state = state.share();
+    let err_instance = String::from(instance.as_str());
+    let err_trace_id = String::from(trace_id.as_str());
+    let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let _permit = permit;
+        let path = req.path.as_deref().unwrap_or("strategy.hcl");
+        let outcome = if req.input_bindings.is_empty() {
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                worker_state.base_compile_options(CompileMode::Check),
+            )
+        } else {
+            let opts =
+                worker_state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                &opts,
+            )
         };
-        let target_amount = desired_targets
-            .get(pos.id.as_str())
-            .copied()
-            .unwrap_or(U256::ZERO);
-        let _ = desired_ids.insert(String::from(pos.id.as_str()));
-        let _ = desired_meta.insert(
-            String::from(pos.id.as_str()),
-            (proto_label, format!("{}", pos.receipt_asset)),
-        );
-        desired_specs.push(DesiredPositionSpec {
-            position_id: pid,
-            chain: pos.chain,
-            protocol: proto,
-            asset: pos.receipt_asset,
-            target_amount,
-            hysteresis_amount: U256::ZERO,
-            params_hash: B256::ZERO,
-        });
-    }
+        if outcome.diagnostics.has_errors() {
+            return Err(ApiError::Unprocessable {
+                diag_code: outcome
+                    .diagnostics
+                    .diagnostics
+                    .first()
+                    .map_or(DiagCode::E0001, |d| d.code),
+                title: "HCL Compilation Failed During Diff",
+                detail: format!(
+                    "target strategy failed compilation with {} diagnostic(s)",
+                    outcome.diagnostics.diagnostics.len()
+                ),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        }
+        let Some(program) = outcome.program else {
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E0001,
+                title: "HCL Compilation Produced No Program",
+                detail: String::from("compiler returned no CompiledProgram"),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        };
 
-    let report = reconcile_positions(&desired_specs, &observed_specs, 0);
-    let mut entries = Vec::with_capacity(report.diffs.len().saturating_add(observed_meta.len()));
-    let mut to_create = 0usize;
-    let mut to_update = 0usize;
-    let mut to_destroy = 0usize;
-    let mut unchanged = 0usize;
+        let desired_targets = derive_desired_position_targets(&program);
+        let mut desired_specs: Vec<DesiredPositionSpec> =
+            Vec::with_capacity(program.positions.len());
+        let mut desired_ids: HashSet<&str> = HashSet::with_capacity(program.positions.len());
+        let mut desired_meta: BTreeMap<&str, (String, String)> = BTreeMap::new();
 
-    for diff in &report.diffs {
+        for pos in &program.positions {
+            let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
+            let proto_label = pos
+                .protocol_slug
+                .as_deref()
+                .map_or_else(|| format!("{proto}"), String::from);
+            let Ok(pid) = PositionId::new(pos.id.as_str()) else {
+                continue;
+            };
+            let target_amount = desired_targets
+                .get(pos.id.as_str())
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let _ = desired_ids.insert(pos.id.as_str());
+            let _ = desired_meta.insert(
+                pos.id.as_str(),
+                (proto_label, format!("{}", pos.receipt_asset)),
+            );
+            desired_specs.push(DesiredPositionSpec {
+                position_id: pid,
+                chain: pos.chain,
+                protocol: proto,
+                asset: pos.receipt_asset,
+                target_amount,
+                hysteresis_amount: U256::ZERO,
+                params_hash: B256::ZERO,
+            });
+        }
+
+        let program_id = format!("{:#x}", program.program_id.0);
+        let diagnostics =
+            DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(req.source.as_str()));
+
+        if let Some(explicit) = req.observed_positions.as_deref() {
+            let mut explicit_dedup: BTreeMap<&str, (&ObservedPositionInput, U256)> =
+                BTreeMap::new();
+            for item in explicit {
+                if PositionId::new(item.position_id.as_str()).is_err() {
+                    continue;
+                }
+                let amount =
+                    U256::from_str_radix(item.receipt_amount_raw.trim(), 10).unwrap_or(U256::ZERO);
+                let _ = explicit_dedup.insert(item.position_id.as_str(), (item, amount));
+            }
+            let mut matched_observed = Vec::with_capacity(desired_specs.len());
+            for spec in &desired_specs {
+                if let Some(&(_, amount)) = explicit_dedup.get(spec.position_id.as_str())
+                    && let Ok(pos_id) = PositionId::new(spec.position_id.as_str())
+                {
+                    matched_observed.push(ObservedPositionState {
+                        position_id: pos_id,
+                        observed_amount: Known::Known(amount),
+                        params_hash: B256::ZERO,
+                    });
+                }
+            }
+            let report = reconcile_positions(&desired_specs, &matched_observed, 0);
+            let mut entries =
+                Vec::with_capacity(report.diffs.len().saturating_add(explicit_dedup.len()));
+            let mut counts = DiffSummaryCounts::default();
+            append_reconciled_diff_entries(&report.diffs, &desired_meta, &mut entries, &mut counts);
+            for (obs_id, (item, obs_val)) in &explicit_dedup {
+                if !desired_ids.contains(obs_id) && !obs_val.is_zero() {
+                    counts.to_destroy = counts.to_destroy.saturating_add(1);
+                    entries.push(PositionDiffEntryDto {
+                        position_id: String::from(*obs_id),
+                        symbol: String::from("-"),
+                        change_kind: String::from("destroy"),
+                        chain: String::from(item.chain.as_str()),
+                        protocol: String::from(item.protocol.as_str()),
+                        receipt_asset: String::from(item.receipt_asset.as_str()),
+                        observed_raw: format!("{obs_val}"),
+                        desired_raw: String::from("0"),
+                        delta_raw_signed: format!("-{obs_val}"),
+                    });
+                }
+            }
+            serde_json::to_vec(&DiffResponse {
+                schema_version: String::from(SCHEMA_VERSION),
+                program_id,
+                to_create: counts.to_create,
+                to_update: counts.to_update,
+                to_destroy: counts.to_destroy,
+                unchanged: counts.unchanged,
+                entries,
+                diagnostics,
+            })
+            .map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing diff response: {err}"),
+                instance,
+                trace_id,
+            })
+        } else {
+            let observed_index = worker_state.observed_position_index();
+            let mut matched_observed = Vec::with_capacity(desired_specs.len());
+            let mut excluded_non_zero_slots = Vec::with_capacity(desired_specs.len());
+            for spec in &desired_specs {
+                if let Some(&idx) = observed_index.by_id.get(spec.position_id.as_str())
+                    && let Some(obs) = observed_index.sorted_entries.get(idx)
+                    && let Ok(pos_id) = PositionId::new(obs.position_id.as_ref())
+                {
+                    if let Some(slot) = obs.non_zero_slot {
+                        excluded_non_zero_slots.push(slot);
+                    }
+                    matched_observed.push(ObservedPositionState {
+                        position_id: pos_id,
+                        observed_amount: Known::Known(obs.amount),
+                        params_hash: B256::ZERO,
+                    });
+                }
+            }
+            let report = reconcile_positions(&desired_specs, &matched_observed, 0);
+            let mut desired_entries = Vec::with_capacity(report.diffs.len());
+            let mut counts = DiffSummaryCounts::default();
+            append_reconciled_diff_entries(
+                &report.diffs,
+                &desired_meta,
+                &mut desired_entries,
+                &mut counts,
+            );
+
+            // Collect contiguous non-zero destroy JSON ranges in O(D log D) instead of scanning
+            // all N observed positions (`<= D + 1` bulk `memcpy` chunks!).
+            excluded_non_zero_slots.sort_unstable();
+            excluded_non_zero_slots.dedup();
+            let total_non_zero = observed_index.non_zero_len();
+            let mut destroyed_ranges: Vec<&[u8]> =
+                Vec::with_capacity(excluded_non_zero_slots.len().saturating_add(1));
+            let mut destroyed_bytes = 0usize;
+            let mut cursor = 0usize;
+            for &skip_slot in &excluded_non_zero_slots {
+                if skip_slot > cursor
+                    && let Some(chunk) = observed_index.destroy_json_range(cursor, skip_slot)
+                {
+                    counts.to_destroy = counts
+                        .to_destroy
+                        .saturating_add(skip_slot.saturating_sub(cursor));
+                    destroyed_bytes = destroyed_bytes.saturating_add(chunk.len());
+                    destroyed_ranges.push(chunk);
+                }
+                cursor = skip_slot.saturating_add(1);
+            }
+            if total_non_zero > cursor
+                && let Some(chunk) = observed_index.destroy_json_range(cursor, total_non_zero)
+            {
+                counts.to_destroy = counts
+                    .to_destroy
+                    .saturating_add(total_non_zero.saturating_sub(cursor));
+                destroyed_bytes = destroyed_bytes.saturating_add(chunk.len());
+                destroyed_ranges.push(chunk);
+            }
+
+            encode_diff_response_json(
+                program_id.as_str(),
+                counts,
+                &desired_entries,
+                &destroyed_ranges,
+                destroyed_bytes,
+                &diagnostics,
+            )
+            .map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing diff response: {err}"),
+                instance,
+                trace_id,
+            })
+        }
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("strategy diff worker failed: {err}"),
+        instance: err_instance,
+        trace_id: err_trace_id,
+    })??;
+
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiffSummaryCounts {
+    to_create: usize,
+    to_update: usize,
+    to_destroy: usize,
+    unchanged: usize,
+}
+
+fn append_reconciled_diff_entries(
+    diffs: &[hpm_flow::PositionDiff],
+    desired_meta: &BTreeMap<&str, (String, String)>,
+    entries: &mut Vec<PositionDiffEntryDto>,
+    counts: &mut DiffSummaryCounts,
+) {
+    for diff in diffs {
         let obs_val = diff.observed_amount.unwrap_or(U256::ZERO);
         let des_val = diff.target_amount;
         let delta_raw_signed = if des_val >= obs_val {
@@ -1462,27 +1861,27 @@ pub async fn post_diff(
         };
         let (symbol, kind) = match diff.change {
             PositionChangeKind::Create => {
-                to_create = to_create.saturating_add(1);
+                counts.to_create = counts.to_create.saturating_add(1);
                 ("+", "create")
             }
             PositionChangeKind::Increase => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "increase")
             }
             PositionChangeKind::Decrease => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "decrease")
             }
             PositionChangeKind::UpdateInPlace => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "update_in_place")
             }
             PositionChangeKind::Destroy => {
-                to_destroy = to_destroy.saturating_add(1);
+                counts.to_destroy = counts.to_destroy.saturating_add(1);
                 ("-", "destroy")
             }
             PositionChangeKind::NoOp => {
-                unchanged = unchanged.saturating_add(1);
+                counts.unchanged = counts.unchanged.saturating_add(1);
                 ("=", "unchanged")
             }
         };
@@ -1502,45 +1901,86 @@ pub async fn post_diff(
             delta_raw_signed,
         });
     }
+}
 
-    // Any observed position no longer present in desired HCL is classified as `-` destroy.
-    for (obs_id, (chain, proto, asset, obs_val)) in &observed_meta {
-        if !desired_ids.contains(obs_id.as_str()) && !obs_val.is_zero() {
-            to_destroy = to_destroy.saturating_add(1);
-            entries.push(PositionDiffEntryDto {
-                position_id: String::from(obs_id.as_str()),
-                symbol: String::from("-"),
-                change_kind: String::from("destroy"),
-                chain: String::from(chain.as_str()),
-                protocol: String::from(proto.as_str()),
-                receipt_asset: String::from(asset.as_str()),
-                observed_raw: format!("{obs_val}"),
-                desired_raw: String::from("0"),
-                delta_raw_signed: format!("-{obs_val}"),
-            });
+fn encode_diff_response_json(
+    program_id: &str,
+    counts: DiffSummaryCounts,
+    desired_entries: &[PositionDiffEntryDto],
+    destroyed_ranges: &[&[u8]],
+    destroyed_bytes: usize,
+    diagnostics: &DiagnosticEnvelopeDto,
+) -> Result<Vec<u8>, std::io::Error> {
+    let cap = 256usize
+        .saturating_add(desired_entries.len().saturating_mul(256))
+        .saturating_add(destroyed_bytes);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(br#"{"schema_version":"#);
+    serde_json::to_writer(&mut out, SCHEMA_VERSION).map_err(std::io::Error::other)?;
+    out.extend_from_slice(br#","program_id":"#);
+    serde_json::to_writer(&mut out, program_id).map_err(std::io::Error::other)?;
+    write!(
+        &mut out,
+        r#","to_create":{},"to_update":{},"to_destroy":{},"unchanged":{},"entries":["#,
+        counts.to_create, counts.to_update, counts.to_destroy, counts.unchanged
+    )?;
+    let mut wrote_any = false;
+    for entry in desired_entries {
+        if wrote_any {
+            out.push(b',');
         }
+        serde_json::to_writer(&mut out, entry).map_err(std::io::Error::other)?;
+        wrote_any = true;
     }
+    for chunk in destroyed_ranges {
+        // Every chunk in `destroy_json_arena` starts with a leading `b','` byte.
+        if wrote_any {
+            out.extend_from_slice(chunk);
+        } else if let Some(without_leading_comma) = chunk.strip_prefix(b",") {
+            out.extend_from_slice(without_leading_comma);
+        }
+        wrote_any = true;
+    }
+    out.extend_from_slice(br#"],"diagnostics":"#);
+    serde_json::to_writer(&mut out, diagnostics).map_err(std::io::Error::other)?;
+    out.push(b'}');
+    Ok(out)
+}
 
-    Ok(Json(DiffResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        program_id: format!("{:#x}", program.program_id.0),
-        to_create,
-        to_update,
-        to_destroy,
-        unchanged,
-        entries,
-        diagnostics: DiagnosticEnvelopeDto::from_domain(
-            &outcome.diagnostics,
-            Some(req.source.as_str()),
-        ),
-    }))
+/// Canonical client-side unsigned-only signing guidance echoed by `POST /v1/execute`.
+const UNSIGNED_SIGNING_INSTRUCTIONS: &str = "Sign each unsigned EIP-1559 transaction offline, with a hardware wallet (WalletConnect / EIP-1193 / EIP-712 QR), or via isolated CLI `hpm execute --approve-digest <approval_digest>`. Never transmit private keys over HTTP.";
+
+/// Zero-copy borrowed serialization mirror of [`crate::dto::ApprovalVerificationMetadataDto`].
+#[derive(Serialize)]
+struct ApprovalVerificationMetadataView<'a> {
+    verified_binding: bool,
+    custody_mode: &'static str,
+    execution_id: &'a str,
+    approval_digest: &'a str,
+    certificate_expires_at_unix_secs: u64,
+    remaining_validity_secs: u64,
+    pinned_block_number: u64,
+    pinned_block_hash: &'a str,
+}
+
+/// Zero-copy borrowed serialization mirror of [`ExecuteUnsignedResponse`] borrowing cached
+/// `UnsignedEip1559TxDto` payloads directly without deep-copying `data_hex` strings.
+#[derive(Serialize)]
+struct ExecuteUnsignedResponseView<'a> {
+    schema_version: &'static str,
+    verification: ApprovalVerificationMetadataView<'a>,
+    unsigned_transactions: &'a [UnsignedEip1559TxDto],
+    signing_instructions: &'static str,
 }
 
 /// Strictly zero-custody unsigned EIP-1559 transaction assembly endpoint (`POST /v1/execute`).
 ///
 /// **INV-CLI-06 HARD ENFORCEMENT:**
-/// - Inspects the raw JSON payload BEFORE deserialization and rejects ANY private key, mnemonic,
-///   seed phrase, keystore, or passphrase field with HTTP `400` (`HPM-E5005`).
+/// - Inspects the raw JSON payload BEFORE deserialization via the zero-allocation streaming
+///   [`scan_json_bytes_for_forbidden_custody_field`] scanner (reusing the middleware's
+///   [`ZeroCustodyVerified`] marker when routed through `build_router`, or scanning directly when
+///   invoked standalone) and rejects ANY private key, mnemonic, seed phrase, keystore, or
+///   passphrase field with HTTP `400` (`HPM-CUSTODY-REJECTED`).
 /// - Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,
 ///   approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).
 /// - Verifies byte-identity against the server-cached lowered bundle and returns strictly
@@ -1549,10 +1989,11 @@ pub async fn post_diff(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-E5005`) if any secret-material key is
-/// present, [`ApiError::BadRequest`] on malformed JSON, [`ApiError::NotFound`] if `execution_id`
-/// is unknown, or [`ApiError::ApprovalRejected`] (`422`, `HPM-E7003`/`HPM-E8010`) on expired or
-/// tampered certificates.
+/// Returns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-CUSTODY-REJECTED`) if any
+/// secret-material key is present, [`ApiError::BadRequest`] on malformed JSON,
+/// [`ApiError::NotFound`] if `execution_id` is unknown, [`ApiError::ApprovalRejected`] (`422`,
+/// `HPM-E7003`/`HPM-E8010`) on expired or tampered certificates, or [`ApiError::Internal`] on
+/// serialization failure.
 #[utoipa::path(
     post,
     path = "/v1/execute",
@@ -1571,10 +2012,12 @@ pub async fn post_diff(
 )]
 pub async fn post_execute(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
-    Json(raw_body): Json<serde_json::Value>,
-) -> Result<Json<ExecuteUnsignedResponse>, ApiError> {
+    custody_verified: Option<Extension<ZeroCustodyVerified>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let session_key = session_ext
         .as_ref()
@@ -1582,20 +2025,57 @@ pub async fn post_execute(
     let instance = String::from("/v1/execute");
 
     // 1. HARD ZERO-CUSTODY GATE (`INV-CLI-06`): defense-in-depth alongside global POST middleware!
+    //    When routed through `build_router`, `zero_custody_post_guard_middleware` has already run
+    //    the streaming `ZeroCustodyScanner` and inserted `ZeroCustodyVerified` ONLY on `Clean`;
+    //    when invoked directly without middleware (e.g. unit tests), scan raw bytes directly and
+    //    fail closed unless the scanner explicitly returns `CustodyScanOutcome::Clean`.
     //    Strictly log ONLY fixed code `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names!
-    if find_forbidden_custody_field(&raw_body).is_some() {
-        state.metrics().record_zero_custody_rejection();
-        tracing::warn!(
-            error_code = "HPM-CUSTODY-REJECTED",
-            route = "/v1/execute",
-            trace_id = %trace_id,
-            "zero_custody_guard_rejected_secret_field"
-        );
-        return Err(ApiError::ZeroCustodyViolation { instance, trace_id });
+    if custody_verified.is_none() {
+        match scan_json_bytes_for_forbidden_custody_field(&body) {
+            Ok(CustodyScanOutcome::Clean) => {}
+            Ok(CustodyScanOutcome::ForbiddenFieldDetected) => {
+                state.metrics().record_zero_custody_rejection();
+                tracing::warn!(
+                    error_code = "HPM-CUSTODY-REJECTED",
+                    route = "/v1/execute",
+                    trace_id = %trace_id,
+                    "zero_custody_guard_rejected_secret_field"
+                );
+                return Err(ApiError::ZeroCustodyViolation { instance, trace_id });
+            }
+            Err(scan_err) => {
+                if !has_json_content_type(&headers) {
+                    return Err(ApiError::UnsupportedMediaType {
+                        detail: String::from(
+                            "expected request with `Content-Type: application/json`",
+                        ),
+                        instance,
+                        trace_id,
+                    });
+                }
+                return Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E1003,
+                    title: "Malformed ExecuteRequest Payload",
+                    detail: format!(
+                        "request body could not be verified by zero-custody JSON scanner: {scan_err}"
+                    ),
+                    instance,
+                    trace_id,
+                });
+            }
+        }
+    }
+
+    if !has_json_content_type(&headers) {
+        return Err(ApiError::UnsupportedMediaType {
+            detail: String::from("expected request with `Content-Type: application/json`"),
+            instance,
+            trace_id,
+        });
     }
 
     let req: ExecuteRequest =
-        serde_json::from_value(raw_body).map_err(|err| ApiError::BadRequest {
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest {
             diag_code: DiagCode::E1003,
             title: "Malformed ExecuteRequest Payload",
             detail: format!("failed parsing ExecuteRequest: {err}"),
@@ -1730,7 +2210,8 @@ pub async fn post_execute(
         }
     }
 
-    if cached.certificate != cert || cached.approval_digest != format!("{approval_digest:#x}") {
+    let approval_digest_hex = format!("{approval_digest:#x}");
+    if cached.certificate != cert || cached.approval_digest != approval_digest_hex {
         state.metrics().record_risk_guard_block();
         return Err(ApiError::ApprovalRejected {
             diag_code: DiagCode::E8010,
@@ -1744,24 +2225,7 @@ pub async fn post_execute(
     }
 
     let remaining_validity_secs = cert.expires_at_unix_secs.saturating_sub(now_secs);
-    let unsigned_transactions: Vec<UnsignedEip1559TxDto> = cached
-        .unsigned_txs
-        .iter()
-        .map(|tx| UnsignedEip1559TxDto {
-            tx_index: tx.tx_index,
-            chain_id: tx.chain_id,
-            chain: String::from(tx.chain.as_str()),
-            from: String::from(tx.from.as_str()),
-            to: String::from(tx.to.as_str()),
-            nonce: tx.nonce,
-            value_wei: String::from(tx.value_wei.as_str()),
-            max_fee_per_gas_wei: String::from(tx.max_fee_per_gas_wei.as_str()),
-            max_priority_fee_per_gas_wei: String::from(tx.max_priority_fee_per_gas_wei.as_str()),
-            gas_limit: tx.gas_limit,
-            data_hex: String::from(tx.data_hex.as_str()),
-            calldata_blake3: String::from(tx.calldata_blake3.as_str()),
-        })
-        .collect();
+    let unsigned_tx_count = cached.unsigned_txs.len();
 
     let _ = state.publish_session_event(
         session_key,
@@ -1769,30 +2233,41 @@ pub async fn post_execute(
         None,
         Some(String::from(exec_key.as_str())),
         serde_json::json!({
-            "execution_id": exec_key,
-            "approval_digest": format!("{approval_digest:#x}"),
-            "unsigned_tx_count": unsigned_transactions.len(),
+            "execution_id": exec_key.as_str(),
+            "approval_digest": approval_digest_hex.as_str(),
+            "unsigned_tx_count": unsigned_tx_count,
             "custody_mode": "unsigned_client_side_only"
         }),
     );
 
-    Ok(Json(ExecuteUnsignedResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        verification: ApprovalVerificationMetadataDto {
+    let pinned_block_hash = format!("{:#x}", cert.block_ref.hash);
+    let view = ExecuteUnsignedResponseView {
+        schema_version: SCHEMA_VERSION,
+        verification: ApprovalVerificationMetadataView {
             verified_binding: true,
-            custody_mode: String::from("unsigned_client_side_only"),
-            execution_id: exec_key,
-            approval_digest: format!("{approval_digest:#x}"),
+            custody_mode: "unsigned_client_side_only",
+            execution_id: exec_key.as_str(),
+            approval_digest: approval_digest_hex.as_str(),
             certificate_expires_at_unix_secs: cert.expires_at_unix_secs,
             remaining_validity_secs,
             pinned_block_number: cert.block_ref.number,
-            pinned_block_hash: format!("{:#x}", cert.block_ref.hash),
+            pinned_block_hash: pinned_block_hash.as_str(),
         },
-        unsigned_transactions,
-        signing_instructions: String::from(
-            "Sign each unsigned EIP-1559 transaction offline, with a hardware wallet (WalletConnect / EIP-1193 / EIP-712 QR), or via isolated CLI `hpm execute --approve-digest <approval_digest>`. Never transmit private keys over HTTP.",
-        ),
-    }))
+        unsigned_transactions: cached.unsigned_txs.as_slice(),
+        signing_instructions: UNSIGNED_SIGNING_INSTRUCTIONS,
+    };
+    let encoded = serde_json::to_vec(&view).map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("failed serializing unsigned execution response: {err}"),
+        instance,
+        trace_id,
+    })?;
+    let mut resp = (StatusCode::OK, encoded).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
 }
 
 fn reconstruct_domain_certificate(
@@ -2002,7 +2477,7 @@ fn map_compiled_call_arg(
             mutability: ArgMutability::Pinned,
         }),
         CompiledCallArgValue::Bytes(raw) => Ok(CallArg::DynamicBytes {
-            data: bytes::Bytes::copy_from_slice(raw),
+            data: Bytes::copy_from_slice(raw),
             role: CallArgRole::RawBytesPayload,
             mutability: ArgMutability::Pinned,
         }),
@@ -2086,6 +2561,10 @@ fn select_single_wave0_bundle<'a>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "translates and validates every member of the flow bundle"
+)]
 fn translate_bundle_compiled_calls(
     program: &CompiledProgram,
     selected_bundle: &AtomicBundle,
@@ -2097,9 +2576,25 @@ fn translate_bundle_compiled_calls(
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_value = U256::ZERO;
 
+    let routed = hpm_runtime::compiled_bundle_swaps(program, selected_bundle).count();
     for &g_idx in &selected_bundle.node_indices {
         let Some(cc) = program.contract_call_for_node(NodeId(g_idx.0)) else {
-            continue;
+            if program
+                .ir
+                .graph
+                .get_node(NodeId(g_idx.0))
+                .is_some_and(|node| matches!(node.op, IrOp::Swap { .. }))
+            {
+                continue;
+            }
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E1003,
+                title: "Unsupported Bundle Member",
+                detail: format!("bundle member {} has no concrete lowering", g_idx.0),
+                instance: String::from(instance),
+                trace_id: String::from(trace_id),
+                diagnostics: Vec::new(),
+            });
         };
         if cc.chain != chain {
             return Err(ApiError::Unprocessable {
@@ -2173,7 +2668,7 @@ fn translate_bundle_compiled_calls(
         });
     }
 
-    if calls.is_empty() {
+    if calls.is_empty() && routed == 0 {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
             title: "Selected Wave 0 Bundle Contains Zero Lowerable Calls",
@@ -2268,6 +2763,10 @@ fn build_sim_erpc_for_url(
     })
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent executor and guard deployment checks"
+)]
 struct SimEnvParams<'a> {
     chain: Chain,
     sender: Address,
@@ -2277,6 +2776,8 @@ struct SimEnvParams<'a> {
     nonce_override: Option<u64>,
     guard_address: Address,
     explicit_guard: bool,
+    needs_guard: bool,
+    use_multicall: bool,
     guard_bytes: &'a [u8],
     guard_hash: B256,
     multicall3_bytes: &'a [u8],
@@ -2406,7 +2907,10 @@ async fn prepare_live_or_offline_sim_env(
     )
     .await;
 
-    if guard_matches_onchain && !mc3_code.is_empty() && all_targets_have_live_code {
+    if (!params.needs_guard || guard_matches_onchain)
+        && (!params.use_multicall || !mc3_code.is_empty())
+        && all_targets_have_live_code
+    {
         assemble_live_fork_env(
             erpc,
             fork_builder,
@@ -2513,9 +3017,9 @@ fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String
                 .iter()
                 .find_map(|vid| const_u256.get(vid).copied());
             match &ir_node.op {
-                IrOp::Deposit { protocol, target }
-                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
-                {
+                IrOp::Deposit {
+                    protocol, target, ..
+                } if matches_addr(*target) || pos.protocol == Some(*protocol) => {
                     if let Some(amt) = ir_amount {
                         net_target = net_target.saturating_add(amt);
                     }
@@ -2642,18 +3146,21 @@ async fn assemble_live_fork_env(
     fetched_targets: &BTreeMap<Address, Vec<u8>>,
     canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
 ) -> Result<PreparedSimEnv, ApiError> {
-    let mc3_hash = keccak256(mc3_code);
     let mut verified_codehashes = BTreeMap::new();
-    let _ = verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_hash);
-    let _ = verified_codehashes.insert(params.guard_address, params.guard_hash);
-
     let mut sealed_code_pins = Vec::with_capacity(params.target_selectors.len().saturating_add(1));
-    sealed_code_pins.push(SealedCodePin {
-        address: CANONICAL_MULTICALL3,
-        expected_runtime_codehash: mc3_hash,
-        invoked_selectors: Vec::new(),
-        proxy: SealedProxyExpectation::None,
-    });
+    if params.use_multicall {
+        let mc3_hash = keccak256(mc3_code);
+        let _ = verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_hash);
+        sealed_code_pins.push(SealedCodePin {
+            address: CANONICAL_MULTICALL3,
+            expected_runtime_codehash: mc3_hash,
+            invoked_selectors: Vec::new(),
+            proxy: SealedProxyExpectation::None,
+        });
+    }
+    if params.needs_guard {
+        let _ = verified_codehashes.insert(params.guard_address, params.guard_hash);
+    }
     let mut guard_code_checks = Vec::with_capacity(params.target_selectors.len());
 
     for (&target_addr, selectors) in params.target_selectors {
@@ -2674,7 +3181,7 @@ async fn assemble_live_fork_env(
         });
     }
 
-    let base_l1_fee_config = if params.chain == Chain::Base {
+    let base_l1_fee_config = if matches!(params.chain, Chain::Base | Chain::Optimism) {
         let has_oracle = erpc
             .get_code_pinned(&live_header, BASE_GAS_PRICE_ORACLE)
             .await
@@ -2721,7 +3228,7 @@ async fn assemble_live_fork_env(
         base_l1_fee_config,
         canonical_prices,
         simulation_mode: "live_fork",
-        guard_verified_onchain: true,
+        guard_verified_onchain: params.needs_guard,
     })
 }
 
@@ -2821,7 +3328,7 @@ fn assemble_live_fallback_offline_env(
 
 fn prepare_offline_witness_env(params: &SimEnvParams<'_>) -> Result<PreparedSimEnv, ApiError> {
     let offline_header = build_local_revm_header(params.chain, params.now_secs);
-    let mc3_hash = keccak256(params.multicall3_bytes);
+    let mc3_hash = cached_local_sim_codehash(params.multicall3_bytes);
     let offline_nonce = params.nonce_override.unwrap_or(0);
 
     let mut witness_contracts: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
@@ -2853,7 +3360,7 @@ fn prepare_offline_witness_env(params: &SimEnvParams<'_>) -> Result<PreparedSimE
                 diagnostics: Vec::new(),
             });
         }
-        let code_hash = keccak256(params.weth9_bytes);
+        let code_hash = cached_local_sim_codehash(params.weth9_bytes);
         let _ = verified_codehashes.insert(target_addr, code_hash);
         sealed_code_pins.push(SealedCodePin {
             address: target_addr,
@@ -2950,29 +3457,62 @@ fn build_offline_witness_db(
     )))
 }
 
+struct CachedLocalSimBytecodes {
+    multicall3: Bytes,
+    weth9: Bytes,
+    multicall3_hash: B256,
+    weth9_hash: B256,
+}
+
+static CACHED_LOCAL_SIM_BYTECODES: std::sync::LazyLock<Result<CachedLocalSimBytecodes, String>> =
+    std::sync::LazyLock::new(|| {
+        let multicall3_vec = hex::decode(PROOF_MULTICALL3_RUNTIME_HEX)
+            .map_err(|err| format!("failed decoding Multicall3 witness bytecode: {err}"))?;
+        let weth9_vec = hex::decode(WETH9_RUNTIME_HEX)
+            .map_err(|err| format!("failed decoding WETH9 witness bytecode: {err}"))?;
+        let multicall3_hash = keccak256(&multicall3_vec);
+        let weth9_hash = keccak256(&weth9_vec);
+        Ok(CachedLocalSimBytecodes {
+            multicall3: Bytes::from(multicall3_vec),
+            weth9: Bytes::from(weth9_vec),
+            multicall3_hash,
+            weth9_hash,
+        })
+    });
+
+fn cached_local_sim_codehash(bytes: &[u8]) -> B256 {
+    if let Ok(cached) = CACHED_LOCAL_SIM_BYTECODES.as_ref() {
+        if std::ptr::eq(bytes, cached.multicall3.as_ref()) {
+            return cached.multicall3_hash;
+        }
+        if std::ptr::eq(bytes, cached.weth9.as_ref()) {
+            return cached.weth9_hash;
+        }
+    }
+    keccak256(bytes)
+}
+
 struct LocalSimBytecodes {
-    multicall3: Vec<u8>,
-    weth9: Vec<u8>,
+    multicall3: Bytes,
+    weth9: Bytes,
 }
 
 fn decode_embedded_local_sim_bytecodes(
     instance: &str,
     trace_id: &str,
 ) -> Result<LocalSimBytecodes, ApiError> {
-    let multicall3 =
-        hex::decode(PROOF_MULTICALL3_RUNTIME_HEX).map_err(|err| ApiError::Internal {
+    let cached = CACHED_LOCAL_SIM_BYTECODES
+        .as_ref()
+        .map_err(|detail| ApiError::Internal {
             diag_code: DiagCode::E7002,
-            detail: format!("failed decoding Multicall3 witness bytecode: {err}"),
+            detail: String::from(detail.as_str()),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })?;
-    let weth9 = hex::decode(WETH9_RUNTIME_HEX).map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E7002,
-        detail: format!("failed decoding WETH9 witness bytecode: {err}"),
-        instance: String::from(instance),
-        trace_id: String::from(trace_id),
-    })?;
-    Ok(LocalSimBytecodes { multicall3, weth9 })
+    Ok(LocalSimBytecodes {
+        multicall3: Bytes::clone(&cached.multicall3),
+        weth9: Bytes::clone(&cached.weth9),
+    })
 }
 
 /// Solc-compiled runtime bytecode for canonical `WETH9` (used ONLY in non-signable offline witness mode).
@@ -3245,5 +3785,301 @@ mod tests {
             canonical_weth_for_chain(Chain::ArbitrumOne),
             canonical_weth_for_chain(Chain::Base)
         );
+    }
+
+    #[test]
+    fn cached_local_sim_bytecodes_match_fresh_decode_keccak_and_custom_slice_fallback()
+    -> Result<(), String> {
+        let first = decode_embedded_local_sim_bytecodes("/v1/simulate", "trace-1")
+            .map_err(|e| format!("first decode failed: {e:?}"))?;
+        let second = decode_embedded_local_sim_bytecodes("/v1/simulate", "trace-2")
+            .map_err(|e| format!("second decode failed: {e:?}"))?;
+
+        let expected_mc3 = hex::decode(PROOF_MULTICALL3_RUNTIME_HEX)
+            .map_err(|e| format!("fresh mc3 hex decode: {e}"))?;
+        let expected_weth =
+            hex::decode(WETH9_RUNTIME_HEX).map_err(|e| format!("fresh weth hex decode: {e}"))?;
+
+        if first.multicall3.as_ref() != expected_mc3.as_slice() {
+            return Err(String::from(
+                "cached Multicall3 bytes differ from fresh hex decode",
+            ));
+        }
+        if first.weth9.as_ref() != expected_weth.as_slice() {
+            return Err(String::from(
+                "cached WETH9 bytes differ from fresh hex decode",
+            ));
+        }
+        if !std::ptr::eq(first.multicall3.as_ref(), second.multicall3.as_ref()) {
+            return Err(String::from(
+                "repeated calls must share the same O(1) refcounted Multicall3 buffer",
+            ));
+        }
+        if !std::ptr::eq(first.weth9.as_ref(), second.weth9.as_ref()) {
+            return Err(String::from(
+                "repeated calls must share the same O(1) refcounted WETH9 buffer",
+            ));
+        }
+        if cached_local_sim_codehash(&first.multicall3) != keccak256(&expected_mc3) {
+            return Err(String::from(
+                "cached Multicall3 codehash differs from fresh keccak256",
+            ));
+        }
+        if cached_local_sim_codehash(&first.weth9) != keccak256(&expected_weth) {
+            return Err(String::from(
+                "cached WETH9 codehash differs from fresh keccak256",
+            ));
+        }
+
+        // Non-cached slices (both distinct buffers and shorter subslices sharing base pointer)
+        // must fall back cleanly to keccak256(bytes).
+        let custom = [0x60u8, 0x00, 0x60, 0x00, 0xf3];
+        if cached_local_sim_codehash(&custom) != keccak256(custom) {
+            return Err(String::from(
+                "custom bytecode slice must fall back to keccak256",
+            ));
+        }
+        let prefix_len = first.multicall3.len().saturating_sub(1);
+        let prefix = first
+            .multicall3
+            .get(..prefix_len)
+            .ok_or_else(|| String::from("expected non-empty multicall3 prefix"))?;
+        if cached_local_sim_codehash(prefix) != keccak256(prefix) {
+            return Err(String::from(
+                "prefix slice sharing base pointer must NOT hit cached hash",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_unsigned_response_view_matches_owned_dto_byte_for_byte() {
+        let tx = UnsignedEip1559TxDto {
+            tx_index: 0,
+            chain_id: 8453,
+            chain: String::from("base"),
+            from: String::from("0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38"),
+            to: String::from("0xcA11bde05977b3631167028862bE2a173976CA11"),
+            nonce: 7,
+            value_wei: String::from("1000000000000000000"),
+            max_fee_per_gas_wei: String::from("2000000"),
+            max_priority_fee_per_gas_wei: String::from("100000"),
+            gas_limit: 250_000,
+            data_hex: String::from("0xd0e30db0"),
+            calldata_blake3: String::from(
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        };
+        let owned = ExecuteUnsignedResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            verification: crate::dto::ApprovalVerificationMetadataDto {
+                verified_binding: true,
+                custody_mode: String::from("unsigned_client_side_only"),
+                execution_id: String::from(
+                    "0x2222222222222222222222222222222222222222222222222222222222222222",
+                ),
+                approval_digest: String::from(
+                    "0x3333333333333333333333333333333333333333333333333333333333333333",
+                ),
+                certificate_expires_at_unix_secs: 1_795_876_500,
+                remaining_validity_secs: 290,
+                pinned_block_number: 54_218_400,
+                pinned_block_hash: String::from(
+                    "0x4444444444444444444444444444444444444444444444444444444444444444",
+                ),
+            },
+            unsigned_transactions: vec![tx],
+            signing_instructions: String::from(UNSIGNED_SIGNING_INSTRUCTIONS),
+        };
+        let view = ExecuteUnsignedResponseView {
+            schema_version: SCHEMA_VERSION,
+            verification: ApprovalVerificationMetadataView {
+                verified_binding: true,
+                custody_mode: "unsigned_client_side_only",
+                execution_id: owned.verification.execution_id.as_str(),
+                approval_digest: owned.verification.approval_digest.as_str(),
+                certificate_expires_at_unix_secs: owned
+                    .verification
+                    .certificate_expires_at_unix_secs,
+                remaining_validity_secs: owned.verification.remaining_validity_secs,
+                pinned_block_number: owned.verification.pinned_block_number,
+                pinned_block_hash: owned.verification.pinned_block_hash.as_str(),
+            },
+            unsigned_transactions: owned.unsigned_transactions.as_slice(),
+            signing_instructions: UNSIGNED_SIGNING_INSTRUCTIONS,
+        };
+        assert_eq!(
+            serde_json::to_vec(&view).ok(),
+            serde_json::to_vec(&owned).ok(),
+            "ExecuteUnsignedResponseView must serialize byte-for-byte identically to ExecuteUnsignedResponse"
+        );
+    }
+
+    async fn post_authed_json<T: serde::de::DeserializeOwned>(
+        app: axum::Router,
+        token: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> T {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use tower::ServiceExt as _;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::SESSION_HEADER, token)
+            .body(Body::from(payload.to_string()))
+            .expect("request");
+        let resp = app.oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body bytes");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "POST {uri} failed ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).expect("deserialize json")
+    }
+
+    const TEST_CACHED_PLAN_WETH_HCL: &str = r#"
+workspace "cached_plan_weth_wrap" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "weth_direct" {
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}
+call "wrap_eth" {
+  chain = "base"
+  call  = weth_direct::deposit()
+  value = 100000000000000000
+}
+"#;
+
+    #[tokio::test]
+    async fn cached_plan_program_reused_on_simulate_plan_id_with_identical_digest_and_zero_recompile()
+     {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let token = "unit-cached-plan-token-0123456789abcdef0123456789abcdef";
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let state = ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState");
+        let app = crate::build_router(state.share());
+        let source = TEST_CACHED_PLAN_WETH_HCL;
+
+        // 1. POST /v1/plan populates CachedPlan.program with `Some(Arc<CompiledProgram>)`.
+        let planned: PlanApiResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/plan",
+            serde_json::json!({ "source": source }),
+        )
+        .await;
+        let session_key = AuthenticatedSession::from_token(token).session_key;
+        let cached = state
+            .get_plan(session_key.as_str(), planned.plan_id.as_str())
+            .expect("plan cached");
+        let cached_program = cached
+            .program
+            .as_ref()
+            .map(Arc::clone)
+            .expect("CachedPlan must retain Arc<CompiledProgram>");
+
+        // 2. POST /v1/simulate by `plan_id` matches direct `source` simulation bit-for-bit.
+        let sim_plan: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({ "plan_id": planned.plan_id, "chain": "base" }),
+        )
+        .await;
+        let sim_src: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({ "source": source, "chain": "base" }),
+        )
+        .await;
+        assert_eq!(
+            sim_plan.report.approval_digest,
+            sim_src.report.approval_digest
+        );
+        assert_eq!(sim_plan.execution_id, sim_src.execution_id);
+        assert_eq!(sim_plan.plan_id, sim_src.plan_id);
+        assert_eq!(sim_plan.report.success, sim_src.report.success);
+
+        // 3. Proof of zero recompile: `program: Some(Arc)` succeeds even with invalid sentinel
+        //    source, while `program: None` falls back cleanly to compiling `cached.source`.
+        let sentinel_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fallback_id = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (id, src_text, prog_opt) in [
+            (
+                sentinel_id,
+                "not { valid hcl syntax !!!",
+                Some(Arc::clone(&cached_program)),
+            ),
+            (fallback_id, source, None),
+        ] {
+            state.cache_plan(
+                session_key.as_str(),
+                id,
+                CachedPlan {
+                    path: String::from("cached.hcl"),
+                    source: String::from(src_text),
+                    input_bindings: BTreeMap::new(),
+                    sender: cached.sender,
+                    executor: cached.executor,
+                    backend: cached.backend,
+                    async_strategy: cached.async_strategy,
+                    base_currency: cached.base_currency,
+                    program: prog_opt,
+                    response: Arc::clone(&cached.response),
+                },
+            );
+            let sim: SimulateResponse = post_authed_json(
+                app.clone(),
+                token,
+                "/v1/simulate",
+                serde_json::json!({ "plan_id": id, "chain": "base" }),
+            )
+            .await;
+            assert_eq!(sim.report.approval_digest, sim_plan.report.approval_digest);
+        }
     }
 }

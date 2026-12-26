@@ -13,6 +13,8 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { AlpineHorizonVignette } from "./AlpineHorizonVignette";
+export { AlpineHorizonVignette };
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { formatUtcTimeOnly } from "@/lib/format/amount";
@@ -68,94 +70,6 @@ export function AlpineBrandMark({
   );
 }
 
-export function AlpineHorizonVignette({
-  variant = "paper",
-  className = "",
-}: {
-  readonly variant?: "paper" | "on-glacier";
-  readonly className?: string;
-}) {
-  const isGlacier = variant === "on-glacier";
-  const ridgeFill = isGlacier ? "var(--on-glacier)" : "var(--glacier)";
-  const ridgeOpacity = isGlacier ? 0.14 : 0.12;
-  const lineStroke = isGlacier ? "var(--on-glacier)" : "var(--ink-2)";
-  const lineOpacity = isGlacier ? 0.35 : 0.25;
-  const dotFill = isGlacier ? "var(--on-glacier)" : "var(--glacier)";
-  const dotOpacity = isGlacier ? 0.42 : 0.32;
-
-  return (
-    <svg
-      viewBox="0 0 320 112"
-      fill="none"
-      aria-hidden="true"
-      className={`select-none pointer-events-none ${className}`.trim()}
-    >
-      <defs>
-        <pattern
-          id={`firn-horizon-dots-${variant}`}
-          width="8"
-          height="8"
-          patternUnits="userSpaceOnUse"
-        >
-          <circle cx="2" cy="2" r="1.05" fill={dotFill} fillOpacity={dotOpacity} />
-        </pattern>
-      </defs>
-
-      {/* Distant stippled firn snowfield ridge */}
-      <path
-        d="M16 92 L78 44 L126 68 L194 20 L256 64 L304 46 L304 92 Z"
-        fill={`url(#firn-horizon-dots-${variant})`}
-      />
-
-      {/* Foreground crystalline ice ridge */}
-      <path
-        d="M42 92 L112 52 L160 72 L226 32 L288 92 Z"
-        fill={ridgeFill}
-        fillOpacity={ridgeOpacity}
-      />
-
-      {/* Precision contour wireframes */}
-      <path
-        d="M16 92 L78 44 L126 68 L194 20 L256 64 L304 46"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity}
-        strokeWidth="1.25"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M42 92 L112 52 L160 72 L226 32 L288 92"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity * 1.2}
-        strokeWidth="1.25"
-        strokeLinejoin="round"
-      />
-
-      {/* Stratified glacier datum hairlines */}
-      <line
-        x1="12"
-        y1="92"
-        x2="308"
-        y2="92"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity}
-        strokeWidth="1"
-      />
-      <line
-        x1="56"
-        y1="100"
-        x2="264"
-        y2="100"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity * 0.65}
-        strokeWidth="1"
-        strokeDasharray="3 4"
-      />
-      <circle cx="194" cy="20" r="2.5" fill={dotFill} fillOpacity={dotOpacity * 1.5} />
-      <circle cx="226" cy="32" r="2" fill={dotFill} fillOpacity={dotOpacity * 1.2} />
-    </svg>
-  );
-}
-
 /** Copyable shell command chip (no literal markdown backticks in UI copy). */
 export function CommandChip({ command }: { readonly command: string }) {
   const { t } = usePreferences();
@@ -172,14 +86,14 @@ export function CommandChip({ command }: { readonly command: string }) {
   return (
     <span
       data-slot="command-chip"
-      className="inline-flex items-center gap-1 rounded-lg border border-rule bg-well py-0.5 ps-2.5 pe-1"
+      className="inline-flex items-center gap-1 rounded bg-well py-0.5 ps-2 pe-1"
     >
       <code className="type-hash text-ink">{command}</code>
       <button
         type="button"
         onClick={handleCopy}
         aria-label={`${t("fin.copy")}: ${command}`}
-        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-2 py-0.5 type-caption text-ink-2 hover:bg-sheet hover:text-ink transition-colors transition-quick max-lg:min-h-11 max-lg:px-3"
+        className="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-1.5 py-0.5 type-caption text-ink-2 hover:text-ink hover:underline underline-offset-4 transition-colors transition-quick max-lg:min-h-11 max-lg:px-3"
       >
         {copied ? t("fin.copied") : t("fin.copy")}
       </button>
@@ -325,7 +239,7 @@ export function DemoModeBanner() {
     <div
       role="status"
       data-testid="demo-mode-banner"
-      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-saffron-ink bg-saffron-wash px-4 py-2.5 type-body-sm text-ink"
+      className="flex flex-wrap items-center justify-between gap-2 border-y border-saffron-mark bg-saffron-wash/75 px-3 py-2 type-body-sm text-ink"
     >
       <div className="flex items-center gap-2">
         <StatusGlyph state="caution" size={16} decorative />

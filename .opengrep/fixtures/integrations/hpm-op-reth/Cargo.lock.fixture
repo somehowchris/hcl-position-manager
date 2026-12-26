@@ -1,0 +1,21 @@
+# Fixture: Reth ExEx host lockfiles allow only upstream reth-rpc-api to reference
+# alloy-rpc-types-anvil; alloy-provider or any other crate depending on it is refused.
+[[package]]
+name = "alloy-rpc-types-anvil"
+version = "2.5.0"
+
+[[package]]
+name = "reth-rpc-api"
+version = "2.7.0"
+dependencies = [
+ # ok: hpm-deps-no-anvil-provider-in-reth-hosts
+ "alloy-rpc-types-anvil",
+]
+
+[[package]]
+name = "alloy-provider"
+version = "2.5.0"
+dependencies = [
+ # ruleid: hpm-deps-no-anvil-provider-in-reth-hosts
+ "alloy-rpc-types-anvil",
+]

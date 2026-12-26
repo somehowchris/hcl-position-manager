@@ -1,22 +1,24 @@
+@import "./globals.css";
+
 /* Glacier Ledger workbench visualization stylesheet — 100% canonical OKLCH tokens (ADR-026 / SPEC-10).
- * Zero raw hex, rgb(), or hsl() literals. Realizable Exit uses Lagoon Ice (--lagoon-mark / --lagoon-ink)
+ * Use only the shared palette. Realizable Exit uses Lagoon Ice (--lagoon-mark / --lagoon-ink)
  * and friction/cost/loss uses Ember (--ember-mark / --ember-ink) for >= 0.23 dE_OK separation. */
 
 .viz-workbench {
-  --workbench-edge: clamp(1rem, 4vw, 4.5rem);
+  --workbench-edge: 1rem;
+  @media (min-width: 40rem) { --workbench-edge: 1.5rem; }
+  @media (min-width: 64rem) { --workbench-edge: 2rem; }
+  @media (min-width: 90rem) { --workbench-edge: 3rem; }
   --workbench-measure: 93rem;
   --viz-paper: var(--canvas);
   --viz-sheet: var(--surface);
   --viz-well: var(--well);
   --viz-rule: var(--line-hair);
-  --viz-plum: var(--ink);
   --viz-accent: var(--glacier);
   --viz-ice: var(--lagoon-mark);
   --viz-ice-ink: var(--lagoon-ink);
   --viz-selection: var(--selection-bg);
   --viz-grid: color-mix(in oklch, var(--line-control) 22%, transparent);
-  --review-field: var(--glacier-field);
-  --review-light: var(--on-glacier);
   --aui-font: var(--font-sans);
   --aui-ink: var(--ink);
   --aui-muted: var(--ink-2);
@@ -31,7 +33,6 @@
 :is([data-cvd="plus"], [data-contrast="more"]) .viz-workbench {
   --viz-ice: var(--lagoon-mark);
   --viz-ice-ink: var(--lagoon-ink);
-  --viz-plum: var(--ink);
   --rule: var(--line-control);
 }
 
@@ -45,9 +46,7 @@
   max-block-size: calc(100dvh - 3.5rem);
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  background-color: color-mix(in oklch, var(--sheet) 92%, transparent);
-  backdrop-filter: blur(16px) saturate(135%);
-  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  background-color: var(--raised);
   box-shadow: var(--shadow-e3);
 }
 
@@ -56,11 +55,6 @@
 }
 
 .viz-page-header .type-page-title {
-  font-family: var(--font-sans);
-  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
-  font-weight: 400;
-  letter-spacing: -0.03em;
-  line-height: 1.06;
   text-wrap: balance;
   color: var(--ink);
 }
@@ -74,12 +68,12 @@
   align-self: end;
 }
 
-/* Unified Operate-mode Velvet Dusk-Plum Atmospheric Header Band across all 5 secondary routes. */
+/* Secondary workspaces share the ledger ground and the masthead grid. */
 .operate-hero-band {
   position: relative;
   isolation: isolate;
   overflow: clip;
-  padding-block: clamp(1.1rem, 2vw, 1.7rem) clamp(1.25rem, 2.2vw, 1.85rem);
+  padding-block: clamp(1rem, 1.9vw, 1.55rem) clamp(1.25rem, 2.2vw, 1.8rem);
   border-block-end: 1px solid var(--rule);
 }
 
@@ -88,201 +82,126 @@
   z-index: 1;
 }
 
-.operate-hero-band :focus-visible {
-  outline: 2px solid var(--ember-mark);
-  outline-offset: 2px;
+.operate-hero-band {
+  color: var(--ink);
+  background: var(--canvas);
 }
 
-[data-scheme="dark"] .operate-hero-band :focus-visible {
-  outline-color: var(--glacier);
+.operate-glass-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1.25rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
-@media (forced-colors: none) {
-  .operate-hero-band {
-    --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
-    --rule: var(--field-rule);
-    --line-control: color-mix(in oklch, var(--on-glacier) 44%, var(--glacier-field));
-    --sheet: var(--glacier-field);
-    --well: var(--field-wash);
-    --viz-selection: color-mix(in oklch, var(--on-glacier) 14%, transparent);
-    color: var(--field-ink);
-    background:
-      radial-gradient(
-        ellipse 62% 85% at 76% 112%,
-        color-mix(in oklch, var(--ember-mark) 18%, transparent),
-        transparent 70%
-      ),
-      radial-gradient(
-        ellipse 48% 64% at 14% 0%,
-        color-mix(in oklch, var(--glacier) 22%, transparent),
-        transparent 72%
-      ),
-      var(--glacier-field);
-    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-    box-shadow: 0 12px 28px -18px color-mix(in oklch, var(--glacier-field) 70%, transparent);
-  }
-
-  .operate-hero-band::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    pointer-events: none;
-    opacity: .04;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-    background-repeat: repeat;
-  }
-
-  .operate-glass-tray {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: .5rem .85rem;
-    padding: .5rem .75rem;
-    border-radius: .625rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 20%, transparent);
-    background: color-mix(in oklch, var(--on-glacier) 7%, var(--glacier-field) 72%);
-    backdrop-filter: blur(14px) saturate(135%);
-    -webkit-backdrop-filter: blur(14px) saturate(135%);
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 20%, transparent),
-      0 10px 24px -14px color-mix(in oklch, var(--glacier-field) 82%, transparent);
-  }
-
-  .operate-glass-tab {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-block-size: 2.5rem;
-    padding: .35rem .75rem;
-    border-radius: .375rem;
-    border: 1px solid transparent;
-    color: var(--field-ink-2);
-    font-size: .8125rem;
-    font-weight: 500;
-    line-height: 1.25;
-    white-space: nowrap;
-    transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
-  }
-
-  .operate-glass-tab:hover:not(:disabled) {
-    color: var(--field-ink);
-    background: color-mix(in oklch, var(--on-glacier) 10%, transparent);
-  }
-
-  .operate-glass-tab[aria-pressed="true"] {
-    color: var(--field-ink);
-    background: color-mix(in oklch, var(--on-glacier) 15%, transparent);
-    border-color: color-mix(in oklch, var(--ember-mark) 58%, var(--on-glacier) 22%);
-    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 24%, transparent);
-  }
-
-  [data-scheme="dark"] .operate-glass-tab[aria-pressed="true"] {
-    border-color: color-mix(in oklch, var(--glacier) 64%, var(--on-glacier) 18%);
-  }
-
-  .operate-glass-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: .4rem;
-    min-block-size: 2.5rem;
-    padding: .4rem .9rem;
-    border-radius: .375rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
-    background: color-mix(in oklch, var(--on-glacier) 9%, transparent);
-    color: var(--field-ink);
-    font-size: .8125rem;
-    font-weight: 500;
-    line-height: 1.25;
-    white-space: nowrap;
-    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent);
-    transition: background-color 140ms var(--ease-enter), border-color 140ms var(--ease-enter), transform 140ms var(--ease-enter);
-  }
-
-  .operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    background: color-mix(in oklch, var(--on-glacier) 16%, transparent);
-    border-color: color-mix(in oklch, var(--on-glacier) 38%, transparent);
-  }
-
-  .operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
-    opacity: .52;
-    cursor: not-allowed;
-  }
-
-  /* Lonser boxy tactile Poppy-Vermilion (Light) / Poppy-Coral (Dark) CTA matching Review Desk hero. */
-  .operate-poppy-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: .4rem;
-    min-block-size: 2.5rem;
-    padding: .4rem 1.05rem;
-    border-radius: .375rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 32%, transparent);
-    background: linear-gradient(
-      180deg,
-      color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
-      var(--ember-ink)
-    );
-    color: var(--on-glacier);
-    font-size: .8125rem;
-    font-weight: 500;
-    line-height: 1.25;
-    white-space: nowrap;
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 28%, transparent),
-      0 10px 22px -12px color-mix(in oklch, var(--ember-mark) 60%, transparent);
-    transition: transform 140ms var(--ease-enter), border-color 140ms var(--ease-enter), box-shadow 140ms var(--ease-enter);
-  }
-
-  .operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    transform: translateY(-1px);
-    border-color: color-mix(in oklch, var(--on-glacier) 52%, transparent);
-  }
-
-  .operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
-    opacity: .56;
-    cursor: not-allowed;
-  }
-
-  [data-scheme="dark"] .operate-poppy-btn {
-    background: linear-gradient(
-      180deg,
-      color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
-      var(--glacier)
-    );
-    color: var(--canvas);
-    border-color: color-mix(in oklch, var(--on-glacier) 36%, transparent);
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 44%, transparent),
-      0 10px 24px -12px color-mix(in oklch, var(--glacier) 56%, transparent);
-  }
-
-  .operate-glass-divider {
-    inline-size: 1px;
-    block-size: 1.4rem;
-    background: color-mix(in oklch, var(--on-glacier) 20%, transparent);
-    flex-shrink: 0;
-  }
-
-  .operate-eyebrow-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: .35rem;
-    padding: .2rem .55rem;
-    border-radius: .375rem;
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
-    background: color-mix(in oklch, var(--on-glacier) 9%, transparent);
-    color: var(--field-ink);
-    font-size: .75rem;
-    font-weight: 500;
-    line-height: 1.3;
-  }
+.operate-glass-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 2.25rem;
+  padding: .25rem .15rem;
+  border: 0;
+  border-block-end: 1.5px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: .8125rem;
+  font-weight: 400;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
 }
 
+.operate-glass-tab:hover:not(:disabled) {
+  color: var(--brand);
+}
+
+.operate-glass-tab[aria-pressed="true"] {
+  color: var(--brand);
+  background: transparent;
+  border-block-end-color: var(--brand);
+  font-weight: 500;
+}
+
+.operate-glass-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-block-size: 2.25rem;
+  padding: .35rem .65rem;
+  border-radius: var(--radius-action);
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter);
+}
+
+.operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: color-mix(in oklch, var(--ink) 12%, transparent);
+  color: var(--brand);
+}
+
+.operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
+  color: var(--ink-3);
+  cursor: not-allowed;
+}
+
+/* Flat borderless primary CTA matching the Review Desk hero action. */
+.operate-poppy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-block-size: 2.75rem;
+  padding: .35rem 1.05rem;
+  border-radius: var(--radius-action);
+  border: 0;
+  background: var(--field);
+  color: var(--field-ink);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: box-shadow 120ms var(--ease-enter);
+}
+
+.operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+.operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
+  color: var(--ink-3);
+  background: var(--well);
+  cursor: not-allowed;
+}
+
+.operate-glass-divider {
+  inline-size: 1px;
+  block-size: 1.15rem;
+  background: color-mix(in oklch, var(--ink) 22%, transparent);
+  flex-shrink: 0;
+}
+
+.operate-eyebrow-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: .75rem;
+  font-weight: 400;
+  line-height: 1.3;
+}
 /* Storybook renders views inside `main.max-w-6xl` rather than full-bleed `.workbench-canvas`. */
 main:not(.workbench-canvas) .operate-hero-band {
   border-radius: .75rem;
@@ -301,42 +220,26 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .viz-verdict[data-tone="glacier"] {
   background-color: var(--glacier-field);
-  background-image:
-    linear-gradient(
-      90deg,
-      color-mix(in oklch, var(--glacier-field) 96%, transparent) 0%,
-      color-mix(in oklch, var(--glacier-field) 88%, transparent) 46%,
-      color-mix(in oklch, var(--glacier-field) 42%, transparent) 100%
-    ),
-    url("/art/terrain-at-dusk.webp");
-  background-position: center, center 56%;
-  background-size: cover;
   border: 1px solid var(--field-rule);
   min-block-size: clamp(11.25rem, 15.3vw, 13.75rem);
   display: grid;
   align-items: center;
 }
 
-.viz-verdict[data-tone="glacier"] .type-verdict {
-  font-size: clamp(2.85rem, 5.4vw, 4.75rem);
-  line-height: 1.02;
-  text-wrap: balance;
-}
-
 .viz-stage {
   position: relative;
-  border: 1px solid var(--rule);
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   isolation: isolate;
   min-inline-size: 0;
   overflow: clip;
 }
 
 .viz-series-stage {
-  background:
-    linear-gradient(180deg, color-mix(in oklch, var(--well) 48%, var(--sheet)), var(--sheet) 76%);
+  background: transparent;
 }
 
 .viz-stage svg {
@@ -370,8 +273,8 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .viz-waterfall {
-  padding: .85rem 1rem .8rem;
-  background: var(--sheet);
+  padding: .25rem 0;
+  background: transparent;
   border-block: 1px solid var(--rule);
 }
 
@@ -467,10 +370,6 @@ main:not(.workbench-canvas) .workbench-route-content {
     padding-block: .9rem 1.05rem;
   }
 
-  .viz-page-header .type-page-title {
-    font-size: clamp(1.65rem, 6.2vw, 2.2rem);
-  }
-
   .viz-page-actions {
     align-self: start;
     max-inline-size: 100%;
@@ -493,7 +392,6 @@ main:not(.workbench-canvas) .workbench-route-content {
     --viz-sheet: Canvas;
     --viz-well: Canvas;
     --viz-rule: ButtonBorder;
-    --viz-plum: CanvasText;
     --viz-accent: Highlight;
     --viz-ice: Highlight;
     --viz-ice-ink: CanvasText;
@@ -597,13 +495,32 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 @media (min-width: 48rem) {
-  /* Boxy Alpine Sunset Glass utility tray on the right edge of the topbar. */
-  .workbench-utilities [data-slot="toolbar"] {
-    padding: .15rem .45rem;
-    border-radius: .45rem;
-    border: 1px solid var(--rule);
-    backdrop-filter: blur(14px) saturate(135%);
-    -webkit-backdrop-filter: blur(14px) saturate(135%);
+  .workbench-utilities .workbench-utility-outline {
+    min-block-size: 2rem;
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .workbench-utilities .workbench-utility-solid {
+    min-block-size: 2rem;
+    border-radius: .25rem;
+    border: 0;
+    background: transparent;
+    color: var(--field-ink-2);
+    color-scheme: dark;
+    cursor: pointer;
+    transition: color 120ms var(--ease-enter);
+  }
+
+  .workbench-utilities .workbench-utility-solid:hover {
+    color: var(--field-ink);
+  }
+
+  .workbench-utilities .workbench-utility-solid option {
+    background: var(--glacier-field);
+    color: var(--field-ink);
   }
 }
 
@@ -613,7 +530,7 @@ main:not(.workbench-canvas) .workbench-route-content {
     grid-column: 1 / -1;
     grid-row: 2;
     justify-self: center;
-    padding-block: .2rem .45rem;
+    padding-block: .15rem .45rem;
   }
 
   .workbench-utilities {
@@ -621,45 +538,47 @@ main:not(.workbench-canvas) .workbench-route-content {
     grid-row: 1;
   }
 
-  .workbench-utilities [data-slot="toolbar"] {
-    padding: .2rem .65rem;
-  }
-
-  /* Floating centered frosted translucent glass pill navigation capsule (Alpine Sunset Glass). */
+  /* Airy unboxed centered navigation floating directly in the Cobalt field. */
   .workbench-nav-groups {
     display: flex;
     align-items: center;
-    gap: .2rem;
-    padding: .25rem .45rem;
-    border-radius: 9999px;
-    border: 1px solid var(--rule);
-    backdrop-filter: blur(16px) saturate(135%);
-    -webkit-backdrop-filter: blur(16px) saturate(135%);
+    gap: 1.35rem;
+    padding: 0;
+    border: 0;
+    background: transparent;
   }
 
   .workbench-nav-groups ul {
     display: flex;
     align-items: center;
-    gap: .15rem;
+    gap: 1.35rem;
   }
 
   .workbench-nav-groups section + section {
-    margin-inline-start: .35rem;
-    padding-inline-start: .55rem;
-    border-inline-start: 1px solid var(--rule);
+    margin-inline-start: 0;
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+
+  .workbench-nav-groups .firn-nav-icon {
+    display: none;
   }
 
   .workbench-nav-groups .workbench-route {
-    min-block-size: 2.2rem;
-    padding-inline: .65rem;
-    border-radius: 9999px;
+    min-block-size: 2.1rem;
+    padding-inline: .15rem;
+    padding-block: .25rem;
+    border-radius: 0;
+    font-size: .8125rem;
+    font-weight: 400;
+    letter-spacing: -0.005em;
   }
 }
 
 @media (min-width: 83rem) {
   html:not([lang="en-XA"]) .workbench-topbar {
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-    min-block-size: 4.25rem;
+    min-block-size: 4rem;
   }
 
   html:not([lang="en-XA"]) .workbench-desktop-nav {
@@ -669,74 +588,48 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 }
 
-/* Unified Gonuova Velvet Dusk-Plum glass topbar across ALL 6 routes — zero jarring shift between tabs. */
+/* Only Review has an inverted masthead. */
+.workbench-header {
+  background: var(--canvas);
+  color: var(--ink);
+}
+.workbench-header .workbench-route[aria-current="page"] {
+  color: var(--brand);
+  font-weight: 550;
+  background: transparent;
+}
+.workbench-route[aria-current="page"] .firn-nav-label {
+  box-shadow: 0 2px currentColor;
+}
+.workbench-utilities .workbench-utility-solid,
+.workbench-utilities .workbench-utility-solid:hover {
+  color: var(--ink);
+  color-scheme: inherit;
+}
+.workbench-utilities .workbench-utility-solid option {
+  color: var(--ink);
+  background: var(--sheet);
+}
 @media (forced-colors: none) {
-  .workbench-header {
-    color-scheme: dark;
+  .workbench-header[data-review="true"] {
     --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
-    --glacier: var(--ember-mark);
-    --signal-core: var(--ember-mark);
-    --signal-ink: var(--ember-ink);
-    --sheet: var(--glacier-field);
-    --well: var(--field-wash);
-    --rule: var(--field-rule);
-    --viz-selection: color-mix(in oklch, var(--on-glacier) 12%, transparent);
+    --ink-2: var(--field-dim);
+    --ink-3: var(--field-dim);
+    --brand: var(--field-ink);
+    --glacier: var(--field-ink);
+    --signal-ink: var(--tone-signal-solid);
+    --sheet: var(--field);
+    --raised: var(--field);
+    --well: var(--field);
+    --rule: var(--field-stroke);
+    background: var(--field);
     color: var(--field-ink);
-    background: color-mix(in oklch, var(--glacier-field) 92%, transparent);
-    backdrop-filter: blur(16px) saturate(135%);
-    -webkit-backdrop-filter: blur(16px) saturate(135%);
-    border-block-end-color: color-mix(in oklch, var(--ember-mark) 24%, var(--field-rule));
-  }
-
-  .workbench-header:has(+ main .review-opening),
-  .workbench-header:has(+ main .operate-hero-band) {
     border-block-end-color: transparent;
   }
-
-  /* Smoked Dusk-Plum frosted glass pill capsule & boxy right utility tray across all 6 routes. */
-  .workbench-header .workbench-nav-groups,
-  .workbench-header .workbench-utilities [data-slot="toolbar"] {
-    background: color-mix(in oklch, var(--on-glacier) 8%, var(--glacier-field) 78%);
-    border-color: color-mix(in oklch, var(--on-glacier) 20%, transparent);
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 22%, transparent),
-      0 10px 26px -12px color-mix(in oklch, var(--glacier-field) 75%, transparent);
-  }
-
-  .workbench-header .workbench-menu {
-    background-color: color-mix(in oklch, var(--glacier-field) 96%, transparent);
-    border-block-end-color: var(--field-rule);
-  }
-
-  .workbench-header .workbench-route[aria-current="page"] {
-    background-color: color-mix(in oklch, var(--on-glacier) 15%, transparent);
-    box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 24%, transparent);
-    color: var(--field-ink);
-  }
-
-  .workbench-header .workbench-route:hover {
-    background-color: color-mix(in oklch, var(--on-glacier) 10%, transparent);
-  }
-
-  .workbench-header .workbench-route[aria-current="page"] .firn-nav-label {
-    border-block-end-color: transparent;
-  }
-
-  .workbench-header .firn-nav-link[aria-current="page"] .firn-nav-icon {
-    color: var(--ember-mark);
-  }
-
-  .workbench-header .workbench-utilities .firn-toggle[aria-pressed="true"],
-  .workbench-header .workbench-menu .firn-toggle[aria-pressed="true"] {
-    border-block-end-color: var(--ember-mark);
-  }
-
-  .workbench-header select {
-    color-scheme: dark;
-    background-color: var(--glacier-field);
-    color: var(--field-ink);
+  .workbench-header[data-review="true"] :focus-visible,
+  .viz-verdict[data-layout="panorama"] :focus-visible {
+    outline: 2px solid var(--field-ink);
+    outline-offset: 3px;
   }
 }
 
@@ -747,65 +640,49 @@ main:not(.workbench-canvas) .workbench-route-content {
   min-block-size: 0;
   border: 0;
   color: var(--on-glacier);
-  background:
-    radial-gradient(
-      ellipse 72% 36% at 50% 62%,
-      color-mix(in oklch, var(--ember-mark) 15%, transparent),
-      transparent 72%
-    ),
-    var(--glacier-field);
-}
-
-/* Tactile risograph film grain over the Velvet Dusk-Plum sky (zero external requests, zero raw colors). */
-.viz-verdict[data-layout="panorama"]::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: .045;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  background-repeat: repeat;
+  background: var(--glacier-field);
 }
 
 .viz-verdict-content {
   position: relative;
-  z-index: 2;
+  z-index: 3;
   display: grid;
   justify-items: center;
-  padding-block: clamp(2.15rem, 4.4vw, 3.85rem) clamp(1.15rem, 2vw, 1.85rem);
+  padding-block: clamp(1.25rem, 2vw, 2rem) 0;
   text-align: center;
 }
 
 .viz-verdict-content > * + * {
-  margin-block-start: clamp(.65rem, 1.25vw, 1.15rem);
+  margin-block-start: clamp(.55rem, 1vw, .85rem);
 }
 
-/* Wide architectural Geist Sans hero headline matching Lonser × Gonuova editorial architecture. */
+/* Sculptural editorial display headline matching the reference hero geometry. */
 .viz-verdict[data-layout="panorama"] .type-verdict {
-  max-inline-size: 20ch;
-  font-family: var(--font-sans);
-  font-size: clamp(2.9rem, 5.6vw, 4.75rem);
-  font-weight: 400;
-  letter-spacing: -0.035em;
-  line-height: 1.03;
+  max-inline-size: 47.5rem;
   text-wrap: balance;
 }
 
 .viz-verdict-content > p {
-  max-inline-size: 48ch;
-  color: var(--field-ink-2);
+  max-inline-size: min(100%, 72ch);
+  font-size: .9375rem;
+  line-height: 1.5;
+  color: var(--field-dim);
   text-wrap: pretty;
 }
 
 .viz-verdict-actions {
   display: grid;
   justify-items: center;
-  gap: clamp(.8rem, 1.5vw, 1.25rem);
+  gap: .55rem;
 }
 
 .viz-verdict-actions .review-verdict-meta {
   justify-content: center;
+}
+
+.review-verdict-meta-panorama {
+  color: var(--field-dim);
+  letter-spacing: -0.005em;
 }
 
 .review-verdict-expiry[data-warning="true"] {
@@ -813,171 +690,149 @@ main:not(.workbench-canvas) .workbench-route-content {
   font-weight: 600;
 }
 
+/* Twin flat borderless CTAs seated directly astride the luminous curved horizon crest. */
 .review-horizon-actions {
+  position: relative;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: .75rem;
+  gap: .65rem;
+  margin-block-start: .65rem;
+  margin-block-end: 0;
 }
 
-/* Twin boxy tactile Alpine Sunset Glass hero CTAs (Poppy-Vermilion primary + inner-lit alabaster secondary). */
 .review-horizon-actions .review-horizon-action,
 .review-horizon-link {
-  border-radius: .375rem;
-  min-block-size: 2.85rem;
-  padding-inline: 1.45rem;
-  padding-block: .625rem;
+  border-radius: var(--radius-action);
+  min-block-size: 2.75rem;
+  padding-inline: 1.5rem;
+  padding-block: .55rem;
+  font-size: .875rem;
+  font-weight: 500;
 }
 
 .viz-verdict[data-layout="panorama"] .review-horizon-action {
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--ember-ink) 86%, var(--ember-mark)),
-    var(--ember-ink)
-  );
-  color: var(--on-glacier);
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 32%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 30%, transparent),
-    0 12px 26px -12px color-mix(in oklch, var(--ember-mark) 58%, transparent);
-  transition: transform 160ms var(--ease-enter), border-color 160ms var(--ease-enter), box-shadow 160ms var(--ease-enter);
+  background: var(--field-ink);
+  color: var(--field);
+  border: 0;
+  box-shadow: none;
+  transition: box-shadow 120ms var(--ease-enter);
 }
 
 .viz-verdict[data-layout="panorama"] .review-horizon-action:hover:not(:disabled) {
-  opacity: 1;
-  transform: translateY(-1px);
-  border-color: color-mix(in oklch, var(--on-glacier) 52%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 40%, transparent),
-    0 16px 32px -12px color-mix(in oklch, var(--ember-mark) 72%, transparent);
-}
-
-[data-scheme="dark"] .viz-verdict[data-layout="panorama"] .review-horizon-action {
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%),
-    var(--glacier)
-  );
-  color: var(--canvas);
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 36%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 45%, transparent),
-    0 12px 28px -12px color-mix(in oklch, var(--glacier) 55%, transparent);
-}
-
-[data-scheme="dark"] .viz-verdict[data-layout="panorama"] .review-horizon-action:hover:not(:disabled) {
-  transform: translateY(-1px);
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .review-horizon-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--glacier-field);
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--on-glacier) 96%, var(--raised)),
-    var(--on-glacier)
-  );
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 88%, transparent);
-  box-shadow:
-    inset 0 1px 0 var(--on-glacier),
-    0 10px 24px -12px color-mix(in oklch, var(--glacier-field) 50%, transparent);
-  transition: transform 160ms var(--ease-enter), background-color 160ms var(--ease-enter);
+  color: var(--field-ink);
+  background: var(--field);
+  border: var(--border-width) solid var(--field-stroke);
+  box-shadow: none;
+  transition: box-shadow 120ms var(--ease-enter);
 }
 
 .review-horizon-link:hover {
-  transform: translateY(-1px);
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
-/* Bespoke Gonuova Dusk-Plum & Poppy-Vermilion stipple horizon (Light & Dark WebP, zero hacks). */
-.viz-verdict-horizon {
+/* The elliptical print dissolves into the surrounding paper. */
+.alpine-horizon {
   position: relative;
-  z-index: 1;
   isolation: isolate;
-  block-size: clamp(15rem, 32vw, 27rem);
-  background: linear-gradient(to bottom, var(--glacier-field) 0% 26%, var(--paper) 26% 100%);
+  overflow: hidden;
+  pointer-events: none;
+  block-size: 7rem;
 }
-
-.viz-verdict-horizon::before {
+.alpine-horizon svg {
   position: absolute;
-  inset: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max(100%, 48rem);
+  height: 100%;
+  mask-image: linear-gradient(to bottom, currentColor 70%, transparent);
+}
+[data-scheme="dark"] .alpine-horizon svg {
+  mask-image: linear-gradient(to bottom, currentColor 42%, transparent 98%);
+}
+.alpine-horizon::before {
+  position: absolute;
+  z-index: 1;
   content: "";
-  background: url("/art/review-contour-field.webp") center 38% / cover no-repeat;
-  mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 82%, transparent 100%);
+  inline-size: clamp(.75rem, 1.5vw, 1.5rem);
+  aspect-ratio: 24 / 50;
+  left: 50%;
+  bottom: 49%;
+  transform: translateX(-50%);
+  clip-path: polygon(50% 0, 100% 42%, 50% 100%, 0 42%);
+  background: var(--field) url("/art/waymark.svg") center / contain no-repeat;
 }
-
+.viz-verdict-horizon {
+  block-size: clamp(8rem, 12.5vw, 12rem);
+  margin-block-start: .75rem;
+  background: linear-gradient(to bottom, var(--field) 0 40%, var(--canvas) 40% 100%);
+}
 [data-scheme="dark"] .viz-verdict-horizon {
-  background: linear-gradient(to bottom, var(--glacier-field) 0% 26%, var(--paper) 26% 100%);
+  background: linear-gradient(to bottom, var(--field) 0 38%, var(--tone-cobalt-bg) 64%, var(--canvas) 100%);
 }
-
-[data-scheme="dark"] .viz-verdict-horizon::before {
-  background: url("/art/review-contour-field-dark.webp") center 38% / cover no-repeat;
-  mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 82%, transparent 100%);
+[data-scheme="dark"] .workbench-route-content {
+  border-block-start: 2px solid var(--field);
 }
-
-/* Pinned verification stack strip directly below the horizon crest. */
-.review-stack-strip {
-  padding-block: clamp(.95rem, 2vw, 1.65rem) clamp(1.25rem, 2.6vw, 2.25rem);
-  background: var(--paper);
+@media (max-width: 639px) {
+  .viz-verdict-content {
+    padding-block: .65rem 0;
+  }
+  .viz-verdict-content > * + * {
+    margin-block-start: .35rem;
+  }
+  .viz-verdict-horizon {
+    block-size: 5rem;
+    margin-block-start: .4rem;
+  }
+  .review-horizon-actions {
+    margin-block-start: .35rem;
+  }
+  .review-horizon-actions .review-horizon-action,
+  .review-horizon-link {
+    min-block-size: 2.5rem;
+    padding-block: .4rem;
+  }
+  .review-constellation-band {
+    padding-block: 0 5.5rem;
+  }
 }
-
-.review-stack-list {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: .75rem clamp(1.35rem, 3.2vw, 3.15rem);
-  list-style: none;
-  margin: 0;
-  padding: 0;
+.viz-verdict[data-layout="panorama"] .review-horizon-action[data-glow="true"] {
+  box-shadow: var(--glow-shadow);
 }
-
-.review-stack-item {
-  display: inline-flex;
-  align-items: center;
-  gap: .45rem;
-  color: color-mix(in oklch, var(--glacier) 84%, var(--ink));
-  font-family: var(--font-sans);
-  font-size: .875rem;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-}
-
-[data-scheme="dark"] .review-stack-item {
-  color: var(--ink-2);
-}
-
-/* Full-bleed edge-to-edge radial constellation stage around the boxy Dusk-Plum centerpiece card. */
+/* Full-bleed edge-to-edge 4-ray radial constellation centered on the compact certificate instrument. */
 .review-constellation-band {
   position: relative;
   inline-size: 100%;
   overflow-x: clip;
-  padding-block: clamp(.5rem, 1.5vw, 1.5rem) clamp(1.5rem, 3vw, 2.75rem);
+  padding-block: 0 2rem;
 }
 
 .review-workspace-top {
   padding-block-end: clamp(1.25rem, 2.5vw, 2.25rem);
 }
 
-.review-constellation-rays {
-  display: none;
-}
-
-.review-constellation-satellites {
+.review-constellation-rays,
+.review-constellation-dots {
   display: none;
 }
 
 .review-workspace {
   position: relative;
   display: grid;
-  gap: clamp(1.5rem, 3vw, 3rem);
+  gap: clamp(1.25rem, 2.5vw, 2.25rem);
 }
 
 .review-workspace[data-panorama="true"] {
-  padding-block-start: clamp(.25rem, 1vw, .85rem);
+  padding-block-start: 0;
 }
 
 .review-anchor {
@@ -987,8 +842,9 @@ main:not(.workbench-canvas) .workbench-route-content {
 .review-certificate-scene {
   position: relative;
   display: grid;
-  column-gap: 0;
-  --certificate-width: 26rem;
+  inline-size: 100%;
+  padding-inline: var(--workbench-edge);
+  --certificate-width: 42rem;
 }
 
 .review-certificate-scene[data-sealed="true"] {
@@ -997,207 +853,147 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .review-certificate-scene > aside {
   min-inline-size: 0;
-  position: relative;
-  z-index: 2;
-}
-
-/* Lonser boxy architecture × Gonuova velvet dusk-plum × Alpine Sunset Glass specular border. */
-.review-desk[data-panorama="true"] .review-decision.firn-rail-card {
-  padding: 0;
   inline-size: 100%;
   max-inline-size: var(--certificate-width);
   margin-inline: auto;
-  background: var(--sheet);
-  border: 1.5px solid color-mix(in oklch, var(--glacier) 65%, var(--rule));
-  border-radius: .75rem;
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--raised) 85%, transparent),
-    0 24px 54px -22px color-mix(in oklch, var(--glacier-field) 32%, transparent),
-    var(--shadow-card);
-  transition: max-inline-size 220ms var(--ease-enter);
+  position: relative;
+  z-index: 3;
 }
 
-[data-scheme="dark"] .review-desk[data-panorama="true"] .review-decision.firn-rail-card {
-  border-color: color-mix(in oklch, var(--glacier) 38%, var(--rule));
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 12%, transparent),
-    0 26px 56px -20px color-mix(in oklch, var(--glacier-field) 80%, transparent);
+/* One continuous cobalt bezel frames the certificate and its receipt. */
+.review-decision.firn-rail-card {
+  margin-inline: auto;
+  max-inline-size: var(--certificate-width, 57rem);
+  padding: .25rem;
+  background: var(--field);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 4px 16px -8px color-mix(in oklch, var(--ink) 12%, transparent);
 }
-
-/* Warm alabaster top header bar with Glacier mark + "Unsigned export" + Certified status. */
-.review-desk[data-panorama="true"] .review-decision-heading {
+.review-paper {
+  padding: clamp(1rem, 1.7vw, 1.5rem);
+  border-radius: var(--radius-well);
+  background: var(--surface);
+}
+.review-decision-heading {
+  --ink: var(--field-ink);
+  --glacier: var(--field-ink);
+  min-height: 2.75rem;
+  padding: .25rem 1rem .5rem;
+  color: var(--field-ink);
+  align-items: center;
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
-  color: var(--ink);
-  background: var(--sheet);
-  border-block-end: 1px solid var(--rule);
-  border-radius: .6875rem .6875rem 0 0;
-  padding: .85rem 1.15rem;
-}
-
-.review-desk[data-panorama="true"] .review-decision-body {
-  grid-template-columns: minmax(0, 1fr);
-  gap: .5rem;
-  padding: 0;
-}
-
-/* Deep Velvet Dusk-Plum inner readout chamber (unsealed panorama centerpiece). */
-.review-decision-chamber {
-  display: contents;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
-  display: grid;
-  gap: .95rem;
-  margin: .75rem .75rem .35rem;
-  padding: 1.15rem 1.25rem;
-  border-radius: .5rem;
-  background: linear-gradient(
-    160deg,
-    color-mix(in oklch, var(--glacier) 92%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 14%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 18%, transparent);
-  color: var(--on-glacier);
-  --ink: var(--on-glacier);
-  --ink-2: var(--field-ink-2);
-  --ink-3: var(--field-ink-3);
-  --rule: color-mix(in oklch, var(--on-glacier) 22%, transparent);
-  --line-hair: color-mix(in oklch, var(--on-glacier) 24%, transparent);
-  --well: color-mix(in oklch, var(--on-glacier) 16%, transparent);
-}
-
-[data-scheme="dark"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
-  background: linear-gradient(
-    160deg,
-    color-mix(in oklch, var(--lilac-wash) 84%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .firn-ttl-fill[data-tone="rest"] {
-  background: linear-gradient(90deg, var(--ember-mark), var(--on-glacier));
-}
-
-[data-cvd="plus"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .firn-ttl-fill[data-tone="rest"] {
-  background: var(--on-glacier);
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .text-saffron-ink {
-  color: var(--field-warn);
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount {
-  display: grid;
-  gap: .2rem;
-  margin-block-end: .35rem;
-  padding-block-end: .7rem;
-  border-block-end: 1px solid color-mix(in oklch, var(--on-glacier) 18%, transparent);
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount .type-figure {
-  font-size: clamp(1.65rem, 2.5vw, 2rem);
-  font-weight: 500;
-  letter-spacing: -0.025em;
-  line-height: 1.12;
-  color: var(--on-glacier);
-}
-
-.review-chamber-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-self: start;
   gap: .4rem;
-  padding: .25rem .7rem;
-  border-radius: 9999px;
-  background: var(--on-glacier);
-  color: var(--glacier-field);
-  font-size: .75rem;
-  font-weight: 500;
-  line-height: 1.25;
 }
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-certificate {
-  border-inline-start-width: 0;
-  border-block-start: 1px solid color-mix(in oklch, var(--on-glacier) 22%, transparent);
-  padding: .85rem 0 0;
+.review-card-title { font-size: 1rem; }
+.review-card-subtitle { color: var(--field-dim); }
+.review-decision-heading [data-testid="sign-rail-status"] {
+  background: var(--tone-slate-bg);
+  color: var(--tone-slate-fg);
+  padding: .2rem .55rem;
+  border-radius: var(--radius-control);
 }
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-actions {
-  padding: .35rem .85rem .45rem;
+.review-decision-heading [data-state="final-sealed"] {
+  background: var(--tone-lagoon-bg);
+  color: var(--tone-lagoon-fg);
 }
-
-/* Full-width crisp boxy Gonuova Dusk-Plum / Poppy-Coral export CTA bar inside the centerpiece card. */
-.review-card-cta {
-  display: inline-flex;
+.review-decision-heading [data-state="critical"] {
+  background: var(--tone-garnet-bg);
+  color: var(--tone-garnet-fg);
+}
+.review-decision-body, .review-decision-chamber, .review-chamber-inset,
+.review-card-footer, .review-chamber-expiry, .review-chamber-kvs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
   align-items: center;
-  justify-content: center;
-  gap: .5rem;
-  border-radius: .45rem;
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--glacier) 88%, var(--ember-ink) 12%),
-    var(--glacier)
-  );
-  color: var(--on-glacier);
-  border: 1px solid color-mix(in oklch, var(--glacier) 90%, var(--on-glacier) 10%);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 22%, transparent),
-    var(--shadow-card);
+  min-inline-size: 0;
+}
+.review-chamber-kvs { gap: .25rem; }
+.review-chamber-kv, .review-card-footer-meta, .review-chamber-bubble, .review-chamber-pill {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .25rem .5rem;
+}
+.review-chamber-bubble {
+  justify-content: start;
+  font-size: .75rem;
+  color: var(--ink-2);
+}
+.review-chamber-pill {
+  justify-content: start;
+  align-items: center;
+  font-size: .8125rem;
+}
+.review-chamber-pill[data-warning="true"], .review-verdict-expiry[data-warning="true"] {
+  background: var(--tone-saffron-bg);
+  color: var(--tone-saffron-fg);
+  padding-inline: .375rem;
+  border-radius: var(--radius-control);
+}
+.review-chamber-pill time { margin-inline-start: auto; font-weight: 550; }
+.review-decision-amount .type-figure {
+  font-size: clamp(1.6rem, 2.5vw, 2.5rem);
+  line-height: 1.2;
+  letter-spacing: -.03em;
+  overflow-wrap: anywhere;
+}
+.review-card-download-btn {
+  color: var(--brand);
+  text-decoration: underline;
+  text-underline-offset: .2rem;
+  min-block-size: 1.75rem;
+}
+.review-card-cta {
+  color: var(--field-ink);
+  background: var(--field);
+  border-radius: var(--radius-action);
+  min-height: 3rem;
   font-weight: 500;
-  transition: transform 140ms var(--ease-enter), opacity 140ms var(--ease-enter);
 }
-
-.review-card-cta:hover:not(:disabled) {
-  transform: translateY(-1px);
-  opacity: .95;
+.review-card-cta:hover { box-shadow: inset 0 0 0 2px var(--field-stroke); }
+.review-card-cta:disabled { background: var(--well); color: var(--ink-3); }
+.review-decision-proof, #sealed-confirmation {
+  border-block-start: 1px solid var(--hairline);
+  margin-block-start: 1rem;
+  padding-block-start: .75rem;
 }
-
-.review-card-cta:disabled {
-  background: var(--well);
-  color: var(--ink-3);
-  border-color: var(--rule);
-  box-shadow: none;
-  cursor: not-allowed;
+.review-decision-proof > dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  justify-content: space-between;
 }
-
-[data-scheme="dark"] .review-card-cta {
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--glacier) 92%, var(--on-glacier) 8%),
-    var(--glacier)
-  );
-  color: var(--canvas);
-  border-color: color-mix(in oklch, var(--on-glacier) 32%, transparent);
+.review-decision-proof > dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .125rem .5rem;
+  min-inline-size: 0;
 }
-
-.review-desk[data-panorama="true"] .review-decision-proof {
-  margin: 0 .75rem .85rem;
-  padding: .75rem .85rem;
-  border-radius: .45rem;
-  background: var(--well);
+.review-decision-proof .firn-caution-border { margin-block-start: 1rem; }
+@media (min-width: 40rem) {
+  .review-decision-chamber {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: .75rem 1.5rem;
+  }
+  .review-chamber-bubble { grid-column: 1 / -1; }
+  .review-card-footer {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 1.5rem;
+  }
+  .review-card-footer-meta { align-items: start; flex-direction: column; }
 }
-
-.review-desk[data-panorama="true"] .review-decision-proof > dl {
-  border-block-start: 0;
-  padding-block-start: 0;
-}
-
-.review-desk[data-panorama="true"] #sealed-confirmation {
-  margin-inline: 1.5rem;
-  margin-block-end: 1.25rem;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-body {
-  padding: 1.15rem 1.5rem .85rem;
-  gap: 1rem 1.5rem;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-proof {
-  margin-inline: 1.5rem;
-  margin-block-end: 1.35rem;
+@media (max-width: 39.99rem) {
+  .review-card-emblem { display: none; }
+  .review-decision-heading { padding-inline: .625rem; }
+  .review-chamber-bubble { font-size: .6875rem; }
+  .review-chamber-expiry { gap: .375rem; }
+  .review-card-download-btn { min-height: 2.75rem; }
+  .review-decision-actions:has(.review-card-footer) { margin-block: -.4rem; }
 }
 
 /* Sealed Hardware-Verification Receipt: spacious 2-column ledger sheet (decoded fields left, JSON right) */
@@ -1214,22 +1010,11 @@ main:not(.workbench-canvas) .workbench-route-content {
     gap: 1.75rem;
   }
 
-  .review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-body {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, .9fr);
-  }
-
-  .review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-certificate {
-    padding-block-start: 0;
-    border-block-start: 0;
-    border-inline-start-width: 1px;
-    border-inline-start-style: solid;
-    padding-inline-start: 1.5rem;
-  }
 }
 
-/* Dusk-Plum glass-edged evidence anchor pills (mobile grid -> full-bleed radial constellation on desktop). */
+/* Evidence anchor pills: 2x2 grid on mobile -> mathematically aligned along the 4 diagonal rays on desktop. */
 .review-evidence-branches {
-  margin-block-start: 1.35rem;
+  margin-block-start: 1.15rem;
   position: relative;
   z-index: 2;
 }
@@ -1237,7 +1022,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 .review-evidence-branches ul {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: .6rem;
+  gap: .55rem;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1254,62 +1039,49 @@ main:not(.workbench-canvas) .workbench-route-content {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: .45rem;
+  gap: .4rem;
   inline-size: 100%;
   min-block-size: 2.75rem;
-  padding: .45rem .95rem .45rem .55rem;
+  padding: .3rem .85rem .3rem .6rem;
   border-radius: 9999px;
-  background: var(--glacier);
-  color: var(--on-glacier);
-  border: 1px solid color-mix(in oklch, var(--on-glacier) 18%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 22%, transparent),
-    0 8px 20px -8px color-mix(in oklch, var(--glacier-field) 42%, transparent);
-  font-size: .8125rem;
+  background: var(--surface);
+  color: var(--brand);
+  border: 1px solid var(--line-control);
+  box-shadow: none;
+  font-size: .78125rem;
   font-weight: 500;
   line-height: 1.25;
   text-decoration: none;
-  transition: background-color 140ms var(--ease-enter), transform 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+  transition: border-color 140ms var(--ease-enter), color 140ms var(--ease-enter), background-color 140ms var(--ease-enter);
 }
 
 .review-cobalt-pill:hover {
-  background: color-mix(in oklch, var(--glacier) 82%, var(--ember-ink) 18%);
-  border-color: color-mix(in oklch, var(--on-glacier) 38%, transparent);
-  transform: translateY(-1px);
+  border-color: var(--glacier);
+  color: var(--glacier);
 }
 
 [data-scheme="dark"] .review-cobalt-pill {
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--lilac-wash) 90%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-  color: var(--on-glacier);
-  border-color: color-mix(in oklch, var(--glacier) 45%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 16%, transparent),
-    0 10px 24px -8px color-mix(in oklch, var(--glacier-field) 80%, transparent);
+  background: var(--surface);
+  color: var(--brand);
+  border: 1px solid var(--line-control);
 }
 
 [data-scheme="dark"] .review-cobalt-pill:hover {
   border-color: var(--glacier);
+  color: var(--glacier);
 }
 
+/* Minimal inline glyph seated inside each interactive constellation anchor. */
 .review-pill-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 1.5rem;
-  block-size: 1.5rem;
-  border-radius: 9999px;
-  background: color-mix(in oklch, var(--on-glacier) 15%, transparent);
-  color: var(--on-glacier);
-  flex-shrink: 0;
-}
-
-[data-scheme="dark"] .review-pill-icon {
-  background: color-mix(in oklch, var(--glacier) 20%, transparent);
+  inline-size: 1rem;
+  block-size: 1rem;
+  border-radius: 0;
+  background: transparent;
   color: var(--glacier);
+  flex-shrink: 0;
 }
 
 .review-pill-label {
@@ -1317,7 +1089,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .review-pill-metric {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
   font-weight: 400;
   white-space: nowrap;
 }
@@ -1350,8 +1122,17 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 }
 
+/* Desktop 4-Ray Diagonal Constellation: card, rays, dots, inner pills, and outer pills share ONE 0..100% stage. */
 @media (min-width: 64rem) {
-  .review-constellation-band:not([data-sealed="true"]) .review-constellation-rays {
+  .review-certificate-scene:not([data-sealed="true"]) {
+    display: grid;
+    place-items: center;
+    padding-inline: 0;
+    min-block-size: 0;
+    --certificate-width: min(49vw, 42rem);
+  }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-constellation-rays {
     display: block;
     position: absolute;
     inset: 0;
@@ -1362,112 +1143,17 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 
   .review-ray-primary {
-    stroke: color-mix(in oklch, var(--glacier) 34%, var(--line-control));
-    stroke-opacity: .64;
-    stroke-width: 1.15;
-  }
-
-  .review-ray-secondary {
-    stroke: color-mix(in oklch, var(--slate-mark) 42%, transparent);
-    stroke-width: .9;
-  }
-
-  .review-ray-dot {
-    fill: var(--glacier);
-  }
-
-  .review-ray-dot-poppy {
-    fill: var(--ember-mark);
-  }
-
-  .review-ray-dot-muted {
-    fill: color-mix(in oklch, var(--glacier) 46%, var(--slate-mark));
+    stroke: color-mix(in oklch, var(--glacier) 38%, var(--line-control));
+    stroke-opacity: .68;
+    stroke-width: 1;
   }
 
   [data-scheme="dark"] .review-ray-primary {
-    stroke: color-mix(in oklch, var(--glacier) 36%, var(--line-control));
-    stroke-opacity: .52;
+    stroke: color-mix(in oklch, var(--glacier) 42%, var(--line-control));
+    stroke-opacity: .56;
   }
 
-  [data-scheme="dark"] .review-ray-secondary {
-    stroke: color-mix(in oklch, var(--glacier) 22%, transparent);
-  }
-
-  [data-scheme="dark"] .review-ray-dot {
-    fill: var(--lilac-mark);
-  }
-
-  [data-scheme="dark"] .review-ray-dot-poppy {
-    fill: var(--glacier);
-  }
-
-  [data-scheme="dark"] .review-ray-dot-muted {
-    fill: color-mix(in oklch, var(--glacier) 48%, var(--slate-mark));
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) {
-    grid-template-columns: minmax(0, 1fr) var(--certificate-width) minmax(0, 1fr);
-    align-items: start;
-    min-block-size: 36rem;
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) > aside {
-    grid-area: 1 / 2;
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches {
-    grid-area: 1 / 1 / 2 / -1;
-    align-self: start;
-    margin-block-start: 8.75rem;
-    pointer-events: none;
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches ul {
-    grid-template-columns: minmax(0, 1fr) var(--certificate-width) minmax(0, 1fr);
-    column-gap: 0;
-    row-gap: 13.75rem;
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(1) {
-    grid-area: 1 / 1;
-    justify-content: flex-end;
-    padding-inline-end: clamp(2.5rem, 5vw, 5.25rem);
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(2) {
-    grid-area: 1 / 3;
-    justify-content: flex-start;
-    padding-inline-start: clamp(2.5rem, 5vw, 5.25rem);
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(3) {
-    grid-area: 2 / 1;
-    justify-content: flex-end;
-    padding-inline-end: clamp(2.5rem, 5vw, 5.25rem);
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(4) {
-    grid-area: 2 / 3;
-    justify-content: flex-start;
-    padding-inline-start: clamp(2.5rem, 5vw, 5.25rem);
-  }
-
-  .review-certificate-scene:not([data-sealed="true"]) .review-cobalt-pill {
-    inline-size: fit-content;
-    max-inline-size: 100%;
-    pointer-events: auto;
-  }
-}
-
-/* Outer frosted muted dusty rose-mauve glass telemetry chips along the 4 diagonal spokes (>= 82rem). */
-@media (min-width: 82rem) {
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-constellation-satellites {
+  .review-certificate-scene:not([data-sealed="true"]) .review-constellation-dots {
     display: block;
     position: absolute;
     inset: 0;
@@ -1475,176 +1161,78 @@ main:not(.workbench-canvas) .workbench-route-content {
     z-index: 1;
   }
 
-  .review-satellite-pill {
+  .review-ray-node {
     position: absolute;
-    display: inline-flex;
-    align-items: center;
-    padding: .35rem .85rem;
+    inline-size: .375rem;
+    block-size: .375rem;
     border-radius: 9999px;
-    background: color-mix(in oklch, var(--glacier) 74%, var(--paper));
-    color: var(--on-glacier);
-    border: 1px solid color-mix(in oklch, var(--on-glacier) 24%, transparent);
-    backdrop-filter: blur(12px) saturate(125%);
-    -webkit-backdrop-filter: blur(12px) saturate(125%);
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 20%, transparent),
-      var(--shadow-card);
-    font-size: .75rem;
-    font-weight: 500;
-    line-height: 1.2;
-    white-space: nowrap;
-    max-inline-size: 15.5rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    background: var(--glacier);
+    transform: translate(-50%, -50%);
   }
 
-  [data-scheme="dark"] .review-satellite-pill {
-    background: color-mix(in oklch, var(--lilac-wash) 78%, var(--surface) 22%);
-    color: var(--ink-2);
-    border: 1px solid color-mix(in oklch, var(--glacier) 24%, var(--line-hair));
-    box-shadow:
-      inset 0 1px 0 color-mix(in oklch, var(--on-glacier) 10%, transparent),
-      var(--shadow-card);
+  [data-scheme="dark"] .review-ray-node {
+    background: var(--glacier);
   }
 
-  .review-satellite-ul {
-    inset-block-start: 4.5rem;
-    inset-inline-start: 0;
+  .review-ray-node-mid {
+    display: none;
   }
 
-  .review-satellite-ur {
-    inset-block-start: 4.5rem;
-    inset-inline-end: 0;
+  /* 64rem..79.99rem coordinates along y = 7.5 + 0.78534 * x */
+  .review-ray-node-ul-in { inset-inline-start: 22%; inset-block-start: 24.8%; }
+  .review-ray-node-ll-in { inset-inline-start: 22%; inset-block-start: 75.2%; }
+  .review-ray-node-ur-in { inset-inline-start: 78%; inset-block-start: 24.8%; }
+  .review-ray-node-lr-in { inset-inline-start: 78%; inset-block-start: 75.2%; }
+
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches {
+    position: absolute;
+    inset: 0;
+    margin-block-start: 0;
+    pointer-events: none;
+    z-index: 2;
   }
 
-  .review-satellite-ll {
-    inset-block-end: 4.25rem;
-    inset-inline-start: 0;
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches ul {
+    position: relative;
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
   }
 
-  .review-satellite-lr {
-    inset-block-end: 4.25rem;
-    inset-inline-end: 0;
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li {
+    position: absolute;
+    transform: translate(-50%, -50%);
   }
-}
 
-/* Editorial Mixed Sans + Italic-Serif Dusk-Plum Section Statement with warm Poppy-Vermilion star. */
-.review-editorial-statement {
-  display: grid;
-  justify-items: center;
-  gap: .75rem;
-  padding-block: clamp(1.5rem, 3.2vw, 2.75rem) clamp(.5rem, 1.5vw, 1.25rem);
-  text-align: center;
-}
+  /* 64rem..79.99rem inner pills locked dead-center on the 4 diagonal rays (x = 13% / 87%) */
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(1) {
+    inset-inline-start: 13%;
+    inset-block-start: 17.7%;
+  }
 
-.review-editorial-star {
-  color: var(--ember-mark);
-}
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(2) {
+    inset-inline-start: 87%;
+    inset-block-start: 17.7%;
+  }
 
-[data-scheme="dark"] .review-editorial-star {
-  color: var(--glacier);
-}
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(3) {
+    inset-inline-start: 13%;
+    inset-block-start: 82.3%;
+  }
 
-.review-editorial-heading {
-  max-inline-size: 24ch;
-  margin: 0;
-  color: var(--glacier);
-  font-family: var(--font-sans);
-  font-size: clamp(1.85rem, 3.2vw, 2.75rem);
-  font-weight: 400;
-  letter-spacing: -0.025em;
-  line-height: 1.12;
-  text-wrap: balance;
-}
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(4) {
+    inset-inline-start: 87%;
+    inset-block-start: 82.3%;
+  }
 
-[data-scheme="dark"] .review-editorial-heading {
-  color: var(--ink);
-}
-
-.review-editorial-em {
-  font-family: var(--font-display);
-  font-style: italic;
-  font-weight: 400;
-  letter-spacing: -0.01em;
-}
-
-[data-scheme="dark"] .review-editorial-em {
-  color: var(--glacier);
-}
-
-.review-editorial-sub {
-  max-inline-size: 56ch;
-  color: var(--ink-2);
-  text-wrap: pretty;
-}
-
-.review-decision.firn-rail-card {
-  border-radius: 1rem;
-  padding: clamp(1rem, 2.4vw, 2rem);
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
-}
-
-.review-decision-heading,
-.review-decision-body,
-.review-decision-proof {
-  min-inline-size: 0;
-}
-
-.review-decision-heading {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: .5rem 1rem;
-  padding-block-end: .8rem;
-  border-block-end: 1px solid var(--rule);
-}
-
-.review-decision-body {
-  display: grid;
-  align-items: start;
-  gap: clamp(.8rem, 2.15vw, 2.25rem);
-  padding-block: .95rem;
-}
-
-.review-decision-body > * {
-  min-inline-size: 0;
-}
-
-.review-decision-values {
-  display: grid;
-  gap: .4rem;
-}
-
-.review-decision-amount {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0 .75rem;
-  margin-block-end: .2rem;
-}
-
-.review-decision-amount .type-figure {
-  font-size: clamp(1.2rem, 2.1vw, 1.65rem);
-  line-height: 1.16;
-}
-
-.review-decision-proof > dl {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: .65rem 2rem;
-}
-
-.review-decision-proof > dl > * {
-  margin-block: 0;
-  min-inline-size: 0;
-}
-
-.review-decision-proof .firn-caution-border {
-  margin-block-start: 1rem;
+  .review-certificate-scene:not([data-sealed="true"]) .review-pill-label { white-space: normal; }
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li { max-width: 23vw; }
+  .review-certificate-scene:not([data-sealed="true"]) .review-cobalt-pill {
+    inline-size: fit-content;
+    min-block-size: 2.1rem;
+    padding: .28rem .85rem .28rem .35rem;
+    pointer-events: auto;
+  }
 }
 
 .review-lifecycle {
@@ -1659,38 +1247,28 @@ main:not(.workbench-canvas) .workbench-route-content {
   padding-block-start: .3rem;
 }
 
-@media (min-width: 52rem) {
-  .review-decision-body {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, .91fr);
-  }
-
-  .review-decision-certificate {
-    padding-block-start: 0;
-    border-block-start: 0;
-    border-inline-start-width: 1px;
-    border-inline-start-style: solid;
-    padding-inline-start: clamp(.8rem, 2.15vw, 2.25rem);
-  }
-}
-
 @media (max-width: 63.99rem) {
   .review-desktop-export {
     display: none;
   }
 }
 
+@media (max-width: 23.99rem) {
+  .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof > dl > div {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: .15rem;
+  }
+}
+
 @media (max-width: 40rem) {
   .viz-verdict-content {
-    padding-block: 1.75rem 1.25rem;
+    padding-block: 1.35rem 0;
   }
 
-  .viz-verdict-horizon {
-    block-size: clamp(12.5rem, 48vw, 16rem);
-  }
+  .review-horizon-actions { margin-block: .15rem 0; }
 
-  .viz-verdict-horizon::before {
-    background-position: center 44%;
-  }
+  .viz-verdict-horizon { block-size: 7rem; }
 
   .review-lifecycle > nav {
     flex-basis: 100%;
@@ -1720,10 +1298,9 @@ main:not(.workbench-canvas) .workbench-route-content {
     border-block-end: 1px solid ButtonBorder;
   }
 
-  .viz-verdict[data-layout="panorama"]::after,
-  .viz-verdict-horizon,
+  .alpine-horizon,
   .review-constellation-rays,
-  .review-constellation-satellites {
+  .review-constellation-dots {
     display: none;
   }
 
@@ -1731,8 +1308,12 @@ main:not(.workbench-canvas) .workbench-route-content {
     padding-block: 2rem 1.5rem;
   }
 
+  .review-horizon-actions { margin-block: .15rem 0; }
+
   .review-desk[data-panorama="true"] .review-decision-heading,
-  .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
+  .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber,
+  .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset,
+  .review-chamber-bubble {
     --ink: CanvasText;
     --ink-2: CanvasText;
     --ink-3: CanvasText;
@@ -1748,7 +1329,9 @@ main:not(.workbench-canvas) .workbench-route-content {
   .viz-verdict[data-layout="panorama"] .review-horizon-action,
   .operate-glass-btn,
   .operate-poppy-btn,
-  .operate-glass-tab {
+  .operate-glass-tab,
+  .workbench-utilities .workbench-utility-outline,
+  .workbench-utilities .workbench-utility-solid {
     color: ButtonText;
     background: ButtonFace;
     border: 1px solid ButtonBorder;
@@ -1758,10 +1341,6 @@ main:not(.workbench-canvas) .workbench-route-content {
     background: Canvas;
     color: CanvasText;
     border-block-end: 1px solid ButtonBorder;
-  }
-
-  .operate-hero-band::after {
-    display: none;
   }
 
   .operate-glass-tray {
@@ -1775,9 +1354,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 
   .review-verdict-expiry[data-warning="true"],
-  .review-stack-item,
-  .review-editorial-heading,
-  .review-editorial-star {
+  .review-decision-heading {
     color: CanvasText;
   }
 }

@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   DOCS_BASE_PATH: /hcl-position-manager
@@ -32,22 +32,48 @@ jobs:
           cache: "npm"
           cache-dependency-path: apps/docs/package-lock.json
 
-      - name: Install Docs Dependencies (npm ci)
-        run: npm --prefix apps/docs ci
-
-      - name: Audit Docs Dependencies (0 High/Critical CVEs)
-        run: npm --prefix apps/docs audit --audit-level=high
-
-      - name: Stage 1 — Zero-Drift Docs, HCL Compile & Hygiene Check
-        run: cargo run --locked -p xtask -- docs check
-
-      - name: Stage 2 — Build Vocs Full-Static Site & Audit Agent Markdown
+      - name: Stage 1 (xtask docs check) & Stage 2 (npm ci, audit, Vocs build, audit-md) in Parallel
         run: |
-          npm --prefix apps/docs run build
-          npm --prefix apps/docs run audit-md
+          set -euo pipefail
+          LOG_DIR="$(mktemp -d)"
+          trap 'rm -rf "${LOG_DIR}"' EXIT
+
+          # Stage 1 (`xtask docs check`) is read-only and skips apps/docs/{node_modules,.vocs,docs/dist}.
+          # Stage 2 writes exclusively into apps/docs/{node_modules,.vocs,docs/dist}.
+          (
+            cargo run --locked -p xtask -- docs check
+          ) >"${LOG_DIR}/stage1.log" 2>&1 &
+          PID_S1=$!
+
+          (
+            npm --prefix apps/docs ci
+            npm --prefix apps/docs audit --audit-level=high
+            npm --prefix apps/docs run build
+            npm --prefix apps/docs run audit-md
+          ) >"${LOG_DIR}/stage2.log" 2>&1 &
+          PID_S2=$!
+
+          RC_S1=0
+          wait "${PID_S1}" || RC_S1=$?
+          RC_S2=0
+          wait "${PID_S2}" || RC_S2=$?
+
+          echo "=== Stage 1 — Zero-Drift Docs, HCL Compile & Hygiene Check (exit=${RC_S1}) ==="
+          cat "${LOG_DIR}/stage1.log"
+          echo "=== Stage 2 — npm ci, Audit, Vocs Static Build & Agent Markdown Audit (exit=${RC_S2}) ==="
+          cat "${LOG_DIR}/stage2.log"
+
+          if [[ "${RC_S1}" -ne 0 ]] || [[ "${RC_S2}" -ne 0 ]]; then
+            exit 1
+          fi
 
       - name: Stage 3 — Assemble Stable Rustdoc, Root .md Mirrors & llms*.txt
         run: |
+          # Reuse Stage 1 intermediates for PRs. xtask still recreates the
+          # staging directory and deployed builds keep their original layout.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            export CARGO_BUILD_BUILD_DIR="$GITHUB_WORKSPACE/target"
+          fi
           cargo run --locked -p xtask -- docs assemble \
             --base-path "${DOCS_BASE_PATH}" \
             --site-origin "${DOCS_SITE_ORIGIN}"

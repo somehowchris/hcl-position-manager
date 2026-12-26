@@ -51,10 +51,13 @@ pub use passes::{
     BundleGuardRequirement, DEFAULT_MIN_PRE_ASYNC_GAS_RESERVE_WEI,
     DEFAULT_WAVE0_TX_GAS_FEE_PER_NODE_WEI, FlowPlannerConfig, MAINNET_USDT_ADDRESS,
     OptimizationAccumulator, PinnedVaultRate, PlannedBundle, PreAsyncDecision, RewriteWitness,
-    SwapConsolidation, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, WaveAdmissionOutcome,
+    SwapConsolidation, SwapGroupFeeDelta, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance,
+    WaveAdmissionOutcome,
 };
 pub use planner::{
     FlowPlanOutput, FlowPlanner, VerifiedBundleAttestation, compute_plan_id,
     recompute_plan_output_approval_eligibility,
 };
-pub use route_fill::{FilledRouteRecord, RouteFillConfig, RouteFillReport, fill_routed_queries};
+pub use route_fill::{
+    FilledRouteRecord, RouteFillConfig, RouteFillPricing, RouteFillReport, fill_routed_queries,
+};

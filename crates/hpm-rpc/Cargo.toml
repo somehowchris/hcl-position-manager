@@ -14,7 +14,9 @@ alloy-rpc-client.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 alloy-transport-http.workspace = true
+brotli = { version = "8.0.2", default-features = false, features = ["std"] }
 bytes.workspace = true
+futures-util.workspace = true
 hpm-domain.workspace = true
 scc.workspace = true
 serde.workspace = true

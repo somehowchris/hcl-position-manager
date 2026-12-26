@@ -28,6 +28,7 @@ use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use hpm_domain::{
     AssetId, AssetKind, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
     MetamorphicPolicy, PlanId, PositionId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
+    SwapWireAbi,
 };
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
 use hpm_fork_proofs::{
@@ -43,7 +44,11 @@ use hpm_indexer::{
     PoolSeed, TickHydrationMode, compute_univ4_pool_id, discover_chain_pools,
     hydrate_pool_snapshot_with,
 };
-use hpm_pool_state::{AddressBytes, CustodyKind, PoolKindTag, PoolSnapshot, TokenId, UniV4PoolKey};
+use hpm_pool_state::{
+    AddressBytes, CustodyKind, PmmFlavor, PoolBitmaps, PoolGraphCsr, PoolId, PoolKindTag,
+    PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolVenueMeta, ProactivePmmSoA, ShiftedCpSoA,
+    ShiftedFlavor, TokenId, TokenMeta, U256Bytes, UniV4PoolKey,
+};
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
     uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
@@ -145,6 +150,11 @@ mod quote_abi {
             function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
         }
 
+        /// Canonical Curve `CryptoSwap` v2 / TwoCrypto-NG / TriCrypto-NG `get_dy` read-only quote entrypoint.
+        interface ICurveCryptoQuote {
+            function get_dy(uint256 i, uint256 j, uint256 dx) external view returns (uint256);
+        }
+
         /// Canonical ERC-4626 `previewDeposit` / `previewRedeem` read-only quote entrypoints.
         interface IErc4626PreviewQuote {
             function previewDeposit(uint256 assets) external view returns (uint256);
@@ -154,8 +164,8 @@ mod quote_abi {
 }
 
 use quote_abi::{
-    IAeroMetaquoter, ICurveNgQuote, IErc4626PreviewQuote, IUniswapV2Router02Quote,
-    IUniswapV3QuoterV2, IUniswapV4Quoter,
+    IAeroMetaquoter, ICurveCryptoQuote, ICurveNgQuote, IErc4626PreviewQuote,
+    IUniswapV2Router02Quote, IUniswapV3QuoterV2, IUniswapV4Quoter,
 };
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1104,24 @@ async fn offline_mock_rpc_factory_discovery_nine_family_hydration_convex_routing
     });
     rpc.answer_default(
         bal_vault,
+        balancer_ext::getHooksConfigCall { pool: p_bal }.abi_encode(),
+        (
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Address::ZERO,
+        )
+            .abi_encode(),
+    );
+    rpc.answer_default(
+        bal_vault,
         balancer_ext::getPoolTokenInfoCall { pool: p_bal }.abi_encode(),
         balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
             &balancer_ext::getPoolTokenInfoReturn {
@@ -1220,6 +1248,18 @@ async fn offline_mock_rpc_factory_discovery_nine_family_hydration_convex_routing
         erc20_abi::balanceOfCall { account: vault_eth }.abi_encode(),
         vault_assets.abi_encode(),
     );
+
+    for units in [100_u128, 1_000] {
+        let sample = U256::from(units * WAD);
+        for call in [
+            erc4626_abi::convertToAssetsCall { shares: sample }.abi_encode(),
+            erc4626_abi::convertToSharesCall { assets: sample }.abi_encode(),
+            erc4626_abi::previewDepositCall { assets: sample }.abi_encode(),
+            erc4626_abi::previewRedeemCall { shares: sample }.abi_encode(),
+        ] {
+            rpc.answer_default(vault_eth, call, sample.abi_encode());
+        }
+    }
 
     let shared_rpc = Arc::new(RwLock::new(rpc));
     let client = serve_mock_rpc(Arc::clone(&shared_rpc), Chain::Base).await;
@@ -1934,28 +1974,34 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
         else {
             continue;
         };
+        let venue_meta = hyd.snapshot.venue_meta(leg.pool_id);
+        let venue_proto = venue_meta.map(|m| m.protocol_id);
         match leg.protocol_tag {
-            PoolKindTag::UniV2 if v2_router.is_some() => {
-                let target = v2_router.unwrap();
-                let calldata = IUniswapV2Router02Quote::getAmountsOutCall {
-                    amountIn: leg.amount_in,
-                    path: vec![t_in, t_out],
+            PoolKindTag::UniV2 => {
+                if matches!(venue_proto, None | Some(ProtocolId::UniswapV2))
+                    && let Some(target) = v2_router
+                {
+                    let calldata = IUniswapV2Router02Quote::getAmountsOutCall {
+                        amountIn: leg.amount_in,
+                        path: vec![t_in, t_out],
+                    }
+                    .abi_encode();
+                    let sim_erpc = Arc::clone(&erpc);
+                    let ret = tokio::task::spawn_blocking(move || {
+                        execute_revm_read_call(sim_erpc, header, target, calldata)
+                    })
+                    .await
+                    .expect("REVM task joins");
+                    let amounts =
+                        IUniswapV2Router02Quote::getAmountsOutCall::abi_decode_returns(&ret)
+                            .expect("decode UniV2 getAmountsOut");
+                    let revm_out = *amounts.last().expect("output amount");
+                    assert_eq!(
+                        revm_out, leg.expected_amount_out,
+                        "live {chain:?} UniV2 Stage-4 vs local REVM 43 must match to 0 wei"
+                    );
+                    revm_verified_legs = revm_verified_legs.saturating_add(1);
                 }
-                .abi_encode();
-                let sim_erpc = Arc::clone(&erpc);
-                let ret = tokio::task::spawn_blocking(move || {
-                    execute_revm_read_call(sim_erpc, header, target, calldata)
-                })
-                .await
-                .expect("REVM task joins");
-                let amounts = IUniswapV2Router02Quote::getAmountsOutCall::abi_decode_returns(&ret)
-                    .expect("decode UniV2 getAmountsOut");
-                let revm_out = *amounts.last().expect("output amount");
-                assert_eq!(
-                    revm_out, leg.expected_amount_out,
-                    "live {chain:?} UniV2 Stage-4 vs local REVM 43 must match to 0 wei"
-                );
-                revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
             PoolKindTag::AeroV2 => {
                 let target = leg.pool_address;
@@ -1982,120 +2028,133 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
                 );
                 revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
-            PoolKindTag::UniV3 if v3_quoter.is_some() => {
-                let target = v3_quoter.unwrap();
-                let row = hyd
-                    .snapshot
-                    .uni_v3
-                    .addresses
-                    .iter()
-                    .position(|a| a.to_address() == leg.pool_address)
-                    .expect("UniV3 row");
-                let fee_ppm = hyd.snapshot.uni_v3.fee_ppm[row];
-                let calldata = IUniswapV3QuoterV2::quoteExactInputSingleCall {
-                    params: IUniswapV3QuoterV2::QuoteExactInputSingleParams {
-                        tokenIn: t_in,
-                        tokenOut: t_out,
-                        amountIn: leg.amount_in,
-                        fee: alloy_primitives::Uint::<24, 1>::try_from(fee_ppm).expect("uint24"),
-                        sqrtPriceLimitX96: alloy_primitives::Uint::<160, 3>::ZERO,
-                    },
-                }
-                .abi_encode();
-                let sim_erpc = Arc::clone(&erpc);
-                let ret = tokio::task::spawn_blocking(move || {
-                    execute_revm_read_call(sim_erpc, header, target, calldata)
-                })
-                .await
-                .expect("REVM task joins");
-                let decoded =
-                    IUniswapV3QuoterV2::quoteExactInputSingleCall::abi_decode_returns(&ret)
-                        .expect("decode UniV3 QuoterV2");
-                let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
-                let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
-                assert!(
-                    diff <= max_tol,
-                    "live {chain:?} UniV3 Stage-4 ({}) vs REVM 43 QuoterV2 ({}) exceeded 2 bps tolerance",
-                    leg.expected_amount_out,
-                    decoded.amountOut
-                );
-                revm_verified_legs = revm_verified_legs.saturating_add(1);
-            }
-            PoolKindTag::AeroCl if aero_metaquoter.is_some() => {
-                let target = aero_metaquoter.unwrap();
-                let calldata = IAeroMetaquoter::quoteExactInputSingleV3Call {
-                    pool: leg.pool_address,
-                    tokenIn: t_in,
-                    amountIn: leg.amount_in,
-                    sqrtPriceLimitX96: alloy_primitives::Uint::<160, 3>::ZERO,
-                }
-                .abi_encode();
-                let sim_erpc = Arc::clone(&erpc);
-                let ret = tokio::task::spawn_blocking(move || {
-                    execute_revm_read_call(sim_erpc, header, target, calldata)
-                })
-                .await
-                .expect("REVM task joins");
-                let decoded =
-                    IAeroMetaquoter::quoteExactInputSingleV3Call::abi_decode_returns(&ret)
-                        .expect("decode Aero Metaquoter quoteExactInputSingleV3");
-                let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
-                let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
-                assert!(
-                    diff <= max_tol,
-                    "live {chain:?} AeroCl Stage-4 ({}) vs REVM 43 Metaquoter ({}) exceeded 2 bps tolerance",
-                    leg.expected_amount_out,
-                    decoded.amountOut
-                );
-                revm_verified_legs = revm_verified_legs.saturating_add(1);
-            }
-            PoolKindTag::UniV4 if v4_quoter.is_some() => {
-                let target = v4_quoter.unwrap();
-                let loc = hyd
-                    .snapshot
-                    .csr
-                    .locator(leg.pool_id)
-                    .expect("UniV4 pool locator");
-                let row = usize::try_from(loc.row_index).expect("UniV4 row");
-                let key = hyd.snapshot.uni_v4.pool_keys[row];
-                let zero_for_one = t_in == key.currency0.to_address();
-                let exact_amount = u128::try_from(leg.amount_in).expect("UniV4 amount_in u128");
-                let calldata = IUniswapV4Quoter::quoteExactInputSingleCall {
-                    params: IUniswapV4Quoter::QuoteExactSingleParams {
-                        poolKey: IUniswapV4Quoter::PoolKey {
-                            currency0: key.currency0.to_address(),
-                            currency1: key.currency1.to_address(),
-                            fee: alloy_primitives::Uint::<24, 1>::try_from(key.fee)
+            PoolKindTag::UniV3 => {
+                if matches!(venue_proto, None | Some(ProtocolId::UniswapV3))
+                    && let Some(target) = v3_quoter
+                {
+                    let row = hyd
+                        .snapshot
+                        .uni_v3
+                        .addresses
+                        .iter()
+                        .position(|a| a.to_address() == leg.pool_address)
+                        .expect("UniV3 row");
+                    let fee_ppm = hyd.snapshot.uni_v3.fee_ppm[row];
+                    let calldata = IUniswapV3QuoterV2::quoteExactInputSingleCall {
+                        params: IUniswapV3QuoterV2::QuoteExactInputSingleParams {
+                            tokenIn: t_in,
+                            tokenOut: t_out,
+                            amountIn: leg.amount_in,
+                            fee: alloy_primitives::Uint::<24, 1>::try_from(fee_ppm)
                                 .expect("uint24"),
-                            tickSpacing: alloy_primitives::Signed::<24, 1>::try_from(
-                                key.tick_spacing,
-                            )
-                            .expect("int24"),
-                            hooks: key.hooks.to_address(),
+                            sqrtPriceLimitX96: alloy_primitives::Uint::<160, 3>::ZERO,
                         },
-                        zeroForOne: zero_for_one,
-                        exactAmount: exact_amount,
-                        hookData: AlloyBytes::new(),
-                    },
+                    }
+                    .abi_encode();
+                    let sim_erpc = Arc::clone(&erpc);
+                    let ret = tokio::task::spawn_blocking(move || {
+                        execute_revm_read_call(sim_erpc, header, target, calldata)
+                    })
+                    .await
+                    .expect("REVM task joins");
+                    let decoded =
+                        IUniswapV3QuoterV2::quoteExactInputSingleCall::abi_decode_returns(&ret)
+                            .expect("decode UniV3 QuoterV2");
+                    let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
+                    let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
+                    assert!(
+                        diff <= max_tol,
+                        "live {chain:?} UniV3 Stage-4 ({}) vs REVM 43 QuoterV2 ({}) exceeded 2 bps tolerance",
+                        leg.expected_amount_out,
+                        decoded.amountOut
+                    );
+                    revm_verified_legs = revm_verified_legs.saturating_add(1);
                 }
-                .abi_encode();
-                let sim_erpc = Arc::clone(&erpc);
-                let ret = tokio::task::spawn_blocking(move || {
-                    execute_revm_read_call(sim_erpc, header, target, calldata)
-                })
-                .await
-                .expect("REVM task joins");
-                let decoded = IUniswapV4Quoter::quoteExactInputSingleCall::abi_decode_returns(&ret)
-                    .expect("decode UniV4 V4Quoter");
-                let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
-                let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
-                assert!(
-                    diff <= max_tol,
-                    "live {chain:?} UniV4 Stage-4 ({}) vs REVM 43 V4Quoter ({}) exceeded 2 bps tolerance",
-                    leg.expected_amount_out,
-                    decoded.amountOut
-                );
-                revm_verified_legs = revm_verified_legs.saturating_add(1);
+            }
+            PoolKindTag::AeroCl => {
+                if matches!(
+                    venue_proto,
+                    None | Some(ProtocolId::AerodromeSlipstream | ProtocolId::AeroMetaDex)
+                ) && let Some(target) = aero_metaquoter
+                {
+                    let calldata = IAeroMetaquoter::quoteExactInputSingleV3Call {
+                        pool: leg.pool_address,
+                        tokenIn: t_in,
+                        amountIn: leg.amount_in,
+                        sqrtPriceLimitX96: alloy_primitives::Uint::<160, 3>::ZERO,
+                    }
+                    .abi_encode();
+                    let sim_erpc = Arc::clone(&erpc);
+                    let ret = tokio::task::spawn_blocking(move || {
+                        execute_revm_read_call(sim_erpc, header, target, calldata)
+                    })
+                    .await
+                    .expect("REVM task joins");
+                    let decoded =
+                        IAeroMetaquoter::quoteExactInputSingleV3Call::abi_decode_returns(&ret)
+                            .expect("decode Aero Metaquoter quoteExactInputSingleV3");
+                    let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
+                    let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
+                    assert!(
+                        diff <= max_tol,
+                        "live {chain:?} AeroCl Stage-4 ({}) vs REVM 43 Metaquoter ({}) exceeded 2 bps tolerance",
+                        leg.expected_amount_out,
+                        decoded.amountOut
+                    );
+                    revm_verified_legs = revm_verified_legs.saturating_add(1);
+                }
+            }
+            PoolKindTag::UniV4 => {
+                if matches!(venue_proto, None | Some(ProtocolId::UniswapV4))
+                    && let Some(target) = v4_quoter
+                {
+                    let loc = hyd
+                        .snapshot
+                        .csr
+                        .locator(leg.pool_id)
+                        .expect("UniV4 pool locator");
+                    let row = usize::try_from(loc.row_index).expect("UniV4 row");
+                    let key = hyd.snapshot.uni_v4.pool_keys[row];
+                    let zero_for_one = t_in == key.currency0.to_address();
+                    let exact_amount = u128::try_from(leg.amount_in).expect("UniV4 amount_in u128");
+                    let calldata = IUniswapV4Quoter::quoteExactInputSingleCall {
+                        params: IUniswapV4Quoter::QuoteExactSingleParams {
+                            poolKey: IUniswapV4Quoter::PoolKey {
+                                currency0: key.currency0.to_address(),
+                                currency1: key.currency1.to_address(),
+                                fee: alloy_primitives::Uint::<24, 1>::try_from(key.fee)
+                                    .expect("uint24"),
+                                tickSpacing: alloy_primitives::Signed::<24, 1>::try_from(
+                                    key.tick_spacing,
+                                )
+                                .expect("int24"),
+                                hooks: key.hooks.to_address(),
+                            },
+                            zeroForOne: zero_for_one,
+                            exactAmount: exact_amount,
+                            hookData: AlloyBytes::new(),
+                        },
+                    }
+                    .abi_encode();
+                    let sim_erpc = Arc::clone(&erpc);
+                    let ret = tokio::task::spawn_blocking(move || {
+                        execute_revm_read_call(sim_erpc, header, target, calldata)
+                    })
+                    .await
+                    .expect("REVM task joins");
+                    let decoded =
+                        IUniswapV4Quoter::quoteExactInputSingleCall::abi_decode_returns(&ret)
+                            .expect("decode UniV4 V4Quoter");
+                    let diff = decoded.amountOut.abs_diff(leg.expected_amount_out);
+                    let max_tol = decoded.amountOut / U256::from(5_000u64); // <= 2 bps
+                    assert!(
+                        diff <= max_tol,
+                        "live {chain:?} UniV4 Stage-4 ({}) vs REVM 43 V4Quoter ({}) exceeded 2 bps tolerance",
+                        leg.expected_amount_out,
+                        decoded.amountOut
+                    );
+                    revm_verified_legs = revm_verified_legs.saturating_add(1);
+                }
             }
             PoolKindTag::CurveNg => {
                 let target = leg.pool_address;
@@ -2138,51 +2197,109 @@ async fn verify_live_chain_discovery_routing_and_revm_parity(
                 );
                 revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
-            PoolKindTag::Erc4626 => {
+            PoolKindTag::CurveCrypto => {
                 let target = leg.pool_address;
-                let loc = hyd
+                let pool_tokens = hyd
                     .snapshot
                     .csr
-                    .locator(leg.pool_id)
-                    .expect("ERC-4626 pool locator");
-                let row = usize::try_from(loc.row_index).expect("ERC-4626 row");
-                let asset_tid = hyd.snapshot.erc4626.asset_token[row];
-                let is_deposit = hyd.snapshot.token_id(t_in) == Some(asset_tid);
-                let calldata = if is_deposit {
-                    IErc4626PreviewQuote::previewDepositCall {
-                        assets: leg.amount_in,
-                    }
-                    .abi_encode()
-                } else {
-                    IErc4626PreviewQuote::previewRedeemCall {
-                        shares: leg.amount_in,
-                    }
-                    .abi_encode()
-                };
+                    .tokens_for_pool(leg.pool_id)
+                    .expect("CurveCrypto pool tokens");
+                let tin_id = hyd
+                    .snapshot
+                    .token_id(t_in)
+                    .expect("CurveCrypto token_in id");
+                let tout_id = hyd
+                    .snapshot
+                    .token_id(t_out)
+                    .expect("CurveCrypto token_out id");
+                let i_idx = pool_tokens
+                    .iter()
+                    .position(|&t| t == tin_id)
+                    .expect("CurveCrypto i index");
+                let j_idx = pool_tokens
+                    .iter()
+                    .position(|&t| t == tout_id)
+                    .expect("CurveCrypto j index");
+                let calldata = ICurveCryptoQuote::get_dyCall {
+                    i: U256::from(i_idx),
+                    j: U256::from(j_idx),
+                    dx: leg.amount_in,
+                }
+                .abi_encode();
                 let sim_erpc = Arc::clone(&erpc);
                 let ret = tokio::task::spawn_blocking(move || {
                     execute_revm_read_call(sim_erpc, header, target, calldata)
                 })
                 .await
                 .expect("REVM task joins");
-                let revm_out = if is_deposit {
-                    IErc4626PreviewQuote::previewDepositCall::abi_decode_returns(&ret)
-                        .expect("decode ERC4626 previewDeposit")
-                } else {
-                    IErc4626PreviewQuote::previewRedeemCall::abi_decode_returns(&ret)
-                        .expect("decode ERC4626 previewRedeem")
-                };
+                let revm_out = ICurveCryptoQuote::get_dyCall::abi_decode_returns(&ret)
+                    .expect("decode CurveCrypto get_dy");
                 let diff = revm_out.abs_diff(leg.expected_amount_out);
                 let max_tol = revm_out / U256::from(5_000u64); // <= 2 bps
                 assert!(
                     diff <= max_tol,
-                    "live {chain:?} ERC-4626 Stage-4 ({}) vs REVM 43 preview ({}) exceeded 2 bps tolerance",
+                    "live {chain:?} CurveCrypto Stage-4 ({}) vs REVM 43 get_dy ({}) exceeded 2 bps tolerance",
                     leg.expected_amount_out,
                     revm_out
                 );
                 revm_verified_legs = revm_verified_legs.saturating_add(1);
             }
-            _ => {}
+            PoolKindTag::Erc4626 => {
+                if venue_meta.is_none_or(|m| m.wire_abi == SwapWireAbi::Erc4626Vault) {
+                    let target = leg.pool_address;
+                    let loc = hyd
+                        .snapshot
+                        .csr
+                        .locator(leg.pool_id)
+                        .expect("ERC-4626 pool locator");
+                    let row = usize::try_from(loc.row_index).expect("ERC-4626 row");
+                    let asset_tid = hyd.snapshot.erc4626.asset_token[row];
+                    let is_deposit = hyd.snapshot.token_id(t_in) == Some(asset_tid);
+                    let calldata = if is_deposit {
+                        IErc4626PreviewQuote::previewDepositCall {
+                            assets: leg.amount_in,
+                        }
+                        .abi_encode()
+                    } else {
+                        IErc4626PreviewQuote::previewRedeemCall {
+                            shares: leg.amount_in,
+                        }
+                        .abi_encode()
+                    };
+                    let sim_erpc = Arc::clone(&erpc);
+                    let ret = tokio::task::spawn_blocking(move || {
+                        execute_revm_read_call(sim_erpc, header, target, calldata)
+                    })
+                    .await
+                    .expect("REVM task joins");
+                    let revm_out = if is_deposit {
+                        IErc4626PreviewQuote::previewDepositCall::abi_decode_returns(&ret)
+                            .expect("decode ERC4626 previewDeposit")
+                    } else {
+                        IErc4626PreviewQuote::previewRedeemCall::abi_decode_returns(&ret)
+                            .expect("decode ERC4626 previewRedeem")
+                    };
+                    let diff = revm_out.abs_diff(leg.expected_amount_out);
+                    let max_tol = revm_out / U256::from(5_000u64); // <= 2 bps
+                    assert!(
+                        diff <= max_tol,
+                        "live {chain:?} ERC-4626 Stage-4 ({}) vs REVM 43 preview ({}) exceeded 2 bps tolerance",
+                        leg.expected_amount_out,
+                        revm_out
+                    );
+                    revm_verified_legs = revm_verified_legs.saturating_add(1);
+                }
+            }
+            PoolKindTag::Balancer
+            | PoolKindTag::Pendle
+            | PoolKindTag::GyroElliptic
+            | PoolKindTag::DiscreteBin
+            | PoolKindTag::ProactivePmm
+            | PoolKindTag::ShiftedCp => {
+                // Stage-4 exact U256 sequential replay parity is already enforced above; live
+                // single-call REVM quoter dispatch for these families uses protocol-specific
+                // vaults/quoters (Balancer Vault / Pendle Router / LB Quoter / DODO / WOOFi / Fluid).
+            }
         }
     }
 
@@ -2263,4 +2380,260 @@ async fn live_mainnet_anvil_fork_discovery_routing_and_revm_parity() {
         "uniswap_v3_quoter_v2_eth",
     ))
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Offline generalized PoolVenueMeta -> ConvexRouter -> venue resolution
+//         -> SwapBatchLowering end-to-end invariant check (Fluid DEX + WOOFi sPMM)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn generalized_venue_meta_routing_resolution_and_lowering_end_to_end() {
+    use hpm_lowering::{
+        EncodedSwapBatch, FLUID_DEX_SWAP_IN_SELECTOR, SwapBatchLeg, SwapBatchLowering,
+        SwapBatchPlan, SwapVenueEncoding, WOOFI_ROUTER_SWAP_SELECTOR,
+    };
+    use hpm_pool_state::{B256Bytes, FluidDualCurve, PoolFlags, TokenFlags};
+    use hpm_runtime::resolve_swap_leg_venue_with;
+
+    let token_a = BASE_WETH;
+    let token_b = BASE_DAI;
+    let fluid_pool = address!("3333333333333333333333333333333333333333");
+    let woofi_pool = hpm_protocols::amm_registry::WOOFI_WOO_PP_V2;
+    let woofi_router = hpm_protocols::amm_registry::WOOFI_ROUTER_V2;
+    let holder = address!("6666666666666666666666666666666666666666");
+
+    let tokens = vec![
+        TokenMeta {
+            address: AddressBytes::from(token_a),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: WAD,
+        },
+        TokenMeta {
+            address: AddressBytes::from(token_b),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: WAD,
+        },
+        TokenMeta {
+            address: AddressBytes::from(Address::ZERO),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::Native,
+            base_price_hint_e18: WAD,
+        },
+    ];
+    let active =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let csr = PoolGraphCsr::build(
+        3,
+        &[&[TokenId(0), TokenId(1)], &[TokenId(0), TokenId(1)]],
+        vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 0,
+            },
+        ],
+    )
+    .expect("build 2-venue generalized CSR");
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    bitmaps.liquid_tier_pools.insert(0);
+    bitmaps.liquid_tier_pools.insert(1);
+
+    let header = PoolSnapshotHeader {
+        chain_id: Chain::Base.chain_id().0,
+        block_number: 25_000_000,
+        block_hash: B256Bytes::from(B256::repeat_byte(0xAA)),
+        parent_hash: B256Bytes::from(B256::repeat_byte(0xBB)),
+        state_root: B256Bytes::from(B256::repeat_byte(0xCC)),
+        timestamp: 1_750_000_000,
+    };
+    let mut snapshot = PoolSnapshot::new(header, tokens, csr, bitmaps);
+    snapshot.shifted_cp = ShiftedCpSoA {
+        pool_ids: vec![PoolId(0)],
+        addresses: vec![AddressBytes::from(fluid_pool)],
+        flavor: vec![ShiftedFlavor::FluidDex],
+        real_r0: vec![U256Bytes::from(U256::from(10_000u128 * WAD))],
+        real_r1: vec![U256Bytes::from(U256::from(10_000u128 * WAD))],
+        virtual_r0: vec![U256Bytes::from(U256::from(90_000u128 * WAD))],
+        virtual_r1: vec![U256Bytes::from(U256::from(90_000u128 * WAD))],
+        fee_ppm_01: vec![100],
+        fee_ppm_10: vec![100],
+        fluid_curves: vec![Some(FluidDualCurve {
+            col_r0: U256::from(100_000_000_000_000_000u64).into(),
+            col_r1: U256::from(100_000_000_000_000_000u64).into(),
+            col_max_out_0: U256::from(10_000_000_000_000_000u64).into(),
+            col_max_out_1: U256::from(10_000_000_000_000_000u64).into(),
+            flags: FluidDualCurve::COLLATERAL_ENABLED,
+            ..FluidDualCurve::default()
+        })],
+        ..ShiftedCpSoA::default()
+    };
+    snapshot.proactive_pmm = ProactivePmmSoA {
+        pool_ids: vec![PoolId(1)],
+        addresses: vec![AddressBytes::from(woofi_pool)],
+        flavor: vec![PmmFlavor::WooFiSpmm],
+        reserve0: vec![U256Bytes::from(U256::from(10_000u128 * WAD))],
+        reserve1: vec![U256Bytes::from(U256::from(10_000u128 * WAD))],
+        guide_price_e18: vec![U256Bytes::from(U256::from(WAD))],
+        k_e18: vec![U256Bytes::from(U256::ZERO)],
+        b0: vec![U256Bytes::from(U256::ZERO)],
+        q0: vec![U256Bytes::from(U256::ZERO)],
+        r_state: vec![0],
+        lp_fee_e18: vec![250_000_000_000_000],
+        mt_fee_e18: vec![0],
+        spread_e18: vec![100_000_000_000_000],
+        coeff_e18: vec![500_000_000_000_000],
+        max_gamma_e18: vec![100_000_000_000_000_000],
+        ..ProactivePmmSoA::default()
+    };
+    snapshot
+        .set_venue_meta(vec![
+            PoolVenueMeta {
+                protocol_id: ProtocolId::FluidDex,
+                version: hpm_domain::ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::FluidDex,
+                venue_anchor: AddressBytes::from(fluid_pool),
+                base_gas_units: 135_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::WooFi,
+                version: hpm_domain::ProtocolVersion::Spmm,
+                wire_abi: SwapWireAbi::WooFiRouter,
+                venue_anchor: AddressBytes::from(woofi_pool),
+                base_gas_units: 120_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        ])
+        .expect("attach generalized venue_meta");
+
+    let amount_in = U256::from(500u128 * WAD);
+    let asset_a = AssetId::erc20(Chain::Base, token_a);
+    let asset_b = AssetId::erc20(Chain::Base, token_b);
+    let mut route_req = RouteRequest::single_swap(
+        header.to_block_ref().expect("valid snapshot block ref"),
+        TokenDemand::simple(asset_a, asset_b, amount_in, U256::from(1u64)),
+        asset_b,
+        1_000_000,
+    );
+    route_req.budget = SolveBudget::DETERMINISTIC;
+    route_req.max_splits = 2;
+
+    let mut router = ConvexRouter::new();
+    let outcome = router
+        .route(&snapshot, &route_req)
+        .expect("ConvexRouter routes generalized ShiftedCp + ProactivePmm snapshot");
+    assert_ne!(outcome.best.legs.len(), 0);
+    assert_stage4_sequential_replay_parity(&snapshot, &outcome.best.legs);
+
+    let contracts_dir = workspace_root_dir().join("contracts");
+    let registry =
+        ContractRegistry::load_from_dir(&contracts_dir).expect("load canonical contracts manifest");
+
+    let mut leg_specs = Vec::with_capacity(outcome.best.legs.len());
+    for leg in &outcome.best.legs {
+        let encoding = resolve_swap_leg_venue_with(
+            leg,
+            &snapshot,
+            &registry,
+            Chain::Base,
+            hpm_protocols::amm_registry::router_for_venue,
+        )
+        .expect("deterministic PoolVenueMeta resolution");
+        match leg.protocol_tag {
+            PoolKindTag::ShiftedCp => {
+                assert_eq!(encoding, SwapVenueEncoding::FluidDex { pool: fluid_pool });
+            }
+            PoolKindTag::ProactivePmm => {
+                assert_eq!(
+                    encoding,
+                    SwapVenueEncoding::WooFiRouter {
+                        router: woofi_router
+                    }
+                );
+            }
+            other => {
+                assert_eq!(
+                    other,
+                    PoolKindTag::ShiftedCp,
+                    "unexpected winning protocol_tag in 2-venue snapshot: {other:?}"
+                );
+            }
+        }
+        leg_specs.push(SwapBatchLeg {
+            pool_address: leg.pool_address,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            amount_in: leg.amount_in,
+            min_amount_out: leg.min_amount_out,
+            venue: encoding,
+        });
+    }
+
+    let empty_zero_reset = BTreeSet::new();
+    let lowered = SwapBatchLowering::encode_route_plan_calls(&SwapBatchPlan {
+        chain: Chain::Base,
+        holder,
+        executor: holder,
+        token_in: asset_a,
+        token_out: asset_b,
+        total_amount_in: amount_in,
+        deadline: 1_800_000_000,
+        legs: &leg_specs,
+        zero_reset_tokens: &empty_zero_reset,
+    })
+    .expect("lower generalized FluidDex/WooFi batch");
+
+    match lowered {
+        EncodedSwapBatch::DirectRawCall {
+            selector,
+            approvals,
+            ..
+        } => {
+            assert!(
+                selector == FLUID_DEX_SWAP_IN_SELECTOR || selector == WOOFI_ROUTER_SWAP_SELECTOR,
+                "unexpected selector {selector:#x?}"
+            );
+            let total_approved: U256 = approvals
+                .iter()
+                .fold(U256::ZERO, |acc, a| acc.saturating_add(a.exact_amount));
+            assert_eq!(total_approved, amount_in);
+        }
+        EncodedSwapBatch::DirectHolderSequence {
+            target_selectors,
+            approvals,
+            ..
+        } => {
+            let has_expected_selector = target_selectors
+                .values()
+                .flatten()
+                .any(|&sel| sel == FLUID_DEX_SWAP_IN_SELECTOR || sel == WOOFI_ROUTER_SWAP_SELECTOR);
+            assert!(
+                has_expected_selector,
+                "expected FluidDex or WOOFi swap selector in target_selectors: {target_selectors:#x?}"
+            );
+            let total_approved: U256 = approvals
+                .iter()
+                .fold(U256::ZERO, |acc, a| acc.saturating_add(a.exact_amount));
+            assert_eq!(total_approved, amount_in);
+        }
+        EncodedSwapBatch::PrivateExecutorBatch { executor, .. } => {
+            assert_eq!(
+                executor, holder,
+                "holder == executor must lower to DirectRawCall or DirectHolderSequence"
+            );
+        }
+    }
 }

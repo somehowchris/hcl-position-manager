@@ -1,20 +1,22 @@
 //! Content-addressed [`ContractRegistry`] resolving [`ContractRef`] -> [`VerifiedContract`].
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry as HashMapEntry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use alloy_json_abi::JsonAbi;
+use alloy_json_abi::{AbiItem, Error as AbiError, Event as AbiEvent, JsonAbi};
 use alloy_primitives::{Address, B256};
 use bytes::Bytes;
 use hpm_domain::{
     AbiId, Chain, ChainId, ContractId, DiagCode, DomainError, MetamorphicPolicy, ProtocolArchetype,
     parse_eip55_address,
 };
-use serde::Deserialize;
-use serde::de::{IgnoredAny, IntoDeserializer};
+use serde::de::{IntoDeserializer, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer as _};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{ContractEntry, DeploymentRecipe, DeploymentStatus, ManifestFile};
@@ -195,6 +197,76 @@ pub enum ContractRef {
     },
 }
 
+/// Pre-indexed event topic0 (`B256`) and custom error 4-byte selector (`[u8; 4]`) lookup table
+/// built once per unique ABI file and shared via [`Arc`] across all [`VerifiedContract`] instances
+/// referencing that ABI.
+#[derive(Clone, Debug, Default)]
+pub struct AbiSelectorIndex {
+    events: Vec<AbiEvent>,
+    event_ranges: HashMap<B256, Range<usize>>,
+    errors: Vec<AbiError>,
+    error_by_selector: HashMap<[u8; 4], usize>,
+}
+
+impl AbiSelectorIndex {
+    /// Builds a pre-indexed selector lookup table from `abi` in a single pass over its events and
+    /// errors.
+    #[must_use]
+    pub fn from_abi(abi: &JsonAbi) -> Self {
+        let mut keyed_events: Vec<(B256, AbiEvent)> = abi
+            .events()
+            .map(|event| (event.selector(), event.clone()))
+            .collect();
+        keyed_events.sort_by_key(|(topic0, _)| *topic0);
+
+        let mut events = Vec::with_capacity(keyed_events.len());
+        let mut event_ranges: HashMap<B256, Range<usize>> = HashMap::new();
+        for (topic0, event) in keyed_events {
+            let idx = events.len();
+            events.push(event);
+            let next = events.len();
+            event_ranges
+                .entry(topic0)
+                .and_modify(|r| r.end = next)
+                .or_insert(idx..next);
+        }
+
+        let mut errors = Vec::new();
+        let mut error_by_selector: HashMap<[u8; 4], usize> = HashMap::new();
+        for err in abi.errors() {
+            let selector = err.selector().0;
+            if let HashMapEntry::Vacant(slot) = error_by_selector.entry(selector) {
+                let idx = errors.len();
+                errors.push(err.clone());
+                slot.insert(idx);
+            }
+        }
+
+        Self {
+            events,
+            event_ranges,
+            errors,
+            error_by_selector,
+        }
+    }
+
+    /// Returns all ABI events whose `keccak256` signature hash matches `topic0` in O(1) time.
+    #[must_use]
+    pub fn events_for_topic0(&self, topic0: B256) -> &[AbiEvent] {
+        let Some(range) = self.event_ranges.get(&topic0) else {
+            return &[];
+        };
+        self.events.get(range.start..range.end).unwrap_or(&[])
+    }
+
+    /// Returns the first ABI custom error whose 4-byte selector matches `selector` in O(1) time.
+    #[must_use]
+    pub fn error_for_selector(&self, selector: [u8; 4]) -> Option<&AbiError> {
+        let &idx = self.error_by_selector.get(&selector)?;
+        self.errors.get(idx)
+    }
+}
+
 /// Verified contract record with strictly separated ABI, runtime codehash, and proxy
 /// implementation commitments (`SPEC-05 §2.1`).
 #[derive(Clone, Debug)]
@@ -238,15 +310,41 @@ pub struct VerifiedContract {
     pub deployment: Option<Create2Deployment>,
     /// First block of an ERC-721 collection that holds bound resources (DD-45).
     pub first_block: Option<u64>,
-    /// Parsed `alloy_json_abi::JsonAbi`.
-    pub abi: JsonAbi,
+    /// Shared parsed `alloy_json_abi::JsonAbi`.
+    pub abi: Arc<JsonAbi>,
+    /// Shared pre-indexed event topic0 and custom error selector lookup table for [`Self::abi`].
+    pub abi_index: Arc<AbiSelectorIndex>,
 }
 
 impl VerifiedContract {
     /// Zero-clone reference to the parsed [`JsonAbi`].
     #[must_use]
-    pub const fn abi_ref(&self) -> &JsonAbi {
-        &self.abi
+    pub fn abi_ref(&self) -> &JsonAbi {
+        self.abi.as_ref()
+    }
+
+    /// O(1) refcount-bumped handle to the parsed [`JsonAbi`].
+    #[must_use]
+    pub fn abi_arc(&self) -> Arc<JsonAbi> {
+        Arc::clone(&self.abi)
+    }
+
+    /// Zero-clone reference to the pre-indexed [`AbiSelectorIndex`].
+    #[must_use]
+    pub fn abi_index_ref(&self) -> &AbiSelectorIndex {
+        self.abi_index.as_ref()
+    }
+
+    /// Returns all ABI events matching `topic0` in O(1) time without runtime signature hashing.
+    #[must_use]
+    pub fn events_for_topic0(&self, topic0: B256) -> &[AbiEvent] {
+        self.abi_index.events_for_topic0(topic0)
+    }
+
+    /// Returns the first ABI custom error matching 4-byte `selector` in O(1) time.
+    #[must_use]
+    pub fn error_for_selector(&self, selector: [u8; 4]) -> Option<&AbiError> {
+        self.abi_index.error_for_selector(selector)
     }
 
     /// Verifies the runtime code observed at this plain (non-proxy) contract's address against
@@ -568,14 +666,21 @@ impl VerifiedContract {
     }
 }
 
+/// Maximum number of top-level items accepted in a single JSON ABI array.
+const MAX_ABI_ITEMS: usize = 16_384;
+
+type CachedAbiEntry = (B256, Arc<JsonAbi>, Arc<AbiSelectorIndex>, usize);
+
 /// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.toml`.
 #[derive(Clone, Debug)]
 pub struct ContractRegistry {
     schema_version: String,
     verified_blocks: BTreeMap<ChainId, u64>,
-    contracts_by_id: BTreeMap<ContractId, VerifiedContract>,
-    contracts_by_addr: BTreeMap<(ChainId, Address), ContractId>,
-    abis_by_id: BTreeMap<String, (B256, Arc<JsonAbi>)>,
+    contracts: Vec<VerifiedContract>,
+    contracts_by_id: HashMap<Box<str>, usize>,
+    contracts_by_addr: HashMap<(ChainId, Address), usize>,
+    contracts_by_abi_path: HashMap<ChainId, HashMap<Box<str>, usize>>,
+    abis_by_id: HashMap<String, (B256, Arc<JsonAbi>, Arc<AbiSelectorIndex>)>,
 }
 
 impl ContractRegistry {
@@ -607,6 +712,32 @@ impl ContractRegistry {
         contracts_dir: &Path,
         manifest: &ManifestFile,
     ) -> Result<Self, RegistryError> {
+        Self::from_manifest_with_source(manifest, AbiSource::Dir(contracts_dir))
+    }
+
+    /// Hydrates and cryptographically verifies a [`ContractRegistry`] completely in memory (sans-IO)
+    /// from a `contracts/manifest.json` string and a map of relative ABI paths to raw JSON strings.
+    ///
+    /// Performs the exact same EIP-55, deployment-recipe, SHA-256, ABI entry-count, and `JsonAbi`
+    /// verification as [`Self::load_from_dir`] with zero filesystem access (suitable for `wasm32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] on invalid manifest JSON, unsafe relative paths, missing ABI
+    /// entries, SHA-256 mismatch, entry-count mismatch, invalid ABI JSON, invalid EIP-55 address,
+    /// inconsistent deployment metadata, or duplicate entries.
+    pub fn from_in_memory(
+        manifest_json: &str,
+        abis: &BTreeMap<String, String>,
+    ) -> Result<Self, RegistryError> {
+        let manifest = ManifestFile::from_json_str(manifest_json)?;
+        Self::from_manifest_with_source(&manifest, AbiSource::InMemory(abis))
+    }
+
+    fn from_manifest_with_source(
+        manifest: &ManifestFile,
+        source: AbiSource<'_>,
+    ) -> Result<Self, RegistryError> {
         let mut verified_blocks = BTreeMap::new();
         for (chain_str, &block_num) in &manifest.verified_blocks {
             let id = chain_str
@@ -619,52 +750,83 @@ impl ContractRegistry {
             verified_blocks.insert(ChainId(id), block_num);
         }
 
-        let mut abis_by_id: BTreeMap<String, (B256, Arc<JsonAbi>)> = BTreeMap::new();
-        let mut abi_cache_by_path: BTreeMap<String, (B256, Arc<JsonAbi>, usize)> = BTreeMap::new();
+        let mut abis_by_id: HashMap<String, (B256, Arc<JsonAbi>, Arc<AbiSelectorIndex>)> =
+            HashMap::new();
+        let mut abi_cache_by_path: HashMap<String, CachedAbiEntry> = HashMap::new();
 
         for std_entry in &manifest.standards {
-            let (sha, abi, count) = load_and_verify_abi(
-                contracts_dir,
+            let (sha, abi, abi_index, _count) = load_and_verify_abi(
+                source,
                 &std_entry.abi_path,
                 &std_entry.abi_sha256,
                 std_entry.abi_entries,
                 &mut abi_cache_by_path,
             )?;
-            let _ = count;
-            abis_by_id.insert(std_entry.id.clone(), (sha, Arc::clone(&abi)));
-            abis_by_id.insert(std_entry.abi_path.clone(), (sha, abi));
+            abis_by_id.insert(
+                std_entry.id.clone(),
+                (sha, Arc::clone(&abi), Arc::clone(&abi_index)),
+            );
+            abis_by_id.insert(std_entry.abi_path.clone(), (sha, abi, abi_index));
         }
 
-        let mut contracts_by_id = BTreeMap::new();
-        let mut contracts_by_addr = BTreeMap::new();
+        let mut contracts = Vec::with_capacity(manifest.contracts.len());
+        let mut seen_addrs: HashSet<(ChainId, Address)> =
+            HashSet::with_capacity(manifest.contracts.len());
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(manifest.contracts.len());
 
         for entry in &manifest.contracts {
-            let (verified, abi_arc) =
-                verify_contract_entry(contracts_dir, entry, &mut abi_cache_by_path)?;
+            let verified = verify_contract_entry(source, entry, &mut abi_cache_by_path)?;
             if !abis_by_id.contains_key(&entry.abi_path) {
-                abis_by_id.insert(entry.abi_path.clone(), (verified.abi_sha256, abi_arc));
+                abis_by_id.insert(
+                    entry.abi_path.clone(),
+                    (
+                        verified.abi_sha256,
+                        Arc::clone(&verified.abi),
+                        Arc::clone(&verified.abi_index),
+                    ),
+                );
             }
 
-            let key = (verified.chain_id, verified.address);
-            if contracts_by_addr.insert(key, verified.id.clone()).is_some() {
+            let addr_key = (verified.chain_id, verified.address);
+            if !seen_addrs.insert(addr_key) {
                 return Err(RegistryError::DuplicateEntry(format!(
                     "{}:{}",
                     verified.chain_id, verified.address
                 )));
             }
-            if contracts_by_id
-                .insert(verified.id.clone(), verified)
-                .is_some()
-            {
-                return Err(RegistryError::DuplicateEntry(entry.id.clone()));
+            if !seen_ids.insert(entry.id.as_str()) {
+                return Err(RegistryError::DuplicateEntry(String::from(
+                    verified.id.as_str(),
+                )));
+            }
+            contracts.push(verified);
+        }
+
+        // Preserve exact deterministic ascending `ContractId` order across `iter_contracts()` and
+        // `get_by_abi_path()`.
+        contracts.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut contracts_by_id: HashMap<Box<str>, usize> = HashMap::with_capacity(contracts.len());
+        let mut contracts_by_addr: HashMap<(ChainId, Address), usize> =
+            HashMap::with_capacity(contracts.len());
+        let mut contracts_by_abi_path: HashMap<ChainId, HashMap<Box<str>, usize>> = HashMap::new();
+
+        for (idx, contract) in contracts.iter().enumerate() {
+            contracts_by_id.insert(Box::from(contract.id.as_str()), idx);
+            contracts_by_addr.insert((contract.chain_id, contract.address), idx);
+            let chain_abis = contracts_by_abi_path.entry(contract.chain_id).or_default();
+            if !chain_abis.contains_key(contract.abi_path.as_str()) {
+                chain_abis.insert(Box::from(contract.abi_path.as_str()), idx);
             }
         }
 
         Ok(Self {
             schema_version: manifest.schema_version.clone(),
             verified_blocks,
+            contracts,
             contracts_by_id,
             contracts_by_addr,
+            contracts_by_abi_path,
             abis_by_id,
         })
     }
@@ -677,8 +839,8 @@ impl ContractRegistry {
 
     /// Number of loaded verified contracts.
     #[must_use]
-    pub fn contract_count(&self) -> usize {
-        self.contracts_by_id.len()
+    pub const fn contract_count(&self) -> usize {
+        self.contracts.len()
     }
 
     /// Number of distinct loaded ABI keys (standard IDs + relative ABI paths).
@@ -693,17 +855,26 @@ impl ContractRegistry {
         &self.verified_blocks
     }
 
-    /// Looks up a verified contract by its manifest [`ContractId`].
+    /// Looks up a verified contract by its manifest [`ContractId`] in O(1) time.
     #[must_use]
     pub fn get_by_id(&self, id: &ContractId) -> Option<&VerifiedContract> {
-        self.contracts_by_id.get(id)
+        let &idx = self.contracts_by_id.get(id.as_str())?;
+        self.contracts.get(idx)
     }
 
-    /// Looks up a verified contract by `(ChainId, Address)`.
+    /// Looks up a verified contract by `(ChainId, Address)` in O(1) time.
     #[must_use]
     pub fn get_by_address(&self, chain_id: ChainId, address: Address) -> Option<&VerifiedContract> {
-        let id = self.contracts_by_addr.get(&(chain_id, address))?;
-        self.contracts_by_id.get(id)
+        let &idx = self.contracts_by_addr.get(&(chain_id, address))?;
+        self.contracts.get(idx)
+    }
+
+    /// Looks up the first manifest-verified contract (in deterministic `ContractId` order)
+    /// matching `(chain_id, abi_path)` in O(1) time without heap allocation.
+    #[must_use]
+    pub fn get_by_abi_path(&self, chain_id: ChainId, abi_path: &str) -> Option<&VerifiedContract> {
+        let &idx = self.contracts_by_abi_path.get(&chain_id)?.get(abi_path)?;
+        self.contracts.get(idx)
     }
 
     /// Borrows a cached verified [`JsonAbi`] by standard ID or relative ABI path without cloning.
@@ -711,7 +882,7 @@ impl ContractRegistry {
     pub fn abi_ref(&self, abi_id: &str) -> Option<(B256, &JsonAbi)> {
         self.abis_by_id
             .get(abi_id)
-            .map(|(sha, abi)| (*sha, abi.as_ref()))
+            .map(|(sha, abi, _)| (*sha, abi.as_ref()))
     }
 
     /// Returns a shared `Arc<JsonAbi>` handle by standard ID or relative ABI path (O(1) refcount
@@ -720,22 +891,19 @@ impl ContractRegistry {
     pub fn abi_arc(&self, abi_id: &str) -> Option<(B256, Arc<JsonAbi>)> {
         self.abis_by_id
             .get(abi_id)
-            .map(|(sha, abi)| (*sha, Arc::clone(abi)))
+            .map(|(sha, abi, _)| (*sha, Arc::clone(abi)))
     }
 
     /// Returns a shared `Arc<JsonAbi>` handle for a manifest-registered contract by [`ContractId`]
     /// (O(1) refcount bump, zero deep ABI clone).
     #[must_use]
     pub fn contract_abi_arc(&self, id: &ContractId) -> Option<Arc<JsonAbi>> {
-        let contract = self.contracts_by_id.get(id)?;
-        self.abis_by_id
-            .get(&contract.abi_path)
-            .map(|(_, abi)| Arc::clone(abi))
+        self.get_by_id(id).map(VerifiedContract::abi_arc)
     }
 
     /// Iterates over all loaded verified contracts in deterministic `ContractId` order.
     pub fn iter_contracts(&self) -> impl Iterator<Item = &VerifiedContract> {
-        self.contracts_by_id.values()
+        self.contracts.iter()
     }
 
     /// Validates that `requested` preserves manifest proxy constraints whenever `(chain_id, address)`
@@ -773,8 +941,7 @@ impl ContractRegistry {
     pub fn resolve(&self, reference: &ContractRef) -> Result<VerifiedContract, RegistryError> {
         match reference {
             ContractRef::Id(id) => self
-                .contracts_by_id
-                .get(id)
+                .get_by_id(id)
                 .cloned()
                 .ok_or_else(|| RegistryError::NotFound(id.as_str().to_owned())),
             ContractRef::AbiJson {
@@ -783,7 +950,9 @@ impl ContractRegistry {
                 abi_json,
             } => {
                 let _chain = Chain::from_chain_id(chain_id.0)?;
-                let abi: JsonAbi = serde_json::from_slice(abi_json)?;
+                let (abi, _count) = parse_abi_single_pass(abi_json)?;
+                let abi_index = Arc::new(AbiSelectorIndex::from_abi(&abi));
+                let abi = Arc::new(abi);
                 let sha = B256::from_slice(&Sha256::digest(abi_json));
                 let synthetic_id = ContractId::new(format!(
                     "inline_{}_{}",
@@ -800,6 +969,7 @@ impl ContractRegistry {
                     sha,
                     manifest_entry.map_or(B256::ZERO, |m| m.codehash),
                     abi,
+                    abi_index,
                     manifest_entry,
                 ))
             }
@@ -832,7 +1002,7 @@ impl ContractRegistry {
                         ),
                     });
                 }
-                let (sha, abi) = self
+                let (sha, abi, abi_index) = self
                     .abis_by_id
                     .get(abi_id.as_str())
                     .ok_or_else(|| RegistryError::NotFound(abi_id.as_str().to_owned()))?;
@@ -849,7 +1019,8 @@ impl ContractRegistry {
                     abi_id.as_str().to_owned(),
                     *sha,
                     *codehash,
-                    abi.as_ref().clone(),
+                    Arc::clone(abi),
+                    Arc::clone(abi_index),
                     manifest_entry,
                 ))
             }
@@ -869,7 +1040,8 @@ fn build_synthetic_verified(
     abi_path: String,
     abi_sha256: B256,
     codehash: B256,
-    abi: JsonAbi,
+    abi: Arc<JsonAbi>,
+    abi_index: Arc<AbiSelectorIndex>,
     manifest_entry: Option<&VerifiedContract>,
 ) -> VerifiedContract {
     VerifiedContract {
@@ -893,6 +1065,7 @@ fn build_synthetic_verified(
         deployment: manifest_entry.and_then(|m| m.deployment),
         first_block: manifest_entry.and_then(|m| m.first_block),
         abi,
+        abi_index,
     }
 }
 
@@ -1026,11 +1199,17 @@ fn parse_manifest_proxy_pins(
     })
 }
 
+#[derive(Clone, Copy)]
+enum AbiSource<'a> {
+    Dir(&'a Path),
+    InMemory(&'a BTreeMap<String, String>),
+}
+
 fn verify_contract_entry(
-    contracts_dir: &Path,
+    source: AbiSource<'_>,
     entry: &ContractEntry,
-    abi_cache: &mut BTreeMap<String, (B256, Arc<JsonAbi>, usize)>,
-) -> Result<(VerifiedContract, Arc<JsonAbi>), RegistryError> {
+    abi_cache: &mut HashMap<String, CachedAbiEntry>,
+) -> Result<VerifiedContract, RegistryError> {
     let _chain = Chain::from_chain_id(entry.chain_id)?;
     let id = ContractId::new(entry.id.as_str())?;
     let address = parse_eip55_address(&entry.address)?;
@@ -1056,15 +1235,15 @@ fn verify_contract_entry(
         return Err(RegistryError::InconsistentDeployment { id, reason });
     }
 
-    let (abi_sha256, abi_arc, _count) = load_and_verify_abi(
-        contracts_dir,
+    let (abi_sha256, abi_arc, abi_index, _count) = load_and_verify_abi(
+        source,
         &entry.abi_path,
         &entry.abi_sha256,
         entry.abi_entries,
         abi_cache,
     )?;
 
-    let verified = VerifiedContract {
+    Ok(VerifiedContract {
         id,
         protocol: entry.protocol.clone(),
         version: entry.version.clone(),
@@ -1084,9 +1263,9 @@ fn verify_contract_entry(
         status: entry.status,
         deployment,
         first_block: entry.first_block,
-        abi: abi_arc.as_ref().clone(),
-    };
-    Ok((verified, abi_arc))
+        abi: abi_arc,
+        abi_index,
+    })
 }
 
 /// Checks an entry's parsed CREATE2 recipe against its address, status, proxy kind and first
@@ -1147,16 +1326,96 @@ fn parse_deployment_recipe(recipe: &DeploymentRecipe) -> Result<Create2Deploymen
     }
 }
 
+struct CountingAbiVisitor;
+
+impl<'de> Visitor<'de> for CountingAbiVisitor {
+    type Value = (JsonAbi, usize);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a valid JSON ABI sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut abi = JsonAbi::new();
+        let mut count: usize = 0;
+        while let Some(item) = seq.next_element::<AbiItem<'static>>()? {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| serde::de::Error::custom("JSON ABI item count overflow"))?;
+            if count > MAX_ABI_ITEMS {
+                return Err(serde::de::Error::custom(format!(
+                    "JSON ABI exceeds maximum allowed item count ({MAX_ABI_ITEMS})"
+                )));
+            }
+            match item {
+                AbiItem::Constructor(c) => {
+                    if abi.constructor.is_some() {
+                        return Err(serde::de::Error::duplicate_field("constructor"));
+                    }
+                    abi.constructor = Some(c.into_owned());
+                }
+                AbiItem::Fallback(f) => {
+                    if abi.fallback.is_some() {
+                        return Err(serde::de::Error::duplicate_field("fallback"));
+                    }
+                    abi.fallback = Some(f.into_owned());
+                }
+                AbiItem::Receive(r) => {
+                    if abi.receive.is_some() {
+                        return Err(serde::de::Error::duplicate_field("receive"));
+                    }
+                    abi.receive = Some(r.into_owned());
+                }
+                AbiItem::Function(f) => {
+                    let f = f.into_owned();
+                    if let Some(bucket) = abi.functions.get_mut(f.name.as_str()) {
+                        bucket.push(f);
+                    } else {
+                        let key = String::from(f.name.as_str());
+                        abi.functions.insert(key, vec![f]);
+                    }
+                }
+                AbiItem::Event(e) => {
+                    let e = e.into_owned();
+                    if let Some(bucket) = abi.events.get_mut(e.name.as_str()) {
+                        bucket.push(e);
+                    } else {
+                        let key = String::from(e.name.as_str());
+                        abi.events.insert(key, vec![e]);
+                    }
+                }
+                AbiItem::Error(e) => {
+                    let e = e.into_owned();
+                    if let Some(bucket) = abi.errors.get_mut(e.name.as_str()) {
+                        bucket.push(e);
+                    } else {
+                        let key = String::from(e.name.as_str());
+                        abi.errors.insert(key, vec![e]);
+                    }
+                }
+            }
+        }
+        Ok((abi, count))
+    }
+}
+
+fn parse_abi_single_pass(raw_bytes: &[u8]) -> Result<(JsonAbi, usize), serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_slice(raw_bytes);
+    let parsed = de.deserialize_seq(CountingAbiVisitor)?;
+    de.end()?;
+    Ok(parsed)
+}
+
 fn load_and_verify_abi(
-    contracts_dir: &Path,
+    source: AbiSource<'_>,
     rel_path: &str,
     expected_sha256_hex: &str,
     expected_entries: usize,
-    cache: &mut BTreeMap<String, (B256, Arc<JsonAbi>, usize)>,
-) -> Result<(B256, Arc<JsonAbi>, usize), RegistryError> {
+    cache: &mut HashMap<String, CachedAbiEntry>,
+) -> Result<CachedAbiEntry, RegistryError> {
     let expected_sha = parse_b256_hex("abi_sha256", expected_sha256_hex)?;
 
-    if let Some((cached_sha, cached_abi, cached_count)) = cache.get(rel_path) {
+    if let Some((cached_sha, cached_abi, cached_index, cached_count)) = cache.get(rel_path) {
         if *cached_sha != expected_sha {
             return Err(RegistryError::AbiHashMismatch {
                 path: rel_path.to_owned(),
@@ -1171,22 +1430,45 @@ fn load_and_verify_abi(
                 actual: *cached_count,
             });
         }
-        return Ok((*cached_sha, Arc::clone(cached_abi), *cached_count));
+        return Ok((
+            *cached_sha,
+            Arc::clone(cached_abi),
+            Arc::clone(cached_index),
+            *cached_count,
+        ));
     }
 
-    let safe_path = safe_join_relative(contracts_dir, rel_path)?;
-    let meta = fs::symlink_metadata(&safe_path).map_err(|source| RegistryError::Io {
-        path: safe_path.clone(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(RegistryError::UnsafePath(rel_path.to_owned()));
-    }
-    let raw_bytes = fs::read(&safe_path).map_err(|source| RegistryError::Io {
-        path: safe_path,
-        source,
-    })?;
-    let actual_sha = B256::from_slice(&Sha256::digest(&raw_bytes));
+    let raw_bytes_owned: Vec<u8>;
+    let raw_bytes: &[u8] = match source {
+        AbiSource::Dir(contracts_dir) => {
+            let safe_path = safe_join_relative(contracts_dir, rel_path)?;
+            let meta = match fs::symlink_metadata(&safe_path) {
+                Ok(m) => m,
+                Err(err) => {
+                    return Err(RegistryError::Io {
+                        path: safe_path,
+                        source: err,
+                    });
+                }
+            };
+            if meta.file_type().is_symlink() {
+                return Err(RegistryError::UnsafePath(rel_path.to_owned()));
+            }
+            raw_bytes_owned = fs::read(&safe_path).map_err(|err| RegistryError::Io {
+                path: safe_path,
+                source: err,
+            })?;
+            &raw_bytes_owned
+        }
+        AbiSource::InMemory(abis) => {
+            validate_relative_abi_path(rel_path)?;
+            let raw_str = abis
+                .get(rel_path)
+                .ok_or_else(|| RegistryError::NotFound(String::from(rel_path)))?;
+            raw_str.as_bytes()
+        }
+    };
+    let actual_sha = B256::from_slice(&Sha256::digest(raw_bytes));
     if actual_sha != expected_sha {
         return Err(RegistryError::AbiHashMismatch {
             path: rel_path.to_owned(),
@@ -1195,10 +1477,9 @@ fn load_and_verify_abi(
         });
     }
 
-    // Count top-level JSON ABI entries without materializing an intermediate `serde_json::Value`
-    // DOM tree (`IgnoredAny` is zero-sized).
-    let raw_json_arr: Vec<IgnoredAny> = serde_json::from_slice(&raw_bytes)?;
-    let actual_count = raw_json_arr.len();
+    // Parse and count top-level JSON ABI entries in a single streaming `serde_json` pass while
+    // enforcing `MAX_ABI_ITEMS`.
+    let (abi_raw, actual_count) = parse_abi_single_pass(raw_bytes)?;
     if actual_count != expected_entries {
         return Err(RegistryError::AbiEntryCountMismatch {
             path: rel_path.to_owned(),
@@ -1206,19 +1487,25 @@ fn load_and_verify_abi(
             actual: actual_count,
         });
     }
-    let abi = Arc::new(serde_json::from_slice::<JsonAbi>(&raw_bytes)?);
+    let abi_index = Arc::new(AbiSelectorIndex::from_abi(&abi_raw));
+    let abi = Arc::new(abi_raw);
 
     cache.insert(
         rel_path.to_owned(),
-        (actual_sha, Arc::clone(&abi), actual_count),
+        (
+            actual_sha,
+            Arc::clone(&abi),
+            Arc::clone(&abi_index),
+            actual_count,
+        ),
     );
-    Ok((actual_sha, abi, actual_count))
+    Ok((actual_sha, abi, abi_index, actual_count))
 }
 
-fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> {
+fn validate_relative_abi_path(rel: &str) -> Result<&Path, RegistryError> {
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return Err(RegistryError::UnsafePath(rel.to_owned()));
+    if rel_path.is_absolute() || rel.is_empty() {
+        return Err(RegistryError::UnsafePath(String::from(rel)));
     }
     for comp in rel_path.components() {
         match comp {
@@ -1227,10 +1514,15 @@ fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> 
             | Component::ParentDir
             | Component::RootDir
             | Component::Prefix(_) => {
-                return Err(RegistryError::UnsafePath(rel.to_owned()));
+                return Err(RegistryError::UnsafePath(String::from(rel)));
             }
         }
     }
+    Ok(rel_path)
+}
+
+fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> {
+    let rel_path = validate_relative_abi_path(rel)?;
     Ok(base.join(rel_path))
 }
 
@@ -1595,5 +1887,217 @@ source_repo = "test/test"
             assert_eq!(factory.archetype, ProtocolArchetype::DeterministicDeployer);
             assert_eq!(factory.status, DeploymentStatus::Deployed);
         }
+    }
+
+    #[test]
+    fn from_in_memory_matches_load_from_dir_on_full_workspace_manifest() {
+        let dir = contracts_dir();
+        let disk_registry = ContractRegistry::load_from_dir(&dir).unwrap();
+        let manifest_json = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        let manifest = ManifestFile::from_json_str(&manifest_json).unwrap();
+
+        let mut abis: BTreeMap<String, String> = BTreeMap::new();
+        for std_entry in &manifest.standards {
+            let raw = fs::read_to_string(dir.join(&std_entry.abi_path)).unwrap();
+            abis.insert(std_entry.abi_path.clone(), raw);
+        }
+        for contract in &manifest.contracts {
+            abis.entry(contract.abi_path.clone())
+                .or_insert_with(|| fs::read_to_string(dir.join(&contract.abi_path)).unwrap());
+        }
+
+        let mem_registry = ContractRegistry::from_in_memory(&manifest_json, &abis).unwrap();
+        assert_eq!(
+            mem_registry.contract_count(),
+            disk_registry.contract_count(),
+            "in-memory contract count must match disk loader"
+        );
+        assert_eq!(
+            mem_registry.abi_count(),
+            disk_registry.abi_count(),
+            "in-memory ABI count must match disk loader"
+        );
+        assert_eq!(
+            mem_registry.schema_version(),
+            disk_registry.schema_version()
+        );
+        assert_eq!(
+            mem_registry.verified_blocks(),
+            disk_registry.verified_blocks()
+        );
+
+        let weth_base = mem_registry
+            .get_by_id(&ContractId::new("weth_base").unwrap())
+            .expect("weth_base present");
+        let weth_disk = disk_registry
+            .get_by_id(&ContractId::new("weth_base").unwrap())
+            .expect("weth_base present on disk");
+        assert_eq!(weth_base.address, weth_disk.address);
+        assert_eq!(weth_base.abi_sha256, weth_disk.abi_sha256);
+        assert_eq!(weth_base.abi.functions.len(), weth_disk.abi.functions.len());
+    }
+
+    #[test]
+    fn from_in_memory_rejects_tampered_sha256_missing_abi_and_unsafe_paths() {
+        let dir = contracts_dir();
+        let manifest =
+            ManifestFile::from_toml_str(&manifest_toml(predicted_address(), "")).unwrap();
+        let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let erc20_path = "abis/standards/ERC20.json";
+        let erc20_raw = fs::read_to_string(dir.join(erc20_path)).unwrap();
+
+        // Missing ABI -> NotFound
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        assert!(matches!(
+            ContractRegistry::from_in_memory(&manifest_json, &empty),
+            Err(RegistryError::NotFound(p)) if p == erc20_path
+        ));
+
+        // Tampered ABI -> AbiHashMismatch
+        let mut tampered: BTreeMap<String, String> = BTreeMap::new();
+        tampered.insert(erc20_path.to_owned(), format!("{erc20_raw} "));
+        assert!(matches!(
+            ContractRegistry::from_in_memory(&manifest_json, &tampered),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+
+        // Path traversal in manifest -> UnsafePath
+        let bad_manifest_json = manifest_json.replace(erc20_path, "../abis/standards/ERC20.json");
+        let mut bad_abis: BTreeMap<String, String> = BTreeMap::new();
+        bad_abis.insert("../abis/standards/ERC20.json".to_owned(), erc20_raw);
+        assert!(matches!(
+            ContractRegistry::from_in_memory(&bad_manifest_json, &bad_abis),
+            Err(RegistryError::UnsafePath(_))
+        ));
+    }
+
+    #[test]
+    fn abi_selector_index_resolves_colliding_events_and_custom_errors() {
+        let raw_abi = br#"[
+            {"type":"event","name":"Transfer","anonymous":false,"inputs":[
+                {"name":"from","type":"address","indexed":true},
+                {"name":"to","type":"address","indexed":true},
+                {"name":"value","type":"uint256","indexed":false}
+            ]},
+            {"type":"event","name":"Transfer","anonymous":false,"inputs":[
+                {"name":"from","type":"address","indexed":true},
+                {"name":"to","type":"address","indexed":true},
+                {"name":"tokenId","type":"uint256","indexed":true}
+            ]},
+            {"type":"event","name":"Approval","anonymous":false,"inputs":[
+                {"name":"owner","type":"address","indexed":true},
+                {"name":"spender","type":"address","indexed":true},
+                {"name":"value","type":"uint256","indexed":false}
+            ]},
+            {"type":"error","name":"InsufficientBalance","inputs":[
+                {"name":"available","type":"uint256"},
+                {"name":"required","type":"uint256"}
+            ]},
+            {"type":"error","name":"Unauthorized","inputs":[]}
+        ]"#;
+
+        let (abi, count) = parse_abi_single_pass(raw_abi).expect("valid ABI");
+        assert_eq!(count, 5);
+        assert_eq!(abi.len(), 5);
+
+        let index = AbiSelectorIndex::from_abi(&abi);
+        let transfer_topic = keccak256(b"Transfer(address,address,uint256)");
+        let approval_topic = keccak256(b"Approval(address,address,uint256)");
+
+        let transfers = index.events_for_topic0(transfer_topic);
+        assert_eq!(
+            transfers.len(),
+            2,
+            "both ERC-20 and ERC-721 Transfer events indexed"
+        );
+        assert!(
+            transfers
+                .first()
+                .and_then(|e| e.inputs.get(2))
+                .is_some_and(|p| !p.indexed)
+        );
+        assert!(
+            transfers
+                .get(1)
+                .and_then(|e| e.inputs.get(2))
+                .is_some_and(|p| p.indexed)
+        );
+
+        let approvals = index.events_for_topic0(approval_topic);
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals.first().map(|e| e.name.as_str()), Some("Approval"));
+        assert_eq!(index.events_for_topic0(B256::ZERO), []);
+
+        let insuff_hash = keccak256(b"InsufficientBalance(uint256,uint256)");
+        let insuff_sel: [u8; 4] = insuff_hash
+            .as_slice()
+            .get(0..4)
+            .and_then(|s| s.try_into().ok())
+            .expect("4-byte selector");
+        assert_eq!(
+            index
+                .error_for_selector(insuff_sel)
+                .map(|e| e.name.as_str()),
+            Some("InsufficientBalance")
+        );
+        assert!(index.error_for_selector([0xde, 0xad, 0xbe, 0xef]).is_none());
+    }
+
+    #[test]
+    fn registry_get_by_abi_path_matches_first_contract_id_and_shares_abi_arcs() {
+        let registry = ContractRegistry::load_from_dir(&contracts_dir()).unwrap();
+
+        // Check O(1) `get_by_abi_path` parity against linear scan in `iter_contracts()` order.
+        for contract in registry.iter_contracts() {
+            let expected = registry
+                .iter_contracts()
+                .find(|c| c.chain_id == contract.chain_id && c.abi_path == contract.abi_path)
+                .expect("contract exists");
+            let actual = registry
+                .get_by_abi_path(contract.chain_id, &contract.abi_path)
+                .expect("abi_path indexed");
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.address, expected.address);
+        }
+        assert!(
+            registry
+                .get_by_abi_path(ChainId(1), "abis/does/not/exist.json")
+                .is_none()
+        );
+
+        // Two contracts sharing the same ABI file share identical Arc<JsonAbi> and Arc<AbiSelectorIndex>.
+        let erc20_contracts: Vec<&VerifiedContract> = registry
+            .iter_contracts()
+            .filter(|c| c.abi_path == "abis/standards/ERC20.json")
+            .collect();
+        assert!(
+            erc20_contracts.len() >= 2,
+            "expected multiple ERC20 contracts"
+        );
+        let first = erc20_contracts.first().expect("first");
+        let second = erc20_contracts.get(1).expect("second");
+        assert!(Arc::ptr_eq(&first.abi, &second.abi));
+        assert!(Arc::ptr_eq(&first.abi_index, &second.abi_index));
+    }
+
+    #[test]
+    fn single_pass_abi_parser_rejects_duplicate_constructor_trailing_garbage_and_count_mismatch() {
+        let dup_ctor = br#"[{"type":"constructor","inputs":[],"stateMutability":"nonpayable"},{"type":"constructor","inputs":[],"stateMutability":"nonpayable"}]"#;
+        assert!(parse_abi_single_pass(dup_ctor).is_err());
+
+        let trailing = b"[] trailing";
+        assert!(parse_abi_single_pass(trailing).is_err());
+
+        // Entry count mismatch in manifest fails closed with AbiEntryCountMismatch.
+        let wrong_count =
+            manifest_toml(predicted_address(), "").replace("abi_entries = 11", "abi_entries = 10");
+        assert!(matches!(
+            load(&wrong_count),
+            Err(RegistryError::AbiEntryCountMismatch {
+                expected: 10,
+                actual: 11,
+                ..
+            })
+        ));
     }
 }

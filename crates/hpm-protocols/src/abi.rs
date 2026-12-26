@@ -895,6 +895,38 @@ pub mod uniswap_v2 {
     }
 }
 
+/// `SmarDex` pair and router interfaces shared by the Ethereum, Base, and Arbitrum deployments.
+pub mod smardex {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// Real reserves in token order, net of accrued protocol fees.
+        function getReserves() external view returns (uint256 reserve0, uint256 reserve1);
+        /// Fictive reserves in token order.
+        function getFictiveReserves() external view returns (uint256 reserve0, uint256 reserve1);
+        /// Configurable LP and protocol fee numerators in parts per million.
+        function getPairFees() external view returns (uint128 feesLP, uint128 feesPool);
+        /// Legacy pair getter for accrued token amounts. Legacy swap fees are fixed at 700 ppm.
+        function getFees() external view returns (uint256 fees0, uint256 fees1);
+        /// Exact-input token swap returning the final output amount.
+        function swapExactTokensForTokens(
+            uint256 amountIn,
+            uint256 amountOutMin,
+            address[] calldata path,
+            address to,
+            uint256 deadline
+        ) external returns (uint256 amountOut);
+        /// Exact-output token swap returning the input amount spent.
+        function swapTokensForExactTokens(
+            uint256 amountOut,
+            uint256 amountInMax,
+            address[] calldata path,
+            address to,
+            uint256 deadline
+        ) external returns (uint256 amountIn);
+    }
+}
+
 /// Uniswap v3 Factory, Pool, `SwapRouter02`, and NFPM interfaces.
 pub mod uniswap_v3 {
     use alloy_sol_types::sol;

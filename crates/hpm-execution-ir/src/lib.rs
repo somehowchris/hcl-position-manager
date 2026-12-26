@@ -21,6 +21,8 @@ pub use ir::{
     ProgramIr, ResourceAccess, ResourceKey,
 };
 pub use lowered::{
-    LoweredBundle, LoweredPayload, Multicall3Call, PostConditionCommitment, RawCallTx,
-    SealedCodePin, SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope,
+    LoweredBundle, LoweredDispatch, LoweredPayload, MakinaAccountingDispatch,
+    MakinaCaliberDispatch, MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, Multicall3Call,
+    PostConditionCommitment, RawCallTx, SealedCodePin, SealedDiamondFacetPin,
+    SealedProxyExpectation, SealedTxEnvelope,
 };
