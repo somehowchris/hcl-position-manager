@@ -522,6 +522,35 @@ pub(super) const fn bancor_key(seed: &PoolSeed) -> Option<BancorKey> {
     }
 }
 
+const MAX_BANCOR_COLLECTION_HINTS: usize = 4_096;
+
+fn bancor_collection_hints() -> &'static scc::HashMap<(hpm_domain::Chain, Address, Address), Address>
+{
+    static HINTS: std::sync::OnceLock<
+        scc::HashMap<(hpm_domain::Chain, Address, Address), Address>,
+    > = std::sync::OnceLock::new();
+    HINTS.get_or_init(scc::HashMap::new)
+}
+
+fn decode_bancor_state_slice(result: &[MulticallResult]) -> Option<BancorState> {
+    let liquidity =
+        read::<shifted_cp_ext::poolLiquidityCall>(result, 0, "Bancor.poolLiquidity").ok()?;
+    let fee = read::<shifted_cp_ext::tradingFeePPMCall>(result, 1, "Bancor.tradingFeePPM").ok()?;
+    let enabled =
+        read::<shifted_cp_ext::tradingEnabledCall>(result, 2, "Bancor.tradingEnabled").ok()?;
+    enabled.then_some((
+        [
+            U256::from(liquidity.baseTokenTradingLiquidity),
+            U256::from(liquidity.bntTradingLiquidity),
+        ],
+        fee,
+    ))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies live collectionByPool while overlapping speculative hinted state reads with fail-closed Round-2 fallback"
+)]
 pub(super) async fn read_bancor_states(
     client: &super::ErpcClient,
     header: &super::SnapshotHeader,
@@ -538,24 +567,48 @@ pub(super) async fn read_bancor_states(
     if keys.is_empty() {
         return Ok(super::BTreeMap::new());
     }
-    let calls: Vec<_> = keys
-        .iter()
-        .map(|&(network, pool, _)| {
-            mc_allow(
-                network,
-                shifted_cp_ext::collectionByPoolCall { pool }.abi_encode(),
-            )
-        })
-        .collect();
+    let hints = bancor_collection_hints();
+    let mut calls = Vec::with_capacity(keys.len().saturating_mul(4));
+    let mut specs = Vec::with_capacity(keys.len());
+    for key @ (network, pool, _) in keys {
+        let col_idx = calls.len();
+        calls.push(mc_allow(
+            network,
+            shifted_cp_ext::collectionByPoolCall { pool }.abi_encode(),
+        ));
+        let spec = hints
+            .read_sync(&(header.chain, network, pool), |_, &col| col)
+            .filter(|col| !col.is_zero())
+            .map(|hint_col| {
+                let state_start = calls.len();
+                calls.extend([
+                    mc_allow(
+                        hint_col,
+                        shifted_cp_ext::poolLiquidityCall { pool }.abi_encode(),
+                    ),
+                    mc_allow(
+                        hint_col,
+                        shifted_cp_ext::tradingFeePPMCall { pool }.abi_encode(),
+                    ),
+                    mc_allow(
+                        hint_col,
+                        shifted_cp_ext::tradingEnabledCall { pool }.abi_encode(),
+                    ),
+                ]);
+                (hint_col, state_start)
+            });
+        specs.push((key, col_idx, spec));
+    }
     let results = client
         .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
         .await?;
-    let mut verified = Vec::new();
+    let mut out = super::BTreeMap::new();
+    let mut fallback = Vec::new();
     let mut state_calls = Vec::new();
-    for (index, key @ (_, pool, _)) in keys.into_iter().enumerate() {
+    for (key @ (network, pool, _), col_idx, spec) in specs {
         let Ok(collection) = read::<shifted_cp_ext::collectionByPoolCall>(
             &results,
-            index,
+            col_idx,
             "Bancor.collectionByPool",
         ) else {
             continue;
@@ -563,7 +616,22 @@ pub(super) async fn read_bancor_states(
         if collection.is_zero() {
             continue;
         }
-        verified.push(key);
+        if let Some((hint_col, state_start)) = spec
+            && hint_col == collection
+        {
+            if let Some(slice) = results.get(state_start..state_start.saturating_add(3))
+                && let Some(state) = decode_bancor_state_slice(slice)
+            {
+                out.insert(key, state);
+            }
+            continue;
+        }
+        if hints.len() < MAX_BANCOR_COLLECTION_HINTS
+            || hints.contains_sync(&(header.chain, network, pool))
+        {
+            let _ = hints.upsert_sync((header.chain, network, pool), collection);
+        }
+        fallback.push(key);
         state_calls.extend([
             mc_allow(
                 collection,
@@ -579,33 +647,21 @@ pub(super) async fn read_bancor_states(
             ),
         ]);
     }
-    let states = client
-        .multicall3_pinned_concurrent(header, &state_calls, super::HYDRATION_MULTICALL_CONCURRENCY)
-        .await?;
-    Ok(verified
-        .into_iter()
-        .zip(states.as_chunks::<3>().0.iter())
-        .filter_map(|(key, result)| {
-            let liquidity =
-                read::<shifted_cp_ext::poolLiquidityCall>(result, 0, "Bancor.poolLiquidity")
-                    .ok()?;
-            let fee = read::<shifted_cp_ext::tradingFeePPMCall>(result, 1, "Bancor.tradingFeePPM")
-                .ok()?;
-            let enabled =
-                read::<shifted_cp_ext::tradingEnabledCall>(result, 2, "Bancor.tradingEnabled")
-                    .ok()?;
-            enabled.then_some((
-                key,
-                (
-                    [
-                        U256::from(liquidity.baseTokenTradingLiquidity),
-                        U256::from(liquidity.bntTradingLiquidity),
-                    ],
-                    fee,
-                ),
-            ))
-        })
-        .collect())
+    if !state_calls.is_empty() {
+        let states = client
+            .multicall3_pinned_concurrent(
+                header,
+                &state_calls,
+                super::HYDRATION_MULTICALL_CONCURRENCY,
+            )
+            .await?;
+        for (key, result) in fallback.into_iter().zip(states.as_chunks::<3>().0.iter()) {
+            if let Some(state) = decode_bancor_state_slice(result) {
+                out.insert(key, state);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn decode_bancor(
