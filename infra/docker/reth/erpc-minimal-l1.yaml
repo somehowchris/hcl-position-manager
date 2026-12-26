@@ -10,7 +10,7 @@
 #     fork/sim traffic is never throttled by `main`'s 250 req/s or 2-of-3
 #     public quorum wait. Never use `/sim` for approval-critical signing checks.
 #
-# Memory cache capped at 50,000 entries initially (entry count != byte budget);
+# Memory cache capped at 250,000 entries (entry count != byte budget);
 # Redis remains disabled unless explicitly configured.
 
 logLevel: ${ERPC_LOG_LEVEL:-info}
@@ -31,7 +31,7 @@ database:
       - id: memory-cache
         driver: memory
         memory:
-          maxItems: 50000
+          maxItems: 250000
     policies:
       - network: "*"
         method: "eth_getCode"
@@ -54,6 +54,12 @@ database:
       - network: "*"
         method: "*"
         finality: unfinalized
+        empty: ignore
+        connector: memory-cache
+        ttl: 6s
+      - network: "*"
+        method: "eth_call|eth_getCode|eth_getStorageAt|eth_getBalance|eth_getTransactionCount|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionByHash|eth_getBlockReceipts|eth_getLogs|eth_getProof"
+        finality: unknown
         empty: ignore
         connector: memory-cache
         ttl: 6s
@@ -161,6 +167,10 @@ projects:
         - "admin_*"
         - "anvil_*"
         - "hardhat_*"
+      jsonRpc:
+        supportsBatch: true
+        batchMaxSize: 50
+        batchMaxWait: 2ms
       evm:
         statePollerInterval: 2s
 
@@ -292,6 +302,7 @@ projects:
         rateLimitBudget: self-hosted-reth-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           maxAvailableRecentBlocks: 256
           getLogsMaxAllowedRange: 1024
         failsafe:
@@ -304,6 +315,7 @@ projects:
         rateLimitBudget: drpc-archive-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           getLogsMaxAllowedRange: 1000
         failsafe:
           timeout:
@@ -318,6 +330,7 @@ projects:
         rateLimitBudget: pokt-archive-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           getLogsMaxAllowedRange: 1000
         failsafe:
           timeout:
@@ -332,6 +345,7 @@ projects:
         rateLimitBudget: fallback-public-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           getLogsMaxAllowedRange: 500
         failsafe:
           timeout:
@@ -343,6 +357,7 @@ projects:
         rateLimitBudget: publicnode-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           maxAvailableRecentBlocks: 128
           getLogsMaxAllowedRange: 1000
         failsafe:
@@ -358,6 +373,7 @@ projects:
         rateLimitBudget: fallback-public-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           maxAvailableRecentBlocks: 128
           getLogsMaxAllowedRange: 500
         failsafe:
@@ -528,6 +544,10 @@ projects:
         - "admin_*"
         - "anvil_*"
         - "hardhat_*"
+      jsonRpc:
+        supportsBatch: true
+        batchMaxSize: 50
+        batchMaxWait: 2ms
       evm:
         statePollerInterval: 2s
 
@@ -555,6 +575,7 @@ projects:
         rateLimitBudget: self-hosted-reth-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           maxAvailableRecentBlocks: 256
           getLogsMaxAllowedRange: 1024
         failsafe:
@@ -567,6 +588,7 @@ projects:
         rateLimitBudget: fallback-public-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           getLogsMaxAllowedRange: 500
         failsafe:
           timeout:
@@ -578,6 +600,7 @@ projects:
         rateLimitBudget: drpc-archive-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           getLogsMaxAllowedRange: 1000
         failsafe:
           timeout:
@@ -589,6 +612,7 @@ projects:
         rateLimitBudget: pokt-archive-budget
         evm:
           chainId: 1
+          statePollerInterval: 6s
           getLogsMaxAllowedRange: 1000
         failsafe:
           timeout:
