@@ -84,14 +84,15 @@ pub async fn run(
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    let regs = WorkspaceRegistries::load(workspace_root)?;
     let source_text =
         fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+    let input_bindings = parse_var_bindings(&args.vars)?;
 
+    let regs = WorkspaceRegistries::load(workspace_root)?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
-    opts.input_bindings = parse_var_bindings(&args.vars)?;
+    opts.input_bindings = input_bindings;
 
     let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
     if outcome.diagnostics.has_errors() {
@@ -960,6 +961,82 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::query_erc20_balances_pinned_batch;
+
+    #[tokio::test]
+    async fn diff_fails_fast_on_missing_file_and_bad_var_without_touching_workspace()
+    -> Result<(), String> {
+        use std::fs;
+
+        use super::{DiffArgs, run};
+        use crate::error::CliError;
+        use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+
+        let broken_workspace = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = broken_workspace.path().join("contracts");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::write(contracts_dir.join("manifest.toml"), "not valid toml {{{")
+            .map_err(|e| format!("write corrupt manifest: {e}"))?;
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+
+        // Missing file fails with CliError::Io (exit 7) before workspace loading (even with bad --var).
+        let missing_args = DiffArgs {
+            file: broken_workspace.path().join("does-not-exist.hcl"),
+            rpc_url: None,
+            owner: None,
+            vars: vec![String::from("BAD")],
+            json: false,
+        };
+        let Err(missing_err) = run(
+            &missing_args,
+            Some(broken_workspace.path()),
+            "http://127.0.0.1:4000",
+            OutputFormat::Human,
+            style,
+        )
+        .await
+        else {
+            return Err(String::from("missing file must fail fast"));
+        };
+        if !matches!(missing_err, CliError::Io { .. }) || missing_err.exit_code_u8() != 7 {
+            return Err(format!(
+                "expected CliError::Io (exit 7), got {missing_err:?} (exit {})",
+                missing_err.exit_code_u8()
+            ));
+        }
+
+        // Invalid --var fails with CliError::Usage (exit 7) before workspace loading.
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").map_err(|e| format!("write minimal.hcl: {e}"))?;
+        let bad_var_args = DiffArgs {
+            file: existing_file,
+            rpc_url: None,
+            owner: None,
+            vars: vec![String::from("BAD")],
+            json: false,
+        };
+        let Err(bad_var_err) = run(
+            &bad_var_args,
+            Some(broken_workspace.path()),
+            "http://127.0.0.1:4000",
+            OutputFormat::Human,
+            style,
+        )
+        .await
+        else {
+            return Err(String::from("invalid --var must fail fast"));
+        };
+        if !matches!(
+            bad_var_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --var 'BAD'")
+        ) || bad_var_err.exit_code_u8() != 7
+        {
+            return Err(format!(
+                "expected CliError::Usage for BAD (exit 7), got {bad_var_err:?} (exit {})",
+                bad_var_err.exit_code_u8()
+            ));
+        }
+        Ok(())
+    }
 
     fn decode_aggregate3_targets(data: &[u8]) -> Vec<Address> {
         let Some(body) = data.get(4..) else {
