@@ -38,61 +38,102 @@ CVD_PLUS = {
 Color = tuple[float, float, float]
 Theme = dict[str, Color]
 
+_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_DECL_RE = re.compile(r"--([\w-]+)\s*:\s*([^;]+);")
+_LIGHT_DARK_RE = re.compile(r"light-dark\(([^,]+),\s*([^,]+)\)")
+_VAR_RE = re.compile(r"var\(--([\w-]+)\)")
+_OKLCH_RE = re.compile(r"oklch\([\d.]+ [\d.]+ [\d.]+\)")
+_SELECTOR_RE_CACHE: dict[str, re.Pattern[str]] = {}
+_CVD_PLUS_AND_HC: dict[str, str] = CVD_PLUS | HIGH_CONTRAST
+_CBRT_EXP = 1.0 / 3.0
+_GAMMA_INV = 1.0 / 2.4
+
 
 def declarations(css: str, selector: str) -> dict[str, str]:
-    values = {}
-    for body in re.findall(re.escape(selector) + r"\s*\{([^{}]*)\}", css):
-        for name, value in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", body):
+    pattern = _SELECTOR_RE_CACHE.get(selector)
+    if pattern is None:
+        pattern = re.compile(re.escape(selector) + r"\s*\{([^{}]*)\}")
+        _SELECTOR_RE_CACHE[selector] = pattern
+    values: dict[str, str] = {}
+    for body in pattern.findall(css):
+        for name, value in _DECL_RE.findall(body):
             if name in values:
                 raise ValueError(f"duplicate --{name} in {selector}")
             values[name] = value.strip()
     return values
 
 
+def _resolve_cached(
+    values: dict[str, str],
+    scheme: str,
+    name: str,
+    cache: dict[str, str],
+) -> str:
+    hit = cache.get(name)
+    if hit is not None:
+        return hit
+    seen: set[str] = set()
+    chain: list[str] = []
+    cur = name
+    ld_idx = 1 if scheme == "light" else 2
+    while cur not in seen:
+        hit = cache.get(cur)
+        if hit is not None:
+            for k in chain:
+                cache[k] = hit
+            return hit
+        seen.add(cur)
+        chain.append(cur)
+        value = values.get(cur, "")
+        pair = _LIGHT_DARK_RE.fullmatch(value)
+        if pair is not None:
+            value = pair.group(ld_idx)
+        alias = _VAR_RE.fullmatch(value)
+        if alias is None:
+            if _OKLCH_RE.fullmatch(value) is None:
+                raise ValueError(f"missing or invalid --{cur} in {scheme}: {value!r}")
+            for k in chain:
+                cache[k] = value
+            return value
+        cur = alias.group(1)
+    raise ValueError(f"cycle in --{cur} in {scheme}")
+
+
 def resolve(values: dict[str, str], scheme: str, name: str) -> str:
     """Follow only the canonical grammar. Fail closed on fallbacks, cycles or missing colours."""
-    seen = set()
-    while name not in seen:
-        seen.add(name)
-        value = values.get(name, "")
-        pair = re.fullmatch(r"light-dark\(([^,]+),\s*([^,]+)\)", value)
-        if pair:
-            value = pair.group(1 if scheme == "light" else 2)
-        alias = re.fullmatch(r"var\(--([\w-]+)\)", value)
-        if not alias:
-            if not re.fullmatch(r"oklch\([\d.]+ [\d.]+ [\d.]+\)", value):
-                raise ValueError(f"missing or invalid --{name} in {scheme}: {value!r}")
-            return value
-        name = alias.group(1)
-    raise ValueError(f"cycle in --{name} in {scheme}")
+    return _resolve_cached(values, scheme, name, {})
 
 
 def parse_modes(css: str) -> dict[str, dict[str, str]]:
     """Return exact OKLCH strings for the eight scheme and preference combinations."""
-    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    css = _COMMENT_RE.sub("", css)
     layer = css.split("@layer tokens {", 1)[1].split("@media (forced-colors:", 1)[0]
     root = declarations(layer, ":root")
     more = '[data-contrast="more"]'
     plus = '[data-cvd="plus"]'
     if layer.index(more) < layer.index(plus):
         raise ValueError("increased contrast must take precedence over CVD+")
-    modes = {}
+    plus_decls = declarations(layer, plus)
+    more_decls = declarations(layer, more)
+    modes: dict[str, dict[str, str]] = {}
     for scheme in ("light", "dark"):
         base = root | declarations(layer, f'[data-scheme="{scheme}"]')
-        for hc, cvd in itertools.product((False, True), repeat=2):
+        base_cache: dict[str, str] = {}
+        base_values = {name: _resolve_cached(base, scheme, name, base_cache) for name in REQUIRED_TOKENS}
+        modes[scheme] = base_values
+        for hc, cvd in ((False, True), (True, False), (True, True)):
             key = ("high_contrast_" if hc else "") + ("cvd_plus_" if cvd else "") + scheme
             props = base.copy()
-            targets = {}
             if cvd:
-                props.update(declarations(layer, plus))
-                targets.update(CVD_PLUS)
+                props.update(plus_decls)
             if hc:
-                props.update(declarations(layer, more))
-                targets.update(HIGH_CONTRAST)
-            values = {name: resolve(props, scheme, name) for name in REQUIRED_TOKENS}
+                props.update(more_decls)
+            targets = _CVD_PLUS_AND_HC if (hc and cvd) else (HIGH_CONTRAST if hc else CVD_PLUS)
+            cache: dict[str, str] = {}
+            values = {name: _resolve_cached(props, scheme, name, cache) for name in REQUIRED_TOKENS}
             modes[key] = values
             for name, value in values.items():
-                if value != modes[scheme][targets.get(name, name)]:
+                if value != base_values[targets.get(name, name)]:
                     raise ValueError(f"{key}: unexpected override for --{name}")
     return modes
 
@@ -182,7 +223,9 @@ def lin_to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
     l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
     m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
     s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-    l_, m_, s_ = (math.copysign(abs(x) ** (1 / 3), x) for x in (l, m, s))
+    l_ = math.copysign(abs(l) ** _CBRT_EXP, l)
+    m_ = math.copysign(abs(m) ** _CBRT_EXP, m)
+    s_ = math.copysign(abs(s) ** _CBRT_EXP, s)
     return (
         0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
         1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
@@ -191,38 +234,51 @@ def lin_to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
 
 
 def enc(c: float) -> float:
-    c = min(max(c, 0.0), 1.0)
-    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
+    if c <= 0.0:
+        return 0.0
+    if c >= 1.0:
+        return 1.0
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** _GAMMA_INV) - 0.055
 
 
 def hexof(lin: tuple[float, float, float]) -> str:
-    return "#" + "".join(f"{round(enc(c) * 255):02x}" for c in lin)
+    r, g, b = lin
+    return f"#{round(enc(r) * 255):02x}{round(enc(g) * 255):02x}{round(enc(b) * 255):02x}"
 
 
 def in_gamut(lin: tuple[float, float, float]) -> bool:
-    return all(-1e-12 <= c <= 1.0 + 1e-12 for c in lin)
+    r, g, b = lin
+    return (
+        -1e-12 <= r <= 1.0 + 1e-12
+        and -1e-12 <= g <= 1.0 + 1e-12
+        and -1e-12 <= b <= 1.0 + 1e-12
+    )
 
 
 def lum(lin: tuple[float, float, float]) -> float:
-    r, g, b = (min(max(c, 0.0), 1.0) for c in lin)
+    r, g, b = lin
+    r = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+    g = 0.0 if g < 0.0 else (1.0 if g > 1.0 else g)
+    b = 0.0 if b < 0.0 else (1.0 if b > 1.0 else b)
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
+def _contrast_lum(la: float, lb: float) -> float:
+    return (la + 0.05) / (lb + 0.05) if la >= lb else (lb + 0.05) / (la + 0.05)
+
+
 def contrast(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    la, lb = lum(a), lum(b)
-    hi, lo = max(la, lb), min(la, lb)
-    return (hi + 0.05) / (lo + 0.05)
+    return _contrast_lum(lum(a), lum(b))
 
 
 def srgb_to_y_apca(lin: tuple[float, float, float]) -> float:
-    r, g, b = (enc(c) for c in lin)
+    r = enc(lin[0])
+    g = enc(lin[1])
+    b = enc(lin[2])
     return 0.2126729 * (r**2.4) + 0.7151522 * (g**2.4) + 0.0721750 * (b**2.4)
 
 
-def apca_lc(txt_lin: tuple[float, float, float], bg_lin: tuple[float, float, float]) -> float:
-    """APCA-W3 0.0.98G-4g lightness contrast (advisory; BoW positive, WoB negative)."""
-    yt = srgb_to_y_apca(txt_lin)
-    yb = srgb_to_y_apca(bg_lin)
+def _apca_lc_y(yt: float, yb: float) -> float:
     blk_thrs, blk_clmp = 0.022, 1.414
     if yt < blk_thrs:
         yt += (blk_thrs - yt) ** blk_clmp
@@ -235,6 +291,11 @@ def apca_lc(txt_lin: tuple[float, float, float], bg_lin: tuple[float, float, flo
         return 0.0 if sapc < 0.1 else (sapc - 0.027) * 100.0
     sapc = (yb**0.65 - yt**0.62) * 1.14
     return 0.0 if sapc > -0.1 else (sapc + 0.027) * 100.0
+
+
+def apca_lc(txt_lin: tuple[float, float, float], bg_lin: tuple[float, float, float]) -> float:
+    """APCA-W3 0.0.98G-4g lightness contrast (advisory; BoW positive, WoB negative)."""
+    return _apca_lc_y(srgb_to_y_apca(txt_lin), srgb_to_y_apca(bg_lin))
 
 
 def apca_font_lookup(lc: float) -> str:
@@ -256,8 +317,16 @@ def apca_font_lookup(lc: float) -> str:
 def sim(lin: tuple[float, float, float], kind: str) -> tuple[float, float, float]:
     if kind == "normal":
         return lin
-    m = MACHADO[kind]
-    return tuple(min(max(sum(m[i][j] * lin[j] for j in range(3)), 0.0), 1.0) for i in range(3))  # type: ignore[return-value]
+    m0, m1, m2 = MACHADO[kind]
+    r, g, b = lin
+    c0 = m0[0] * r + m0[1] * g + m0[2] * b
+    c1 = m1[0] * r + m1[1] * g + m1[2] * b
+    c2 = m2[0] * r + m2[1] * g + m2[2] * b
+    return (
+        0.0 if c0 < 0.0 else (1.0 if c0 > 1.0 else c0),
+        0.0 if c1 < 0.0 else (1.0 if c1 > 1.0 else c1),
+        0.0 if c2 < 0.0 else (1.0 if c2 > 1.0 else c2),
+    )
 
 
 def de_ok(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
@@ -268,7 +337,6 @@ def col(L: float, C: float, h: float) -> tuple[float, float, float]:
     return oklab_to_lin(*oklch_to_oklab(L, C, h))
 
 
-
 ROLES = {
     "action": ("action", "field-ink"),
     "brand": ("brand", "field"),
@@ -276,57 +344,128 @@ ROLES = {
     "error": ("tone-ember-fg", "tone-ember-solid"),
     "hazard": ("tone-garnet-border", "tone-garnet-solid"),
 }
+_ROLE_TOKENS: tuple[str, ...] = tuple(dict.fromkeys(tok for toks in ROLES.values() for tok in toks))
+_ROLE_PAIRS: tuple[tuple[str, str, str], ...] = tuple(
+    (f"{left} vs {right}", left, right) for left, right in itertools.combinations(ROLES, 2)
+)
+_VISIONS: tuple[str, ...] = ("normal", *MACHADO)
+_MODE_SPECS: tuple[tuple[bool, bool, str, dict[str, str]], ...] = (
+    (False, False, "", {}),
+    (False, True, "cvd_plus_", CVD_PLUS),
+    (True, False, "high_contrast_", HIGH_CONTRAST),
+    (True, True, "high_contrast_cvd_plus_", _CVD_PLUS_AND_HC),
+)
+_FAMILY_TONES: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
+    (f"tone-{family}-fg", f"tone-{family}-border", (*SURFACES, f"tone-{family}-bg"))
+    for family in FAMILIES
+)
+
+
+def _rounded_channel(c: float) -> float:
+    v = round(enc(c) * 255) / 255
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
 
 
 def rounded_srgb(lin: Color) -> Color:
     """Round-trip through the 8-bit colour used for native ARGB."""
-    def channel(c: float) -> float:
-        v = round(enc(c) * 255) / 255
-        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
-    return tuple(channel(c) for c in lin)
+    return (
+        _rounded_channel(lin[0]),
+        _rounded_channel(lin[1]),
+        _rounded_channel(lin[2]),
+    )
 
 
-def check_modes(scheme: str, colors: Theme, violations: list[str]) -> dict[str, Any]:
+def check_modes(
+    scheme: str,
+    colors: Theme,
+    violations: list[str],
+    *,
+    rounded: Theme | None = None,
+    lums: dict[str, float] | None = None,
+    rounded_lums: dict[str, float] | None = None,
+    labs: dict[str, Color] | None = None,
+) -> dict[str, Any]:
     # The roles identify strokes and marks, including the inverse field action.
     # Neutral high-contrast text is validated separately on its actual host.
-    variants = (colors, {k: rounded_srgb(v) for k, v in colors.items()})
-    pairs = {}
-    for left, right in itertools.combinations(ROLES, 2):
-        key = f"{left} vs {right}"
-        pairs[key] = {}
-        for vision in ("normal", *MACHADO):
-            distance = min(
-                de_ok(sim(c[a], vision), sim(c[b], vision))
-                for c in variants for a in ROLES[left] for b in ROLES[right]
-            )
-            pairs[key][vision] = round(distance, 4)
+    if rounded is None:
+        rounded = {k: rounded_srgb(v) for k, v in colors.items()}
+    if lums is None:
+        lums = {k: lum(v) for k, v in colors.items()}
+    if rounded_lums is None:
+        rounded_lums = {k: lum(v) for k, v in rounded.items()}
+
+    dist = math.dist
+    role_labs: dict[str, tuple[dict[str, Color], dict[str, Color]]] = {}
+    for vision in _VISIONS:
+        if vision == "normal":
+            v0 = {tok: labs[tok] for tok in _ROLE_TOKENS} if labs is not None else {tok: lin_to_oklab(*colors[tok]) for tok in _ROLE_TOKENS}
+            v1 = {tok: lin_to_oklab(*rounded[tok]) for tok in _ROLE_TOKENS}
+        else:
+            v0 = {tok: lin_to_oklab(*sim(colors[tok], vision)) for tok in _ROLE_TOKENS}
+            v1 = {tok: lin_to_oklab(*sim(rounded[tok], vision)) for tok in _ROLE_TOKENS}
+        role_labs[vision] = (v0, v1)
+
+    pairs: dict[str, dict[str, float]] = {}
+    for key, left, right in _ROLE_PAIRS:
+        left_toks = ROLES[left]
+        right_toks = ROLES[right]
+        pair_map: dict[str, float] = {}
+        for vision in _VISIONS:
+            v0, v1 = role_labs[vision]
+            distance = float("inf")
+            for a in left_toks:
+                la0 = v0[a]
+                la1 = v1[a]
+                for b in right_toks:
+                    d0 = dist(la0, v0[b])
+                    if d0 < distance:
+                        distance = d0
+                    d1 = dist(la1, v1[b])
+                    if d1 < distance:
+                        distance = d1
+            pair_map[vision] = round(distance, 4)
             if distance < 0.10:
                 violations.append(f"[{scheme}] {key} ({vision}) dE_OK {distance:.4f} < 0.10")
+        pairs[key] = pair_map
 
-    modes = {}
-    for hc, cvd in itertools.product((False, True), repeat=2):
-        label = ("high_contrast_" if hc else "") + ("cvd_plus_" if cvd else "") + scheme
-        targets = (CVD_PLUS if cvd else {}) | (HIGH_CONTRAST if hc else {})
-        minimum = {"text": float("inf"), "graphic": float("inf")}
+    modes: dict[str, dict[str, float]] = {}
+    for hc, _cvd, prefix, targets in _MODE_SPECS:
+        label = prefix + scheme
+        min_text = float("inf")
+        min_graphic = float("inf")
 
         def check(fg: str, bg: str, floor: float) -> None:
-            a, b = targets.get(fg, fg), targets.get(bg, bg)
-            ratio = min(contrast(c[a], c[b]) for c in variants)
-            kind = "graphic" if floor == 3 else "text"
-            minimum[kind] = min(minimum[kind], ratio)
+            nonlocal min_text, min_graphic
+            a = targets.get(fg, fg)
+            b = targets.get(bg, bg)
+            r0 = _contrast_lum(lums[a], lums[b])
+            r1 = _contrast_lum(rounded_lums[a], rounded_lums[b])
+            ratio = r0 if r0 <= r1 else r1
+            if floor == 3:
+                if ratio < min_graphic:
+                    min_graphic = ratio
+            else:
+                if ratio < min_text:
+                    min_text = ratio
             if ratio < floor:
                 violations.append(f"[{label}] {fg} on {bg} {ratio:.3f}:1 < {floor}:1")
 
+        ink_floor = 7 if hc else 4.5
         for surface in SURFACES:
-            for ink in ("ink", "ink-2", "ink-3", "brand", "hcl-keyword"):
-                check(ink, surface, 7 if hc or ink in ("ink", "ink-2") else 4.5)
-            for mark in ("line-control", "gain-mark", "loss-mark", "action", "ttl-nominal"):
-                check(mark, surface, 3)
-        for family in FAMILIES:
-            base = f"tone-{family}"
-            for bg in (*SURFACES, f"{base}-bg"):
-                check(f"{base}-fg", bg, 7 if hc else 4.5)
-                check(f"{base}-border", bg, 3)
+            check("ink", surface, 7)
+            check("ink-2", surface, 7)
+            check("ink-3", surface, ink_floor)
+            check("brand", surface, ink_floor)
+            check("hcl-keyword", surface, ink_floor)
+            check("line-control", surface, 3)
+            check("gain-mark", surface, 3)
+            check("loss-mark", surface, 3)
+            check("action", surface, 3)
+            check("ttl-nominal", surface, 3)
+        for fg_tok, border_tok, bgs in _FAMILY_TONES:
+            for bg in bgs:
+                check(fg_tok, bg, ink_floor)
+                check(border_tok, bg, 3)
         check("cta-fg", "cta-bg", 7)
         check("on-action", "action", 7)
         check("on-signal", "signal-core", 7)
@@ -334,7 +473,7 @@ def check_modes(scheme: str, colors: Theme, violations: list[str]) -> dict[str, 
         check("field-dim", "field", 7)
         check("field", "art-sand", 7)
         check("field-stroke", "field", 3)
-        modes[label] = {k: round(v, 3) for k, v in minimum.items()}
+        modes[label] = {"text": round(min_text, 3), "graphic": round(min_graphic, 3)}
     return {"role_pairs": pairs, "modes": modes}
 
 
@@ -361,6 +500,20 @@ def validate_themes(
             continue
 
         C = {k: col(*v) for k, v in t.items()}
+        rounded_C = {k: rounded_srgb(v) for k, v in C.items()}
+        lums = {k: lum(v) for k, v in C.items()}
+        rounded_lums = {k: lum(v) for k, v in rounded_C.items()}
+        labs = {k: lin_to_oklab(*v) for k, v in C.items()}
+        apca_y: dict[str, float] = {}
+        dist = math.dist
+
+        def _get_y(tok: str) -> float:
+            y = apca_y.get(tok)
+            if y is None:
+                y = srgb_to_y_apca(C[tok])
+                apca_y[tok] = y
+            return y
+
         scheme_data: dict[str, Any] = {
             "tokens": {},
             "ramp_ratios": {},
@@ -389,9 +542,10 @@ def validate_themes(
                 )
 
         # 2. Ink ramp hierarchy step ratios (M7 / D12)
-        cr_ink_c = contrast(C["ink"], C["canvas"])
-        cr_ink2_c = contrast(C["ink-2"], C["canvas"])
-        cr_ink3_c = contrast(C["ink-3"], C["canvas"])
+        lum_canvas = lums["canvas"]
+        cr_ink_c = _contrast_lum(lums["ink"], lum_canvas)
+        cr_ink2_c = _contrast_lum(lums["ink-2"], lum_canvas)
+        cr_ink3_c = _contrast_lum(lums["ink-3"], lum_canvas)
         r12 = cr_ink_c / cr_ink2_c
         r23 = cr_ink2_c / cr_ink3_c
         min_step = 1.45 if scheme == "light" else 1.50
@@ -412,15 +566,17 @@ def validate_themes(
             if wash in C and wash != fg:
                 bgs.append(wash)
             entries: dict[str, Any] = {}
+            lum_fg = lums[fg]
+            yt = _get_y(fg)
+            min_cr = 7.00 if fg == "ink" else 4.50
             for bg in bgs:
-                cr = contrast(C[fg], C[bg])
-                lc = apca_lc(C[fg], C[bg])
+                cr = _contrast_lum(lum_fg, lums[bg])
+                lc = _apca_lc_y(yt, _get_y(bg))
                 entries[bg] = {
                     "wcag": round(cr, 2),
                     "apca_lc": round(lc, 1),
                     "apca_min_font": apca_font_lookup(lc),
                 }
-                min_cr = 7.00 if fg == "ink" else 4.50
                 if cr < min_cr:
                     violations.append(
                         f"[{scheme}] Text contrast FAIL: {fg} on {bg} = {cr:.2f}:1 (< {min_cr:.2f}:1)"
@@ -428,8 +584,8 @@ def validate_themes(
             scheme_data["text_contrast"][fg] = entries
 
         on_sig_tok = "ink" if scheme == "light" else "well"
-        on_sig_cr = contrast(C[on_sig_tok], C["signal-core"])
-        on_sig_lc = apca_lc(C[on_sig_tok], C["signal-core"])
+        on_sig_cr = _contrast_lum(lums[on_sig_tok], lums["signal-core"])
+        on_sig_lc = _apca_lc_y(_get_y(on_sig_tok), _get_y("signal-core"))
         scheme_data["text_contrast"]["on-signal"] = {
             "signal-core": {
                 "wcag": round(on_sig_cr, 2),
@@ -443,33 +599,34 @@ def validate_themes(
             )
 
         # 3b. Firn & Ice brand token contrast checks (ADR-026 / Fable 5.2: >= 7.00:1 AAA)
-        glacier_on_canvas_cr = contrast(C["glacier"], C["canvas"])
-        glacier_on_surface_cr = contrast(C["glacier"], C["surface"])
-        on_glacier_on_field_cr = contrast(C["on-glacier"], C["glacier-field"])
+        glacier_on_canvas_cr = _contrast_lum(lums["glacier"], lum_canvas)
+        glacier_on_surface_cr = _contrast_lum(lums["glacier"], lums["surface"])
+        on_glacier_on_field_cr = _contrast_lum(lums["on-glacier"], lums["glacier-field"])
         action_bg_tok = "action"
         action_fg_tok = "on-action"
-        cta_cr = contrast(C[action_fg_tok], C[action_bg_tok])
-        glacier_de_sig = de_ok(C["glacier"], C["signal-core"])
-        glacier_field_de_sig = de_ok(C["glacier-field"], C["signal-core"])
-        on_glacier_de_sig = de_ok(C["on-glacier"], C["signal-core"])
+        cta_cr = _contrast_lum(lums[action_fg_tok], lums[action_bg_tok])
+        sig_core_lab = labs["signal-core"]
+        glacier_de_sig = dist(labs["glacier"], sig_core_lab)
+        glacier_field_de_sig = dist(labs["glacier-field"], sig_core_lab)
+        on_glacier_de_sig = dist(labs["on-glacier"], sig_core_lab)
         scheme_data["brand_contrast"] = {
             "glacier_on_canvas": {
                 "wcag": round(glacier_on_canvas_cr, 2),
-                "apca_lc": round(apca_lc(C["glacier"], C["canvas"]), 1),
+                "apca_lc": round(_apca_lc_y(_get_y("glacier"), _get_y("canvas")), 1),
             },
             "glacier_on_surface": {
                 "wcag": round(glacier_on_surface_cr, 2),
-                "apca_lc": round(apca_lc(C["glacier"], C["surface"]), 1),
+                "apca_lc": round(_apca_lc_y(_get_y("glacier"), _get_y("surface")), 1),
             },
             "on_glacier_on_glacier_field": {
                 "wcag": round(on_glacier_on_field_cr, 2),
-                "apca_lc": round(apca_lc(C["on-glacier"], C["glacier-field"]), 1),
+                "apca_lc": round(_apca_lc_y(_get_y("on-glacier"), _get_y("glacier-field")), 1),
             },
             "primary_cta": {
                 "fg": action_fg_tok,
                 "bg": action_bg_tok,
                 "wcag": round(cta_cr, 2),
-                "apca_lc": round(apca_lc(C[action_fg_tok], C[action_bg_tok]), 1),
+                "apca_lc": round(_apca_lc_y(_get_y(action_fg_tok), _get_y(action_bg_tok)), 1),
             },
             "de_ok_from_signal_core": {
                 "glacier": round(glacier_de_sig, 4),
@@ -507,11 +664,13 @@ def validate_themes(
         for m in NON_TEXT_TOKENS:
             outline_tok = LIGHT_OUTLINE_REQUIRED.get(m) if scheme == "light" else None
             entries = {}
+            lum_m = lums[m]
+            lum_out = lums[outline_tok] if outline_tok else 0.0
             for bg in SURFACES:
-                cr = contrast(C[m], C[bg])
+                cr = _contrast_lum(lum_m, lums[bg])
                 entry: dict[str, Any] = {"wcag": round(cr, 2)}
                 if outline_tok:
-                    outline_cr = contrast(C[outline_tok], C[bg])
+                    outline_cr = _contrast_lum(lum_out, lums[bg])
                     entry["mandatory_outline"] = outline_tok
                     entry["outline_wcag"] = round(outline_cr, 2)
                     if outline_cr < 3.00:
@@ -527,7 +686,7 @@ def validate_themes(
             scheme_data["non_text_contrast"][m] = entries
 
         # 5. Signal separation & exclusivity (D4 / M7)
-        sig_ink_de = de_ok(C["signal-ink"], C["signal-core"])
+        sig_ink_de = dist(labs["signal-ink"], sig_core_lab)
         if sig_ink_de < 0.10:
             violations.append(
                 f"[{scheme}] --signal-ink too close to --signal-core: dE_OK = {sig_ink_de:.3f} (< 0.100)"
@@ -536,7 +695,7 @@ def validate_themes(
         for k in REQUIRED_TOKENS:
             if k.startswith(("signal-", "tone-signal-")):
                 continue
-            d = de_ok(C[k], C["signal-core"])
+            d = dist(labs[k], sig_core_lab)
             closest_non_sig.append((d, k))
             if d < 0.10:
                 violations.append(
@@ -552,7 +711,7 @@ def validate_themes(
 
         # 6. Per-scheme CVD+ checks (D3)
         cvd_dL = abs(t["cvd-loss-mark"][0] - t["cvd-gain-mark"][0])
-        cvd_lum_cr = contrast(C["cvd-gain-mark"], C["cvd-loss-mark"])
+        cvd_lum_cr = _contrast_lum(lums["cvd-gain-mark"], lums["cvd-loss-mark"])
         scheme_data["cvd_plus"] = {
             "delta_L": round(cvd_dL, 3),
             "mutual_luminance_contrast": round(cvd_lum_cr, 2),
@@ -565,11 +724,23 @@ def validate_themes(
             )
 
         # 7. Machado 2009 full-severity CVD key pairs
+        sim_labs: dict[tuple[str, str], Color] = {}
+
+        def _get_sim_lab(tok: str, kind: str) -> Color:
+            if kind == "normal":
+                return labs[tok]
+            sk = (tok, kind)
+            val = sim_labs.get(sk)
+            if val is None:
+                val = lin_to_oklab(*sim(C[tok], kind))
+                sim_labs[sk] = val
+            return val
+
         for a, b, min_de in KEY_CVD_PAIRS:
             pair_key = f"{a} vs {b}"
             vals: dict[str, float] = {}
             for kind in ("normal", "protan", "deutan", "tritan"):
-                d = de_ok(sim(C[a], kind), sim(C[b], kind))
+                d = dist(_get_sim_lab(a, kind), _get_sim_lab(b, kind))
                 vals[kind] = round(d, 4)
                 if d < min_de:
                     violations.append(
@@ -577,24 +748,27 @@ def validate_themes(
                     )
             scheme_data["key_cvd_pairs"][pair_key] = vals
 
-        for colors in (C, {name: rounded_srgb(v) for name, v in C.items()}):
-            if de_ok(colors["lagoon-mark"], colors["ember-mark"]) < 0.23:
-                violations.append(f"[{scheme}] Lagoon vs Ember dE_OK < 0.23")
+        if dist(labs["lagoon-mark"], labs["ember-mark"]) < 0.23:
+            violations.append(f"[{scheme}] Lagoon vs Ember dE_OK < 0.23")
+        if de_ok(rounded_C["lagoon-mark"], rounded_C["ember-mark"]) < 0.23:
+            violations.append(f"[{scheme}] Lagoon vs Ember dE_OK < 0.23")
 
         # 8. Fable 5.2 anti-collision semantic role gates
-        sig_ink_vs_ember_ink = de_ok(C["signal-ink"], C["ember-ink"])
-        sig_ink_vs_lagoon_ink = de_ok(C["signal-ink"], C["lagoon-ink"])
-        sig_ink_vs_cvd_gain = de_ok(C["signal-ink"], C["cvd-gain-mark"])
-        action_vs_ember_mark = de_ok(C[action_bg_tok], C["ember-mark"])
-        sig_wash_vs_ember_wash = de_ok(C["signal-wash"], C["ember-wash"])
-        sig_wash_vs_raised = de_ok(C["signal-wash"], C["raised"])
+        sig_ink_lab = labs["signal-ink"]
+        ember_ink_lab = labs["ember-ink"]
+        sig_ink_vs_ember_ink = dist(sig_ink_lab, ember_ink_lab)
+        sig_ink_vs_lagoon_ink = dist(sig_ink_lab, labs["lagoon-ink"])
+        sig_ink_vs_cvd_gain = dist(sig_ink_lab, labs["cvd-gain-mark"])
+        action_vs_ember_mark = dist(labs[action_bg_tok], labs["ember-mark"])
+        sig_wash_vs_ember_wash = dist(labs["signal-wash"], labs["ember-wash"])
+        sig_wash_vs_raised = dist(labs["signal-wash"], labs["raised"])
         hcl_kw_lin = C["hcl-keyword"]
         hcl_kw_in_gamut = in_gamut(hcl_kw_lin)
-        hcl_kw_on_surface = contrast(hcl_kw_lin, C["surface"])
-        hcl_kw_vs_ember_ink = de_ok(hcl_kw_lin, C["ember-ink"])
-        action_on_canvas_cr = contrast(C[action_bg_tok], C["canvas"])
-        action_on_surface_cr = contrast(C[action_bg_tok], C["surface"])
-        dark_field_cta_on_field_cr = contrast(C["on-glacier"], C["glacier-field"])
+        hcl_kw_on_surface = _contrast_lum(lums["hcl-keyword"], lums["surface"])
+        hcl_kw_vs_ember_ink = dist(labs["hcl-keyword"], ember_ink_lab)
+        action_on_canvas_cr = _contrast_lum(lums[action_bg_tok], lum_canvas)
+        action_on_surface_cr = _contrast_lum(lums[action_bg_tok], lums["surface"])
+        dark_field_cta_on_field_cr = on_glacier_on_field_cr
         scheme_data["collision_gates"] = {
             "signal_ink_vs_ember_ink_de_ok": round(sig_ink_vs_ember_ink, 4),
             "signal_ink_vs_lagoon_ink_de_ok": round(sig_ink_vs_lagoon_ink, 4),
@@ -664,11 +838,21 @@ def validate_themes(
 
         # Advisory pair: signal-ink vs lagoon-ink (documents why shape+label are mandatory under tritanopia)
         scheme_data["advisory_pairs"]["signal-ink vs lagoon-ink"] = {
-            kind: round(de_ok(sim(C["signal-ink"], kind), sim(C["lagoon-ink"], kind)), 4)
+            kind: round(dist(_get_sim_lab("signal-ink", kind), _get_sim_lab("lagoon-ink", kind)), 4)
             for kind in ("normal", "protan", "deutan", "tritan")
         }
 
-        scheme_data.update(check_modes(scheme, C, violations))
+        scheme_data.update(
+            check_modes(
+                scheme,
+                C,
+                violations,
+                rounded=rounded_C,
+                lums=lums,
+                rounded_lums=rounded_lums,
+                labs=labs,
+            )
+        )
         report["themes"][scheme] = scheme_data
 
     if violations:
