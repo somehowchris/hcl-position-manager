@@ -632,6 +632,14 @@ jobs:
         shell: bash
         run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
 
+      # Avoid configuring the entire Android project just to generate a wrapper.
+      - name: Install Gradle when the wrapper is absent
+        if: hashFiles('apps/android/build.gradle.kts') != '' && hashFiles('apps/android/gradlew') == ''
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          gradle-version: "8.13"
+          cache-disabled: true # The AVD cache above already includes ~/.gradle/caches.
+
       - name: Detect Android App Target & Configure Deterministic Emulator / Demo Mode
         id: detect-android
         shell: bash
@@ -655,12 +663,15 @@ jobs:
             if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
               cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked
             fi
-            if [[ -x "apps/android/gradlew" ]]; then
-              (cd apps/android && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" ./gradlew assembleDebug testDebugUnitTest --no-daemon)
-            elif command -v gradle >/dev/null 2>&1; then
-              (cd apps/android && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" gradle wrapper --gradle-version 8.13 --no-daemon && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" ./gradlew assembleDebug testDebugUnitTest --no-daemon)
-              rm -f apps/android/gradlew apps/android/gradlew.bat apps/android/gradle/wrapper/gradle-wrapper.jar
-            fi
+            (
+              cd apps/android
+              export JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
+              if [[ -f gradlew ]]; then
+                bash ./gradlew assembleDebug testDebugUnitTest --no-daemon
+              else
+                gradle assembleDebug testDebugUnitTest --no-daemon
+              fi
+            )
           else
             bash scripts/native-ci/setup-android-emulator.sh --dry-run
             echo "::notice title=Android app target pending::apps/android/ is not present yet; running deterministic Android harness verification."
