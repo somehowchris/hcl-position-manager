@@ -129,24 +129,71 @@ probe_capabilities() {
 EOF
 }
 
+is_pid_alive() {
+  local pid="$1"
+  kill -0 "${pid}" 2>/dev/null || return 1
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    local stat_line="" state=""
+    if IFS= read -r stat_line < "/proc/${pid}/stat" 2>/dev/null; then
+      state="${stat_line##*) }"
+      state="${state%% *}"
+      [[ "${state}" != "Z" ]] || return 1
+    else
+      kill -0 "${pid}" 2>/dev/null || return 1
+    fi
+  fi
+  return 0
+}
+
 stop_services() {
   if [[ ! -d "${STATE_DIR}" ]]; then
     echo "No Linux display state directory found at ${STATE_DIR}; nothing to stop."
     return 0
   fi
   local pid_file pid
+  local -a live_names=()
+  local -a live_pids=()
   for pid_file in "${STATE_DIR}"/*.pid; do
     [[ -f "${pid_file}" ]] || continue
     pid="$(cat "${pid_file}" 2>/dev/null || true)"
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill "${pid}" 2>/dev/null || true
-      sleep 0.2
-      if kill -0 "${pid}" 2>/dev/null; then
-        kill -9 "${pid}" 2>/dev/null || true
-      fi
-      echo "Stopped $(basename "${pid_file}" .pid) (pid ${pid})"
+    if [[ -n "${pid}" ]] && is_pid_alive "${pid}"; then
+      live_names+=("$(basename "${pid_file}" .pid)")
+      live_pids+=("${pid}")
     fi
   done
+
+  if [[ "${#live_pids[@]}" -gt 0 ]]; then
+    # Broadcast SIGTERM to all live daemons concurrently instead of sleeping serially per PID.
+    for pid in "${live_pids[@]}"; do
+      kill -TERM "${pid}" 2>/dev/null || true
+    done
+
+    # Poll survivors in 10 ms increments up to the 200 ms grace window, exiting as soon as all stop.
+    local attempt remaining
+    for ((attempt = 0; attempt < 20; attempt++)); do
+      remaining=0
+      for pid in "${live_pids[@]}"; do
+        if is_pid_alive "${pid}"; then
+          remaining=1
+          break
+        fi
+      done
+      [[ "${remaining}" -eq 0 ]] && break
+      sleep 0.01
+    done
+
+    # Escalate to SIGKILL only for stubborn survivors still alive after the grace window.
+    for pid in "${live_pids[@]}"; do
+      if is_pid_alive "${pid}"; then
+        kill -KILL "${pid}" 2>/dev/null || true
+      fi
+    done
+
+    local idx
+    for idx in "${!live_names[@]}"; do
+      echo "Stopped ${live_names[${idx}]} (pid ${live_pids[${idx}]})"
+    done
+  fi
   rm -rf "${STATE_DIR}"
 }
 
@@ -217,6 +264,26 @@ fi
 
 BACKEND="none"
 
+# Launch D-Bus session bus concurrently with the virtual display server since
+# dbus-daemon has no dependency on DISPLAY / WAYLAND_DISPLAY.
+DBUS_LAUNCHED=0
+DBUS_PID=""
+DBUS_SOCK="${STATE_DIR}/dbus-session.sock"
+DBUS_ADDR="unix:path=${DBUS_SOCK}"
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && has_cmd dbus-daemon; then
+  dbus-daemon --session --address="${DBUS_ADDR}" --nofork --nopidfile \
+    >"${STATE_DIR}/dbus.log" 2>&1 &
+  DBUS_PID=$!
+  echo "${DBUS_PID}" > "${STATE_DIR}/dbus.pid"
+  DBUS_LAUNCHED=1
+fi
+
+cleanup_early_dbus() {
+  if [[ "${DBUS_LAUNCHED}" -eq 1 ]] && [[ -n "${DBUS_PID}" ]] && kill -0 "${DBUS_PID}" 2>/dev/null; then
+    kill -TERM "${DBUS_PID}" 2>/dev/null || true
+  fi
+}
+
 # 1. Optional headless Wayland compositor
 if [[ "${PREFER_WAYLAND}" -eq 1 ]] && has_cmd weston; then
   XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${STATE_DIR}/xdg-runtime}"
@@ -228,13 +295,13 @@ if [[ "${PREFER_WAYLAND}" -eq 1 ]] && has_cmd weston; then
     --width="${RESOLUTION%%x*}" --height="$(printf '%s' "${RESOLUTION}" | cut -dx -f2)" \
     --idle-time=0 >"${STATE_DIR}/weston.log" 2>&1 &
   echo $! > "${STATE_DIR}/weston.pid"
-  for _ in $(seq 1 30); do
+  for ((attempt = 0; attempt < 150; attempt++)); do
     if [[ -S "${XDG_RUNTIME_DIR}/${WESTON_SOCKET}" ]]; then
       export_env_var "WAYLAND_DISPLAY" "${WESTON_SOCKET}"
       BACKEND="wayland-headless"
       break
     fi
-    sleep 0.1
+    sleep 0.02
   done
   if [[ "${BACKEND}" != "wayland-headless" ]]; then
     echo "WARN: headless weston did not become ready; falling back to Xvfb." >&2
@@ -252,10 +319,11 @@ if [[ "${BACKEND}" == "none" ]]; then
     echo "${XVFB_PID}" > "${STATE_DIR}/xvfb.pid"
 
     READY=0
-    for _ in $(seq 1 50); do
+    for ((attempt = 0; attempt < 250; attempt++)); do
       if ! kill -0 "${XVFB_PID}" 2>/dev/null; then
         echo "ERROR: Xvfb exited prematurely. Log:" >&2
         cat "${STATE_DIR}/xvfb.log" >&2 || true
+        cleanup_early_dbus
         exit 1
       fi
       if [[ -S "/tmp/.X11-unix/X${DISPLAY_SOCKET_NUM}" ]]; then
@@ -264,12 +332,13 @@ if [[ "${BACKEND}" == "none" ]]; then
           break
         fi
       fi
-      sleep 0.1
+      sleep 0.02
     done
 
     if [[ "${READY}" -ne 1 ]]; then
       echo "ERROR: Timed out waiting for Xvfb on ${DISPLAY_NUM}." >&2
       cat "${STATE_DIR}/xvfb.log" >&2 || true
+      cleanup_early_dbus
       exit 1
     fi
 
@@ -288,16 +357,11 @@ if [[ "${BACKEND}" == "none" ]]; then
   fi
 fi
 
-# 3. D-Bus session bus + AT-SPI2 accessibility registry
-if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && has_cmd dbus-daemon; then
-  DBUS_SOCK="${STATE_DIR}/dbus-session.sock"
-  DBUS_ADDR="unix:path=${DBUS_SOCK}"
-  dbus-daemon --session --address="${DBUS_ADDR}" --nofork --nopidfile \
-    >"${STATE_DIR}/dbus.log" 2>&1 &
-  echo $! > "${STATE_DIR}/dbus.pid"
-  for _ in $(seq 1 30); do
+# 3. Wait for concurrent D-Bus session bus readiness, then launch AT-SPI2 accessibility registry
+if [[ "${DBUS_LAUNCHED}" -eq 1 ]]; then
+  for ((attempt = 0; attempt < 150; attempt++)); do
     [[ -S "${DBUS_SOCK}" ]] && break
-    sleep 0.1
+    sleep 0.02
   done
   if [[ -S "${DBUS_SOCK}" ]]; then
     export_env_var "DBUS_SESSION_BUS_ADDRESS" "${DBUS_ADDR}"
