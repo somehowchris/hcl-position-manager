@@ -290,60 +290,8 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
         ]);
     }
 
-    let mut captures = Vec::with_capacity(plan.len());
-    for (idx, spec) in plan.iter().enumerate() {
-        let mut cfg = base_cfg;
-        if let Some(t) = spec.theme_override {
-            cfg.theme = Some(t);
-        }
-        if let Some(c) = spec.cvd_override {
-            cfg.cvd = Some(c);
-        }
-        if let Some(ct) = spec.contrast_override {
-            cfg.contrast = Some(ct);
-        }
-
-        let mut app = match spec.preset {
-            CapturePreset::LiveArmed | CapturePreset::MultisigCollecting => {
-                cfg.fixture_mode = false;
-                HpmDesktopApp::with_live_backend(cfg, DEFAULT_API_BASE_URL.to_owned(), false)
-            }
-            CapturePreset::Standard | CapturePreset::OpStackProve => {
-                cfg.fixture_mode = true;
-                HpmDesktopApp::from_config(cfg, None, false)
-            }
-        };
-        app.set_journal_path(opts.out_dir.join(".headless-signing-intents.redb"));
-        app.viewport_width_px =
-            f32::from(u16::try_from(opts.width.clamp(640, 3840)).unwrap_or(1280));
-        app.viewport_height_px =
-            f32::from(u16::try_from(opts.height.clamp(480, 2160)).unwrap_or(800));
-        if matches!(
-            spec.preset,
-            CapturePreset::Standard | CapturePreset::OpStackProve
-        ) {
-            let _ = app.dispatch_core(AppCommand::LoadDemoScenario {
-                scenario: spec.scenario,
-            });
-        }
-        let _ = app.dispatch_core(AppCommand::Navigate { route: spec.route });
-        app.show_onboarding = spec.show_onboarding;
-        if spec.open_handoff {
-            let _ = app.dispatch_core(AppCommand::SetSigningSheetVisibility {
-                visibility: PanelVisibility::Open,
-            });
-        }
-        if spec.open_palette {
-            let _ = app.dispatch_core(AppCommand::SetCommandPalette {
-                visibility: PanelVisibility::Open,
-            });
-        }
-        apply_capture_preset(&mut app, spec.preset);
-
-        let snap_id = format!("s{:08}", idx + 1);
-        let entry = render_one_capture(&app, &spec.name, &snap_id, opts, spec.min_height)?;
-        captures.push(entry);
-    }
+    let prepared = prepare_captures_stage1(&plan, base_cfg, opts)?;
+    let captures = rasterize_and_encode_stage2(prepared, opts)?;
 
     let manifest = SnapshotManifest {
         schema_version: "1.0.0",
@@ -590,66 +538,123 @@ fn apply_capture_preset(app: &mut HpmDesktopApp, preset: CapturePreset) {
     }
 }
 
-fn render_one_capture(
-    app: &HpmDesktopApp,
-    name: &str,
-    snapshot_id: &str,
-    opts: &SnapshotOptions,
-    min_height: Option<u32>,
-) -> Result<SnapshotEntry, SnapshotError> {
-    let dt = app.desktop_theme();
-    let iced_theme = to_iced_theme(&dt);
-    let effective_h = min_height.map_or(opts.height, |min_h| opts.height.max(min_h));
-    let logical_w = f32::from(u16::try_from(opts.width.clamp(640, 3840)).unwrap_or(1280));
-    let logical_h = f32::from(u16::try_from(effective_h.clamp(480, 2160)).unwrap_or(800));
-    let scale_u32 = opts.scale.clamp(1, 2);
-    let scale_f = f32::from(u8::try_from(scale_u32).unwrap_or(1));
-    let phys_w = opts.width.clamp(640, 3840).saturating_mul(scale_u32);
-    let phys_h = effective_h.clamp(480, 2160).saturating_mul(scale_u32);
+struct PreparedCapture {
+    index: usize,
+    name: String,
+    route: String,
+    appearance: &'static str,
+    app: HpmDesktopApp,
+    logical_w: f32,
+    logical_h: f32,
+    scale_f: f32,
+    phys_w: u32,
+    phys_h: u32,
+    a11y_file: String,
+    accesskit_file: String,
+    a11y_node_count: usize,
+    canonical_ids: Vec<String>,
+}
 
-    // Build and render the REAL live iced widget tree via tiny-skia software backend!
-    let mut renderer =
-        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(font_sans(), Pixels(14.0)));
-    let element = shell::view(app);
-    let mut ui = UserInterface::build(
-        element,
-        Size::new(logical_w, logical_h),
-        user_interface::Cache::default(),
-        &mut renderer,
-    );
-    ui.draw(
-        &mut renderer,
-        &iced_theme,
-        &iced::advanced::renderer::Style {
-            text_color: to_iced(dt.palette.ink),
-        },
-        mouse::Cursor::Unavailable,
-    );
+struct PngEncodeJob {
+    index: usize,
+    name: String,
+    route: String,
+    appearance: &'static str,
+    png_file: String,
+    png_path: PathBuf,
+    phys_w: u32,
+    phys_h: u32,
+    rgba: Vec<u8>,
+    a11y_file: String,
+    accesskit_file: String,
+    a11y_node_count: usize,
+    canonical_ids: Vec<String>,
+}
 
-    let rgba = renderer.screenshot(
-        Size::new(phys_w, phys_h),
-        scale_f,
-        to_iced(dt.palette.canvas),
-    );
-
-    let png_file = format!("{name}.png");
-    let png_path = opts.out_dir.join(&png_file);
-    let (png_bytes, png_sha256) = write_rgba_png(&png_path, phys_w, phys_h, &rgba)?;
-
-    // Build synchronized canonical A11yTree (`tools/native-harness`) + AccessKit `TreeUpdate`
-    let (a11y_tree, ak_update) =
-        app.build_a11y_snapshot(snapshot_id, f64::from(logical_w), f64::from(logical_h));
-    let mut canonical_ids = Vec::with_capacity(a11y_tree.nodes.len());
-    for node in &a11y_tree.nodes {
-        if let Some(id) = &node.identifier {
-            if !is_valid_canonical_id(id) {
-                return Err(SnapshotError::InvalidA11yId(id.clone()));
-            }
-            canonical_ids.push(id.clone());
+fn validate_canonical_ids(nodes: &[hpm_desktop_ui::A11yNode]) -> Result<(), SnapshotError> {
+    for node in nodes {
+        if let Some(id) = node.identifier.as_deref()
+            && !is_valid_canonical_id(id)
+        {
+            return Err(SnapshotError::InvalidA11yId(id.to_owned()));
         }
     }
+    Ok(())
+}
 
-    let a11y_file = format!("{name}.a11y.json");
+fn prepare_one_capture(
+    index: usize,
+    spec: &CaptureSpec,
+    base_cfg: TestHarnessConfig,
+    opts: &SnapshotOptions,
+) -> Result<PreparedCapture, SnapshotError> {
+    let mut cfg = base_cfg;
+    if let Some(t) = spec.theme_override {
+        cfg.theme = Some(t);
+    }
+    if let Some(c) = spec.cvd_override {
+        cfg.cvd = Some(c);
+    }
+    if let Some(ct) = spec.contrast_override {
+        cfg.contrast = Some(ct);
+    }
+
+    let mut app = match spec.preset {
+        CapturePreset::LiveArmed | CapturePreset::MultisigCollecting => {
+            cfg.fixture_mode = false;
+            HpmDesktopApp::with_live_backend(cfg, DEFAULT_API_BASE_URL.to_owned(), false)
+        }
+        CapturePreset::Standard | CapturePreset::OpStackProve => {
+            cfg.fixture_mode = true;
+            HpmDesktopApp::from_config(cfg, None, false)
+        }
+    };
+    app.set_journal_path(opts.out_dir.join(".headless-signing-intents.redb"));
+    let clamped_w = opts.width.clamp(640, 3840);
+    let clamped_h = opts.height.clamp(480, 2160);
+    app.viewport_width_px = f32::from(u16::try_from(clamped_w).unwrap_or(1280));
+    app.viewport_height_px = f32::from(u16::try_from(clamped_h).unwrap_or(800));
+    if matches!(
+        spec.preset,
+        CapturePreset::Standard | CapturePreset::OpStackProve
+    ) {
+        let _ = app.dispatch_core(AppCommand::LoadDemoScenario {
+            scenario: spec.scenario,
+        });
+    }
+    let _ = app.dispatch_core(AppCommand::Navigate { route: spec.route });
+    app.show_onboarding = spec.show_onboarding;
+    if spec.open_handoff {
+        let _ = app.dispatch_core(AppCommand::SetSigningSheetVisibility {
+            visibility: PanelVisibility::Open,
+        });
+    }
+    if spec.open_palette {
+        let _ = app.dispatch_core(AppCommand::SetCommandPalette {
+            visibility: PanelVisibility::Open,
+        });
+    }
+    apply_capture_preset(&mut app, spec.preset);
+
+    let dt = app.desktop_theme();
+    let effective_h = spec
+        .min_height
+        .map_or(opts.height, |min_h| opts.height.max(min_h));
+    let clamped_effective_h = effective_h.clamp(480, 2160);
+    let logical_w = f32::from(u16::try_from(clamped_w).unwrap_or(1280));
+    let logical_h = f32::from(u16::try_from(clamped_effective_h).unwrap_or(800));
+    let scale_u32 = opts.scale.clamp(1, 2);
+    let scale_f = f32::from(u8::try_from(scale_u32).unwrap_or(1));
+    let phys_w = clamped_w.saturating_mul(scale_u32);
+    let phys_h = clamped_effective_h.saturating_mul(scale_u32);
+
+    // Build synchronized canonical A11yTree (`tools/native-harness`) + AccessKit `TreeUpdate`
+    let snap_id = format!("s{:08}", index + 1);
+    let (a11y_tree, ak_update) =
+        app.build_a11y_snapshot(&snap_id, f64::from(logical_w), f64::from(logical_h));
+    validate_canonical_ids(&a11y_tree.nodes)?;
+
+    let a11y_file = format!("{}.a11y.json", spec.name);
     let a11y_path = opts.out_dir.join(&a11y_file);
     fs::write(&a11y_path, serde_json::to_vec_pretty(&a11y_tree)?).map_err(|source| {
         SnapshotError::Io {
@@ -658,7 +663,7 @@ fn render_one_capture(
         }
     })?;
 
-    let accesskit_file = format!("{name}.accesskit.json");
+    let accesskit_file = format!("{}.accesskit.json", spec.name);
     let ak_path = opts.out_dir.join(&accesskit_file);
     fs::write(&ak_path, serde_json::to_vec_pretty(&ak_update)?).map_err(|source| {
         SnapshotError::Io {
@@ -666,6 +671,14 @@ fn render_one_capture(
             source,
         }
     })?;
+
+    let a11y_node_count = a11y_tree.nodes.len();
+    let mut canonical_ids = Vec::with_capacity(a11y_node_count);
+    for node in a11y_tree.nodes {
+        if let Some(id) = node.identifier {
+            canonical_ids.push(id);
+        }
+    }
 
     let appearance = match (
         dt.is_dark(),
@@ -682,29 +695,330 @@ fn render_one_capture(
         (true, true, true) => "dark-hc-cvd-plus",
     };
 
-    Ok(SnapshotEntry {
-        name: name.to_owned(),
-        route: app.snapshot.shell.route.a11y_surface().to_owned(),
-        appearance: appearance.to_owned(),
-        png_file,
-        png_width: phys_w,
-        png_height: phys_h,
-        png_bytes,
-        png_sha256,
+    let route = app.snapshot.shell.route.a11y_surface().to_owned();
+    Ok(PreparedCapture {
+        index,
+        name: spec.name.as_str().to_owned(),
+        route,
+        appearance,
+        app,
+        logical_w,
+        logical_h,
+        scale_f,
+        phys_w,
+        phys_h,
         a11y_file,
         accesskit_file,
-        a11y_node_count: a11y_tree.nodes.len(),
+        a11y_node_count,
         canonical_ids,
     })
+}
+
+/// Stage 1: build all `HpmDesktopApp` instances, validate canonical accessibility trees, and
+/// serialize A11y + AccessKit JSON files concurrently without touching `font_system`.
+fn prepare_captures_stage1(
+    plan: &[CaptureSpec],
+    base_cfg: TestHarnessConfig,
+    opts: &SnapshotOptions,
+) -> Result<Vec<PreparedCapture>, SnapshotError> {
+    if plan.len() <= 1 {
+        let mut prepared = Vec::with_capacity(plan.len());
+        if let Some(spec) = plan.first() {
+            prepared.push(prepare_one_capture(0, spec, base_cfg, opts)?);
+        }
+        return Ok(prepared);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 6)
+        .min(plan.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+
+    let mut prepared = Vec::with_capacity(plan.len());
+    let mut first_error: Option<SnapshotError> = None;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_idx_ref = &next_idx;
+            let aborted_ref = &aborted;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if aborted_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(spec) = plan.get(idx) else {
+                        break;
+                    };
+                    match prepare_one_capture(idx, spec, base_cfg, opts) {
+                        Ok(item) => local.push(item),
+                        Err(err) => {
+                            aborted_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(local)
+            }));
+        }
+
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(mut chunk)) => prepared.append(&mut chunk),
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(SnapshotError::Io {
+                            path: PathBuf::from(&opts.out_dir),
+                            source: std::io::Error::other(
+                                "headless snapshot stage-1 prep worker panicked",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    prepared.sort_unstable_by_key(|item| item.index);
+    Ok(prepared)
+}
+
+fn rasterize_capture(renderer: &mut iced::Renderer, item: &PreparedCapture) -> Vec<u8> {
+    let dt = item.app.desktop_theme();
+    let iced_theme = to_iced_theme(&dt);
+    let element = shell::view(&item.app);
+    let mut ui = UserInterface::build(
+        element,
+        Size::new(item.logical_w, item.logical_h),
+        user_interface::Cache::default(),
+        renderer,
+    );
+    ui.draw(
+        renderer,
+        &iced_theme,
+        &iced::advanced::renderer::Style {
+            text_color: to_iced(dt.palette.ink),
+        },
+        mouse::Cursor::Unavailable,
+    );
+    renderer.screenshot(
+        Size::new(item.phys_w, item.phys_h),
+        item.scale_f,
+        to_iced(dt.palette.canvas),
+    )
+}
+
+/// Stage 2: rasterize all prepared views through one persistent `iced_tiny_skia::Renderer`
+/// (reusing decoded contour horizon images & glyph caches) while streaming raw RGBA frames
+/// over a bounded `sync_channel` to parallel PNG-encode + SHA-256 + disk-writer threads.
+fn rasterize_and_encode_stage2(
+    prepared: Vec<PreparedCapture>,
+    opts: &SnapshotOptions,
+) -> Result<Vec<SnapshotEntry>, SnapshotError> {
+    let mut renderer =
+        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(font_sans(), Pixels(14.0)));
+
+    if prepared.len() <= 1 {
+        let mut captures = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let rgba = rasterize_capture(&mut renderer, &item);
+            let png_file = format!("{}.png", item.name);
+            let png_path = opts.out_dir.join(&png_file);
+            let (png_bytes, png_sha256) =
+                write_rgba_png(&png_path, item.phys_w, item.phys_h, rgba)?;
+            captures.push(SnapshotEntry {
+                name: item.name,
+                route: item.route,
+                appearance: item.appearance.to_owned(),
+                png_file,
+                png_width: item.phys_w,
+                png_height: item.phys_h,
+                png_bytes,
+                png_sha256,
+                a11y_file: item.a11y_file,
+                accesskit_file: item.accesskit_file,
+                a11y_node_count: item.a11y_node_count,
+                canonical_ids: item.canonical_ids,
+            });
+        }
+        return Ok(captures);
+    }
+
+    let expected_len = prepared.len();
+    let encode_workers = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 6)
+        .min(expected_len);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PngEncodeJob>(encode_workers);
+    let shared_rx = parking_lot::Mutex::new(Some(rx));
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+
+    let mut indexed_entries: Vec<(usize, SnapshotEntry)> = Vec::with_capacity(expected_len);
+    let mut first_error: Option<SnapshotError> = None;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(encode_workers);
+        for _ in 0..encode_workers {
+            let shared_rx_ref = &shared_rx;
+            let aborted_ref = &aborted;
+            handles.push(scope.spawn(move || {
+                let mut completed = Vec::new();
+                loop {
+                    if aborted_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let next_job = {
+                        let guard = shared_rx_ref.lock();
+                        let Some(rx_ref) = guard.as_ref() else {
+                            break;
+                        };
+                        rx_ref.recv()
+                    };
+                    let Ok(job) = next_job else {
+                        break;
+                    };
+                    match write_rgba_png(&job.png_path, job.phys_w, job.phys_h, job.rgba) {
+                        Ok((png_bytes, png_sha256)) => {
+                            completed.push((
+                                job.index,
+                                SnapshotEntry {
+                                    name: job.name,
+                                    route: job.route,
+                                    appearance: job.appearance.to_owned(),
+                                    png_file: job.png_file,
+                                    png_width: job.phys_w,
+                                    png_height: job.phys_h,
+                                    png_bytes,
+                                    png_sha256,
+                                    a11y_file: job.a11y_file,
+                                    accesskit_file: job.accesskit_file,
+                                    a11y_node_count: job.a11y_node_count,
+                                    canonical_ids: job.canonical_ids,
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            aborted_ref.store(true, std::sync::atomic::Ordering::Release);
+                            // Drop the receiver so a producer blocked on a full bounded
+                            // `sync_channel` wakes immediately with `SendError` instead of
+                            // deadlocking.
+                            let _ = shared_rx_ref.lock().take();
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(completed)
+            }));
+        }
+
+        for item in prepared {
+            if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let rgba = rasterize_capture(&mut renderer, &item);
+            let PreparedCapture {
+                index,
+                name,
+                route,
+                appearance,
+                app: _,
+                logical_w: _,
+                logical_h: _,
+                scale_f: _,
+                phys_w,
+                phys_h,
+                a11y_file,
+                accesskit_file,
+                a11y_node_count,
+                canonical_ids,
+            } = item;
+            let png_file = format!("{name}.png");
+            let png_path = opts.out_dir.join(&png_file);
+            let job = PngEncodeJob {
+                index,
+                name,
+                route,
+                appearance,
+                png_file,
+                png_path,
+                phys_w,
+                phys_h,
+                rgba,
+                a11y_file,
+                accesskit_file,
+                a11y_node_count,
+                canonical_ids,
+            };
+            if tx.send(job).is_err() {
+                break;
+            }
+        }
+        drop(tx);
+
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(mut chunk)) => indexed_entries.append(&mut chunk),
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(SnapshotError::Io {
+                            path: PathBuf::from(&opts.out_dir),
+                            source: std::io::Error::other(
+                                "headless snapshot stage-2 encoder worker panicked",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    if indexed_entries.len() != expected_len {
+        return Err(SnapshotError::Io {
+            path: PathBuf::from(&opts.out_dir),
+            source: std::io::Error::other(format!(
+                "headless snapshot stage-2 completed {} of {} captures",
+                indexed_entries.len(),
+                expected_len
+            )),
+        });
+    }
+
+    indexed_entries.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(indexed_entries
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
 }
 
 fn write_rgba_png(
     path: &Path,
     width: u32,
     height: u32,
-    rgba: &[u8],
+    rgba: Vec<u8>,
 ) -> Result<(usize, String), SnapshotError> {
-    let mut encoded = Vec::new();
+    let mut encoded = Vec::with_capacity((rgba.len() / 4).max(65_536));
     {
         let mut encoder = png::Encoder::new(&mut encoded, width, height);
         encoder.set_color(png::ColorType::Rgba);
@@ -717,12 +1031,13 @@ fn write_rgba_png(
                 source,
             })?;
         writer
-            .write_image_data(rgba)
+            .write_image_data(&rgba)
             .map_err(|source| SnapshotError::Png {
                 path: path.to_path_buf(),
                 source,
             })?;
     }
+    drop(rgba);
     let sha = hex::encode(Sha256::digest(&encoded));
     let len = encoded.len();
     let file = File::create(path).map_err(|source| SnapshotError::Io {
@@ -734,5 +1049,189 @@ fn write_rgba_png(
         path: path.to_path_buf(),
         source,
     })?;
+    std::io::Write::flush(&mut bw).map_err(|source| SnapshotError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     Ok((len, sha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "hpm-desktop-headless-{tag}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn headless_pipeline_is_deterministic_and_preserves_canonical_order() {
+        let dir_a = unique_test_dir("det-a");
+        let dir_b = unique_test_dir("det-b");
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+
+        let opts_a = SnapshotOptions {
+            out_dir: dir_a.clone(),
+            width: 1280,
+            height: 800,
+            scale: 1,
+            all_routes: false,
+            route: None,
+            scenario: None,
+            onboarding: false,
+        };
+        let opts_b = SnapshotOptions {
+            out_dir: dir_b.clone(),
+            width: 1280,
+            height: 800,
+            scale: 1,
+            all_routes: false,
+            route: None,
+            scenario: None,
+            onboarding: false,
+        };
+
+        let res_a = run_headless_snapshots(&opts_a);
+        let res_b = run_headless_snapshots(&opts_b);
+        assert!(res_a.is_ok(), "first run failed: {res_a:?}");
+        assert!(res_b.is_ok(), "second run failed: {res_b:?}");
+
+        if let (Ok(man_a), Ok(man_b)) = (res_a, res_b) {
+            let names_a: Vec<&str> = man_a.captures.iter().map(|c| c.name.as_str()).collect();
+            let names_b: Vec<&str> = man_b.captures.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(
+                names_a,
+                vec![
+                    "review",
+                    "review-dark",
+                    "review-hazard",
+                    "fleet",
+                    "handoff",
+                    "sentinel",
+                    "score",
+                    "onboarding",
+                ],
+                "manifest capture order must stay strictly canonical"
+            );
+            assert_eq!(names_a, names_b);
+
+            let raw_man_a = fs::read(dir_a.join("manifest.json"));
+            let raw_man_b = fs::read(dir_b.join("manifest.json"));
+            assert!(raw_man_a.is_ok() && raw_man_b.is_ok());
+            assert_eq!(raw_man_a.ok(), raw_man_b.ok());
+
+            for (cap_a, cap_b) in man_a.captures.iter().zip(man_b.captures.iter()) {
+                assert_eq!(cap_a.png_sha256, cap_b.png_sha256);
+                assert_eq!(cap_a.png_bytes, cap_b.png_bytes);
+                assert_eq!(
+                    fs::read(dir_a.join(&cap_a.png_file)).ok(),
+                    fs::read(dir_b.join(&cap_b.png_file)).ok()
+                );
+                assert_eq!(
+                    fs::read(dir_a.join(&cap_a.a11y_file)).ok(),
+                    fs::read(dir_b.join(&cap_b.a11y_file)).ok()
+                );
+                assert_eq!(
+                    fs::read(dir_a.join(&cap_a.accesskit_file)).ok(),
+                    fs::read(dir_b.join(&cap_b.accesskit_file)).ok()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn headless_pipeline_propagates_stage2_write_error_without_deadlock() {
+        let dir = unique_test_dir("err-stage2");
+        let _ = fs::remove_dir_all(&dir);
+        let blocker_a = dir.join("review.png");
+        let blocker_b = dir.join("fleet.png");
+        assert!(fs::create_dir_all(&blocker_a).is_ok());
+        assert!(fs::create_dir_all(&blocker_b).is_ok());
+
+        let opts = SnapshotOptions {
+            out_dir: dir.clone(),
+            width: 1280,
+            height: 800,
+            scale: 1,
+            all_routes: false,
+            route: None,
+            scenario: None,
+            onboarding: false,
+        };
+
+        let result = run_headless_snapshots(&opts);
+        assert!(
+            matches!(result, Err(SnapshotError::Io { .. })),
+            "Stage-2 PNG write failure must propagate cleanly without deadlock: {result:?}"
+        );
+        assert!(
+            !dir.join("manifest.json").exists(),
+            "manifest.json must not be emitted when any capture fails"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_pipeline_propagates_stage1_write_error() {
+        let dir = unique_test_dir("err-stage1");
+        let _ = fs::remove_dir_all(&dir);
+        let blocker = dir.join("review.a11y.json");
+        assert!(fs::create_dir_all(&blocker).is_ok());
+
+        let opts = SnapshotOptions {
+            out_dir: dir.clone(),
+            width: 1280,
+            height: 800,
+            scale: 1,
+            all_routes: false,
+            route: None,
+            scenario: None,
+            onboarding: false,
+        };
+
+        let result = run_headless_snapshots(&opts);
+        assert!(
+            matches!(result, Err(SnapshotError::Io { .. })),
+            "Stage-1 A11y JSON write failure must propagate cleanly: {result:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_canonical_ids_rejects_invalid_identifier_fail_closed() {
+        let bad = hpm_desktop_ui::A11yNode {
+            element_token: "s00000001:1".to_owned(),
+            identifier: Some("not-canonical".to_owned()),
+            role: "button".to_owned(),
+            label: "Bad".to_owned(),
+            value: None,
+            parent_token: None,
+            depth: 1,
+            bounds: hpm_desktop_ui::A11yRect::new(0.0, 0.0, 44.0, 44.0),
+            state: hpm_desktop_ui::A11yState {
+                enabled: true,
+                focused: false,
+                interactive: true,
+            },
+            contrast: None,
+            description: None,
+            live: hpm_desktop_ui::LiveRegion::Off,
+        };
+        let err = validate_canonical_ids(&[bad]);
+        assert!(
+            matches!(err, Err(SnapshotError::InvalidA11yId(ref id)) if id == "not-canonical"),
+            "invalid canonical ID must fail closed: {err:?}"
+        );
+    }
 }
