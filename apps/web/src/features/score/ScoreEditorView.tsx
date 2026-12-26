@@ -17,6 +17,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { Kbd } from "@/components/affectui/kbd-tooltip-clean";
@@ -24,7 +25,7 @@ import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { DemoModeBanner, OfflineStateCard } from "@/components/glacier/BrandArt";
 import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
-import { HclCodeMirror } from "@/features/score/HclCodeMirror";
+import type { HclCodeMirrorProps } from "@/features/score/HclCodeMirror";
 import { LiveDependencyGraph } from "@/features/score/graph/LiveDependencyGraph";
 import { findActiveNodeForCursor, resolveDisplayGraph } from "@/features/score/graph/graphLayout";
 import { analyzeFallback } from "@/features/score/lsp/fallbackAnalyzer";
@@ -52,6 +53,31 @@ import "./score-workspace.css";
 export interface ScoreEditorViewProps {
   readonly initialResult: ApiResult<readonly ProtocolModuleEntry[]>;
 }
+
+function ScoreEditorLoadingFallback() {
+  return (
+    <div
+      role="region"
+      tabIndex={0}
+      aria-label="HCL strategy code editor"
+      aria-busy="true"
+      data-testid="score-codemirror-loading"
+      className="glacier-cm-host h-96 w-full overflow-hidden rounded-xl border border-rule bg-sheet sm:h-136"
+    >
+      <pre className="m-0 h-full w-full overflow-hidden p-3 font-mono text-[0.8125rem] leading-5 text-ink-3 select-none">
+        {"# Loading HCL editor…"}
+      </pre>
+    </div>
+  );
+}
+
+const HclCodeMirror = dynamic<HclCodeMirrorProps>(
+  () => import("@/features/score/HclCodeMirror").then((mod) => mod.HclCodeMirror),
+  {
+    ssr: false,
+    loading: () => <ScoreEditorLoadingFallback />,
+  },
+);
 
 const KIND_ORDER: Record<ProtocolModuleEntry["kind"], number> = {
   archetype: 0,

@@ -54,22 +54,185 @@ function offlineErr(): ApiResult<never> {
   };
 }
 
-function readDemoJson(filename: string): Record<string, unknown> | null {
+interface FixtureStatSignature {
+  readonly filePath: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly ino: number;
+}
+
+interface CachedRawDemoJson {
+  readonly sig: FixtureStatSignature;
+  readonly sigKey: string;
+  readonly parsed: Readonly<Record<string, unknown>>;
+}
+
+interface CachedDerivedDemo<T> {
+  readonly sigKey: string;
+  readonly data: T;
+}
+
+const demoJsonCache = new Map<string, CachedRawDemoJson>();
+const demoPortfolioCache = new Map<string, CachedDerivedDemo<PortfolioData>>();
+const demoLatestReviewCache = new Map<string, CachedDerivedDemo<LatestReviewPayload>>();
+const demoCatalogCache = new Map<string, CachedDerivedDemo<readonly ProtocolModuleEntry[]>>();
+
+function formatSigKey(sig: FixtureStatSignature): string {
+  return `${sig.filePath}::${sig.mtimeMs}::${sig.size}::${sig.ino}`;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      deepFreeze(value[i]);
+    }
+  } else {
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      deepFreeze(record[key]);
+    }
+  }
+  return value;
+}
+
+function readDemoJsonEntry(filename: string): CachedRawDemoJson | null {
   if (process.env.HPM_DEMO !== "1") return null;
+  const cwd = process.cwd();
+  const cacheKey = `${cwd}::${filename}`;
+  const existing = demoJsonCache.get(cacheKey);
+  if (existing) {
+    try {
+      const stat = fs.statSync(existing.sig.filePath);
+      if (
+        stat.mtimeMs === existing.sig.mtimeMs &&
+        stat.size === existing.sig.size &&
+        stat.ino === existing.sig.ino
+      ) {
+        return existing;
+      }
+    } catch {
+      // Cached path was removed or became unreadable; fall through to candidate scan.
+    }
+  }
+
   const candidates = [
     path.resolve(process.cwd(), "../../fixtures/ui", filename),
     path.resolve(process.cwd(), "fixtures/ui", filename),
   ];
-  for (const p of candidates) {
+  for (const filePath of candidates) {
     try {
-      if (fs.existsSync(p)) {
-        return JSON.parse(fs.readFileSync(p, "utf8")) as Record<string, unknown>;
-      }
+      const stat = fs.statSync(filePath);
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+      const sig: FixtureStatSignature = {
+        filePath,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        ino: stat.ino,
+      };
+      const entry: CachedRawDemoJson = {
+        sig,
+        sigKey: formatSigKey(sig),
+        parsed: deepFreeze(parsed),
+      };
+      demoJsonCache.set(cacheKey, entry);
+      return entry;
     } catch {
-      // Ignore
+      // Ignore missing or unreadable candidate and try next path.
     }
   }
+
+  demoJsonCache.delete(cacheKey);
   return null;
+}
+
+export function readDemoJson(filename: string): Readonly<Record<string, unknown>> | null {
+  return readDemoJsonEntry(filename)?.parsed ?? null;
+}
+
+export function loadCachedDemoLatestReview(): LatestReviewPayload | null {
+  const rev = readDemoJsonEntry("01-review-desk-dual-valuation.json");
+  const cacheKey = `${process.cwd()}::latest-review`;
+  if (!rev) {
+    demoLatestReviewCache.delete(cacheKey);
+    return null;
+  }
+  const dag = readDemoJsonEntry("02-rail-map-multiwave-fc07.json");
+  const sigKey = `${rev.sigKey}::${dag ? dag.sigKey : "missing"}`;
+  const hit = demoLatestReviewCache.get(cacheKey);
+  if (hit && hit.sigKey === sigKey) {
+    return hit.data;
+  }
+  const normalized = deepFreeze(
+    normalizeLatestReviewResponse({
+      source: "demo",
+      status: "ready",
+      passed: true,
+      signable: false,
+      server_unix_secs: rev.parsed.frozen_unix_secs,
+      plan: dag?.parsed.parallel_pre_async ?? null,
+      simulation: rev.parsed.tier_1_clean ?? null,
+    }),
+  );
+  demoLatestReviewCache.set(cacheKey, { sigKey, data: normalized });
+  return normalized;
+}
+
+export function loadCachedDemoPortfolio(
+  filename = "03-strata-4layer-nested.json",
+): PortfolioData | null {
+  const entry = readDemoJsonEntry(filename);
+  const cacheKey = `${process.cwd()}::${filename}`;
+  if (!entry) {
+    demoPortfolioCache.delete(cacheKey);
+    return null;
+  }
+  const hit = demoPortfolioCache.get(cacheKey);
+  if (hit && hit.sigKey === entry.sigKey) {
+    return hit.data;
+  }
+  const normalized = deepFreeze(normalizePortfolioResponse(entry.parsed));
+  demoPortfolioCache.set(cacheKey, { sigKey: entry.sigKey, data: normalized });
+  return normalized;
+}
+
+export function loadCachedDemoProtocolCatalog(
+  filename = "07-score-editor-catalog.json",
+): readonly ProtocolModuleEntry[] | null {
+  const entry = readDemoJsonEntry(filename);
+  const cacheKey = `${process.cwd()}::${filename}`;
+  if (!entry) {
+    demoCatalogCache.delete(cacheKey);
+    return null;
+  }
+  const hit = demoCatalogCache.get(cacheKey);
+  if (hit && hit.sigKey === entry.sigKey) {
+    return hit.data;
+  }
+  const cat =
+    typeof entry.parsed.catalog === "object" && entry.parsed.catalog !== null
+      ? (entry.parsed.catalog as Record<string, unknown>)
+      : null;
+  if (!cat || !Array.isArray(cat.modules)) {
+    demoCatalogCache.delete(cacheKey);
+    return null;
+  }
+  const mapped = (cat.modules as readonly Record<string, unknown>[]).map((m) => ({
+    id: String(m.id ?? ""),
+    kind: parseProtocolModuleKind(m.kind),
+    path: String(m.path ?? ""),
+    version: String(m.version ?? "1.0.0"),
+    sha256: String(m.sha256 ?? ""),
+    dependsOn: Array.isArray(m.depends_on) ? (m.depends_on as string[]) : [],
+    protocols: Array.isArray(m.protocols) ? (m.protocols as string[]) : [],
+    importSnippet: typeof m.import_snippet === "string" ? m.import_snippet : undefined,
+  }));
+  const sorted = deepFreeze(sortModulesCanonically(mapped));
+  demoCatalogCache.set(cacheKey, { sigKey: entry.sigKey, data: sorted });
+  return sorted;
 }
 
 /**
@@ -166,21 +329,12 @@ export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewP
     };
   }
 
-  const rev = readDemoJson("01-review-desk-dual-valuation.json");
-  const dag = readDemoJson("02-rail-map-multiwave-fc07.json");
-  if (rev) {
+  const demoReview = loadCachedDemoLatestReview();
+  if (demoReview) {
     return {
       ok: true,
       source: "demo",
-      data: normalizeLatestReviewResponse({
-        source: "demo",
-        status: "ready",
-        passed: true,
-        signable: false,
-        server_unix_secs: rev.frozen_unix_secs,
-        plan: dag?.parallel_pre_async ?? null,
-        simulation: rev.tier_1_clean ?? null,
-      }),
+      data: demoReview,
     };
   }
 
@@ -211,12 +365,12 @@ export async function loadInitialPortfolio(): Promise<ApiResult<PortfolioData>> 
     };
   }
 
-  const demo = readDemoJson("03-strata-4layer-nested.json");
-  if (demo) {
+  const demoPortfolio = loadCachedDemoPortfolio();
+  if (demoPortfolio) {
     return {
       ok: true,
       source: "demo",
-      data: normalizePortfolioResponse(demo),
+      data: demoPortfolio,
     };
   }
 
@@ -267,23 +421,9 @@ export async function loadInitialProtocolCatalog(): Promise<
     return { ok: true, source: "live", data: sortModulesCanonically(mapped) };
   }
 
-  const demo = readDemoJson("07-score-editor-catalog.json");
-  const cat =
-    demo && typeof demo.catalog === "object" && demo.catalog !== null
-      ? (demo.catalog as Record<string, unknown>)
-      : null;
-  if (cat && Array.isArray(cat.modules)) {
-    const mapped = (cat.modules as readonly Record<string, unknown>[]).map((m) => ({
-      id: String(m.id ?? ""),
-      kind: parseProtocolModuleKind(m.kind),
-      path: String(m.path ?? ""),
-      version: String(m.version ?? "1.0.0"),
-      sha256: String(m.sha256 ?? ""),
-      dependsOn: Array.isArray(m.depends_on) ? (m.depends_on as string[]) : [],
-      protocols: Array.isArray(m.protocols) ? (m.protocols as string[]) : [],
-      importSnippet: typeof m.import_snippet === "string" ? m.import_snippet : undefined,
-    }));
-    return { ok: true, source: "demo", data: sortModulesCanonically(mapped) };
+  const demoCatalog = loadCachedDemoProtocolCatalog();
+  if (demoCatalog) {
+    return { ok: true, source: "demo", data: demoCatalog };
   }
 
   return offlineErr();

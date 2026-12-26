@@ -149,21 +149,87 @@ function forwardedErrorHeaders(upstream: Response): Record<string, string> {
   return out;
 }
 
-function tryReadDemoFixture(filename: string): Record<string, unknown> | null {
+interface DemoFixtureStat {
+  readonly filePath: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly ino: number;
+}
+
+interface CachedDemoFixture {
+  readonly stat: DemoFixtureStat;
+  readonly sigKey: string;
+  readonly parsed: Readonly<Record<string, unknown>>;
+}
+
+interface CachedDemoResponseBody {
+  readonly sigKey: string;
+  readonly body: string;
+}
+
+const DEMO_JSON_HEADERS = {
+  "Content-Type": "application/json",
+  "X-Hpm-Source": "demo",
+} as const;
+
+const demoFixtureCache = new Map<string, CachedDemoFixture>();
+const demoResponseCache = new Map<string, CachedDemoResponseBody>();
+
+function tryReadDemoFixtureEntry(filename: string): CachedDemoFixture | null {
+  const cwd = process.cwd();
+  const cacheKey = `${cwd}::${filename}`;
+  const existing = demoFixtureCache.get(cacheKey);
+  if (existing) {
+    try {
+      const stat = fs.statSync(existing.stat.filePath);
+      if (
+        stat.mtimeMs === existing.stat.mtimeMs &&
+        stat.size === existing.stat.size &&
+        stat.ino === existing.stat.ino
+      ) {
+        return existing;
+      }
+    } catch {
+      // Cached file disappeared or became unreadable; fall through to candidate scan.
+    }
+  }
+
   const candidates = [
     path.resolve(process.cwd(), "../../fixtures/ui", filename),
     path.resolve(process.cwd(), "fixtures/ui", filename),
   ];
   for (const filePath of candidates) {
     try {
-      if (fs.existsSync(filePath)) {
-        return JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-      }
+      const stat = fs.statSync(filePath);
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+      const entry: CachedDemoFixture = {
+        stat: { filePath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino },
+        sigKey: `${filePath}::${stat.mtimeMs}::${stat.size}::${stat.ino}`,
+        parsed,
+      };
+      demoFixtureCache.set(cacheKey, entry);
+      return entry;
     } catch {
-      // Ignore unreadable file and try next path
+      // Ignore unreadable or invalid file and try next path
     }
   }
+
+  demoFixtureCache.delete(cacheKey);
   return null;
+}
+
+function cachedDemoJsonResponse(
+  routeKey: string,
+  sigKey: string,
+  buildPayload: () => Record<string, unknown>,
+): NextResponse {
+  const hit = demoResponseCache.get(routeKey);
+  if (hit && hit.sigKey === sigKey) {
+    return new NextResponse(hit.body, { status: 200, headers: DEMO_JSON_HEADERS });
+  }
+  const body = JSON.stringify(buildPayload());
+  demoResponseCache.set(routeKey, { sigKey, body });
+  return new NextResponse(body, { status: 200, headers: DEMO_JSON_HEADERS });
 }
 
 function handleOptInDemoFallback(joinedPath: string): NextResponse {
@@ -171,10 +237,26 @@ function handleOptInDemoFallback(joinedPath: string): NextResponse {
     return demoSigningDisabledResponse(`/api/hpm${joinedPath}`);
   }
 
+  const cwd = process.cwd();
+
   if (joinedPath === "/v1/review/latest") {
-    const rev = tryReadDemoFixture("01-review-desk-dual-valuation.json");
-    const dag = tryReadDemoFixture("02-rail-map-multiwave-fc07.json");
+    const routeKey = `${cwd}::/v1/review/latest`;
+    const rev = tryReadDemoFixtureEntry("01-review-desk-dual-valuation.json");
     if (rev) {
+      const dag = tryReadDemoFixtureEntry("02-rail-map-multiwave-fc07.json");
+      if (rev.parsed.frozen_unix_secs !== undefined && rev.parsed.frozen_unix_secs !== null) {
+        const sigKey = `${rev.sigKey}::${dag ? dag.sigKey : "missing"}`;
+        return cachedDemoJsonResponse(routeKey, sigKey, () => ({
+          schema_version: "1.0.0",
+          source: "demo",
+          status: "ready",
+          passed: true,
+          signable: false,
+          server_unix_secs: rev.parsed.frozen_unix_secs,
+          plan: dag?.parsed.parallel_pre_async ?? null,
+          simulation: rev.parsed.tier_1_clean ?? null,
+        }));
+      }
       return NextResponse.json(
         {
           schema_version: "1.0.0",
@@ -182,55 +264,53 @@ function handleOptInDemoFallback(joinedPath: string): NextResponse {
           status: "ready",
           passed: true,
           signable: false,
-          server_unix_secs: rev.frozen_unix_secs ?? Math.floor(Date.now() / 1000),
-          plan: dag?.parallel_pre_async ?? null,
-          simulation: rev.tier_1_clean ?? null,
+          server_unix_secs: Math.floor(Date.now() / 1000),
+          plan: dag?.parsed.parallel_pre_async ?? null,
+          simulation: rev.parsed.tier_1_clean ?? null,
         },
         { status: 200, headers: { "X-Hpm-Source": "demo" } },
       );
     }
+    demoResponseCache.delete(routeKey);
   }
 
   if (joinedPath === "/v1/positions") {
-    const strata = tryReadDemoFixture("03-strata-4layer-nested.json");
-    if (strata && typeof strata.portfolio === "object" && strata.portfolio !== null) {
-      return NextResponse.json(
-        {
-          ...(strata.portfolio as Record<string, unknown>),
-          source: "demo",
-          signable: false,
-        },
-        { status: 200, headers: { "X-Hpm-Source": "demo" } },
-      );
+    const routeKey = `${cwd}::/v1/positions`;
+    const strata = tryReadDemoFixtureEntry("03-strata-4layer-nested.json");
+    if (strata && typeof strata.parsed.portfolio === "object" && strata.parsed.portfolio !== null) {
+      return cachedDemoJsonResponse(routeKey, strata.sigKey, () => ({
+        ...(strata.parsed.portfolio as Record<string, unknown>),
+        source: "demo",
+        signable: false,
+      }));
     }
+    demoResponseCache.delete(routeKey);
   }
 
   if (joinedPath === "/v1/protocols") {
-    const cat = tryReadDemoFixture("07-score-editor-catalog.json");
-    if (cat && typeof cat.catalog === "object" && cat.catalog !== null) {
-      return NextResponse.json(
-        {
-          ...(cat.catalog as Record<string, unknown>),
-          source: "demo",
-          signable: false,
-        },
-        { status: 200, headers: { "X-Hpm-Source": "demo" } },
-      );
+    const routeKey = `${cwd}::/v1/protocols`;
+    const cat = tryReadDemoFixtureEntry("07-score-editor-catalog.json");
+    if (cat && typeof cat.parsed.catalog === "object" && cat.parsed.catalog !== null) {
+      return cachedDemoJsonResponse(routeKey, cat.sigKey, () => ({
+        ...(cat.parsed.catalog as Record<string, unknown>),
+        source: "demo",
+        signable: false,
+      }));
     }
+    demoResponseCache.delete(routeKey);
   }
 
   if (joinedPath === "/v1/analyze") {
-    const hist = tryReadDemoFixture("05-historical-analytics-reconcile.json");
+    const routeKey = `${cwd}::/v1/analyze`;
+    const hist = tryReadDemoFixtureEntry("05-historical-analytics-reconcile.json");
     if (hist) {
-      return NextResponse.json(
-        {
-          ...hist,
-          source: "demo",
-          signable: false,
-        },
-        { status: 200, headers: { "X-Hpm-Source": "demo" } },
-      );
+      return cachedDemoJsonResponse(routeKey, hist.sigKey, () => ({
+        ...hist.parsed,
+        source: "demo",
+        signable: false,
+      }));
     }
+    demoResponseCache.delete(routeKey);
   }
 
   return offlineProblemResponse(`/api/hpm${joinedPath}`);
