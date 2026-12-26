@@ -348,6 +348,8 @@ pub const fn compound_threshold_met(
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+    use std::thread;
     use std::vec;
     use std::vec::Vec;
 
@@ -355,6 +357,7 @@ mod tests {
     use proptest::prelude::{
         Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
     };
+    use proptest::test_runner::{RngAlgorithm, TestCaseError, TestRng, TestRunner};
 
     use self::reference::U512;
     use super::{
@@ -761,13 +764,14 @@ mod tests {
 
     /// Full-range `u128` values mixed with small values and values next to `u128::MAX`.
     fn edge_u128() -> impl Strategy<Value = u128> {
-        prop_oneof![
-            any::<u128>(),
-            0u128..=1_000_000,
-            (u128::MAX - 1_000_000)..=u128::MAX,
-            Just(0),
-            Just(u128::MAX),
-        ]
+        const SMALL_BAND: u128 = 1_000_001;
+        (0u8..5, any::<u128>()).prop_map(|(bucket, raw)| match bucket {
+            0 => raw,
+            1 => raw.checked_rem(SMALL_BAND).unwrap_or(0),
+            2 => u128::MAX.saturating_sub(raw.checked_rem(SMALL_BAND).unwrap_or(0)),
+            3 => 0,
+            _ => u128::MAX,
+        })
     }
 
     /// Valid basis points with both ends weighted.
@@ -1149,45 +1153,114 @@ mod tests {
         }
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(100_000))]
+    /// Runs `total_cases` full `proptest` cases (including shrinking) across up to 10 bounded
+    /// threads using disjoint deterministic `ChaCha` seeds.
+    fn run_parallel_proptest<S, SF, F>(total_cases: u32, seed_tag: u64, strategy_fn: SF, check: F)
+    where
+        S: Strategy,
+        S::Value: Send,
+        SF: Fn() -> S + Sync,
+        F: Fn(S::Value) -> Result<(), TestCaseError> + Sync,
+    {
+        const MAX_WORKERS: usize = 10;
+        let workers_usize = thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_WORKERS);
+        let workers = u32::try_from(workers_usize)
+            .unwrap_or(1)
+            .min(total_cases.max(1))
+            .max(1);
+        let base_cases = total_cases.checked_div(workers).unwrap_or(total_cases);
+        let extra_cases = total_cases.checked_rem(workers).unwrap_or(0);
+        let strategy_ref = &strategy_fn;
+        let check_ref = &check;
 
-        #[test]
-        fn prop_compound_threshold_matches_512_bit_reference(
-            accrued in edge_u128(),
-            cost in edge_u128(),
-            principal in edge_u128(),
-        ) {
-            prop_assert_eq!(
-                compound_threshold_met(accrued, cost, principal),
-                threshold_reference(accrued, cost, principal)
+        let outcomes = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(usize::try_from(workers).unwrap_or(1));
+            for worker_idx in 0..workers {
+                let cases = if worker_idx < extra_cases {
+                    base_cases.saturating_add(1)
+                } else {
+                    base_cases
+                };
+                handles.push(scope.spawn(move || {
+                    let [t0, t1, t2, t3, t4, t5, t6, t7] = seed_tag.to_le_bytes();
+                    let [w0, w1, w2, w3, w4, w5, w6, w7] = u64::from(worker_idx).to_le_bytes();
+                    let seed = [
+                        t0, t1, t2, t3, t4, t5, t6, t7, w0, w1, w2, w3, w4, w5, w6, w7, 0x5a, 0xa5,
+                        0x3c, 0xc3, 0x96, 0x69, 0xf0, 0x0f, t7, t6, t5, t4, w3, w2, w1, w0,
+                    ];
+                    let config = ProptestConfig {
+                        cases,
+                        failure_persistence: None,
+                        ..ProptestConfig::default()
+                    };
+                    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
+                    let mut runner = TestRunner::new_with_rng(config, rng);
+                    let res = runner.run(&strategy_ref(), check_ref);
+                    (worker_idx, res)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        for (worker_idx, res) in outcomes {
+            assert!(
+                res.is_ok(),
+                "parallel proptest worker {worker_idx} failed: {res:?}"
             );
         }
+    }
 
-        #[test]
-        fn prop_compound_threshold_at_exact_root(
-            cost in 0u128..=(1u128 << 60),
-            principal in 0u128..=(1u128 << 60),
-            nudge in 0u128..=2,
-        ) {
-            // Below 2^122 the threshold fits u128, so its integer square root is the exact edge:
-            // ⌈√rhs⌉ is the smallest reward that meets it.
-            let rhs = cost
-                .checked_mul(principal.checked_mul(2).unwrap().checked_add(cost).unwrap())
-                .unwrap();
-            let root = rhs.isqrt();
-            let edge = if root.checked_mul(root).unwrap() == rhs {
-                root
-            } else {
-                root.checked_add(1).unwrap()
-            };
-            let accrued = edge.checked_add(nudge).unwrap().saturating_sub(1);
-            prop_assert_eq!(compound_threshold_met(accrued, cost, principal), accrued >= edge);
-            prop_assert_eq!(
-                compound_threshold_met(accrued, cost, principal),
-                threshold_reference(accrued, cost, principal)
-            );
-        }
+    #[test]
+    fn prop_compound_threshold_matches_512_bit_reference() {
+        run_parallel_proptest(
+            100_000,
+            0x4850_4d5f_4354_5f31,
+            || (edge_u128(), edge_u128(), edge_u128()),
+            |(accrued, cost, principal)| {
+                prop_assert_eq!(
+                    compound_threshold_met(accrued, cost, principal),
+                    threshold_reference(accrued, cost, principal)
+                );
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_compound_threshold_at_exact_root() {
+        run_parallel_proptest(
+            100_000,
+            0x4850_4d5f_4354_5f32,
+            || (0u128..=(1u128 << 60), 0u128..=(1u128 << 60), 0u128..=2),
+            |(cost, principal, nudge)| {
+                // Below 2^122 the threshold fits u128, so its integer square root is the exact edge:
+                // ⌈√rhs⌉ is the smallest reward that meets it.
+                let rhs = cost
+                    .checked_mul(principal.checked_mul(2).unwrap().checked_add(cost).unwrap())
+                    .unwrap();
+                let root = rhs.isqrt();
+                let edge = if root.checked_mul(root).unwrap() == rhs {
+                    root
+                } else {
+                    root.checked_add(1).unwrap()
+                };
+                let accrued = edge.checked_add(nudge).unwrap().saturating_sub(1);
+                prop_assert_eq!(
+                    compound_threshold_met(accrued, cost, principal),
+                    accrued >= edge
+                );
+                prop_assert_eq!(
+                    compound_threshold_met(accrued, cost, principal),
+                    threshold_reference(accrued, cost, principal)
+                );
+                Ok(())
+            },
+        );
     }
 
     /// Independent 512-bit reference arithmetic for the property tests of this module.
@@ -1200,14 +1273,59 @@ mod tests {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(super) struct U512([u64; 8]);
 
-        /// Splits `value` into its low and high 64-bit halves.
-        fn halves(value: u128) -> (u64, u64) {
-            let low = u64::try_from(value & u128::from(u64::MAX)).unwrap_or(u64::MAX);
-            let high = u64::try_from(value >> 64).unwrap_or(u64::MAX);
-            (low, high)
+        /// Splits `value` into its low and high 64-bit halves without division or casts.
+        #[inline]
+        const fn halves(value: u128) -> (u64, u64) {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = value.to_le_bytes();
+            (
+                u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+                u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+            )
+        }
+
+        #[inline]
+        const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+            let (ab, c1) = a.overflowing_add(b);
+            let (sum, c2) = ab.overflowing_add(carry);
+            (sum, if c1 || c2 { 1 } else { 0 })
+        }
+
+        #[inline]
+        const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+            let (ab, b1) = a.overflowing_sub(b);
+            let (diff, b2) = ab.overflowing_sub(borrow);
+            (diff, if b1 || b2 { 1 } else { 0 })
+        }
+
+        #[inline]
+        fn mul_acc(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+            // a·b + acc + carry <= (2⁶⁴ − 1)² + 2·(2⁶⁴ − 1) = 2¹²⁸ − 1, so the sum never wraps.
+            let wide = u128::from(a)
+                .wrapping_mul(u128::from(b))
+                .wrapping_add(u128::from(acc))
+                .wrapping_add(u128::from(carry));
+            halves(wide)
         }
 
         impl From<u128> for U512 {
+            #[inline]
             fn from(value: u128) -> Self {
                 let (low, high) = halves(value);
                 Self([low, high, 0, 0, 0, 0, 0, 0])
@@ -1215,65 +1333,174 @@ mod tests {
         }
 
         impl U512 {
-            /// Exact sum (mod `2^512`).
-            pub(super) fn add(self, rhs: Self) -> Self {
-                let mut limbs = [0u64; 8];
-                let mut carry = 0u128;
-                for ((slot, &a), &b) in limbs.iter_mut().zip(&self.0).zip(&rhs.0) {
-                    let wide = u128::from(a)
-                        .wrapping_add(u128::from(b))
-                        .wrapping_add(carry);
-                    let (low, high) = halves(wide);
-                    *slot = low;
-                    carry = u128::from(high);
-                }
-                Self(limbs)
+            /// Exact sum (mod `2^512`), unrolled across all 8 limbs.
+            #[inline]
+            pub(super) const fn add(self, rhs: Self) -> Self {
+                let [a0, a1, a2, a3, a4, a5, a6, a7] = self.0;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = rhs.0;
+                let (r0, c) = adc(a0, b0, 0);
+                let (r1, c) = adc(a1, b1, c);
+                let (r2, c) = adc(a2, b2, c);
+                let (r3, c) = adc(a3, b3, c);
+                let (r4, c) = adc(a4, b4, c);
+                let (r5, c) = adc(a5, b5, c);
+                let (r6, c) = adc(a6, b6, c);
+                let (r7, _) = adc(a7, b7, c);
+                Self([r0, r1, r2, r3, r4, r5, r6, r7])
             }
 
-            /// Exact product (mod `2^512`), schoolbook over 64-bit limbs.
+            /// Exact product (mod `2^512`), schoolbook over 64-bit limbs skipping zero limbs.
+            #[expect(
+                clippy::too_many_lines,
+                reason = "unrolled zero-limb-skipping 8x8 schoolbook multiply avoids debug iterator overhead and slice indexing"
+            )]
             pub(super) fn mul(self, rhs: Self) -> Self {
-                let mut limbs = [0u64; 8];
-                for (i, &a) in self.0.iter().enumerate() {
-                    let mut carry = 0u128;
-                    for (slot, &b) in limbs.iter_mut().skip(i).zip(&rhs.0) {
-                        // a·b + slot + carry <= (2⁶⁴ − 1)² + 2·(2⁶⁴ − 1) = 2¹²⁸ − 1, so the sum
-                        // never wraps.
-                        let wide = u128::from(a)
-                            .wrapping_mul(u128::from(b))
-                            .wrapping_add(u128::from(*slot))
-                            .wrapping_add(carry);
-                        let (low, high) = halves(wide);
-                        *slot = low;
-                        carry = u128::from(high);
+                let [a0, a1, a2, a3, a4, a5, a6, a7] = self.0;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = rhs.0;
+                let mut r0 = 0u64;
+                let mut r1 = 0u64;
+                let mut r2 = 0u64;
+                let mut r3 = 0u64;
+                let mut r4 = 0u64;
+                let mut r5 = 0u64;
+                let mut r6 = 0u64;
+                let mut r7 = 0u64;
+                let b_hi_nonzero = (b3 | b4 | b5 | b6 | b7) != 0;
+
+                if a0 != 0 {
+                    let (v, c) = mul_acc(r0, a0, b0, 0);
+                    r0 = v;
+                    let (v, c) = mul_acc(r1, a0, b1, c);
+                    r1 = v;
+                    let (v, c) = mul_acc(r2, a0, b2, c);
+                    r2 = v;
+                    if b_hi_nonzero || c != 0 {
+                        let (v, c) = mul_acc(r3, a0, b3, c);
+                        r3 = v;
+                        let (v, c) = mul_acc(r4, a0, b4, c);
+                        r4 = v;
+                        let (v, c) = mul_acc(r5, a0, b5, c);
+                        r5 = v;
+                        let (v, c) = mul_acc(r6, a0, b6, c);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a0, b7, c);
+                        r7 = v;
                     }
                 }
-                Self(limbs)
+                if a1 != 0 {
+                    let (v, c) = mul_acc(r1, a1, b0, 0);
+                    r1 = v;
+                    let (v, c) = mul_acc(r2, a1, b1, c);
+                    r2 = v;
+                    let (v, c) = mul_acc(r3, a1, b2, c);
+                    r3 = v;
+                    if b_hi_nonzero || c != 0 {
+                        let (v, c) = mul_acc(r4, a1, b3, c);
+                        r4 = v;
+                        let (v, c) = mul_acc(r5, a1, b4, c);
+                        r5 = v;
+                        let (v, c) = mul_acc(r6, a1, b5, c);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a1, b6, c);
+                        r7 = v;
+                    }
+                }
+                if (a2 | a3 | a4 | a5 | a6 | a7) != 0 {
+                    if a2 != 0 {
+                        let (v, c) = mul_acc(r2, a2, b0, 0);
+                        r2 = v;
+                        let (v, c) = mul_acc(r3, a2, b1, c);
+                        r3 = v;
+                        let (v, c) = mul_acc(r4, a2, b2, c);
+                        r4 = v;
+                        let (v, c) = mul_acc(r5, a2, b3, c);
+                        r5 = v;
+                        let (v, c) = mul_acc(r6, a2, b4, c);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a2, b5, c);
+                        r7 = v;
+                    }
+                    if a3 != 0 {
+                        let (v, c) = mul_acc(r3, a3, b0, 0);
+                        r3 = v;
+                        let (v, c) = mul_acc(r4, a3, b1, c);
+                        r4 = v;
+                        let (v, c) = mul_acc(r5, a3, b2, c);
+                        r5 = v;
+                        let (v, c) = mul_acc(r6, a3, b3, c);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a3, b4, c);
+                        r7 = v;
+                    }
+                    if a4 != 0 {
+                        let (v, c) = mul_acc(r4, a4, b0, 0);
+                        r4 = v;
+                        let (v, c) = mul_acc(r5, a4, b1, c);
+                        r5 = v;
+                        let (v, c) = mul_acc(r6, a4, b2, c);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a4, b3, c);
+                        r7 = v;
+                    }
+                    if a5 != 0 {
+                        let (v, c) = mul_acc(r5, a5, b0, 0);
+                        r5 = v;
+                        let (v, c) = mul_acc(r6, a5, b1, c);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a5, b2, c);
+                        r7 = v;
+                    }
+                    if a6 != 0 {
+                        let (v, c) = mul_acc(r6, a6, b0, 0);
+                        r6 = v;
+                        let (v, _) = mul_acc(r7, a6, b1, c);
+                        r7 = v;
+                    }
+                    if a7 != 0 {
+                        r7 = r7.wrapping_add(a7.wrapping_mul(b0));
+                    }
+                }
+                Self([r0, r1, r2, r3, r4, r5, r6, r7])
             }
 
             /// Exact difference, or `None` if `rhs > self`.
-            pub(super) fn checked_sub(self, rhs: Self) -> Option<Self> {
-                if rhs > self {
+            #[inline]
+            pub(super) const fn checked_sub(self, rhs: Self) -> Option<Self> {
+                let [a0, a1, a2, a3, a4, a5, a6, a7] = self.0;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = rhs.0;
+                let (r0, br) = sbb(a0, b0, 0);
+                let (r1, br) = sbb(a1, b1, br);
+                let (r2, br) = sbb(a2, b2, br);
+                let (r3, br) = sbb(a3, b3, br);
+                let (r4, br) = sbb(a4, b4, br);
+                let (r5, br) = sbb(a5, b5, br);
+                let (r6, br) = sbb(a6, b6, br);
+                let (r7, br) = sbb(a7, b7, br);
+                if br != 0 {
                     return None;
                 }
-                let mut limbs = [0u64; 8];
-                let mut borrow = false;
-                for ((slot, &a), &b) in limbs.iter_mut().zip(&self.0).zip(&rhs.0) {
-                    let (partial, borrow_a) = a.overflowing_sub(b);
-                    let (limb, borrow_b) = partial.overflowing_sub(u64::from(borrow));
-                    *slot = limb;
-                    borrow = borrow_a || borrow_b;
-                }
-                Some(Self(limbs))
+                Some(Self([r0, r1, r2, r3, r4, r5, r6, r7]))
             }
         }
 
         impl Ord for U512 {
+            #[inline]
             fn cmp(&self, other: &Self) -> Ordering {
-                self.0.iter().rev().cmp(other.0.iter().rev())
+                let [a0, a1, a2, a3, a4, a5, a6, a7] = self.0;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = other.0;
+                a7.cmp(&b7)
+                    .then_with(|| a6.cmp(&b6))
+                    .then_with(|| a5.cmp(&b5))
+                    .then_with(|| a4.cmp(&b4))
+                    .then_with(|| a3.cmp(&b3))
+                    .then_with(|| a2.cmp(&b2))
+                    .then_with(|| a1.cmp(&b1))
+                    .then_with(|| a0.cmp(&b0))
             }
         }
 
         impl PartialOrd for U512 {
+            #[inline]
             fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
                 Some(self.cmp(other))
             }
@@ -1290,6 +1517,10 @@ mod tests {
             assert_eq!(max.add(one).checked_sub(one), Some(max));
             assert_eq!(one.checked_sub(max), None);
             assert!(square > max && one < max);
+            // High-limb product check: 2^128 * 2^192 = 2^320 (limb 5 = 1).
+            let pow128 = U512([0, 0, 1, 0, 0, 0, 0, 0]);
+            let pow192 = U512([0, 0, 0, 1, 0, 0, 0, 0]);
+            assert_eq!(pow128.mul(pow192), U512([0, 0, 0, 0, 0, 1, 0, 0]));
         }
     }
 }

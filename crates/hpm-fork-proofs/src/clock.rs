@@ -2376,19 +2376,61 @@ mod tests {
     /// other poll, it moved nothing or completed.
     #[tokio::test]
     async fn chain_clock_a_dropped_advance_leaves_no_unlogged_time_change() {
+        let poll_batch = u32::try_from(
+            std::thread::available_parallelism()
+                .map_or(1, core::num::NonZeroUsize::get)
+                .min(8),
+        )
+        .unwrap_or(1)
+        .max(1);
+
+        let (during_pair, after_move, initial_finished) = tokio::join!(
+            drop_advance_at(Cut::DuringPair),
+            drop_advance_at(Cut::AfterMove),
+            async move {
+                let mut set = tokio::task::JoinSet::new();
+                for at in 1_u32..=poll_batch {
+                    set.spawn(drop_advance_at(Cut::AtPoll(at)));
+                }
+                let mut saw_finished = false;
+                while let Some(res) = set.join_next().await {
+                    if res.unwrap() == CutOutcome::Finished {
+                        saw_finished = true;
+                    }
+                }
+                saw_finished
+            }
+        );
+
         assert_eq!(
-            drop_advance_at(Cut::DuringPair).await,
+            during_pair,
             CutOutcome::Abandoned { after_move: false },
             "dropped inside the pair"
         );
         assert_eq!(
-            drop_advance_at(Cut::AfterMove).await,
+            after_move,
             CutOutcome::Abandoned { after_move: true },
             "dropped while the gate was shown after the move"
         );
-        for at in 1_u32.. {
-            if drop_advance_at(Cut::AtPoll(at)).await == CutOutcome::Finished {
-                break;
+
+        if !initial_finished {
+            let mut next_at = poll_batch.saturating_add(1);
+            loop {
+                let batch_end = next_at.saturating_add(poll_batch.saturating_sub(1));
+                let mut set = tokio::task::JoinSet::new();
+                for at in next_at..=batch_end {
+                    set.spawn(drop_advance_at(Cut::AtPoll(at)));
+                }
+                let mut saw_finished = false;
+                while let Some(res) = set.join_next().await {
+                    if res.unwrap() == CutOutcome::Finished {
+                        saw_finished = true;
+                    }
+                }
+                if saw_finished {
+                    break;
+                }
+                next_at = batch_end.saturating_add(1);
             }
         }
     }
