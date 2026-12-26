@@ -12,9 +12,377 @@ use hpm_pool_state::PmmFlavor;
 use crate::error::ProtocolError;
 use crate::math::clmm::SwapDirection;
 use crate::math::fixed::{
-    I512, WAD, WAD_U512, div_ceil_u512, div_wad_down, isqrt_u512_ceil, mul_div_u512, mul_wad_down,
-    mul_wad_up, u256_to_u512, u512_to_u256,
+    I512, WAD, WAD_U512, div_ceil_u512, div_wad_down, mul_div_down, mul_div_u512, mul_div_up,
+    mul_wad_down, mul_wad_up, u256_to_u512, u512_to_u256,
 };
+
+const WAD_U64: u64 = 1_000_000_000_000_000_000;
+
+#[derive(Clone, Copy)]
+struct Recip64 {
+    shift: u32,
+    d_norm: u64,
+    v: u64,
+}
+
+/// Compile-time verified Möller-Granlund 2-by-1 reciprocals for `10^0..=10^18`.
+const POW10_RECIP: [Recip64; 19] = [
+    Recip64 {
+        shift: 63,
+        d_norm: 0x8000_0000_0000_0000,
+        v: 0xffff_ffff_ffff_ffff,
+    },
+    Recip64 {
+        shift: 60,
+        d_norm: 0xa000_0000_0000_0000,
+        v: 0x9999_9999_9999_9999,
+    },
+    Recip64 {
+        shift: 57,
+        d_norm: 0xc800_0000_0000_0000,
+        v: 0x47ae_147a_e147_ae14,
+    },
+    Recip64 {
+        shift: 54,
+        d_norm: 0xfa00_0000_0000_0000,
+        v: 0x0624_dd2f_1a9f_be76,
+    },
+    Recip64 {
+        shift: 50,
+        d_norm: 0x9c40_0000_0000_0000,
+        v: 0xa36e_2eb1_c432_ca57,
+    },
+    Recip64 {
+        shift: 47,
+        d_norm: 0xc350_0000_0000_0000,
+        v: 0x4f8b_588e_368f_0846,
+    },
+    Recip64 {
+        shift: 44,
+        d_norm: 0xf424_0000_0000_0000,
+        v: 0x0c6f_7a0b_5ed8_d36b,
+    },
+    Recip64 {
+        shift: 40,
+        d_norm: 0x9896_8000_0000_0000,
+        v: 0xad7f_29ab_caf4_8578,
+    },
+    Recip64 {
+        shift: 37,
+        d_norm: 0xbebc_2000_0000_0000,
+        v: 0x5798_ee23_08c3_9df9,
+    },
+    Recip64 {
+        shift: 34,
+        d_norm: 0xee6b_2800_0000_0000,
+        v: 0x12e0_be82_6d69_4b2e,
+    },
+    Recip64 {
+        shift: 30,
+        d_norm: 0x9502_f900_0000_0000,
+        v: 0xb7cd_fd9d_7bdb_ab7d,
+    },
+    Recip64 {
+        shift: 27,
+        d_norm: 0xba43_b740_0000_0000,
+        v: 0x5fd7_fe17_9649_55fd,
+    },
+    Recip64 {
+        shift: 24,
+        d_norm: 0xe8d4_a510_0000_0000,
+        v: 0x1979_9812_dea1_1197,
+    },
+    Recip64 {
+        shift: 20,
+        d_norm: 0x9184_e72a_0000_0000,
+        v: 0xc25c_2684_9768_1c26,
+    },
+    Recip64 {
+        shift: 17,
+        d_norm: 0xb5e6_20f4_8000_0000,
+        v: 0x6849_b86a_12b9_b01e,
+    },
+    Recip64 {
+        shift: 14,
+        d_norm: 0xe35f_a931_a000_0000,
+        v: 0x203a_f9ee_7561_59b2,
+    },
+    Recip64 {
+        shift: 10,
+        d_norm: 0x8e1b_c9bf_0400_0000,
+        v: 0xcd2b_297d_889b_c2b6,
+    },
+    Recip64 {
+        shift: 7,
+        d_norm: 0xb1a2_bc2e_c500_0000,
+        v: 0x70ef_5464_6d49_6892,
+    },
+    Recip64 {
+        shift: 4,
+        d_norm: 0xde0b_6b3a_7640_0000,
+        v: 0x2725_dd1d_243a_ba0e,
+    },
+];
+
+#[inline]
+fn join_u128(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+#[inline]
+const fn split_u128(value: u128) -> (u64, u64) {
+    let bytes = value.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    (lo, hi)
+}
+
+#[inline]
+fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let (p_lo, p_hi) = split_u128(u128::from(u1).wrapping_mul(u128::from(v)));
+    let (q0, carry) = p_lo.overflowing_add(u0);
+    let mut q1 = p_hi
+        .wrapping_add(u1)
+        .wrapping_add(u64::from(carry))
+        .wrapping_add(1);
+    let mut rem = u0.wrapping_sub(q1.wrapping_mul(d));
+    if rem > q0 {
+        q1 = q1.wrapping_sub(1);
+        rem = rem.wrapping_add(d);
+    }
+    if rem >= d {
+        q1 = q1.wrapping_add(1);
+        rem = rem.wrapping_sub(d);
+    }
+    (q1, rem)
+}
+
+#[inline]
+const fn shl_limbs_4([l0, l1, l2, l3]: [u64; 4], shift: u32) -> [u64; 5] {
+    if shift == 0 {
+        return [l0, l1, l2, l3, 0];
+    }
+    let inv = 64u32.wrapping_sub(shift);
+    [
+        l0.wrapping_shl(shift),
+        l1.wrapping_shl(shift) | l0.wrapping_shr(inv),
+        l2.wrapping_shl(shift) | l1.wrapping_shr(inv),
+        l3.wrapping_shl(shift) | l2.wrapping_shr(inv),
+        l3.wrapping_shr(inv),
+    ]
+}
+
+impl Recip64 {
+    #[inline]
+    fn div_u256(self, n: U256) -> U256 {
+        let [l0, l1, l2, l3] = *n.as_limbs();
+        if (l2 | l3) == 0 {
+            let [u0, u1, u2, _, _] = shl_limbs_4([l0, l1, 0, 0], self.shift);
+            let (q1, r1) = if u2 == 0 && u1 < self.d_norm {
+                (0, u1)
+            } else {
+                udiv_2by1_norm(u2, u1, self.d_norm, self.v)
+            };
+            let (q0, _) = udiv_2by1_norm(r1, u0, self.d_norm, self.v);
+            return U256::from_limbs([q0, q1, 0, 0]);
+        }
+        let [u0, u1, u2, u3, u4] = shl_limbs_4([l0, l1, l2, l3], self.shift);
+        let (q3, r3) = if u4 == 0 && u3 < self.d_norm {
+            (0, u3)
+        } else {
+            udiv_2by1_norm(u4, u3, self.d_norm, self.v)
+        };
+        let (q2, r2) = if r3 == 0 && u2 < self.d_norm {
+            (0, u2)
+        } else {
+            udiv_2by1_norm(r3, u2, self.d_norm, self.v)
+        };
+        let (q1, r1) = udiv_2by1_norm(r2, u1, self.d_norm, self.v);
+        let (q0, _) = udiv_2by1_norm(r1, u0, self.d_norm, self.v);
+        U256::from_limbs([q0, q1, q2, q3])
+    }
+}
+
+#[inline]
+fn isqrt_u256_fast(n: U256) -> U256 {
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    if (l2 | l3) == 0 {
+        if l1 == 0 {
+            return U256::from(l0.isqrt());
+        }
+        return U256::from(join_u128(l0, l1).isqrt());
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_sub(127) / 2;
+    let hi = n >> (shift * 2);
+    let hl = hi.as_limbs();
+    let seed = join_u128(hl[0], hl[1]).isqrt();
+    let x0 = U256::from(seed.wrapping_add(1)) << shift;
+    let q = n.checked_div(x0).unwrap_or(U256::ZERO);
+    let mut x1: U256 = x0.wrapping_add(q) >> 1usize;
+    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
+        x1 = x1.wrapping_sub(U256::ONE);
+    }
+    x1
+}
+
+/// Exact integer `ceil(sqrt(n))` over `U512` using `isqrt_u256_fast` + at most 1 `U512` division.
+#[inline]
+fn isqrt_u512_ceil_fast(n: U512) -> U512 {
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = *n.as_limbs();
+    if (l4 | l5 | l6 | l7) == 0 {
+        let n256 = U256::from_limbs([l0, l1, l2, l3]);
+        let r = isqrt_u256_fast(n256);
+        let r_ceil = if r.saturating_mul(r) < n256 {
+            r.wrapping_add(U256::ONE)
+        } else {
+            r
+        };
+        return u256_to_u512(r_ceil);
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_sub(255) / 2;
+    let hi = n >> (shift * 2);
+    let hl = hi.as_limbs();
+    let seed = isqrt_u256_fast(U256::from_limbs([hl[0], hl[1], hl[2], hl[3]]));
+    let x0 = u256_to_u512(seed).wrapping_add(U512::ONE) << shift;
+    let q = n.checked_div(x0).unwrap_or(U512::ZERO);
+    let mut x1: U512 = x0.wrapping_add(q) >> 1usize;
+    match x1.checked_mul(x1) {
+        None => {
+            x1 = x1.wrapping_sub(U512::ONE);
+            if x1.checked_mul(x1).is_some_and(|sq| sq < n) {
+                x1 = x1.wrapping_add(U512::ONE);
+            }
+        }
+        Some(sq) if sq > n => {
+            x1 = x1.wrapping_sub(U512::ONE);
+            if x1.saturating_mul(x1) < n {
+                x1 = x1.wrapping_add(U512::ONE);
+            }
+        }
+        Some(sq) if sq < n => {
+            x1 = x1.wrapping_add(U512::ONE);
+        }
+        Some(_) => {}
+    }
+    x1
+}
+
+/// Exact `div_rem` of a 256-bit integer by a non-zero `u64`, skipping zero upper limbs.
+#[inline]
+fn div_rem_u256_by_u64(n: U256, d: u64) -> (U256, u64) {
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    let d128 = u128::from(d);
+    if (l2 | l3) == 0 {
+        if l1 == 0 {
+            let q = l0.checked_div(d).unwrap_or(0);
+            return (U256::from(q), l0.wrapping_sub(q.wrapping_mul(d)));
+        }
+        let n128 = join_u128(l0, l1);
+        let q = n128.checked_div(d128).unwrap_or(0);
+        let r = n128.wrapping_sub(q.wrapping_mul(d128));
+        return (U256::from(q), split_u128(r).0);
+    }
+    let (q3, r3) = if l3 == 0 {
+        (0, 0)
+    } else {
+        let q = l3.checked_div(d).unwrap_or(0);
+        (q, l3.wrapping_sub(q.wrapping_mul(d)))
+    };
+    let (q2, r2) = if r3 == 0 {
+        let q = l2.checked_div(d).unwrap_or(0);
+        (q, l2.wrapping_sub(q.wrapping_mul(d)))
+    } else {
+        let u2 = join_u128(l2, r3);
+        let q = split_u128(u2.checked_div(d128).unwrap_or(0)).0;
+        let r = split_u128(u2.wrapping_sub(u128::from(q).wrapping_mul(d128))).0;
+        (q, r)
+    };
+    let u1 = join_u128(l1, r2);
+    let q1 = split_u128(u1.checked_div(d128).unwrap_or(0)).0;
+    let r1 = split_u128(u1.wrapping_sub(u128::from(q1).wrapping_mul(d128))).0;
+    let u0 = join_u128(l0, r1);
+    let q0 = split_u128(u0.checked_div(d128).unwrap_or(0)).0;
+    let r0 = split_u128(u0.wrapping_sub(u128::from(q0).wrapping_mul(d128))).0;
+    (U256::from_limbs([q0, q1, q2, q3]), r0)
+}
+
+#[inline]
+fn div_u256_by_u64(n: U256, d: u64) -> U256 {
+    if d == 1 {
+        return n;
+    }
+    div_rem_u256_by_u64(n, d).0
+}
+
+#[inline]
+fn div_u256_by_pow10(n: U256, decimals: u8, unit: u64) -> U256 {
+    if decimals == 0 {
+        return n;
+    }
+    if let Some(&recip) = POW10_RECIP.get(usize::from(decimals)) {
+        return recip.div_u256(n);
+    }
+    div_u256_by_u64(n, unit)
+}
+
+#[inline]
+fn mul_div_u256_by_pow10(
+    lhs: U256,
+    rhs: u64,
+    den_decimals: u8,
+    den_unit: u64,
+) -> Result<U256, ProtocolError> {
+    if rhs == den_unit {
+        return Ok(lhs);
+    }
+    if let Some(prod) = lhs.checked_mul(U256::from(rhs)) {
+        return Ok(div_u256_by_pow10(prod, den_decimals, den_unit));
+    }
+    mul_div_down(lhs, U256::from(rhs), U256::from(den_unit))
+}
+
+#[inline]
+fn mul_div_u256_by_u64(lhs: U256, rhs: u64, den: u64) -> Result<U256, ProtocolError> {
+    if rhs == den {
+        return Ok(lhs);
+    }
+    let [l0, l1, l2, l3] = *lhs.as_limbs();
+    if (l2 | l3) == 0
+        && let Some(prod) = join_u128(l0, l1).checked_mul(u128::from(rhs))
+    {
+        return Ok(U256::from(prod.checked_div(u128::from(den)).unwrap_or(0)));
+    }
+    if let Some(prod) = lhs.checked_mul(U256::from(rhs)) {
+        return Ok(div_u256_by_u64(prod, den));
+    }
+    mul_div_down(lhs, U256::from(rhs), U256::from(den))
+}
+
+#[inline]
+fn div_ceil_u512_by_u64(n: U512, d: u64) -> Result<U512, ProtocolError> {
+    if d == 0 {
+        return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+    }
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = *n.as_limbs();
+    if (l4 | l5 | l6 | l7) == 0 {
+        let (q, r) = div_rem_u256_by_u64(U256::from_limbs([l0, l1, l2, l3]), d);
+        let q_ceil = if r == 0 {
+            u256_to_u512(q)
+        } else {
+            u256_to_u512(q)
+                .checked_add(U512::ONE)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        };
+        return Ok(q_ceil);
+    }
+    div_ceil_u512(n, U512::from(d))
+}
 
 /// Estimated gas for a DODO v2 proxy / pool swap leg.
 pub const DODO_PMM_SWAP_GAS: u64 = 145_000;
@@ -467,16 +835,21 @@ fn dodo_solve_trade_for_output(
     //   (1 - k) * V2 + u + k * V0^2 / V1 - (1 - k) * V1 - k * V0^2 / V2 = 0
     //   => u = (1 - k)*(V1 - V2) + k * V0^2 * (1/V2 - 1/V1) = (V1 - V2)*(1 - k + k*V0^2/(V1*V2)).
     // EXACT! And keeping a, b, c O(WAD * V1) prevents U512 overflow even for 1e27 balances!
-    let one_minus_k = WAD_U512.saturating_sub(k_512);
-    let a = one_minus_k; // > 0, <= WAD
-    let k_v0_sq_div_v1 = mul_div_u512(
-        k_512,
-        v0_512
-            .checked_mul(v0_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-        v1_512,
-        Rounding::Up,
-    )?;
+    let one_minus_k_u64 = WAD_U64.saturating_sub(k.as_limbs()[0]);
+    let one_minus_k = U512::from(one_minus_k_u64);
+    let v0_sq_opt = v0.checked_mul(v0);
+    let k_v0_sq_div_v1 = if let Some(v0_sq_256) = v0_sq_opt {
+        u256_to_u512(mul_div_up(k, v0_sq_256, v1)?)
+    } else {
+        mul_div_u512(
+            k_512,
+            v0_512
+                .checked_mul(v0_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+            v1_512,
+            Rounding::Up,
+        )?
+    };
     // b = u * WAD + k_v0_sq_div_v1 - (WAD - k) * V1 (signed I512)
     let b_pos = u_512
         .checked_mul(WAD_U512)
@@ -501,14 +874,18 @@ fn dodo_solve_trade_for_output(
     let b_sq = b_abs
         .checked_mul(b_abs)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let four_a_k = U512::from(4u64)
-        .checked_mul(a)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
-        .checked_mul(k_512)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let v0_sq = v0_512
-        .checked_mul(v0_512)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let four_a_k = U512::from(
+        4u128
+            .wrapping_mul(u128::from(one_minus_k_u64))
+            .wrapping_mul(u128::from(k.as_limbs()[0])),
+    );
+    let v0_sq = if let Some(v0_sq_256) = v0_sq_opt {
+        u256_to_u512(v0_sq_256)
+    } else {
+        v0_512
+            .checked_mul(v0_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+    };
     let four_ac = four_a_k
         .checked_mul(v0_sq)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -517,7 +894,7 @@ fn dodo_solve_trade_for_output(
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
     // Round sqrt UP so V2 rounds UP -> output (V1 - V2) rounds DOWN conservatively!
-    let sqrt_disc = isqrt_u512_ceil(disc);
+    let sqrt_disc = isqrt_u512_ceil_fast(disc);
     let numer = if b_i.is_negative() {
         sqrt_disc
             .checked_add(b_abs)
@@ -525,10 +902,8 @@ fn dodo_solve_trade_for_output(
     } else {
         sqrt_disc.saturating_sub(b_abs)
     };
-    let two_a = U512::from(2u64)
-        .checked_mul(a)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let v2_512 = div_ceil_u512(numer, two_a)?;
+    let two_a_u64 = 2u64.wrapping_mul(one_minus_k_u64);
+    let v2_512 = div_ceil_u512_by_u64(numer, two_a_u64)?;
     let v2 = u512_to_u256(v2_512)?;
 
     if v2 == U256::ZERO {
@@ -560,13 +935,16 @@ pub struct WooFiTerms {
 struct WooFiBase {
     reserve: U256,
     price: U256,
-    base_unit: U512,
-    quote_unit: U512,
-    price_unit: U512,
-    fee_wad: U256,
+    base_unit: u64,
+    quote_unit: u64,
+    price_unit: u64,
+    base_decimals: u8,
+    quote_decimals: u8,
+    oracle_decimals: u8,
+    fee_wad: u64,
     spread: u64,
-    coeff: U512,
-    max_gamma: U512,
+    coeff: u64,
+    max_gamma: u64,
     max_notional_swap: Option<U256>,
 }
 
@@ -579,73 +957,149 @@ impl WooFiBase {
             fee_rate_e5: None,
             max_notional_swap: None,
         });
-        let fee_wad = terms.fee_rate_e5.map_or_else(
-            || U256::from(view.lp_fee_e18) + U256::from(view.mt_fee_e18),
-            |rate| U256::from(rate) * U256::from(10_000_000_000_000u64),
+        let fee_wad_u128 = terms.fee_rate_e5.map_or_else(
+            || u128::from(view.lp_fee_e18).wrapping_add(u128::from(view.mt_fee_e18)),
+            |rate| u128::from(rate).wrapping_mul(10_000_000_000_000u128),
         );
-        if view.guide_price_e18.is_zero() || fee_wad >= WAD {
+        if view.guide_price_e18.is_zero() || fee_wad_u128 >= u128::from(WAD_U64) {
             return Err(ProtocolError::InvalidParameters(
                 "invalid WooPPV2 price or fee",
             ));
         }
+        let fee_wad = split_u128(fee_wad_u128).0;
         Ok(Self {
             reserve: view.reserve0,
             price: view.guide_price_e18,
             base_unit: woofi_decimal_unit(terms.base_decimals)?,
             quote_unit: woofi_decimal_unit(terms.quote_decimals)?,
             price_unit: woofi_decimal_unit(terms.oracle_decimals)?,
+            base_decimals: terms.base_decimals,
+            quote_decimals: terms.quote_decimals,
+            oracle_decimals: terms.oracle_decimals,
             fee_wad,
             spread: view.spread_e18,
-            coeff: U512::from(view.coeff_e18),
-            max_gamma: U512::from(view.max_gamma_e18),
+            coeff: view.coeff_e18,
+            max_gamma: view.max_gamma_e18,
             max_notional_swap: terms.max_notional_swap,
         })
     }
 
     fn sell_base(self, amount: U256) -> Result<(U256, U256), ProtocolError> {
+        if let Some(priced_base) = amount.checked_mul(self.price) {
+            let notional = div_u256_by_pow10(
+                mul_div_u256_by_pow10(
+                    priced_base,
+                    self.quote_unit,
+                    self.base_decimals,
+                    self.base_unit,
+                )?,
+                self.oracle_decimals,
+                self.price_unit,
+            );
+            self.verify_notional_u256(notional)?;
+            let gamma_u256 = div_u256_by_pow10(
+                mul_div_u256_by_pow10(
+                    priced_base,
+                    self.coeff,
+                    self.oracle_decimals,
+                    self.price_unit,
+                )?,
+                self.base_decimals,
+                self.base_unit,
+            );
+            let (price_factor, swap_factor) = self.factors_u64(gamma_u256)?;
+            let scaled_quote = mul_div_u256_by_pow10(
+                priced_base,
+                self.quote_unit,
+                self.oracle_decimals,
+                self.price_unit,
+            )?;
+            let out = div_u256_by_pow10(
+                mul_div_u256_by_pow10(scaled_quote, swap_factor, 18, WAD_U64)?,
+                self.base_decimals,
+                self.base_unit,
+            );
+            let post_price = mul_div_u256_by_pow10(self.price, price_factor, 18, WAD_U64)?;
+            return Ok((out, post_price));
+        }
         let overflow = ProtocolError::Math(KernelMathError::Overflow);
         let price = u256_to_u512(self.price);
+        let base_unit = U512::from(self.base_unit);
+        let quote_unit = U512::from(self.quote_unit);
+        let price_unit = U512::from(self.price_unit);
         let priced_base = u256_to_u512(amount).checked_mul(price).ok_or(overflow)?;
-        let notional = mul_div_u512(priced_base, self.quote_unit, self.base_unit, Rounding::Down)?
-            / self.price_unit;
+        let notional =
+            mul_div_u512(priced_base, quote_unit, base_unit, Rounding::Down)? / price_unit;
         self.verify_notional(notional)?;
-        let gamma = mul_div_u512(priced_base, self.coeff, self.price_unit, Rounding::Down)?
-            / self.base_unit;
-        let (price_factor, swap_factor) = self.factors(gamma)?;
-        let scaled_quote = mul_div_u512(
+        let gamma = mul_div_u512(
             priced_base,
-            self.quote_unit,
-            self.price_unit,
+            U512::from(self.coeff),
+            price_unit,
             Rounding::Down,
-        )?;
-        let out =
-            mul_div_u512(scaled_quote, swap_factor, WAD_U512, Rounding::Down)? / self.base_unit;
+        )? / base_unit;
+        let (price_factor, swap_factor) = self.factors(gamma)?;
+        let scaled_quote = mul_div_u512(priced_base, quote_unit, price_unit, Rounding::Down)?;
+        let out = mul_div_u512(scaled_quote, swap_factor, WAD_U512, Rounding::Down)? / base_unit;
         let post_price = mul_div_u512(price, price_factor, WAD_U512, Rounding::Down)?;
         Ok((u512_to_u256(out)?, u512_to_u256(post_price)?))
     }
 
     fn sell_quote(self, amount: U256) -> Result<(U256, U256), ProtocolError> {
+        self.verify_notional_u256(amount)?;
+        let gamma_u256 =
+            mul_div_u256_by_pow10(amount, self.coeff, self.quote_decimals, self.quote_unit)?;
+        let (price_factor, swap_factor) = self.factors_u64(gamma_u256)?;
+        if let Some(input_base) = amount.checked_mul(U256::from(self.base_unit)) {
+            let scaled_base = mul_div_down(input_base, U256::from(self.price_unit), self.price)?;
+            let out = div_u256_by_pow10(
+                mul_div_u256_by_pow10(scaled_base, swap_factor, 18, WAD_U64)?,
+                self.quote_decimals,
+                self.quote_unit,
+            );
+            let post_price = mul_div_u256_by_u64(self.price, WAD_U64, price_factor)?;
+            return Ok((out, post_price));
+        }
         let input = u256_to_u512(amount);
-        self.verify_notional(input)?;
-        let gamma = mul_div_u512(input, self.coeff, self.quote_unit, Rounding::Down)?;
-        let (price_factor, swap_factor) = self.factors(gamma)?;
         let price = u256_to_u512(self.price);
         let scaled_base = mul_div_u512(
             input
-                .checked_mul(self.base_unit)
+                .checked_mul(U512::from(self.base_unit))
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-            self.price_unit,
+            U512::from(self.price_unit),
             price,
             Rounding::Down,
         )?;
-        let out =
-            mul_div_u512(scaled_base, swap_factor, WAD_U512, Rounding::Down)? / self.quote_unit;
-        let post_price = mul_div_u512(price, WAD_U512, price_factor, Rounding::Down)?;
+        let out = mul_div_u512(
+            scaled_base,
+            U512::from(swap_factor),
+            WAD_U512,
+            Rounding::Down,
+        )? / U512::from(self.quote_unit);
+        let post_price = mul_div_u512(price, WAD_U512, U512::from(price_factor), Rounding::Down)?;
         Ok((u512_to_u256(out)?, u512_to_u256(post_price)?))
     }
 
+    fn factors_u64(self, gamma: U256) -> Result<(u64, u64), ProtocolError> {
+        if gamma > U256::from(self.max_gamma) {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 gamma exceeds maxGamma",
+            });
+        }
+        let gamma_u64 = gamma.as_limbs()[0];
+        let price_factor = WAD_U64.saturating_sub(gamma_u64);
+        let swap_factor = price_factor.checked_sub(self.spread);
+        match swap_factor {
+            Some(factor) if price_factor != 0 => Ok((price_factor, factor)),
+            _ => Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 spread + gamma exceeds available price impact",
+            }),
+        }
+    }
+
     fn factors(self, gamma: U512) -> Result<(U512, U512), ProtocolError> {
-        if gamma > self.max_gamma {
+        if gamma > U512::from(self.max_gamma) {
             return Err(ProtocolError::InsufficientLiquidity {
                 pool_id: None,
                 detail: "WooPPV2 gamma exceeds maxGamma",
@@ -662,6 +1116,16 @@ impl WooFiBase {
         }
     }
 
+    fn verify_notional_u256(self, notional: U256) -> Result<(), ProtocolError> {
+        if self.max_notional_swap.is_some_and(|max| notional > max) {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 notional exceeds maxNotionalSwap",
+            });
+        }
+        Ok(())
+    }
+
     fn verify_notional(self, notional: U512) -> Result<(), ProtocolError> {
         if self
             .max_notional_swap
@@ -676,11 +1140,10 @@ impl WooFiBase {
     }
 }
 
-fn woofi_decimal_unit(decimals: u8) -> Result<U512, ProtocolError> {
+fn woofi_decimal_unit(decimals: u8) -> Result<u64, ProtocolError> {
     // WooPPV2 stores all three powers of ten as uint64.
     10u64
         .checked_pow(u32::from(decimals))
-        .map(U512::from)
         .ok_or(ProtocolError::InvalidParameters(
             "WooPPV2 decimal scale exceeds uint64",
         ))
@@ -710,7 +1173,7 @@ fn quote_woofi_exact_in(
     let (amount_out, fee_paid, new_reserve0, new_reserve1, new_guide_price) = match direction {
         SwapDirection::ZeroForOne => {
             let (gross_quote, price) = base.sell_base(amount_in)?;
-            let fee = mul_wad_down(gross_quote, base.fee_wad)?;
+            let fee = mul_div_u256_by_pow10(gross_quote, base.fee_wad, 18, WAD_U64)?;
             (
                 gross_quote - fee,
                 fee,
@@ -720,7 +1183,7 @@ fn quote_woofi_exact_in(
             )
         }
         SwapDirection::OneForZero => {
-            let fee = mul_wad_down(amount_in, base.fee_wad)?;
+            let fee = mul_div_u256_by_pow10(amount_in, base.fee_wad, 18, WAD_U64)?;
             let net_quote = amount_in - fee;
             let (out, price) = base.sell_quote(net_quote)?;
             (
@@ -792,7 +1255,12 @@ pub fn quote_woofi_base_to_base(
     base_in.spread = spread;
     base_out.spread = spread;
     let (gross_quote, price_in) = base_in.sell_base(amount_in)?;
-    let fee_paid = mul_wad_down(gross_quote, base_in.fee_wad.max(base_out.fee_wad))?;
+    let fee_paid = mul_div_u256_by_pow10(
+        gross_quote,
+        base_in.fee_wad.max(base_out.fee_wad),
+        18,
+        WAD_U64,
+    )?;
     let (amount_out, price_out) = base_out.sell_quote(gross_quote - fee_paid)?;
     Ok(WooFiBaseToBaseQuote {
         amount_out,
@@ -803,4 +1271,235 @@ pub fn quote_woofi_base_to_base(
         price_in,
         price_out,
     })
+}
+
+#[cfg(test)]
+mod pmm_fast_parity_tests {
+    use alloy_primitives::{U256, U512};
+    use hpm_kernel::Rounding;
+    use hpm_pool_state::PmmFlavor;
+
+    use super::{
+        ProactivePmmView, WAD_U512, WooFiTerms, dodo_solve_trade_for_output, isqrt_u512_ceil_fast,
+        quote_pmm_exact_in, quote_woofi_base_to_base,
+    };
+    use crate::math::clmm::SwapDirection;
+    use crate::math::fixed::{WAD, isqrt_u512_ceil, mul_div_u512, u256_to_u512, u512_to_u256};
+
+    fn ref_woofi_sell_base(view: &ProactivePmmView, amount: U256) -> (U256, U256, U256) {
+        let terms = view.woofi.unwrap();
+        let base_u = U512::from(10u64.pow(u32::from(terms.base_decimals)));
+        let quote_u = U512::from(10u64.pow(u32::from(terms.quote_decimals)));
+        let price_u = U512::from(10u64.pow(u32::from(terms.oracle_decimals)));
+        let price = u256_to_u512(view.guide_price_e18);
+        let priced = u256_to_u512(amount) * price;
+        let gamma = mul_div_u512(priced, U512::from(view.coeff_e18), price_u, Rounding::Down)
+            .unwrap()
+            / base_u;
+        let pf = WAD_U512 - gamma;
+        let sf = pf - U512::from(view.spread_e18);
+        let scaled = mul_div_u512(priced, quote_u, price_u, Rounding::Down).unwrap();
+        let gross =
+            u512_to_u256(mul_div_u512(scaled, sf, WAD_U512, Rounding::Down).unwrap() / base_u)
+                .unwrap();
+        let post_p =
+            u512_to_u256(mul_div_u512(price, pf, WAD_U512, Rounding::Down).unwrap()).unwrap();
+        let fee_wad = U256::from(terms.fee_rate_e5.unwrap()) * U256::from(10_000_000_000_000u64);
+        let fee = crate::math::fixed::mul_wad_down(gross, fee_wad).unwrap();
+        (gross - fee, fee, post_p)
+    }
+
+    fn ref_woofi_sell_quote(view: &ProactivePmmView, amount: U256) -> (U256, U256, U256) {
+        let terms = view.woofi.unwrap();
+        let base_u = U512::from(10u64.pow(u32::from(terms.base_decimals)));
+        let quote_u = U512::from(10u64.pow(u32::from(terms.quote_decimals)));
+        let price_u = U512::from(10u64.pow(u32::from(terms.oracle_decimals)));
+        let fee_wad = U256::from(terms.fee_rate_e5.unwrap()) * U256::from(10_000_000_000_000u64);
+        let fee = crate::math::fixed::mul_wad_down(amount, fee_wad).unwrap();
+        let net = u256_to_u512(amount - fee);
+        let gamma = mul_div_u512(net, U512::from(view.coeff_e18), quote_u, Rounding::Down).unwrap();
+        let pf = WAD_U512 - gamma;
+        let sf = pf - U512::from(view.spread_e18);
+        let price = u256_to_u512(view.guide_price_e18);
+        let scaled = mul_div_u512(net * base_u, price_u, price, Rounding::Down).unwrap();
+        let out =
+            u512_to_u256(mul_div_u512(scaled, sf, WAD_U512, Rounding::Down).unwrap() / quote_u)
+                .unwrap();
+        let post_p =
+            u512_to_u256(mul_div_u512(price, WAD_U512, pf, Rounding::Down).unwrap()).unwrap();
+        (out, fee, post_p)
+    }
+
+    #[test]
+    fn isqrt_u512_ceil_fast_matches_reference_at_boundaries() {
+        let mut samples = vec![
+            U512::ZERO,
+            U512::ONE,
+            U512::from(2u64),
+            U512::from(3u64),
+            U512::from(4u64),
+            U512::from(u64::MAX),
+            U512::from(u128::MAX),
+            u256_to_u512(U256::MAX),
+            U512::MAX,
+        ];
+        for shift in [31usize, 63, 64, 127, 128, 199, 255] {
+            let k = (U512::ONE << shift) + U512::from(13u64);
+            let sq = k * k;
+            samples.push(sq - U512::ONE);
+            samples.push(sq);
+            samples.push(sq + U512::ONE);
+        }
+        for n in samples {
+            let fast = isqrt_u512_ceil_fast(n);
+            if n == U512::MAX {
+                assert_eq!(fast, U512::ONE << 256usize);
+            } else {
+                assert_eq!(fast, isqrt_u512_ceil(n), "mismatch at n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn woofi_fast_and_u512_fallback_match_reference_across_all_decimals() {
+        for dec in 0u8..=18 {
+            let unit = U256::from(10u64.pow(u32::from(dec)));
+            let quote_dec = (dec + 6) % 19;
+            let oracle_dec = (dec + 8) % 19;
+            let quote_unit = U256::from(10u64.pow(u32::from(quote_dec)));
+            let price_unit = U256::from(10u64.pow(u32::from(oracle_dec)));
+            let view = ProactivePmmView {
+                flavor: PmmFlavor::WooFiSpmm,
+                reserve0: U256::from(1_000_000u64) * unit,
+                reserve1: U256::from(1_000_000_000u64) * quote_unit,
+                guide_price_e18: U256::from(2u64) * price_unit,
+                k_e18: U256::ZERO,
+                b0: U256::ZERO,
+                q0: U256::ZERO,
+                r_state: 0,
+                lp_fee_e18: 0,
+                mt_fee_e18: 0,
+                spread_e18: 100_000_000_000_000,
+                coeff_e18: 10_000_000_000,
+                max_gamma_e18: 100_000_000_000_000_000,
+                woofi: Some(WooFiTerms {
+                    base_decimals: dec,
+                    quote_decimals: quote_dec,
+                    oracle_decimals: oracle_dec,
+                    fee_rate_e5: Some(25),
+                    max_notional_swap: None,
+                }),
+            };
+            let dx_base = U256::from(17u64) * unit;
+            let q0 = quote_pmm_exact_in(&view, SwapDirection::ZeroForOne, dx_base).unwrap();
+            let (e_out, e_fee, e_p) = ref_woofi_sell_base(&view, dx_base);
+            assert_eq!(
+                (q0.amount_out, q0.fee_paid, q0.new_guide_price),
+                (e_out, e_fee, e_p),
+                "sell_base mismatch dec={dec}"
+            );
+
+            let dx_quote = U256::from(35u64) * quote_unit;
+            let q1 = quote_pmm_exact_in(&view, SwapDirection::OneForZero, dx_quote).unwrap();
+            let (e_out, e_fee, e_p) = ref_woofi_sell_quote(&view, dx_quote);
+            assert_eq!(
+                (q1.amount_out, q1.fee_paid, q1.new_guide_price),
+                (e_out, e_fee, e_p),
+                "sell_quote mismatch dec={dec}"
+            );
+        }
+    }
+
+    #[test]
+    fn woofi_u512_overflow_fallback_and_base_to_base_match_reference() {
+        // Force U256 -> U512 overflow fallback in both sell_base (amount * price > U256::MAX)
+        // and sell_quote (amount * base_unit > U256::MAX).
+        let huge_price = U256::ONE << 140usize;
+        let huge_amount = U256::ONE << 130usize;
+        let huge_view = ProactivePmmView {
+            flavor: PmmFlavor::WooFiSpmm,
+            reserve0: U256::MAX >> 2usize,
+            reserve1: U256::MAX >> 2usize,
+            guide_price_e18: huge_price,
+            k_e18: U256::ZERO,
+            b0: U256::ZERO,
+            q0: U256::ZERO,
+            r_state: 0,
+            lp_fee_e18: 0,
+            mt_fee_e18: 0,
+            spread_e18: 100_000_000_000_000,
+            coeff_e18: 0,
+            max_gamma_e18: 100_000_000_000_000_000,
+            woofi: Some(WooFiTerms {
+                base_decimals: 18,
+                quote_decimals: 6,
+                oracle_decimals: 18,
+                fee_rate_e5: Some(25),
+                max_notional_swap: None,
+            }),
+        };
+        let qb = quote_pmm_exact_in(&huge_view, SwapDirection::ZeroForOne, huge_amount).unwrap();
+        let (base_out, base_fee, base_price) = ref_woofi_sell_base(&huge_view, huge_amount);
+        assert_eq!(
+            (qb.amount_out, qb.fee_paid, qb.new_guide_price),
+            (base_out, base_fee, base_price)
+        );
+
+        let huge_quote_in = U256::ONE << 200usize;
+        let qq = quote_pmm_exact_in(&huge_view, SwapDirection::OneForZero, huge_quote_in).unwrap();
+        let (quote_out, quote_fee, quote_price) = ref_woofi_sell_quote(&huge_view, huge_quote_in);
+        assert_eq!(
+            (qq.amount_out, qq.fee_paid, qq.new_guide_price),
+            (quote_out, quote_fee, quote_price)
+        );
+
+        // Base-to-base path check.
+        let b2b_view = ProactivePmmView {
+            flavor: PmmFlavor::WooFiSpmm,
+            reserve0: U256::from(5_000u64) * WAD,
+            reserve1: U256::from(20_000_000u64) * U256::from(1_000_000u64),
+            guide_price_e18: U256::from(300_000_000_000u64),
+            k_e18: U256::ZERO,
+            b0: U256::ZERO,
+            q0: U256::ZERO,
+            r_state: 0,
+            lp_fee_e18: 0,
+            mt_fee_e18: 0,
+            spread_e18: 100_000_000_000_000,
+            coeff_e18: 100_000_000_000,
+            max_gamma_e18: 100_000_000_000_000_000,
+            woofi: Some(WooFiTerms {
+                base_decimals: 18,
+                quote_decimals: 6,
+                oracle_decimals: 8,
+                fee_rate_e5: Some(25),
+                max_notional_swap: None,
+            }),
+        };
+        let b2b = quote_woofi_base_to_base(&b2b_view, &b2b_view, U256::from(10u64) * WAD).unwrap();
+        assert!(b2b.amount_out > U256::ZERO && b2b.amount_out < U256::from(10u64) * WAD);
+    }
+
+    #[test]
+    fn dodo_fast_solver_handles_both_u256_and_u512_v0_sq_paths() {
+        // Normal (v0^2 fits in U256) and huge (v0 = 10^40 -> v0^2 > U256::MAX -> U512 fallback).
+        let huge_v = U256::ONE << 130usize;
+        for (v0, v1, u, k) in [
+            (
+                U256::from(1_000_000u64) * WAD,
+                U256::from(1_000_000u64) * WAD,
+                U256::from(50_000u64) * WAD,
+                U256::from(500_000_000_000_000_000u64),
+            ),
+            (
+                huge_v,
+                huge_v,
+                huge_v / U256::from(20u64),
+                U256::from(250_000_000_000_000_000u64),
+            ),
+        ] {
+            let out = dodo_solve_trade_for_output(v0, v1, u, k).unwrap();
+            assert!(out > U256::ZERO && out < v1);
+        }
+    }
 }
