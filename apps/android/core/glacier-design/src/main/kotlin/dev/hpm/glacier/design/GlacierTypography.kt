@@ -131,6 +131,30 @@ object GlacierAmountFormatter {
     const val PRIVACY_MASK: String = "\u2022\u2022\u2022\u2022"
     private const val LRI: String = "\u2066"
     private const val PDI: String = "\u2069"
+    private val MIN_LONG_DIGITS = charArrayOf(
+        '9', '2', '2', '3', '3', '7', '2', '0', '3', '6', '8', '5', '4', '7', '7', '5', '8', '0', '8',
+    )
+    private val POW10 = longArrayOf(
+        1L,
+        10L,
+        100L,
+        1_000L,
+        10_000L,
+        100_000L,
+        1_000_000L,
+        10_000_000L,
+        100_000_000L,
+        1_000_000_000L,
+        10_000_000_000L,
+        100_000_000_000L,
+        1_000_000_000_000L,
+        10_000_000_000_000L,
+        100_000_000_000_000L,
+        1_000_000_000_000_000L,
+        10_000_000_000_000_000L,
+        100_000_000_000_000_000L,
+        1_000_000_000_000_000_000L,
+    )
 
     fun groupSeparatorForLocale(localeTag: String): Char =
         if (localeTag.startsWith("de-CH", ignoreCase = true) || localeTag.startsWith("fr-CH", ignoreCase = true)) {
@@ -154,38 +178,44 @@ object GlacierAmountFormatter {
         explicitPlus: Boolean = false,
         partial: Boolean = false,
     ): String {
-        val isNegative = minorUnits < 0L
-        val absStr = if (minorUnits == Long.MIN_VALUE) {
-            "9223372036854775808"
-        } else {
-            kotlin.math.abs(minorUnits).toString()
-        }
-
-        val wholeRaw: String
-        val fracPart: String
-        if (decimals <= 0) {
-            wholeRaw = absStr
-            fracPart = ""
-        } else if (absStr.length <= decimals) {
-            wholeRaw = "0"
-            fracPart = absStr.padStart(decimals, '0')
-        } else {
-            val splitAt = absStr.length - decimals
-            wholeRaw = absStr.substring(0, splitAt)
-            fracPart = absStr.substring(splitAt)
-        }
-
+        val digitsBuf = CharArray(20)
+        val digitStart = writeAbsDigits(minorUnits, digitsBuf)
+        val digitLen = 20 - digitStart
         val sep = groupSeparatorForLocale(localeTag)
-        val groupedWhole = groupDigits(wholeRaw, sep)
-        val sign = when {
-            isNegative -> UNICODE_MINUS
-            explicitPlus && minorUnits > 0L -> "+"
-            else -> ""
+        val hasSymbol = symbol.isNotBlank()
+        val extraCapacity = (if (partial) 2 else 0) + 1 + (if (hasSymbol) symbol.length + 1 else 0)
+        val bodyCapacity = if (decimals <= 0) {
+            digitLen + digitLen / 3
+        } else if (digitLen <= decimals) {
+            decimals + 2
+        } else {
+            digitLen + (digitLen - decimals) / 3 + 1
         }
-        val prefix = if (partial) PARTIAL_PREFIX else ""
-        val suffix = if (symbol.isNotBlank()) " $symbol" else ""
-        val numberBody = if (fracPart.isEmpty()) groupedWhole else "$groupedWhole.$fracPart"
-        return "$prefix$sign$numberBody$suffix"
+        val sb = StringBuilder(extraCapacity + bodyCapacity)
+        if (partial) sb.append(PARTIAL_PREFIX)
+        if (minorUnits < 0L) {
+            sb.append('\u2212')
+        } else if (explicitPlus && minorUnits > 0L) {
+            sb.append('+')
+        }
+        if (decimals <= 0) {
+            appendGroupedDigits(sb, digitsBuf, digitStart, digitLen, sep)
+        } else if (digitLen <= decimals) {
+            sb.append('0').append('.')
+            for (z in 0 until (decimals - digitLen)) {
+                sb.append('0')
+            }
+            sb.append(digitsBuf, digitStart, digitLen)
+        } else {
+            val wholeLen = digitLen - decimals
+            appendGroupedDigits(sb, digitsBuf, digitStart, wholeLen, sep)
+            sb.append('.')
+            sb.append(digitsBuf, digitStart + wholeLen, decimals)
+        }
+        if (hasSymbol) {
+            sb.append(' ').append(symbol)
+        }
+        return sb.toString()
     }
 
     /**
@@ -205,9 +235,11 @@ object GlacierAmountFormatter {
         val safeRawDec = rawDecimals.coerceAtLeast(0)
         val safeDispDec = displayDecimals.coerceIn(0, safeRawDec)
         val dropDigits = safeRawDec - safeDispDec
-        var divisor = 1L
-        repeat(dropDigits) { divisor *= 10L }
-        val scaledMinor = rawUnits / divisor
+        val scaledMinor = if (dropDigits < POW10.size) {
+            rawUnits / POW10[dropDigits]
+        } else {
+            0L
+        }
         return formatScaledInteger(
             minorUnits = scaledMinor,
             decimals = safeDispDec,
@@ -218,18 +250,94 @@ object GlacierAmountFormatter {
         )
     }
 
-    private val MONETARY_PROSE_REGEX = Regex(
-        """(?:\$\s?\d[\d,'’._]*[kKmMbB]?|\b\d[\d,'’._]*[kKmMbB]?\s?(?:USDC|USDT|DAI|ETH|WETH|stETH|wstETH|WBTC|cbBTC|USDe|sUSDe|USD|EUR|CHF)\b)""",
-    )
-
     /**
      * Masks monetary amounts embedded inside human-readable prose (`$142,000`, `50,000.00 USDC`,
-     * `2.45 ETH`) when privacy redaction is active (`P2-13`), preserving non-monetary operational
-     * facts (timings, block counts, basis points).
+     * `2.45 ETH`, `100\u00A0USDC`, `100\u202FCHF`, `$١٢٣`) when privacy redaction is active
+     * (`P2-13`), preserving non-monetary operational facts (timings, block counts, basis points).
+     *
+     * Implemented as a single-pass O(N) zero-regex scanner with an inline ASCII fast path and
+     * full Android/ICU Unicode character-class parity (`\d`, `\s`, `\w`, `\b`, including
+     * supplementary decimal digits and word characters), returning the original [text] reference
+     * with zero heap allocations whenever no monetary pattern matches.
      */
     fun redactMonetaryProse(text: String, redacted: Boolean): String {
-        if (!redacted || text.isBlank()) return text
-        return MONETARY_PROSE_REGEX.replace(text, PRIVACY_MASK)
+        if (!redacted || text.isEmpty()) return text
+        val len = text.length
+        var sb: StringBuilder? = null
+        var lastCopied = 0
+        var i = 0
+        while (i < len) {
+            val ch = text[i]
+            if (ch == '$') {
+                var p = i + 1
+                if (p < len && isRegexWhitespace(text[p])) {
+                    p += 1
+                }
+                val firstDigitLen = digitCharCountAt(text, p, len)
+                if (firstDigitLen > 0) {
+                    p = scanNumberBodyEnd(text, p + firstDigitLen, len)
+                    if (p < len && isMagnitudeSuffix(text[p])) {
+                        p += 1
+                    }
+                    val out = sb ?: StringBuilder(len).also { sb = it }
+                    if (lastCopied < i) {
+                        out.append(text, lastCopied, i)
+                    }
+                    out.append(PRIVACY_MASK)
+                    lastCopied = p
+                    i = p
+                    continue
+                }
+                i += 1
+                continue
+            }
+            val firstDigitLen = if (ch.code < 0x80) {
+                if (ch in '0'..'9') {
+                    1
+                } else {
+                    i += 1
+                    continue
+                }
+            } else {
+                val dLen = unicodeDigitCharCountAt(text, i, ch, len)
+                if (dLen == 0) {
+                    i += if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(text[i + 1])) 2 else 1
+                    continue
+                }
+                dLen
+            }
+            if (isRegexWordCharBefore(text, i)) {
+                i += firstDigitLen
+                continue
+            }
+            val bodyEnd = scanNumberBodyEnd(text, i + firstDigitLen, len)
+            var p = bodyEnd
+            if (p < len && isMagnitudeSuffix(text[p])) {
+                p += 1
+            }
+            if (p < len && isRegexWhitespace(text[p])) {
+                p += 1
+            }
+            val matchEnd = if (p < len) matchCurrencyTokenEnd(text, p, len) else -1
+            if (matchEnd >= 0) {
+                val out = sb ?: StringBuilder(len).also { sb = it }
+                if (lastCopied < i) {
+                    out.append(text, lastCopied, i)
+                }
+                out.append(PRIVACY_MASK)
+                lastCopied = matchEnd
+                i = matchEnd
+                continue
+            }
+            // Safe O(N) skip: no character in [i, bodyEnd) is '$', and any digit inside
+            // [i, bodyEnd) terminates its greedy number-body scan at the exact same bodyEnd.
+            i = bodyEnd
+        }
+        val result = sb ?: return text
+        if (lastCopied < len) {
+            result.append(text, lastCopied, len)
+        }
+        return result.toString()
     }
 
     /** Formats a signed delta string replacing any leading ASCII hyphen with Unicode `−` (U+2212). */
@@ -254,14 +362,18 @@ object GlacierAmountFormatter {
         signed: Boolean = false,
     ): String {
         val sep = groupSeparatorForLocale(localeTag)
-        val absDigits = if (bps == Long.MIN_VALUE) "9223372036854775808" else kotlin.math.abs(bps).toString()
-        val grouped = groupDigits(absDigits, sep)
-        val sign = when {
-            bps < 0L -> UNICODE_MINUS
-            signed && bps > 0L -> "+"
-            else -> ""
+        val digitsBuf = CharArray(20)
+        val start = writeAbsDigits(bps, digitsBuf)
+        val len = 20 - start
+        val sb = StringBuilder(len + len / 3 + 5)
+        if (bps < 0L) {
+            sb.append('\u2212')
+        } else if (signed && bps > 0L) {
+            sb.append('+')
         }
-        return "$sign$grouped bps"
+        appendGroupedDigits(sb, digitsBuf, start, len, sep)
+        sb.append(" bps")
+        return sb.toString()
     }
 
     /** Formats integer health-factor bps (`21400` -> `"2.14"`, `10000` -> `"1.00"`). */
@@ -270,26 +382,52 @@ object GlacierAmountFormatter {
         val clamped = hfBps.coerceAtLeast(0)
         val whole = clamped / 10_000
         val hundredths = (clamped % 10_000) / 100
-        return "$whole.${hundredths.toString().padStart(2, '0')}"
+        val sb = StringBuilder(8)
+        sb.append(whole)
+        sb.append('.')
+        sb.append(('0'.code + (hundredths / 10)).toChar())
+        sb.append(('0'.code + (hundredths % 10)).toChar())
+        return sb.toString()
     }
 
     /** Formats remaining seconds as tabular `MM:SS` (or `HH:MM:SS` when >= 1 hour). */
     fun formatCountdownSeconds(totalSeconds: Long): String {
         val clamped = totalSeconds.coerceAtLeast(0L)
         val hours = clamped / 3600L
-        val minutes = (clamped % 3600L) / 60L
-        val seconds = clamped % 60L
-        return if (hours > 0L) {
-            "${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}"
-        } else {
-            "${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}"
+        val minutes = ((clamped % 3600L) / 60L).toInt()
+        val seconds = (clamped % 60L).toInt()
+        if (hours == 0L) {
+            val chars = CharArray(5)
+            chars[0] = ('0'.code + (minutes / 10)).toChar()
+            chars[1] = ('0'.code + (minutes % 10)).toChar()
+            chars[2] = ':'
+            chars[3] = ('0'.code + (seconds / 10)).toChar()
+            chars[4] = ('0'.code + (seconds % 10)).toChar()
+            return String(chars)
         }
+        val sb = StringBuilder(12)
+        if (hours < 10L) sb.append('0')
+        sb.append(hours)
+        sb.append(':')
+        sb.append(('0'.code + (minutes / 10)).toChar())
+        sb.append(('0'.code + (minutes % 10)).toChar())
+        sb.append(':')
+        sb.append(('0'.code + (seconds / 10)).toChar())
+        sb.append(('0'.code + (seconds % 10)).toChar())
+        return sb.toString()
     }
 
     /** Formats a block number pin with locale grouping (`54218400` -> `"#54,218,400"` or `"#54’218’400"`). */
     fun formatBlockNumber(blockNumber: Long, localeTag: String = "en-US"): String {
+        val clamped = blockNumber.coerceAtLeast(0L)
         val sep = groupSeparatorForLocale(localeTag)
-        return "#${groupDigits(blockNumber.coerceAtLeast(0L).toString(), sep)}"
+        val digitsBuf = CharArray(20)
+        val start = writeAbsDigits(clamped, digitsBuf)
+        val len = 20 - start
+        val sb = StringBuilder(1 + len + len / 3)
+        sb.append('#')
+        appendGroupedDigits(sb, digitsBuf, start, len, sep)
+        return sb.toString()
     }
 
     /** Extracts the canonical trailing 6-hex approval digest tail (lowercase, no `0x` prefix). */
@@ -301,19 +439,209 @@ object GlacierAmountFormatter {
 
     /** Groups ASCII digit strings in 3-digit clusters from right to left. */
     fun groupDigits(digits: String, separator: Char): String {
-        if (digits.length <= 3) return digits
-        val sb = StringBuilder(digits.length + digits.length / 3)
-        val firstLen = digits.length % 3
+        val len = digits.length
+        if (len <= 3) return digits
+        val out = CharArray(len + (len - 1) / 3)
+        val firstLen = len % 3
+        var src = 0
+        var dst = 0
         if (firstLen > 0) {
-            sb.append(digits, 0, firstLen)
-            if (firstLen < digits.length) sb.append(separator)
+            for (k in 0 until firstLen) {
+                out[dst++] = digits[src++]
+            }
+            out[dst++] = separator
         }
-        var i = firstLen
-        while (i < digits.length) {
-            sb.append(digits, i, i + 3)
-            i += 3
-            if (i < digits.length) sb.append(separator)
+        while (src < len) {
+            out[dst++] = digits[src++]
+            out[dst++] = digits[src++]
+            out[dst++] = digits[src++]
+            if (src < len) {
+                out[dst++] = separator
+            }
         }
-        return sb.toString()
+        return String(out)
+    }
+
+    private fun writeAbsDigits(value: Long, buf: CharArray): Int {
+        if (value == Long.MIN_VALUE) {
+            MIN_LONG_DIGITS.copyInto(buf, destinationOffset = 1)
+            return 1
+        }
+        var v = if (value < 0L) -value else value
+        var pos = buf.size
+        do {
+            val q = v / 10L
+            val r = (v - q * 10L).toInt()
+            buf[--pos] = ('0'.code + r).toChar()
+            v = q
+        } while (v != 0L)
+        return pos
+    }
+
+    private fun appendGroupedDigits(
+        sb: StringBuilder,
+        digits: CharArray,
+        offset: Int,
+        len: Int,
+        separator: Char,
+    ) {
+        if (len <= 3) {
+            sb.append(digits, offset, len)
+            return
+        }
+        val firstLen = len % 3
+        var pos = offset
+        val end = offset + len
+        if (firstLen > 0) {
+            sb.append(digits, pos, firstLen)
+            pos += firstLen
+            sb.append(separator)
+        }
+        while (pos < end) {
+            sb.append(digits, pos, 3)
+            pos += 3
+            if (pos < end) {
+                sb.append(separator)
+            }
+        }
+    }
+
+    private fun scanNumberBodyEnd(text: String, start: Int, len: Int): Int {
+        var p = start
+        while (p < len) {
+            val c = text[p]
+            if (c.code < 0x80) {
+                if ((c in '0'..'9') || c == ',' || c == '\'' || c == '.' || c == '_') {
+                    p += 1
+                } else {
+                    break
+                }
+            } else if (c == '\u2019') {
+                p += 1
+            } else {
+                val dLen = unicodeDigitCharCountAt(text, p, c, len)
+                if (dLen > 0) {
+                    p += dLen
+                } else {
+                    break
+                }
+            }
+        }
+        return p
+    }
+
+    private fun digitCharCountAt(text: String, pos: Int, len: Int): Int {
+        if (pos >= len) return 0
+        val c = text[pos]
+        return if (c.code < 0x80) {
+            if (c in '0'..'9') 1 else 0
+        } else {
+            unicodeDigitCharCountAt(text, pos, c, len)
+        }
+    }
+
+    private fun unicodeDigitCharCountAt(text: String, pos: Int, firstChar: Char, len: Int): Int {
+        if (Character.isHighSurrogate(firstChar)) {
+            if (pos + 1 >= len) return 0
+            val low = text[pos + 1]
+            if (!Character.isLowSurrogate(low)) return 0
+            val cp = Character.toCodePoint(firstChar, low)
+            return if (Character.getType(cp) == Character.DECIMAL_DIGIT_NUMBER.toInt()) 2 else 0
+        }
+        return if (Character.getType(firstChar.code) == Character.DECIMAL_DIGIT_NUMBER.toInt()) 1 else 0
+    }
+
+    private fun isRegexWhitespace(c: Char): Boolean {
+        if (c.code < 0x80) {
+            return c == ' ' || (c in '\t'..'\r')
+        }
+        return c == '\u0085' ||
+            c == '\u00A0' ||
+            c == '\u1680' ||
+            (c in '\u2000'..'\u200A') ||
+            c == '\u2028' ||
+            c == '\u2029' ||
+            c == '\u202F' ||
+            c == '\u205F' ||
+            c == '\u3000'
+    }
+
+    private fun isAsciiWordChar(c: Char): Boolean =
+        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
+
+    private fun isUnicodeWordCodePoint(cp: Int): Boolean {
+        val type = Character.getType(cp)
+        return Character.isAlphabetic(cp) ||
+            type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt() ||
+            type == Character.DECIMAL_DIGIT_NUMBER.toInt() ||
+            type == Character.CONNECTOR_PUNCTUATION.toInt() ||
+            cp == 0x200C ||
+            cp == 0x200D
+    }
+
+    private fun isRegexWordCharBefore(text: String, index: Int): Boolean {
+        if (index <= 0) return false
+        val prev = text[index - 1]
+        if (prev.code < 0x80) return isAsciiWordChar(prev)
+        val cp = if (Character.isLowSurrogate(prev) && index >= 2 && Character.isHighSurrogate(text[index - 2])) {
+            Character.toCodePoint(text[index - 2], prev)
+        } else {
+            prev.code
+        }
+        return isUnicodeWordCodePoint(cp)
+    }
+
+    private fun isRegexWordCharAt(text: String, index: Int, len: Int): Boolean {
+        if (index >= len) return false
+        val c = text[index]
+        if (c.code < 0x80) return isAsciiWordChar(c)
+        val cp = if (Character.isHighSurrogate(c) && index + 1 < len && Character.isLowSurrogate(text[index + 1])) {
+            Character.toCodePoint(c, text[index + 1])
+        } else {
+            c.code
+        }
+        return isUnicodeWordCodePoint(cp)
+    }
+
+    private fun isMagnitudeSuffix(c: Char): Boolean =
+        c == 'k' || c == 'K' || c == 'm' || c == 'M' || c == 'b' || c == 'B'
+
+    private fun matchTokenAt(text: String, pos: Int, len: Int, token: String): Int {
+        val end = pos + token.length
+        if (end > len) return -1
+        if (!text.regionMatches(pos, token, 0, token.length)) return -1
+        return if (!isRegexWordCharAt(text, end, len)) end else -1
+    }
+
+    private fun matchCurrencyTokenEnd(text: String, pos: Int, len: Int): Int = when (text[pos]) {
+        'U' -> {
+            val usdc = matchTokenAt(text, pos, len, "USDC")
+            if (usdc >= 0) usdc else {
+                val usdt = matchTokenAt(text, pos, len, "USDT")
+                if (usdt >= 0) usdt else {
+                    val usde = matchTokenAt(text, pos, len, "USDe")
+                    if (usde >= 0) usde else matchTokenAt(text, pos, len, "USD")
+                }
+            }
+        }
+        'D' -> matchTokenAt(text, pos, len, "DAI")
+        'E' -> {
+            val eth = matchTokenAt(text, pos, len, "ETH")
+            if (eth >= 0) eth else matchTokenAt(text, pos, len, "EUR")
+        }
+        'W' -> {
+            val weth = matchTokenAt(text, pos, len, "WETH")
+            if (weth >= 0) weth else matchTokenAt(text, pos, len, "WBTC")
+        }
+        's' -> {
+            val stEth = matchTokenAt(text, pos, len, "stETH")
+            if (stEth >= 0) stEth else matchTokenAt(text, pos, len, "sUSDe")
+        }
+        'w' -> matchTokenAt(text, pos, len, "wstETH")
+        'c' -> matchTokenAt(text, pos, len, "cbBTC")
+        'C' -> matchTokenAt(text, pos, len, "CHF")
+        else -> -1
     }
 }
