@@ -220,9 +220,6 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
     ApiResult<readonly ProtocolModuleEntry[]> | null
   >(initialResolved.result);
 
-  const [hclSource, setHclSource] = useState(() =>
-    buildStarterHcl(catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
-  );
   const [externalDoc, setExternalDoc] = useState<{ readonly text: string; readonly version: number }>(
     () => ({
       text: buildStarterHcl(catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
