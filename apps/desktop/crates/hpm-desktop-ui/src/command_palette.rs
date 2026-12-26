@@ -42,29 +42,141 @@ pub struct PaletteEntry<Action> {
     pub action: Action,
 }
 
+const STACK_QUERY_BYTES: usize = 256;
+const STACK_TOKEN_CAP: usize = 8;
+
+/// Zero-allocation ASCII case-insensitive substring matcher where `needle_lower` is already
+/// ASCII-lowercased. Mathematically equivalent to `haystack.to_ascii_lowercase().contains(needle_lower)`
+/// across all valid UTF-8 strings (non-ASCII bytes `>= 0x80` are untouched by ASCII case folding).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let n_len = needle.len();
+    if hay.len() < n_len {
+        return false;
+    }
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = hay.len().saturating_sub(n_len);
+    let Some(scan) = hay.get(..=last_start) else {
+        return false;
+    };
+    for (idx, &b) in scan.iter().enumerate() {
+        if b == first || b == first_upper {
+            let tail_start = idx.saturating_add(1);
+            let tail_end = idx.saturating_add(n_len);
+            if let Some(tail) = hay.get(tail_start..tail_end)
+                && tail.eq_ignore_ascii_case(rest)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn entry_matches_tokens<Action>(entry: &PaletteEntry<Action>, tokens: &[&str]) -> bool {
+    // Tokens produced by `split_whitespace()` contain no `' '` separator, so a match inside
+    // `"{category} {title} {subtitle}"` is equivalent to matching any of the three fields.
+    tokens.iter().all(|tok| {
+        contains_ascii_ci(&entry.category, tok)
+            || contains_ascii_ci(&entry.title, tok)
+            || contains_ascii_ci(&entry.subtitle, tok)
+    })
+}
+
+fn collect_matching_entries<'a, Action>(
+    entries: &'a [PaletteEntry<Action>],
+    tokens: &[&str],
+    limit: Option<usize>,
+) -> Vec<&'a PaletteEntry<Action>> {
+    let mut out = Vec::new();
+    let initial_cap = limit.unwrap_or(MAX_PALETTE_RESULTS).min(entries.len());
+    for entry in entries {
+        if entry_matches_tokens(entry, tokens) {
+            if out.is_empty() && initial_cap > 0 {
+                out.reserve_exact(initial_cap);
+            }
+            out.push(entry);
+            if let Some(max) = limit
+                && out.len() >= max
+            {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn filter_with_lowercased_query<'a, Action>(
+    entries: &'a [PaletteEntry<Action>],
+    lower_query: &str,
+    limit: Option<usize>,
+) -> Vec<&'a PaletteEntry<Action>> {
+    let mut stack_tokens = [""; STACK_TOKEN_CAP];
+    let mut count = 0_usize;
+    let mut overflow = false;
+    for tok in lower_query.split_whitespace() {
+        if let Some(slot) = stack_tokens.get_mut(count) {
+            *slot = tok;
+            count = count.saturating_add(1);
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        let tokens = stack_tokens.get(..count).unwrap_or(&[]);
+        return collect_matching_entries(entries, tokens, limit);
+    }
+    let heap_tokens: Vec<&str> = lower_query.split_whitespace().collect();
+    collect_matching_entries(entries, &heap_tokens, limit)
+}
+
+fn filter_palette_entries_inner<'a, Action>(
+    entries: &'a [PaletteEntry<Action>],
+    query: &str,
+    limit: Option<usize>,
+) -> Vec<&'a PaletteEntry<Action>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let take_len = limit.map_or(entries.len(), |max| max.min(entries.len()));
+        return entries.iter().take(take_len).collect();
+    }
+    if limit == Some(0) {
+        return Vec::new();
+    }
+
+    if trimmed.len() <= STACK_QUERY_BYTES {
+        let mut lower_buf = [0_u8; STACK_QUERY_BYTES];
+        let raw = trimmed.as_bytes();
+        if let Some(dst) = lower_buf.get_mut(..raw.len()) {
+            for (out_byte, &in_byte) in dst.iter_mut().zip(raw.iter()) {
+                *out_byte = in_byte.to_ascii_lowercase();
+            }
+        }
+        if let Some(lower_slice) = lower_buf.get(..raw.len())
+            && let Ok(lower_str) = std::str::from_utf8(lower_slice)
+        {
+            return filter_with_lowercased_query(entries, lower_str, limit);
+        }
+    }
+
+    let lower_owned = trimmed.to_ascii_lowercase();
+    filter_with_lowercased_query(entries, &lower_owned, limit)
+}
+
 /// Filter [`PaletteEntry`] items with deterministic case-insensitive token matching.
 #[must_use]
 pub fn filter_palette_entries<'a, Action>(
     entries: &'a [PaletteEntry<Action>],
     query: &str,
 ) -> Vec<&'a PaletteEntry<Action>> {
-    let trimmed = query.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return entries.iter().collect();
-    }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    entries
-        .iter()
-        .filter(|entry| {
-            let hay = format!(
-                "{} {} {}",
-                entry.category.to_ascii_lowercase(),
-                entry.title.to_ascii_lowercase(),
-                entry.subtitle.to_ascii_lowercase()
-            );
-            tokens.iter().all(|tok| hay.contains(tok))
-        })
-        .collect()
+    filter_palette_entries_inner(entries, query, None)
 }
 
 /// Render the floating `e3` Command Palette dialog (`hpm.shell.command-palette`).
@@ -101,9 +213,7 @@ pub fn command_palette<'a, Message: Clone + 'a>(
     let high_sep = p.is_high_contrast() || p.is_cvd_plus();
     let bw = theme.materials.tokens.control_border_px;
 
-    let matches = filter_palette_entries(entries, query);
-    let visible: Vec<&PaletteEntry<Message>> =
-        matches.into_iter().take(MAX_PALETTE_RESULTS).collect();
+    let visible = filter_palette_entries_inner(entries, query, Some(MAX_PALETTE_RESULTS));
     let visible_count = visible.len();
     let active_idx = selected_index.min(visible_count.saturating_sub(1));
 
@@ -379,4 +489,142 @@ pub fn command_palette<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_desktop_theme::GlacierSymbol;
+
+    use super::{
+        MAX_PALETTE_RESULTS, PaletteEntry, filter_palette_entries, filter_palette_entries_inner,
+    };
+
+    /// Naive reference implementation matching the original allocating algorithm.
+    fn naive_filter<'a, Action>(
+        entries: &'a [PaletteEntry<Action>],
+        query: &str,
+    ) -> Vec<&'a PaletteEntry<Action>> {
+        let trimmed = query.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return entries.iter().collect();
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        entries
+            .iter()
+            .filter(|entry| {
+                let hay = format!(
+                    "{} {} {}",
+                    entry.category.to_ascii_lowercase(),
+                    entry.title.to_ascii_lowercase(),
+                    entry.subtitle.to_ascii_lowercase()
+                );
+                tokens.iter().all(|tok| hay.contains(tok))
+            })
+            .collect()
+    }
+
+    fn make_entry(id: usize, category: &str, title: &str, subtitle: &str) -> PaletteEntry<usize> {
+        PaletteEntry {
+            id: format!("entry.{id}"),
+            category: String::from(category),
+            title: String::from(title),
+            subtitle: String::from(subtitle),
+            shortcut: None,
+            symbol: GlacierSymbol::Live,
+            action: id,
+        }
+    }
+
+    #[test]
+    fn filter_palette_entries_matches_naive_across_ascii_unicode_long_and_limit_cases() {
+        let long_subtitle = format!("{} target_tail_token", "alpha beta gamma delta ".repeat(14));
+        let mut entries = vec![
+            make_entry(0, "Route", "Review Desk", "Pre-execution gate · Base"),
+            make_entry(
+                1,
+                "Position",
+                "Aerodrome CL",
+                "gap −12.5% · Base · ExEx 200ms",
+            ),
+            make_entry(2, "Module", "Café Vault", "yield élan · Mainnet"),
+            make_entry(3, "Module", "CAFÉ Upper", "yield ÉLAN · Arbitrum"),
+            make_entry(
+                4,
+                "Action",
+                "t1 t2 t3 t4 t5",
+                "t6 t7 t8 t9 t10 t11 multi-token",
+            ),
+            make_entry(5, "View", "Long Query Target", &long_subtitle),
+            make_entry(6, "", "EmptyCat", "boundary"),
+            make_entry(7, "Route", "", "EmptyTitle"),
+            make_entry(8, "Route", "EmptySub", ""),
+        ];
+        // Add 20 more matching entries to exercise MAX_PALETTE_RESULTS (12) truncation.
+        for idx in 9..29 {
+            entries.push(make_entry(
+                idx,
+                "Position",
+                &format!("Pendle v4 Strategy #{idx}"),
+                "gap 34 bps · Base · ExEx",
+            ));
+        }
+
+        let long_matching_query = format!(
+            "{} TARGET_TAIL_TOKEN",
+            "alpha beta ".repeat(26) // > 256 bytes and > 8 tokens
+        );
+        assert!(
+            long_matching_query.len() > 256,
+            "long query test case must exceed 256-byte stack buffer"
+        );
+        let long_single_token_query = format!("{}target_tail_token", "x".repeat(260));
+        assert!(
+            long_single_token_query.len() > 256,
+            "long single-token query must exceed 256-byte stack buffer"
+        );
+
+        let queries = [
+            "",
+            "   \t\n  ",
+            "base",
+            "BASE exex",
+            "rOuTe ReViEw GaTe",
+            "−12.5%",
+            "gap −12.5% BASE",
+            "café",
+            "CAFÉ",
+            "élan",
+            "ÉLAN",
+            "t1 t2 t3 t4 t5 t6 t7 t8",
+            "t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11",
+            "t1 T2 t3 T4 t5 T6 t7 T8 t9 T10 t11 multi-token",
+            long_matching_query.as_str(),
+            long_single_token_query.as_str(),
+            "position pendle base",
+            "emptycat",
+            "emptytitle",
+            "emptysub",
+            "no_such_entry_anywhere_zzz",
+            "base\u{00A0}exex", // non-breaking space split_whitespace edge case
+        ];
+
+        for query in queries {
+            let expected = naive_filter(&entries, query);
+            let actual = filter_palette_entries(&entries, query);
+            assert_eq!(
+                actual, expected,
+                "filter_palette_entries diverged from naive reference for query {query:?}"
+            );
+
+            // Verify bounded top-K early-exit parity for 0, 1, 5, MAX_PALETTE_RESULTS, and len+5.
+            for limit in [0_usize, 1, 5, MAX_PALETTE_RESULTS, entries.len() + 5] {
+                let expected_limited: Vec<_> = expected.iter().copied().take(limit).collect();
+                let actual_limited = filter_palette_entries_inner(&entries, query, Some(limit));
+                assert_eq!(
+                    actual_limited, expected_limited,
+                    "limited filter (limit={limit}) diverged from naive reference for query {query:?}"
+                );
+            }
+        }
+    }
 }

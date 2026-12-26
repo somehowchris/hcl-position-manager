@@ -98,13 +98,7 @@ pub async fn run(
     style: TerminalStyle,
 ) -> Result<(), CliError> {
     let chain = parse_chain_arg(&args.chain)?;
-    let regs = WorkspaceRegistries::load(workspace_root)?;
     let indexer_dir = data_dir.join("indexer");
-    let store = if args.full_rehydrate && !args.status {
-        IndexerStore::open_resetting_chain(&indexer_dir, chain)?
-    } else {
-        IndexerStore::open(&indexer_dir)?
-    };
     let json_mode = if args.json {
         JsonMode::ForceJson
     } else {
@@ -113,38 +107,17 @@ pub async fn run(
     let fmt = effective_output_format(global_format, json_mode);
 
     if args.status {
-        let active = store.active_snapshot(chain);
-        let (block_number, block_hash, timestamp_unix_secs, hydrated_pools, tokens_indexed) =
-            active.map_or((None, None, None, 0, 0), |snap| {
-                (
-                    Some(snap.header.block_number),
-                    Some(format!("{:#x}", snap.header.block_hash.to_b256())),
-                    Some(snap.header.timestamp),
-                    usize::try_from(snap.csr.num_pools).unwrap_or(0),
-                    snap.tokens.len(),
-                )
-            });
-        let report = IndexReport {
-            schema_version: hpm_domain::SCHEMA_VERSION,
-            mode: "status",
-            chain: chain_slug(chain),
-            endpoint: String::from("local-redb"),
-            block_number,
-            block_hash,
-            timestamp_unix_secs,
-            base_fee_per_gas_wei: None,
-            hydrated_pools,
-            rejected_pools: 0,
-            tokens_indexed,
-            factories_scanned: 0,
-            blocks_synced: 0,
-            factory_creations_observed: 0,
-            reorg_unwound_blocks: 0,
-            elapsed_ms: 0,
-            data_dir: format!("{}", indexer_dir.display()),
-        };
+        let store = IndexerStore::open(&indexer_dir)?;
+        let report = build_status_report(&store, chain, &indexer_dir);
         return emit_report(&report, fmt, style);
     }
+
+    let regs = WorkspaceRegistries::load(workspace_root)?;
+    let store = if args.full_rehydrate {
+        IndexerStore::open_resetting_chain(&indexer_dir, chain)?
+    } else {
+        IndexerStore::open(&indexer_dir)?
+    };
 
     let started = Instant::now();
     let managed = connect_chain_rpc(chain, args.rpc_url.as_deref(), erpc_base_url).await?;
@@ -294,31 +267,62 @@ pub async fn run(
     emit_report(&report, fmt, style)
 }
 
-fn emit_report(
-    report: &IndexReport,
-    fmt: OutputFormat,
-    style: TerminalStyle,
-) -> Result<(), CliError> {
-    if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
-        return write_stdout_json(report, fmt);
+fn build_status_report(
+    store: &IndexerStore,
+    chain: hpm_domain::Chain,
+    indexer_dir: &Path,
+) -> IndexReport {
+    let active = store.active_snapshot(chain);
+    let (block_number, block_hash, timestamp_unix_secs, hydrated_pools, tokens_indexed) = active
+        .map_or((None, None, None, 0, 0), |snap| {
+            (
+                Some(snap.header.block_number),
+                Some(format!("{:#x}", snap.header.block_hash.to_b256())),
+                Some(snap.header.timestamp),
+                usize::try_from(snap.csr.num_pools).unwrap_or(0),
+                snap.tokens.len(),
+            )
+        });
+    IndexReport {
+        schema_version: hpm_domain::SCHEMA_VERSION,
+        mode: "status",
+        chain: chain_slug(chain),
+        endpoint: String::from("local-redb"),
+        block_number,
+        block_hash,
+        timestamp_unix_secs,
+        base_fee_per_gas_wei: None,
+        hydrated_pools,
+        rejected_pools: 0,
+        tokens_indexed,
+        factories_scanned: 0,
+        blocks_synced: 0,
+        factory_creations_observed: 0,
+        reorg_unwound_blocks: 0,
+        elapsed_ms: 0,
+        data_dir: format!("{}", indexer_dir.display()),
     }
-    write_stdout_line(&format!(
+}
+
+fn format_report_human_lines(report: &IndexReport, style: TerminalStyle) -> [String; 3] {
+    let line1 = format!(
         "{} Pool Index ({}) — chain={} · endpoint={}",
         style.signal(glyphs::PASS),
         report.mode,
         report.chain,
         report.endpoint,
-    ))?;
-    if let Some(blk) = report.block_number {
-        write_stdout_line(&format!(
-            "  head block : #{blk} ({}) · ts={}",
-            report.block_hash.as_deref().unwrap_or("—"),
-            report.timestamp_unix_secs.unwrap_or(0),
-        ))?;
-    } else {
-        write_stdout_line("  head block : (no active snapshot cached yet — run without --status)")?;
-    }
-    write_stdout_line(&format!(
+    );
+    let line2 = report.block_number.map_or_else(
+        || String::from("  head block : (no active snapshot cached yet — run without --status)"),
+        |blk| {
+            format!(
+                "  head block : #{blk} ({}) · ts={}",
+                report.block_hash.as_deref().unwrap_or("—"),
+                report.timestamp_unix_secs.unwrap_or(0),
+            )
+        },
+    );
+    let line3 = format!(
         "  pools      : {} hydrated · {} rejected · {} tokens · {} factories · {} blocks synced · {} ms · store={}",
         report.hydrated_pools,
         report.rejected_pools,
@@ -327,7 +331,22 @@ fn emit_report(
         report.blocks_synced,
         report.elapsed_ms,
         report.data_dir,
-    ))
+    );
+    [line1, line2, line3]
+}
+
+fn emit_report(
+    report: &IndexReport,
+    fmt: OutputFormat,
+    style: TerminalStyle,
+) -> Result<(), CliError> {
+    if matches!(fmt, OutputFormat::Json | OutputFormat::Ndjson) {
+        return write_stdout_json(report, fmt);
+    }
+    for line in format_report_human_lines(report, style) {
+        write_stdout_line(&line)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -762,6 +781,159 @@ mod tests {
                 .len(),
             0,
             "deep-reorg fallback must purge stale cached pool seeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_skips_registry_load_and_preserves_json_and_human_output_parity() {
+        use hpm_indexer::IndexerStore;
+
+        let missing_workspace = tempfile::TempDir::new().unwrap();
+        let data_tmp = tempfile::TempDir::new().unwrap();
+        let style = crate::output::TerminalStyle::resolve(
+            crate::output::ColorMode::Never,
+            crate::output::CliTheme::GlacierDark,
+        );
+
+        // 1. Empty store: `--status` (JSON and human) succeeds even when `--workspace-root`
+        // contains no `contracts/` or `protocols/` manifests.
+        let status_json_args = IndexArgs {
+            chain: String::from("base"),
+            rpc_url: None,
+            status: true,
+            json: true,
+            full_rehydrate: false,
+            max_pools_per_factory: hpm_indexer::DEFAULT_MAX_POOLS_PER_FACTORY,
+            from_block: None,
+        };
+        let res_json = super::run(
+            &status_json_args,
+            Some(missing_workspace.path()),
+            data_tmp.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Human,
+            style,
+        )
+        .await;
+        assert!(
+            res_json.is_ok(),
+            "index --status --json must succeed without loading workspace registries: {res_json:?}"
+        );
+
+        let status_human_args = IndexArgs {
+            json: false,
+            ..status_json_args
+        };
+        let res_human = super::run(
+            &status_human_args,
+            Some(missing_workspace.path()),
+            data_tmp.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Human,
+            style,
+        )
+        .await;
+        assert!(
+            res_human.is_ok(),
+            "index --status human mode must succeed without loading workspace registries: {res_human:?}"
+        );
+
+        let indexer_dir = data_tmp.path().join("indexer");
+        let empty_store = IndexerStore::open(&indexer_dir).unwrap();
+        let empty_report = super::build_status_report(&empty_store, Chain::Base, &indexer_dir);
+        let empty_json = serde_json::to_string_pretty(&empty_report).unwrap();
+        let data_dir_json = serde_json::to_string(&format!("{}", indexer_dir.display())).unwrap();
+        let expected_empty_json = format!(
+            "{{\n  \"schema_version\": \"{}\",\n  \"mode\": \"status\",\n  \"chain\": \"base\",\n  \"endpoint\": \"local-redb\",\n  \"block_number\": null,\n  \"block_hash\": null,\n  \"timestamp_unix_secs\": null,\n  \"base_fee_per_gas_wei\": null,\n  \"hydrated_pools\": 0,\n  \"rejected_pools\": 0,\n  \"tokens_indexed\": 0,\n  \"factories_scanned\": 0,\n  \"blocks_synced\": 0,\n  \"factory_creations_observed\": 0,\n  \"reorg_unwound_blocks\": 0,\n  \"elapsed_ms\": 0,\n  \"data_dir\": {data_dir_json}\n}}",
+            hpm_domain::SCHEMA_VERSION,
+        );
+        assert_eq!(
+            empty_json, expected_empty_json,
+            "empty index --status --json output must remain byte-exact"
+        );
+        let empty_lines = super::format_report_human_lines(&empty_report, style);
+        assert_eq!(
+            empty_lines,
+            [
+                String::from("● Pool Index (status) — chain=base · endpoint=local-redb"),
+                String::from(
+                    "  head block : (no active snapshot cached yet — run without --status)"
+                ),
+                format!(
+                    "  pools      : 0 hydrated · 0 rejected · 0 tokens · 0 factories · 0 blocks synced · 0 ms · store={}",
+                    indexer_dir.display()
+                ),
+            ],
+            "empty index --status human output must remain byte-exact"
+        );
+        drop(empty_store);
+    }
+
+    #[tokio::test]
+    async fn status_reports_seeded_snapshot_and_full_rehydrate_fails_closed_before_reset() {
+        use hpm_indexer::IndexerStore;
+
+        let missing_workspace = tempfile::TempDir::new().unwrap();
+        let data_tmp = tempfile::TempDir::new().unwrap();
+        let indexer_dir = data_tmp.path().join("indexer");
+        let style = crate::output::TerminalStyle::resolve(
+            crate::output::ColorMode::Never,
+            crate::output::CliTheme::GlacierDark,
+        );
+
+        // Seeded store: `--status` reports active snapshot block/hash/timestamp byte-for-byte.
+        seed_stale_chain_state(data_tmp.path(), Chain::Base, 4_242);
+        let seeded_store = IndexerStore::open(&indexer_dir).unwrap();
+        let seeded_report = super::build_status_report(&seeded_store, Chain::Base, &indexer_dir);
+        let expected_hash = format!("{:#x}", alloy_primitives::B256::repeat_byte(0xAA));
+        let seeded_lines = super::format_report_human_lines(&seeded_report, style);
+        assert_eq!(
+            seeded_lines,
+            [
+                String::from("● Pool Index (status) — chain=base · endpoint=local-redb"),
+                format!("  head block : #4242 ({expected_hash}) · ts=1795000000"),
+                format!(
+                    "  pools      : 0 hydrated · 0 rejected · 0 tokens · 0 factories · 0 blocks synced · 0 ms · store={}",
+                    indexer_dir.display()
+                ),
+            ],
+            "seeded index --status human output must remain byte-exact"
+        );
+        drop(seeded_store);
+
+        // 3. Non-status `--full-rehydrate` with missing workspace manifests STILL fails closed
+        // BEFORE wiping existing chain state!
+        let bad_rehydrate_args = IndexArgs {
+            chain: String::from("base"),
+            rpc_url: None,
+            status: false,
+            json: true,
+            full_rehydrate: true,
+            max_pools_per_factory: hpm_indexer::DEFAULT_MAX_POOLS_PER_FACTORY,
+            from_block: None,
+        };
+        let err = super::run(
+            &bad_rehydrate_args,
+            Some(missing_workspace.path()),
+            data_tmp.path(),
+            "http://127.0.0.1:4000",
+            crate::output::OutputFormat::Json,
+            style,
+        )
+        .await
+        .expect_err("non-status index must still reject missing workspace manifests");
+        assert_eq!(
+            err.exit_code_u8(),
+            crate::error::EXIT_USAGE_ERROR,
+            "missing workspace root must yield EXIT_USAGE_ERROR"
+        );
+        let intact_store = IndexerStore::open(&indexer_dir).unwrap();
+        assert_eq!(
+            intact_store
+                .active_snapshot(Chain::Base)
+                .map(|s| s.header.block_number),
+            Some(4_242),
+            "failed registry load must not reset existing chain snapshot on --full-rehydrate"
         );
     }
 }
