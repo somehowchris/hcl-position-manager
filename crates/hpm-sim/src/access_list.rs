@@ -20,6 +20,8 @@ use evm2::{
 use hashbrown::{HashMap, HashSet};
 
 const BASE_SPEC_CACHE_LEN: usize = 15;
+const MAX_POOLED_SLOT_SETS: usize = 64;
+const MAX_POOLED_SLOT_SET_CAPACITY: usize = 4_096;
 
 const fn spec_id_cache_index(spec: SpecId) -> Option<usize> {
     match spec {
@@ -124,6 +126,15 @@ pub struct HpmAccessListInspector {
     static_precompile_first_bytes: [u64; 4],
     /// O(1) map of touched account addresses to touched storage keys (sorted once on extraction).
     touched_slots: HashMap<Address, HashSet<B256>>,
+    /// Hoisted active `(contract, slots)` entry avoiding repeated outer `HashMap<Address, _>`
+    /// probes across consecutive `SLOAD`/`SSTORE` steps inside the same contract frame.
+    ///
+    /// Invariant: whenever `Some((addr, _))`, `addr` is disjoint from `touched_slots` until
+    /// flushed on account switch, top-level frame end, reset, or access-list extraction.
+    active_slot_cache: Option<(Address, HashSet<B256>)>,
+    /// Bounded pool (capped at [`MAX_POOLED_SLOT_SETS`]) of cleared inner `HashSet<B256>` tables
+    /// recycled across `reset`, `reset_for_tx`, and `take_access_list`.
+    slot_set_pool: Vec<HashSet<B256>>,
     /// Tracks whether base spec precompiles were already bound to `static_precompiles` or
     /// `excluded`.
     base_precompiles_excluded: bool,
@@ -160,6 +171,8 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
+            active_slot_cache: None,
+            slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
     }
@@ -174,6 +187,8 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
+            active_slot_cache: None,
+            slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
     }
@@ -187,6 +202,8 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
+            active_slot_cache: None,
+            slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
     }
@@ -208,6 +225,8 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots,
+            active_slot_cache: None,
+            slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
     }
@@ -225,13 +244,46 @@ impl HpmAccessListInspector {
         self.excluded.insert(address);
     }
 
+    #[inline]
+    fn recycle_slot_set(pool: &mut Vec<HashSet<B256>>, mut set: HashSet<B256>) {
+        let cap = set.capacity();
+        if cap > 0 && cap <= MAX_POOLED_SLOT_SET_CAPACITY && pool.len() < MAX_POOLED_SLOT_SETS {
+            set.clear();
+            pool.push(set);
+        }
+    }
+
+    #[inline]
+    fn flush_active_slot_cache(&mut self) {
+        if let Some((addr, slots)) = self.active_slot_cache.take() {
+            match self.touched_slots.entry(addr) {
+                hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                    occupied.get_mut().extend(slots);
+                }
+                hashbrown::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(slots);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn drain_and_recycle_touched_slots(&mut self) {
+        if let Some((_, active_slots)) = self.active_slot_cache.take() {
+            Self::recycle_slot_set(&mut self.slot_set_pool, active_slots);
+        }
+        for (_, slots) in self.touched_slots.drain() {
+            Self::recycle_slot_set(&mut self.slot_set_pool, slots);
+        }
+    }
+
     /// Clears collected touched slots and per-transaction exclusions so the inspector can be
     /// reused across sequential transactions while retaining allocated hash-table capacity.
     pub fn reset(&mut self) {
         self.excluded.clear();
         self.static_precompiles = &[];
         self.static_precompile_first_bytes = [0; 4];
-        self.touched_slots.clear();
+        self.drain_and_recycle_touched_slots();
         self.base_precompiles_excluded = false;
     }
 
@@ -245,7 +297,7 @@ impl HpmAccessListInspector {
         extra_exclusions: &[Address],
     ) {
         self.excluded.clear();
-        self.touched_slots.clear();
+        self.drain_and_recycle_touched_slots();
         self.mode = mode;
         if matches!(mode, AccessListMode::Enabled) {
             if !core::ptr::eq(self.static_precompiles, precompile_exclusions) {
@@ -291,7 +343,8 @@ impl HpmAccessListInspector {
 
     /// Consumes the inspector and returns the deterministically sorted touched-slot map.
     #[must_use]
-    pub fn into_touched_slots(self) -> BTreeMap<Address, BTreeSet<B256>> {
+    pub fn into_touched_slots(mut self) -> BTreeMap<Address, BTreeSet<B256>> {
+        self.flush_active_slot_cache();
         self.touched_slots
             .into_iter()
             .map(|(addr, slots)| (addr, slots.into_iter().collect()))
@@ -301,9 +354,15 @@ impl HpmAccessListInspector {
     /// Builds a deterministically sorted EIP-2930 [`AccessList`] without consuming `self`.
     #[must_use]
     pub fn access_list(&self) -> AccessList {
+        let active_iter = self
+            .active_slot_cache
+            .as_ref()
+            .into_iter()
+            .map(|(addr, slots)| (addr, slots));
         let mut items: Vec<AccessListItem> = self
             .touched_slots
             .iter()
+            .chain(active_iter)
             .map(|(&address, slots)| {
                 let mut storage_keys: Vec<B256> = slots.iter().copied().collect();
                 storage_keys.sort_unstable();
@@ -318,21 +377,21 @@ impl HpmAccessListInspector {
     }
 
     /// Drains collected touched slots into a deterministically sorted EIP-2930 [`AccessList`]
-    /// while retaining outer hash-table capacity for inspector reuse.
+    /// while retaining outer hash-table capacity and recycling cleared inner slot sets for
+    /// inspector reuse.
     #[must_use]
     pub fn take_access_list(&mut self) -> AccessList {
-        let mut items: Vec<AccessListItem> = self
-            .touched_slots
-            .drain()
-            .map(|(address, slots)| {
-                let mut storage_keys: Vec<B256> = slots.into_iter().collect();
-                storage_keys.sort_unstable();
-                AccessListItem {
-                    address,
-                    storage_keys,
-                }
-            })
-            .collect();
+        self.flush_active_slot_cache();
+        let mut items: Vec<AccessListItem> = Vec::with_capacity(self.touched_slots.len());
+        for (address, mut slots) in self.touched_slots.drain() {
+            let mut storage_keys: Vec<B256> = slots.drain().collect();
+            storage_keys.sort_unstable();
+            Self::recycle_slot_set(&mut self.slot_set_pool, slots);
+            items.push(AccessListItem {
+                address,
+                storage_keys,
+            });
+        }
         items.sort_unstable_by_key(|item| item.address);
         AccessList(items)
     }
@@ -380,9 +439,31 @@ impl HpmAccessListInspector {
 
     #[inline]
     fn touch_address(&mut self, addr: Address) {
+        if let Some((active_addr, _)) = &self.active_slot_cache
+            && *active_addr == addr
+        {
+            return;
+        }
         if !self.excluded.contains(&addr) && !self.is_static_precompile(addr) {
             self.touched_slots.entry(addr).or_default();
         }
+    }
+
+    #[inline]
+    fn record_storage_slot(&mut self, contract: Address, slot: B256) {
+        if let Some((active_addr, active_slots)) = &mut self.active_slot_cache
+            && *active_addr == contract
+        {
+            active_slots.insert(slot);
+            return;
+        }
+        self.flush_active_slot_cache();
+        let mut slots = match self.touched_slots.remove(&contract) {
+            Some(existing) if existing.capacity() > 0 => existing,
+            Some(_) | None => self.slot_set_pool.pop().unwrap_or_default(),
+        };
+        slots.insert(slot);
+        self.active_slot_cache = Some((contract, slots));
     }
 }
 
@@ -405,10 +486,10 @@ impl<T: EvmTypesHost> Inspector<T> for HpmAccessListInspector {
             op::SLOAD | op::SSTORE => {
                 if let Some(slot_word) = interp.stack().peek(0) {
                     let cur_contract = interp.message().destination;
-                    self.touched_slots
-                        .entry(cur_contract)
-                        .or_default()
-                        .insert(B256::from(slot_word.to_be_bytes::<32>()));
+                    self.record_storage_slot(
+                        cur_contract,
+                        B256::from(slot_word.to_be_bytes::<32>()),
+                    );
                 }
             }
             op::BALANCE
@@ -450,6 +531,17 @@ impl<T: EvmTypesHost> Inspector<T> for HpmAccessListInspector {
         None
     }
 
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        _result: &mut MessageResult<T>,
+    ) {
+        if self.is_enabled() && message.depth == interp.host().initial_call_depth() {
+            self.flush_active_slot_cache();
+        }
+    }
+
     fn create(
         &mut self,
         interp: &mut Interpreter<'_, '_, T>,
@@ -462,6 +554,17 @@ impl<T: EvmTypesHost> Inspector<T> for HpmAccessListInspector {
             self.record_top_level_exclusions(interp, message);
         }
         None
+    }
+
+    fn create_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        _result: &mut MessageResult<T>,
+    ) {
+        if self.is_enabled() && message.depth == interp.host().initial_call_depth() {
+            self.flush_active_slot_cache();
+        }
     }
 }
 
@@ -705,6 +808,224 @@ mod tests {
                 },
             ],
             "DELEGATECALL storage slot must be attributed to proxy (destination), with impl_addr touched as bare address"
+        );
+    }
+
+    fn build_interleaved_sload_revert_db(
+        sender: Address,
+        root: Address,
+        sload_callee: Address,
+        revert_callee: Address,
+    ) -> InMemoryDB {
+        let mut sload_code = vec![
+            0x60,
+            0x01,
+            op::SLOAD,
+            op::POP,
+            0x60,
+            0xaa,
+            0x60,
+            0x02,
+            op::SSTORE,
+            0x73,
+        ];
+        sload_code.extend_from_slice(sload_callee.as_slice());
+        sload_code.extend_from_slice(&[
+            op::BALANCE,
+            op::POP,
+            0x60,
+            0x03,
+            op::SLOAD,
+            op::POP,
+            op::STOP,
+        ]);
+
+        let revert_code = vec![
+            0x60,
+            0x0a,
+            op::SLOAD,
+            op::POP,
+            0x60,
+            0xbb,
+            0x60,
+            0x0b,
+            op::SSTORE,
+            0x60,
+            0x00,
+            0x60,
+            0x00,
+            op::REVERT,
+        ];
+
+        let mut root_code = vec![0x60, 0x00, op::SLOAD, op::POP];
+        for (target, after_slot) in [
+            (sload_callee, 4u8),
+            (revert_callee, 5u8),
+            (sload_callee, 6u8),
+        ] {
+            root_code.extend_from_slice(&[
+                0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+            ]);
+            root_code.extend_from_slice(target.as_slice());
+            root_code.extend_from_slice(&[op::GAS, op::CALL, op::POP]);
+            if after_slot == 5 {
+                root_code.extend_from_slice(&[0x60, 0x01, 0x60, after_slot, op::SSTORE]);
+            } else {
+                root_code.extend_from_slice(&[0x60, after_slot, op::SLOAD, op::POP]);
+            }
+        }
+        root_code.push(op::STOP);
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &sender,
+            AccountInfo::default().with_balance(U256::from(10_000_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            &root,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(root_code))),
+        );
+        db.insert_account_info(
+            &sload_callee,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(sload_code))),
+        );
+        db.insert_account_info(
+            &revert_callee,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(revert_code))),
+        );
+        db
+    }
+
+    #[test]
+    fn interleaved_multi_account_sload_sstore_nested_reverts_and_warm_reuse_match_baseline() {
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let root = address!("0x4000000000000000000000000000000000000001");
+        let sload_callee = address!("0x5000000000000000000000000000000000000001");
+        let revert_callee = address!("0x6000000000000000000000000000000000000002");
+
+        let db = build_interleaved_sload_revert_db(sender, root, sload_callee, revert_callee);
+        let mut evm = make_evm(db);
+        let tx = make_tx(sender, root);
+
+        let expected = vec![
+            AccessListItem {
+                address: root,
+                storage_keys: vec![
+                    B256::from(U256::from(0u64).to_be_bytes::<32>()),
+                    B256::from(U256::from(4u64).to_be_bytes::<32>()),
+                    B256::from(U256::from(5u64).to_be_bytes::<32>()),
+                    B256::from(U256::from(6u64).to_be_bytes::<32>()),
+                ],
+            },
+            AccessListItem {
+                address: sload_callee,
+                storage_keys: vec![
+                    B256::from(U256::from(1u64).to_be_bytes::<32>()),
+                    B256::from(U256::from(2u64).to_be_bytes::<32>()),
+                    B256::from(U256::from(3u64).to_be_bytes::<32>()),
+                ],
+            },
+            AccessListItem {
+                address: revert_callee,
+                storage_keys: vec![
+                    B256::from(U256::from(10u64).to_be_bytes::<32>()),
+                    B256::from(U256::from(11u64).to_be_bytes::<32>()),
+                ],
+            },
+        ];
+
+        let mut warm = HpmAccessListInspector::new();
+        let precompiles = cached_base_precompile_addresses(SpecId::OSAKA);
+        for round in 0usize..5 {
+            if round % 2 == 0 {
+                warm.reset();
+            } else {
+                warm.reset_for_tx(AccessListMode::Enabled, precompiles, &[]);
+            }
+            let res = evm
+                .transact_with_inspector(&tx, &mut warm)
+                .expect("warm tx executes")
+                .discard();
+            assert!(res.is_success(), "warm tx round {round} must succeed");
+
+            assert!(
+                warm.active_slot_cache.is_none(),
+                "top-level call_end must flush active_slot_cache"
+            );
+            assert_eq!(warm.touched_slots().len(), 3);
+            assert_eq!(warm.access_list().0, expected);
+
+            let taken = warm.take_access_list();
+            assert_eq!(taken.0, expected, "round {round} take_access_list mismatch");
+            assert!(
+                !warm.slot_set_pool.is_empty(),
+                "take_access_list must recycle inner HashSets into slot_set_pool"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_set_pool_recycles_cleanly_respects_cap_of_64_and_drops_oversized_sets() {
+        let mut insp = HpmAccessListInspector::new();
+
+        // Touch 100 distinct accounts with 2 slots each -> exceeds MAX_POOLED_SLOT_SETS (64).
+        for idx in 0u16..100u16 {
+            let mut bytes = [0u8; 20];
+            bytes[18..20].copy_from_slice(&idx.to_be_bytes());
+            let addr = Address::from(bytes);
+            insp.record_storage_slot(addr, B256::from(U256::from(1u64).to_be_bytes::<32>()));
+            insp.record_storage_slot(addr, B256::from(U256::from(2u64).to_be_bytes::<32>()));
+        }
+        // `access_list(&self)` must include the hoisted active_slot_cache without mutating self.
+        assert!(insp.active_slot_cache.is_some());
+        assert_eq!(insp.access_list().0.len(), 100);
+
+        // `reset` drains and recycles up to cap 64.
+        insp.reset();
+        assert!(insp.active_slot_cache.is_none());
+        assert!(insp.touched_slots().is_empty());
+        assert_eq!(
+            insp.slot_set_pool.len(),
+            MAX_POOLED_SLOT_SETS,
+            "reset must cap recycled slot_set_pool at 64"
+        );
+        assert!(
+            insp.slot_set_pool.iter().all(HashSet::is_empty),
+            "all recycled slot sets must be cleared"
+        );
+
+        // Re-seed 80 accounts and test `reset_for_tx` cap & zero stale leakage.
+        let precompiles = cached_base_precompile_addresses(SpecId::OSAKA);
+        for idx in 200u16..280u16 {
+            let mut bytes = [0u8; 20];
+            bytes[18..20].copy_from_slice(&idx.to_be_bytes());
+            let addr = Address::from(bytes);
+            insp.record_storage_slot(addr, B256::from(U256::from(9u64).to_be_bytes::<32>()));
+        }
+        insp.reset_for_tx(AccessListMode::Enabled, precompiles, &[]);
+        assert_eq!(
+            insp.slot_set_pool.len(),
+            MAX_POOLED_SLOT_SETS,
+            "reset_for_tx must cap recycled slot_set_pool at 64"
+        );
+        assert!(insp.touched_slots().is_empty());
+        assert_eq!(insp.access_list().0, Vec::new());
+
+        // Oversized inner HashSet (> MAX_POOLED_SLOT_SET_CAPACITY) must be discarded, not pooled.
+        insp.slot_set_pool.clear();
+        let big_addr = address!("0x9999999999999999999999999999999999999999");
+        for s in 0u64..5_000u64 {
+            insp.record_storage_slot(big_addr, B256::from(U256::from(s).to_be_bytes::<32>()));
+        }
+        let al = insp.take_access_list();
+        assert_eq!(al.0.len(), 1);
+        assert_eq!(
+            al.0.first().map(|item| item.storage_keys.len()),
+            Some(5_000)
+        );
+        assert!(
+            insp.slot_set_pool.is_empty(),
+            "oversized slot set (> 4096 capacity) must be discarded rather than retained in pool"
         );
     }
 }
