@@ -4345,7 +4345,6 @@ dependencies = [
  "alloy-primitives",
  "blake3",
  "bytes",
- "hcl-edit",
  "hex",
  "hpm-domain",
  "hpm-execution-ir",

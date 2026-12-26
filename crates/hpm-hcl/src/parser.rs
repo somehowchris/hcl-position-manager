@@ -2286,8 +2286,9 @@ impl<'src> DirectParser<'src, '_> {
                 self.skip_sp()?;
                 let is_single_eq =
                     self.peek_byte() == Some(b'=') && self.peek_byte_at(1) != Some(b'=');
-                let is_colon = self.peek_byte() == Some(b':');
-                if is_single_eq || is_colon {
+                let is_single_colon =
+                    self.peek_byte() == Some(b':') && self.peek_byte_at(1) != Some(b':');
+                if is_single_eq || is_single_colon {
                     let sym = self.intern(ident, ks)?;
                     return Ok((ObjectKeyKind::Ident(sym), self.span(ks, ke)));
                 }
@@ -3197,7 +3198,12 @@ fn parse_clamped_i64_exp(exp_str: &str) -> i64 {
     if neg { -acc } else { acc }
 }
 
-/// Dedents `<<-` heredoc template literal elements identically to `hcl-edit`'s `Template::dedent`.
+/// Dedents `<<-` heredoc template literal elements per the HCL2 indented-heredoc spec.
+///
+/// Unlike `hcl-edit` 0.9.9 (which returns `None` when a literal fragment contains an unindented
+/// nonempty line, causing earlier fragments' indentation to be applied and chop leading bytes off
+/// later fragments), encountering a zero-indented nonempty line immediately cancels dedenting for
+/// the entire heredoc.
 fn dedent_heredoc_elems(elems: &mut [HeredocElem<'_>]) {
     let mut indent: Option<usize> = None;
     let mut skip_first = SkipFirstLine::No;
@@ -3206,6 +3212,9 @@ fn dedent_heredoc_elems(elems: &mut [HeredocElem<'_>]) {
         match elem {
             HeredocElem::Literal { text, .. } => {
                 if let Some(ws) = min_leading_whitespace(text.as_ref(), skip_first) {
+                    if ws == 0 {
+                        return;
+                    }
                     indent = Some(indent.map_or(ws, |cur| cur.min(ws)));
                 }
                 skip_first = if text.ends_with('\n') {
@@ -3222,7 +3231,7 @@ fn dedent_heredoc_elems(elems: &mut [HeredocElem<'_>]) {
         }
     }
 
-    let Some(n) = indent else {
+    let Some(n) = indent.filter(|&n| n > 0) else {
         return;
     };
 
@@ -3258,7 +3267,7 @@ fn min_leading_whitespace(s: &str, skip_first: SkipFirstLine) -> Option<usize> {
         }
         let line_ws = line.chars().take_while(|ch| ch.is_whitespace()).count();
         if line_ws == 0 {
-            return None;
+            return Some(0);
         }
         leading_ws = Some(leading_ws.map_or(line_ws, |cur| cur.min(line_ws)));
     }
@@ -4613,6 +4622,18 @@ mod tests {
                 "a = <<-EOT\n    hello ${name}!\n      world $${lit}\n  EOT\n",
             ),
             (
+                "indented_heredoc_smaller_later_indent",
+                "a = <<-EOF\n    hello ${x}\n  world\nEOF\n",
+            ),
+            (
+                "indented_heredoc_empty_line_between_fragments",
+                "a = <<-EOF\n  hello ${x}\n\n  world\nEOF\n",
+            ),
+            (
+                "indented_heredoc_same_line_tail_after_interp",
+                "a = <<-EOF\n  ${x}tail\n    world\nEOF\n",
+            ),
+            (
                 "indented_heredoc_interp_at_col0",
                 "a = <<-EOT\n${x}\n  indented\n  EOT\n",
             ),
@@ -4667,6 +4688,10 @@ mod tests {
                 "o = {\n  bare = 1,\n  \"quoted\" : 2\n  (asset.weth_base) = 3 # comment\n  (bare) = 4,\n  true = 5,\n}\nempty = {}\n",
             ),
             (
+                "objects_namespaced_call_keys_and_bare_keys",
+                "a = { ns::key() = 1 }\nb = { ns::key() : 1 }\nc = { a::b::key(1) = 2 }\nd = { foo: 1 }\ne = { foo = 1 }\nf = { ns /* c */ :: key() = 3 }\n",
+            ),
+            (
                 "func_calls_and_namespaces",
                 "a = f()\nb = f(1, 2,)\nc = ns::fn(1, 2)\nd = a::b::fn(1)\ne = f(xs...)\nf = true()\n",
             ),
@@ -4718,6 +4743,88 @@ mod tests {
             parsed.arena.top_attrs.len(),
             2,
             "expected two separate top-level attributes"
+        );
+    }
+
+    #[test]
+    fn indented_heredoc_preserves_zero_indentation_across_interpolated_fragments() {
+        // HCL2 indented-heredoc spec: any nonempty line starting at column 0 in ANY literal
+        // fragment sets common indentation to 0 (no characters chopped off). Note that
+        // `hcl-edit 0.9.9` has an upstream bug where `min_leading_whitespace` returns `None` on
+        // column-0 lines, causing earlier fragments' indent to chop leading characters off later
+        // fragments; verify exact HCL2-spec preservation directly here.
+        let extract_template_parts = |src: &str| -> Vec<String> {
+            let sf = SourceFile::new(FileId(0), "heredoc.hcl", src).expect("sf");
+            let parsed = parse_source(&sf);
+            assert!(
+                parsed.diagnostics.diagnostics.is_empty(),
+                "unexpected diagnostics for `{src}`: {:?}",
+                parsed.diagnostics.diagnostics
+            );
+            let &attr_id = parsed.arena.top_attrs.first().expect("top attr");
+            let attr = parsed.arena.get_attr(attr_id).expect("attr node");
+            let expr = parsed.arena.get_expr(attr.value).expect("expr");
+            let ExprKind::TemplateParts(range) = expr.kind else {
+                return vec![format!("unexpected:{:?}", expr.kind)];
+            };
+            parsed
+                .arena
+                .expr_list(range)
+                .iter()
+                .map(|&part_id| {
+                    let part = parsed.arena.get_expr(part_id).expect("part");
+                    match part.kind {
+                        ExprKind::String(sym) => {
+                            format!("lit:{:?}", parsed.arena.resolve(sym).expect("lit sym"))
+                        }
+                        ExprKind::Var(sym) => {
+                            format!("var:{}", parsed.arena.resolve(sym).expect("var sym"))
+                        }
+                        other => format!("other:{other:?}"),
+                    }
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            extract_template_parts("a = <<-EOF\n  hello ${x}\nworld\nEOF\n"),
+            vec![
+                "lit:\"  hello \"".to_string(),
+                "var:x".to_string(),
+                "lit:\"\\nworld\\n\"".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_template_parts("a = <<-EOF\nhello ${x}\n  world\nEOF\n"),
+            vec![
+                "lit:\"hello \"".to_string(),
+                "var:x".to_string(),
+                "lit:\"\\n  world\\n\"".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_template_parts("a = <<-EOF\n  ${x}tail\n    world\nEOF\n"),
+            vec![
+                "lit:\"\"".to_string(),
+                "var:x".to_string(),
+                "lit:\"tail\\n  world\\n\"".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_template_parts("a = <<-EOF\n  hello ${x}\n\n  world\nEOF\n"),
+            vec![
+                "lit:\"hello \"".to_string(),
+                "var:x".to_string(),
+                "lit:\"\\n\\nworld\\n\"".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_template_parts("a = <<-EOF\n    hello ${x}\n  world\nEOF\n"),
+            vec![
+                "lit:\"  hello \"".to_string(),
+                "var:x".to_string(),
+                "lit:\"\\nworld\\n\"".to_string(),
+            ]
         );
     }
 
