@@ -92,6 +92,29 @@ pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
 /// once the remaining scan span exceeds the single-window ramp-up threshold.
 const LOG_SCAN_WINDOW_CONCURRENCY: usize = 4;
 
+/// Descending full-block chunk width fetched concurrently by `find_tx_by_nonce_linear`.
+const LINEAR_BATCH_WIDTH: usize = 16;
+
+/// Minimum block span required before `binary_search_nonce_block` switches from 2-way binary
+/// search to 16-ary concurrent `eth_getTransactionCount` probing (`<= 2_048` preserves `<= 13`
+/// probe counts on small windows).
+const NONCE_CONCURRENT_SEARCH_MIN_SPAN: u64 = 2_048;
+
+/// Number of concurrent interior `eth_getTransactionCount` probes per wave (16-ary search).
+const NONCE_CONCURRENT_PROBE_COUNT: usize = 15;
+
+/// Span threshold above which `resolve_block_by_timestamp` widens concurrent `Midpoint` probing
+/// from 3 interior points (4-way split) to 7 interior points (8-way split).
+const TIMESTAMP_WIDE_SPAN_THRESHOLD: u64 = 100_000;
+
+/// Concurrent interior probes used by `resolve_block_by_timestamp` in `Midpoint` mode when
+/// `old_span > TIMESTAMP_WIDE_SPAN_THRESHOLD`.
+const TIMESTAMP_WIDE_MIDPOINT_PROBES: usize = 7;
+
+/// Concurrent interior probes used by `resolve_block_by_timestamp` in `Midpoint` mode when
+/// `4 <= old_span <= TIMESTAMP_WIDE_SPAN_THRESHOLD`.
+const TIMESTAMP_NARROW_MIDPOINT_PROBES: usize = 3;
+
 /// Client-wide in-flight RPC concurrency ceiling shared across discovery, hydration, and
 /// simulation so overlapping callers cannot multiply upstream pressure.
 const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 64;
@@ -385,6 +408,62 @@ impl ErpcClient {
             selector: format!("{block:?}"),
         })?;
         Ok(snapshot_header(chain, &blk.header))
+    }
+
+    /// Fetches block headers for every height in `heights` concurrently via bounded single-call
+    /// `eth_getBlockByNumber(height, false)` requests, preserving exact input order.
+    ///
+    /// Each slot resolves independently: missing blocks ([`RpcError::BlockNotFound`]) map to
+    /// `Ok(None)`, while transport or RPC failures stay isolated in that slot's `Err` rather than
+    /// aborting earlier slots so callers can enforce exact priority-order error precedence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`] if `chain` is not configured on this client.
+    /// Per-height upstream errors are returned inside the corresponding output slot.
+    pub async fn fetch_snapshot_headers_by_number(
+        &self,
+        chain: Chain,
+        heights: &[u64],
+    ) -> Result<Vec<Result<Option<SnapshotHeader>, RpcError>>, RpcError> {
+        let _ = self.client_for(chain)?;
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let [only] = heights {
+            let outcome = match self
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(*only))
+                .await
+            {
+                Ok(header) => Ok(Some(header)),
+                Err(RpcError::BlockNotFound { .. }) => Ok(None),
+                Err(err) => Err(err),
+            };
+            return Ok(vec![outcome]);
+        }
+
+        let mut ordered: Vec<Result<Option<SnapshotHeader>, RpcError>> =
+            (0..heights.len()).map(|_| Ok(None)).collect();
+        let mut fetches = stream::iter(heights.iter().copied().enumerate())
+            .map(|(idx, height)| async move {
+                let outcome = match self
+                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(height))
+                    .await
+                {
+                    Ok(header) => Ok(Some(header)),
+                    Err(RpcError::BlockNotFound { .. }) => Ok(None),
+                    Err(err) => Err(err),
+                };
+                (idx, outcome)
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some((idx, outcome)) = fetches.next().await {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = outcome;
+            }
+        }
+        Ok(ordered)
     }
 
     /// Quotes execution gas and rollup DA inputs for `header` using chain RPC.
@@ -779,6 +858,77 @@ impl ErpcClient {
         Ok(count.to::<u64>())
     }
 
+    async fn fetch_tx_counts_concurrent(
+        &self,
+        chain: Chain,
+        from: Address,
+        heights: &[u64],
+    ) -> Vec<Result<u64, RpcError>> {
+        if heights.is_empty() {
+            return Vec::new();
+        }
+        if let [only] = heights {
+            return vec![self.fetch_tx_count_at_number(chain, from, *only).await];
+        }
+
+        let mut ordered: Vec<Result<u64, RpcError>> = (0..heights.len()).map(|_| Ok(0)).collect();
+        let mut fetches = stream::iter(heights.iter().copied().enumerate())
+            .map(|(idx, height)| async move {
+                let outcome = self.fetch_tx_count_at_number(chain, from, height).await;
+                (idx, outcome)
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some((idx, outcome)) = fetches.next().await {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = outcome;
+            }
+        }
+        ordered
+    }
+
+    async fn fetch_full_blocks_concurrent(
+        &self,
+        chain: Chain,
+        heights: &[u64],
+    ) -> Vec<Result<Option<BlockWithTransactions>, RpcError>> {
+        if heights.is_empty() {
+            return Vec::new();
+        }
+        if let [only] = heights {
+            let outcome: Result<Option<BlockWithTransactions>, RpcError> = self
+                .request(
+                    chain,
+                    "eth_getBlockByNumber",
+                    (BlockNumberOrTag::Number(*only), true),
+                )
+                .await;
+            return vec![outcome];
+        }
+
+        let mut ordered: Vec<Result<Option<BlockWithTransactions>, RpcError>> =
+            (0..heights.len()).map(|_| Ok(None)).collect();
+        let mut fetches = stream::iter(heights.iter().copied().enumerate())
+            .map(|(idx, height)| async move {
+                let outcome: Result<Option<BlockWithTransactions>, RpcError> = self
+                    .request(
+                        chain,
+                        "eth_getBlockByNumber",
+                        (BlockNumberOrTag::Number(height), true),
+                    )
+                    .await;
+                (idx, outcome)
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some((idx, outcome)) = fetches.next().await {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = outcome;
+            }
+        }
+        ordered
+    }
+
     async fn binary_search_nonce_block(
         &self,
         chain: Chain,
@@ -789,23 +939,67 @@ impl ErpcClient {
     ) -> Result<NonceSearchOutcome, RpcError> {
         let mut lo = *range.start();
         let mut hi = *range.end();
-        let (start_prev_count, end_count) = count_bounds;
+        let initial_span = hi.saturating_sub(lo);
+        let (mut lower_count, mut upper_count) = count_bounds;
         while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let mid_count = match self.fetch_tx_count_at_number(chain, from, mid).await {
-                Ok(count) => count,
-                Err(err) if is_tx_count_fallback_error(&err) => {
-                    return Ok(NonceSearchOutcome::FallbackLinear);
+            let span = hi - lo;
+            if initial_span > NONCE_CONCURRENT_SEARCH_MIN_SPAN && span >= 4 {
+                let probes = k_ary_nonce_probes(lo, hi, NONCE_CONCURRENT_PROBE_COUNT);
+                let results = self.fetch_tx_counts_concurrent(chain, from, &probes).await;
+
+                let mut validated = Vec::with_capacity(probes.len());
+                let mut prev_count = lower_count;
+                for res in results {
+                    let count = match res {
+                        Ok(count) => count,
+                        Err(err) if is_tx_count_fallback_error(&err) => {
+                            return Ok(NonceSearchOutcome::FallbackLinear);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if count < prev_count || count > upper_count {
+                        return Ok(NonceSearchOutcome::NonMonotonic);
+                    }
+                    prev_count = count;
+                    validated.push(count);
                 }
-                Err(err) => return Err(err),
-            };
-            if mid_count < start_prev_count || mid_count > end_count {
-                return Ok(NonceSearchOutcome::NonMonotonic);
-            }
-            if mid_count > nonce {
-                hi = mid;
+
+                let mut new_lo = lo;
+                let mut new_hi = hi;
+                let mut new_lower = lower_count;
+                let mut new_upper = upper_count;
+                for (probe, count) in probes.into_iter().zip(validated) {
+                    if count > nonce {
+                        new_hi = probe;
+                        new_upper = count;
+                        break;
+                    }
+                    new_lo = probe.saturating_add(1);
+                    new_lower = count;
+                }
+                lo = new_lo;
+                hi = new_hi;
+                lower_count = new_lower;
+                upper_count = new_upper;
             } else {
-                lo = mid + 1;
+                let mid = lo + span / 2;
+                let mid_count = match self.fetch_tx_count_at_number(chain, from, mid).await {
+                    Ok(count) => count,
+                    Err(err) if is_tx_count_fallback_error(&err) => {
+                        return Ok(NonceSearchOutcome::FallbackLinear);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if mid_count < lower_count || mid_count > upper_count {
+                    return Ok(NonceSearchOutcome::NonMonotonic);
+                }
+                if mid_count > nonce {
+                    hi = mid;
+                    upper_count = mid_count;
+                } else {
+                    lo = mid + 1;
+                    lower_count = mid_count;
+                }
             }
         }
         Ok(NonceSearchOutcome::Candidate(lo))
@@ -822,44 +1016,57 @@ impl ErpcClient {
         let mut anchor: Option<SnapshotHeader> = None;
         let mut parent = None;
         let mut found = None;
-        for height in (start..=end).rev() {
-            let block: Option<BlockWithTransactions> = self
-                .request(
-                    chain,
-                    "eth_getBlockByNumber",
-                    (BlockNumberOrTag::Number(height), true),
-                )
-                .await?;
-            let block = block.ok_or_else(|| RpcError::BlockNotFound {
-                chain,
-                selector: height.to_string(),
-            })?;
-            let header = snapshot_header(chain, &block.header);
-            if header.block_number != height {
-                return Err(RpcError::BlockContextMismatch {
-                    chain,
-                    block: height,
-                    detail: "full block number",
-                });
-            }
-            if let Some(expected) = parent
-                && header.block_hash != expected
-            {
-                return Err(RpcError::ReorgDetected {
-                    chain,
-                    expected,
-                    observed: header.block_hash,
-                });
-            }
-            if height == end {
-                anchor = Some(header);
-            }
-            parent = Some(header.parent_hash);
+        let max_step = u64::try_from(LINEAR_BATCH_WIDTH.saturating_sub(1)).unwrap_or(15);
+        let mut chunk_hi = end;
 
-            found = scan_block_for_nonce(chain, height, &block.transactions, from, nonce)?;
-            if found.is_some() {
+        while chunk_hi >= start {
+            let span_from_start = chunk_hi.saturating_sub(start);
+            let chunk_lo = chunk_hi.saturating_sub(span_from_start.min(max_step));
+            let heights: Vec<u64> = (chunk_lo..=chunk_hi).rev().collect();
+            let blocks = self.fetch_full_blocks_concurrent(chain, &heights).await;
+
+            // Process strictly in descending block order so a match or canonicality failure at
+            // block `h` returns immediately without being clobbered by errors on older blocks `< h`.
+            for (height, block_res) in heights.into_iter().zip(blocks) {
+                let block = block_res?.ok_or_else(|| RpcError::BlockNotFound {
+                    chain,
+                    selector: height.to_string(),
+                })?;
+                let header = snapshot_header(chain, &block.header);
+                if header.block_number != height {
+                    return Err(RpcError::BlockContextMismatch {
+                        chain,
+                        block: height,
+                        detail: "full block number",
+                    });
+                }
+                if let Some(expected) = parent
+                    && header.block_hash != expected
+                {
+                    return Err(RpcError::ReorgDetected {
+                        chain,
+                        expected,
+                        observed: header.block_hash,
+                    });
+                }
+                if height == end {
+                    anchor = Some(header);
+                }
+                parent = Some(header.parent_hash);
+
+                found = scan_block_for_nonce(chain, height, &block.transactions, from, nonce)?;
+                if found.is_some() {
+                    break;
+                }
+            }
+
+            if found.is_some() || chunk_lo <= start {
                 break;
             }
+            let Some(next_hi) = chunk_lo.checked_sub(1) else {
+                break;
+            };
+            chunk_hi = next_hi;
         }
         if let Some(header) = anchor {
             self.verify_header_canonical(&header).await?;
@@ -2191,9 +2398,26 @@ impl ErpcClient {
             )));
         }
 
-        let mut best = self
-            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block))
-            .await?;
+        if low_block == high_block {
+            let best = self
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block))
+                .await?;
+            if best.timestamp > target_unix_secs {
+                return Err(RpcError::BlockNotFound {
+                    chain,
+                    selector: format!(
+                        "no block in [{low_block}, {high_block}] has timestamp <= {target_unix_secs} (block {low_block} has timestamp {})",
+                        best.timestamp
+                    ),
+                });
+            }
+            return Ok(best);
+        }
+
+        let (mut best, hi_hdr) = tokio::try_join!(
+            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block)),
+            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block)),
+        )?;
         if best.timestamp > target_unix_secs {
             return Err(RpcError::BlockNotFound {
                 chain,
@@ -2203,13 +2427,6 @@ impl ErpcClient {
                 ),
             });
         }
-        if low_block == high_block {
-            return Ok(best);
-        }
-
-        let hi_hdr = self
-            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block))
-            .await?;
         if hi_hdr.timestamp <= target_unix_secs {
             return Ok(hi_hdr);
         }
@@ -2220,28 +2437,60 @@ impl ErpcClient {
 
         while high_block - low_block > 1 {
             let old_span = high_block - low_block;
-            let probe = next_timestamp_probe(
-                low_block,
-                high_block,
-                low_ts,
-                high_ts,
-                target_unix_secs,
-                strategy,
-            );
-            let hdr = self
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(probe))
-                .await?;
-            if hdr.timestamp <= target_unix_secs {
-                low_ts = hdr.timestamp;
-                best = hdr;
-                low_block = probe;
+            if matches!(strategy, TimestampProbeStrategy::Midpoint) && old_span >= 4 {
+                let probe_count = if old_span > TIMESTAMP_WIDE_SPAN_THRESHOLD {
+                    TIMESTAMP_WIDE_MIDPOINT_PROBES
+                } else {
+                    TIMESTAMP_NARROW_MIDPOINT_PROBES
+                };
+                let probes = k_ary_midpoint_timestamp_probes(low_block, high_block, probe_count);
+                let results = self
+                    .fetch_snapshot_headers_by_number(chain, &probes)
+                    .await?;
+
+                for (probe, res) in probes.into_iter().zip(results) {
+                    let hdr = res?.ok_or_else(|| RpcError::BlockNotFound {
+                        chain,
+                        selector: format!("{:?}", BlockNumberOrTag::Number(probe)),
+                    })?;
+                    if hdr.timestamp <= target_unix_secs {
+                        low_ts = hdr.timestamp;
+                        best = hdr;
+                        low_block = probe;
+                    } else {
+                        high_ts = hdr.timestamp;
+                        high_block = probe;
+                        break;
+                    }
+                }
             } else {
-                high_ts = hdr.timestamp;
-                high_block = probe;
+                let probe = next_timestamp_probe(
+                    low_block,
+                    high_block,
+                    low_ts,
+                    high_ts,
+                    target_unix_secs,
+                    strategy,
+                );
+                let hdr = self
+                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(probe))
+                    .await?;
+                if hdr.timestamp <= target_unix_secs {
+                    low_ts = hdr.timestamp;
+                    best = hdr;
+                    low_block = probe;
+                } else {
+                    high_ts = hdr.timestamp;
+                    high_block = probe;
+                }
             }
             let new_span = high_block - low_block;
-            // Fall back to midpoint whenever a probe shrinks the interval by less than 25%.
-            strategy = if u128::from(new_span) * 4 > u128::from(old_span) * 3 {
+            // Fall back to midpoint whenever a probe shrinks the interval by less than 25%, and
+            // remain in Midpoint while pinned on a confirmed equal-timestamp plateau.
+            strategy = if u128::from(new_span) * 4 > u128::from(old_span) * 3
+                || (matches!(strategy, TimestampProbeStrategy::Midpoint)
+                    && low_ts == target_unix_secs)
+            {
                 TimestampProbeStrategy::Midpoint
             } else {
                 TimestampProbeStrategy::Secant
@@ -2338,6 +2587,54 @@ enum NonceSearchOutcome {
 enum TimestampProbeStrategy {
     Secant,
     Midpoint,
+}
+
+fn k_ary_nonce_probes(lo: u64, hi: u64, probe_count: usize) -> Vec<u64> {
+    let span = hi.saturating_sub(lo);
+    if span == 0 || probe_count == 0 {
+        return Vec::new();
+    }
+    let max_probes = u64::try_from(probe_count).unwrap_or(u64::MAX);
+    if span <= max_probes {
+        return (lo..hi).collect();
+    }
+    let partitions = u128::from(max_probes).saturating_add(1);
+    let span_u128 = u128::from(span);
+    let upper = hi.saturating_sub(1);
+    let mut probes = Vec::with_capacity(probe_count);
+    for idx in 1..=max_probes {
+        let offset = u64::try_from((span_u128 * u128::from(idx)) / partitions).unwrap_or(0);
+        let candidate = lo.saturating_add(offset).clamp(lo, upper);
+        if probes.last() != Some(&candidate) {
+            probes.push(candidate);
+        }
+    }
+    probes
+}
+
+fn k_ary_midpoint_timestamp_probes(
+    low_block: u64,
+    high_block: u64,
+    probe_count: usize,
+) -> Vec<u64> {
+    let span = high_block.saturating_sub(low_block);
+    if span <= 1 || probe_count == 0 {
+        return Vec::new();
+    }
+    let inner_lo = low_block.saturating_add(1);
+    let inner_hi = high_block.saturating_sub(1);
+    let max_probes = u64::try_from(probe_count).unwrap_or(1);
+    let partitions = u128::from(max_probes).saturating_add(1);
+    let span_u128 = u128::from(span);
+    let mut probes = Vec::with_capacity(probe_count);
+    for idx in 1..=max_probes {
+        let offset = u64::try_from((span_u128 * u128::from(idx)) / partitions).unwrap_or(span / 2);
+        let candidate = low_block.saturating_add(offset).clamp(inner_lo, inner_hi);
+        if probes.last() != Some(&candidate) {
+            probes.push(candidate);
+        }
+    }
+    probes
 }
 
 fn next_timestamp_probe(
@@ -2476,15 +2773,782 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::future::Future;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use alloy_primitives::{Address, B256};
     use bytes::Bytes;
     use hpm_domain::Chain;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
     use url::Url;
 
-    use super::{CodeCacheKey, ErpcClient, TimestampProbeStrategy, next_timestamp_probe};
+    use super::{
+        CodeCacheKey, ErpcClient, NONCE_CONCURRENT_PROBE_COUNT, TIMESTAMP_NARROW_MIDPOINT_PROBES,
+        TIMESTAMP_WIDE_MIDPOINT_PROBES, TimestampProbeStrategy, k_ary_midpoint_timestamp_probes,
+        k_ary_nonce_probes, next_timestamp_probe,
+    };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use crate::types::RpcError;
+
+    fn unit_hash(height: u64) -> B256 {
+        let mut raw = [0_u8; 32];
+        raw[0] = 0xa5;
+        let bytes = height.to_be_bytes();
+        let mut i = 0_usize;
+        while i < bytes.len() {
+            if let (Some(dst), Some(src)) = (raw.get_mut(24 + i), bytes.get(i)) {
+                *dst = *src;
+            }
+            i += 1;
+        }
+        B256::from(raw)
+    }
+
+    fn parse_hex_block(val: Option<&Value>) -> Option<u64> {
+        let s = val.and_then(Value::as_str)?;
+        u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+    }
+
+    fn unit_rpc_result(id: &Value, result: &Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    fn unit_rpc_error(id: &Value, code: i64, message: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+    }
+
+    fn unit_block_result(
+        id: &Value,
+        number: u64,
+        timestamp: u64,
+        hash: B256,
+        parent_hash: B256,
+        transactions: &Value,
+    ) -> Value {
+        unit_rpc_result(
+            id,
+            &json!({
+                "number": format!("0x{number:x}"),
+                "hash": hash,
+                "parentHash": parent_hash,
+                "nonce": "0x0000000000000000",
+                "sha3Uncles": B256::ZERO,
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "transactionsRoot": B256::ZERO,
+                "stateRoot": B256::repeat_byte(0x22),
+                "receiptsRoot": B256::ZERO,
+                "miner": Address::ZERO,
+                "difficulty": "0x0",
+                "extraData": "0x",
+                "gasLimit": "0x1c9c380",
+                "gasUsed": "0x0",
+                "timestamp": format!("0x{timestamp:x}"),
+                "baseFeePerGas": "0x3b9aca00",
+                "mixHash": B256::repeat_byte(0x33),
+                "transactions": transactions,
+                "uncles": []
+            }),
+        )
+    }
+
+    async fn spawn_unit_erpc<F, Fut>(chain: Chain, respond: F) -> (Url, Arc<AtomicUsize>)
+    where
+        F: Fn(Value, String, Vec<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Value> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&call_counter);
+        let respond = Arc::new(respond);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter_clone);
+                let respond = Arc::clone(&respond);
+                tokio::spawn(async move {
+                    let mut read = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    while let Ok(size) = read.read_line(&mut line).await {
+                        if size == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse::<usize>().ok();
+                        }
+                        line.clear();
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if read.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+                    let id = request.get("id").cloned().unwrap_or(Value::Null);
+                    let method = request
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let params = request
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let response = respond(id, method, params).await.to_string();
+                    let http_response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    let _ = stream.write_all(http_response.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            chain.chain_id().0
+        ))
+        .unwrap();
+        (url, call_counter)
+    }
+
+    fn unit_client(chain: Chain, url: Url) -> ErpcClient {
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(chain, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        ErpcClient::new(config).unwrap()
+    }
+
+    #[test]
+    fn k_ary_probe_helpers_are_strictly_ascending_unique_and_bounded() {
+        for (lo, hi) in [
+            (0_u64, 4_u64),
+            (10, 14),
+            (10, 25),
+            (10, 26),
+            (100, 5_100),
+            (0, 1_000_000),
+            (0, u64::MAX),
+            (u64::MAX - 20, u64::MAX),
+        ] {
+            let probes = k_ary_nonce_probes(lo, hi, NONCE_CONCURRENT_PROBE_COUNT);
+            assert!(!probes.is_empty(), "nonce probes must be non-empty");
+            assert!(
+                probes.len() <= NONCE_CONCURRENT_PROBE_COUNT,
+                "nonce probes exceeded K"
+            );
+            for w in probes.windows(2) {
+                if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+                    assert!(a < b, "nonce probes must be strictly ascending: {a} >= {b}");
+                }
+            }
+            for &p in &probes {
+                assert!(p >= lo && p < hi, "nonce probe {p} outside {lo}..{hi}");
+            }
+        }
+
+        for (lo, hi, k) in [
+            (0_u64, 4_u64, TIMESTAMP_NARROW_MIDPOINT_PROBES),
+            (10, 15, TIMESTAMP_NARROW_MIDPOINT_PROBES),
+            (0, 50_000, TIMESTAMP_NARROW_MIDPOINT_PROBES),
+            (0, 1_000_000, TIMESTAMP_WIDE_MIDPOINT_PROBES),
+            (0, u64::MAX, TIMESTAMP_WIDE_MIDPOINT_PROBES),
+        ] {
+            let probes = k_ary_midpoint_timestamp_probes(lo, hi, k);
+            assert!(!probes.is_empty(), "timestamp probes must be non-empty");
+            assert!(probes.len() <= k, "timestamp probes exceeded K");
+            for w in probes.windows(2) {
+                if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+                    assert!(
+                        a < b,
+                        "timestamp probes must be strictly ascending: {a} >= {b}"
+                    );
+                }
+            }
+            for &p in &probes {
+                assert!(
+                    p > lo && p < hi,
+                    "timestamp probe {p} must be strictly interior to ({lo}, {hi})"
+                );
+            }
+        }
+
+        // Exhaustive parity of 16-ary narrowing vs 2-way binary search for every step threshold.
+        for &(start, end) in &[(0_u64, 64_u64), (100, 140), (1_000, 6_000)] {
+            let sample_targets: Vec<u64> = if end - start <= 64 {
+                (start..=end).collect()
+            } else {
+                vec![
+                    start,
+                    start + 1,
+                    start + 15,
+                    start + 16,
+                    start + 312,
+                    start + 2_499,
+                    end - 16,
+                    end - 1,
+                    end,
+                ]
+            };
+            for target in sample_targets {
+                let mut lo = start;
+                let mut hi = end;
+                while lo < hi {
+                    let span = hi - lo;
+                    if span >= 4 {
+                        let probes = k_ary_nonce_probes(lo, hi, NONCE_CONCURRENT_PROBE_COUNT);
+                        let mut next_lo = lo;
+                        let mut next_hi = hi;
+                        for p in probes {
+                            if p >= target {
+                                next_hi = p;
+                                break;
+                            }
+                            next_lo = p + 1;
+                        }
+                        assert!(
+                            next_hi - next_lo < span,
+                            "16-ary step must strictly shrink interval"
+                        );
+                        lo = next_lo;
+                        hi = next_hi;
+                    } else {
+                        let mid = lo + span / 2;
+                        if mid >= target {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                }
+                assert_eq!(lo, target);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test exercising multi-chunk linear concurrency, reorg, and exact descending error precedence"
+    )]
+    async fn find_tx_by_nonce_linear_multi_chunk_concurrency_reorg_and_error_precedence() {
+        let chain = Chain::Base;
+        let from = Address::repeat_byte(0x42);
+        let tx_chunk3 = B256::repeat_byte(0xc3);
+        let tx_chunk1 = B256::repeat_byte(0xc1);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let fail_block = Arc::new(AtomicUsize::new(usize::MAX));
+        let wrong_number_block = Arc::new(AtomicUsize::new(usize::MAX));
+        let reorg_parent_block = Arc::new(AtomicUsize::new(usize::MAX));
+        let delay_full_blocks = Arc::new(AtomicBool::new(true));
+
+        let (url, _) = spawn_unit_erpc(chain, {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let fail_block = Arc::clone(&fail_block);
+            let wrong_number_block = Arc::clone(&wrong_number_block);
+            let reorg_parent_block = Arc::clone(&reorg_parent_block);
+            let delay_full_blocks = Arc::clone(&delay_full_blocks);
+            move |id, method, params| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let fail_block = Arc::clone(&fail_block);
+                let wrong_number_block = Arc::clone(&wrong_number_block);
+                let reorg_parent_block = Arc::clone(&reorg_parent_block);
+                let delay_full_blocks = Arc::clone(&delay_full_blocks);
+                async move {
+                    if method == "eth_getTransactionCount" {
+                        return unit_rpc_error(&id, -32601, "method not found");
+                    }
+                    if method == "eth_getBlockByNumber" {
+                        let height = parse_hex_block(params.first()).unwrap();
+                        let full_txs = params.get(1).and_then(Value::as_bool) == Some(true);
+                        if full_txs && delay_full_blocks.load(Ordering::SeqCst) {
+                            let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_in_flight.fetch_max(active, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(8)).await;
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        if full_txs && usize::try_from(height).ok() == Some(fail_block.load(Ordering::SeqCst))
+                        {
+                            return unit_rpc_error(&id, -32000, "simulated older/newer block error");
+                        }
+                        let reported_num = if full_txs
+                            && usize::try_from(height).ok()
+                                == Some(wrong_number_block.load(Ordering::SeqCst))
+                        {
+                            height + 999
+                        } else {
+                            height
+                        };
+                        let parent = if full_txs
+                            && usize::try_from(height).ok()
+                                == Some(reorg_parent_block.load(Ordering::SeqCst))
+                        {
+                            B256::repeat_byte(0xee)
+                        } else {
+                            unit_hash(height.saturating_sub(1))
+                        };
+                        let txs = if full_txs {
+                            match height {
+                                103 => json!([{"hash": tx_chunk3, "type": "0x2", "from": from, "nonce": "0x3"}]),
+                                135 => json!([{"hash": tx_chunk1, "type": "0x2", "from": from, "nonce": "0x5"}]),
+                                _ => json!([]),
+                            }
+                        } else {
+                            json!([])
+                        };
+                        return unit_block_result(
+                            &id,
+                            reported_num,
+                            1_700_000_000 + height * 2,
+                            unit_hash(height),
+                            parent,
+                            &txs,
+                        );
+                    }
+                    unit_rpc_error(&id, -32601, &method)
+                }
+            }
+        })
+        .await;
+
+        let client = unit_client(chain, url);
+
+        // 1. Multi-chunk scan across 40 blocks (3 chunks: 139..=124, 123..=108, 107..=100) hits 103.
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 3, 100..=139)
+                .await
+                .unwrap(),
+            Some(tx_chunk3)
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent full-block fetches >= 2, observed {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        delay_full_blocks.store(false, Ordering::SeqCst);
+
+        // 2. Miss across all 3 chunks returns Ok(None).
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 99, 100..=139)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 3. Serial-parity error precedence: error on OLDER block 128 in the SAME chunk (139..=124)
+        //    must NOT clobber match at newer block 135!
+        fail_block.store(128, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 5, 100..=139)
+                .await
+                .unwrap(),
+            Some(tx_chunk1)
+        );
+
+        // 4. Serial-parity error precedence: error on NEWER block 137 must NOT be swallowed by
+        //    match at older block 135!
+        fail_block.store(137, Ordering::SeqCst);
+        assert!(
+            matches!(
+                client.find_tx_by_nonce(chain, from, 5, 100..=139).await,
+                Err(RpcError::RpcCallFailed { .. })
+            ),
+            "error on block strictly newer than match must fail closed"
+        );
+
+        // 5. BlockContextMismatch on block 135 takes precedence over RPC error on older block 128.
+        fail_block.store(128, Ordering::SeqCst);
+        wrong_number_block.store(135, Ordering::SeqCst);
+        assert!(
+            matches!(
+                client.find_tx_by_nonce(chain, from, 5, 100..=139).await,
+                Err(RpcError::BlockContextMismatch { block: 135, .. })
+            ),
+            "BlockContextMismatch on newer block must precede older block error"
+        );
+        wrong_number_block.store(usize::MAX, Ordering::SeqCst);
+        fail_block.store(usize::MAX, Ordering::SeqCst);
+
+        // 6. Parent-hash reorg across chunk boundary (block 124 -> 123) fails closed with ReorgDetected.
+        reorg_parent_block.store(124, Ordering::SeqCst);
+        assert!(
+            matches!(
+                client.find_tx_by_nonce(chain, from, 3, 100..=139).await,
+                Err(RpcError::ReorgDetected { .. })
+            ),
+            "broken parentHash across chunk boundary must trigger ReorgDetected"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test verifying 16-ary concurrent nonce search parity, boundaries, and fallback"
+    )]
+    async fn find_tx_by_nonce_indexed_large_span_16ary_parity_edges_and_fallback() {
+        let chain = Chain::Base;
+        let from = Address::repeat_byte(0x55);
+        let tx_start = B256::repeat_byte(0x10);
+        let tx_start_plus_1 = B256::repeat_byte(0x11);
+        let tx_interior = B256::repeat_byte(0x12);
+        let tx_end_minus_1 = B256::repeat_byte(0x13);
+        let tx_end = B256::repeat_byte(0x14);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let full_block_fetches = Arc::new(AtomicUsize::new(0));
+        let fail_pruned_below = Arc::new(AtomicUsize::new(0));
+        let inject_non_monotonic_block = Arc::new(AtomicUsize::new(usize::MAX));
+        let delay_tx_count = Arc::new(AtomicBool::new(true));
+
+        let (url, _) = spawn_unit_erpc(chain, {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let full_block_fetches = Arc::clone(&full_block_fetches);
+            let fail_pruned_below = Arc::clone(&fail_pruned_below);
+            let inject_non_monotonic_block = Arc::clone(&inject_non_monotonic_block);
+            let delay_tx_count = Arc::clone(&delay_tx_count);
+            move |id, method, params| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let full_block_fetches = Arc::clone(&full_block_fetches);
+                let fail_pruned_below = Arc::clone(&fail_pruned_below);
+                let inject_non_monotonic_block = Arc::clone(&inject_non_monotonic_block);
+                let delay_tx_count = Arc::clone(&delay_tx_count);
+                async move {
+                    if method == "eth_getTransactionCount" {
+                        let block = parse_hex_block(params.get(1)).unwrap();
+                        if delay_tx_count.load(Ordering::SeqCst) {
+                            let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_in_flight.fetch_max(active, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(6)).await;
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        if usize::try_from(block).is_ok_and(|b| b < fail_pruned_below.load(Ordering::SeqCst))
+                        {
+                            return unit_rpc_error(&id, -32000, "missing trie node");
+                        }
+                        if usize::try_from(block).ok()
+                            == Some(inject_non_monotonic_block.load(Ordering::SeqCst))
+                        {
+                            // Return a count outside [start_prev_count=10, end_count=15] to trigger NonMonotonic.
+                            return unit_rpc_result(&id, &json!("0x1"));
+                        }
+                        // Nonces in 100..=5_100:
+                        // <100 => 10, 100 => 11, 101..2345 => 12, 2345..5099 => 13, 5099 => 14, >=5100 => 15
+                        let count: u64 = if block < 100 {
+                            10
+                        } else if block < 101 {
+                            11
+                        } else if block < 2_345 {
+                            12
+                        } else if block < 5_099 {
+                            13
+                        } else if block < 5_100 {
+                            14
+                        } else {
+                            15
+                        };
+                        return unit_rpc_result(&id, &json!(format!("0x{count:x}")));
+                    }
+                    if method == "eth_getBlockByNumber" {
+                        let height = parse_hex_block(params.first()).unwrap();
+                        let full_txs = params.get(1).and_then(Value::as_bool) == Some(true);
+                        if full_txs {
+                            full_block_fetches.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let txs = if full_txs {
+                            match height {
+                                100 => json!([{"hash": tx_start, "type": "0x2", "from": from, "nonce": "0xa"}]),
+                                101 => json!([{"hash": tx_start_plus_1, "type": "0x2", "from": from, "nonce": "0xb"}]),
+                                2_345 => json!([{"hash": tx_interior, "type": "0x2", "from": from, "nonce": "0xc"}]),
+                                5_099 => json!([{"hash": tx_end_minus_1, "type": "0x2", "from": from, "nonce": "0xd"}]),
+                                5_100 => json!([{"hash": tx_end, "type": "0x2", "from": from, "nonce": "0xe"}]),
+                                _ => json!([]),
+                            }
+                        } else {
+                            json!([])
+                        };
+                        return unit_block_result(
+                            &id,
+                            height,
+                            1_700_000_000 + height * 2,
+                            unit_hash(height),
+                            unit_hash(height.saturating_sub(1)),
+                            &txs,
+                        );
+                    }
+                    unit_rpc_error(&id, -32601, &method)
+                }
+            }
+        })
+        .await;
+
+        let client = unit_client(chain, url);
+
+        // Interior + exact boundary hits on span = 5_000 (> 2_048): 1 full block each, 16-ary concurrent!
+        for (nonce, expected) in [
+            (12_u64, tx_interior),
+            (10, tx_start),
+            (11, tx_start_plus_1),
+            (13, tx_end_minus_1),
+            (14, tx_end),
+        ] {
+            full_block_fetches.store(0, Ordering::SeqCst);
+            assert_eq!(
+                client
+                    .find_tx_by_nonce(chain, from, nonce, 100..=5_100)
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+            assert_eq!(full_block_fetches.load(Ordering::SeqCst), 1);
+            delay_tx_count.store(false, Ordering::SeqCst);
+        }
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected 16-ary concurrent tx_count fan-out >= 4, observed {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+
+        // Out-of-range misses fetch zero full blocks.
+        full_block_fetches.store(0, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 9, 100..=5_100)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 15, 100..=5_100)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(full_block_fetches.load(Ordering::SeqCst), 0);
+
+        // Mid-wave pruned state error falls back to linear scan and still finds tx_end at 5_100.
+        fail_pruned_below.store(4_000, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 14, 100..=5_100)
+                .await
+                .unwrap(),
+            Some(tx_end)
+        );
+        fail_pruned_below.store(0, Ordering::SeqCst);
+
+        // Mid-wave non-monotonic count falls back cleanly to linear scan and still finds tx_end.
+        // First 16-ary probe of 100..=5_100 is 100 + 5000 / 16 = 412.
+        inject_non_monotonic_block.store(412, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .find_tx_by_nonce(chain, from, 14, 100..=5_100)
+                .await
+                .unwrap(),
+            Some(tx_end)
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test verifying steady, plateau, wide K=7, non-linear, and degenerate timestamp search parity"
+    )]
+    async fn resolve_block_by_timestamp_plateau_nonlinear_and_budget_parity() {
+        let chain = Chain::EthereumMainnet;
+        let mode = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let delay_headers = Arc::new(AtomicBool::new(false));
+
+        let ts_for = |cur_mode: usize, num: u64| -> u64 {
+            match cur_mode {
+                // Mode 0: steady 12s blocks over 1M range.
+                0 => 1_700_000_000 + num * 12,
+                // Mode 1: 50K flat plateau ending at 49_900.
+                1 => {
+                    if num <= 49_900 {
+                        1_700_000_000
+                    } else {
+                        1_700_000_000 + (num - 49_900) * 100
+                    }
+                }
+                // Mode 2: 1M flat plateau ending at 712_345 (exercises K=7 wide midpoint).
+                2 => {
+                    if num <= 712_345 {
+                        1_700_000_000
+                    } else {
+                        1_700_000_000 + (num - 712_345) * 60
+                    }
+                }
+                // Mode 3: non-linear piecewise curve with flat step + steep jump.
+                _ => {
+                    if num < 10_000 {
+                        1_700_000_000 + num
+                    } else if num <= 150_000 {
+                        1_700_010_000
+                    } else {
+                        1_700_010_000 + (num - 150_000) * 500
+                    }
+                }
+            }
+        };
+
+        let (url, requests) = spawn_unit_erpc(chain, {
+            let mode = Arc::clone(&mode);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let delay_headers = Arc::clone(&delay_headers);
+            move |id, method, params| {
+                let mode = Arc::clone(&mode);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let delay_headers = Arc::clone(&delay_headers);
+                async move {
+                    if method != "eth_getBlockByNumber" {
+                        return unit_rpc_error(&id, -32601, &method);
+                    }
+                    let num = parse_hex_block(params.first()).unwrap();
+                    if delay_headers.load(Ordering::SeqCst) {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(6)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let ts = ts_for(mode.load(Ordering::SeqCst), num);
+                    unit_block_result(
+                        &id,
+                        num,
+                        ts,
+                        unit_hash(num),
+                        unit_hash(num.saturating_sub(1)),
+                        &json!([]),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let client = unit_client(chain, url);
+
+        // 1. Steady 1M curve stays in single-probe Secant with <= 5 calls.
+        mode.store(0, Ordering::SeqCst);
+        requests.store(0, Ordering::SeqCst);
+        let steady = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000 + 654_321 * 12, 0, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(steady.block_number, 654_321);
+        assert!(
+            requests.load(Ordering::SeqCst) <= 5,
+            "steady 1M curve exceeded 5 calls: {}",
+            requests.load(Ordering::SeqCst)
+        );
+
+        // 2. 50K equal-timestamp plateau resolves exact last plateau block in <= 36 calls with K=3 concurrency.
+        mode.store(1, Ordering::SeqCst);
+        delay_headers.store(true, Ordering::SeqCst);
+        max_in_flight.store(0, Ordering::SeqCst);
+        requests.store(0, Ordering::SeqCst);
+        let plateau_50k = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000, 0, 50_000)
+            .await
+            .unwrap();
+        assert_eq!(plateau_50k.block_number, 49_900);
+        assert!(
+            requests.load(Ordering::SeqCst) <= 36,
+            "50K plateau exceeded 36 calls: {}",
+            requests.load(Ordering::SeqCst)
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent midpoint probes >= 2 on 50K plateau, observed {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+
+        // 3. 1M equal-timestamp plateau exercises K=7 wide midpoint fan-out and exact tie-breaking.
+        mode.store(2, Ordering::SeqCst);
+        max_in_flight.store(0, Ordering::SeqCst);
+        requests.store(0, Ordering::SeqCst);
+        let plateau_1m = client
+            .resolve_block_by_timestamp(chain, 1_700_000_000, 0, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(plateau_1m.block_number, 712_345);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected K=7 concurrent midpoint fan-out >= 4 on 1M plateau, observed {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            requests.load(Ordering::SeqCst) <= 48,
+            "1M plateau call count unexpectedly high: {}",
+            requests.load(Ordering::SeqCst)
+        );
+        delay_headers.store(false, Ordering::SeqCst);
+
+        // 4. Non-linear piecewise step curve: verify exact parity on flat shelf, pre-step, post-step, and bounds.
+        mode.store(3, Ordering::SeqCst);
+        for (target, expected_block) in [
+            (1_700_000_000_u64, 0_u64),
+            (1_700_005_432, 5_432),
+            (1_700_010_000, 150_000),
+            (1_700_010_499, 150_000),
+            (1_700_010_500, 150_001),
+            (1_700_010_000 + 50_000 * 500, 200_000),
+        ] {
+            let hdr = client
+                .resolve_block_by_timestamp(chain, target, 0, 200_000)
+                .await
+                .unwrap();
+            assert_eq!(hdr.block_number, expected_block);
+        }
+
+        // 5. Degenerate single-block range (low == high): 1 RPC on hit and BlockNotFound on miss.
+        requests.store(0, Ordering::SeqCst);
+        let single = client
+            .resolve_block_by_timestamp(chain, 1_700_010_000, 150_000, 150_000)
+            .await
+            .unwrap();
+        assert_eq!(single.block_number, 150_000);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let err = client
+            .resolve_block_by_timestamp(chain, 1_699_999_999, 150_000, 150_000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::BlockNotFound { .. }),
+            "single-block range above target must return BlockNotFound"
+        );
+    }
 
     #[test]
     fn secant_timestamp_probe_interpolates_clamps_and_handles_edge_cases() {
