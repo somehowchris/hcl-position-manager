@@ -97,3 +97,22 @@ test("hasHoverOrDefCandidateAt skips whitespace/braces while preserving exact to
   assert.equal(hasHoverOrDefCandidateAt(doc, -1), false);
   assert.equal(hasHoverOrDefCandidateAt(doc, doc.length + 1), false);
 });
+
+test("hasHoverOrDefCandidateAt treats `:` as a token char matching Rust intel.rs::is_token_char (e.g. token::approve)", () => {
+  const doc = Text.of([
+    "  call = token::approve(spender, amount)",
+    "  # comment token::approve(spender, amount)",
+  ]);
+
+  const line1 = doc.line(1);
+  const colonsIdx = line1.from + line1.text.indexOf("::");
+  // Before first `:`, between the two `::` (interior boundary!), and right after second `:`
+  assert.equal(hasHoverOrDefCandidateAt(doc, colonsIdx), true);
+  assert.equal(hasHoverOrDefCandidateAt(doc, colonsIdx + 1), true);
+  assert.equal(hasHoverOrDefCandidateAt(doc, colonsIdx + 2), true);
+
+  // Inside `# comment`, `token::approve` still stays filtered out
+  const line2 = doc.line(2);
+  const commentColons = line2.from + line2.text.indexOf("::");
+  assert.equal(hasHoverOrDefCandidateAt(doc, commentColons + 1), false);
+});

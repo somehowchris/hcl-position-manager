@@ -533,7 +533,8 @@ function isLspTokenCharCode(code: number): boolean {
     (code >= 65 && code <= 90) || // A-Z
     (code >= 97 && code <= 122) || // a-z
     code === 95 || // _
-    code === 46 // .
+    code === 46 || // .
+    code === 58 // : (matches crates/hpm-hcl/src/intel.rs::is_token_char for `token::approve(...)`)
   );
 }
 
