@@ -1,7 +1,7 @@
 {
   "images" : [
     {
-      "filename" : "review-contour-field.png",
+      "filename" : "review-contour-field.jpg",
       "idiom" : "universal"
     },
     {
@@ -11,7 +11,7 @@
           "value" : "dark"
         }
       ],
-      "filename" : "review-contour-field-dark.png",
+      "filename" : "review-contour-field-dark.jpg",
       "idiom" : "universal"
     }
   ],
