@@ -194,7 +194,83 @@ pub fn extract_multicall3_call_manifest(
         .collect()
 }
 
+fn invalid_multicall3_return_data(detail: &'static str) -> LoweringError {
+    LoweringError::InvalidCallSpec(format!("invalid Multicall3 Result[] return data: {detail}"))
+}
+
+fn read_abi_usize(slice: &[u8], offset: usize) -> Option<usize> {
+    const USIZE_BYTES: usize = size_of::<usize>();
+    const ZERO_PREFIX: usize = 32usize.saturating_sub(USIZE_BYTES);
+    let end = offset.checked_add(32)?;
+    let word = slice.get(offset..end)?;
+    let prefix = word.get(..ZERO_PREFIX)?;
+    if prefix.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let tail = word.last_chunk::<USIZE_BYTES>()?;
+    Some(usize::from_be_bytes(*tail))
+}
+
+fn parse_multicall3_result_element(
+    elements_base: &[u8],
+    index: usize,
+) -> Result<(bool, &[u8]), LoweringError> {
+    let head_offset = index
+        .checked_mul(32)
+        .ok_or_else(|| invalid_multicall3_return_data("element head offset overflow"))?;
+    let elem_offset = read_abi_usize(elements_base, head_offset)
+        .ok_or_else(|| invalid_multicall3_return_data("invalid element offset"))?;
+    let elem_buf = elements_base
+        .get(elem_offset..)
+        .ok_or_else(|| invalid_multicall3_return_data("element offset out of bounds"))?;
+    let success_word = elem_buf
+        .first_chunk::<32>()
+        .ok_or_else(|| invalid_multicall3_return_data("truncated Result.success word"))?;
+    let (bool_prefix, bool_byte) = success_word
+        .split_first_chunk::<31>()
+        .ok_or_else(|| invalid_multicall3_return_data("truncated Result.success word"))?;
+    let last_byte = bool_byte
+        .first()
+        .copied()
+        .ok_or_else(|| invalid_multicall3_return_data("truncated Result.success word"))?;
+    if *bool_prefix != [0u8; 31] || last_byte > 1 {
+        return Err(invalid_multicall3_return_data(
+            "non-canonical Result.success bool word",
+        ));
+    }
+    let success = last_byte == 1;
+
+    let data_offset = read_abi_usize(elem_buf, 32)
+        .ok_or_else(|| invalid_multicall3_return_data("invalid Result.returnData offset"))?;
+    let data_tail = elem_buf
+        .get(data_offset..)
+        .ok_or_else(|| invalid_multicall3_return_data("Result.returnData offset out of bounds"))?;
+    let data_len = read_abi_usize(data_tail, 0)
+        .ok_or_else(|| invalid_multicall3_return_data("invalid Result.returnData length"))?;
+    let data_body = data_tail
+        .get(32..)
+        .ok_or_else(|| invalid_multicall3_return_data("truncated Result.returnData header"))?;
+    let return_data = data_body
+        .get(..data_len)
+        .ok_or_else(|| invalid_multicall3_return_data("truncated Result.returnData bytes"))?;
+    Ok((success, return_data))
+}
+
+fn validate_multicall3_result_elements(
+    elements_base: &[u8],
+    range: core::ops::Range<usize>,
+) -> Result<(), LoweringError> {
+    for index in range {
+        let _ = parse_multicall3_result_element(elements_base, index)?;
+    }
+    Ok(())
+}
+
 /// Verifies top-level ABI-encoded `Multicall3.Result[]` return bytes against the per-call manifest.
+///
+/// Walks the ABI-encoded `Result[]` envelope directly without intermediate `Vec`/`Bytes`
+/// allocations, enforcing canonical 32-byte `usize` offsets, canonical `bool` words, and exact
+/// ABI-before-semantic error precedence.
 ///
 /// Respects `allow_failure = true` for explicitly optional claims while rejecting mandatory
 /// failures and silent ERC-20 `false` or unallowlisted-empty returns.
@@ -212,23 +288,43 @@ pub fn verify_multicall3_batch_results_with_allowlist(
     batch_return_data: &[u8],
     void_return_erc20s: &BTreeSet<(Chain, Address)>,
 ) -> Result<Vec<usize>, LoweringError> {
-    let decoded = aggregate3Call::abi_decode_returns(batch_return_data).map_err(|err| {
-        LoweringError::InvalidCallSpec(format!("invalid Multicall3 Result[] return data: {err}"))
-    })?;
-    if decoded.len() != calls.len() {
+    let outer_offset = read_abi_usize(batch_return_data, 0)
+        .ok_or_else(|| invalid_multicall3_return_data("invalid outer array offset"))?;
+    let array_section = batch_return_data
+        .get(outer_offset..)
+        .ok_or_else(|| invalid_multicall3_return_data("outer array offset out of bounds"))?;
+    let count = read_abi_usize(array_section, 0)
+        .ok_or_else(|| invalid_multicall3_return_data("invalid Result[] length"))?;
+    let elements_base = array_section
+        .get(32..)
+        .ok_or_else(|| invalid_multicall3_return_data("truncated Result[] length header"))?;
+    let head_bytes = count
+        .checked_mul(32)
+        .ok_or_else(|| invalid_multicall3_return_data("Result[] head table length overflow"))?;
+    if elements_base.len() < head_bytes {
+        return Err(invalid_multicall3_return_data(
+            "truncated Result[] offset table",
+        ));
+    }
+    if count != calls.len() {
+        validate_multicall3_result_elements(elements_base, 0..count)?;
         return Err(LoweringError::InvalidCallSpec(format!(
-            "Multicall3 Result[] count {} != call count {}",
-            decoded.len(),
+            "Multicall3 Result[] count {count} != call count {}",
             calls.len()
         )));
     }
     let mut optional_failed = Vec::new();
-    for ((call_index, call), res) in calls.iter().enumerate().zip(decoded.iter()) {
-        if !res.success {
+    for (call_index, call) in calls.iter().enumerate() {
+        let (success, return_data) = parse_multicall3_result_element(elements_base, call_index)?;
+        if !success {
             if call.allow_failure {
                 optional_failed.push(call_index);
                 continue;
             }
+            validate_multicall3_result_elements(
+                elements_base,
+                call_index.saturating_add(1)..count,
+            )?;
             return Err(LoweringError::InvalidCallSpec(format!(
                 "mandatory Multicall3 call #{call_index} to {} returned success=false",
                 call.target
@@ -236,15 +332,20 @@ pub fn verify_multicall3_batch_results_with_allowlist(
         }
         if let Some(&sel) = call.call_data.first_chunk::<4>()
             && is_erc20_bool_return_selector(sel)
-        {
-            verify_multicall3_erc20_return_data_with_allowlist(
+            && let Err(err) = verify_multicall3_erc20_return_data_with_allowlist(
                 chain,
                 call.target,
                 call_index,
                 sel,
-                res.returnData.as_ref(),
+                return_data,
                 void_return_erc20s,
+            )
+        {
+            validate_multicall3_result_elements(
+                elements_base,
+                call_index.saturating_add(1)..count,
             )?;
+            return Err(err);
         }
     }
     Ok(optional_failed)
@@ -734,6 +835,540 @@ mod zero_alloc_parity_tests {
             )
             .is_err(),
             "non-USDT empty return must be rejected"
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum BatchVerifyClass {
+        Ok(Vec<usize>),
+        AbiDecodeErr,
+        CountMismatchErr,
+        MandatoryFailedErr,
+        Erc20False {
+            target: Address,
+            call_index: usize,
+            selector: [u8; 4],
+        },
+        OtherErr,
+    }
+
+    fn classify_verify_result(
+        res: &Result<Vec<usize>, crate::error::LoweringError>,
+    ) -> BatchVerifyClass {
+        match res {
+            Ok(v) => BatchVerifyClass::Ok(v.clone()),
+            Err(crate::error::LoweringError::InvalidCallSpec(msg)) => {
+                if msg.starts_with("invalid Multicall3 Result[] return data:") {
+                    BatchVerifyClass::AbiDecodeErr
+                } else if msg.starts_with("Multicall3 Result[] count ") {
+                    BatchVerifyClass::CountMismatchErr
+                } else if msg.starts_with("mandatory Multicall3 call #") {
+                    BatchVerifyClass::MandatoryFailedErr
+                } else {
+                    BatchVerifyClass::OtherErr
+                }
+            }
+            Err(crate::error::LoweringError::Erc20FalseReturn {
+                target,
+                call_index,
+                selector,
+            }) => BatchVerifyClass::Erc20False {
+                target: *target,
+                call_index: *call_index,
+                selector: *selector,
+            },
+            Err(_) => BatchVerifyClass::OtherErr,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum OracleDecodeMode {
+        Raw,
+        Validated,
+    }
+
+    #[derive(Clone, Copy)]
+    enum CallMode {
+        Mandatory,
+        Optional,
+    }
+
+    #[derive(Clone, Copy)]
+    enum BoolWord {
+        False,
+        True,
+    }
+
+    fn oracle_verify_returns(
+        chain: hpm_domain::Chain,
+        calls: &[Multicall3Call],
+        batch_return_data: &[u8],
+        void_return_erc20s: &std::collections::BTreeSet<(hpm_domain::Chain, Address)>,
+        mode: OracleDecodeMode,
+    ) -> Result<Vec<usize>, crate::error::LoweringError> {
+        let decoded = match mode {
+            OracleDecodeMode::Validated => {
+                aggregate3Call::abi_decode_returns_validate(batch_return_data)
+            }
+            OracleDecodeMode::Raw => aggregate3Call::abi_decode_returns(batch_return_data),
+        }
+        .map_err(|err| {
+            crate::error::LoweringError::InvalidCallSpec(format!(
+                "invalid Multicall3 Result[] return data: {err}"
+            ))
+        })?;
+        if decoded.len() != calls.len() {
+            return Err(crate::error::LoweringError::InvalidCallSpec(format!(
+                "Multicall3 Result[] count {} != call count {}",
+                decoded.len(),
+                calls.len()
+            )));
+        }
+        let mut optional_failed = Vec::new();
+        for ((call_index, call), res) in calls.iter().enumerate().zip(decoded.iter()) {
+            if !res.success {
+                if call.allow_failure {
+                    optional_failed.push(call_index);
+                    continue;
+                }
+                return Err(crate::error::LoweringError::InvalidCallSpec(format!(
+                    "mandatory Multicall3 call #{call_index} to {} returned success=false",
+                    call.target
+                )));
+            }
+            if let Some(&sel) = call.call_data.first_chunk::<4>()
+                && super::is_erc20_bool_return_selector(sel)
+            {
+                super::verify_multicall3_erc20_return_data_with_allowlist(
+                    chain,
+                    call.target,
+                    call_index,
+                    sel,
+                    res.returnData.as_ref(),
+                    void_return_erc20s,
+                )?;
+            }
+        }
+        Ok(optional_failed)
+    }
+
+    fn assert_oracle_parity(
+        chain: hpm_domain::Chain,
+        calls: &[Multicall3Call],
+        data: &[u8],
+        allowlist: &std::collections::BTreeSet<(hpm_domain::Chain, Address)>,
+        label: &str,
+    ) {
+        let fast =
+            super::verify_multicall3_batch_results_with_allowlist(chain, calls, data, allowlist);
+        let oracle_raw =
+            oracle_verify_returns(chain, calls, data, allowlist, OracleDecodeMode::Raw);
+        let oracle_validated =
+            oracle_verify_returns(chain, calls, data, allowlist, OracleDecodeMode::Validated);
+        assert_eq!(
+            classify_verify_result(&fast),
+            classify_verify_result(&oracle_validated),
+            "validated oracle parity mismatch on {label}"
+        );
+        assert_eq!(
+            classify_verify_result(&fast),
+            classify_verify_result(&oracle_raw),
+            "raw abi_decode_returns oracle parity mismatch on {label}"
+        );
+    }
+
+    fn abi_bool_word(val: BoolWord) -> alloy_primitives::Bytes {
+        let mut w = [0u8; 32];
+        w[31] = match val {
+            BoolWord::False => 0,
+            BoolWord::True => 1,
+        };
+        alloy_primitives::Bytes::from(w)
+    }
+
+    fn make_call(idx: u16, mode: CallMode, sel: [u8; 4]) -> Multicall3Call {
+        let mut raw = [0u8; 20];
+        let be = idx.to_be_bytes();
+        raw[0] = 0x33;
+        raw[18] = be[0];
+        raw[19] = be[1];
+        Multicall3Call {
+            target: Address::from(raw),
+            allow_failure: matches!(mode, CallMode::Optional),
+            value: U256::ZERO,
+            call_data: Bytes::copy_from_slice(&sel),
+        }
+    }
+
+    #[test]
+    fn differential_multicall3_empty_normal_250_call_non_standard_offset_and_trailing() {
+        let chain = hpm_domain::Chain::EthereumMainnet;
+        let mut allowlist = std::collections::BTreeSet::new();
+        allowlist.insert((chain, MAINNET_USDT_ADDRESS));
+
+        // 1. Empty batch (0 calls) + trailing bytes.
+        let empty_ret = aggregate3Call::abi_encode_returns(&Vec::new());
+        assert_oracle_parity(chain, &[], &empty_ret, &allowlist, "empty");
+        let mut empty_trailing = empty_ret;
+        empty_trailing.extend_from_slice(&[0xFFu8; 37]);
+        assert_oracle_parity(chain, &[], &empty_trailing, &allowlist, "empty_trailing");
+
+        // 2. Normal mixed batch: standard call, optional failure, ERC-20 true, Mainnet USDT empty return.
+        let mut usdt_call = make_call(4, CallMode::Mandatory, ERC20_TRANSFER_SELECTOR);
+        usdt_call.target = MAINNET_USDT_ADDRESS;
+        let normal_calls = vec![
+            make_call(1, CallMode::Mandatory, [0xde, 0xad, 0xbe, 0xef]),
+            make_call(2, CallMode::Optional, [0xca, 0xfe, 0xba, 0xbe]),
+            make_call(3, CallMode::Mandatory, super::ERC20_APPROVE_SELECTOR),
+            usdt_call,
+        ];
+        let normal_results = vec![
+            super::Multicall3Result {
+                success: true,
+                returnData: alloy_primitives::Bytes::from_static(&[1, 2, 3]),
+            },
+            super::Multicall3Result {
+                success: false,
+                returnData: alloy_primitives::Bytes::new(),
+            },
+            super::Multicall3Result {
+                success: true,
+                returnData: abi_bool_word(BoolWord::True),
+            },
+            super::Multicall3Result {
+                success: true,
+                returnData: alloy_primitives::Bytes::new(),
+            },
+        ];
+        let normal_ret = aggregate3Call::abi_encode_returns(&normal_results);
+        assert_oracle_parity(chain, &normal_calls, &normal_ret, &allowlist, "normal_4");
+
+        // 3. Non-standard valid outer offset (offset = 64 with 32 bytes padding before length word).
+        let mut offset64 = Vec::with_capacity(normal_ret.len().saturating_add(32));
+        offset64.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>());
+        offset64.extend_from_slice(&[0xABu8; 32]);
+        offset64.extend_from_slice(normal_ret.get(32..).unwrap_or(&[]));
+        assert_oracle_parity(
+            chain,
+            &normal_calls,
+            &offset64,
+            &allowlist,
+            "outer_offset_64",
+        );
+
+        // 4. Trailing bytes (+1, +31, +32, +64).
+        for extra in [1usize, 31, 32, 64] {
+            let mut trailing = normal_ret.clone();
+            trailing.extend(core::iter::repeat_n(0xEEu8, extra));
+            assert_oracle_parity(
+                chain,
+                &normal_calls,
+                &trailing,
+                &allowlist,
+                &format!("normal_trailing_{extra}"),
+            );
+        }
+
+        // 5. Unpadded exact-length returnData at end of buffer (matching alloy abi_decode_returns!).
+        let single_call = vec![make_call(1, CallMode::Mandatory, [0xaa, 0xbb, 0xcc, 0xdd])];
+        let mut unpadded = Vec::new();
+        unpadded.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        unpadded.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+        unpadded.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        unpadded.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+        unpadded.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>());
+        unpadded.extend_from_slice(&U256::from(3u64).to_be_bytes::<32>());
+        unpadded.extend_from_slice(&[0x11, 0x22, 0x33]);
+        assert_oracle_parity(
+            chain,
+            &single_call,
+            &unpadded,
+            &allowlist,
+            "unpadded_exact_len",
+        );
+    }
+
+    #[test]
+    fn differential_multicall3_250_call_batch() {
+        let chain = hpm_domain::Chain::EthereumMainnet;
+        let allowlist = std::collections::BTreeSet::new();
+        let mut calls_250 = Vec::with_capacity(250);
+        let mut results_250 = Vec::with_capacity(250);
+        let mut expected_opt_failed = Vec::new();
+        for idx in 0_u16..250 {
+            let opt = idx % 25 == 0;
+            let erc20 = idx % 5 == 1;
+            let sel = if erc20 {
+                super::ERC20_TRANSFER_FROM_SELECTOR
+            } else {
+                [0x12, 0x34, 0x56, 0x78]
+            };
+            calls_250.push(make_call(
+                idx.saturating_add(1),
+                if opt {
+                    CallMode::Optional
+                } else {
+                    CallMode::Mandatory
+                },
+                sel,
+            ));
+            if opt {
+                expected_opt_failed.push(usize::from(idx));
+                results_250.push(super::Multicall3Result {
+                    success: false,
+                    returnData: alloy_primitives::Bytes::new(),
+                });
+            } else if erc20 {
+                results_250.push(super::Multicall3Result {
+                    success: true,
+                    returnData: abi_bool_word(BoolWord::True),
+                });
+            } else {
+                results_250.push(super::Multicall3Result {
+                    success: true,
+                    returnData: alloy_primitives::Bytes::from(vec![0x5Au8; 64]),
+                });
+            }
+        }
+        let ret_250 = aggregate3Call::abi_encode_returns(&results_250);
+        let got_250 = super::verify_multicall3_batch_results_with_allowlist(
+            chain, &calls_250, &ret_250, &allowlist,
+        )
+        .expect("250-call batch passes");
+        assert_eq!(got_250, expected_opt_failed);
+        assert_oracle_parity(chain, &calls_250, &ret_250, &allowlist, "batch_250");
+    }
+
+    #[test]
+    fn differential_multicall3_dirty_bools_truncation_and_overflows() {
+        let chain = hpm_domain::Chain::Base;
+        let allowlist = std::collections::BTreeSet::new();
+        let single_call = vec![make_call(1, CallMode::Mandatory, [0xaa, 0xbb, 0xcc, 0xdd])];
+        let valid_single = aggregate3Call::abi_encode_returns(&vec![super::Multicall3Result {
+            success: true,
+            returnData: alloy_primitives::Bytes::from_static(&[0x01, 0x02, 0x03, 0x04]),
+        }]);
+
+        // Dirty bool words (0x02 in byte 31, non-zero byte 0, non-zero byte 15) MUST fail closed
+        // matching abi_decode_returns_validate!
+        for (label, byte_pos, val) in [
+            ("dirty_bool_0x02", 127usize, 0x02u8),
+            ("dirty_bool_high_byte", 96usize, 0x01u8),
+            ("dirty_bool_mid_byte", 110usize, 0xFFu8),
+        ] {
+            let mut dirty = valid_single.clone();
+            if let Some(b) = dirty.get_mut(byte_pos) {
+                *b = val;
+            }
+            let fast = super::verify_multicall3_batch_results_with_allowlist(
+                chain,
+                &single_call,
+                &dirty,
+                &allowlist,
+            );
+            let oracle_val = oracle_verify_returns(
+                chain,
+                &single_call,
+                &dirty,
+                &allowlist,
+                OracleDecodeMode::Validated,
+            );
+            assert_eq!(
+                classify_verify_result(&fast),
+                BatchVerifyClass::AbiDecodeErr,
+                "{label} must fail closed as ABI decode error"
+            );
+            assert_eq!(
+                classify_verify_result(&fast),
+                classify_verify_result(&oracle_val),
+                "{label} must match abi_decode_returns_validate"
+            );
+        }
+
+        // Truncations at every key offset & overflowing offsets/lengths.
+        for cut in [
+            0usize, 1, 31, 32, 63, 64, 95, 96, 127, 128, 159, 160, 191, 192, 195,
+        ] {
+            if let Some(prefix) = valid_single.get(..cut) {
+                assert_oracle_parity(
+                    chain,
+                    &single_call,
+                    prefix,
+                    &allowlist,
+                    &format!("trunc_{cut}"),
+                );
+            }
+        }
+        for (label, words) in [
+            ("outer_oob", vec![U256::from(9999u64)]),
+            ("outer_high_bit", vec![U256::MAX]),
+            (
+                "count_u64_max",
+                vec![U256::from(32u64), U256::from(u64::MAX)],
+            ),
+            (
+                "count_mul_overflow",
+                vec![
+                    U256::from(32u64),
+                    U256::from((usize::MAX / 32).saturating_add(1)),
+                ],
+            ),
+            (
+                "elem_offset_oob",
+                vec![U256::from(32u64), U256::from(1u64), U256::from(9999u64)],
+            ),
+            (
+                "elem_offset_high_bit",
+                vec![U256::from(32u64), U256::from(1u64), U256::MAX],
+            ),
+            (
+                "data_len_u64_max",
+                vec![
+                    U256::from(32u64),
+                    U256::from(1u64),
+                    U256::from(32u64),
+                    U256::from(1u64),
+                    U256::from(64u64),
+                    U256::from(u64::MAX),
+                ],
+            ),
+        ] {
+            let mut buf = Vec::with_capacity(words.len().saturating_mul(32));
+            for w in words {
+                buf.extend_from_slice(&w.to_be_bytes::<32>());
+            }
+            assert_oracle_parity(chain, &single_call, &buf, &allowlist, label);
+        }
+    }
+
+    #[test]
+    fn differential_multicall3_corrupt_abi_beats_earlier_semantic_errors() {
+        let chain = hpm_domain::Chain::Base;
+        let allowlist = std::collections::BTreeSet::new();
+        let single_call = vec![make_call(1, CallMode::Mandatory, [0xaa, 0xbb, 0xcc, 0xdd])];
+        let two_calls = vec![
+            make_call(1, CallMode::Mandatory, ERC20_TRANSFER_SELECTOR),
+            make_call(2, CallMode::Mandatory, [0xaa, 0xbb, 0xcc, 0xdd]),
+        ];
+        let tail_ok = super::Multicall3Result {
+            success: true,
+            returnData: alloy_primitives::Bytes::from_static(&[0x11, 0x22, 0x33, 0x44]),
+        };
+
+        // Case 1: call #0 returns ERC-20 false, call #1 has truncated returnData -> ABI error MUST win!
+        let erc20_false_valid = aggregate3Call::abi_encode_returns(&vec![
+            super::Multicall3Result {
+                success: true,
+                returnData: abi_bool_word(BoolWord::False),
+            },
+            tail_ok.clone(),
+        ]);
+        let truncated_tail = erc20_false_valid
+            .get(..erc20_false_valid.len().saturating_sub(30))
+            .expect("truncated tail");
+        assert_oracle_parity(
+            chain,
+            &two_calls,
+            truncated_tail,
+            &allowlist,
+            "erc20_false_followed_by_truncated_elem1",
+        );
+        assert_eq!(
+            classify_verify_result(&super::verify_multicall3_batch_results_with_allowlist(
+                chain,
+                &two_calls,
+                truncated_tail,
+                &allowlist,
+            )),
+            BatchVerifyClass::AbiDecodeErr
+        );
+
+        // Case 2 & 3: mandatory fail & count mismatch followed by truncated call #1 -> ABI error wins!
+        let mandatory_fail_valid = aggregate3Call::abi_encode_returns(&vec![
+            super::Multicall3Result {
+                success: false,
+                returnData: alloy_primitives::Bytes::new(),
+            },
+            tail_ok,
+        ]);
+        let truncated_tail2 = mandatory_fail_valid
+            .get(..mandatory_fail_valid.len().saturating_sub(30))
+            .expect("truncated tail2");
+        assert_oracle_parity(
+            chain,
+            &two_calls,
+            truncated_tail2,
+            &allowlist,
+            "mandatory_fail_followed_by_truncated_elem1",
+        );
+        assert_oracle_parity(
+            chain,
+            &single_call,
+            truncated_tail2,
+            &allowlist,
+            "count_mismatch_with_corrupt_elem1",
+        );
+
+        // Case 4 & 5: clean ABI count mismatch and clean ABI ERC-20 false.
+        assert_oracle_parity(
+            chain,
+            &single_call,
+            &mandatory_fail_valid,
+            &allowlist,
+            "count_mismatch_clean_abi",
+        );
+        assert_oracle_parity(
+            chain,
+            &two_calls,
+            &erc20_false_valid,
+            &allowlist,
+            "erc20_false_clean_abi",
+        );
+    }
+
+    #[test]
+    fn differential_multicall3_dirty_bool_beats_earlier_erc20_false() {
+        let chain = hpm_domain::Chain::Base;
+        let allowlist = std::collections::BTreeSet::new();
+        let two_calls = vec![
+            make_call(1, CallMode::Mandatory, ERC20_TRANSFER_SELECTOR),
+            make_call(2, CallMode::Mandatory, [0xaa, 0xbb, 0xcc, 0xdd]),
+        ];
+        let mut erc20_false_then_dirty_bool = aggregate3Call::abi_encode_returns(&vec![
+            super::Multicall3Result {
+                success: true,
+                returnData: abi_bool_word(BoolWord::False),
+            },
+            super::Multicall3Result {
+                success: true,
+                returnData: alloy_primitives::Bytes::from_static(&[0x11, 0x22, 0x33, 0x44]),
+            },
+        ]);
+        let elem1_off = super::read_abi_usize(&erc20_false_then_dirty_bool, 96).expect("elem1 off");
+        let elem1_bool_last = 64usize.saturating_add(elem1_off).saturating_add(31);
+        if let Some(b) = erc20_false_then_dirty_bool.get_mut(elem1_bool_last) {
+            *b = 0x02;
+        }
+        let fast_dirty = super::verify_multicall3_batch_results_with_allowlist(
+            chain,
+            &two_calls,
+            &erc20_false_then_dirty_bool,
+            &allowlist,
+        );
+        let oracle_dirty = oracle_verify_returns(
+            chain,
+            &two_calls,
+            &erc20_false_then_dirty_bool,
+            &allowlist,
+            OracleDecodeMode::Validated,
+        );
+        assert_eq!(
+            classify_verify_result(&fast_dirty),
+            BatchVerifyClass::AbiDecodeErr
+        );
+        assert_eq!(
+            classify_verify_result(&fast_dirty),
+            classify_verify_result(&oracle_dirty)
         );
     }
 }
