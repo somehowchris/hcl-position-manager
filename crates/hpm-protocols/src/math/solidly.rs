@@ -173,7 +173,7 @@ fn mul_ppm_down_fast(amount: U256, fee_ppm: u32) -> Result<U256, ProtocolError> 
 fn mul_wad_div_down_fast(diff: U256, deriv: U256) -> Result<U256, ProtocolError> {
     let [a0, a1, a2, a3] = *diff.as_limbs();
     let [d0, d1, d2, d3] = *deriv.as_limbs();
-    if (a2 | a3 | d2 | d3) == 0 {
+    if (a2 | a3 | d2 | d3) == 0 && (d0 | d1) != 0 {
         if let Some(num) = join_u128(a0, a1).checked_mul(u128::from(WAD_U64)) {
             let den = join_u128(d0, d1);
             return Ok(U256::from(num.checked_div(den).unwrap_or(0)));
@@ -189,7 +189,7 @@ fn mul_wad_div_down_fast(diff: U256, deriv: U256) -> Result<U256, ProtocolError>
 fn mul_wad_div_up_fast(diff: U256, deriv: U256) -> Result<U256, ProtocolError> {
     let [a0, a1, a2, a3] = *diff.as_limbs();
     let [d0, d1, d2, d3] = *deriv.as_limbs();
-    if (a2 | a3 | d2 | d3) == 0 {
+    if (a2 | a3 | d2 | d3) == 0 && (d0 | d1) != 0 {
         if let Some(num) = join_u128(a0, a1).checked_mul(u128::from(WAD_U64)) {
             let den = join_u128(d0, d1);
             return Ok(U256::from(num.div_ceil(den)));

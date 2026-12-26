@@ -838,8 +838,10 @@ fn dodo_solve_trade_for_output(
     let one_minus_k_u64 = WAD_U64.saturating_sub(k.as_limbs()[0]);
     let one_minus_k = U512::from(one_minus_k_u64);
     let v0_sq_opt = v0.checked_mul(v0);
-    let k_v0_sq_div_v1 = if let Some(v0_sq_256) = v0_sq_opt {
-        u256_to_u512(mul_div_up(k, v0_sq_256, v1)?)
+    let k_v0_sq_div_v1 = if let Some(v0_sq_256) = v0_sq_opt
+        && let Ok(res_256) = mul_div_up(k, v0_sq_256, v1)
+    {
+        u256_to_u512(res_256)
     } else {
         mul_div_u512(
             k_512,
@@ -984,43 +986,47 @@ impl WooFiBase {
         })
     }
 
+    fn try_sell_base_u256(self, amount: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        let priced_base = amount.checked_mul(self.price)?;
+        let notional_num = mul_div_u256_by_pow10(
+            priced_base,
+            self.quote_unit,
+            self.base_decimals,
+            self.base_unit,
+        )
+        .ok()?;
+        let notional = div_u256_by_pow10(notional_num, self.oracle_decimals, self.price_unit);
+        if let Err(err) = self.verify_notional_u256(notional) {
+            return Some(Err(err));
+        }
+        let gamma_num = mul_div_u256_by_pow10(
+            priced_base,
+            self.coeff,
+            self.oracle_decimals,
+            self.price_unit,
+        )
+        .ok()?;
+        let gamma_u256 = div_u256_by_pow10(gamma_num, self.base_decimals, self.base_unit);
+        let (price_factor, swap_factor) = match self.factors_u64(gamma_u256) {
+            Ok(factors) => factors,
+            Err(err) => return Some(Err(err)),
+        };
+        let scaled_quote = mul_div_u256_by_pow10(
+            priced_base,
+            self.quote_unit,
+            self.oracle_decimals,
+            self.price_unit,
+        )
+        .ok()?;
+        let out_num = mul_div_u256_by_pow10(scaled_quote, swap_factor, 18, WAD_U64).ok()?;
+        let out = div_u256_by_pow10(out_num, self.base_decimals, self.base_unit);
+        let post_price = mul_div_u256_by_pow10(self.price, price_factor, 18, WAD_U64).ok()?;
+        Some(Ok((out, post_price)))
+    }
+
     fn sell_base(self, amount: U256) -> Result<(U256, U256), ProtocolError> {
-        if let Some(priced_base) = amount.checked_mul(self.price) {
-            let notional = div_u256_by_pow10(
-                mul_div_u256_by_pow10(
-                    priced_base,
-                    self.quote_unit,
-                    self.base_decimals,
-                    self.base_unit,
-                )?,
-                self.oracle_decimals,
-                self.price_unit,
-            );
-            self.verify_notional_u256(notional)?;
-            let gamma_u256 = div_u256_by_pow10(
-                mul_div_u256_by_pow10(
-                    priced_base,
-                    self.coeff,
-                    self.oracle_decimals,
-                    self.price_unit,
-                )?,
-                self.base_decimals,
-                self.base_unit,
-            );
-            let (price_factor, swap_factor) = self.factors_u64(gamma_u256)?;
-            let scaled_quote = mul_div_u256_by_pow10(
-                priced_base,
-                self.quote_unit,
-                self.oracle_decimals,
-                self.price_unit,
-            )?;
-            let out = div_u256_by_pow10(
-                mul_div_u256_by_pow10(scaled_quote, swap_factor, 18, WAD_U64)?,
-                self.base_decimals,
-                self.base_unit,
-            );
-            let post_price = mul_div_u256_by_pow10(self.price, price_factor, 18, WAD_U64)?;
-            return Ok((out, post_price));
+        if let Some(res) = self.try_sell_base_u256(amount) {
+            return res;
         }
         let overflow = ProtocolError::Math(KernelMathError::Overflow);
         let price = u256_to_u512(self.price);
@@ -1046,20 +1052,28 @@ impl WooFiBase {
 
     fn sell_quote(self, amount: U256) -> Result<(U256, U256), ProtocolError> {
         self.verify_notional_u256(amount)?;
-        let gamma_u256 =
-            mul_div_u256_by_pow10(amount, self.coeff, self.quote_decimals, self.quote_unit)?;
-        let (price_factor, swap_factor) = self.factors_u64(gamma_u256)?;
-        if let Some(input_base) = amount.checked_mul(U256::from(self.base_unit)) {
-            let scaled_base = mul_div_down(input_base, U256::from(self.price_unit), self.price)?;
-            let out = div_u256_by_pow10(
-                mul_div_u256_by_pow10(scaled_base, swap_factor, 18, WAD_U64)?,
-                self.quote_decimals,
-                self.quote_unit,
-            );
-            let post_price = mul_div_u256_by_u64(self.price, WAD_U64, price_factor)?;
-            return Ok((out, post_price));
+        if let Ok(gamma_u256) =
+            mul_div_u256_by_pow10(amount, self.coeff, self.quote_decimals, self.quote_unit)
+        {
+            let (price_factor, swap_factor) = self.factors_u64(gamma_u256)?;
+            if let Some(input_base) = amount.checked_mul(U256::from(self.base_unit))
+                && let Ok(scaled_base) =
+                    mul_div_down(input_base, U256::from(self.price_unit), self.price)
+                && let Ok(out_num) = mul_div_u256_by_pow10(scaled_base, swap_factor, 18, WAD_U64)
+                && let Ok(post_price) = mul_div_u256_by_u64(self.price, WAD_U64, price_factor)
+            {
+                let out = div_u256_by_pow10(out_num, self.quote_decimals, self.quote_unit);
+                return Ok((out, post_price));
+            }
         }
         let input = u256_to_u512(amount);
+        let gamma = mul_div_u512(
+            input,
+            U512::from(self.coeff),
+            U512::from(self.quote_unit),
+            Rounding::Down,
+        )?;
+        let (price_factor, swap_factor) = self.factors(gamma)?;
         let price = u256_to_u512(self.price);
         let scaled_base = mul_div_u512(
             input
@@ -1069,13 +1083,9 @@ impl WooFiBase {
             price,
             Rounding::Down,
         )?;
-        let out = mul_div_u512(
-            scaled_base,
-            U512::from(swap_factor),
-            WAD_U512,
-            Rounding::Down,
-        )? / U512::from(self.quote_unit);
-        let post_price = mul_div_u512(price, WAD_U512, U512::from(price_factor), Rounding::Down)?;
+        let out = mul_div_u512(scaled_base, swap_factor, WAD_U512, Rounding::Down)?
+            / U512::from(self.quote_unit);
+        let post_price = mul_div_u512(price, WAD_U512, price_factor, Rounding::Down)?;
         Ok((u512_to_u256(out)?, u512_to_u256(post_price)?))
     }
 
