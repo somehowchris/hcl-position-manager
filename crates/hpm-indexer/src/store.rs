@@ -3929,6 +3929,120 @@ impl IndexerStore {
         Ok(Some(arc))
     }
 
+    fn apply_forward_delta_in_place(
+        snapshot: &mut PoolSnapshot,
+        delta: &ReversibleBlockDelta,
+        touched: &mut Vec<hpm_pool_state::PoolId>,
+    ) -> Result<(), PoolStateError> {
+        for d in &delta.uni_v2_deltas {
+            let row = usize::try_from(d.row_index)
+                .map_err(|_| PoolStateError::InvalidReference(String::from("uni_v2 row_index")))?;
+            let r0 = snapshot
+                .uni_v2
+                .reserve0
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+            let r1 = snapshot
+                .uni_v2
+                .reserve1
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+            if *r0 != d.prev_reserve0 || *r1 != d.prev_reserve1 {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "uni_v2 row {row} pre-value mismatch before forward block {}: expected ({}, {}), found ({}, {})",
+                    delta.block_number, d.prev_reserve0, d.prev_reserve1, *r0, *r1
+                )));
+            }
+            *r0 = d.next_reserve0;
+            *r1 = d.next_reserve1;
+            if let Some(&pid) = snapshot.uni_v2.pool_ids.get(row) {
+                touched.push(pid);
+            }
+        }
+
+        for d in &delta.clmm_deltas {
+            let row = usize::try_from(d.row_index)
+                .map_err(|_| PoolStateError::InvalidReference(String::from("clmm row_index")))?;
+            let clmm = match d.protocol {
+                PoolKindTag::UniV3 => &mut snapshot.uni_v3,
+                PoolKindTag::AeroCl => &mut snapshot.aero_cl,
+                PoolKindTag::UniV4 => &mut snapshot.uni_v4.clmm,
+                other => {
+                    return Err(PoolStateError::InvalidReference(format!(
+                        "non-CLMM protocol {other:?} in ClmmDelta"
+                    )));
+                }
+            };
+            let sp = clmm
+                .sqrt_price_x96
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+            let tick = clmm
+                .tick
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+            let liq = clmm
+                .liquidity
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+            if *sp != d.prev_sqrt_price_x96 || *tick != d.prev_tick || *liq != d.prev_liquidity {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "clmm {:?} row {row} pre-value mismatch before forward block {}",
+                    d.protocol, delta.block_number
+                )));
+            }
+            *sp = d.next_sqrt_price_x96;
+            *tick = d.next_tick;
+            *liq = d.next_liquidity;
+            if let Some(&pid) = clmm.pool_ids.get(row) {
+                touched.push(pid);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_aux_reserve_touched_pool_ids(
+        snapshot: &PoolSnapshot,
+        aux: &ReversibleAuxiliaryDelta,
+        touched: &mut Vec<hpm_pool_state::PoolId>,
+    ) {
+        for d in &aux.aero_v2_deltas {
+            if let Ok(row) = usize::try_from(d.row_index)
+                && let Some(&pid) = snapshot.aero_v2.pool_ids.get(row)
+            {
+                touched.push(pid);
+            }
+        }
+        for d in &aux.erc4626_deltas {
+            if let Ok(row) = usize::try_from(d.row_index)
+                && let Some(&pid) = snapshot.erc4626.pool_ids.get(row)
+            {
+                touched.push(pid);
+            }
+        }
+        for d in &aux.curve_ng_deltas {
+            if let Ok(row) = usize::try_from(d.row_index)
+                && let Some(&pid) = snapshot.curve_ng.pool_ids.get(row)
+            {
+                touched.push(pid);
+            }
+        }
+        for d in &aux.balancer_deltas {
+            if let Ok(row) = usize::try_from(d.row_index)
+                && let Some(&pid) = snapshot.balancer.pool_ids.get(row)
+            {
+                touched.push(pid);
+            }
+        }
+        for d in &aux.pendle_deltas {
+            if let Ok(row) = usize::try_from(d.row_index)
+                && let Some(&pid) = snapshot.pendle.pool_ids.get(row)
+            {
+                touched.push(pid);
+            }
+        }
+    }
+
     fn replay_ahead_of_snapshot_journal(
         &self,
         chain: Chain,
@@ -3939,7 +4053,8 @@ impl IndexerStore {
             return Ok(working);
         }
         // `plan_rollback_to_block_with_aux` validates ancestor hash, contiguous parent hashes,
-        // AND fails closed if ANY replayed block is missing its atomic `AUX_DELTAS_TABLE` row!
+        // every journal header/delta tuple in one MVCC read txn, AND fails closed if ANY replayed
+        // block is missing its atomic `AUX_DELTAS_TABLE` row!
         let mut forward_items = self.journal.plan_rollback_to_block_with_aux(
             chain,
             working.header.block_number,
@@ -3948,6 +4063,20 @@ impl IndexerStore {
         )?;
         forward_items.reverse();
 
+        let Some(final_block) = forward_items.last().map(|item| item.delta.block_number) else {
+            return Ok(working);
+        };
+        let final_hdr = self
+            .journal
+            .block_header(chain, final_block)?
+            .ok_or_else(|| {
+                IndexerError::PoolState(PoolStateError::JournalIntegrity(format!(
+                    "missing journal header for block {final_block} during snapshot reconciliation"
+                )))
+            })?;
+
+        let mut touched: Vec<hpm_pool_state::PoolId> = Vec::new();
+        let mut last_block_fully_validated = false;
         for item in forward_items {
             let delta = item.delta;
             let raw_aux = item.aux_bytes.ok_or_else(|| {
@@ -3966,25 +4095,40 @@ impl IndexerStore {
                 )));
             }
 
-            let hdr = self
-                .journal
-                .block_header(chain, delta.block_number)?
-                .ok_or_else(|| {
-                    IndexerError::PoolState(PoolStateError::JournalIntegrity(format!(
-                        "missing journal header for block {} during snapshot reconciliation",
-                        delta.block_number
-                    )))
-                })?;
-            apply_forward_delta(&mut working, &delta)?;
-            crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
-            working.header.block_number = hdr.block_number;
-            working.header.block_hash = hdr.block_hash;
-            working.header.parent_hash = hdr.parent_hash;
-            working.header.state_root = hdr.state_root;
-            working.header.timestamp = hdr.timestamp;
-            working.validate_invariants()?;
+            let is_pure_reserve = aux.structural_swap.is_none()
+                && aux.clmm_tick_net_deltas.is_empty()
+                && aux.extended_pool_deltas.is_empty()
+                && !aux.balancer_deltas.iter().any(|d| d.parameters.is_some());
+
+            if is_pure_reserve {
+                touched.clear();
+                Self::apply_forward_delta_in_place(&mut working, &delta, &mut touched)?;
+                crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
+                Self::collect_aux_reserve_touched_pool_ids(&working, &aux, &mut touched);
+                working.header.block_number = delta.block_number;
+                working.header.block_hash = delta.block_hash;
+                working.header.parent_hash = delta.parent_hash;
+                working.validate_incremental_reserve_mutation(&touched)?;
+                last_block_fully_validated = false;
+            } else {
+                apply_forward_delta(&mut working, &delta)?;
+                crate::delta_sync::apply_forward_auxiliary_delta(&mut working, &aux)?;
+                working.header.block_number = delta.block_number;
+                working.header.block_hash = delta.block_hash;
+                working.header.parent_hash = delta.parent_hash;
+                working.validate_invariants()?;
+                last_block_fully_validated = true;
+            }
         }
 
+        working.header.block_number = final_hdr.block_number;
+        working.header.block_hash = final_hdr.block_hash;
+        working.header.parent_hash = final_hdr.parent_hash;
+        working.header.state_root = final_hdr.state_root;
+        working.header.timestamp = final_hdr.timestamp;
+        if !last_block_fully_validated {
+            working.validate_invariants()?;
+        }
         Ok(working)
     }
 
