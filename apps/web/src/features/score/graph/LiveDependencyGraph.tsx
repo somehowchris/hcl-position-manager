@@ -1,10 +1,12 @@
 "use client";
 
 import {
+  computeListItemBounds,
   computeListVirtualWindow,
   GraphNodeButton,
   LIST_ROW_ESTIMATE_PX,
   LIST_VIEWPORT_FALLBACK_PX,
+  type VirtualRowHeightMetrics,
 } from "./LiveGraphLeaves";
 
 /**
@@ -291,9 +293,29 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastListWidthRef = useRef<number>(0);
   const pendingKeyboardFocusRef = useRef<number | null>(null);
+  const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null);
   const [listScrollTop, setListScrollTop] = useState(0);
   const [listViewportHeight, setListViewportHeight] = useState(LIST_VIEWPORT_FALLBACK_PX);
+  const [rowMetrics, setRowMetrics] = useState<VirtualRowHeightMetrics>(() => ({
+    heights: new Map<number, number>(),
+    fallbackPx: LIST_ROW_ESTIMATE_PX,
+  }));
+
+  const rowMetricsRef = useRef(rowMetrics);
+  rowMetricsRef.current = rowMetrics;
+
+  // Reset per-row measured heights when graph identity changes
+  useEffect(() => {
+    setRowMetrics((prev) =>
+      prev.heights.size === 0 && prev.fallbackPx === LIST_ROW_ESTIMATE_PX
+        ? prev
+        : { heights: new Map<number, number>(), fallbackPx: LIST_ROW_ESTIMATE_PX },
+    );
+    pendingKeyboardFocusRef.current = null;
+    setPendingFocusIndex(null);
+  }, [graph]);
 
   const nodeIndexById = useMemo(() => {
     const map = new Map<string, number>();
@@ -329,41 +351,172 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   const listWindow = useMemo(
     () =>
       layout
-        ? computeListVirtualWindow(layout.nodes, listScrollTop, listViewportHeight, focusedIndex)
+        ? computeListVirtualWindow(
+            layout.nodes,
+            listScrollTop,
+            listViewportHeight,
+            focusedIndex,
+            rowMetrics,
+            pendingFocusIndex,
+          )
         : null,
-    [layout, listScrollTop, listViewportHeight, focusedIndex],
+    [layout, listScrollTop, listViewportHeight, focusedIndex, rowMetrics, pendingFocusIndex],
   );
 
   const handleListScroll = useCallback((ev: React.UIEvent<HTMLDivElement>) => {
     setListScrollTop(ev.currentTarget.scrollTop);
   }, []);
 
+  // Track list container height & reset measured wrapped heights on container width changes
+  useEffect(() => {
+    if (viewMode !== "list" || !listWindow?.virtualized) return undefined;
+    const el = listScrollRef.current;
+    if (!el) return undefined;
+    const syncDimensions = () => {
+      if (el.clientHeight > 0 && el.clientHeight !== listViewportHeight) {
+        setListViewportHeight(el.clientHeight);
+      }
+      if (el.clientWidth > 0) {
+        if (lastListWidthRef.current > 0 && Math.abs(el.clientWidth - lastListWidthRef.current) >= 4) {
+          setRowMetrics({ heights: new Map<number, number>(), fallbackPx: LIST_ROW_ESTIMATE_PX });
+        }
+        lastListWidthRef.current = el.clientWidth;
+      }
+    };
+    syncDimensions();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(syncDimensions);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [listViewportHeight, listWindow?.virtualized, viewMode]);
+
+  // Measure actual rendered row heights so wrapped/variable rows stay aligned without overshooting
   useEffect(() => {
     if (viewMode !== "list" || !listWindow?.virtualized) return;
     const el = listScrollRef.current;
     if (!el) return;
-    if (el.clientHeight > 0 && el.clientHeight !== listViewportHeight) {
-      setListViewportHeight(el.clientHeight);
+    const rowNodes = el.querySelectorAll<HTMLLIElement>("li.score-graph-list-item[data-list-index]");
+    if (rowNodes.length === 0) return;
+
+    const prev = rowMetricsRef.current;
+    let changed = false;
+    const measuredVisible: Array<{ readonly index: number; readonly height: number }> = [];
+    for (const li of rowNodes) {
+      const idx = Number(li.dataset.listIndex);
+      if (!Number.isInteger(idx) || idx < 0) continue;
+      const h = Math.round(li.getBoundingClientRect().height);
+      if (h < 24) continue;
+      measuredVisible.push({ index: idx, height: h });
+      const known = prev.heights.get(idx);
+      const baseline = known ?? prev.fallbackPx;
+      if (Math.abs(h - baseline) >= 2) {
+        changed = true;
+      }
     }
-    const targetTop = focusedIndex * LIST_ROW_ESTIMATE_PX;
-    const targetBottom = targetTop + LIST_ROW_ESTIMATE_PX;
+    if (!changed || measuredVisible.length === 0) return;
+
+    const nextHeights = new Map(prev.heights);
+    for (const item of measuredVisible) {
+      nextHeights.set(item.index, item.height);
+    }
+    // Only adapt fallbackPx for unmeasured rows on initial/top measurement (topPad === 0)
+    // so mid-list scrolling never shifts topPad underneath the user's scroll position.
+    let nextFallback = prev.fallbackPx;
+    if (prev.heights.size === 0 || listWindow.topPad === 0) {
+      let sum = 0;
+      for (const h of nextHeights.values()) sum += h;
+      nextFallback = Math.max(24, Math.round(sum / nextHeights.size));
+    }
+    setRowMetrics({ heights: nextHeights, fallbackPx: nextFallback });
+  }, [listWindow, viewMode]);
+
+  // Keep focused row scrolled into view when focusedIndex changes (without snapping during manual scroll)
+  useEffect(() => {
+    if (viewMode !== "list" || !listWindow?.virtualized) return;
+    const el = listScrollRef.current;
+    const curLayout = layoutRef.current;
+    if (!el || !curLayout || curLayout.nodes.length === 0) return;
+    const btn = nodeRefs.current[focusedIndex];
+    const elRect = el.getBoundingClientRect();
+    if (btn && elRect.height > 0) {
+      const btnRect = btn.getBoundingClientRect();
+      if (btnRect.height > 0) {
+        const relTop = btnRect.top - elRect.top + el.scrollTop;
+        const relBottom = btnRect.bottom - elRect.top + el.scrollTop;
+        const viewH = el.clientHeight || listViewportHeight;
+        if (relTop < el.scrollTop) {
+          const nextTop = Math.max(0, Math.floor(relTop));
+          el.scrollTop = nextTop;
+          setListScrollTop(nextTop);
+        } else if (relBottom > el.scrollTop + viewH) {
+          const nextTop = Math.max(0, Math.ceil(relBottom - viewH));
+          el.scrollTop = nextTop;
+          setListScrollTop(nextTop);
+        }
+        return;
+      }
+    }
+    const bounds = computeListItemBounds(curLayout.nodes.length, focusedIndex, rowMetricsRef.current);
     const viewH = el.clientHeight || listViewportHeight;
-    if (targetTop < el.scrollTop) {
-      el.scrollTop = targetTop;
-      setListScrollTop(targetTop);
-    } else if (targetBottom > el.scrollTop + viewH) {
-      const nextTop = Math.max(0, targetBottom - viewH);
+    if (bounds.top < el.scrollTop) {
+      const nextTop = Math.max(0, Math.floor(bounds.top));
+      el.scrollTop = nextTop;
+      setListScrollTop(nextTop);
+    } else if (bounds.top + bounds.height > el.scrollTop + viewH) {
+      const nextTop = Math.max(0, Math.ceil(bounds.top + bounds.height - viewH));
       el.scrollTop = nextTop;
       setListScrollTop(nextTop);
     }
-    if (pendingKeyboardFocusRef.current === focusedIndex) {
-      const btn = nodeRefs.current[focusedIndex];
-      if (btn) {
+  }, [focusedIndex, listViewportHeight, listWindow?.virtualized, viewMode]);
+
+  // Complete deferred keyboard focus as soon as the virtualized target row mounts
+  useEffect(() => {
+    const targetIdx = pendingFocusIndex ?? pendingKeyboardFocusRef.current;
+    if (targetIdx === null) return;
+    if (viewMode !== "list") {
+      const graphBtn = nodeRefs.current[targetIdx];
+      if (graphBtn) {
         pendingKeyboardFocusRef.current = null;
+        setPendingFocusIndex(null);
+        graphBtn.focus();
+      }
+      return;
+    }
+    const btn = nodeRefs.current[targetIdx];
+    if (!btn) return;
+    const el = listScrollRef.current;
+    if (el) {
+      const elRect = el.getBoundingClientRect();
+      const btnRect = btn.getBoundingClientRect();
+      const viewH = el.clientHeight || listViewportHeight;
+      if (elRect.height > 0 && btnRect.height > 0) {
+        const relTop = btnRect.top - elRect.top + el.scrollTop;
+        const relBottom = btnRect.bottom - elRect.top + el.scrollTop;
+        if (relTop < el.scrollTop) {
+          el.scrollTop = Math.max(0, Math.floor(relTop));
+        } else if (relBottom > el.scrollTop + viewH) {
+          el.scrollTop = Math.max(0, Math.ceil(relBottom - viewH));
+        }
+        btn.focus({ preventScroll: true });
+      } else {
+        const curLayout = layoutRef.current;
+        if (curLayout) {
+          const bounds = computeListItemBounds(curLayout.nodes.length, targetIdx, rowMetricsRef.current);
+          if (bounds.top < el.scrollTop) {
+            el.scrollTop = Math.max(0, Math.floor(bounds.top));
+          } else if (bounds.top + bounds.height > el.scrollTop + viewH) {
+            el.scrollTop = Math.max(0, Math.ceil(bounds.top + bounds.height - viewH));
+          }
+        }
         btn.focus();
       }
+      setListScrollTop(el.scrollTop);
+    } else {
+      btn.focus();
     }
-  }, [focusedIndex, listViewportHeight, listWindow?.virtualized, viewMode]);
+    pendingKeyboardFocusRef.current = null;
+    setPendingFocusIndex(null);
+  }, [focusedIndex, listViewportHeight, listWindow, pendingFocusIndex, viewMode]);
 
   useEffect(() => {
     if (!layout || !effectiveSelectedId) return;
@@ -442,9 +595,11 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
       const targetBtn = nodeRefs.current[nextIdx];
       if (targetBtn) {
         pendingKeyboardFocusRef.current = null;
+        setPendingFocusIndex(null);
         targetBtn.focus();
       } else {
         pendingKeyboardFocusRef.current = nextIdx;
+        setPendingFocusIndex(nextIdx);
       }
     },
     [],
@@ -635,12 +790,15 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
           <ul
             aria-label={t("score.graph.listAria")}
             className="score-graph-list divide-y divide-rule"
-            style={
-              listWindow?.virtualized
-                ? { paddingTop: `${listWindow.topPad}px`, paddingBottom: `${listWindow.bottomPad}px` }
-                : undefined
-            }
           >
+            {listWindow?.virtualized && listWindow.topPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="top"
+                style={{ height: `${listWindow.topPad}px`, borderTopWidth: 0 }}
+              />
+            )}
             {(listWindow?.items ?? []).map(({ pn, index }) => {
               const { node } = pn;
               const relation = relations?.nodeRelations.get(node.id) ?? "remote";
@@ -651,6 +809,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
               return (
                 <li
                   key={node.id}
+                  data-list-index={index}
                   className="score-graph-list-item"
                   aria-setsize={listWindow?.virtualized ? layout.nodes.length : undefined}
                   aria-posinset={listWindow?.virtualized ? index + 1 : undefined}
@@ -658,7 +817,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
                   <button
                     type="button"
                     ref={(el) => {
-                      nodeRefs.current[index] = el;
+                      handleRegisterNodeRef(index, el);
                     }}
                     data-testid={`score-graph-node-${node.id}`}
                     data-node-id={node.id}
@@ -718,6 +877,14 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
                 </li>
               );
             })}
+            {listWindow?.virtualized && listWindow.bottomPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="bottom"
+                style={{ height: `${listWindow.bottomPad}px`, borderTopWidth: 0 }}
+              />
+            )}
           </ul>
         </div>
       ) : (
