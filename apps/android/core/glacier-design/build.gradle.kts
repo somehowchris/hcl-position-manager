@@ -29,6 +29,12 @@ android {
     buildFeatures {
         compose = true
     }
+
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
@@ -36,4 +42,6 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     api(libs.bundles.compose.core)
     debugImplementation(libs.androidx.compose.ui.tooling)
+
+    testImplementation(libs.junit)
 }

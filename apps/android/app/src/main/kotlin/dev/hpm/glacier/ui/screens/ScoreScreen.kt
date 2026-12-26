@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,15 +16,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -127,8 +132,9 @@ fun highlightHclLine(
  * Strategy Score read-only mobile HCL viewer (`SPEC-16 §4.4`, `SPEC-17 §1.3`).
  *
  * Read-only by default on phones to prevent fat-finger strategy typos, with `< 5 ms`
- * offline `hpm-hcl` diagnostics, monochrome-by-weight syntax spans, unified diff view,
- * deep-linked `focusLine` highlight from `HazardSlab`, and `HPM-LINK/1` handoff to Desktop.
+ * offline `hpm-hcl` diagnostics, virtualized `LazyColumn` line rendering with per-line
+ * `remember`-cached monochrome-by-weight syntax spans, unified diff view, deep-linked
+ * `focusLine` highlight from `HazardSlab`, and `HPM-LINK/1` handoff to Desktop.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -141,6 +147,7 @@ fun ScoreScreen(
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
+    val listState = rememberLazyListState()
     var liveDiagnostics by remember(slice.diagnostics) { mutableStateOf(slice.diagnostics) }
     var compileNotice by remember { mutableStateOf<String?>(null) }
     var compileNoticeSeverity by remember { mutableStateOf<DiagnosticSeverity?>(null) }
@@ -164,168 +171,201 @@ fun ScoreScreen(
     }
     val latencyMsText = "${slice.analyzeLatencyUs / 1000}.${(slice.analyzeLatencyUs % 1000) / 100} ms"
 
-    Column(
+    LaunchedEffect(slice.focusLine) {
+        val target = slice.focusLine
+        if (target != null && target in 1..lines.size) {
+            // 3 header items precede line 1 (header, actions, editor_top_cap)
+            listState.animateScrollToItem((target + 2).coerceAtLeast(0))
+        }
+    }
+
+    LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(spacing.md),
-        verticalArrangement = Arrangement.spacedBy(spacing.lg),
+            .glacierTestTag("hpm.score.editor", "Read-only HCL source viewer for ${slice.fileRelPath}"),
+        contentPadding = PaddingValues(spacing.md),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Strategy Score", style = type.pageTitle, color = colors.ink)
-                Text("${slice.fileRelPath} \u00b7 intel $latencyMsText", style = type.hash, color = colors.ink3)
+        item(key = "score_header", contentType = "header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = spacing.lg),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Strategy Score", style = type.pageTitle, color = colors.ink)
+                    Text("${slice.fileRelPath} \u00b7 intel $latencyMsText", style = type.hash, color = colors.ink3)
+                }
+                StatusPill(
+                    glyph = GlacierStatusGlyph.SIMULATED,
+                    label = if (slice.isReadOnlyMobile) "Read-only" else "Editable",
+                    tone = GlacierPillTone.NEUTRAL,
+                )
             }
-            StatusPill(
-                glyph = GlacierStatusGlyph.SIMULATED,
-                label = if (slice.isReadOnlyMobile) "Read-only" else "Editable",
-                tone = GlacierPillTone.NEUTRAL,
-            )
         }
 
         // Action bar (>= 48dp touch targets)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = {
-                    val checked = onCompile()
-                    liveDiagnostics = checked
-                    val errorCount = checked.count { it.severity == DiagnosticSeverity.ERROR }
-                    val warnCount = checked.count { it.severity == DiagnosticSeverity.WARNING }
-                    when {
-                        errorCount > 0 -> {
-                            compileNoticeSeverity = DiagnosticSeverity.ERROR
-                            compileNotice = "Offline hpm-hcl check failed ($errorCount errors, $warnCount warnings, $latencyMsText)."
-                        }
-                        warnCount > 0 -> {
-                            compileNoticeSeverity = DiagnosticSeverity.WARNING
-                            compileNotice = "Offline hpm-hcl check passed with $warnCount warnings ($latencyMsText)."
-                        }
-                        else -> {
-                            compileNoticeSeverity = DiagnosticSeverity.INFO
-                            compileNotice = "Offline hpm-hcl check passed (0 errors, $latencyMsText)."
-                        }
-                    }
-                },
-                border = BorderStroke(1.dp, colors.lineControl),
+        item(key = "score_actions", contentType = "actions") {
+            Column(
                 modifier = Modifier
-                    .glacierMinTouchTarget()
-                    .glacierTestTag("hpm.score.compile-btn", "Run offline HCL compile check"),
+                    .fillMaxWidth()
+                    .padding(bottom = spacing.lg),
+                verticalArrangement = Arrangement.spacedBy(spacing.sm),
             ) {
-                Text("Check HCL", style = type.label, color = colors.ink)
-            }
-            Button(
-                onClick = onSimulate,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.action,
-                    contentColor = colors.onAction,
-                ),
-                modifier = Modifier
-                    .glacierMinTouchTarget()
-                    .glacierTestTag("hpm.score.simulate-btn", "Simulate strategy locally"),
-            ) {
-                Text("Simulate locally", style = type.label)
-            }
-            OutlinedButton(
-                onClick = onOpenHpmLink,
-                border = BorderStroke(1.dp, colors.lineHair),
-                modifier = Modifier
-                    .glacierMinTouchTarget()
-                    .glacierTestTag("hpm.score.handoff-desktop-btn", "Hand off to desktop IDE"),
-            ) {
-                Text("Edit on Desktop", style = type.label, color = colors.ink2)
-            }
-        }
-
-        compileNotice?.let {
-            val noticeColor = when (compileNoticeSeverity) {
-                DiagnosticSeverity.ERROR -> colors.emberInk
-                DiagnosticSeverity.WARNING -> colors.saffronInk
-                else -> colors.lagoonInk
-            }
-            Text(text = it, style = type.label, color = noticeColor)
-        }
-
-        // Opaque Layer-B code viewer (ZERO translucency behind code per SPEC-16 §4.4!)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .glacierTestTag("hpm.score.editor", "Read-only HCL source viewer for ${slice.fileRelPath}")
-                .background(colors.surface, RoundedCornerShape(8.dp))
-                .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(8.dp))
-                .horizontalScroll(rememberScrollState())
-                .padding(vertical = 8.dp),
-        ) {
-            lines.forEachIndexed { idx, rawLine ->
-                val lineNo = idx + 1
-                val isFocused = slice.focusLine == lineNo
-                val severity = diagByLine[lineNo]
-                // focusLine uses semantic focusLineWash (ice wash — fixes saffron-wash editor leak!)
-                val rowBg = when {
-                    isFocused -> colors.focusLineWash
-                    severity == DiagnosticSeverity.ERROR -> colors.emberWash.copy(alpha = 0.55f)
-                    else -> colors.surface
-                }
-                Row(
-                    modifier = Modifier
-                        .background(rowBg)
-                        .padding(horizontal = 10.dp, vertical = 1.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = lineNo.toString().padStart(2, ' '),
-                        style = type.hash,
-                        color = if (isFocused) colors.signalInk else colors.ink3,
-                        modifier = Modifier.width(28.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = highlightHclLine(rawLine, colors, severity, verifiedSha256Prefixes),
-                        style = type.code,
-                        softWrap = false,
-                    )
+                    OutlinedButton(
+                        onClick = {
+                            val checked = onCompile()
+                            liveDiagnostics = checked
+                            val errorCount = checked.count { it.severity == DiagnosticSeverity.ERROR }
+                            val warnCount = checked.count { it.severity == DiagnosticSeverity.WARNING }
+                            when {
+                                errorCount > 0 -> {
+                                    compileNoticeSeverity = DiagnosticSeverity.ERROR
+                                    compileNotice = "Offline hpm-hcl check failed ($errorCount errors, $warnCount warnings, $latencyMsText)."
+                                }
+                                warnCount > 0 -> {
+                                    compileNoticeSeverity = DiagnosticSeverity.WARNING
+                                    compileNotice = "Offline hpm-hcl check passed with $warnCount warnings ($latencyMsText)."
+                                }
+                                else -> {
+                                    compileNoticeSeverity = DiagnosticSeverity.INFO
+                                    compileNotice = "Offline hpm-hcl check passed (0 errors, $latencyMsText)."
+                                }
+                            }
+                        },
+                        border = BorderStroke(1.dp, colors.lineControl),
+                        modifier = Modifier
+                            .glacierMinTouchTarget()
+                            .glacierTestTag("hpm.score.compile-btn", "Run offline HCL compile check"),
+                    ) {
+                        Text("Check HCL", style = type.label, color = colors.ink)
+                    }
+                    Button(
+                        onClick = onSimulate,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.action,
+                            contentColor = colors.onAction,
+                        ),
+                        modifier = Modifier
+                            .glacierMinTouchTarget()
+                            .glacierTestTag("hpm.score.simulate-btn", "Simulate strategy locally"),
+                    ) {
+                        Text("Simulate locally", style = type.label)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenHpmLink,
+                        border = BorderStroke(1.dp, colors.lineHair),
+                        modifier = Modifier
+                            .glacierMinTouchTarget()
+                            .glacierTestTag("hpm.score.handoff-desktop-btn", "Hand off to desktop IDE"),
+                    ) {
+                        Text("Edit on Desktop", style = type.label, color = colors.ink2)
+                    }
+                }
+
+                compileNotice?.let {
+                    val noticeColor = when (compileNoticeSeverity) {
+                        DiagnosticSeverity.ERROR -> colors.emberInk
+                        DiagnosticSeverity.WARNING -> colors.saffronInk
+                        else -> colors.lagoonInk
+                    }
+                    Text(text = it, style = type.label, color = noticeColor)
                 }
             }
+        }
+
+        // Opaque Layer-B code viewer top rule (ZERO translucency behind code per SPEC-16 §4.4!)
+        item(key = "editor_top_cap", contentType = "editor_cap") {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface, RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                    .border(
+                        colors.controlBorderWidthDp.dp,
+                        colors.lineHair,
+                        RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
+                    )
+                    .height(8.dp),
+            )
+        }
+
+        // Virtualized HCL source lines — remember(rawLine, ...) avoids re-running TOKEN_REGEX on recomposition!
+        itemsIndexed(
+            items = lines,
+            key = { idx, _ -> "hcl_line_${idx + 1}" },
+            contentType = { _, _ -> "code_line" },
+        ) { idx, rawLine ->
+            val lineNo = idx + 1
+            ScoreCodeLineRow(
+                lineNo = lineNo,
+                rawLine = rawLine,
+                isFocused = slice.focusLine == lineNo,
+                severity = diagByLine[lineNo],
+                verifiedSha256Prefixes = verifiedSha256Prefixes,
+            )
+        }
+
+        item(key = "editor_bottom_cap", contentType = "editor_cap") {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface, RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp))
+                    .border(
+                        colors.controlBorderWidthDp.dp,
+                        colors.lineHair,
+                        RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp),
+                    )
+                    .height(8.dp),
+            )
         }
 
         // Diagnostics list (hpm.score.diagnostics-list)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .glacierTestTag("hpm.score.diagnostics-list", "HCL diagnostics (${liveDiagnostics.size})"),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            HorizontalDivider(color = colors.lineHair)
-            Spacer(modifier = Modifier.height(2.dp))
-            Text("Diagnostics (${liveDiagnostics.size})", style = type.title, color = colors.ink)
-            liveDiagnostics.forEach { diag ->
-                val (glyph, fg, bg, border) = when (diag.severity) {
-                    DiagnosticSeverity.ERROR -> Quad(GlacierStatusGlyph.FAILED, colors.emberInk, colors.emberWash, colors.emberInk)
-                    DiagnosticSeverity.WARNING -> Quad(GlacierStatusGlyph.CAUTION, colors.saffronInk, colors.saffronWash, colors.cautionBorder)
-                    DiagnosticSeverity.INFO -> Quad(GlacierStatusGlyph.SUCCEEDED, colors.lagoonInk, colors.lagoonWash, colors.lagoonInk)
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(bg, RoundedCornerShape(6.dp))
-                        .border(1.dp, border, RoundedCornerShape(6.dp))
-                        .padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    GlacierStatusGlyphView(glyph = glyph, size = 16.dp)
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("${diag.code} \u00b7 line ${diag.line}:${diag.column}", style = type.hash, color = fg)
-                        Text(diag.message, style = type.body, color = colors.ink)
-                        diag.quickFixLabel?.let { qf ->
-                            Text("Suggested: $qf", style = type.axisTick, color = fg)
-                        }
+        item(key = "diagnostics_header", contentType = "section_header") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = spacing.lg, bottom = 8.dp)
+                    .glacierTestTag("hpm.score.diagnostics-list", "HCL diagnostics (${liveDiagnostics.size})"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HorizontalDivider(color = colors.lineHair)
+                Spacer(modifier = Modifier.height(2.dp))
+                Text("Diagnostics (${liveDiagnostics.size})", style = type.title, color = colors.ink)
+            }
+        }
+
+        itemsIndexed(
+            items = liveDiagnostics,
+            key = { idx, diag -> "diag_${idx}_${diag.code}_${diag.line}_${diag.column}" },
+            contentType = { _, _ -> "diagnostic" },
+        ) { _, diag ->
+            val (glyph, fg, bg, border) = when (diag.severity) {
+                DiagnosticSeverity.ERROR -> Quad(GlacierStatusGlyph.FAILED, colors.emberInk, colors.emberWash, colors.emberInk)
+                DiagnosticSeverity.WARNING -> Quad(GlacierStatusGlyph.CAUTION, colors.saffronInk, colors.saffronWash, colors.cautionBorder)
+                DiagnosticSeverity.INFO -> Quad(GlacierStatusGlyph.SUCCEEDED, colors.lagoonInk, colors.lagoonWash, colors.lagoonInk)
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .background(bg, RoundedCornerShape(6.dp))
+                    .border(1.dp, border, RoundedCornerShape(6.dp))
+                    .padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                GlacierStatusGlyphView(glyph = glyph, size = 16.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("${diag.code} \u00b7 line ${diag.line}:${diag.column}", style = type.hash, color = fg)
+                    Text(diag.message, style = type.body, color = colors.ink)
+                    diag.quickFixLabel?.let { qf ->
+                        Text("Suggested: $qf", style = type.axisTick, color = fg)
                     }
                 }
             }
@@ -333,36 +373,62 @@ fun ScoreScreen(
 
         // Unified HCL Diff summary
         if (slice.diffSummary.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                HorizontalDivider(color = colors.lineHair)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text("Pending plan diff", style = type.title, color = colors.ink)
-                slice.diffSummary.forEach { line ->
-                    val diffColor = when {
-                        line.startsWith("+") -> colors.lagoonInk
-                        line.startsWith("-") -> colors.emberInk
-                        else -> colors.saffronInk
-                    }
-                    Text(text = line, style = type.code, color = diffColor)
+            item(key = "diff_header", contentType = "section_header") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg, bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    HorizontalDivider(color = colors.lineHair)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("Pending plan diff", style = type.title, color = colors.ink)
                 }
+            }
+            itemsIndexed(
+                items = slice.diffSummary,
+                key = { idx, _ -> "diff_$idx" },
+                contentType = { _, _ -> "diff_line" },
+            ) { _, line ->
+                val diffColor = when {
+                    line.startsWith("+") -> colors.lagoonInk
+                    line.startsWith("-") -> colors.emberInk
+                    else -> colors.saffronInk
+                }
+                Text(
+                    text = line,
+                    style = type.code,
+                    color = diffColor,
+                    modifier = Modifier.padding(vertical = 2.dp),
+                )
             }
         }
 
         // ADR-025 SHA-256 Protocol Module Catalog
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .glacierTestTag("hpm.score.module-catalog", "ADR-025 verified protocol module catalog"),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            HorizontalDivider(color = colors.lineHair)
-            Spacer(modifier = Modifier.height(2.dp))
-            Text("ADR-025 pinned modules", style = type.title, color = colors.ink)
-            slice.moduleCatalog.forEach { mod ->
+        item(key = "catalog_header", contentType = "section_header") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = spacing.lg, bottom = 6.dp)
+                    .glacierTestTag("hpm.score.module-catalog", "ADR-025 verified protocol module catalog"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                HorizontalDivider(color = colors.lineHair)
+                Spacer(modifier = Modifier.height(2.dp))
+                Text("ADR-025 pinned modules", style = type.title, color = colors.ink)
+            }
+        }
+
+        items(
+            items = slice.moduleCatalog,
+            key = { it.moduleId },
+            contentType = { "module_pin" },
+        ) { mod ->
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -379,6 +445,50 @@ fun ScoreScreen(
                 HorizontalDivider(color = colors.lineHair)
             }
         }
+    }
+}
+
+@Composable
+private fun ScoreCodeLineRow(
+    lineNo: Int,
+    rawLine: String,
+    isFocused: Boolean,
+    severity: DiagnosticSeverity?,
+    verifiedSha256Prefixes: Set<String>,
+) {
+    val colors = LocalGlacierColors.current
+    val type = LocalGlacierType.current
+    val highlighted = remember(rawLine, colors, severity, verifiedSha256Prefixes) {
+        highlightHclLine(rawLine, colors, severity, verifiedSha256Prefixes)
+    }
+    // focusLine uses semantic focusLineWash (ice wash — fixes saffron-wash editor leak!)
+    val rowBg = when {
+        isFocused -> colors.focusLineWash
+        severity == DiagnosticSeverity.ERROR -> colors.emberWash.copy(alpha = 0.55f)
+        else -> colors.surface
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(rowBg)
+            .padding(horizontal = 10.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = lineNo.toString().padStart(2, ' '),
+            style = type.hash,
+            color = if (isFocused) colors.signalInk else colors.ink3,
+            modifier = Modifier.width(28.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = highlighted,
+            style = type.code,
+            softWrap = false,
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+        )
     }
 }
 

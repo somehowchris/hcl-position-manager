@@ -3,6 +3,7 @@ package dev.hpm.glacier.design
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -15,6 +16,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -623,6 +625,22 @@ fun GlacierStatusGlyphView(
 ) {
     val colors = LocalGlacierColors.current
     val resolvedSize = size ?: colors.statusGlyphSizeDp.dp
+    val density = LocalDensity.current
+    val scalePx = remember(resolvedSize, density) { with(density) { resolvedSize.toPx() } / 20f }
+    val stroke15 = remember(scalePx) { Stroke(width = 1.5f * scalePx, cap = StrokeCap.Round, join = StrokeJoin.Round) }
+    val stroke16 = remember(scalePx) { Stroke(width = 1.6f * scalePx, cap = StrokeCap.Round, join = StrokeJoin.Round) }
+    val strokeLiveInner = remember(scalePx) { Stroke(width = 0.75f * scalePx) }
+    val strokeFinalOuter = remember(scalePx) { Stroke(width = 1.4f * scalePx) }
+    val strokeCaution = remember(scalePx, density, colors.isDark) {
+        val w = if (!colors.isDark) maxOf(1.5f * scalePx, with(density) { 1.5.dp.toPx() }) else 1.5f * scalePx
+        Stroke(width = w, join = StrokeJoin.Round)
+    }
+    val strokeCritCompact = remember(scalePx) { Stroke(width = 1.2f * scalePx, join = StrokeJoin.Miter) }
+    val strokeCritRegular = remember(scalePx) { Stroke(width = 1.6f * scalePx, join = StrokeJoin.Miter) }
+    val strokeBridgeMiter = remember(scalePx) { Stroke(width = 1.5f * scalePx, join = StrokeJoin.Miter) }
+    val strokeAtomic = remember(scalePx) { Stroke(width = 1.4f * scalePx, cap = StrokeCap.Square) }
+    val scratchPath = remember { Path() }
+    val secondaryPath = remember { Path() }
 
     Canvas(
         modifier = modifier
@@ -637,8 +655,6 @@ fun GlacierStatusGlyphView(
     ) {
         val s = this.size.minDimension / 20f
         val center = Offset(10f * s, 10f * s)
-        val stroke15 = Stroke(width = 1.5f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val stroke16 = Stroke(width = 1.6f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
         when (glyph) {
             GlacierStatusGlyph.NOT_STARTED -> {
@@ -646,14 +662,13 @@ fun GlacierStatusGlyphView(
             }
             GlacierStatusGlyph.SIMULATED -> {
                 drawCircle(colors.ink2, radius = 6.8f * s, center = center, style = stroke15)
-                val diamond = Path().apply {
-                    moveTo(10f * s, 6.8f * s)
-                    lineTo(13.2f * s, 10f * s)
-                    lineTo(10f * s, 13.2f * s)
-                    lineTo(6.8f * s, 10f * s)
-                    close()
-                }
-                drawPath(diamond, color = colors.ink2)
+                scratchPath.rewind()
+                scratchPath.moveTo(10f * s, 6.8f * s)
+                scratchPath.lineTo(13.2f * s, 10f * s)
+                scratchPath.lineTo(10f * s, 13.2f * s)
+                scratchPath.lineTo(6.8f * s, 10f * s)
+                scratchPath.close()
+                drawPath(scratchPath, color = colors.ink2)
             }
             GlacierStatusGlyph.QUEUED -> {
                 val r = 6.8f * s
@@ -672,7 +687,7 @@ fun GlacierStatusGlyphView(
             GlacierStatusGlyph.LIVE -> {
                 drawCircle(colors.signalInk, radius = 7f * s, center = center, style = stroke15)
                 drawCircle(colors.signalCore, radius = 3.4f * s, center = center)
-                drawCircle(colors.signalInk, radius = 3.4f * s, center = center, style = Stroke(0.75f * s))
+                drawCircle(colors.signalInk, radius = 3.4f * s, center = center, style = strokeLiveInner)
             }
             GlacierStatusGlyph.AWAITING_APPROVAL -> {
                 drawCircle(colors.signalInk, radius = 7f * s, center = center, style = stroke15)
@@ -681,34 +696,30 @@ fun GlacierStatusGlyphView(
             }
             GlacierStatusGlyph.SUCCEEDED -> {
                 drawCircle(colors.lagoonInk, radius = 7f * s, center = center, style = stroke15)
-                val check = Path().apply {
-                    moveTo(6.8f * s, 10.2f * s)
-                    lineTo(9.1f * s, 12.5f * s)
-                    lineTo(13.4f * s, 7.7f * s)
-                }
-                drawPath(check, color = colors.lagoonInk, style = stroke16)
+                scratchPath.rewind()
+                scratchPath.moveTo(6.8f * s, 10.2f * s)
+                scratchPath.lineTo(9.1f * s, 12.5f * s)
+                scratchPath.lineTo(13.4f * s, 7.7f * s)
+                drawPath(scratchPath, color = colors.lagoonInk, style = stroke16)
             }
             GlacierStatusGlyph.FINAL_SEALED -> {
-                drawCircle(colors.lagoonInk, radius = 8f * s, center = center, style = Stroke(1.4f * s))
+                drawCircle(colors.lagoonInk, radius = 8f * s, center = center, style = strokeFinalOuter)
                 drawCircle(colors.lagoonInk, radius = 4.8f * s, center = center)
-                val check = Path().apply {
-                    moveTo(7.8f * s, 10.1f * s)
-                    lineTo(9.4f * s, 11.7f * s)
-                    lineTo(12.3f * s, 8.4f * s)
-                }
-                drawPath(check, color = colors.surface, style = Stroke(1.5f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                scratchPath.rewind()
+                scratchPath.moveTo(7.8f * s, 10.1f * s)
+                scratchPath.lineTo(9.4f * s, 11.7f * s)
+                scratchPath.lineTo(12.3f * s, 8.4f * s)
+                drawPath(scratchPath, color = colors.surface, style = stroke15)
             }
             GlacierStatusGlyph.CAUTION -> {
-                val tri = Path().apply {
-                    moveTo(10f * s, 2.8f * s)
-                    lineTo(17.3f * s, 16.4f * s)
-                    lineTo(2.7f * s, 16.4f * s)
-                    close()
-                }
-                drawPath(tri, color = colors.saffronMark)
+                scratchPath.rewind()
+                scratchPath.moveTo(10f * s, 2.8f * s)
+                scratchPath.lineTo(17.3f * s, 16.4f * s)
+                scratchPath.lineTo(2.7f * s, 16.4f * s)
+                scratchPath.close()
+                drawPath(scratchPath, color = colors.saffronMark)
                 // Mandatory >= 1.5.dp saffronInk outline in Light mode (1.73:1 on cream rule)
-                val outlineWidthPx = if (!colors.isDark) maxOf(1.5f * s, 1.5.dp.toPx()) else 1.5f * s
-                drawPath(tri, color = colors.saffronInk, style = Stroke(width = outlineWidthPx, join = StrokeJoin.Round))
+                drawPath(scratchPath, color = colors.saffronInk, style = strokeCaution)
                 drawLine(colors.ink, Offset(10f * s, 7.6f * s), Offset(10f * s, 11.6f * s), 1.6f * s, StrokeCap.Round)
                 drawCircle(colors.ink, radius = 0.9f * s, center = Offset(10f * s, 13.9f * s))
             }
@@ -724,27 +735,26 @@ fun GlacierStatusGlyphView(
                 drawLine(colors.emberInk, Offset(12.7f * s, 7.3f * s), Offset(7.3f * s, 12.7f * s), 1.6f * s, StrokeCap.Round)
             }
             GlacierStatusGlyph.CRITICAL -> {
-                val oct = Path().apply {
-                    moveTo(6.9f * s, 2.5f * s)
-                    lineTo(13.1f * s, 2.5f * s)
-                    lineTo(17.5f * s, 6.9f * s)
-                    lineTo(17.5f * s, 13.1f * s)
-                    lineTo(13.1f * s, 17.5f * s)
-                    lineTo(6.9f * s, 17.5f * s)
-                    lineTo(2.5f * s, 13.1f * s)
-                    lineTo(2.5f * s, 6.9f * s)
-                    close()
-                }
+                scratchPath.rewind()
+                scratchPath.moveTo(6.9f * s, 2.5f * s)
+                scratchPath.lineTo(13.1f * s, 2.5f * s)
+                scratchPath.lineTo(17.5f * s, 6.9f * s)
+                scratchPath.lineTo(17.5f * s, 13.1f * s)
+                scratchPath.lineTo(13.1f * s, 17.5f * s)
+                scratchPath.lineTo(6.9f * s, 17.5f * s)
+                scratchPath.lineTo(2.5f * s, 13.1f * s)
+                scratchPath.lineTo(2.5f * s, 6.9f * s)
+                scratchPath.close()
                 // Filled octagon with knocked-out `!` at <= 14dp for small-badge legibility
                 val compactFilled = resolvedSize <= 14.dp
                 if (compactFilled) {
-                    drawPath(oct, color = colors.garnetMark)
-                    drawPath(oct, color = colors.garnetInk, style = Stroke(1.2f * s, join = StrokeJoin.Miter))
+                    drawPath(scratchPath, color = colors.garnetMark)
+                    drawPath(scratchPath, color = colors.garnetInk, style = strokeCritCompact)
                     drawLine(colors.onGlacier, Offset(10f * s, 6.0f * s), Offset(10f * s, 11.0f * s), 2.0f * s, StrokeCap.Round)
                     drawCircle(colors.onGlacier, radius = 1.15f * s, center = Offset(10f * s, 13.9f * s))
                 } else {
-                    drawPath(oct, color = colors.garnetWash)
-                    drawPath(oct, color = colors.garnetInk, style = Stroke(1.6f * s, join = StrokeJoin.Miter))
+                    drawPath(scratchPath, color = colors.garnetWash)
+                    drawPath(scratchPath, color = colors.garnetInk, style = strokeCritRegular)
                     drawLine(colors.garnetInk, Offset(10f * s, 6.2f * s), Offset(10f * s, 10.9f * s), 1.8f * s, StrokeCap.Round)
                     drawCircle(colors.garnetInk, radius = 1.0f * s, center = Offset(10f * s, 13.7f * s))
                 }
@@ -766,43 +776,43 @@ fun GlacierStatusGlyphView(
                 drawLine(colors.ink3, Offset(5.4f * s, 14.6f * s), Offset(14.6f * s, 5.4f * s), 1.5f * s, StrokeCap.Round)
             }
             GlacierStatusGlyph.BRIDGE_PENDING -> {
-                val d = diamondPath(s)
-                drawPath(d, color = colors.ink2, style = Stroke(1.5f * s, join = StrokeJoin.Miter))
+                writeDiamondPath(scratchPath, s)
+                drawPath(scratchPath, color = colors.ink2, style = strokeBridgeMiter)
             }
             GlacierStatusGlyph.BRIDGE_ATTESTED -> {
-                val innerDiamond = Path().apply {
-                    moveTo(10f * s, 6.2f * s)
-                    lineTo(13.8f * s, 10f * s)
-                    lineTo(10f * s, 13.8f * s)
-                    lineTo(6.2f * s, 10f * s)
-                    close()
-                }
-                drawPath(diamondPath(s), color = colors.signalInk, style = Stroke(1.5f * s, join = StrokeJoin.Miter))
-                drawPath(innerDiamond, color = colors.signalInk)
+                writeDiamondPath(scratchPath, s)
+                secondaryPath.rewind()
+                secondaryPath.moveTo(10f * s, 6.2f * s)
+                secondaryPath.lineTo(13.8f * s, 10f * s)
+                secondaryPath.lineTo(10f * s, 13.8f * s)
+                secondaryPath.lineTo(6.2f * s, 10f * s)
+                secondaryPath.close()
+                drawPath(scratchPath, color = colors.signalInk, style = strokeBridgeMiter)
+                drawPath(secondaryPath, color = colors.signalInk)
             }
             GlacierStatusGlyph.BRIDGE_FINALIZED -> {
-                drawPath(diamondPath(s), color = colors.lagoonInk)
+                writeDiamondPath(scratchPath, s)
+                drawPath(scratchPath, color = colors.lagoonInk)
             }
             GlacierStatusGlyph.ATOMIC_BUNDLE -> {
-                val w = 1.4f * s
-                val p = Path().apply {
-                    moveTo(7.4f * s, 3.8f * s); lineTo(3.2f * s, 3.8f * s); lineTo(3.2f * s, 16.2f * s); lineTo(7.4f * s, 16.2f * s)
-                    moveTo(5.6f * s, 3.8f * s); lineTo(5.6f * s, 16.2f * s)
-                    moveTo(12.6f * s, 3.8f * s); lineTo(16.8f * s, 3.8f * s); lineTo(16.8f * s, 16.2f * s); lineTo(12.6f * s, 16.2f * s)
-                    moveTo(14.4f * s, 3.8f * s); lineTo(14.4f * s, 16.2f * s)
-                }
-                drawPath(p, color = colors.ink2, style = Stroke(w, cap = StrokeCap.Square))
+                scratchPath.rewind()
+                scratchPath.moveTo(7.4f * s, 3.8f * s); scratchPath.lineTo(3.2f * s, 3.8f * s); scratchPath.lineTo(3.2f * s, 16.2f * s); scratchPath.lineTo(7.4f * s, 16.2f * s)
+                scratchPath.moveTo(5.6f * s, 3.8f * s); scratchPath.lineTo(5.6f * s, 16.2f * s)
+                scratchPath.moveTo(12.6f * s, 3.8f * s); scratchPath.lineTo(16.8f * s, 3.8f * s); scratchPath.lineTo(16.8f * s, 16.2f * s); scratchPath.lineTo(12.6f * s, 16.2f * s)
+                scratchPath.moveTo(14.4f * s, 3.8f * s); scratchPath.lineTo(14.4f * s, 16.2f * s)
+                drawPath(scratchPath, color = colors.ink2, style = strokeAtomic)
             }
         }
     }
 }
 
-private fun diamondPath(s: Float): Path = Path().apply {
-    moveTo(10f * s, 2.6f * s)
-    lineTo(17.4f * s, 10f * s)
-    lineTo(10f * s, 17.4f * s)
-    lineTo(2.6f * s, 10f * s)
-    close()
+private fun writeDiamondPath(path: Path, s: Float) {
+    path.rewind()
+    path.moveTo(10f * s, 2.6f * s)
+    path.lineTo(17.4f * s, 10f * s)
+    path.lineTo(10f * s, 17.4f * s)
+    path.lineTo(2.6f * s, 10f * s)
+    path.close()
 }
 
 /** Faceted Glacier Alpine Peak brand mark (`hpm.brand.alpine-peak`). */
@@ -818,6 +828,8 @@ fun GlacierBrandMark(
     val barTop = if (onDarkField) colors.onGlacierField else colors.ink
     val barMid = if (onDarkField) GlacierDarkColors.Glacier else colors.glacier
     val barBot = if (onDarkField) colors.onGlacierField.copy(alpha = 0.72f) else colors.ink3
+    val peakPath = remember { Path() }
+    val facetPath = remember { Path() }
 
     Canvas(
         modifier = modifier
@@ -825,20 +837,20 @@ fun GlacierBrandMark(
             .semantics { contentDescription = "Glacier Ledger" },
     ) {
         val s = this.size.minDimension / 24f
-        val peak = Path().apply {
-            moveTo(12f * s, 3f * s)
-            lineTo(3.5f * s, 14.5f * s)
-            lineTo(20.5f * s, 14.5f * s)
-            close()
-        }
-        val facet = Path().apply {
-            moveTo(12f * s, 3f * s)
-            lineTo(15.6f * s, 14.5f * s)
-            lineTo(20.5f * s, 14.5f * s)
-            close()
-        }
-        drawPath(peak, color = peakPrimary)
-        drawPath(facet, color = peakFacet.copy(alpha = 0.28f))
+        peakPath.rewind()
+        peakPath.moveTo(12f * s, 3f * s)
+        peakPath.lineTo(3.5f * s, 14.5f * s)
+        peakPath.lineTo(20.5f * s, 14.5f * s)
+        peakPath.close()
+
+        facetPath.rewind()
+        facetPath.moveTo(12f * s, 3f * s)
+        facetPath.lineTo(15.6f * s, 14.5f * s)
+        facetPath.lineTo(20.5f * s, 14.5f * s)
+        facetPath.close()
+
+        drawPath(peakPath, color = peakPrimary)
+        drawPath(facetPath, color = peakFacet.copy(alpha = 0.28f))
         drawRect(barTop, Offset(3.5f * s, 16.3f * s), Size(17f * s, 1.3f * s))
         drawRect(barMid, Offset(5.4f * s, 18.4f * s), Size(13.2f * s, 1.2f * s))
         drawRect(barBot, Offset(7.6f * s, 20.4f * s), Size(8.8f * s, 1.1f * s))

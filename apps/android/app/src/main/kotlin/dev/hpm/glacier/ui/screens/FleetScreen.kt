@@ -29,14 +29,19 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.hpm.glacier.bridge.FleetPositionRow
@@ -59,6 +64,15 @@ import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
 import dev.hpm.glacier.design.rememberStillWaterListState
 import kotlin.math.ln
+
+private val FLEET_CHAIN_FILTERS: List<String> = listOf("All", "Ethereum", "Base", "Arbitrum", "Optimism")
+
+@Immutable
+private data class GapScatterPoint(
+    val xNorm: Float,
+    val yNorm: Float,
+    val isSaffron: Boolean,
+)
 
 /**
  * Portfolio Fleet Ledger Wall (`ui-v3` `fleet-1440.png` + Fable 5.2 upgrades).
@@ -110,21 +124,53 @@ fun FleetScreen(
     }
 
     val liveIds = remember(liveSortedRows) { liveSortedRows.map { it.positionId } }
+    val latestLiveIds by rememberUpdatedState(liveIds)
     val stillWater = rememberStillWaterListState(latestRowIds = liveIds)
 
     // Freeze automatically during LazyColumn scroll gestures; settle 800ms after release
-    LaunchedEffect(listState.isScrollInProgress) {
+    LaunchedEffect(listState.isScrollInProgress, stillWater) {
         if (listState.isScrollInProgress) {
-            stillWater.beginInteraction(liveIds)
+            stillWater.beginInteraction(latestLiveIds)
         } else {
             stillWater.endInteraction()
         }
     }
 
-    val displayedRows = stillWater.resolveDisplayedRows(liveSortedRows) { it.positionId }
+    // Pure side-effect-free Still Water derivation keyed on inputs; sync count in SideEffect.
+    val resolvedDisplay = remember(liveSortedRows, stillWater.isFrozen, stillWater.frozenOrderIds) {
+        stillWater.computeDisplayedRows(liveSortedRows) { it.positionId }
+    }
+    val displayedRows = resolvedDisplay.rows
+    SideEffect {
+        stillWater.syncPendingMoveCount(resolvedDisplay.pendingMoveCount)
+    }
+
     val needsYou = remember(slice.rows) { slice.rows.filter { it.needsAttentionReason != null } }
-    val chains = listOf("All", "Ethereum", "Base", "Arbitrum", "Optimism")
     val distinctChainCount = remember(slice.rows) { slice.rows.map { it.chainLabel }.distinct().size }
+    val scatterPoints = remember(slice.rows, logExitGapPositionBps) {
+        var maxMinor = 1_000_000L
+        for (row in slice.rows) {
+            if (!row.exitUnavailable && row.realizableMinor > maxMinor) {
+                maxMinor = row.realizableMinor
+            }
+        }
+        val maxLogVal = ln(maxMinor.toDouble()).toFloat().coerceAtLeast(1f)
+        val pts = ArrayList<GapScatterPoint>(slice.rows.size)
+        for (row in slice.rows) {
+            if (!row.exitUnavailable && row.realizableMinor > 0L) {
+                val xNorm = (ln(row.realizableMinor.toDouble().coerceAtLeast(1.0)).toFloat() / maxLogVal).coerceIn(0.05f, 1f)
+                val yNorm = (logExitGapPositionBps(row.exitGapBps).toFloat() / 10_000f).coerceIn(0.05f, 1f)
+                pts.add(GapScatterPoint(xNorm = xNorm, yNorm = yNorm, isSaffron = row.exitGapBps >= 80))
+            }
+        }
+        pts
+    }
+    val density = LocalDensity.current
+    val defaultDotStroke = remember(density) { Stroke(width = with(density) { 1.dp.toPx() }) }
+    val saffronDotStroke = remember(density, colors.isDark) {
+        Stroke(width = with(density) { if (!colors.isDark) 1.5.dp.toPx() else 1.dp.toPx() })
+    }
+    val placementSpring = remember { GlacierMotionSpecs.smoothSpring<IntOffset>() }
     val ambientAlpha = if (stillWater.isAmbientIdle) 0.55f else 1.0f
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -132,21 +178,20 @@ fun FleetScreen(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(liveIds) {
+                .pointerInput(stillWater) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
-                        stillWater.beginInteraction(liveIds)
+                        stillWater.beginInteraction(latestLiveIds)
                         waitForUpOrCancellation()
                         stillWater.endInteraction()
                     }
                 }
                 .glacierTestTag("hpm.fleet.table", "Fleet ledger wall with ${displayedRows.size} positions"),
             contentPadding = PaddingValues(bottom = spacing.xl),
-            verticalArrangement = Arrangement.spacedBy(spacing.md),
         ) {
             // Full-bleed dark glacierField banner matching ui-v3 fleet-1440.png
-            item(key = "hero_banner") {
-                Column(modifier = Modifier.fillMaxWidth()) {
+            item(key = "hero_banner", contentType = "hero_banner") {
+                Column(modifier = Modifier.fillMaxWidth().padding(bottom = spacing.md)) {
                     if (colors.isDark) {
                         HorizontalDivider(thickness = 1.dp, color = colors.glacier)
                     }
@@ -221,11 +266,11 @@ fun FleetScreen(
             }
 
             // Transparent In-Transit / Awaiting Wave 1 balance breakdown (prevents -$50k phantom drops!)
-            item(key = "in_transit_breakdown") {
+            item(key = "in_transit_breakdown", contentType = "in_transit_breakdown") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = spacing.md)
+                        .padding(start = spacing.md, end = spacing.md, bottom = spacing.md)
                         .glacierTestTag(
                             "hpm.fleet.in-transit-strip",
                             if (privacyRedacted) {
@@ -276,9 +321,9 @@ fun FleetScreen(
                 }
             }
 
-            // "Needs your review" exception queue (editorial hairline list matching fleet-1440.png)
+            // "Needs your review" exception queue (virtualized LazyColumn items matching fleet-1440.png)
             if (needsYou.isNotEmpty()) {
-                item(key = "needs_you") {
+                item(key = "needs_you_header", contentType = "needs_you_header") {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -301,49 +346,60 @@ fun FleetScreen(
                             }
                         }
                         HorizontalDivider(color = colors.lineHair)
-                        needsYou.forEach { row ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .glacierMinTouchTarget()
-                                    .clickable { onInspectStrata(row.positionId) }
-                                    .padding(vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                GlacierStatusGlyphView(
-                                    glyph = GlacierStatusGlyph.fromSymbolId(row.glyphId),
-                                    size = 18.dp,
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${row.label} \u00b7 ${row.chainLabel}", style = type.bodyMediumWeight, color = colors.ink)
-                                    Text(row.needsAttentionReason.orEmpty(), style = type.axisTick, color = colors.saffronInk)
-                                }
-                                Column(horizontalAlignment = Alignment.End) {
-                                    PrivacyRedactedText(
-                                        value = row.realizableDisplay,
-                                        redacted = privacyRedacted && !row.exitUnavailable,
-                                        style = type.label,
-                                    )
-                                    Text(
-                                        text = if (row.exitUnavailable) "Locked" else "${row.exitGapBps} bps",
-                                        style = type.axisTick,
-                                        color = colors.saffronInk,
-                                    )
-                                }
+                    }
+                }
+
+                items(
+                    items = needsYou,
+                    key = { "needs_${it.positionId}" },
+                    contentType = { "needs_you_row" },
+                ) { row ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = spacing.md),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .glacierMinTouchTarget()
+                                .clickable { onInspectStrata(row.positionId) }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            GlacierStatusGlyphView(
+                                glyph = GlacierStatusGlyph.fromSymbolId(row.glyphId),
+                                size = 18.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${row.label} \u00b7 ${row.chainLabel}", style = type.bodyMediumWeight, color = colors.ink)
+                                Text(row.needsAttentionReason.orEmpty(), style = type.axisTick, color = colors.saffronInk)
                             }
-                            HorizontalDivider(color = colors.lineHair)
+                            Column(horizontalAlignment = Alignment.End) {
+                                PrivacyRedactedText(
+                                    value = row.realizableDisplay,
+                                    redacted = privacyRedacted && !row.exitUnavailable,
+                                    style = type.label,
+                                )
+                                Text(
+                                    text = if (row.exitUnavailable) "Locked" else "${row.exitGapBps} bps",
+                                    style = type.axisTick,
+                                    color = colors.saffronInk,
+                                )
+                            }
                         }
+                        HorizontalDivider(color = colors.lineHair)
                     }
                 }
             }
 
-            // Log-scale Exit Friction Map scatter (mandatory 1.5.dp saffronInk outline in Light!)
-            item(key = "gap_map") {
+            // Log-scale Exit Friction Map scatter (pre-filtered points + hoisted Strokes, zero DrawScope allocs)
+            item(key = "gap_map", contentType = "gap_map") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = spacing.md)
+                        .padding(horizontal = spacing.md, vertical = spacing.md)
                         .alpha(ambientAlpha),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -370,24 +426,17 @@ fun FleetScreen(
                         val pad = 16.dp.toPx()
                         val w = (size.width - pad * 2f).coerceAtLeast(1f)
                         val h = (size.height - pad * 2f).coerceAtLeast(1f)
+                        val radius = 5.5.dp.toPx()
                         drawLine(colors.lineHair, Offset(pad, size.height - pad), Offset(size.width - pad, size.height - pad), 1.dp.toPx())
-                        val maxMinor = slice.rows
-                            .filter { !it.exitUnavailable && it.realizableMinor > 0L }
-                            .maxOfOrNull { it.realizableMinor }
-                            ?.coerceAtLeast(1_000_000L)
-                            ?: 1_000_000L
-                        val maxLogVal = ln(maxMinor.toDouble()).toFloat().coerceAtLeast(1f)
-                        slice.rows.filter { !it.exitUnavailable && it.realizableMinor > 0L }.forEach { row ->
-                            val xNorm = (ln(row.realizableMinor.toDouble().coerceAtLeast(1.0)).toFloat() / maxLogVal).coerceIn(0.05f, 1f)
-                            val yNorm = (logExitGapPositionBps(row.exitGapBps).toFloat() / 10_000f).coerceIn(0.05f, 1f)
-                            val cx = pad + xNorm * w
-                            val cy = size.height - pad - yNorm * h
-                            val isSaffron = row.exitGapBps >= 80
-                            val dotColor = if (isSaffron) colors.saffronMark else colors.lagoonMark
-                            val strokeColor = if (isSaffron) colors.saffronInk else colors.lagoonInk
-                            val strokeW = if (isSaffron && !colors.isDark) 1.5.dp.toPx() else 1.dp.toPx()
-                            drawCircle(dotColor, radius = 5.5.dp.toPx(), center = Offset(cx, cy))
-                            drawCircle(strokeColor, radius = 5.5.dp.toPx(), center = Offset(cx, cy), style = Stroke(strokeW))
+                        for (pt in scatterPoints) {
+                            val cx = pad + pt.xNorm * w
+                            val cy = size.height - pad - pt.yNorm * h
+                            val dotColor = if (pt.isSaffron) colors.saffronMark else colors.lagoonMark
+                            val strokeColor = if (pt.isSaffron) colors.saffronInk else colors.lagoonInk
+                            val stroke = if (pt.isSaffron) saffronDotStroke else defaultDotStroke
+                            val center = Offset(cx, cy)
+                            drawCircle(dotColor, radius = radius, center = center)
+                            drawCircle(strokeColor, radius = radius, center = center, style = stroke)
                         }
                     }
                     Text("X: log realizable size \u00b7 Y: shared log exit gap (1bp\u2013100%)", style = type.axisTick, color = colors.ink3)
@@ -395,11 +444,11 @@ fun FleetScreen(
             }
 
             // Filter & sort controls placed directly above the table they filter
-            item(key = "controls") {
+            item(key = "controls", contentType = "controls") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = spacing.md),
+                        .padding(start = spacing.md, end = spacing.md, bottom = spacing.sm),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
@@ -415,7 +464,7 @@ fun FleetScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        chains.forEach { chain ->
+                        FLEET_CHAIN_FILTERS.forEach { chain ->
                             val selected = slice.selectedChainFilter == chain
                             OutlinedButton(
                                 onClick = { onFilterChange(null, chain, null) },
@@ -473,8 +522,11 @@ fun FleetScreen(
             }
 
             // Virtualized position rows settling smoothly via spring(1.0f, 304.6f) when Still Water releases
-            items(items = displayedRows, key = { it.positionId }) { row ->
-                val placementSpring = remember { GlacierMotionSpecs.smoothSpring<IntOffset>() }
+            items(
+                items = displayedRows,
+                key = { it.positionId },
+                contentType = { "fleet_position_row" },
+            ) { row ->
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -15,14 +15,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import dev.hpm.glacier.bridge.AppCommand
 import dev.hpm.glacier.bridge.AppEffect
 import dev.hpm.glacier.bridge.AppRoute
@@ -82,12 +87,60 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            val shell by repository.shell.collectAsStateWithLifecycle()
-            val review by repository.review.collectAsStateWithLifecycle()
+            // Derive tick-free root theme/security/glow state so 1 Hz AppCommand.Tick never
+            // recomposes MainActivity's GlacierTheme or GlacierAppShell root!
+            val initialRootState = remember(repository) {
+                val s = repository.shell.value
+                ActivityRootState(
+                    privacyRedacted = s.privacyMode == PrivacyMode.REDACTED,
+                    themeMode = s.themeMode,
+                    contrastMode = s.contrastMode,
+                    cvdMode = s.cvdMode,
+                    disableMotion = s.disableMotion,
+                    frozenMotionPhase = s.frozenMotionPhase,
+                    activeRoute = s.activeRoute,
+                    activeGlowTarget = s.activeGlowTarget,
+                    reviewCanLaunchWallet = repository.review.value.exportAuthorization.canLaunchWallet,
+                )
+            }
+            val rootStateFlow = remember(repository) {
+                combine(
+                    repository.shell
+                        .map { s ->
+                            ActivityShellThemeSlice(
+                                privacyRedacted = s.privacyMode == PrivacyMode.REDACTED,
+                                themeMode = s.themeMode,
+                                contrastMode = s.contrastMode,
+                                cvdMode = s.cvdMode,
+                                disableMotion = s.disableMotion,
+                                frozenMotionPhase = s.frozenMotionPhase,
+                                activeRoute = s.activeRoute,
+                                activeGlowTarget = s.activeGlowTarget,
+                            )
+                        }
+                        .distinctUntilChanged(),
+                    repository.review
+                        .map { it.exportAuthorization.canLaunchWallet }
+                        .distinctUntilChanged(),
+                ) { s, canLaunch ->
+                    ActivityRootState(
+                        privacyRedacted = s.privacyRedacted,
+                        themeMode = s.themeMode,
+                        contrastMode = s.contrastMode,
+                        cvdMode = s.cvdMode,
+                        disableMotion = s.disableMotion,
+                        frozenMotionPhase = s.frozenMotionPhase,
+                        activeRoute = s.activeRoute,
+                        activeGlowTarget = s.activeGlowTarget,
+                        reviewCanLaunchWallet = canLaunch,
+                    )
+                }.distinctUntilChanged()
+            }
+            val rootState by rootStateFlow.collectAsStateWithLifecycle(initialValue = initialRootState)
             val isSigningSheetOpen by signingViewModel.isSheetOpen.collectAsStateWithLifecycle()
 
             // P2-13: Block screenshots / recents thumbnails when Privacy Redaction or Signing Sheet is active
-            val shouldSecureWindow = shell.privacyMode == PrivacyMode.REDACTED || isSigningSheetOpen
+            val shouldSecureWindow = rootState.privacyRedacted || isSigningSheetOpen
             DisposableEffect(shouldSecureWindow) {
                 if (shouldSecureWindow) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -97,36 +150,38 @@ class MainActivity : ComponentActivity() {
                 onDispose { }
             }
 
-            val appearance = when (shell.themeMode) {
+            val appearance = when (rootState.themeMode) {
                 ThemePreference.SYSTEM -> GlacierAppearanceMode.SYSTEM
                 ThemePreference.LIGHT -> GlacierAppearanceMode.LIGHT
                 ThemePreference.DARK -> GlacierAppearanceMode.DARK
             }
-            val contrast = when (shell.contrastMode) {
+            val contrast = when (rootState.contrastMode) {
                 ContrastPreference.STANDARD -> GlacierContrastMode.STANDARD
                 ContrastPreference.MORE -> GlacierContrastMode.MORE
             }
-            val cvd = when (shell.cvdMode) {
+            val cvd = when (rootState.cvdMode) {
                 CvdPreference.OFF -> GlacierCvdMode.OFF
                 CvdPreference.PLUS -> GlacierCvdMode.PLUS
             }
-            val reduceTransparency = shell.contrastMode == ContrastPreference.MORE ||
-                shell.cvdMode == CvdPreference.PLUS
+            val reduceTransparency = rootState.contrastMode == ContrastPreference.MORE ||
+                rootState.cvdMode == CvdPreference.PLUS
             val claimant = when {
-                shell.activeRoute == AppRoute.REVIEW && review.exportAuthorization.canLaunchWallet -> GlacierGlowClaimant.ARMED_SIGN
-                shell.activeRoute == AppRoute.RAIL_MAP -> GlacierGlowClaimant.LIVE_NODE
+                rootState.activeRoute == AppRoute.REVIEW && rootState.reviewCanLaunchWallet -> GlacierGlowClaimant.ARMED_SIGN
+                rootState.activeRoute == AppRoute.RAIL_MAP -> GlacierGlowClaimant.LIVE_NODE
                 else -> GlacierGlowClaimant.NONE
             }
             // P2-04: Single-glow ID arbitration ensures at most ONE control glows per viewport
-            val activeGlowTarget = shell.activeGlowTarget
+            val activeGlowTarget = rootState.activeGlowTarget
                 ?: if (claimant == GlacierGlowClaimant.ARMED_SIGN) "hpm.review.handoff-wallet-btn" else null
 
             val baseDensity = LocalDensity.current
             val fontScaleOverride = harnessConfig.dynamicTypeFontScaleOverride
-            val effectiveDensity = if (fontScaleOverride != null) {
-                Density(density = baseDensity.density, fontScale = fontScaleOverride)
-            } else {
-                baseDensity
+            val effectiveDensity = remember(baseDensity, fontScaleOverride) {
+                if (fontScaleOverride != null) {
+                    Density(density = baseDensity.density, fontScale = fontScaleOverride)
+                } else {
+                    baseDensity
+                }
             }
 
             CompositionLocalProvider(LocalDensity provides effectiveDensity) {
@@ -135,8 +190,8 @@ class MainActivity : ComponentActivity() {
                     contrast = contrast,
                     cvd = cvd,
                     reduceTransparency = reduceTransparency,
-                    disableMotion = shell.disableMotion,
-                    frozenMotionPhase = shell.frozenMotionPhase,
+                    disableMotion = rootState.disableMotion,
+                    frozenMotionPhase = rootState.frozenMotionPhase,
                     glowClaimant = claimant,
                     activeGlowTarget = activeGlowTarget,
                 ) {
@@ -274,3 +329,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+@Immutable
+private data class ActivityShellThemeSlice(
+    val privacyRedacted: Boolean,
+    val themeMode: ThemePreference,
+    val contrastMode: ContrastPreference,
+    val cvdMode: CvdPreference,
+    val disableMotion: Boolean,
+    val frozenMotionPhase: Float?,
+    val activeRoute: AppRoute,
+    val activeGlowTarget: String?,
+)
+
+@Immutable
+private data class ActivityRootState(
+    val privacyRedacted: Boolean,
+    val themeMode: ThemePreference,
+    val contrastMode: ContrastPreference,
+    val cvdMode: CvdPreference,
+    val disableMotion: Boolean,
+    val frozenMotionPhase: Float?,
+    val activeRoute: AppRoute,
+    val activeGlowTarget: String?,
+    val reviewCanLaunchWallet: Boolean,
+)
