@@ -128,6 +128,84 @@ export async function mintSignedSessionCookie(
   return { sid, cookieValue: `${sid}.${sig}` };
 }
 
+export const VERIFIED_SESSION_CACHE_MAX_SECRETS = 4;
+export const VERIFIED_SESSION_CACHE_MAX_ENTRIES = 512;
+export const VERIFIED_SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface VerifiedSessionEntry {
+  readonly sid: string;
+  readonly expiresAtMs: number;
+}
+
+/**
+ * Positive-only bounded LRU cache mapping `secret -> Map<rawCookieValue, Frozen<VerifiedSessionEntry>>`.
+ *
+ * Security invariants:
+ * 1. Populated STRICTLY after constant-time HMAC-SHA256 verification succeeds; malformed,
+ *    truncated, foreign-secret, or forged cookies NEVER enter the cache (zero cache-eviction DoS).
+ * 2. Bound to BOTH the exact trimmed cookie value AND the exact active signing secret; secret
+ *    rotation immediately misses the previous bucket.
+ * 3. Every cache hit re-checks `Date.now() < entry.expiresAtMs` and immediately evicts expired
+ *    entries so an expired cache entry is never returned.
+ * 4. Entries are `Object.freeze`-sealed and callers receive the immutable primitive `sid` string.
+ * 5. Pure JS `Map` + `Date.now()` — 100% Edge Runtime, Node, and RSC compatible.
+ */
+const verifiedSessionCache = new Map<string, Map<string, VerifiedSessionEntry>>();
+
+function lookupVerifiedSession(secret: string, value: string, nowMs: number): string | null {
+  const bucket = verifiedSessionCache.get(secret);
+  if (!bucket) return null;
+  const entry = bucket.get(value);
+  if (!entry) return null;
+  if (nowMs >= entry.expiresAtMs) {
+    bucket.delete(value);
+    if (bucket.size === 0) {
+      verifiedSessionCache.delete(secret);
+    }
+    return null;
+  }
+  // LRU refresh on live hit
+  bucket.delete(value);
+  bucket.set(value, entry);
+  return entry.sid;
+}
+
+function rememberVerifiedSession(secret: string, value: string, sid: string, nowMs: number): void {
+  let bucket = verifiedSessionCache.get(secret);
+  if (!bucket) {
+    if (verifiedSessionCache.size >= VERIFIED_SESSION_CACHE_MAX_SECRETS) {
+      const oldestSecret = verifiedSessionCache.keys().next().value;
+      if (oldestSecret !== undefined) verifiedSessionCache.delete(oldestSecret);
+    }
+    bucket = new Map<string, VerifiedSessionEntry>();
+    verifiedSessionCache.set(secret, bucket);
+  }
+  if (bucket.has(value)) {
+    bucket.delete(value);
+  } else if (bucket.size >= VERIFIED_SESSION_CACHE_MAX_ENTRIES) {
+    // Evict expired head entries first, then oldest LRU entry to enforce hard cap
+    for (const [k, existing] of bucket) {
+      if (nowMs >= existing.expiresAtMs) {
+        bucket.delete(k);
+      } else {
+        break;
+      }
+    }
+    while (bucket.size >= VERIFIED_SESSION_CACHE_MAX_ENTRIES) {
+      const oldestValue = bucket.keys().next().value;
+      if (oldestValue === undefined) break;
+      bucket.delete(oldestValue);
+    }
+  }
+  bucket.set(
+    value,
+    Object.freeze({
+      sid,
+      expiresAtMs: nowMs + VERIFIED_SESSION_CACHE_TTL_MS,
+    }),
+  );
+}
+
 /**
  * Verifies a signed `hpm_sid` cookie value and returns the validated `caller_sid`, or `null` if
  * the value is missing, malformed or carries a forged / foreign signature.
@@ -139,6 +217,8 @@ export async function verifySignedSessionCookie(
   if (!rawCookie || !secret) return null;
   const value = rawCookie.trim();
   if (value.length !== 32 + 1 + 43) return null;
+  const cachedSid = lookupVerifiedSession(secret, value, Date.now());
+  if (cachedSid !== null) return cachedSid;
   const dot = value.indexOf(".");
   if (dot !== 32) return null;
   const sid = value.slice(0, dot);
@@ -152,7 +232,11 @@ export async function verifySignedSessionCookie(
   } catch {
     return null;
   }
-  return constantTimeEqual(provided, expected) && CALLER_SID_PATTERN.test(sid) ? sid : null;
+  if (constantTimeEqual(provided, expected) && CALLER_SID_PATTERN.test(sid)) {
+    rememberVerifiedSession(secret, value, sid, Date.now());
+    return sid;
+  }
+  return null;
 }
 
 /** Serializes the `Set-Cookie` value: `hpm_sid=…; Path=/; HttpOnly; SameSite=Strict[; Secure]`. */
