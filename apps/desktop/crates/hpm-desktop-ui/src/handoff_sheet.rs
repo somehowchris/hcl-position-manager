@@ -11,6 +11,8 @@
 //! - Constrains viewport responsively (`max_width(790.0)`) with a sticky header, scrollable
 //!   body, and sticky footer so controls never clip at `960x620` or `AX3`/`AX5`.
 
+use std::borrow::Cow;
+
 use hpm_app_core::PairingSessionState;
 use hpm_app_core::signing_journal::{
     CoSignerBrief, SignerSignatureChip, SigningIntentStatus, WalletVerificationView,
@@ -85,14 +87,24 @@ pub fn humanize_intent_id(raw: &str) -> String {
     }
 }
 
-fn humanize_device_text(raw: &str) -> String {
-    raw.replace("ios · ", "iOS · ")
-        .replace("android · ", "Android · ")
-        .replace("macos · ", "macOS · ")
-        .replace("linux · ", "Linux · ")
-        .replace("windows · ", "Windows · ")
-        .replace("AwaitingPeerScan", "Awaiting QR scan")
-        .replace("AwaitingSasConfirm", "Awaiting SAS match")
+fn humanize_device_text(raw: &str) -> Cow<'_, str> {
+    const REPLACEMENTS: [(&str, &str); 7] = [
+        ("ios · ", "iOS · "),
+        ("android · ", "Android · "),
+        ("macos · ", "macOS · "),
+        ("linux · ", "Linux · "),
+        ("windows · ", "Windows · "),
+        ("AwaitingPeerScan", "Awaiting QR scan"),
+        ("AwaitingSasConfirm", "Awaiting SAS match"),
+    ];
+
+    let mut out: Cow<'_, str> = Cow::Borrowed(raw);
+    for (needle, replacement) in REPLACEMENTS {
+        if out.contains(needle) {
+            out = Cow::Owned(out.replace(needle, replacement));
+        }
+    }
+    out
 }
 
 /// Immutable view props for [`handoff_sheet`].
@@ -206,12 +218,16 @@ pub fn handoff_sheet<'a, Message: Clone + 'a>(
     let act_fg = to_iced(p.on_action);
     let bw = theme.materials.tokens.control_border_px;
 
-    let sas_formatted = if props.sas_code.trim().is_empty() {
-        "\u{2014}".to_owned()
+    let sas_formatted: Cow<'static, str> = if props.sas_code.trim().is_empty() {
+        Cow::Borrowed("—")
     } else {
-        format_visual_sas(&props.sas_code)
+        Cow::Owned(format_visual_sas(&props.sas_code))
     };
-    let intent_label = humanize_intent_id(&props.intent_id_short);
+    let intent_label: Cow<'_, str> = if props.intent_id_short.trim() == "preview_unsigned" {
+        Cow::Borrowed("Unsigned preview")
+    } else {
+        Cow::Borrowed(props.intent_id_short.as_str())
+    };
     let device_label = humanize_device_text(&props.paired_device);
     let can_dismiss = props.can_dismiss;
 
@@ -526,9 +542,9 @@ pub fn handoff_sheet<'a, Message: Clone + 'a>(
 
     let mut details = column![
         wallet_card,
-        kv("Intent", intent_label, false),
+        kv("Intent", intent_label.into_owned(), false),
         kv("Transport", props.transport_label.clone(), false),
-        kv("Device", device_label, false),
+        kv("Device", device_label.into_owned(), false),
         kv("Journal", props.journal_status.clone(), false),
         internal_digest_pill,
     ]
@@ -964,4 +980,53 @@ pub fn handoff_sheet<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::humanize_device_text;
+
+    fn reference_humanize_device_text(raw: &str) -> String {
+        raw.replace("ios · ", "iOS · ")
+            .replace("android · ", "Android · ")
+            .replace("macos · ", "macOS · ")
+            .replace("linux · ", "Linux · ")
+            .replace("windows · ", "Windows · ")
+            .replace("AwaitingPeerScan", "Awaiting QR scan")
+            .replace("AwaitingSasConfirm", "Awaiting SAS match")
+    }
+
+    #[test]
+    fn humanize_device_text_borrows_clean_and_matches_reference_on_slugs() {
+        let clean_cases = [
+            "",
+            "Not paired — scan pairing QR",
+            "iPhone 16 Pro · iOS · Paired",
+            "Pixel 9 · Android · Paired",
+            "MacBook Pro · macOS · Paired",
+        ];
+        for raw in clean_cases {
+            let actual = humanize_device_text(raw);
+            assert!(matches!(actual, Cow::Borrowed(_)));
+            assert_eq!(actual.as_ref(), reference_humanize_device_text(raw));
+        }
+
+        let slug_cases = [
+            "ios · Paired",
+            "android · Paired",
+            "macos · Paired",
+            "linux · Paired",
+            "windows · Paired",
+            "ios · AwaitingPeerScan",
+            "android · AwaitingSasConfirm",
+            "ios · android · macos · linux · windows · AwaitingPeerScan · AwaitingSasConfirm",
+        ];
+        for raw in slug_cases {
+            let actual = humanize_device_text(raw);
+            assert!(matches!(actual, Cow::Owned(_)));
+            assert_eq!(actual.as_ref(), reference_humanize_device_text(raw));
+        }
+    }
 }

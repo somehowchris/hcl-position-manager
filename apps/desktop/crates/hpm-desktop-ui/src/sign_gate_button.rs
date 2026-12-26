@@ -5,6 +5,8 @@
 //! [`sign_gate_hold_button`] with Latch ring coupling, progressive 6-character fingerprint
 //! illumination (`0..=6` chars), and reduced-motion two-step confirmation fallback.
 
+use std::borrow::Cow;
+
 use hpm_app_core::{ExportAuthorization, SignGateState, TtlBand};
 use hpm_desktop_theme::{
     DesktopTheme, GlacierSymbol, GlowArbitrator, GlowClaimant, HOLD_TO_ARM_MS, touch_targets,
@@ -81,6 +83,67 @@ pub const fn illuminated_fingerprint_chars(progress_bps: u16) -> usize {
     }
 }
 
+/// Printable ASCII slice (`0x20..=0x7E`) used to borrow 1-character `'static` slices with zero
+/// heap allocations in [`illuminated_fingerprint_row`].
+const ASCII_PRINTABLE: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+const DIM_BULLET_GLYPH: &str = "•";
+const ZERO_FALLBACK_GLYPH: &str = "0";
+const ELLIPSIS_GLYPH: &str = "…";
+
+#[inline]
+fn ascii_printable_static(b: u8) -> Option<&'static str> {
+    let idx = usize::from(b.checked_sub(b' ')?);
+    ASCII_PRINTABLE.get(idx..idx.saturating_add(1))
+}
+
+#[inline]
+fn char_to_glyph_slot(ch: char) -> Cow<'static, str> {
+    if ch.is_ascii()
+        && let Ok(b) = u8::try_from(u32::from(ch))
+        && let Some(s) = ascii_printable_static(b)
+    {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(ch.to_string())
+}
+
+/// Build the 6 progressive fingerprint glyph slots on the stack (`Cow::Borrowed` for all ASCII
+/// hex/printable characters and unlit bullets — zero heap allocations on the 60 Hz hot path).
+fn fingerprint_glyph_slots(digest_hex6: &str, lit_count: usize) -> [Cow<'static, str>; 6] {
+    let mut slots: [Cow<'static, str>; 6] = [
+        Cow::Borrowed(DIM_BULLET_GLYPH),
+        Cow::Borrowed(DIM_BULLET_GLYPH),
+        Cow::Borrowed(DIM_BULLET_GLYPH),
+        Cow::Borrowed(DIM_BULLET_GLYPH),
+        Cow::Borrowed(DIM_BULLET_GLYPH),
+        Cow::Borrowed(DIM_BULLET_GLYPH),
+    ];
+    let lit = lit_count.min(6);
+    if lit == 0 {
+        return slots;
+    }
+
+    if digest_hex6.is_ascii() {
+        let bytes = digest_hex6.as_bytes();
+        for (idx, slot) in slots.iter_mut().take(lit).enumerate() {
+            *slot = bytes
+                .get(idx)
+                .map_or(Cow::Borrowed(ZERO_FALLBACK_GLYPH), |&b| {
+                    ascii_printable_static(b)
+                        .map_or_else(|| Cow::Owned(char::from(b).to_string()), Cow::Borrowed)
+                });
+        }
+    } else {
+        let mut chars = digest_hex6.chars();
+        for slot in slots.iter_mut().take(lit) {
+            *slot = chars
+                .next()
+                .map_or(Cow::Borrowed(ZERO_FALLBACK_GLYPH), char_to_glyph_slot);
+        }
+    }
+    slots
+}
+
 /// Render a progressive 6-character monospace fingerprint strip illuminating `0..=6` characters
 /// as Hold-to-Arm advances across `720 ms` (`0..=10_000 bps`).
 #[must_use]
@@ -128,9 +191,9 @@ pub fn illuminated_fingerprint_row<'a, Message: 'a>(
         to_iced(p.line_hair)
     };
 
-    let chars: Vec<char> = digest_hex6.chars().take(6).collect();
+    let slots = fingerprint_glyph_slots(digest_hex6, lit_count);
     let mut strip = row![
-        text("\u{2026}")
+        text(ELLIPSIS_GLYPH)
             .size(theme.type_scale.hash_px)
             .font(font_mono())
             .color(prefix_color),
@@ -138,19 +201,14 @@ pub fn illuminated_fingerprint_row<'a, Message: 'a>(
     .spacing(3)
     .align_y(Alignment::Center);
 
-    for idx in 0..6_usize {
+    for (idx, glyph) in slots.into_iter().enumerate() {
         let is_lit = idx < lit_count;
-        let glyph_char = if is_lit {
-            chars.get(idx).copied().unwrap_or('0')
-        } else {
-            '\u{2022}'
-        };
         let bg = if is_lit { lit_bg } else { dim_bg };
         let fg = if is_lit { lit_fg } else { dim_fg };
         let border_c = if is_lit { lit_border } else { dim_border };
         strip = strip.push(
             container(
-                text(glyph_char.to_string())
+                text(glyph)
                     .size(theme.type_scale.hash_px)
                     .font(font_mono())
                     .color(fg),
@@ -756,5 +814,53 @@ impl<Message> canvas::Program<Message> for HoldProgressBarProgram {
             );
         }
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::{DIM_BULLET_GLYPH, fingerprint_glyph_slots, illuminated_fingerprint_chars};
+
+    fn reference_slots(digest_hex6: &str, lit_count: usize) -> [String; 6] {
+        let chars: Vec<char> = digest_hex6.chars().take(6).collect();
+        core::array::from_fn(|idx| {
+            if idx < lit_count {
+                chars.get(idx).copied().unwrap_or('0').to_string()
+            } else {
+                DIM_BULLET_GLYPH.to_owned()
+            }
+        })
+    }
+
+    #[test]
+    fn fingerprint_glyph_slots_match_reference_and_zero_alloc_on_ascii() {
+        let accented = char::from_u32(0x00E9).unwrap_or('e');
+        let greek = char::from_u32(0x03B1).unwrap_or('a');
+        let utf8_input = format!("{accented}b{greek}d9f00");
+
+        let inputs = [
+            "bc8299",
+            "ABCDEF",
+            "0123456789",
+            "a1",
+            "",
+            utf8_input.as_str(),
+        ];
+
+        for input in inputs {
+            for bps in [0_u16, 1_666, 1_667, 3_334, 5_000, 6_667, 8_334, 10_000] {
+                let lit = illuminated_fingerprint_chars(bps);
+                let actual = fingerprint_glyph_slots(input, lit);
+                let expected = reference_slots(input, lit);
+                for (slot, exp) in actual.iter().zip(expected.iter()) {
+                    assert_eq!(slot.as_ref(), exp.as_str());
+                    if input.is_ascii() {
+                        assert!(matches!(slot, Cow::Borrowed(_)));
+                    }
+                }
+            }
+        }
     }
 }
