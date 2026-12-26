@@ -935,37 +935,139 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   let assignedPrimaryOut = false;
   let assignedPrimaryIn = false;
 
-  tokenDeltas.forEach((td, i) => {
-    const recTd = asRec(td);
-    if (!recTd) return;
+  const formattedBlockNum = blockNum > 0 ? blockNum.toLocaleString("en-US") : "";
+  const defaultBlockLabel = blockNum > 0 ? `${blockChain} #${formattedBlockNum}` : blockChain;
+  const defaultMarkOutcome = normalizeOutcome(dv.mark_outcome);
+  const defaultUnwindOutcome = normalizeOutcome(dv.unwind_outcome);
+  const blockLabelByChain = new Map<string, string>([[blockChain, defaultBlockLabel]]);
+  const deltaChainByPrefix = new Map<string, string>();
+  const assetMetaCache = new Map<string, { symbol: string; decimals: number | null }>();
+
+  const formatUnsignedExactGrouped = (digits: string, decimals: number): string => {
+    const len = digits.length;
+    let start = 0;
+    while (start < len - 1 && digits.charCodeAt(start) === 48) start += 1;
+    const sigLen = len - start;
+
+    let intPart: string;
+    let fracPart: string;
+    if (decimals <= 0) {
+      intPart = start === 0 ? digits : digits.slice(start);
+      fracPart = "";
+    } else if (sigLen <= decimals) {
+      intPart = "0";
+      let fracEnd = len;
+      while (fracEnd > start && digits.charCodeAt(fracEnd - 1) === 48) fracEnd -= 1;
+      if (fracEnd === start) {
+        fracPart = "";
+      } else {
+        const leadingZeros = decimals - sigLen;
+        const tail = digits.slice(start, fracEnd);
+        fracPart = leadingZeros > 0 ? `${"0".repeat(leadingZeros)}${tail}` : tail;
+      }
+    } else {
+      const splitIdx = len - decimals;
+      intPart = digits.slice(start, splitIdx);
+      let fracEnd = len;
+      while (fracEnd > splitIdx && digits.charCodeAt(fracEnd - 1) === 48) fracEnd -= 1;
+      fracPart = fracEnd > splitIdx ? digits.slice(splitIdx, fracEnd) : "";
+    }
+
+    const intLen = intPart.length;
+    let groupedInt = intPart;
+    if (intLen > 3) {
+      const rem = intLen % 3;
+      let out = rem > 0 ? intPart.slice(0, rem) : intPart.slice(0, 3);
+      for (let pos = rem > 0 ? rem : 3; pos < intLen; pos += 3) {
+        out += `,${intPart.slice(pos, pos + 3)}`;
+      }
+      groupedInt = out;
+    }
+    return fracPart ? `${groupedInt}.${fracPart}` : groupedInt;
+  };
+
+  for (let i = 0; i < tokenDeltas.length; i += 1) {
+    const recTd = asRec(tokenDeltas[i]);
+    if (!recTd) continue;
     const assetRaw = strVal(recTd.asset);
-    const assetMeta = assetLabelFromId(assetRaw);
+    let assetMeta = assetMetaCache.get(assetRaw);
+    if (assetMeta === undefined) {
+      assetMeta = assetLabelFromId(assetRaw);
+      assetMetaCache.set(assetRaw, assetMeta);
+    }
     const deltaRaw = strVal(recTd.delta_raw_signed ?? recTd.delta_raw, "0");
-    const isOut = deltaRaw.startsWith("-");
-    const absRaw = deltaRaw.replace(/^[+-]/, "");
+    const firstCode = deltaRaw.charCodeAt(0);
+    const isOut = firstCode === 45;
+    const absRaw = firstCode === 45 || firstCode === 43 ? deltaRaw.slice(1) : deltaRaw;
 
     // Parse exact display label & symbol from backend `display` field (e.g. "+148.200000 AERO")
     const displayStr = strVal(recTd.display).trim();
-    const displayParts = displayStr ? displayStr.split(/\s+/) : [];
-    const parsedSymbol =
-      displayParts.length >= 2 ? displayParts.slice(1).join(" ") : assetMeta.symbol;
+    let parsedSymbol = assetMeta.symbol;
+    let firstDisplayToken = "";
+    if (displayStr) {
+      const spIdx = displayStr.indexOf(" ");
+      if (
+        spIdx > 0 &&
+        displayStr.indexOf(" ", spIdx + 1) === -1 &&
+        displayStr.indexOf("\t") === -1 &&
+        displayStr.indexOf("\n") === -1 &&
+        displayStr.indexOf("\r") === -1
+      ) {
+        firstDisplayToken = displayStr.slice(0, spIdx);
+        parsedSymbol = displayStr.slice(spIdx + 1);
+      } else {
+        const displayParts = displayStr.split(/\s+/);
+        firstDisplayToken = displayParts[0] ?? "";
+        if (displayParts.length >= 2) {
+          parsedSymbol = displayParts.slice(1).join(" ");
+        }
+      }
+    }
+
+    let isAsciiDigits = absRaw.length > 0;
+    for (let k = 0; k < absRaw.length; k += 1) {
+      const c = absRaw.charCodeAt(k);
+      if (c < 48 || c > 57) {
+        isAsciiDigits = false;
+        break;
+      }
+    }
     const rawQtyPart =
-      assetMeta.decimals !== null && /^[0-9]+$/.test(absRaw)
-        ? `${isOut ? "−" : "+"}${formatExactDecimalWithGrouping(absRaw, assetMeta.decimals)}`
-        : displayParts.length >= 1 && displayParts[0]
-          ? displayParts[0].replace(/^-/, "−")
+      assetMeta.decimals !== null && isAsciiDigits
+        ? `${isOut ? "−" : "+"}${formatUnsignedExactGrouped(absRaw, assetMeta.decimals)}`
+        : firstDisplayToken
+          ? firstDisplayToken.charCodeAt(0) === 45
+            ? `−${firstDisplayToken.slice(1)}`
+            : firstDisplayToken
           : `${isOut ? "−" : "+"}${absRaw} raw`;
 
     // Derive chain per delta from `<chain_id>:<address>` prefix when available
     const colonIdx = assetRaw.indexOf(":");
-    const deltaChain =
-      colonIdx > 0 ? normalizeChainDisplay(assetRaw.slice(0, colonIdx)) : blockChain;
+    let deltaChain: string;
+    if (colonIdx > 0) {
+      const prefix = assetRaw.slice(0, colonIdx);
+      const cachedChain = deltaChainByPrefix.get(prefix);
+      if (cachedChain !== undefined) {
+        deltaChain = cachedChain;
+      } else {
+        deltaChain = normalizeChainDisplay(prefix);
+        deltaChainByPrefix.set(prefix, deltaChain);
+      }
+    } else {
+      deltaChain = blockChain;
+    }
+
+    let blockLabel = blockLabelByChain.get(deltaChain);
+    if (blockLabel === undefined) {
+      blockLabel = blockNum > 0 ? `${deltaChain} #${formattedBlockNum}` : deltaChain;
+      blockLabelByChain.set(deltaChain, blockLabel);
+    }
 
     const explicitValBase = unit.decimal(recTd.value_base_raw);
     let markBase: string | null = explicitValBase;
     let exitBase: string | null = explicitValBase;
-    let rowMarkOutcome = normalizeOutcome(dv.mark_outcome);
-    let rowUnwindOutcome = normalizeOutcome(dv.unwind_outcome);
+    let rowMarkOutcome = defaultMarkOutcome;
+    let rowUnwindOutcome = defaultUnwindOutcome;
 
     if (explicitValBase === null) {
       if (isOut && !assignedPrimaryOut) {
@@ -996,14 +1098,14 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
       markOutcome: rowMarkOutcome,
       unwindOutcome: rowUnwindOutcome,
       source: "Local REVM simulation",
-      block: blockNum > 0 ? `${deltaChain} #${blockNum.toLocaleString("en-US")}` : deltaChain,
+      block: blockLabel,
       method: isOut
         ? "Wallet funding transfer"
         : markBase !== null
           ? "Simulated receipt & unwind check"
           : "Secondary protocol incentive delta",
     });
-  });
+  }
 
   if (flows.length === 0 && onchainMarkBase !== null) {
     flows.push(
@@ -1015,10 +1117,10 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
         formattedQty: "1 bundle",
         markBase: `-${onchainMarkBase}`,
         exitBase: `-${onchainMarkBase}`,
-        markOutcome: normalizeOutcome(dv.mark_outcome),
-        unwindOutcome: normalizeOutcome(dv.unwind_outcome),
+        markOutcome: defaultMarkOutcome,
+        unwindOutcome: defaultUnwindOutcome,
         source: "Local REVM simulation",
-        block: blockNum > 0 ? `${blockChain} #${blockNum.toLocaleString("en-US")}` : blockChain,
+        block: defaultBlockLabel,
         method: "Declared funding input",
       },
       {
@@ -1029,10 +1131,10 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
         formattedQty: "1 receipt",
         markBase: onchainMarkBase,
         exitBase: swapRealizableBase,
-        markOutcome: normalizeOutcome(dv.mark_outcome),
-        unwindOutcome: normalizeOutcome(dv.unwind_outcome),
+        markOutcome: defaultMarkOutcome,
+        unwindOutcome: defaultUnwindOutcome,
         source: "Local REVM simulation",
-        block: blockNum > 0 ? `${blockChain} #${blockNum.toLocaleString("en-US")}` : blockChain,
+        block: defaultBlockLabel,
         method: "Dual-valuation output",
       },
     );
@@ -1503,28 +1605,38 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
           principal > 0 ? Math.round(((yieldVal + incentives) / principal) * 10000) : null;
 
         // Deduplicated machine reason codes (views translate to concise plain language).
-        const reasonCodes: string[] = [];
-        const hasFrictionCode = (list: readonly string[]) =>
-          list.some((c) => c.includes("friction") || c.includes("spread"));
-        const hasHealthCode = (list: readonly string[]) => list.some((c) => c.includes("health"));
-        for (const flag of node.riskFlags) {
-          if (flag.includes("friction") || flag.includes("spread")) {
-            if (!hasFrictionCode(reasonCodes)) reasonCodes.push(flag);
-          } else if (flag.includes("health")) {
-            if (!hasHealthCode(reasonCodes)) reasonCodes.push(flag);
-          } else if (!reasonCodes.includes(flag)) {
-            reasonCodes.push(flag);
-          }
-        }
-        if (gap !== null && gap >= RISK_THRESHOLDS.spreadCapBps && !hasFrictionCode(reasonCodes)) {
-          reasonCodes.push("high_exit_friction");
-        } else if (gap !== null && gap >= RISK_THRESHOLDS.spreadElevatedBps && !hasFrictionCode(reasonCodes)) {
-          reasonCodes.push("exit_friction_band");
-        }
-        if (hf !== null && hf < RISK_THRESHOLDS.healthCautionBps && !hasHealthCode(reasonCodes)) {
-          reasonCodes.push("health_factor_low");
-        }
         const isException = riskBand === "critical" || riskBand === "elevated" || hasRisk;
+        let reasonCodes: string[] = [];
+        let exceptionNote: string | null = null;
+        if (isException) {
+          let hasFriction = false;
+          let hasHealth = false;
+          for (let fIdx = 0; fIdx < node.riskFlags.length; fIdx += 1) {
+            const flag = node.riskFlags[fIdx]!;
+            if (flag.includes("friction") || flag.includes("spread")) {
+              if (!hasFriction) {
+                hasFriction = true;
+                reasonCodes.push(flag);
+              }
+            } else if (flag.includes("health")) {
+              if (!hasHealth) {
+                hasHealth = true;
+                reasonCodes.push(flag);
+              }
+            } else if (!reasonCodes.includes(flag)) {
+              reasonCodes.push(flag);
+            }
+          }
+          if (gap !== null && gap >= RISK_THRESHOLDS.spreadCapBps && !hasFriction) {
+            reasonCodes.push("high_exit_friction");
+          } else if (gap !== null && gap >= RISK_THRESHOLDS.spreadElevatedBps && !hasFriction) {
+            reasonCodes.push("exit_friction_band");
+          }
+          if (hf !== null && hf < RISK_THRESHOLDS.healthCautionBps && !hasHealth) {
+            reasonCodes.push("health_factor_low");
+          }
+          exceptionNote = reasonCodes.join(" · ") || "exit_friction_band";
+        }
 
         out.push({
           positionId: node.positionId,
@@ -1532,7 +1644,9 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
           chain: node.chain,
           protocol: node.protocol,
           archetype: node.layerKind,
-          strategy: node.layerKind.replace(/_/g, " "),
+          strategy: node.layerKind.includes("_")
+            ? node.layerKind.replace(/_/g, " ")
+            : node.layerKind,
           riskBand,
           status,
           markBase: mark,
@@ -1547,11 +1661,11 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
           debtBase: Number(node.debtBase),
           accruedYieldBps,
           healthFactorBps: hf,
-          reasonCodes: isException ? reasonCodes : [],
-          exceptionNote: isException ? reasonCodes.join(" · ") || "exit_friction_band" : null,
+          reasonCodes,
+          exceptionNote,
         });
       }
-      walk(node.children);
+      if (node.children.length > 0) walk(node.children);
     }
   };
   walk(nodes);
@@ -1563,7 +1677,7 @@ function collectOwnedDenominations(nodes: readonly StrataNodeData[]): Set<string
   const walk = (list: readonly StrataNodeData[]) => {
     for (const node of list) {
       if (!node.isLookThroughOnly) denoms.add(node.baseCurrency);
-      walk(node.children);
+      if (node.children.length > 0) walk(node.children);
     }
   };
   walk(nodes);
@@ -1580,21 +1694,52 @@ function normalizePortfolioValuation(
   const mixedDenomination =
     ownedDenoms.size > 1 ||
     (ownedDenoms.size === 1 && !ownedDenoms.has(unit.symbol));
-  const total = (field: "markBase" | "exitBase", wireKey: string, outcomeKey: string) => {
-    if (rows.length === 0 || rows.some((row) => row[field] == null)) return null;
-    if (reported) {
-      return normalizeOutcome(reported[outcomeKey]) === "valued"
-        ? unit.decimal(reported[wireKey])
-        : null;
+
+  let hasMissingMark = rows.length === 0;
+  let hasMissingExit = rows.length === 0;
+  let markSum = 0;
+  let exitSum = 0;
+  let unvaluedCount = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const m = row.markBase;
+    const e = row.exitBase;
+    if (m == null) {
+      hasMissingMark = true;
+    } else {
+      markSum += m;
     }
+    if (e == null) {
+      hasMissingExit = true;
+    } else {
+      exitSum += e;
+    }
+    if (m == null || e == null) {
+      unvaluedCount += 1;
+    }
+  }
+
+  const formatFallbackSum = (sum: number): string | null => {
     if (unit.decimals === null || mixedDenomination) return null;
-    const sum = rows.reduce((acc, row) => acc + (row[field] ?? 0), 0);
     const scale = Math.min(unit.decimals, 6);
     const text = Number(sum.toFixed(scale)).toString();
     return text.includes(".") ? text : `${text}.00`;
   };
-  const markBase = total("markBase", "onchain_mark_base", "mark_outcome");
-  const exitBase = total("exitBase", "swap_realizable_base", "unwind_outcome");
+
+  const markBase = hasMissingMark
+    ? null
+    : reported
+      ? normalizeOutcome(reported.mark_outcome) === "valued"
+        ? unit.decimal(reported.onchain_mark_base)
+        : null
+      : formatFallbackSum(markSum);
+  const exitBase = hasMissingExit
+    ? null
+    : reported
+      ? normalizeOutcome(reported.unwind_outcome) === "valued"
+        ? unit.decimal(reported.swap_realizable_base)
+        : null
+      : formatFallbackSum(exitSum);
   const mark = Number(markBase);
   return {
     markBase,
@@ -1602,7 +1747,7 @@ function normalizePortfolioValuation(
     gapBps: markBase !== null && exitBase !== null && mark > 0
       ? Math.max(0, ((mark - Number(exitBase)) / mark) * 10_000)
       : null,
-    unvaluedCount: rows.filter((row) => row.markBase == null || row.exitBase == null).length,
+    unvaluedCount,
   };
 }
 
@@ -1683,6 +1828,93 @@ function historyTimestamp(raw: unknown): number | null {
     : null;
 }
 
+const ANALYZE_POW10: readonly number[] = [
+  1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+  1e18,
+];
+
+/** Exact UTC civil date (`YYYY-MM-DD`) matching `formatUtcIsoDate` without `Date` allocation. */
+function fastAnalyzeUtcIsoDate(unixSecs: number): string {
+  if (unixSecs <= 0) return "—";
+  if (unixSecs > 253402300799) return formatUtcIsoDate(unixSecs);
+  const z = Math.floor(unixSecs / 86400) + 719468;
+  const era = Math.floor((z >= 0 ? z : z - 146096) / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365,
+  );
+  let y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  if (m <= 2) y += 1;
+  return `${y}-${m < 10 ? `0${m}` : m}-${d < 10 ? `0${d}` : d}`;
+}
+
+/**
+ * Exact IEEE-754 safe-integer base-unit scaling: for `|n| <= 2^53 - 1` and `0 <= decimals <= 18`,
+ * `10^decimals` is exact in IEEE-754 binary64, so `n / POW10[decimals]` is guaranteed bit-identical
+ * to `Number(scaleRawToDecimalString(String(n), decimals))` (with `n === 0` normalized to `+0`).
+ */
+function fastUnitNumeric(
+  raw: unknown,
+  decimals: number,
+  unit: ReturnType<typeof baseUnit>,
+): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (decimals >= 0 && decimals < ANALYZE_POW10.length) {
+    const scale = ANALYZE_POW10[decimals]!;
+    if (typeof raw === "number") {
+      if (!Number.isSafeInteger(raw)) return null;
+      return raw === 0 ? 0 : raw / scale;
+    }
+    if (typeof raw === "string") {
+      const len = raw.length;
+      if (len > 0) {
+        const c0 = raw.charCodeAt(0);
+        const cLast = raw.charCodeAt(len - 1);
+        if (c0 > 0x20 && c0 < 0x7f && cLast > 0x20 && cLast < 0x7f) {
+          let i = 0;
+          let neg = false;
+          if (c0 === 45) {
+            neg = true;
+            i = 1;
+          } else if (c0 === 43) {
+            i = 1;
+          }
+          if (i < len) {
+            let val = 0;
+            let sig = 0;
+            let ok = true;
+            for (; i < len; i += 1) {
+              const ch = raw.charCodeAt(i);
+              if (ch < 48 || ch > 57) {
+                ok = false;
+                break;
+              }
+              const d = ch - 48;
+              if (sig > 0 || d !== 0) {
+                sig += 1;
+                if (sig > 15) {
+                  ok = false;
+                  break;
+                }
+                val = val * 10 + d;
+              }
+            }
+            if (ok) {
+              return val === 0 ? 0 : (neg ? -val : val) / scale;
+            }
+          }
+        }
+      }
+    }
+  }
+  const dec = unit.decimal(raw);
+  return dec === null ? null : Number(dec);
+}
+
 export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
   const rec = asRec(raw);
   if (!rec) return null;
@@ -1707,63 +1939,97 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
   const unit = baseUnit(exp.base_currency);
   // Unknown precision cannot support a reconciled series or an export.
   if (unit.decimals === null) return null;
+  const unitDecimals = unit.decimals;
   const baseCurrency = unit.symbol;
+
+  const chainDisplayCache = new Map<string, string>();
+  const resolveChainDisplay = (rawChain: unknown): string => {
+    if (typeof rawChain === "string") {
+      let cached = chainDisplayCache.get(rawChain);
+      if (cached === undefined) {
+        cached = normalizeChainDisplay(rawChain);
+        chainDisplayCache.set(rawChain, cached);
+      }
+      return cached;
+    }
+    return normalizeChainDisplay(rawChain);
+  };
 
   // NOTE: attribution fields in `series` (yield, fees, incentives, gas, PnL) are CUMULATIVE
   // to each checkpoint. Consumers must read the final value — never sum across checkpoints.
-  const checkpoints: HistoricalCheckpoint[] = rawSeries.map((row) => {
-    const r = asRec(row) ?? {};
+  const checkpoints: HistoricalCheckpoint[] = [];
+  for (let i = 0; i < rawSeries.length; i += 1) {
+    const r = asRec(rawSeries[i]) ?? {};
     const ts = numVal(r.timestamp_unix_secs, 0);
-    const markStr = unit.decimal(r.onchain_mark_base_raw);
-    const exitStr = unit.decimal(r.swap_realizable_base_raw);
+    const markVal = fastUnitNumeric(r.onchain_mark_base_raw, unitDecimals, unit);
+    const exitVal = fastUnitNumeric(r.swap_realizable_base_raw, unitDecimals, unit);
     const rawComp = strVal(r.completeness, "complete").toLowerCase();
     const completeness: HistoricalCheckpoint["completeness"] =
-      rawComp === "unavailable" || rawComp === "unpriced" || markStr === null
+      rawComp === "unavailable" || rawComp === "unpriced" || markVal === null
         ? "unpriced"
         : rawComp === "partial"
           ? "partial"
           : "complete";
+    const isPriced = completeness !== "unpriced";
     const twrBps = nullableNum(r.cumulative_twr_bps);
-    const extCf = Number(unit.decimal(r.external_cashflow_base_raw) ?? "0");
-    const borrow = unit.numeric(r.borrow_interest_base_raw ?? r.borrow_interest_paid_base_raw);
+    const extCf = fastUnitNumeric(r.external_cashflow_base_raw, unitDecimals, unit) ?? 0;
+    const borrow = fastUnitNumeric(
+      r.borrow_interest_base_raw ?? r.borrow_interest_paid_base_raw,
+      unitDecimals,
+      unit,
+    );
+    const protoFee = fastUnitNumeric(r.protocol_fees_base_raw, unitDecimals, unit) ?? 0;
+    const gasFee = fastUnitNumeric(r.gas_fees_base_raw, unitDecimals, unit) ?? 0;
 
-    return {
+    let twrIndex: number | null = null;
+    if (isPriced && twrBps !== null) {
+      twrIndex =
+        Number.isSafeInteger(twrBps) && twrBps >= -10_000_000 && twrBps <= 10_000_000
+          ? (10000 + twrBps) / 100
+          : Number((100 * (1 + twrBps / 10000)).toFixed(2));
+    }
+
+    checkpoints.push({
       timestampUnixSecs: ts,
-      dateLabel: ts > 0 ? formatUtcIsoDate(ts) : "—",
-      chain: normalizeChainDisplay(r.chain),
+      dateLabel: fastAnalyzeUtcIsoDate(ts),
+      chain: resolveChainDisplay(r.chain),
       blockNumber: numVal(r.block_number, 0),
       blockHash: strVal(r.block_hash),
-      onchainMarkBase: completeness !== "unpriced" && markStr !== null ? Number(markStr) : null,
-      swapRealizableBase: completeness !== "unpriced" && exitStr !== null ? Number(exitStr) : null,
-      exitGapBps: completeness !== "unpriced" && exitStr !== null ? nullableNum(r.inefficiency_gap_bps) : null,
-      twrIndex: completeness !== "unpriced" && twrBps !== null ? Number((100 * (1 + twrBps / 10000)).toFixed(2)) : null,
+      onchainMarkBase: isPriced && markVal !== null ? markVal : null,
+      swapRealizableBase: isPriced && exitVal !== null ? exitVal : null,
+      exitGapBps: isPriced && exitVal !== null ? nullableNum(r.inefficiency_gap_bps) : null,
+      twrIndex,
       mwrBps: nullableNum(r.cumulative_mwr_bps),
       externalCashflowBase: extCf,
-      nativeYieldBase: Number(unit.decimal(r.native_yield_base_raw) ?? "0"),
-      swapFeesBase: Number(unit.decimal(r.swap_fees_base_raw) ?? "0"),
-      incentivesBase: Number(unit.decimal(r.incentives_base_raw) ?? "0"),
-      protocolFeesBase: -Math.abs(
-        Number(unit.decimal(r.protocol_fees_base_raw) ?? "0"),
-      ),
-      gasFeesBase: -Math.abs(Number(unit.decimal(r.gas_fees_base_raw) ?? "0")),
+      nativeYieldBase: fastUnitNumeric(r.native_yield_base_raw, unitDecimals, unit) ?? 0,
+      swapFeesBase: fastUnitNumeric(r.swap_fees_base_raw, unitDecimals, unit) ?? 0,
+      incentivesBase: fastUnitNumeric(r.incentives_base_raw, unitDecimals, unit) ?? 0,
+      protocolFeesBase: -Math.abs(protoFee),
+      gasFeesBase: -Math.abs(gasFee),
       borrowInterestBase: borrow === null ? null : -Math.abs(borrow),
-      realizedPnlBase: unit.numeric(r.realized_pnl_base_raw),
-      unrealizedPnlBase: unit.numeric(r.unrealized_pnl_base_raw),
+      realizedPnlBase: fastUnitNumeric(r.realized_pnl_base_raw, unitDecimals, unit),
+      unrealizedPnlBase: fastUnitNumeric(r.unrealized_pnl_base_raw, unitDecimals, unit),
       eventTag: extCf > 0 ? "deposit" : extCf < 0 ? "withdraw" : undefined,
       completeness,
-    };
-  });
+    });
+  }
 
+  const lotAssetCache = new Map<string, { symbol: string; decimals: number | null }>();
   const lots: CostBasisLotRow[] = rawLots.map((l) => {
     const lr = asRec(l) ?? {};
     const acq = numVal(lr.acquired_unix_secs, 0);
     const disposed = numVal(lr.disposed_unix_secs, 0);
-    const assetMeta = assetLabelFromId(strVal(lr.asset));
-    const costBasis = Number(unit.decimal(lr.cost_basis_base_raw) ?? "0");
+    const assetStr = strVal(lr.asset);
+    let assetMeta = lotAssetCache.get(assetStr);
+    if (assetMeta === undefined) {
+      assetMeta = assetLabelFromId(assetStr);
+      lotAssetCache.set(assetStr, assetMeta);
+    }
+    const costBasis = fastUnitNumeric(lr.cost_basis_base_raw, unitDecimals, unit) ?? 0;
     return {
       lotId: `LOT-${numVal(lr.lot_id, 0)}`,
-      acquiredUtc: acq > 0 ? formatUtcIsoDate(acq) : "—",
-      disposedUtc: disposed > 0 ? formatUtcIsoDate(disposed) : null,
+      acquiredUtc: fastAnalyzeUtcIsoDate(acq),
+      disposedUtc: disposed > 0 ? fastAnalyzeUtcIsoDate(disposed) : null,
       asset: assetMeta.symbol,
       // Never substitute the chain name for an unknown protocol.
       protocol: strVal(lr.protocol),
