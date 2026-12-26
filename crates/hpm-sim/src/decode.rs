@@ -2,6 +2,9 @@
 //! and verified `ContractRegistry` ABIs via `alloy-dyn-abi`) plus ERC-20 / Safe / registry event
 //! log decoding.
 
+use core::fmt::Write as _;
+use std::cell::RefCell;
+
 use alloy_dyn_abi::{DynSolValue, EventExt, JsonAbiExt};
 use alloy_primitives::{Address, B256, Log, U256, b256};
 use alloy_sol_types::{Panic, Revert, SolError, sol};
@@ -250,6 +253,262 @@ pub fn decode_revert_data(
     }
 }
 
+const EIP55_CACHE_SETS: usize = 64;
+const EIP55_CACHE_MASK: usize = EIP55_CACHE_SETS - 1;
+const ERC20_SUMMARY_DEFAULT_CAP: usize = 144;
+const ERC20_SUMMARY_WIDE_CAP: usize = 192;
+const SAFE_MODULE_SUMMARY_CAP: usize = 49;
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+#[derive(Clone, Copy)]
+struct Eip55CacheSet {
+    ways: [Option<(Address, [u8; 42])>; 2],
+    next_victim: u8,
+}
+
+impl Eip55CacheSet {
+    const fn empty() -> Self {
+        Self {
+            ways: [None, None],
+            next_victim: 0,
+        }
+    }
+}
+
+thread_local! {
+    static EIP55_FORMAT_CACHE: RefCell<[Eip55CacheSet; EIP55_CACHE_SETS]> =
+        const { RefCell::new([Eip55CacheSet::empty(); EIP55_CACHE_SETS]) };
+}
+
+/// Zero-`as` 20-byte XOR-fold hash indexing into the 64×2-way EIP-55 formatter cache.
+#[inline]
+fn eip55_set_index(addr: Address) -> usize {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let w2 = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
+    let mut h = w0 ^ w1.rotate_left(21) ^ w2.rotate_left(43);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    let [low, ..] = h.to_le_bytes();
+    usize::from(low) & EIP55_CACHE_MASK
+}
+
+/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using a thread-local
+/// 64×2-way set-associative cache with zero heap allocation.
+#[inline]
+fn format_address_eip55_cached(addr: Address) -> [u8; 42] {
+    let set_idx = eip55_set_index(addr);
+    let cached = EIP55_FORMAT_CACHE.try_with(|cell| {
+        if let Ok(mut table) = cell.try_borrow_mut()
+            && let Some(set) = table.get_mut(set_idx)
+        {
+            for (way_idx, entry) in set.ways.iter().enumerate() {
+                if let Some((cached_addr, formatted)) = entry
+                    && *cached_addr == addr
+                {
+                    set.next_victim = u8::from(way_idx == 0);
+                    return *formatted;
+                }
+            }
+            let mut buf = [0u8; 42];
+            let _ = addr.to_checksum_raw(&mut buf, None);
+            let victim = usize::from(set.next_victim & 1);
+            if let Some(slot) = set.ways.get_mut(victim) {
+                *slot = Some((addr, buf));
+                set.next_victim = u8::from(victim == 0);
+            }
+            return buf;
+        }
+        let mut buf = [0u8; 42];
+        let _ = addr.to_checksum_raw(&mut buf, None);
+        buf
+    });
+    cached.unwrap_or_else(|_| {
+        let mut buf = [0u8; 42];
+        let _ = addr.to_checksum_raw(&mut buf, None);
+        buf
+    })
+}
+
+#[inline]
+fn push_eip55_address(out: &mut String, addr: Address, buf: &[u8; 42]) {
+    if let Ok(s) = core::str::from_utf8(buf) {
+        out.push_str(s);
+    } else {
+        let _ = write!(out, "{addr}");
+    }
+}
+
+/// Writes `chunk` into `buf[..pos]` from right to left; when `pad_to_19` is true, left-pads with
+/// leading ASCII `'0'` digits to exactly 19 decimal characters.
+#[inline]
+fn write_u64_dec_chunk(mut chunk: u64, buf: &mut [u8; 40], pos: &mut usize, min_digits: usize) {
+    let end = *pos;
+    while chunk >= 100 {
+        let rem = usize::try_from(chunk % 100).unwrap_or(0);
+        chunk /= 100;
+        let lut_idx = rem.wrapping_mul(2);
+        let hi = DEC_DIGITS_LUT.get(lut_idx).copied().unwrap_or(b'0');
+        let lo = DEC_DIGITS_LUT
+            .get(lut_idx.wrapping_add(1))
+            .copied()
+            .unwrap_or(b'0');
+        *pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(*pos) {
+            *slot = lo;
+        }
+        *pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(*pos) {
+            *slot = hi;
+        }
+    }
+    if chunk >= 10 {
+        let lut_idx = usize::try_from(chunk).unwrap_or(0).wrapping_mul(2);
+        let hi = DEC_DIGITS_LUT.get(lut_idx).copied().unwrap_or(b'0');
+        let lo = DEC_DIGITS_LUT
+            .get(lut_idx.wrapping_add(1))
+            .copied()
+            .unwrap_or(b'0');
+        *pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(*pos) {
+            *slot = lo;
+        }
+        *pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(*pos) {
+            *slot = hi;
+        }
+    } else {
+        let digit = u8::try_from(chunk).unwrap_or(0);
+        *pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(*pos) {
+            *slot = b'0'.wrapping_add(digit);
+        }
+    }
+    let target_start = end.saturating_sub(min_digits);
+    while *pos > target_start {
+        *pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(*pos) {
+            *slot = b'0';
+        }
+    }
+}
+
+/// Formats `value` as ASCII base-10 digits inside stack buffer `buf` with zero heap allocation
+/// and at most two 128-bit divisions across the full `0..=u128::MAX` domain.
+#[inline]
+fn format_u128_decimal(mut value: u128, buf: &mut [u8; 40]) -> &str {
+    const TEN_POW_19: u128 = 10_000_000_000_000_000_000;
+    let mut pos = buf.len();
+    while value >= TEN_POW_19 {
+        let rem = u64::try_from(value % TEN_POW_19).unwrap_or(0);
+        value /= TEN_POW_19;
+        write_u64_dec_chunk(rem, buf, &mut pos, 19);
+    }
+    let head = u64::try_from(value).unwrap_or(0);
+    write_u64_dec_chunk(head, buf, &mut pos, 1);
+    buf.get(pos..)
+        .and_then(|slice| core::str::from_utf8(slice).ok())
+        .unwrap_or("0")
+}
+
+#[inline]
+fn format_erc20_transfer_or_approval_summary(
+    first_label: &str,
+    first_addr: Address,
+    second_label: &str,
+    second_addr: Address,
+    value: U256,
+) -> String {
+    let first_buf = format_address_eip55_cached(first_addr);
+    let second_buf = format_address_eip55_cached(second_addr);
+    u128::try_from(value).map_or_else(
+        |_| {
+            let mut out = String::with_capacity(ERC20_SUMMARY_WIDE_CAP);
+            out.push_str(first_label);
+            push_eip55_address(&mut out, first_addr, &first_buf);
+            out.push_str(second_label);
+            push_eip55_address(&mut out, second_addr, &second_buf);
+            out.push_str(", value=");
+            let _ = write!(out, "{value}");
+            out
+        },
+        |val_u128| {
+            let mut dec_buf = [0u8; 40];
+            let digits = format_u128_decimal(val_u128, &mut dec_buf);
+            let exact_len = first_label
+                .len()
+                .saturating_add(42)
+                .saturating_add(second_label.len())
+                .saturating_add(42)
+                .saturating_add(8)
+                .saturating_add(digits.len());
+            let mut out = String::with_capacity(exact_len.max(ERC20_SUMMARY_DEFAULT_CAP));
+            out.push_str(first_label);
+            push_eip55_address(&mut out, first_addr, &first_buf);
+            out.push_str(second_label);
+            push_eip55_address(&mut out, second_addr, &second_buf);
+            out.push_str(", value=");
+            out.push_str(digits);
+            out
+        },
+    )
+}
+
+#[inline]
+fn decode_safe_module_event(
+    log: &Log,
+    log_topics: &[B256],
+    event_name: &'static str,
+) -> DecodedEventDto {
+    let module = log_topics
+        .get(1)
+        .map(|t| Address::from_word(*t))
+        .or_else(|| log.data.data.get(12..32).map(Address::from_slice))
+        .unwrap_or(Address::ZERO);
+    let module_buf = format_address_eip55_cached(module);
+    let mut summary = String::with_capacity(SAFE_MODULE_SUMMARY_CAP);
+    summary.push_str("module=");
+    push_eip55_address(&mut summary, module, &module_buf);
+    DecodedEventDto {
+        emitter: log.address,
+        event_name: event_name.to_owned(),
+        summary,
+    }
+}
+
 /// Decodes a single EVM [`Log`] against well-known ERC-20 / Safe signatures and optional
 /// `ContractRegistry` ABIs.
 #[must_use]
@@ -276,13 +535,16 @@ pub fn decode_log_event(
             log.data.data.get(0..32),
         )
     {
-        let from = Address::from_word(*t1);
-        let to = Address::from_word(*t2);
-        let val = U256::from_be_slice(word);
         return DecodedEventDto {
             emitter: log.address,
             event_name: "Transfer".to_owned(),
-            summary: format!("from={from}, to={to}, value={val}"),
+            summary: format_erc20_transfer_or_approval_summary(
+                "from=",
+                Address::from_word(*t1),
+                ", to=",
+                Address::from_word(*t2),
+                U256::from_be_slice(word),
+            ),
         };
     }
 
@@ -295,40 +557,25 @@ pub fn decode_log_event(
             log.data.data.get(0..32),
         )
     {
-        let owner = Address::from_word(*t1);
-        let spender = Address::from_word(*t2);
-        let val = U256::from_be_slice(word);
         return DecodedEventDto {
             emitter: log.address,
             event_name: "Approval".to_owned(),
-            summary: format!("owner={owner}, spender={spender}, value={val}"),
+            summary: format_erc20_transfer_or_approval_summary(
+                "owner=",
+                Address::from_word(*t1),
+                ", spender=",
+                Address::from_word(*t2),
+                U256::from_be_slice(word),
+            ),
         };
     }
 
     if event_sig == SAFE_MODULE_FAILURE_TOPIC {
-        let module = log_topics
-            .get(1)
-            .map(|t| Address::from_word(*t))
-            .or_else(|| log.data.data.get(12..32).map(Address::from_slice))
-            .unwrap_or(Address::ZERO);
-        return DecodedEventDto {
-            emitter: log.address,
-            event_name: "ExecutionFromModuleFailure".to_owned(),
-            summary: format!("module={module}"),
-        };
+        return decode_safe_module_event(log, log_topics, "ExecutionFromModuleFailure");
     }
 
     if event_sig == SAFE_MODULE_SUCCESS_TOPIC {
-        let module = log_topics
-            .get(1)
-            .map(|t| Address::from_word(*t))
-            .or_else(|| log.data.data.get(12..32).map(Address::from_slice))
-            .unwrap_or(Address::ZERO);
-        return DecodedEventDto {
-            emitter: log.address,
-            event_name: "ExecutionFromModuleSuccess".to_owned(),
-            summary: format!("module={module}"),
-        };
+        return decode_safe_module_event(log, log_topics, "ExecutionFromModuleSuccess");
     }
 
     if let Some(reg) = registry
@@ -643,5 +890,154 @@ mod tests {
             "expected SnapshotBalanceTooLarge, got {}",
             dec_snap.reason
         );
+    }
+
+    #[test]
+    fn eip55_cache_hits_misses_evictions_match_reference_checksum_across_256_addresses() {
+        use super::format_address_eip55_cached;
+
+        // 256 addresses exceed 64x2 = 128 cache capacity, guaranteeing evictions + refills.
+        let mut addrs = Vec::with_capacity(260);
+        addrs.push(Address::ZERO);
+        addrs.push(Address::repeat_byte(0xff));
+        for i in 0u32..258u32 {
+            let h = keccak256(i.to_be_bytes());
+            addrs.push(Address::from_slice(&h.0[12..32]));
+        }
+
+        // First pass: cold fills + set evictions.
+        for &addr in &addrs {
+            let cached_bytes = format_address_eip55_cached(addr);
+            let cached_str = core::str::from_utf8(&cached_bytes).expect("valid UTF-8");
+            assert_eq!(
+                cached_str,
+                addr.to_checksum(None),
+                "cold cached EIP-55 mismatch for {addr}"
+            );
+            assert_eq!(
+                cached_str,
+                format!("{addr}"),
+                "cached EIP-55 must match Address::Display"
+            );
+        }
+
+        // Second pass (reverse order): hits + re-fills of evicted entries.
+        for &addr in addrs.iter().rev() {
+            let cached_bytes = format_address_eip55_cached(addr);
+            let cached_str = core::str::from_utf8(&cached_bytes).expect("valid UTF-8");
+            assert_eq!(
+                cached_str,
+                addr.to_checksum(None),
+                "warm/re-filled cached EIP-55 mismatch for {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_approval_and_safe_module_formatting_match_reference_across_u128_and_u256_edges() {
+        use alloy_primitives::{Bytes, Log, LogData};
+
+        use super::{
+            SAFE_MODULE_FAILURE_TOPIC, SAFE_MODULE_SUCCESS_TOPIC, decode_log_event,
+            format_u128_decimal,
+        };
+
+        let edge_u128s: [u128; 17] = [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999,
+            1_000_000,
+            u128::from(u64::MAX) - 1,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            10_000_000_000_000_000_000 - 1,
+            10_000_000_000_000_000_000,
+            10_000_000_000_000_000_000 + 1,
+            100_000_000_000_000_000_000_000_000_000_000_000_000,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for n in edge_u128s {
+            let mut buf = [0u8; 40];
+            assert_eq!(
+                format_u128_decimal(n, &mut buf),
+                n.to_string(),
+                "stack u128 decimal formatting mismatch for {n}"
+            );
+        }
+
+        let mut edge_u256s: Vec<U256> = edge_u128s.into_iter().map(U256::from).collect();
+        edge_u256s.push(U256::from(u128::MAX) + U256::from(1u8));
+        edge_u256s.push(U256::MAX - U256::from(1u8));
+        edge_u256s.push(U256::MAX);
+
+        let token = Address::repeat_byte(0xaa);
+        for (idx, &val) in edge_u256s.iter().enumerate() {
+            let idx_u64 = u64::try_from(idx).unwrap_or(0);
+            let h1 = keccak256(idx_u64.to_be_bytes());
+            let h2 = keccak256((idx_u64 + 1_000).to_be_bytes());
+            let a = Address::from_slice(&h1.0[12..32]);
+            let b = Address::from_slice(&h2.0[12..32]);
+
+            let transfer_log = Log {
+                address: token,
+                data: LogData::new_unchecked(
+                    vec![erc20_transfer_topic(), a.into_word(), b.into_word()],
+                    Bytes::copy_from_slice(&val.to_be_bytes::<32>()),
+                ),
+            };
+            let decoded_t = decode_log_event(&transfer_log, None, ChainId(1));
+            assert_eq!(decoded_t.event_name, "Transfer");
+            assert_eq!(
+                decoded_t.summary,
+                format!(
+                    "from={}, to={}, value={val}",
+                    a.to_checksum(None),
+                    b.to_checksum(None)
+                ),
+                "Transfer summary mismatch for value={val}"
+            );
+
+            let approval_log = Log {
+                address: token,
+                data: LogData::new_unchecked(
+                    vec![erc20_approval_topic(), a.into_word(), b.into_word()],
+                    Bytes::copy_from_slice(&val.to_be_bytes::<32>()),
+                ),
+            };
+            let decoded_a = decode_log_event(&approval_log, None, ChainId(1));
+            assert_eq!(decoded_a.event_name, "Approval");
+            assert_eq!(
+                decoded_a.summary,
+                format!(
+                    "owner={}, spender={}, value={val}",
+                    a.to_checksum(None),
+                    b.to_checksum(None)
+                ),
+                "Approval summary mismatch for value={val}"
+            );
+        }
+
+        // Safe module failure & success formatting parity.
+        let module = Address::from_slice(&keccak256(b"safe-module").0[12..32]);
+        for (topic, expected_name) in [
+            (SAFE_MODULE_FAILURE_TOPIC, "ExecutionFromModuleFailure"),
+            (SAFE_MODULE_SUCCESS_TOPIC, "ExecutionFromModuleSuccess"),
+        ] {
+            let log = Log {
+                address: token,
+                data: LogData::new_unchecked(vec![topic, module.into_word()], Bytes::new()),
+            };
+            let decoded = decode_log_event(&log, None, ChainId(1));
+            assert_eq!(decoded.event_name, expected_name);
+            assert_eq!(
+                decoded.summary,
+                format!("module={}", module.to_checksum(None))
+            );
+        }
     }
 }
