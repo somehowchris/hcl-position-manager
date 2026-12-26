@@ -105,105 +105,57 @@ fn clean_run_against_committed_goldens_passes_and_emits_offline_trace() {
     assert!(!html.contains("http://"));
 }
 
-#[test]
-fn injected_faults_catch_visual_a11y_target_and_motion_regressions() {
+fn run_injected_fault(platform_label: &str, fault: FaultInjection) -> HarnessReport {
     let tmp = TempDir::new().expect("tempdir");
-
-    // 1. Visual shift catches both perceptual pixel diff and layout shift
-    let shift_out = tmp.path().join("fault-shift");
-    let shift_code = run_cli(&Cli {
+    let out = tmp.path().join("fault-run");
+    let code = run_cli(&Cli {
         command: Command::Run(make_run_args(
             committed_goldens(),
-            shift_out.clone(),
-            "linux-desktop",
-            FaultInjection::VisualShift,
+            out.clone(),
+            platform_label,
+            fault,
             false,
         )),
     })
     .expect("run executes");
-    assert_eq!(shift_code, HarnessExitCode::Regression);
-    let shift_rep = read_report(&shift_out);
+    assert_eq!(code, HarnessExitCode::Regression);
+    read_report(&out)
+}
+
+#[test]
+fn injected_fault_visual_shift_catches_pixel_and_layout_regressions() {
+    let shift_rep = run_injected_fault("linux-desktop", FaultInjection::VisualShift);
     assert!(shift_rep.visual_changes_detected);
     assert!(shift_rep.a11y_regressions_detected);
+}
 
-    // 2. Color drift catches perceptual YIQ/SSIM degradation
-    let color_out = tmp.path().join("fault-color");
-    let color_code = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            color_out.clone(),
-            "macos-desktop",
-            FaultInjection::ColorDrift,
-            false,
-        )),
-    })
-    .expect("run executes");
-    assert_eq!(color_code, HarnessExitCode::Regression);
-    let color_rep = read_report(&color_out);
+#[test]
+fn injected_fault_color_drift_catches_perceptual_degradation() {
+    let color_rep = run_injected_fault("macos-desktop", FaultInjection::ColorDrift);
     assert!(color_rep.visual_changes_detected);
+}
 
-    // 3. A11y label mutation catches semantic delta
-    let a11y_out = tmp.path().join("fault-a11y-label");
-    let a11y_code = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            a11y_out.clone(),
-            "linux-desktop",
-            FaultInjection::A11yLabel,
-            false,
-        )),
-    })
-    .expect("run executes");
-    assert_eq!(a11y_code, HarnessExitCode::Regression);
-    let a11y_rep = read_report(&a11y_out);
+#[test]
+fn injected_fault_a11y_label_catches_semantic_delta() {
+    let a11y_rep = run_injected_fault("linux-desktop", FaultInjection::A11yLabel);
     assert!(a11y_rep.a11y_regressions_detected);
+}
 
-    // 4. Touch-target regression catches 44pt iOS/watchOS & 24px desktop violations
-    let target_out = tmp.path().join("fault-target");
-    let target_code = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            target_out.clone(),
-            "ios-simulator",
-            FaultInjection::A11yTargetSize,
-            false,
-        )),
-    })
-    .expect("run executes");
-    assert_eq!(target_code, HarnessExitCode::Regression);
-    let target_rep = read_report(&target_out);
+#[test]
+fn injected_fault_a11y_target_size_catches_touch_target_violations() {
+    let target_rep = run_injected_fault("ios-simulator", FaultInjection::A11yTargetSize);
     assert!(target_rep.a11y_regressions_detected);
+}
 
-    // 5. Frame jank catches dropped animation frames
-    let jank_out = tmp.path().join("fault-jank");
-    let jank_code = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            jank_out.clone(),
-            "ios-simulator",
-            FaultInjection::FrameJank,
-            false,
-        )),
-    })
-    .expect("run executes");
-    assert_eq!(jank_code, HarnessExitCode::Regression);
-    let jank_rep = read_report(&jank_out);
+#[test]
+fn injected_fault_frame_jank_catches_dropped_animation_frames() {
+    let jank_rep = run_injected_fault("ios-simulator", FaultInjection::FrameJank);
     assert!(jank_rep.motion_regressions_detected);
+}
 
-    // 6. Combined fault mode triggers visual + a11y + motion simultaneously
-    let all_out = tmp.path().join("fault-all");
-    let all_code = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            all_out.clone(),
-            "windows-desktop",
-            FaultInjection::All,
-            false,
-        )),
-    })
-    .expect("run executes");
-    assert_eq!(all_code, HarnessExitCode::Regression);
-    let all_rep = read_report(&all_out);
+#[test]
+fn injected_fault_all_triggers_visual_a11y_and_motion_simultaneously() {
+    let all_rep = run_injected_fault("windows-desktop", FaultInjection::All);
     assert!(all_rep.visual_changes_detected);
     assert!(all_rep.a11y_regressions_detected);
     assert!(all_rep.motion_regressions_detected);
@@ -283,30 +235,64 @@ fn missing_golden_exits_3_and_approve_restores_green_manifest() {
 fn pr_summary_supports_clean_inline_and_fork_safe_modes() {
     let tmp = TempDir::new().expect("tempdir");
 
-    // Clean multi-platform summary
+    // Generate all three independent fixture runs concurrently in isolated directories.
     let clean_linux = tmp.path().join("clean-linux");
     let clean_macos = tmp.path().join("clean-macos");
-    let _ = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            clean_linux.clone(),
-            "linux-desktop",
-            FaultInjection::None,
-            false,
-        )),
-    })
-    .expect("clean linux");
-    let _ = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            clean_macos.clone(),
-            "macos-desktop",
-            FaultInjection::None,
-            false,
-        )),
-    })
-    .expect("clean macos");
+    let dirty_linux = tmp.path().join("dirty-linux");
 
+    std::thread::scope(|scope| {
+        let h_clean_linux = scope.spawn(|| {
+            run_cli(&Cli {
+                command: Command::Run(make_run_args(
+                    committed_goldens(),
+                    clean_linux.clone(),
+                    "linux-desktop",
+                    FaultInjection::None,
+                    false,
+                )),
+            })
+            .expect("clean linux")
+        });
+        let h_clean_macos = scope.spawn(|| {
+            run_cli(&Cli {
+                command: Command::Run(make_run_args(
+                    committed_goldens(),
+                    clean_macos.clone(),
+                    "macos-desktop",
+                    FaultInjection::None,
+                    false,
+                )),
+            })
+            .expect("clean macos")
+        });
+        let h_dirty_linux = scope.spawn(|| {
+            run_cli(&Cli {
+                command: Command::Run(make_run_args(
+                    committed_goldens(),
+                    dirty_linux.clone(),
+                    "linux-desktop",
+                    FaultInjection::ColorDrift,
+                    false,
+                )),
+            })
+            .expect("dirty linux")
+        });
+
+        assert_eq!(
+            h_clean_linux.join().expect("clean linux thread"),
+            HarnessExitCode::Pass
+        );
+        assert_eq!(
+            h_clean_macos.join().expect("clean macos thread"),
+            HarnessExitCode::Pass
+        );
+        assert_eq!(
+            h_dirty_linux.join().expect("dirty linux thread"),
+            HarnessExitCode::Regression
+        );
+    });
+
+    // Clean multi-platform summary
     let clean_md_path = tmp.path().join("clean.md");
     let clean_manifest_path = tmp.path().join("clean-manifest.json");
     let clean_code = run_cli(&Cli {
@@ -342,18 +328,6 @@ fn pr_summary_supports_clean_inline_and_fork_safe_modes() {
     assert_eq!(clean_manifest.attachments.len(), 0);
 
     // Dirty run -> inline mode AND fork-safe mode
-    let dirty_linux = tmp.path().join("dirty-linux");
-    let _ = run_cli(&Cli {
-        command: Command::Run(make_run_args(
-            committed_goldens(),
-            dirty_linux.clone(),
-            "linux-desktop",
-            FaultInjection::ColorDrift,
-            false,
-        )),
-    })
-    .expect("dirty linux");
-
     let inline_md_path = tmp.path().join("inline.md");
     let inline_manifest_path = tmp.path().join("inline-manifest.json");
     let inline_code = run_cli(&Cli {
