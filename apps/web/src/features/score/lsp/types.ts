@@ -241,9 +241,51 @@ export interface HclAnalyzeResponse {
   readonly active_node_id: string | null;
 }
 
+/** Compact cursor-only delta emitted on `DOC_CACHE` hit (~75 B vs multi-MiB full response). */
+export interface HclAnalyzeDeltaResponse {
+  readonly unchanged: true;
+  readonly version: number;
+  readonly doc_version: number;
+  readonly active_node_id: string | null;
+}
+
+/** Delta miss returned by `active_node_at_cursor` when `DOC_CACHE` was invalidated or mismatched. */
+export interface HclAnalyzeDeltaMissResponse {
+  readonly unchanged: false;
+  readonly version: number;
+  readonly doc_version: number;
+  readonly active_node_id: null;
+}
+
+/** Full incremental analyze payload tagged with its assigned `doc_version`. */
+export interface HclAnalyzeIncrementalFullResponse extends HclAnalyzeResponse {
+  readonly unchanged?: false;
+  readonly doc_version?: number;
+}
+
+export type HclWorkerAnalyzeWireResponse =
+  | HclAnalyzeDeltaResponse
+  | HclAnalyzeIncrementalFullResponse;
+
+export type HclWorkerCursorWireResponse =
+  | HclAnalyzeDeltaResponse
+  | HclAnalyzeDeltaMissResponse;
+
+export interface HclWorkerCursorRequest {
+  readonly doc_version: number;
+  readonly version: number;
+  readonly cursor_utf16?: number;
+}
+
 export type LspEngineMode = "initializing" | "wasm" | "fallback";
 
-export type LspWorkerRequestType = "init" | "analyze" | "complete" | "hover" | "definition";
+export type LspWorkerRequestType =
+  | "init"
+  | "analyze"
+  | "cursor"
+  | "complete"
+  | "hover"
+  | "definition";
 
 export interface LspWorkerRequest {
   readonly id: number;

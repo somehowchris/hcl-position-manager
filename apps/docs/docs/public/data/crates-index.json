@@ -1515,18 +1515,22 @@
         "SchemaGenerationDto"
       ],
       "key_functions": [
+        "active_node_at_cursor",
         "analyze",
         "analyze_hcl",
+        "analyze_incremental",
         "complete",
         "complete_hcl",
         "definition",
         "definition_hcl",
         "hover",
         "hover_hcl",
-        "init_catalog"
+        "init_catalog",
+        "init_catalog_bytes"
       ],
       "key_structs": [
         "CatalogBundle",
+        "HclAnalyzeDeltaResponse",
         "HclAnalyzeRequest",
         "HclAnalyzeResponse",
         "HclCursorRequest",
@@ -1537,8 +1541,8 @@
       "public_api_counts": {
         "consts": 0,
         "enums": 1,
-        "functions": 9,
-        "structs": 6,
+        "functions": 12,
+        "structs": 7,
         "traits": 0,
         "type_aliases": 0
       },

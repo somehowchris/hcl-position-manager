@@ -189,6 +189,200 @@ test.describe("Score Editor — Live WASM LSP IntelliSense & Live Solved Depende
     expect(diag.failedResponses).toEqual([]);
   });
 
+  test("streams pre-compressed .wasm.gz with revalidating Cache-Control, falls back cleanly on 404, and preserves incremental cursor-delta parity", async ({
+    page,
+  }) => {
+    const diag = attachRuntimeObservers(page);
+    await installFixtureRoutes(page, { reviewKind: "empty" });
+    await installCatalogFixture(page);
+
+    const wasmResponses: Array<{ url: string; status: number; cacheControl: string }> = [];
+    page.on("response", (res) => {
+      if (res.url().includes("/wasm/")) {
+        wasmResponses.push({
+          url: new URL(res.url()).pathname,
+          status: res.status(),
+          cacheControl: res.headers()["cache-control"] ?? "",
+        });
+      }
+    });
+
+    // 1. Primary path fetches pre-compressed hpm_wasm_bg.wasm.gz without immutable unversioned caching.
+    await openScore(page);
+    const graphSection = page.getByTestId("score-live-graph-section");
+    await expect(graphSection).toHaveAttribute("data-engine-mode", "wasm", { timeout: 10_000 });
+    await expect(graphSection).toHaveAttribute("data-graph-mode", "solved", { timeout: 10_000 });
+
+    const gzHit = wasmResponses.find(
+      (r) => r.url === "/wasm/hpm_wasm_bg.wasm.gz" && r.status === 200,
+    );
+    expect(gzHit).toBeDefined();
+    for (const r of wasmResponses.filter((x) => x.status === 200)) {
+      expect(r.cacheControl.toLowerCase()).not.toContain("immutable");
+    }
+
+    // 2. Verify incremental cursor-only delta hit, stale doc_version miss, and edit invalidation in real Worker.
+    const workerCheck = await page.evaluate(async () => {
+      const worker = new Worker("/wasm/hcl-worker.js", { type: "module" });
+      let nextId = 1;
+      const rpc = (type: string, payload?: unknown) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const id = nextId++;
+          const handler = (ev: MessageEvent) => {
+            if (ev.data && ev.data.id === id) {
+              worker.removeEventListener("message", handler);
+              if (ev.data.ok) resolve(ev.data.data as Record<string, unknown>);
+              else reject(new Error(String(ev.data.error)));
+            }
+          };
+          worker.addEventListener("message", handler);
+          worker.postMessage({ id, type, payload });
+        });
+
+      const sample = [
+        'workspace "demo" {',
+        '  schema_version  = "1.0.0"',
+        '  default_backend = "multicall3"',
+        '  async_strategy  = "parallel_pre_async"',
+        "  base_currency   = asset.usdc_base",
+        "}",
+        "",
+        'asset "eth_base" {',
+        '  chain    = "base"',
+        "  native   = true",
+        "  decimals = 18",
+        "}",
+        "",
+        'asset "usdc_base" {',
+        '  chain    = "base"',
+        '  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"',
+        "  decimals = 6",
+        "}",
+        "",
+        'position "pos_a" {',
+        '  chain            = "base"',
+        '  receipt_standard = "native"',
+        "  receipt_asset    = asset.eth_base",
+        "  base_currency    = asset.usdc_base",
+        '  layer_kind       = "funding_root"',
+        "}",
+        "",
+        'position "pos_b" {',
+        "  parent           = position.pos_a",
+        '  chain            = "base"',
+        '  receipt_standard = "erc20"',
+        "  receipt_asset    = asset.usdc_base",
+        "  base_currency    = asset.usdc_base",
+        '  layer_kind       = "vault"',
+        "}",
+      ].join("\n");
+
+      const posA = sample.indexOf('position "pos_a"') + 10;
+      const posB = sample.indexOf('position "pos_b"') + 10;
+
+      const initRes = await rpc("init");
+      const fullRes = await rpc("analyze", {
+        version: 1,
+        path: "strategy.hcl",
+        source: sample,
+        cursor_utf16: posA,
+        client_doc_version: 0,
+      });
+      const docVersion = Number(fullRes.doc_version ?? 0);
+
+      // Cursor-only RPC returns compact delta with zero graph field
+      const cursorDelta = await rpc("cursor", {
+        doc_version: docVersion,
+        version: 2,
+        cursor_utf16: posB,
+      });
+
+      // Analyze RPC with matching client_doc_version also returns compact delta
+      const analyzeDelta = await rpc("analyze", {
+        version: 3,
+        path: "strategy.hcl",
+        source: sample,
+        cursor_utf16: posA,
+        client_doc_version: docVersion,
+      });
+
+      // Stale client_doc_version forces full response
+      const staleFull = await rpc("analyze", {
+        version: 4,
+        path: "strategy.hcl",
+        source: sample,
+        cursor_utf16: posB,
+        client_doc_version: docVersion + 99,
+      });
+
+      // Source edit invalidates DOC_CACHE even with matching docVersion
+      const edited = sample.replace("pos_b", "pos_c");
+      const posC = edited.indexOf('position "pos_c"') + 10;
+      const editRes = await rpc("analyze", {
+        version: 5,
+        path: "strategy.hcl",
+        source: edited,
+        cursor_utf16: posC,
+        client_doc_version: docVersion,
+      });
+
+      // Old docVersion now misses on cursor RPC
+      const oldCursorMiss = await rpc("cursor", {
+        doc_version: docVersion,
+        version: 6,
+        cursor_utf16: posA,
+      });
+
+      worker.terminate();
+      return {
+        initOk: initRes.ok,
+        docVersion,
+        fullActive: fullRes.active_node_id,
+        cursorDelta,
+        analyzeDelta,
+        staleUnchanged: staleFull.unchanged,
+        staleHasGraph: Boolean(staleFull.graph),
+        editUnchanged: editRes.unchanged,
+        editDocVersion: Number(editRes.doc_version ?? 0),
+        editActive: editRes.active_node_id,
+        oldCursorMiss,
+      };
+    });
+
+    expect(workerCheck.initOk).toBe(true);
+    expect(workerCheck.docVersion).toBeGreaterThan(0);
+    expect(workerCheck.fullActive).toBe("pos:pos_a");
+    expect(workerCheck.cursorDelta).toEqual({
+      unchanged: true,
+      version: 2,
+      doc_version: workerCheck.docVersion,
+      active_node_id: "pos:pos_b",
+    });
+    expect(workerCheck.analyzeDelta).toEqual({
+      unchanged: true,
+      version: 3,
+      doc_version: workerCheck.docVersion,
+      active_node_id: "pos:pos_a",
+    });
+    expect(workerCheck.staleUnchanged).toBe(false);
+    expect(workerCheck.staleHasGraph).toBe(true);
+    expect(workerCheck.editUnchanged).toBe(false);
+    expect(workerCheck.editDocVersion).not.toBe(workerCheck.docVersion);
+    expect(workerCheck.editActive).toBe("pos:pos_c");
+    expect(workerCheck.oldCursorMiss.unchanged).toBe(false);
+
+    // 3. When .wasm.gz returns 404, hcl-worker.js transparently falls back to raw hpm_wasm_bg.wasm.
+    await page.route("**/*.wasm.gz", (route) =>
+      route.fulfill({ status: 404, contentType: "text/plain", body: "Not Found" }),
+    );
+    await openScore(page);
+    await expect(graphSection).toHaveAttribute("data-engine-mode", "wasm", { timeout: 10_000 });
+    await expect(graphSection).toHaveAttribute("data-graph-mode", "solved", { timeout: 10_000 });
+
+    expect(diag.consoleErrors).toEqual([]);
+    expect(diag.pageErrors).toEqual([]);
+  });
+
   test("offline WASM fallback degrades silently with zero console/page errors and functional LSP + AST graph", async ({
     page,
   }) => {
@@ -196,8 +390,8 @@ test.describe("Score Editor — Live WASM LSP IntelliSense & Live Solved Depende
     await installFixtureRoutes(page, { reviewKind: "empty" });
     await installCatalogFixture(page);
 
-    // Abort all .wasm requests to simulate restricted/offline WASM failure
-    await page.route("**/*.wasm", (route) => route.abort("failed"));
+    // Abort all .wasm and .wasm.gz requests to simulate restricted/offline WASM failure
+    await page.route("**/*.wasm*", (route) => route.abort("failed"));
 
     await openScore(page);
 

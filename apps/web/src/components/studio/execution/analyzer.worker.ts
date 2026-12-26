@@ -19,7 +19,7 @@ const ready = setup().catch(() => false);
 self.onmessage = async ({ data, ports }: MessageEvent<LspWorkerRequest>) => {
   const reply = ports[0]!;
   try {
-    if (!(await ready) || data.type === "init") return reply.postMessage(null);
+    if (!(await ready) || data.type === "init" || data.type === "cursor") return reply.postMessage(null);
     reply.postMessage(JSON.parse(wasm[data.type](JSON.stringify(data.payload))));
   } catch {
     reply.postMessage(null);

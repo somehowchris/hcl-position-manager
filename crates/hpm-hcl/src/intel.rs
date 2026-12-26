@@ -3576,7 +3576,8 @@ fn hover_quoted_literal(
                     value: format!(
                         "{} ({} functions)",
                         contract.abi_path,
-                        contract.abi.functions.len()
+                        reg.contract_abi_ref(&cid)
+                            .map_or(0, |abi| abi.functions.len())
                     ),
                 },
                 HoverFactDto {
@@ -4866,9 +4867,9 @@ fn resolve_contract_abi<'a>(
     if let Some(local) = syms.contracts.get(alias)
         && let Some(rref) = local.registry_ref.as_deref()
         && let Ok(cid) = hpm_domain::ContractId::new(rref)
-        && let Some(vc) = registry.get_by_id(&cid)
+        && let Some(abi) = registry.contract_abi_ref(&cid)
     {
-        return Some(vc.abi_ref());
+        return Some(abi);
     }
     if let Some(cat) = catalog {
         for m in syms.modules.values() {
@@ -4877,16 +4878,16 @@ fn resolve_contract_abi<'a>(
                 && let Some(c) = info.contracts.iter().find(|c| c.alias == alias)
                 && let Some(rref) = c.registry_ref.as_deref()
                 && let Ok(cid) = hpm_domain::ContractId::new(rref)
-                && let Some(vc) = registry.get_by_id(&cid)
+                && let Some(abi) = registry.contract_abi_ref(&cid)
             {
-                return Some(vc.abi_ref());
+                return Some(abi);
             }
         }
     }
     if let Ok(cid) = hpm_domain::ContractId::new(alias)
-        && let Some(vc) = registry.get_by_id(&cid)
+        && let Some(abi) = registry.contract_abi_ref(&cid)
     {
-        return Some(vc.abi_ref());
+        return Some(abi);
     }
     None
 }
