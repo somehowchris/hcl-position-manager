@@ -173,14 +173,60 @@ private final class CachedHistoryDateFormatter: @unchecked Sendable {
     }
 }
 
+private enum SseStreamControlError: Error, Sendable {
+    case unauthorized
+    case idleTimeout
+    case nonHttpResponse
+    case httpStatus(Int)
+}
+
+private final class SseWatchdogActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastActivity: ContinuousClock.Instant
+
+    init(now: ContinuousClock.Instant) {
+        self.lastActivity = now
+    }
+
+    func touch(_ instant: ContinuousClock.Instant) {
+        lock.lock()
+        lastActivity = instant
+        lock.unlock()
+    }
+
+    func latest() -> ContinuousClock.Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastActivity
+    }
+}
+
+private final class SseLockedBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        self.value = initial
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
 /// Real `URLSession` HTTP + SSE effect executor talking STRICTLY to the user-configured self-hosted
 /// `hpm serve` node (`apiBaseUrl`) — ZERO third-party indexer, analytics, or simulation APIs (`ADR-001` / `P0-04`).
 public actor HpmApiEffectExecutor {
     public static let analyzeTimeoutSeconds: TimeInterval = 120
+    public static let defaultSseIdleTimeoutSeconds: TimeInterval = 20
+    public static let defaultSseIdleTimeoutMs: UInt64 = 20_000
     public static let maxSseBackoffMs: UInt64 = 30_000
 
     private let session: URLSession
     private let sseSession: URLSession
+    private let defaultSseIdleTimeoutMsValue: UInt64
     public nonisolated let transportProfile: HpmSessionTransportProfile
     private var inFlightTasks: [UInt64: Task<Void, Never>] = [:]
     private var sseTask: Task<Void, Never>?
@@ -190,12 +236,20 @@ public actor HpmApiEffectExecutor {
 
     public init(
         configuration: URLSessionConfiguration? = nil,
-        sseConfiguration: URLSessionConfiguration? = nil
+        sseConfiguration: URLSessionConfiguration? = nil,
+        sseIdleTimeoutSeconds: TimeInterval = HpmApiEffectExecutor.defaultSseIdleTimeoutSeconds
     ) {
+        let clampedIdleSeconds = sseIdleTimeoutSeconds.isFinite
+            ? min(max(0.05, sseIdleTimeoutSeconds), 86_400)
+            : Self.defaultSseIdleTimeoutSeconds
         let restCfg = Self.makeRestSessionConfiguration(base: configuration)
-        let sseCfg = Self.makeSseSessionConfiguration(base: sseConfiguration ?? configuration)
+        let sseCfg = Self.makeSseSessionConfiguration(
+            base: sseConfiguration ?? configuration,
+            idleTimeoutSeconds: clampedIdleSeconds
+        )
         self.session = URLSession(configuration: restCfg)
         self.sseSession = URLSession(configuration: sseCfg)
+        self.defaultSseIdleTimeoutMsValue = max(1, UInt64((clampedIdleSeconds * 1_000.0).rounded()))
         self.transportProfile = HpmSessionTransportProfile(
             restTimeoutForRequest: restCfg.timeoutIntervalForRequest,
             restTimeoutForResource: restCfg.timeoutIntervalForResource,
@@ -222,14 +276,21 @@ public actor HpmApiEffectExecutor {
         return cfg
     }
 
-    /// Dedicated long-lived SSE session configuration (`timeoutIntervalForResource = .infinity`,
-    /// `timeoutIntervalForRequest = .infinity`, cache disabled) so streams never die at 45s.
-    public static func makeSseSessionConfiguration(base: URLSessionConfiguration? = nil) -> URLSessionConfiguration {
+    /// Dedicated long-lived SSE session configuration (`timeoutIntervalForResource = .infinity` so
+    /// active streams receiving 15s server keepalives never drop, while `timeoutIntervalForRequest`
+    /// defaults to `20s` to bound per-read idle stalls; cache disabled).
+    public static func makeSseSessionConfiguration(
+        base: URLSessionConfiguration? = nil,
+        idleTimeoutSeconds: TimeInterval = HpmApiEffectExecutor.defaultSseIdleTimeoutSeconds
+    ) -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         if let base {
             cfg.protocolClasses = base.protocolClasses
         }
-        cfg.timeoutIntervalForRequest = .infinity
+        let clampedIdleSeconds = idleTimeoutSeconds.isFinite
+            ? min(max(0.05, idleTimeoutSeconds), 86_400)
+            : Self.defaultSseIdleTimeoutSeconds
+        cfg.timeoutIntervalForRequest = clampedIdleSeconds
         cfg.timeoutIntervalForResource = .infinity
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
@@ -794,8 +855,11 @@ public actor HpmApiEffectExecutor {
         }
     }
 
-    /// Opens a long-lived SSE stream to `GET /v1/events` on the dedicated unbounded-timeout
-    /// `sseSession` with exponential-backoff reconnects and connection-scoped `Last-Event-ID` tracking (`ADR-001`).
+    /// Opens a long-lived SSE stream to `GET /v1/events` on the dedicated `sseSession` with an
+    /// unbounded resource lifetime, a deterministic per-read idle watchdog (`idleTimeoutMs`,
+    /// defaulting to `20_000 ms` to accommodate the `15 s` server keepalive while tearing down
+    /// half-open sockets), exponential-backoff reconnects, and connection-scoped `Last-Event-ID`
+    /// tracking (`ADR-001`).
     /// Starting a fresh connection (`lastEventId == nil`) or changing backend/session resets the saved
     /// cursor so a foreign node's sequence number is never forwarded to a different backend; automatic
     /// reconnects within the same stream retain and forward the latest `Last-Event-ID`.
@@ -804,6 +868,7 @@ public actor HpmApiEffectExecutor {
         sessionToken: String?,
         lastEventId: String?,
         initialBackoffMs: UInt64 = 1_000,
+        idleTimeoutMs: UInt64? = nil,
         onEvent: @escaping @Sendable (String, String) -> Void
     ) {
         sseTask?.cancel()
@@ -827,75 +892,105 @@ public actor HpmApiEffectExecutor {
         self.activeSseEndpointKey = scopeKey
         let initialCursor = self.lastSseEventId
         let capturedSseSession = sseSession
+        let resolvedIdleMs = max(1, idleTimeoutMs ?? defaultSseIdleTimeoutMsValue)
+        let requestIdleSeconds = max(0.05, Double(resolvedIdleMs) / 1_000.0)
 
         sseTask = Task.detached(priority: .utility) { [weak self, capturedSseSession] in
-            var parser = HpmSseLineParser(initialLastEventId: initialCursor)
+            let parserBox = SseLockedBox(HpmSseLineParser(initialLastEventId: initialCursor))
             var consecutiveFailures = 0
 
             while !Task.isCancelled {
                 var req = URLRequest(url: endpoint)
                 req.httpMethod = "GET"
                 req.cachePolicy = .reloadIgnoringLocalCacheData
-                req.timeoutInterval = .infinity
+                req.timeoutInterval = requestIdleSeconds
                 req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 if let token = sessionToken, !token.isEmpty {
                     req.setValue(token, forHTTPHeaderField: "X-HPM-Session")
                 }
-                if let cursor = parser.lastEventId, !cursor.isEmpty {
+                if let cursor = parserBox.withLock({ $0.lastEventId }), !cursor.isEmpty {
                     req.setValue(cursor, forHTTPHeaderField: "Last-Event-ID")
                 }
 
+                let immutableReq = req
+                let clock = ContinuousClock()
+                let activity = SseWatchdogActivity(now: clock.now)
+                let receivedLine = SseLockedBox(false)
+                let idleDuration: Duration = .milliseconds(
+                    Int64(min(resolvedIdleMs, UInt64(Int64.max)))
+                )
+
                 do {
-                    let (bytes, response) = try await capturedSseSession.bytes(for: req)
-                    guard let http = response as? HTTPURLResponse else {
-                        consecutiveFailures += 1
-                        let delayMs = Self.sseReconnectDelayMs(
-                            attempt: max(0, consecutiveFailures - 1),
-                            serverRetryMs: parser.serverRetryMs,
-                            initialBackoffMs: initialBackoffMs
-                        )
-                        try? await Task.sleep(for: .milliseconds(Int(delayMs)))
-                        continue
-                    }
-
-                    if http.statusCode == 401 || http.statusCode == 403 {
-                        // Auth rejected — stop reconnecting fail-closed until user updates session token.
-                        return
-                    }
-
-                    if (200..<300).contains(http.statusCode) {
-                        consecutiveFailures = 0
-                        for try await line in bytes.lines {
-                            if Task.isCancelled { return }
-                            let previousId = parser.lastEventId
-                            let emitted = parser.ingest(line: line)
-                            if parser.lastEventId != previousId {
-                                await self?.recordLastSseEventId(
-                                    parser.lastEventId,
-                                    generation: streamGeneration,
-                                    scopeKey: scopeKey
-                                )
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        group.addTask { [weak self] in
+                            let (bytes, response) = try await capturedSseSession.bytes(for: immutableReq)
+                            activity.touch(clock.now)
+                            guard let http = response as? HTTPURLResponse else {
+                                throw SseStreamControlError.nonHttpResponse
                             }
-                            if let (eventName, dataStr) = emitted {
-                                onEvent(eventName, dataStr)
+                            if http.statusCode == 401 || http.statusCode == 403 {
+                                throw SseStreamControlError.unauthorized
+                            }
+                            guard (200..<300).contains(http.statusCode) else {
+                                throw SseStreamControlError.httpStatus(http.statusCode)
+                            }
+                            for try await line in bytes.lines {
+                                if Task.isCancelled { return }
+                                activity.touch(clock.now)
+                                receivedLine.withLock { $0 = true }
+                                let step: (String?, String?, (event: String, data: String)?) = parserBox.withLock { parser in
+                                    let previousId = parser.lastEventId
+                                    let emitted = parser.ingest(line: line)
+                                    return (previousId, parser.lastEventId, emitted)
+                                }
+                                if step.1 != step.0 {
+                                    await self?.recordLastSseEventId(
+                                        step.1,
+                                        generation: streamGeneration,
+                                        scopeKey: scopeKey
+                                    )
+                                }
+                                if let (eventName, dataStr) = step.2 {
+                                    onEvent(eventName, dataStr)
+                                }
                             }
                         }
-                        if Task.isCancelled { return }
-                        // Clean EOF — reconnect after backoff with latest `Last-Event-ID`.
+
+                        group.addTask {
+                            while !Task.isCancelled {
+                                let deadline = activity.latest().advanced(by: idleDuration)
+                                if clock.now >= deadline {
+                                    throw SseStreamControlError.idleTimeout
+                                }
+                                try await clock.sleep(until: deadline, tolerance: nil)
+                            }
+                        }
+
+                        defer { group.cancelAll() }
+                        _ = try await group.next()
+                    }
+
+                    if Task.isCancelled { return }
+                    // Clean EOF — reconnect after backoff with latest `Last-Event-ID`.
+                    consecutiveFailures = receivedLine.withLock({ $0 }) ? 1 : (consecutiveFailures + 1)
+                } catch SseStreamControlError.unauthorized {
+                    // Auth rejected — stop reconnecting fail-closed until user updates session token.
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    if receivedLine.withLock({ $0 }) {
                         consecutiveFailures = 1
                     } else {
                         consecutiveFailures += 1
                     }
-                } catch {
-                    if Task.isCancelled { return }
-                    consecutiveFailures += 1
                 }
 
                 if Task.isCancelled { return }
+                let serverRetryMs = parserBox.withLock { $0.serverRetryMs }
                 let delayMs = Self.sseReconnectDelayMs(
                     attempt: max(0, consecutiveFailures - 1),
-                    serverRetryMs: parser.serverRetryMs,
+                    serverRetryMs: serverRetryMs,
                     initialBackoffMs: initialBackoffMs
                 )
                 try? await Task.sleep(for: .milliseconds(Int(delayMs)))

@@ -1042,11 +1042,15 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     func testApiExecutorTransportProfileSseParserBackoffAndLiveMockReconnect() async throws {
-        // 1. Verify dedicated SSE session (unbounded resource/request timeout + no cache) vs REST session (URLCache + 120s).
+        // 1. Verify dedicated SSE session (unbounded resource lifetime + 20s idle request watchdog + no cache) vs REST session (URLCache + 120s).
         let defaultExecutor = HpmApiEffectExecutor()
         let profile = defaultExecutor.transportProfile
         XCTAssertTrue(profile.sseTimeoutForResource.isInfinite, "SSE resource timeout must be unbounded (.infinity)")
-        XCTAssertTrue(profile.sseTimeoutForRequest.isInfinite, "SSE request timeout must be unbounded (.infinity)")
+        XCTAssertEqual(
+            profile.sseTimeoutForRequest,
+            HpmApiEffectExecutor.defaultSseIdleTimeoutSeconds,
+            "SSE request timeout must enforce the 20s per-read idle watchdog"
+        )
         XCTAssertEqual(profile.sseCachePolicyRawValue, URLRequest.CachePolicy.reloadIgnoringLocalCacheData.rawValue)
         XCTAssertTrue(profile.restHasUrlCache, "REST session must enable URLCache for ETag / 304")
         XCTAssertEqual(profile.restCachePolicyRawValue, URLRequest.CachePolicy.useProtocolCachePolicy.rawValue)
@@ -1557,6 +1561,138 @@ final class HpmGlacierKitTests: XCTestCase {
             "Node C must NOT inherit Node B's cursor"
         )
     }
+
+    func testSseIdleWatchdogSurvivesKeepalivesPastDoubleTimeoutAndReconnectsOnStall() async throws {
+        let mockCfg = URLSessionConfiguration.ephemeral
+        mockCfg.protocolClasses = [MockStreamingSseURLProtocol.self]
+        let executor = HpmApiEffectExecutor(configuration: mockCfg)
+        defer {
+            MockStreamingSseURLProtocol.scriptBox.withLock { $0 = nil }
+        }
+
+        // (a) Keepalives within the idle window keep the stream alive past 2x the idle timeout
+        //     without dropping or reconnecting.
+        let keepaliveAttempts = LockedBox<Int>(0)
+        let keepaliveEvents = LockedBox<[(String, String, Int)]>([])
+        MockStreamingSseURLProtocol.scriptBox.withLock { box in
+            box = { _ in
+                let attempt = keepaliveAttempts.withLock { n -> Int in
+                    n += 1
+                    return n
+                }
+                if attempt == 1 {
+                    var actions: [MockStreamingSseURLProtocol.ScriptAction] = [
+                        .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+                    ]
+                    // 8 keepalives every 60ms = 480ms (> 2.4x the 200ms idle timeout).
+                    for _ in 0..<8 {
+                        actions.append(.sleepMs(60))
+                        actions.append(.send(": keepalive\n\n"))
+                    }
+                    actions.append(.send("id: 77\nevent: portfolio_updated\ndata: {\"alive\":true}\n\n"))
+                    actions.append(.finish)
+                    return actions
+                }
+                return [
+                    .respond(statusCode: 403, headers: [:]),
+                    .finish,
+                ]
+            }
+        }
+
+        let keepaliveClock = ContinuousClock()
+        let keepaliveStart = keepaliveClock.now
+        await executor.startSseStream(
+            apiBaseUrl: "http://127.0.0.1:8788",
+            sessionToken: nil,
+            lastEventId: nil,
+            initialBackoffMs: 20,
+            idleTimeoutMs: 200
+        ) { eventName, data in
+            let attemptAtDelivery = keepaliveAttempts.withLock { $0 }
+            keepaliveEvents.withLock { $0.append((eventName, data, attemptAtDelivery)) }
+        }
+        for _ in 0..<250 {
+            if keepaliveEvents.withLock({ !$0.isEmpty }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let keepaliveElapsed = keepaliveStart.duration(to: keepaliveClock.now)
+        let keepaliveCursor = await executor.currentLastSseEventId()
+        await executor.cancelAll()
+
+        let deliveredKeepalive = keepaliveEvents.withLock { $0 }
+        XCTAssertEqual(deliveredKeepalive.count, 1)
+        XCTAssertEqual(deliveredKeepalive.first?.0, "portfolio_updated")
+        XCTAssertEqual(deliveredKeepalive.first?.1, "{\"alive\":true}")
+        XCTAssertEqual(
+            deliveredKeepalive.first?.2,
+            1,
+            "Active keepalives every 60ms must keep attempt #1 alive past 2x the 200ms idle timeout"
+        )
+        XCTAssertEqual(keepaliveCursor, "77")
+        XCTAssertGreaterThanOrEqual(keepaliveElapsed, Duration.milliseconds(400))
+
+        // (b) A silent/stalled half-open stream times out after the configured idle timeout (100ms)
+        //     and triggers automatic reconnect forwarding the latest `Last-Event-ID`.
+        let stallAttempts = LockedBox<Int>(0)
+        let stallHeaders = LockedBox<[String?]>([])
+        let stallEvents = LockedBox<[(String, String)]>([])
+        MockStreamingSseURLProtocol.scriptBox.withLock { box in
+            box = { request in
+                let attempt = stallAttempts.withLock { n -> Int in
+                    n += 1
+                    return n
+                }
+                stallHeaders.withLock { $0.append(request.value(forHTTPHeaderField: "Last-Event-ID")) }
+                if attempt == 1 {
+                    return [
+                        .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+                        .send("id: 50\nevent: portfolio_updated\ndata: {\"phase\":\"before_stall\"}\n\n"),
+                        .stallForever,
+                    ]
+                } else if attempt == 2 {
+                    return [
+                        .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+                        .send("id: 51\nevent: portfolio_updated\ndata: {\"phase\":\"after_reconnect\"}\n\n"),
+                        .finish,
+                    ]
+                }
+                return [
+                    .respond(statusCode: 403, headers: [:]),
+                    .finish,
+                ]
+            }
+        }
+
+        let stallStart = keepaliveClock.now
+        await executor.startSseStream(
+            apiBaseUrl: "http://127.0.0.1:8789",
+            sessionToken: nil,
+            lastEventId: nil,
+            initialBackoffMs: 20,
+            idleTimeoutMs: 100
+        ) { eventName, data in
+            stallEvents.withLock { $0.append((eventName, data)) }
+        }
+        for _ in 0..<250 {
+            if stallEvents.withLock({ $0.count }) >= 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let stallElapsed = stallStart.duration(to: keepaliveClock.now)
+        let stallCursor = await executor.currentLastSseEventId()
+        await executor.cancelAll()
+
+        let deliveredStall = stallEvents.withLock { $0 }
+        XCTAssertEqual(deliveredStall.count, 2, "Stalled SSE stream must time out and reconnect cleanly")
+        XCTAssertEqual(deliveredStall.first?.1, "{\"phase\":\"before_stall\"}")
+        XCTAssertEqual(deliveredStall.last?.1, "{\"phase\":\"after_reconnect\"}")
+        XCTAssertEqual(stallCursor, "51")
+        let observedHeaders = stallHeaders.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(observedHeaders.count, 2)
+        XCTAssertNil(observedHeaders[0])
+        XCTAssertEqual(observedHeaders[1], "50", "Reconnect after idle timeout must preserve Last-Event-ID")
+        XCTAssertGreaterThanOrEqual(stallElapsed, Duration.milliseconds(80))
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {
@@ -1571,6 +1707,92 @@ private final class LockedBox<Value>: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return body(&value)
+    }
+}
+
+private final class MockStreamingSseURLProtocol: URLProtocol, @unchecked Sendable {
+    enum ScriptAction: Sendable {
+        case respond(statusCode: Int, headers: [String: String])
+        case send(String)
+        case sleepMs(UInt64)
+        case finish
+        case stallForever
+    }
+
+    typealias ScriptFactory = @Sendable (URLRequest) -> [ScriptAction]
+    static let scriptBox = LockedBox<ScriptFactory?>(nil)
+
+    private let stateBox = LockedBox<(stopped: Bool, task: Task<Void, Never>?)>((false, nil))
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private func deliver(_ action: ScriptAction) -> Bool {
+        let isStopped = stateBox.withLock { $0.stopped }
+        guard !isStopped, let url = request.url else { return false }
+        switch action {
+        case let .respond(statusCode, headers):
+            if let resp = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ) {
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            }
+            return true
+        case let .send(chunk):
+            client?.urlProtocol(self, didLoad: Data(chunk.utf8))
+            return true
+        case .finish:
+            client?.urlProtocolDidFinishLoading(self)
+            return false
+        case .sleepMs, .stallForever:
+            return true
+        }
+    }
+
+    override func startLoading() {
+        guard let factory = Self.scriptBox.withLock({ $0 }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let actions = factory(request)
+        let task = Task.detached { [weak self] in
+            for action in actions {
+                if Task.isCancelled { return }
+                switch action {
+                case let .sleepMs(ms):
+                    try? await Task.sleep(for: .milliseconds(Int(ms)))
+                case .stallForever:
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(60))
+                    }
+                    return
+                case .respond, .send, .finish:
+                    guard let self, self.deliver(action) else { return }
+                }
+            }
+        }
+        let alreadyStopped = stateBox.withLock { state -> Bool in
+            if state.stopped { return true }
+            state.task = task
+            return false
+        }
+        if alreadyStopped {
+            task.cancel()
+        }
+    }
+
+    override func stopLoading() {
+        let taskToCancel: Task<Void, Never>? = stateBox.withLock { state in
+            state.stopped = true
+            let t = state.task
+            state.task = nil
+            return t
+        }
+        taskToCancel?.cancel()
     }
 }
 
