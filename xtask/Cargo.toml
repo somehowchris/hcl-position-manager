@@ -9,8 +9,12 @@ publish.workspace = true
 [features]
 # Keep every command available by default. `cargo policy` builds only the
 # source, manifest and model checks that need no application dependencies.
+# `base-watch` adds only `quote` and `url` for `base-watch` and `check-base-rev`
+# (used by `.github/workflows/base-upgrade-watch.yml`) without workspace crates.
 default = ["full"]
+base-watch = ["dep:quote", "dep:url"]
 full = [
+    "base-watch",
     "dep:alloy-json-abi",
     "dep:alloy-primitives",
     "dep:blake3",
@@ -26,8 +30,6 @@ full = [
     "dep:hpm-protocols",
     "dep:hpm-registry",
     "dep:http",
-    "dep:quote",
-    "dep:url",
 ]
 
 [dependencies]
