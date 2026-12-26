@@ -2186,9 +2186,136 @@ pub(crate) fn min_single_path_fee_wei(
 struct PathGasFloorMeta {
     index: usize,
     warm_gas: u64,
-    da_bytes: u64,
+    atomic_bytes: u64,
     hop_count: u64,
     has_singleton: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SuffixFloorBounds {
+    min_atomic_bytes: u64,
+    pair_min_atomic_bytes: u64,
+    min_hop_count: u64,
+    pair_min_hop_count: u64,
+}
+
+fn compute_suffix_floor_bounds(
+    meta: &[PathGasFloorMeta],
+) -> SmallVec<[SuffixFloorBounds; MAX_CANDIDATE_PATHS]> {
+    let mut bounds: SmallVec<[SuffixFloorBounds; MAX_CANDIDATE_PATHS]> =
+        core::iter::repeat_n(SuffixFloorBounds::default(), meta.len()).collect();
+    let mut min1_bytes = u64::MAX;
+    let mut min2_bytes = u64::MAX;
+    let mut min1_hops = u64::MAX;
+    let mut min2_hops = u64::MAX;
+
+    for idx in (0..meta.len()).rev() {
+        let Some(&m) = meta.get(idx) else {
+            continue;
+        };
+        if m.atomic_bytes <= min1_bytes {
+            min2_bytes = min1_bytes;
+            min1_bytes = m.atomic_bytes;
+        } else if m.atomic_bytes < min2_bytes {
+            min2_bytes = m.atomic_bytes;
+        }
+        if m.hop_count <= min1_hops {
+            min2_hops = min1_hops;
+            min1_hops = m.hop_count;
+        } else if m.hop_count < min2_hops {
+            min2_hops = m.hop_count;
+        }
+        if let Some(slot) = bounds.get_mut(idx) {
+            *slot = SuffixFloorBounds {
+                min_atomic_bytes: min1_bytes,
+                pair_min_atomic_bytes: min1_bytes.saturating_add(min2_bytes),
+                min_hop_count: min1_hops,
+                pair_min_hop_count: min1_hops.saturating_add(min2_hops),
+            };
+        }
+    }
+    bounds
+}
+
+fn optimistic_pair_fee_wei(
+    snapshot: &PoolSnapshot,
+    gas_ctx: GasContext,
+    batching: TransactionBatching,
+    calls_gas: u64,
+    atomic_bytes: u64,
+    hop_count: u64,
+) -> Option<U256> {
+    if matches!(batching, TransactionBatching::Atomic) {
+        price_transactions(snapshot, gas_ctx, calls_gas, &[atomic_bytes])
+            .ok()
+            .map(|(_, f)| f)
+    } else {
+        let total_hops = usize::try_from(hop_count).unwrap_or(usize::MAX);
+        if total_hops <= 8 {
+            let zeros: SmallVec<[u64; 8]> = core::iter::repeat_n(0u64, total_hops).collect();
+            price_transactions(snapshot, gas_ctx, calls_gas, &zeros)
+                .ok()
+                .map(|(_, f)| f)
+        } else {
+            None
+        }
+    }
+}
+
+fn evaluate_pair_zero_tick_fee(
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+    gas_ctx: GasContext,
+    pi: &CandidatePath,
+    pj: &CandidatePath,
+    check_reverse: Option<TransactionBatching>,
+    pair_legs: &mut SmallVec<[SwapLeg; 8]>,
+) -> Option<U256> {
+    pair_legs.clear();
+    append_zero_tick_path_legs(snapshot, chain, pi, 0, pair_legs)?;
+    append_zero_tick_path_legs(snapshot, chain, pj, 1, pair_legs)?;
+    let (_, mut fee) = price_execution_layout(snapshot, gas_ctx, pair_legs).ok()?;
+    if matches!(check_reverse, Some(TransactionBatching::Atomic)) {
+        pair_legs.clear();
+        append_zero_tick_path_legs(snapshot, chain, pj, 0, pair_legs)?;
+        append_zero_tick_path_legs(snapshot, chain, pi, 1, pair_legs)?;
+        let (_, fee_ji) = price_execution_layout(snapshot, gas_ctx, pair_legs).ok()?;
+        fee = fee.min(fee_ji);
+    }
+    Some(fee)
+}
+
+fn build_path_gas_floor_meta(
+    snapshot: &PoolSnapshot,
+    batching: TransactionBatching,
+    paths: &[CandidatePath],
+) -> Option<SmallVec<[PathGasFloorMeta; MAX_CANDIDATE_PATHS]>> {
+    let mut meta: SmallVec<[PathGasFloorMeta; MAX_CANDIDATE_PATHS]> = SmallVec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if path.hops.is_empty() {
+            return None;
+        }
+        let mut warm_gas = 0u64;
+        let mut da_bytes = 0u64;
+        let mut has_singleton = false;
+        for &hop in &path.hops {
+            let (hg, hb, hs) = min_warm_hop_gas_and_bytes(snapshot, hop, batching)?;
+            warm_gas = warm_gas.saturating_add(hg);
+            da_bytes = da_bytes.saturating_add(hb);
+            has_singleton |= hs;
+        }
+        let hop_count = u64::try_from(path.hops.len()).ok()?;
+        let atomic_bytes = da_bytes.saturating_add(hop_count.saturating_mul(96));
+        meta.push(PathGasFloorMeta {
+            index,
+            warm_gas,
+            atomic_bytes,
+            hop_count,
+            has_singleton,
+        });
+    }
+    meta.sort_unstable_by_key(|m| (m.warm_gas, m.atomic_bytes, m.hop_count, m.index));
+    Some(meta)
 }
 
 /// Computes an exact, mathematically sound lower bound `G_min_2` (in `gas_ctx.output_token_id`
@@ -2214,40 +2341,39 @@ pub(crate) fn compute_min_two_leg_gas_out_token(
     }
     let atomic = !matches!(backend, ExecutionBackendKind::DirectHolderSequence);
     let batching = TransactionBatching::from(atomic);
-
-    let mut meta: SmallVec<[PathGasFloorMeta; MAX_CANDIDATE_PATHS]> = SmallVec::new();
-    for (index, path) in paths.iter().enumerate() {
-        if path.hops.is_empty() {
-            return None;
-        }
-        let mut warm_gas = 0u64;
-        let mut da_bytes = 0u64;
-        let mut has_singleton = false;
-        for &hop in &path.hops {
-            let (hg, hb, hs) = min_warm_hop_gas_and_bytes(snapshot, hop, batching)?;
-            warm_gas = warm_gas.saturating_add(hg);
-            da_bytes = da_bytes.saturating_add(hb);
-            has_singleton |= hs;
-        }
-        let hop_count = u64::try_from(path.hops.len()).ok()?;
-        meta.push(PathGasFloorMeta {
-            index,
-            warm_gas,
-            da_bytes,
-            hop_count,
-            has_singleton,
-        });
-    }
-    meta.sort_unstable_by_key(|m| (m.warm_gas, m.da_bytes, m.hop_count, m.index));
+    let meta = build_path_gas_floor_meta(snapshot, batching, paths)?;
+    let suffix_bounds = compute_suffix_floor_bounds(&meta);
 
     let dispatch_gas = backend.dispatch_gas();
     let mut best_fee: Option<U256> = None;
     let mut pair_legs: SmallVec<[SwapLeg; 8]> = SmallVec::new();
 
-    for i in 0..meta.len() {
+    for i in 0..meta.len().saturating_sub(1) {
         let Some(&mi) = meta.get(i) else {
             break;
         };
+        // Sound outer suffix lower bound over ALL remaining pairs `(a, b)` with `i <= a < b`:
+        // `warm_gas` is monotone nondecreasing, and `suffix_bounds[i].pair_min_*` holds the exact
+        // minimum sum of any two distinct remaining entries' calldata bytes / hop counts.
+        if let Some(best) = best_fee
+            && let Some(&next_m) = meta.get(i.saturating_add(1))
+            && let Some(&outer_sb) = suffix_bounds.get(i)
+        {
+            let outer_calls_gas = dispatch_gas
+                .saturating_add(mi.warm_gas)
+                .saturating_add(next_m.warm_gas);
+            let outer_lb = optimistic_pair_fee_wei(
+                snapshot,
+                gas_ctx,
+                batching,
+                outer_calls_gas,
+                outer_sb.pair_min_atomic_bytes,
+                outer_sb.pair_min_hop_count,
+            );
+            if outer_lb.is_some_and(|lb| lb >= best) {
+                break;
+            }
+        }
         let Some(pi) = paths.get(mi.index) else {
             continue;
         };
@@ -2255,55 +2381,60 @@ pub(crate) fn compute_min_two_leg_gas_out_token(
             let Some(&mj) = meta.get(j) else {
                 break;
             };
-            // O(1) optimistic branch-and-bound lower bound ignoring all approvals/funding/cold-premium:
-            // safe to `break` because `meta` is sorted ascending by `(warm_gas, da_bytes)`.
-            if let Some(best) = best_fee {
+            if let Some(best) = best_fee
+                && let Some(&sb) = suffix_bounds.get(j)
+            {
                 let opt_calls_gas = dispatch_gas
                     .saturating_add(mi.warm_gas)
                     .saturating_add(mj.warm_gas);
-                let opt_fee = if atomic {
-                    let opt_bytes = mi.da_bytes.saturating_add(mj.da_bytes).saturating_add(
-                        mi.hop_count.saturating_add(mj.hop_count).saturating_mul(96),
-                    );
-                    price_transactions(snapshot, gas_ctx, opt_calls_gas, &[opt_bytes])
-                        .ok()
-                        .map(|(_, f)| f)
-                } else {
-                    let total_hops = usize::try_from(mi.hop_count.saturating_add(mj.hop_count))
-                        .unwrap_or(usize::MAX);
-                    if total_hops <= 8 {
-                        let zeros: SmallVec<[u64; 8]> =
-                            core::iter::repeat_n(0u64, total_hops).collect();
-                        price_transactions(snapshot, gas_ctx, opt_calls_gas, &zeros)
-                            .ok()
-                            .map(|(_, f)| f)
-                    } else {
-                        None
-                    }
-                };
-                if opt_fee.is_some_and(|lb| lb >= best) {
+                // 1. Valid suffix lower bound over all `k >= j` (uses `suffix_bounds[j]` so a
+                //    later path with higher `warm_gas` but smaller `atomic_bytes` / `hop_count`
+                //    can NEVER be skipped). Safe to `break` when `>= best`.
+                let suffix_lb = optimistic_pair_fee_wei(
+                    snapshot,
+                    gas_ctx,
+                    batching,
+                    opt_calls_gas,
+                    mi.atomic_bytes.saturating_add(sb.min_atomic_bytes),
+                    mi.hop_count.saturating_add(sb.min_hop_count),
+                );
+                if suffix_lb.is_some_and(|lb| lb >= best) {
                     break;
+                }
+                // 2. Pair-specific lower bound for `(i, j)` only: safe to `continue` when `>= best`.
+                let stricter_pair = (atomic && mj.atomic_bytes > sb.min_atomic_bytes)
+                    || (!atomic && mj.hop_count > sb.min_hop_count);
+                if stricter_pair {
+                    let pair_lb = optimistic_pair_fee_wei(
+                        snapshot,
+                        gas_ctx,
+                        batching,
+                        opt_calls_gas,
+                        mi.atomic_bytes.saturating_add(mj.atomic_bytes),
+                        mi.hop_count.saturating_add(mj.hop_count),
+                    );
+                    if pair_lb.is_some_and(|lb| lb >= best) {
+                        continue;
+                    }
                 }
             }
 
             let Some(pj) = paths.get(mj.index) else {
                 continue;
             };
-            pair_legs.clear();
-            append_zero_tick_path_legs(snapshot, chain, pi, 0, &mut pair_legs)?;
-            append_zero_tick_path_legs(snapshot, chain, pj, 1, &mut pair_legs)?;
-            let (_, fee_ij) = price_execution_layout(snapshot, gas_ctx, &pair_legs).ok()?;
-            best_fee = Some(best_fee.map_or(fee_ij, |prev| prev.min(fee_ij)));
-
             // If both paths touch a singleton group, check reverse order in case cold/warm
             // `base_gas_units` differ across the two legs.
-            if atomic && mi.has_singleton && mj.has_singleton {
-                pair_legs.clear();
-                append_zero_tick_path_legs(snapshot, chain, pj, 0, &mut pair_legs)?;
-                append_zero_tick_path_legs(snapshot, chain, pi, 1, &mut pair_legs)?;
-                let (_, fee_ji) = price_execution_layout(snapshot, gas_ctx, &pair_legs).ok()?;
-                best_fee = Some(best_fee.map_or(fee_ji, |prev| prev.min(fee_ji)));
-            }
+            let check_reverse = (mi.has_singleton && mj.has_singleton).then_some(batching);
+            let pair_fee = evaluate_pair_zero_tick_fee(
+                snapshot,
+                chain,
+                gas_ctx,
+                pi,
+                pj,
+                check_reverse,
+                &mut pair_legs,
+            )?;
+            best_fee = Some(best_fee.map_or(pair_fee, |prev| prev.min(pair_fee)));
         }
     }
 
@@ -4291,5 +4422,327 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn brute_force_min_two_leg_gas_out_token(
+        snapshot: &PoolSnapshot,
+        pricer: &mut ResolvedGasPricer<'_>,
+        chain: Chain,
+        gas_ctx: GasContext,
+        paths: &[CandidatePath],
+    ) -> U256 {
+        let mut best_wei: Option<U256> = None;
+        let mut legs: SmallVec<[SwapLeg; 8]> = SmallVec::new();
+        for (i, pi) in paths.iter().enumerate() {
+            for (j, pj) in paths.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                legs.clear();
+                append_zero_tick_path_legs(snapshot, chain, pi, 0, &mut legs).unwrap();
+                append_zero_tick_path_legs(snapshot, chain, pj, 1, &mut legs).unwrap();
+                let (_, fee) = price_execution_layout(snapshot, gas_ctx, &legs).unwrap();
+                best_wei = Some(best_wei.map_or(fee, |prev| prev.min(fee)));
+            }
+        }
+        pricer
+            .convert_wei_to_token_units_ceil(best_wei.unwrap(), gas_ctx.output_token_id)
+            .unwrap()
+    }
+
+    const MIXED_ABI_POOL_SPECS: [(u8, [TokenId; 2], SwapWireAbi, u32); 11] = [
+        (
+            0x10,
+            [TokenId(0), TokenId(1)],
+            SwapWireAbi::UniV4Singleton,
+            90_000,
+        ),
+        (
+            0x11,
+            [TokenId(0), TokenId(1)],
+            SwapWireAbi::UniV4Singleton,
+            95_000,
+        ),
+        (
+            0x12,
+            [TokenId(0), TokenId(1)],
+            SwapWireAbi::UniV4Singleton,
+            105_000,
+        ),
+        (
+            0x13,
+            [TokenId(0), TokenId(1)],
+            SwapWireAbi::FluidDex,
+            115_000,
+        ),
+        (
+            0x14,
+            [TokenId(0), TokenId(1)],
+            SwapWireAbi::FluidDex,
+            120_000,
+        ),
+        (0x20, [TokenId(1), TokenId(2)], SwapWireAbi::UniV2, 65_000),
+        (0x21, [TokenId(2), TokenId(0)], SwapWireAbi::UniV2, 65_000),
+        (0x22, [TokenId(1), TokenId(2)], SwapWireAbi::UniV2, 66_000),
+        (0x23, [TokenId(2), TokenId(0)], SwapWireAbi::UniV2, 66_000),
+        (0x24, [TokenId(1), TokenId(2)], SwapWireAbi::UniV2, 67_000),
+        (0x25, [TokenId(2), TokenId(0)], SwapWireAbi::UniV2, 67_000),
+    ];
+
+    fn build_mixed_abi_floor_snapshot() -> PoolSnapshot {
+        use alloy_primitives::{Address, B256};
+        use hpm_domain::{BlockRef, ProtocolId, ProtocolVersion};
+        use hpm_pool_state::{
+            AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolKindTag,
+            PoolLocator, PoolSnapshotHeader, PoolVenueMeta, TokenFlags, TokenMeta,
+        };
+
+        const WAD_18: u128 = 1_000_000_000_000_000_000;
+        const USDC_6: u128 = 1_000_000;
+        let addr = |b: u8| AddressBytes::from(Address::repeat_byte(b));
+        let tok = |address, decimals, custody_kind, hint| TokenMeta {
+            address,
+            decimals,
+            flags: TokenFlags::NONE,
+            custody_kind,
+            base_price_hint_e18: hint,
+        };
+        let tokens = vec![
+            tok(addr(0x01), 18, CustodyKind::FungibleErc20, 3_000 * WAD_18),
+            tok(addr(0x02), 6, CustodyKind::FungibleErc20, WAD_18),
+            tok(addr(0x03), 6, CustodyKind::FungibleErc20, WAD_18),
+            tok(
+                AddressBytes::from(Address::ZERO),
+                18,
+                CustodyKind::Native,
+                3_000 * WAD_18,
+            ),
+        ];
+
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let locators = (0..MIXED_ABI_POOL_SPECS.len())
+            .map(|idx| PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                row_index: u32::try_from(idx).unwrap(),
+                flags,
+            })
+            .collect();
+        let slices: Vec<&[TokenId]> = MIXED_ABI_POOL_SPECS
+            .iter()
+            .map(|s| s.1.as_slice())
+            .collect();
+        let csr = PoolGraphCsr::build(4, &slices, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 25_000_000,
+            hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xBB),
+            state_root: B256::ZERO,
+            timestamp: 1_740_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for (idx, &(addr_byte, _, wire_abi, base_gas_units)) in
+            MIXED_ABI_POOL_SPECS.iter().enumerate()
+        {
+            snap.uni_v2
+                .pool_ids
+                .push(PoolId(u32::try_from(idx).unwrap()));
+            snap.uni_v2.addresses.push(addr(addr_byte));
+            snap.uni_v2.reserve0.push(500 * WAD_18);
+            snap.uni_v2.reserve1.push(1_500_000 * USDC_6);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(base_gas_units);
+            snap.venue_meta.push(PoolVenueMeta {
+                protocol_id: ProtocolId::UniswapV2,
+                version: ProtocolVersion::V2,
+                wire_abi,
+                venue_anchor: addr(addr_byte),
+                base_gas_units,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            });
+        }
+        snap
+    }
+
+    fn pair_fee_out_token(
+        snapshot: &PoolSnapshot,
+        pricer: &mut ResolvedGasPricer<'_>,
+        chain: Chain,
+        gas_ctx: GasContext,
+        pa: &CandidatePath,
+        pb: &CandidatePath,
+    ) -> U256 {
+        let mut legs: SmallVec<[SwapLeg; 8]> = SmallVec::new();
+        append_zero_tick_path_legs(snapshot, chain, pa, 0, &mut legs).unwrap();
+        append_zero_tick_path_legs(snapshot, chain, pb, 1, &mut legs).unwrap();
+        let (_, fee_wei) = price_execution_layout(snapshot, gas_ctx, &legs).unwrap();
+        pricer
+            .convert_wei_to_token_units_ceil(fee_wei, gas_ctx.output_token_id)
+            .unwrap()
+    }
+
+    #[test]
+    fn min_two_leg_gas_floor_matches_brute_force_under_high_l1_da_atomic() {
+        use alloy_primitives::Address;
+        use hpm_domain::AssetId;
+        use smallvec::smallvec;
+
+        use crate::subgraph::PathHop;
+
+        let snap = build_mixed_abi_floor_snapshot();
+        let mk_single = |pid: u32| CandidatePath {
+            hops: smallvec![PathHop {
+                pool_id: PoolId(pid),
+                token_in: TokenId(1),
+                token_out: TokenId(0),
+            }],
+            heuristic_score: 100,
+        };
+        let atomic_paths = [
+            mk_single(0),
+            mk_single(1),
+            mk_single(2),
+            mk_single(3),
+            mk_single(4),
+        ];
+        let usdc_asset = AssetId::erc20(Chain::Base, Address::repeat_byte(0x02));
+        let mut pricer = ResolvedGasPricer::new(&snap);
+
+        // P0/P1/P2 sort ahead of P3/P4 by warm_gas, yet (P3, P4) is strictly cheapest under
+        // high L1 DA fees because compact FluidDex calldata (132 B) dominates UniV4Singleton
+        // calldata (1,156 B).
+        for da_model in [
+            RoutingDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei: 100_000_000_000,
+                per_l1_calldata_byte_wei: 1_000_000_000_000,
+                l2_base_fee_wei: 10_000_000,
+            },
+            RoutingDaModel::OpStack {
+                l1_base_fee_wei: 100_000_000_000,
+                blob_base_fee_wei: 10_000_000_000,
+                base_fee_scalar: 1_368,
+                blob_fee_scalar: 810_949,
+                operator_fee_scalar: 0,
+                operator_fee_constant: 0,
+                is_fjord: true,
+            },
+        ] {
+            let ctx = GasContext::new(10_000_000, None, usdc_asset, TokenId(0))
+                .with_pricing(GasPricingMode::Priced, da_model);
+            let fast = compute_min_two_leg_gas_out_token(
+                &snap,
+                &mut pricer,
+                Chain::Base,
+                ctx,
+                &atomic_paths,
+            )
+            .expect("atomic G_min_2 under high L1 DA");
+            let brute = brute_force_min_two_leg_gas_out_token(
+                &snap,
+                &mut pricer,
+                Chain::Base,
+                ctx,
+                &atomic_paths,
+            );
+            assert_eq!(
+                fast, brute,
+                "atomic G_min_2 drifted from exhaustive brute force"
+            );
+            let fee_01 = pair_fee_out_token(
+                &snap,
+                &mut pricer,
+                Chain::Base,
+                ctx,
+                atomic_paths.first().unwrap(),
+                atomic_paths.get(1).unwrap(),
+            );
+            assert!(
+                fast < fee_01,
+                "later compact-ABI pair (P3, P4) ({fast}) must beat early heavy-ABI pair (P0, P1) ({fee_01})"
+            );
+        }
+    }
+
+    #[test]
+    fn min_two_leg_gas_floor_matches_brute_force_under_mixed_hops_direct() {
+        use alloy_primitives::Address;
+        use hpm_domain::AssetId;
+        use smallvec::smallvec;
+
+        use crate::subgraph::PathHop;
+
+        let mut snap = build_mixed_abi_floor_snapshot();
+        snap.venue_meta.get_mut(3).unwrap().base_gas_units = 135_000;
+        snap.venue_meta.get_mut(4).unwrap().base_gas_units = 138_000;
+        let mk_single = |pid: u32| CandidatePath {
+            hops: smallvec![PathHop {
+                pool_id: PoolId(pid),
+                token_in: TokenId(1),
+                token_out: TokenId(0),
+            }],
+            heuristic_score: 100,
+        };
+        let mk_two_hop = |p_a: u32, p_b: u32| CandidatePath {
+            hops: smallvec![
+                PathHop {
+                    pool_id: PoolId(p_a),
+                    token_in: TokenId(1),
+                    token_out: TokenId(2),
+                },
+                PathHop {
+                    pool_id: PoolId(p_b),
+                    token_in: TokenId(2),
+                    token_out: TokenId(0),
+                },
+            ],
+            heuristic_score: 100,
+        };
+        // 2-hop paths have slightly lower warm_gas (130k, 132k, 134k) than 1-hop paths
+        // (135k, 138k) but pay extra 21k base tx gas in DirectHolderSequence mode.
+        let direct_paths = [
+            mk_two_hop(5, 6),
+            mk_two_hop(7, 8),
+            mk_two_hop(9, 10),
+            mk_single(3),
+            mk_single(4),
+        ];
+        let usdc_asset = AssetId::erc20(Chain::Base, Address::repeat_byte(0x02));
+        let direct_ctx = GasContext::new(30_000_000_000, None, usdc_asset, TokenId(0))
+            .with_backend(ExecutionBackendKind::DirectHolderSequence);
+        let mut pricer = ResolvedGasPricer::new(&snap);
+        let fast = compute_min_two_leg_gas_out_token(
+            &snap,
+            &mut pricer,
+            Chain::Base,
+            direct_ctx,
+            &direct_paths,
+        )
+        .expect("DirectHolderSequence G_min_2");
+        let brute = brute_force_min_two_leg_gas_out_token(
+            &snap,
+            &mut pricer,
+            Chain::Base,
+            direct_ctx,
+            &direct_paths,
+        );
+        assert_eq!(
+            fast, brute,
+            "DirectHolderSequence G_min_2 drifted from exhaustive brute force"
+        );
+        let fee_2hop = pair_fee_out_token(
+            &snap,
+            &mut pricer,
+            Chain::Base,
+            direct_ctx,
+            direct_paths.first().unwrap(),
+            direct_paths.get(1).unwrap(),
+        );
+        assert!(
+            fast < fee_2hop,
+            "later 1-hop pair ({fast}) must beat early 2-hop pair ({fee_2hop}) in DirectHolderSequence"
+        );
     }
 }
