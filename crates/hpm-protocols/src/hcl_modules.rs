@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::Address;
 use hpm_domain::{Chain, ContractId, FileId, Severity, SourceFile};
@@ -136,28 +136,173 @@ pub struct CompiledDiscoveryBinding {
     pub probe_kind: Option<String>,
 }
 
+/// Cached, clone-free representation of a [`ProtocolError`] produced during lazy module
+/// verification.
+#[derive(Debug)]
+enum CachedProtocolError {
+    ModuleIo(Box<str>),
+    ManifestParse(Box<str>),
+    HashMismatch {
+        module_id: Box<str>,
+        expected: Box<str>,
+        actual: Box<str>,
+    },
+}
+
+impl CachedProtocolError {
+    fn from_protocol_error(err: ProtocolError) -> Self {
+        match err {
+            ProtocolError::ProtocolModuleIo { detail } => Self::ModuleIo(detail.into_boxed_str()),
+            ProtocolError::ProtocolManifestParse { detail } => {
+                Self::ManifestParse(detail.into_boxed_str())
+            }
+            ProtocolError::ProtocolModuleHashMismatch {
+                module_id,
+                expected,
+                actual,
+            } => Self::HashMismatch {
+                module_id: module_id.into_boxed_str(),
+                expected: expected.into_boxed_str(),
+                actual: actual.into_boxed_str(),
+            },
+            other => Self::ManifestParse(format!("{other}").into_boxed_str()),
+        }
+    }
+
+    fn to_protocol_error(&self) -> ProtocolError {
+        match self {
+            Self::ModuleIo(detail) => ProtocolError::ProtocolModuleIo {
+                detail: String::from(detail.as_ref()),
+            },
+            Self::ManifestParse(detail) => ProtocolError::ProtocolManifestParse {
+                detail: String::from(detail.as_ref()),
+            },
+            Self::HashMismatch {
+                module_id,
+                expected,
+                actual,
+            } => ProtocolError::ProtocolModuleHashMismatch {
+                module_id: String::from(module_id.as_ref()),
+                expected: String::from(expected.as_ref()),
+                actual: String::from(actual.as_ref()),
+            },
+        }
+    }
+}
+
+/// Per-module lazy verification cell deferring `O_NOFOLLOW` disk I/O, SHA-256 hashing, and AST
+/// import-edge validation until first access.
+#[derive(Debug)]
+struct LazyProtocolModule {
+    /// Verified UTF-8 source (`O_NOFOLLOW` read + SHA-256 + sound import-edge validation).
+    verified_source: OnceLock<Result<Arc<str>, CachedProtocolError>>,
+    /// Strict canonical `extract_module_import_sources` (`hpm-hcl` full parser) validation state.
+    strict_ast_checked: OnceLock<Result<(), CachedProtocolError>>,
+}
+
+impl LazyProtocolModule {
+    const fn new_lazy() -> Self {
+        Self {
+            verified_source: OnceLock::new(),
+            strict_ast_checked: OnceLock::new(),
+        }
+    }
+
+    fn new_preloaded(source: &str) -> Self {
+        let verified_source = OnceLock::new();
+        let _ = verified_source.set(Ok(Arc::from(source)));
+        let strict_ast_checked = OnceLock::new();
+        let _ = strict_ast_checked.set(Ok(()));
+        Self {
+            verified_source,
+            strict_ast_checked,
+        }
+    }
+
+    fn get_or_verify_fast(
+        &self,
+        workspace_root: Option<&Path>,
+        entry: &ProtocolModuleEntry,
+    ) -> Result<&str, ProtocolError> {
+        let res = self.verified_source.get_or_init(|| {
+            let Some(root) = workspace_root else {
+                return Err(CachedProtocolError::ModuleIo(
+                    format!("missing workspace root for module '{}'", entry.path).into_boxed_str(),
+                ));
+            };
+            let source_text = match read_confined_regular_file_utf8(root, entry.path.as_str()) {
+                Ok(text) => text,
+                Err(err) => return Err(CachedProtocolError::from_protocol_error(err)),
+            };
+            let actual_sha = sha256_hex(source_text.as_bytes());
+            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
+                return Err(CachedProtocolError::HashMismatch {
+                    module_id: Box::from(entry.id.as_str()),
+                    expected: Box::from(entry.sha256.as_str()),
+                    actual: actual_sha.into_boxed_str(),
+                });
+            }
+            if let Err(err) = validate_import_edges_fast_or_ast(
+                entry,
+                source_text.as_str(),
+                &self.strict_ast_checked,
+            ) {
+                return Err(CachedProtocolError::from_protocol_error(err));
+            }
+            Ok(Arc::from(source_text.as_str()))
+        });
+        match res {
+            Ok(src) => Ok(src.as_ref()),
+            Err(err) => Err(err.to_protocol_error()),
+        }
+    }
+
+    fn get_or_verify_strict(
+        &self,
+        workspace_root: Option<&Path>,
+        entry: &ProtocolModuleEntry,
+    ) -> Result<&str, ProtocolError> {
+        let src = self.get_or_verify_fast(workspace_root, entry)?;
+        let ast_res = self.strict_ast_checked.get_or_init(|| {
+            validate_ast_import_edges_match_manifest(entry, src)
+                .map_err(CachedProtocolError::from_protocol_error)
+        });
+        match ast_res {
+            Ok(()) => Ok(src),
+            Err(err) => Err(err.to_protocol_error()),
+        }
+    }
+}
+
 /// In-memory registry of verified, content-addressed Terraform-style `.hcl` protocol modules.
 #[derive(Debug)]
 pub struct ProtocolModuleRegistry {
+    workspace_root: Option<PathBuf>,
     entries: BTreeMap<String, ProtocolModuleEntry>,
-    sources: Arc<BTreeMap<String, String>>,
+    module_cells: BTreeMap<String, LazyProtocolModule>,
+    shared_sources_cache: OnceLock<Arc<BTreeMap<String, String>>>,
     contracts_dir: Option<PathBuf>,
 }
 
 impl ProtocolModuleRegistry {
-    /// Loads and cryptographically verifies all `.hcl` modules pinned in
-    /// `<workspace_root>/protocols/manifest.toml`.
+    /// Loads `<workspace_root>/protocols/manifest.toml`, eagerly validates its confinement,
+    /// schema, canonical paths, uniqueness, and strictly acyclic `depends_on` DAG, and defers
+    /// per-module `O_NOFOLLOW` file reads, SHA-256 verification, and AST import-edge validation
+    /// to first access (or eager [`Self::verify_all_modules`] /
+    /// [`Self::load_from_workspace_verified`]).
     ///
     /// Enforces:
-    /// - Rejects symlinks on `protocols/`, `protocols/manifest.toml`, and every module file.
+    /// - Rejects symlinks on `workspace_root`, `protocols/`, `protocols/manifest.toml`, and every
+    ///   accessed module file (`O_NOFOLLOW` + `fstat` regular file).
     /// - Rejects path traversal (`..`, absolute paths, backslashes).
-    /// - Verifies exact SHA-256 parity for every module file against `manifest.toml`.
     /// - Validates that `depends_on` references exist and form a strictly acyclic DAG.
+    /// - Verifies exact SHA-256 parity and AST `module` import-edge parity fail-closed on first
+    ///   access to any module.
     ///
     /// # Errors
     ///
     /// Returns [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolManifestParse`],
-    /// [`ProtocolError::ProtocolModuleHashMismatch`], or [`ProtocolError::ProtocolModuleCycle`].
+    /// [`ProtocolError::ProtocolModuleNotFound`], or [`ProtocolError::ProtocolModuleCycle`].
     pub fn load_from_workspace(workspace_root: &Path) -> Result<Self, ProtocolError> {
         let manifest_raw =
             read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
@@ -186,7 +331,7 @@ impl ProtocolModuleRegistry {
 
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
         let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
-        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+        let mut module_cells: BTreeMap<String, LazyProtocolModule> = BTreeMap::new();
 
         for entry in parsed.modules {
             validate_rel_module_path(&entry.path)?;
@@ -210,21 +355,11 @@ impl ProtocolModuleRegistry {
                 });
             }
 
-            let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
-
-            let actual_sha = sha256_hex(source_text.as_bytes());
-            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
-                return Err(ProtocolError::ProtocolModuleHashMismatch {
-                    module_id: entry.id,
-                    expected: entry.sha256,
-                    actual: actual_sha,
-                });
-            }
-
-            validate_ast_import_edges_match_manifest(&entry, source_text.as_str())?;
-
             let path_key = String::from(entry.path.as_str());
-            sources.insert(String::from(entry.path.as_str()), source_text);
+            module_cells.insert(
+                String::from(entry.path.as_str()),
+                LazyProtocolModule::new_lazy(),
+            );
             entries.insert(path_key, entry);
         }
 
@@ -232,10 +367,41 @@ impl ProtocolModuleRegistry {
 
         let contracts_dir = workspace_root.join("contracts");
         Ok(Self {
+            workspace_root: Some(PathBuf::from(workspace_root)),
             entries,
-            sources: Arc::new(sources),
+            module_cells,
+            shared_sources_cache: OnceLock::new(),
             contracts_dir: contracts_dir.is_dir().then_some(contracts_dir),
         })
+    }
+
+    /// Loads `<workspace_root>/protocols/manifest.toml` and eagerly verifies EVERY module's
+    /// `O_NOFOLLOW` disk confinement, SHA-256 digest, and canonical AST `module` import edges
+    /// fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolManifestParse`],
+    /// [`ProtocolError::ProtocolModuleHashMismatch`], [`ProtocolError::ProtocolModuleNotFound`],
+    /// or [`ProtocolError::ProtocolModuleCycle`].
+    pub fn load_from_workspace_verified(workspace_root: &Path) -> Result<Self, ProtocolError> {
+        let registry = Self::load_from_workspace(workspace_root)?;
+        registry.verify_all_module_sources()?;
+        Ok(registry)
+    }
+
+    /// Eagerly verifies EVERY registered module's `O_NOFOLLOW` disk confinement, SHA-256 digest,
+    /// and canonical AST `module` import edges without running full `hpm-hcl` compilation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ProtocolError`] encountered across all registered modules.
+    pub fn verify_all_module_sources(&self) -> Result<(), ProtocolError> {
+        validate_dependency_dag(&self.entries)?;
+        for path in self.entries.keys() {
+            let _ = self.try_module_source(path.as_str())?;
+        }
+        Ok(())
     }
 
     /// Registers an additional custom `.hcl` protocol or archetype module in memory with ZERO
@@ -274,8 +440,14 @@ impl ProtocolModuleRegistry {
             depends_on,
             protocols: Vec::new(),
         };
-        Arc::make_mut(&mut self.sources).insert(String::from(path), String::from(source));
+        self.module_cells.insert(
+            String::from(path),
+            LazyProtocolModule::new_preloaded(source),
+        );
         self.entries.insert(String::from(path), entry);
+        // Reset cached shared map so prior `Arc` snapshots remain immutable and the next
+        // `build_compile_options` call reflects the newly registered module.
+        self.shared_sources_cache = OnceLock::new();
         Ok(pinned)
     }
 
@@ -303,10 +475,36 @@ impl ProtocolModuleRegistry {
         self.entries.get(path)
     }
 
+    /// Verifies (on first access) a single registered module's `O_NOFOLLOW` confinement, SHA-256
+    /// digest, and canonical AST `module` import edges, returning its UTF-8 source text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `path` is not registered, or
+    /// [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolModuleHashMismatch`], or
+    /// [`ProtocolError::ProtocolManifestParse`] if verification fails.
+    pub fn try_module_source(&self, path: &str) -> Result<&str, ProtocolError> {
+        let entry =
+            self.entries
+                .get(path)
+                .ok_or_else(|| ProtocolError::ProtocolModuleNotFound {
+                    path: String::from(path),
+                })?;
+        let cell =
+            self.module_cells
+                .get(path)
+                .ok_or_else(|| ProtocolError::ProtocolModuleNotFound {
+                    path: String::from(path),
+                })?;
+        cell.get_or_verify_strict(self.workspace_root.as_deref(), entry)
+    }
+
     /// Returns the verified UTF-8 `.hcl` source of a registered module.
+    ///
+    /// Returns `None` if `path` is not registered OR if lazy verification fails (fail-closed).
     #[must_use]
     pub fn module_source(&self, path: &str) -> Option<&str> {
-        self.sources.get(path).map(String::as_str)
+        self.try_module_source(path).ok()
     }
 
     /// Returns the lowercase hex SHA-256 digest of a registered module.
@@ -315,16 +513,33 @@ impl ProtocolModuleRegistry {
         self.entries.get(path).map(|e| e.sha256.as_str())
     }
 
-    /// Builds [`CompileOptions`] with every registered `.hcl` protocol & archetype module mounted
+    fn get_or_build_shared_sources(&self) -> &Arc<BTreeMap<String, String>> {
+        self.shared_sources_cache.get_or_init(|| {
+            let mut map: BTreeMap<String, String> = BTreeMap::new();
+            for (path, entry) in &self.entries {
+                if let Some(cell) = self.module_cells.get(path.as_str())
+                    && let Ok(src) = cell.get_or_verify_fast(self.workspace_root.as_deref(), entry)
+                {
+                    map.insert(String::from(path.as_str()), String::from(src));
+                }
+            }
+            Arc::new(map)
+        })
+    }
+
+    /// Builds [`CompileOptions`] with every verified `.hcl` protocol & archetype module mounted
     /// via zero-copy `Arc`-shared `shared_virtual_modules` plus `contracts_dir` wired for Mode-A
     /// ABI file verification.
+    ///
+    /// Any module failing `O_NOFOLLOW`, SHA-256, or import-edge verification is omitted fail-closed
+    /// so `ModuleResolutionPolicy::RegistryOnly` refuses compilation with `E8001`.
     #[must_use]
     pub fn build_compile_options(&self, mode: CompileMode) -> CompileOptions {
         CompileOptions {
             mode,
             module_resolution: ModuleResolutionPolicy::RegistryOnly,
             contracts_dir: self.contracts_dir.as_deref().map(PathBuf::from),
-            shared_virtual_modules: Some(Arc::clone(&self.sources)),
+            shared_virtual_modules: Some(Arc::clone(self.get_or_build_shared_sources())),
             ..CompileOptions::default()
         }
     }
@@ -334,18 +549,15 @@ impl ProtocolModuleRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `module_path` is not registered, or
-    /// [`ProtocolError::HclCompileFailed`] if compilation produces error diagnostics.
+    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `module_path` is not registered,
+    /// verification errors on tampering, or [`ProtocolError::HclCompileFailed`] if compilation
+    /// produces error diagnostics.
     pub fn compile_module(
         &self,
         module_path: &str,
         registry: &ContractRegistry,
     ) -> Result<CompiledProgram, ProtocolError> {
-        let src = self.module_source(module_path).ok_or_else(|| {
-            ProtocolError::ProtocolModuleNotFound {
-                path: String::from(module_path),
-            }
-        })?;
+        let src = self.try_module_source(module_path)?;
         let opts = self.build_compile_options(CompileMode::Check);
         let outcome = compile_str(module_path, src, Some(registry), &opts);
         if outcome.diagnostics.has_errors() {
@@ -363,18 +575,15 @@ impl ProtocolModuleRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `module_path` is not registered, or
-    /// [`ProtocolError::HclCompileFailed`] if provider compilation emits any error diagnostic.
+    /// Returns [`ProtocolError::ProtocolModuleNotFound`] if `module_path` is not registered,
+    /// verification errors on tampering, or [`ProtocolError::HclCompileFailed`] if provider
+    /// compilation emits any error diagnostic.
     pub fn compile_provider_module(
         &self,
         module_path: &str,
         registry: &ContractRegistry,
     ) -> Result<CompiledProvider, ProtocolError> {
-        let src = self.module_source(module_path).ok_or_else(|| {
-            ProtocolError::ProtocolModuleNotFound {
-                path: String::from(module_path),
-            }
-        })?;
+        let src = self.try_module_source(module_path)?;
         let source_file = SourceFile::new(FileId(0), module_path, src).map_err(|err| {
             ProtocolError::ProtocolModuleIo {
                 detail: format!("failed indexing provider `{module_path}`: {err}"),
@@ -398,20 +607,28 @@ impl ProtocolModuleRegistry {
         compile_str(source_name, source, Some(registry), &opts)
     }
 
-    /// Compiles and verifies EVERY `.hcl` module in the registry against `registry`:
+    /// Eagerly verifies EVERY contract ABI in `registry` AND compiles/verifies EVERY `.hcl`
+    /// module in this registry:
+    /// - Eagerly verifies every ABI SHA-256, `JsonAbi` parse, and entry count in `registry`
     /// - Re-validates the acyclic dependency DAG
-    /// - Re-verifies exact SHA-256 digests of every in-memory module source
+    /// - Verifies `O_NOFOLLOW` confinement, exact SHA-256 digests, and canonical AST import edges
+    ///   for every module
     /// - Compiles every module cleanly through `hpm-hcl` with zero errors
     /// - Verifies every slug declared in `entry.protocols` appears in `compiled.protocols`.
     ///
     /// # Errors
     ///
-    /// Returns the first hash mismatch, cycle error, missing protocol declaration, or `hpm-hcl`
-    /// compilation failure encountered.
+    /// Returns the first ABI verification error, hash mismatch, cycle error, AST import edge
+    /// mismatch, missing protocol declaration, or `hpm-hcl` compilation failure encountered.
     pub fn verify_all_modules(
         &self,
         registry: &ContractRegistry,
     ) -> Result<ProtocolModuleVerificationSummary, ProtocolError> {
+        registry
+            .verify_all()
+            .map_err(|err| ProtocolError::ProtocolManifestParse {
+                detail: format!("ContractRegistry ABI verification failed: {err}"),
+            })?;
         validate_dependency_dag(&self.entries)?;
 
         let mut summary = ProtocolModuleVerificationSummary {
@@ -427,11 +644,7 @@ impl ProtocolModuleRegistry {
         };
 
         for (path, entry) in &self.entries {
-            let src = self.sources.get(path.as_str()).ok_or_else(|| {
-                ProtocolError::ProtocolModuleNotFound {
-                    path: String::from(path.as_str()),
-                }
-            })?;
+            let src = self.try_module_source(path.as_str())?;
             let actual_sha = sha256_hex(src.as_bytes());
             if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
                 return Err(ProtocolError::ProtocolModuleHashMismatch {
@@ -440,7 +653,7 @@ impl ProtocolModuleRegistry {
                     actual: actual_sha,
                 });
             }
-            validate_ast_import_edges_match_manifest(entry, src.as_str())?;
+            validate_ast_import_edges_match_manifest(entry, src)?;
 
             if entry.kind == ProtocolModuleKind::Provider {
                 self.verify_provider_entry(path.as_str(), entry, registry, &mut summary)?;
@@ -652,7 +865,8 @@ fn read_confined_segments_utf8(
     }
 
     let mut file = File::from(file_fd);
-    let mut text = String::new();
+    let initial_cap = usize::try_from(stat.st_size).unwrap_or(0);
+    let mut text = String::with_capacity(initial_cap);
     file.read_to_string(&mut text)
         .map_err(|err| ProtocolError::ProtocolModuleIo {
             detail: format!("failed to read '{rel}': {err}"),
@@ -671,6 +885,301 @@ fn read_confined_segments_utf8(
             "cannot read '{rel}': TOCTOU-free O_NOFOLLOW directory-relative open requires Unix; use in-memory RegistryOnly modules on non-Unix targets"
         ),
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FastModuleScan<'a> {
+    Imports(Vec<&'a str>),
+    Fallback,
+}
+
+const fn is_hcl_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_hcl_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut idx: usize) -> Option<usize> {
+    while let Some(&b) = bytes.get(idx) {
+        if b.is_ascii_whitespace() {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if b == b'#' {
+            idx = idx.saturating_add(1);
+            while let Some(&c) = bytes.get(idx) {
+                idx = idx.saturating_add(1);
+                if c == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'/' {
+            match bytes.get(idx.saturating_add(1)).copied() {
+                Some(b'/') => {
+                    idx = idx.saturating_add(2);
+                    while let Some(&c) = bytes.get(idx) {
+                        idx = idx.saturating_add(1);
+                        if c == b'\n' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(b'*') => {
+                    idx = idx.saturating_add(2);
+                    let mut closed = false;
+                    while let Some(&c) = bytes.get(idx) {
+                        if c == b'*' && bytes.get(idx.saturating_add(1)).copied() == Some(b'/') {
+                            idx = idx.saturating_add(2);
+                            closed = true;
+                            break;
+                        }
+                        idx = idx.saturating_add(1);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    Some(idx)
+}
+
+fn scan_plain_hcl_string(text: &str, idx: usize) -> Option<(&str, usize, bool)> {
+    let bytes = text.as_bytes();
+    if bytes.get(idx).copied() != Some(b'"') {
+        return None;
+    }
+    let start = idx.saturating_add(1);
+    let mut i = start;
+    let mut has_escape = false;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\\' => {
+                has_escape = true;
+                i = i.saturating_add(2);
+                if i > bytes.len() {
+                    return None;
+                }
+            }
+            b'"' => {
+                let inner = text.get(start..i)?;
+                return Some((inner, i.saturating_add(1), has_escape));
+            }
+            b'$' | b'%' if bytes.get(i.saturating_add(1)).copied() == Some(b'{') => {
+                return None;
+            }
+            b'\n' | b'\r' => {
+                return None;
+            }
+            _ => {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    None
+}
+
+fn scan_hcl_ident(text: &str, idx: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let first = *bytes.get(idx)?;
+    if !is_hcl_ident_start(first) {
+        return None;
+    }
+    let mut end = idx.saturating_add(1);
+    while let Some(&b) = bytes.get(end) {
+        if is_hcl_ident_continue(b) {
+            end = end.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    let ident = text.get(idx..end)?;
+    Some((ident, end))
+}
+
+fn scan_module_block_source(text: &str, after_keyword: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut idx = skip_ws_and_comments(bytes, after_keyword)?;
+    // Expect single label: quoted string or bare identifier.
+    if bytes.get(idx).copied() == Some(b'"') {
+        let (_, next, _) = scan_plain_hcl_string(text, idx)?;
+        idx = next;
+    } else {
+        let (_, next) = scan_hcl_ident(text, idx)?;
+        idx = next;
+    }
+    idx = skip_ws_and_comments(bytes, idx)?;
+    if bytes.get(idx).copied() != Some(b'{') {
+        return None;
+    }
+    idx = idx.saturating_add(1);
+
+    let mut found_source: Option<&str> = None;
+    loop {
+        idx = skip_ws_and_comments(bytes, idx)?;
+        match bytes.get(idx).copied()? {
+            b'}' => {
+                let src = found_source?;
+                return Some((src, idx.saturating_add(1)));
+            }
+            b if is_hcl_ident_start(b) => {
+                let (attr_name, next) = scan_hcl_ident(text, idx)?;
+                idx = skip_ws_and_comments(bytes, next)?;
+                if bytes.get(idx).copied() != Some(b'=') {
+                    return None;
+                }
+                idx = skip_ws_and_comments(bytes, idx.saturating_add(1))?;
+                if attr_name == "source" {
+                    if found_source.is_some() {
+                        return None;
+                    }
+                    let (src_val, after_str, has_escape) = scan_plain_hcl_string(text, idx)?;
+                    if has_escape {
+                        return None;
+                    }
+                    found_source = Some(src_val);
+                    idx = after_str;
+                } else {
+                    idx = skip_simple_module_attr_value(text, idx)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn skip_simple_module_attr_value(text: &str, idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes.get(idx).copied()? {
+        b'"' => {
+            let (_, next, _) = scan_plain_hcl_string(text, idx)?;
+            Some(next)
+        }
+        b'{' | b'[' | b'(' | b'\'' => None,
+        b'<' if bytes.get(idx.saturating_add(1)).copied() == Some(b'<') => None,
+        _ => {
+            let mut i = idx;
+            while let Some(&b) = bytes.get(i) {
+                if b == b'\n' || b == b'\r' || b == b'}' || b == b'#' {
+                    break;
+                }
+                if b == b'/' && matches!(bytes.get(i.saturating_add(1)).copied(), Some(b'/' | b'*'))
+                {
+                    break;
+                }
+                if matches!(b, b'"' | b'{' | b'[' | b'(' | b'\'') {
+                    return None;
+                }
+                i = i.saturating_add(1);
+            }
+            (i > idx).then_some(i)
+        }
+    }
+}
+
+/// Sound single-pass scanner extracting top-level `module "<label>" { source = "..." }` imports.
+///
+/// Conservatively returns [`FastModuleScan::Fallback`] on any heredoc, template interpolation,
+/// escape sequence in `source`, non-literal `source`, nested block inside `module`, or syntax
+/// ambiguity so the canonical `hpm-hcl` CST parser runs instead.
+fn fast_scan_top_level_module_sources(text: &str) -> FastModuleScan<'_> {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    let mut brace_depth = 0usize;
+    let mut imports: Vec<&str> = Vec::new();
+
+    while idx < bytes.len() {
+        let Some(next_idx) = skip_ws_and_comments(bytes, idx) else {
+            return FastModuleScan::Fallback;
+        };
+        idx = next_idx;
+        let Some(&b) = bytes.get(idx) else {
+            break;
+        };
+        match b {
+            b'"' => {
+                let Some((_, after_str, _)) = scan_plain_hcl_string(text, idx) else {
+                    return FastModuleScan::Fallback;
+                };
+                idx = after_str;
+            }
+            b'<' if bytes.get(idx.saturating_add(1)).copied() == Some(b'<') => {
+                return FastModuleScan::Fallback;
+            }
+            b'\'' => return FastModuleScan::Fallback,
+            b'{' => {
+                brace_depth = brace_depth.saturating_add(1);
+                idx = idx.saturating_add(1);
+            }
+            b'}' => {
+                let Some(next_depth) = brace_depth.checked_sub(1) else {
+                    return FastModuleScan::Fallback;
+                };
+                brace_depth = next_depth;
+                idx = idx.saturating_add(1);
+            }
+            _ if brace_depth == 0 && is_hcl_ident_start(b) => {
+                let Some((ident, after_ident)) = scan_hcl_ident(text, idx) else {
+                    return FastModuleScan::Fallback;
+                };
+                if ident == "module" {
+                    let Some((src_val, after_block)) = scan_module_block_source(text, after_ident)
+                    else {
+                        return FastModuleScan::Fallback;
+                    };
+                    imports.push(src_val);
+                    idx = after_block;
+                } else {
+                    idx = after_ident;
+                }
+            }
+            _ => {
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+
+    if brace_depth != 0 {
+        return FastModuleScan::Fallback;
+    }
+    FastModuleScan::Imports(imports)
+}
+
+fn validate_import_edges_fast_or_ast(
+    entry: &ProtocolModuleEntry,
+    source_text: &str,
+    strict_ast_checked: &OnceLock<Result<(), CachedProtocolError>>,
+) -> Result<(), ProtocolError> {
+    if let FastModuleScan::Imports(actual_vec) = fast_scan_top_level_module_sources(source_text) {
+        let mut actual_set: BTreeSet<&str> = BTreeSet::new();
+        for imp in actual_vec {
+            actual_set.insert(imp);
+        }
+        let mut declared_set: BTreeSet<&str> = BTreeSet::new();
+        for dep in &entry.depends_on {
+            declared_set.insert(dep.as_str());
+        }
+        if actual_set == declared_set {
+            return Ok(());
+        }
+    }
+    let res = validate_ast_import_edges_match_manifest(entry, source_text);
+    let _ = strict_ast_checked.set(match &res {
+        Ok(()) => Ok(()),
+        Err(err) => Err(CachedProtocolError::ManifestParse(
+            format!("{err}").into_boxed_str(),
+        )),
+    });
+    res
 }
 
 fn validate_ast_import_edges_match_manifest(
@@ -883,5 +1392,124 @@ mod tests {
             shared_c.contains_key(custom_path),
             "new options must include newly registered custom module"
         );
+    }
+
+    #[test]
+    fn fast_module_scanner_matches_ast_extractor_on_all_workspace_modules_and_falls_back_on_edge_cases()
+     {
+        use std::collections::BTreeSet;
+
+        use super::{FastModuleScan, fast_scan_top_level_module_sources};
+        use hpm_hcl::extract_module_import_sources;
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let reg = ProtocolModuleRegistry::load_from_workspace(workspace_root).unwrap();
+
+        for path in reg.entries().keys() {
+            let src = reg.try_module_source(path.as_str()).unwrap();
+            let ast_imports: BTreeSet<String> = extract_module_import_sources(path.as_str(), src)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let fast_scan = fast_scan_top_level_module_sources(src);
+            assert!(
+                matches!(fast_scan, FastModuleScan::Imports(_)),
+                "expected fast scanner hit on workspace module `{path}`"
+            );
+            let FastModuleScan::Imports(fast_imports) = fast_scan else {
+                continue;
+            };
+            let fast_set: BTreeSet<String> = fast_imports.into_iter().map(String::from).collect();
+            assert_eq!(
+                fast_set, ast_imports,
+                "fast scanner diverged from AST extractor on `{path}`"
+            );
+        }
+
+        // Edge cases must either match identically or fall back conservatively to full CST parser.
+        assert_eq!(
+            fast_scan_top_level_module_sources(
+                r#"/* module "decoy" { source = "protocols/decoy.hcl" } */
+# module "line_decoy" { source = "protocols/decoy2.hcl" }
+// module "slash_decoy" { source = "protocols/decoy3.hcl" }
+template "module" {
+  label = "module \"nested\" { source = \"fake\" }"
+}
+module "real" {
+  source = "protocols/real.hcl"
+  sha256 = "sha256:abc"
+}
+"#
+            ),
+            FastModuleScan::Imports(vec!["protocols/real.hcl"])
+        );
+        assert_eq!(
+            fast_scan_top_level_module_sources(
+                r#"module "interp" { source = "protocols/${var.x}.hcl" }"#
+            ),
+            FastModuleScan::Fallback
+        );
+        assert_eq!(
+            fast_scan_top_level_module_sources(
+                "x = <<EOF\nhello\nEOF\nmodule \"a\" { source = \"b\" }\n"
+            ),
+            FastModuleScan::Fallback
+        );
+        assert_eq!(
+            fast_scan_top_level_module_sources(
+                r#"module "escaped" { source = "protocols/a\"b.hcl" }"#
+            ),
+            FastModuleScan::Fallback
+        );
+        assert_eq!(
+            fast_scan_top_level_module_sources("module \"unclosed\" { source = \"a\""),
+            FastModuleScan::Fallback
+        );
+    }
+
+    #[test]
+    fn verify_all_modules_fails_closed_when_contract_registry_has_tampered_abi() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use hpm_registry::ContractRegistry;
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_contracts = std::env::temp_dir().join(format!("hpm_proto_tamper_abi_{nonce}"));
+        let src_contracts = workspace_root.join("contracts");
+        fs::create_dir_all(tmp_contracts.join("abis/standards")).unwrap();
+        fs::copy(
+            src_contracts.join("manifest.json"),
+            tmp_contracts.join("manifest.json"),
+        )
+        .unwrap();
+        // Write tampered ERC20 ABI so ContractRegistry::verify_all fails closed!
+        let erc20_raw =
+            fs::read_to_string(src_contracts.join("abis/standards/ERC20.json")).unwrap();
+        fs::write(
+            tmp_contracts.join("abis/standards/ERC20.json"),
+            format!("{erc20_raw} "),
+        )
+        .unwrap();
+
+        let lazy_contracts = ContractRegistry::load_from_dir(&tmp_contracts).unwrap();
+        let protocols = ProtocolModuleRegistry::load_from_workspace(workspace_root).unwrap();
+        let err = protocols.verify_all_modules(&lazy_contracts).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "expected verify_all_modules to reject tampered ContractRegistry ABI, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_contracts);
     }
 }

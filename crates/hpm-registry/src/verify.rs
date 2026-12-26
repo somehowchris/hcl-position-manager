@@ -1628,8 +1628,7 @@ mod tests {
             status: crate::manifest::DeploymentStatus::Deployed,
             deployment: None,
             first_block: None,
-            abi: std::sync::Arc::new(alloy_json_abi::JsonAbi::default()),
-            abi_index: std::sync::Arc::new(crate::registry::AbiSelectorIndex::default()),
+            abi: crate::registry::empty_abi_handle_for_test(),
         }
     }
 
