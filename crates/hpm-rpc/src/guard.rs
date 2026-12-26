@@ -17,6 +17,14 @@ pub const DEFAULT_ERPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default per-request HTTP timeout applied to hardened `erpc` HTTP clients.
 pub const DEFAULT_ERPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum duration an idle HTTP keep-alive connection remains pooled (`45s`), strictly below
+/// standard `60s` reverse-proxy / ALB / nginx / eRPC idle timeouts to avoid stale half-closed
+/// socket races.
+pub const DEFAULT_ERPC_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// TCP keep-alive probe interval (`30s`) applied to pooled `erpc` HTTP sockets.
+pub const DEFAULT_ERPC_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 /// Builds a hardened `reqwest::Client` for `erpc` transports (`Policy::none()`, `.no_proxy()`,
 /// bounded connect and request timeouts).
 ///
@@ -52,8 +60,9 @@ pub fn build_strict_erpc_http_client_with_timeouts(
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(DEFAULT_ERPC_TCP_KEEPALIVE))
         .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(DEFAULT_ERPC_POOL_IDLE_TIMEOUT)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
