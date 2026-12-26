@@ -67,6 +67,9 @@ android {
     testOptions {
         unitTests {
             isReturnDefaultValues = true
+            all { test ->
+                test.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+            }
         }
     }
 }
@@ -79,20 +82,10 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.bundles.lifecycle.compose)
-    implementation(libs.androidx.window)
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.bundles.compose.core)
-    implementation(libs.androidx.compose.material3.window.size)
-    implementation(libs.androidx.compose.material3.adaptive)
-    implementation(libs.androidx.compose.material3.adaptive.suite)
-    implementation(libs.androidx.navigation.compose)
-    implementation(libs.androidx.navigation3.runtime)
 
-    implementation(libs.androidx.datastore.preferences)
-    implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.bundles.camerax.qr)
-    implementation(libs.androidx.credentials)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
 
