@@ -1354,6 +1354,9 @@ impl BridgeStateIndexer {
                 continue;
             };
             let mut matched_burns = vec![false; acc.burns.len()];
+            let mut burn_index = (acc.messages_sent.len() > CCTP_INDEX_THRESHOLD
+                && acc.burns.len() > CCTP_INDEX_THRESHOLD)
+                .then(|| CctpSourceBurnIndex::build(&acc.burns));
             for sent in &acc.messages_sent {
                 let Some(key) = cctp_v2_correlation_key(
                     sent.source_domain,
@@ -1364,23 +1367,12 @@ impl BridgeStateIndexer {
                     continue;
                 };
                 // Pair with matching DepositForBurn in the same transaction when present.
-                let mut burn_match: Option<&DecodedCctpBurn> = None;
-                for (idx, burn) in acc.burns.iter().enumerate() {
-                    if matched_burns.get(idx).copied().unwrap_or(true) {
-                        continue;
-                    }
-                    if burn.correlation_key == key
-                        || (burn.destination_domain == sent.destination_domain
-                            && sent.burn_mint_recipient == Some(burn.mint_recipient)
-                            && sent.burn_amount == Some(burn.amount))
-                    {
-                        if let Some(slot) = matched_burns.get_mut(idx) {
-                            *slot = true;
-                        }
-                        burn_match = Some(burn);
-                        break;
-                    }
-                }
+                let burn_match: Option<&DecodedCctpBurn> = match burn_index.as_mut() {
+                    Some(index) => index
+                        .take_first_match(key, sent, &mut matched_burns)
+                        .and_then(|idx| acc.burns.get(idx)),
+                    None => find_cctp_source_burn_linear(key, sent, &acc.burns, &mut matched_burns),
+                };
                 let src_chain_id = cctp_domain_to_chain_id(sent.source_domain).unwrap_or(chain_id);
                 let dst_chain_id = cctp_domain_to_chain_id(sent.destination_domain).unwrap_or(0);
                 let token = burn_match.map_or(default_usdc, |b| b.burn_token);
@@ -1447,6 +1439,9 @@ impl BridgeStateIndexer {
                 continue;
             };
             let mut matched_mints = vec![false; acc.mints.len()];
+            let mut mint_index = (acc.received.len() > CCTP_INDEX_THRESHOLD
+                && acc.mints.len() > CCTP_INDEX_THRESHOLD)
+                .then(|| CctpDestMintIndex::build(&acc.mints));
             for recv in &acc.received {
                 let Some(key) = cctp_v2_correlation_key(
                     recv.source_domain,
@@ -1458,31 +1453,16 @@ impl BridgeStateIndexer {
                 };
                 // Prefer exact recipient match with a MintAndWithdraw in the same tx, then
                 // fall back to first unclaimed MintAndWithdraw in the same tx.
-                let mut mint_match: Option<&DecodedCctpMintAndWithdraw> = None;
-                if let Some(expected_recipient) = recv.burn_mint_recipient {
-                    for (idx, mint) in acc.mints.iter().enumerate() {
-                        if !matched_mints.get(idx).copied().unwrap_or(true)
-                            && mint.mint_recipient == expected_recipient
-                        {
-                            if let Some(slot) = matched_mints.get_mut(idx) {
-                                *slot = true;
-                            }
-                            mint_match = Some(mint);
-                            break;
-                        }
-                    }
-                }
-                if mint_match.is_none() {
-                    for (idx, mint) in acc.mints.iter().enumerate() {
-                        if !matched_mints.get(idx).copied().unwrap_or(true) {
-                            if let Some(slot) = matched_mints.get_mut(idx) {
-                                *slot = true;
-                            }
-                            mint_match = Some(mint);
-                            break;
-                        }
-                    }
-                }
+                let mint_match: Option<&DecodedCctpMintAndWithdraw> = match mint_index.as_mut() {
+                    Some(index) => index
+                        .take_first_match(recv.burn_mint_recipient, &mut matched_mints)
+                        .and_then(|idx| acc.mints.get(idx)),
+                    None => find_cctp_dest_mint_linear(
+                        recv.burn_mint_recipient,
+                        &acc.mints,
+                        &mut matched_mints,
+                    ),
+                };
                 let src_chain_id = cctp_domain_to_chain_id(recv.source_domain).unwrap_or(0);
                 let existing = self.messages.get(&key).copied();
                 let token = mint_match
@@ -1665,6 +1645,210 @@ struct DecodedCctpBurn {
     mint_recipient: Address,
     amount: U256,
     correlation_key: B256,
+}
+
+/// Fast-path cutoff for per-transaction CCTP v2 event pairing: transactions with at most 8
+/// messages or counterpart logs use a zero-overhead linear scan; larger batch aggregator
+/// transactions build flat intrusive singly-linked index lists for `O(N)` pairing.
+const CCTP_INDEX_THRESHOLD: usize = 8;
+
+fn find_cctp_source_burn_linear<'a>(
+    key: B256,
+    sent: &DecodedCctpSourceMessage,
+    burns: &'a [DecodedCctpBurn],
+    matched_burns: &mut [bool],
+) -> Option<&'a DecodedCctpBurn> {
+    for (idx, burn) in burns.iter().enumerate() {
+        if matched_burns.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        if burn.correlation_key == key
+            || (burn.destination_domain == sent.destination_domain
+                && sent.burn_mint_recipient == Some(burn.mint_recipient)
+                && sent.burn_amount == Some(burn.amount))
+        {
+            if let Some(slot) = matched_burns.get_mut(idx) {
+                *slot = true;
+            }
+            return Some(burn);
+        }
+    }
+    None
+}
+
+fn find_cctp_dest_mint_linear<'a>(
+    expected_recipient: Option<Address>,
+    mints: &'a [DecodedCctpMintAndWithdraw],
+    matched_mints: &mut [bool],
+) -> Option<&'a DecodedCctpMintAndWithdraw> {
+    if let Some(expected) = expected_recipient {
+        for (idx, mint) in mints.iter().enumerate() {
+            if !matched_mints.get(idx).copied().unwrap_or(true) && mint.mint_recipient == expected {
+                if let Some(slot) = matched_mints.get_mut(idx) {
+                    *slot = true;
+                }
+                return Some(mint);
+            }
+        }
+    }
+    for (idx, mint) in mints.iter().enumerate() {
+        if !matched_mints.get(idx).copied().unwrap_or(true) {
+            if let Some(slot) = matched_mints.get_mut(idx) {
+                *slot = true;
+            }
+            return Some(mint);
+        }
+    }
+    None
+}
+
+/// Advances the intrusive linked-list head for `key` past any already-matched indices and returns
+/// the smallest still-unmatched index in that bucket, if any.
+fn peek_unmatched_head<K: Eq + std::hash::Hash>(
+    heads: &mut HashMap<K, usize>,
+    next: &[usize],
+    matched: &[bool],
+    key: &K,
+) -> Option<usize> {
+    let head_slot = heads.get_mut(key)?;
+    let mut cur = *head_slot;
+    while cur != usize::MAX {
+        if !matched.get(cur).copied().unwrap_or(true) {
+            *head_slot = cur;
+            return Some(cur);
+        }
+        cur = next.get(cur).copied().unwrap_or(usize::MAX);
+    }
+    *head_slot = usize::MAX;
+    None
+}
+
+struct CctpSourceBurnIndex {
+    key_heads: HashMap<B256, usize>,
+    key_next: Vec<usize>,
+    tuple_heads: HashMap<(u32, Address, U256), usize>,
+    tuple_next: Vec<usize>,
+}
+
+impl CctpSourceBurnIndex {
+    fn build(burns: &[DecodedCctpBurn]) -> Self {
+        let len = burns.len();
+        let mut key_heads: HashMap<B256, usize> = HashMap::with_capacity(len);
+        let mut key_next = vec![usize::MAX; len];
+        let mut tuple_heads: HashMap<(u32, Address, U256), usize> = HashMap::with_capacity(len);
+        let mut tuple_next = vec![usize::MAX; len];
+
+        // Populate in reverse so every intrusive bucket starts at its smallest index.
+        for (idx, burn) in burns.iter().enumerate().rev() {
+            if let Some(prev) = key_heads.insert(burn.correlation_key, idx)
+                && let Some(slot) = key_next.get_mut(idx)
+            {
+                *slot = prev;
+            }
+            let tuple_key = (burn.destination_domain, burn.mint_recipient, burn.amount);
+            if let Some(prev) = tuple_heads.insert(tuple_key, idx)
+                && let Some(slot) = tuple_next.get_mut(idx)
+            {
+                *slot = prev;
+            }
+        }
+        Self {
+            key_heads,
+            key_next,
+            tuple_heads,
+            tuple_next,
+        }
+    }
+
+    fn take_first_match(
+        &mut self,
+        key: B256,
+        sent: &DecodedCctpSourceMessage,
+        matched_burns: &mut [bool],
+    ) -> Option<usize> {
+        let key_idx = peek_unmatched_head(&mut self.key_heads, &self.key_next, matched_burns, &key);
+        let tuple_idx = match (sent.burn_mint_recipient, sent.burn_amount) {
+            (Some(recipient), Some(amount)) => peek_unmatched_head(
+                &mut self.tuple_heads,
+                &self.tuple_next,
+                matched_burns,
+                &(sent.destination_domain, recipient, amount),
+            ),
+            _ => None,
+        };
+        let chosen = match (key_idx, tuple_idx) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(idx) = chosen
+            && let Some(slot) = matched_burns.get_mut(idx)
+        {
+            *slot = true;
+        }
+        chosen
+    }
+}
+
+struct CctpDestMintIndex {
+    by_recipient_head: HashMap<Address, usize>,
+    by_recipient_next: Vec<usize>,
+    fallback_cursor: usize,
+}
+
+impl CctpDestMintIndex {
+    fn build(mints: &[DecodedCctpMintAndWithdraw]) -> Self {
+        let len = mints.len();
+        let mut by_recipient_head: HashMap<Address, usize> = HashMap::with_capacity(len);
+        let mut by_recipient_next = vec![usize::MAX; len];
+
+        // Populate in reverse so each recipient bucket yields indices in strictly ascending order.
+        for (idx, mint) in mints.iter().enumerate().rev() {
+            if let Some(prev) = by_recipient_head.insert(mint.mint_recipient, idx)
+                && let Some(slot) = by_recipient_next.get_mut(idx)
+            {
+                *slot = prev;
+            }
+        }
+        Self {
+            by_recipient_head,
+            by_recipient_next,
+            fallback_cursor: 0,
+        }
+    }
+
+    fn take_first_match(
+        &mut self,
+        expected_recipient: Option<Address>,
+        matched_mints: &mut [bool],
+    ) -> Option<usize> {
+        let chosen = expected_recipient
+            .and_then(|recipient| {
+                peek_unmatched_head(
+                    &mut self.by_recipient_head,
+                    &self.by_recipient_next,
+                    matched_mints,
+                    &recipient,
+                )
+            })
+            .or_else(|| {
+                while self.fallback_cursor < matched_mints.len() {
+                    let idx = self.fallback_cursor;
+                    self.fallback_cursor = self.fallback_cursor.saturating_add(1);
+                    if !matched_mints.get(idx).copied().unwrap_or(true) {
+                        return Some(idx);
+                    }
+                }
+                None
+            });
+        if let Some(idx) = chosen
+            && let Some(slot) = matched_mints.get_mut(idx)
+        {
+            *slot = true;
+        }
+        chosen
+    }
 }
 
 fn decode_cctp_burn_for_correlation(
@@ -2439,5 +2623,241 @@ mod tests {
         assert_eq!(cctp_domain_to_chain_id(2), Some(10));
         assert_eq!(cctp_domain_to_chain_id(3), Some(42_161));
         assert_eq!(cctp_domain_to_chain_id(6), Some(8_453));
+    }
+
+    fn test_addr(seed: u64) -> Address {
+        let mut bytes = [0u8; 20];
+        if let Some(slot) = bytes.get_mut(12..20) {
+            slot.copy_from_slice(&seed.to_be_bytes());
+        }
+        Address::from(bytes)
+    }
+
+    fn test_b256(seed: u64) -> B256 {
+        B256::from(U256::from(seed).to_be_bytes::<32>())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test covering boundary, tie-breaking, duplicates, out-of-order logs, and stress CCTP batch txs"
+    )]
+    fn cctp_source_and_dest_indexed_pairing_matches_linear_across_boundaries_duplicates_and_stress()
+    {
+        // Test sizes across fast-path (<= 8), exact boundary (8 vs 9), and large batch aggregator (256).
+        for count in [0usize, 1, 2, 8, 9, 16, 64, 256] {
+            // --- Source pairing parity (key match, tuple match, tie-break min(idx_key, idx_tuple),
+            //     duplicates, reversed log order, unmatched sent, standalone burn) ---
+            let mut burns = Vec::with_capacity(count.saturating_add(4));
+            let mut sents = Vec::with_capacity(count.saturating_add(4));
+
+            for i in 0..count {
+                let id = u64::try_from(i).unwrap_or(0);
+                let dst_domain = if i.is_multiple_of(3) { 6 } else { 2 };
+                // Deliberately create duplicate recipients/amounts and duplicate correlation keys.
+                let bucket = id / 3;
+                let recipient = test_addr(bucket.saturating_add(1));
+                let amount = U256::from(bucket.saturating_add(100));
+                let body_hash = test_b256(bucket.saturating_add(10_000));
+                let corr_key = compute_cctp_v2_body_correlation(0, dst_domain, body_hash);
+
+                // Every 5th burn uses a distinct key so it can only match by tuple (testing min(idx_key, idx_tuple)).
+                let burn_key = if i.is_multiple_of(5) {
+                    test_b256(id.saturating_add(900_000))
+                } else {
+                    corr_key
+                };
+                burns.push(DecodedCctpBurn {
+                    destination_domain: dst_domain,
+                    burn_token: test_addr(id.saturating_add(50_000)),
+                    mint_recipient: recipient,
+                    amount,
+                    correlation_key: burn_key,
+                });
+            }
+            // Reverse burns to verify out-of-order log matching.
+            burns.reverse();
+            // Add a standalone unmatched burn.
+            if count > 0 {
+                burns.push(DecodedCctpBurn {
+                    destination_domain: 3,
+                    burn_token: test_addr(777_777),
+                    mint_recipient: test_addr(777_778),
+                    amount: U256::from(777_779u64),
+                    correlation_key: test_b256(777_780),
+                });
+            }
+
+            for i in 0..count {
+                let id = u64::try_from(i).unwrap_or(0);
+                let dst_domain = if i.is_multiple_of(3) { 6 } else { 2 };
+                let bucket = id / 3;
+                let recipient = test_addr(bucket.saturating_add(1));
+                let amount = U256::from(bucket.saturating_add(100));
+                let body_hash = test_b256(bucket.saturating_add(10_000));
+                let is_key_only = i.is_multiple_of(7);
+                sents.push(DecodedCctpSourceMessage {
+                    source_domain: 0,
+                    destination_domain: dst_domain,
+                    nonce: B256::ZERO,
+                    message_body_hash: Some(body_hash),
+                    legacy_full_body_hash: None,
+                    burn_mint_recipient: (!is_key_only).then_some(recipient),
+                    burn_amount: (!is_key_only).then_some(amount),
+                });
+            }
+            // Add an unmatched MessageSent (distinct key & tuple).
+            if count > 0 {
+                sents.push(DecodedCctpSourceMessage {
+                    source_domain: 0,
+                    destination_domain: 6,
+                    nonce: test_b256(888_888),
+                    message_body_hash: None,
+                    legacy_full_body_hash: None,
+                    burn_mint_recipient: Some(test_addr(888_889)),
+                    burn_amount: Some(U256::from(888_890u64)),
+                });
+            }
+
+            // Compare indexed matcher directly against linear matcher on identical inputs.
+            let mut matched_lin = vec![false; burns.len()];
+            let mut matched_idx = vec![false; burns.len()];
+            let mut index = CctpSourceBurnIndex::build(&burns);
+            let mut picks_lin = Vec::with_capacity(sents.len());
+            let mut picks_idx = Vec::with_capacity(sents.len());
+
+            for sent in &sents {
+                let key = cctp_v2_correlation_key(
+                    sent.source_domain,
+                    sent.destination_domain,
+                    sent.message_body_hash,
+                    sent.nonce,
+                )
+                .expect("valid key");
+                let lin = find_cctp_source_burn_linear(key, sent, &burns, &mut matched_lin)
+                    .map(|b| (b.burn_token, b.correlation_key, b.amount));
+                let idx = index
+                    .take_first_match(key, sent, &mut matched_idx)
+                    .and_then(|pos| burns.get(pos))
+                    .map(|b| (b.burn_token, b.correlation_key, b.amount));
+                picks_lin.push(lin);
+                picks_idx.push(idx);
+            }
+            assert_eq!(
+                picks_idx, picks_lin,
+                "source CCTP burn pairing mismatch at count={count}"
+            );
+            assert_eq!(
+                matched_idx, matched_lin,
+                "source CCTP matched mask mismatch at count={count}"
+            );
+
+            // Also run through real `flush_cctp_source_txs` to exercise end-to-end threshold switch.
+            let tx_hash = test_b256(u64::try_from(count).unwrap_or(0).saturating_add(1));
+            let mut tx_map = HashMap::new();
+            tx_map.insert(
+                tx_hash,
+                CctpSourceTxAccum {
+                    messages_sent: sents,
+                    burns,
+                },
+            );
+            let mut indexer = BridgeStateIndexer::for_chain(Chain::EthereumMainnet);
+            let mut undo = BridgeBlockUndo::default();
+            indexer.flush_cctp_source_txs(
+                &[tx_hash],
+                &tx_map,
+                Chain::EthereumMainnet.chain_id().0,
+                100,
+                B256Bytes([0xAA; 32]),
+                &mut undo,
+            );
+            assert_eq!(
+                undo.message_diffs.is_empty(),
+                count == 0,
+                "flush_cctp_source_txs recorded diffs for count={count}"
+            );
+
+            // --- Destination pairing parity (exact recipient, duplicate recipients, missing
+            //     recipient fallback, None recipient fallback, interleaved exact + fallback) ---
+            let mut mints = Vec::with_capacity(count);
+            let mut received = Vec::with_capacity(count.saturating_add(2));
+            for i in 0..count {
+                let id = u64::try_from(i).unwrap_or(0);
+                let recipient = test_addr((id / 3).saturating_add(1));
+                mints.push(DecodedCctpMintAndWithdraw {
+                    mint_recipient: recipient,
+                    amount: U256::from(id.saturating_add(500)),
+                    mint_token: test_addr(id.saturating_add(90_000)),
+                    fee_collected: U256::ZERO,
+                });
+            }
+            mints.reverse();
+
+            for i in 0..count.saturating_add(2) {
+                let id = u64::try_from(i).unwrap_or(0);
+                let recipient = match i % 5 {
+                    0 => None,                                          // forces fallback cursor
+                    1 => Some(test_addr(id.saturating_add(1_000_000))), // missing recipient -> fallback
+                    _ => Some(test_addr((id / 3).saturating_add(1))),   // duplicate/exact recipient
+                };
+                received.push(DecodedCctpMessageReceived {
+                    source_domain: 0,
+                    nonce: test_b256(id.saturating_add(1)),
+                    finality_threshold_executed: 1000,
+                    message_body_hash: test_b256(id.saturating_add(20_000)),
+                    legacy_source_burn_body_hash: None,
+                    immutable_burn_body_hash: Some(test_b256(id.saturating_add(30_000))),
+                    burn_mint_recipient: recipient,
+                });
+            }
+
+            let mut dst_matched_lin = vec![false; mints.len()];
+            let mut dst_matched_idx = vec![false; mints.len()];
+            let mut dst_index = CctpDestMintIndex::build(&mints);
+            let mut dst_picks_lin = Vec::with_capacity(received.len());
+            let mut dst_picks_idx = Vec::with_capacity(received.len());
+            for recv in &received {
+                let lin = find_cctp_dest_mint_linear(
+                    recv.burn_mint_recipient,
+                    &mints,
+                    &mut dst_matched_lin,
+                )
+                .map(|m| (m.mint_token, m.mint_recipient, m.amount));
+                let idx = dst_index
+                    .take_first_match(recv.burn_mint_recipient, &mut dst_matched_idx)
+                    .and_then(|pos| mints.get(pos))
+                    .map(|m| (m.mint_token, m.mint_recipient, m.amount));
+                dst_picks_lin.push(lin);
+                dst_picks_idx.push(idx);
+            }
+            assert_eq!(
+                dst_picks_idx, dst_picks_lin,
+                "dest CCTP mint pairing mismatch at count={count}"
+            );
+            assert_eq!(
+                dst_matched_idx, dst_matched_lin,
+                "dest CCTP matched mask mismatch at count={count}"
+            );
+
+            // Also run through real `flush_cctp_dest_txs`.
+            let mut dst_tx_map = HashMap::new();
+            dst_tx_map.insert(tx_hash, CctpDestTxAccum { received, mints });
+            let mut dst_indexer = BridgeStateIndexer::for_chain(Chain::Base);
+            let mut dst_undo = BridgeBlockUndo::default();
+            dst_indexer.flush_cctp_dest_txs(
+                &[tx_hash],
+                &dst_tx_map,
+                Chain::Base.chain_id().0,
+                200,
+                B256Bytes([0xBB; 32]),
+                &mut dst_undo,
+            );
+            assert_eq!(
+                dst_undo.message_diffs.len(),
+                count.saturating_add(2),
+                "flush_cctp_dest_txs recorded all received messages for count={count}"
+            );
+        }
     }
 }
