@@ -1485,6 +1485,174 @@ impl SigningIntentJournal {
         Ok(out)
     }
 
+    /// Fetches a single persisted [`SigningIntentRecord`] as its stored compact JSON string without
+    /// deserializing and re-serializing every field, or `None` if absent.
+    ///
+    /// Every row persisted by [`SigningIntentJournal`] is encoded via `serde_json::to_vec`, so the
+    /// stored bytes match `serde_json::to_string(&record)` byte-for-byte. Validates UTF-8 and full
+    /// JSON syntax fail-closed in a single zero-allocation pass (borrowing `intent_id` and skipping
+    /// all other fields via [`de::IgnoredAny`]) before returning the raw compact JSON string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read or corruption failure.
+    pub fn get_intent_raw_json(&self, intent_id: &str) -> Result<Option<String>, JournalError> {
+        #[derive(Deserialize)]
+        struct IntentRawHeader<'a> {
+            #[serde(borrow)]
+            intent_id: std::borrow::Cow<'a, str>,
+            created_at_unix_ms: u64,
+            status: SigningIntentStatus,
+        }
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(SIGNING_INTENTS_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let Some(raw) = table
+            .get(intent_id)
+            .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let raw_str = core::str::from_utf8(raw.value())
+            .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+        let header: IntentRawHeader<'_> = serde_json::from_str(raw_str)
+            .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+        let _ = (header.intent_id, header.created_at_unix_ms, header.status);
+        Ok(Some(String::from(raw_str)))
+    }
+
+    /// Lists all pending (non-terminal) signing intents directly as a compact JSON array ordered
+    /// deterministically by `(created_at_unix_ms, intent_id)`, skipping terminal rows without
+    /// copying their JSON bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read or corruption failure.
+    pub fn list_pending_intents_raw_json(&self) -> Result<String, JournalError> {
+        self.list_intents_raw_json_filtered::<true>()
+    }
+
+    /// Lists every persisted signing intent directly as a compact JSON array ordered
+    /// deterministically by `(created_at_unix_ms, intent_id)` without full struct round-trip
+    /// deserialization/re-serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read or corruption failure.
+    pub fn list_all_intents_raw_json(&self) -> Result<String, JournalError> {
+        self.list_intents_raw_json_filtered::<false>()
+    }
+
+    fn list_intents_raw_json_filtered<const PENDING_ONLY: bool>(
+        &self,
+    ) -> Result<String, JournalError> {
+        #[derive(Deserialize)]
+        struct IntentRawHeader<'a> {
+            #[serde(borrow)]
+            intent_id: std::borrow::Cow<'a, str>,
+            created_at_unix_ms: u64,
+            status: SigningIntentStatus,
+        }
+        #[derive(Clone, Copy)]
+        struct RawIntentSlice {
+            created_at_unix_ms: u64,
+            raw_start: usize,
+            raw_len: usize,
+            id_start: usize,
+            id_len: usize,
+        }
+
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(SIGNING_INTENTS_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let table_len = usize::try_from(
+            redb::ReadableTableMetadata::len(&table)
+                .map_err(|e| JournalError::Storage(format!("table len failed: {e}")))?,
+        )
+        .unwrap_or(0);
+        if table_len == 0 {
+            return Ok(String::from("[]"));
+        }
+
+        let initial_cap = if PENDING_ONLY {
+            table_len.min(16)
+        } else {
+            table_len
+        };
+        let mut entries: Vec<RawIntentSlice> = Vec::with_capacity(initial_cap);
+        let mut raw_arena = String::with_capacity(initial_cap.saturating_mul(960));
+        let mut id_arena = String::with_capacity(initial_cap.saturating_mul(24));
+
+        let iter = table
+            .iter()
+            .map_err(|e| JournalError::Storage(format!("iter failed: {e}")))?;
+        for entry in iter {
+            let (_, val) =
+                entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
+            let raw_str = core::str::from_utf8(val.value())
+                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+            let header: IntentRawHeader<'_> = serde_json::from_str(raw_str)
+                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+            if PENDING_ONLY && !header.status.is_pending() {
+                continue;
+            }
+            let raw_start = raw_arena.len();
+            raw_arena.push_str(raw_str);
+            let id_start = id_arena.len();
+            id_arena.push_str(&header.intent_id);
+            entries.push(RawIntentSlice {
+                created_at_unix_ms: header.created_at_unix_ms,
+                raw_start,
+                raw_len: raw_str.len(),
+                id_start,
+                id_len: header.intent_id.len(),
+            });
+        }
+
+        if entries.is_empty() {
+            return Ok(String::from("[]"));
+        }
+
+        entries.sort_by(|a, b| {
+            let id_a = id_arena
+                .get(a.id_start..a.id_start.saturating_add(a.id_len))
+                .unwrap_or("");
+            let id_b = id_arena
+                .get(b.id_start..b.id_start.saturating_add(b.id_len))
+                .unwrap_or("");
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| id_a.cmp(id_b))
+        });
+
+        let total_len = raw_arena
+            .len()
+            .saturating_add(entries.len())
+            .saturating_add(1);
+        let mut out = String::with_capacity(total_len);
+        out.push('[');
+        for (idx, item) in entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            if let Some(slice) =
+                raw_arena.get(item.raw_start..item.raw_start.saturating_add(item.raw_len))
+            {
+                out.push_str(slice);
+            }
+        }
+        out.push(']');
+        Ok(out)
+    }
+
     fn update_intent<F>(
         &self,
         intent_id: &str,
