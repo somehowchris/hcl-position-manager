@@ -258,10 +258,10 @@ struct HpmMacApp: App {
     private func configureAmbientSync() {
         store.onAmbientSync = { snapshot in
             let redacted = snapshot.shell.privacyMode.isRedacted
-            HpmAppGroupStore.syncPrivacyRedacted(redacted)
+            HpmAppGroupStore.syncPrivacyRedactedAsync(redacted)
 
             if snapshot.shell.operatingMode == .offlineUnconfigured || snapshot.fleet.rows.isEmpty {
-                HpmAppGroupStore.writeWidgetSnapshot(.unavailable)
+                HpmAppGroupStore.writeWidgetSnapshotIfChangedAsync(.unavailable)
                 return
             }
 
@@ -358,7 +358,7 @@ struct HpmMacApp: App {
                 parkedSagaDayCurrent: parkedSaga?.dayRingCurrentDay,
                 parkedSagaDayTotal: parkedSaga?.dayRingTotalDays
             )
-            HpmAppGroupStore.writeWidgetSnapshot(widget)
+            HpmAppGroupStore.writeWidgetSnapshotIfChangedAsync(widget)
         }
     }
 }

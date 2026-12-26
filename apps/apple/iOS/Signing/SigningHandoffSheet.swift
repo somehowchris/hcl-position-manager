@@ -97,23 +97,16 @@ struct SigningHandoffSheet: View {
                     if let active = store.handoff.activeIntent,
                        let brief = active.coSignerBrief,
                        active.signatureThreshold > 1 {
-                        let shelfRem = active.shelfLifeUnixMs > store.shell.nowUnixMs
-                            ? Int((active.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
-                            : 0
                         #if DEBUG || HPM_ALLOW_TEST_HARNESS
                         let debugCoSign: (() -> Void)? = { store.dispatch(.recordMultiSigSignature) }
                         #else
                         let debugCoSign: (() -> Void)? = nil
                         #endif
-                        CollectingSignaturesView(
-                            signedCount: active.signedCount,
-                            threshold: active.signatureThreshold,
-                            totalOwners: max(active.signatureThreshold, active.signers.count),
-                            shelfLifeRemainingSecs: shelfRem,
-                            signers: active.signers,
+                        LiveCollectingSignaturesView(
+                            store: store,
+                            intent: active,
                             brief: brief,
                             canShareBrief: store.review.exportAuthorization.canShareCosignerBrief,
-                            canReplace: active.canReplace,
                             onCopyBrief: { text in
                                 guard store.review.exportAuthorization.canShareCosignerBrief else { return }
                                 UIPasteboard.general.string = text

@@ -10,7 +10,7 @@ struct StrataWorkbenchView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.lg) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.lg) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Liquidity strata")
@@ -82,8 +82,8 @@ struct StrataWorkbenchView: View {
                 .padding(.vertical, GlacierSpacing.sm)
                 .glacierHairlineTop()
 
-                // Treegrid rows
-                VStack(alignment: .leading, spacing: 0) {
+                // Treegrid rows (virtualized via LazyVStack + O(1) parentIds lookup)
+                LazyVStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: GlacierSpacing.sm) {
                         Text("Position claim")
                             .glacierText(.label)
@@ -107,7 +107,7 @@ struct StrataWorkbenchView: View {
                     .background(theme.well)
 
                     ForEach(store.strata.visibleNodes) { node in
-                        let hasChildren = store.strata.nodes.contains(where: { $0.parentId == node.id })
+                        let hasChildren = store.strata.hasChildren(node.id)
                         let isExpanded = store.strata.expandedIds.contains(node.id)
                         let isSelected = store.strata.selectedNodeId == node.id
 

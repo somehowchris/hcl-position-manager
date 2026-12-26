@@ -23,10 +23,6 @@ struct IOSFleetScreen: View {
     @State private var inspectedStrataPosition: FleetPositionRow?
     @State private var stillWater = StillWaterController()
 
-    private var displayedRows: [FleetPositionRow] {
-        stillWater.stabilizedRows(store.fleet.filteredRows)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             Picker("Positions view", selection: $activeSubView) {
@@ -72,7 +68,11 @@ struct IOSFleetScreen: View {
     }
 
     private var fleetList: some View {
-        List {
+        let filtered = store.fleet.filteredRows
+        let displayed = stillWater.stabilizedRows(filtered)
+        let needsYou = store.fleet.needsYouRows
+
+        return List {
             // Editorial Net Realizable + transparent in-transit / awaiting Wave 1 breakdown
             Section {
                 VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
@@ -154,9 +154,9 @@ struct IOSFleetScreen: View {
             }
 
             // "Needs your review" exception queue
-            if !store.fleet.needsYouRows.isEmpty {
+            if !needsYou.isEmpty {
                 Section("Needs your review") {
-                    ForEach(store.fleet.needsYouRows) { row in
+                    ForEach(needsYou) { row in
                         HStack(spacing: GlacierSpacing.sm) {
                             GlacierStatusGlyphView(row.statusSymbol, size: theme.statusGlyphSize)
                             VStack(alignment: .leading, spacing: 2) {
@@ -186,8 +186,8 @@ struct IOSFleetScreen: View {
             }
 
             // All positions with inline LogExitGapRulerView & safe swipe actions
-            Section("Positions (\(displayedRows.count))") {
-                ForEach(displayedRows) { row in
+            Section("Positions (\(displayed.count))") {
+                ForEach(displayed) { row in
                     Button {
                         stillWater.noteUserActivity()
                         inspectedStrataPosition = row
@@ -300,7 +300,7 @@ struct IOSFleetScreen: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .glacierScrollEdgeHardTop()
-        .glacierStillWater(controller: stillWater, rowIds: store.fleet.filteredRows.map(\.id))
+        .glacierStillWater(controller: stillWater, rowIds: filtered.map(\.id))
         .searchable(
             text: Binding(
                 get: { store.fleet.searchQuery },
@@ -470,7 +470,7 @@ private struct IOSStrataDetailSheet: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.md) {
                 FirnIceBarView(
                     valuation: DualValuationDisplay(
                         label: focusRow.protocolName,

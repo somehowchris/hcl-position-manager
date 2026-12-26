@@ -153,6 +153,27 @@ public struct SnapshotPinPill: View {
     }
 }
 
+/// Clock-isolated leaf wrapper around `SnapshotPinPill` so 1 Hz `store.clock` ticks only
+/// re-evaluate this pill instead of invalidating `MacShellView`, `IOSShellView`, or `IOSReviewScreen`.
+public struct LiveSnapshotPinPill: View {
+    public let store: HpmCoreStore
+
+    public init(store: HpmCoreStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        SnapshotPinPill(
+            chainLabel: store.shell.pinnedChainLabel,
+            blockNumber: store.shell.pinnedBlock,
+            ageSeconds: store.clock.pinnedBlockAgeSecs,
+            connectivity: store.shell.connectivity,
+            isRefreshing: store.shell.isRefreshing,
+            locale: store.shell.locale
+        )
+    }
+}
+
 /// Crisp horizontal Health-Factor threshold gauge (SPEC-16 §5.3 #2 — zero decorative radial dials on desktop/mobile).
 public struct HealthFactorGaugeView: View {
     @Environment(\.glacierTheme) private var theme

@@ -246,14 +246,7 @@ struct IOSShellView: View {
                 ipadDetailContent
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
-                            SnapshotPinPill(
-                                chainLabel: store.shell.pinnedChainLabel,
-                                blockNumber: store.shell.pinnedBlock,
-                                ageSeconds: store.shell.pinnedBlockAgeSecs,
-                                connectivity: store.shell.connectivity,
-                                isRefreshing: store.shell.isRefreshing,
-                                locale: store.shell.locale
-                            )
+                            LiveSnapshotPinPill(store: store)
                         }
                         ToolbarItemGroup(placement: .topBarTrailing) {
                             Button {
