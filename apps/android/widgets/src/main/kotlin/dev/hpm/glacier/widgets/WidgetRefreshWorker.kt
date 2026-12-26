@@ -43,14 +43,21 @@ class WidgetRefreshWorker(
         val current = WidgetSnapshotStore.read(applicationContext, nowMs)
         val honestLabel = current.honestFreshnessLabel(nowMs)
         val refreshed = current.copy(asOfLabel = honestLabel)
-        val shouldPush = WidgetSnapshotStore.write(
+        val encoded = WidgetSnapshotStore.encodeSnapshot(refreshed)
+        val shouldPush = WidgetSnapshotStore.writeEncoded(
             context = applicationContext,
+            encoded = encoded,
             snapshot = refreshed,
             nowUnixMs = nowMs,
             forceImmediate = inputData.getBoolean(KEY_FORCE_IMMEDIATE, false),
         )
         if (shouldPush) {
             updateAllWidgets(applicationContext)
+            WidgetSnapshotStore.markWidgetPushDelivered(
+                context = applicationContext,
+                snapshotJson = encoded,
+                pushedAtEpochMs = System.currentTimeMillis(),
+            )
         }
         return Result.success()
     }

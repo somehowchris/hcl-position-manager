@@ -41,6 +41,9 @@ object WidgetSnapshotStore {
         encodeDefaults = true
     }
 
+    /** Serializes [snapshot] using the canonical DataStore JSON codec. */
+    fun encodeSnapshot(snapshot: GlacierWidgetSnapshot): String = json.encodeToString(snapshot)
+
     /** Exact UTF-8 encoded byte length matching `String.toByteArray(UTF_8).size` without allocation. */
     internal fun utf8ByteLength(value: String): Int {
         var bytes = 0
@@ -81,12 +84,16 @@ object WidgetSnapshotStore {
         } else if (prefs[KEY_PRIVACY_REDACTED] == null) {
             return false
         }
-        val pendingPush = prefs[KEY_PENDING_WIDGET_PUSH] ?: false
+        // Default absent KEY_PENDING_WIDGET_PUSH to true so snapshots persisted by older builds
+        // (before this flag existed) still receive a debounce-respecting widget refresh instead of
+        // being treated as already delivered.
+        val pendingPush = prefs[KEY_PENDING_WIDGET_PUSH] ?: true
         if (!pendingPush) {
             // Identical payload & privacy state are already persisted AND pushed to Glance.
             return true
         }
-        // Payload was persisted while debounced: skip if still inside debounce window, otherwise flush.
+        // Payload has not yet been confirmed delivered to Glance: skip if still inside debounce
+        // window, otherwise flush once eligible.
         val lastPush = prefs[KEY_LAST_PUSH_MS] ?: 0L
         return !shouldDispatchGlanceUpdate(
             lastPushUnixMs = lastPush,
@@ -152,7 +159,11 @@ object WidgetSnapshotStore {
      * `GlanceAppWidget.updateAll()` (honoring the 60s `SessionWorker` lock budget).
      *
      * Skips redundant DataStore disk writes when the serialized snapshot and effective privacy
-     * flags already match the persisted state.
+     * flags already match the persisted state and delivery has been confirmed via
+     * [markWidgetPushDelivered].
+     *
+     * Leaves `widget_pending_push` set to `true` until callers invoke [markWidgetPushDelivered]
+     * after `updateAllWidgets()` completes, ensuring interrupted deliveries retry once eligible.
      *
      * Preserves widget-local redaction unless app-wide [GlacierWidgetSnapshot.globalPrivacyEnforced]
      * is active (in which case masking takes effect immediately).
@@ -170,8 +181,35 @@ object WidgetSnapshotStore {
         snapshot: GlacierWidgetSnapshot,
         nowUnixMs: Long = System.currentTimeMillis(),
         forceImmediate: Boolean = false,
+    ): Boolean = writeEncoded(
+        dataStore = dataStore,
+        encoded = encodeSnapshot(snapshot),
+        snapshot = snapshot,
+        nowUnixMs = nowUnixMs,
+        forceImmediate = forceImmediate,
+    )
+
+    internal suspend fun writeEncoded(
+        context: Context,
+        encoded: String,
+        snapshot: GlacierWidgetSnapshot,
+        nowUnixMs: Long = System.currentTimeMillis(),
+        forceImmediate: Boolean = false,
+    ): Boolean = writeEncoded(
+        dataStore = context.glacierWidgetDataStore,
+        encoded = encoded,
+        snapshot = snapshot,
+        nowUnixMs = nowUnixMs,
+        forceImmediate = forceImmediate,
+    )
+
+    private suspend fun writeEncoded(
+        dataStore: DataStore<Preferences>,
+        encoded: String,
+        snapshot: GlacierWidgetSnapshot,
+        nowUnixMs: Long,
+        forceImmediate: Boolean,
     ): Boolean {
-        val encoded = json.encodeToString(snapshot)
         require(utf8ByteLength(encoded) <= GlacierWidgetSnapshot.MAX_SERIALIZED_BYTES) {
             "WidgetSnapshotV1 exceeded ${GlacierWidgetSnapshot.MAX_SERIALIZED_BYTES} byte ceiling"
         }
@@ -210,12 +248,76 @@ object WidgetSnapshotStore {
             }
             if (shouldUpdate) {
                 prefs[KEY_LAST_PUSH_MS] = nowUnixMs
-                prefs[KEY_PENDING_WIDGET_PUSH] = false
-            } else {
-                prefs[KEY_PENDING_WIDGET_PUSH] = true
             }
+            // Keep pending true until callers confirm Glance delivery via markWidgetPushDelivered(),
+            // so process death or coroutine cancellation before updateAllWidgets() finishes still
+            // retries after the 60s debounce window.
+            prefs[KEY_PENDING_WIDGET_PUSH] = true
         }
         return shouldUpdate
+    }
+
+    /**
+     * Marks [snapshotJson] as delivered to Glance widgets and updates the last-push timestamp,
+     * ONLY if [snapshotJson] is still the latest snapshot persisted in DataStore.
+     */
+    suspend fun markWidgetPushDelivered(
+        context: Context,
+        snapshotJson: String,
+        pushedAtEpochMs: Long = System.currentTimeMillis(),
+    ) = markWidgetPushDelivered(
+        dataStore = context.glacierWidgetDataStore,
+        snapshotJson = snapshotJson,
+        pushedAtEpochMs = pushedAtEpochMs,
+    )
+
+    /**
+     * Marks [snapshot] as delivered to Glance widgets, ONLY if it is still the latest snapshot
+     * persisted in DataStore.
+     */
+    suspend fun markWidgetPushDelivered(
+        context: Context,
+        snapshot: GlacierWidgetSnapshot,
+        pushedAtEpochMs: Long = System.currentTimeMillis(),
+    ) = markWidgetPushDelivered(
+        dataStore = context.glacierWidgetDataStore,
+        snapshotJson = encodeSnapshot(snapshot),
+        pushedAtEpochMs = pushedAtEpochMs,
+    )
+
+    /**
+     * Marks [snapshot] as delivered to Glance widgets directly in [dataStore], ONLY if it is still
+     * the latest snapshot persisted in [dataStore].
+     */
+    suspend fun markWidgetPushDelivered(
+        dataStore: DataStore<Preferences>,
+        snapshot: GlacierWidgetSnapshot,
+        pushedAtEpochMs: Long = System.currentTimeMillis(),
+    ) = markWidgetPushDelivered(
+        dataStore = dataStore,
+        snapshotJson = encodeSnapshot(snapshot),
+        pushedAtEpochMs = pushedAtEpochMs,
+    )
+
+    /**
+     * Marks [snapshotJson] as delivered to Glance widgets directly in [dataStore], ONLY if the
+     * currently stored JSON still equals [snapshotJson] (preventing a stale completion from
+     * clearing a newer concurrent write).
+     */
+    suspend fun markWidgetPushDelivered(
+        dataStore: DataStore<Preferences>,
+        snapshotJson: String,
+        pushedAtEpochMs: Long = System.currentTimeMillis(),
+    ) {
+        dataStore.edit { prefs ->
+            if (prefs[KEY_SNAPSHOT_JSON] == snapshotJson) {
+                prefs[KEY_PENDING_WIDGET_PUSH] = false
+                val prevLastPush = prefs[KEY_LAST_PUSH_MS] ?: 0L
+                if (pushedAtEpochMs > prevLastPush) {
+                    prefs[KEY_LAST_PUSH_MS] = pushedAtEpochMs
+                }
+            }
+        }
     }
 
     /** Writes [snapshot] and updates all Glance widgets immediately when allowed by debounce/priority. */
@@ -225,14 +327,21 @@ object WidgetSnapshotStore {
         nowUnixMs: Long = System.currentTimeMillis(),
         forceImmediate: Boolean = false,
     ) {
-        val shouldUpdate = write(
-            context = context,
+        val encoded = encodeSnapshot(snapshot)
+        val shouldUpdate = writeEncoded(
+            dataStore = context.glacierWidgetDataStore,
+            encoded = encoded,
             snapshot = snapshot,
             nowUnixMs = nowUnixMs,
             forceImmediate = forceImmediate || snapshot.globalPrivacyEnforced,
         )
         if (shouldUpdate) {
             WidgetRefreshWorker.updateAllWidgets(context)
+            markWidgetPushDelivered(
+                dataStore = context.glacierWidgetDataStore,
+                snapshotJson = encoded,
+                pushedAtEpochMs = nowUnixMs,
+            )
         }
     }
 

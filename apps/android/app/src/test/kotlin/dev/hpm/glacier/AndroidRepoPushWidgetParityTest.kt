@@ -2,7 +2,11 @@ package dev.hpm.glacier
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import dev.hpm.glacier.bridge.AppCommand
 import dev.hpm.glacier.bridge.AppRoute
 import dev.hpm.glacier.bridge.DispatchResult
@@ -288,39 +292,45 @@ class AndroidRepoPushWidgetParityTest {
             globalPrivacyEnforced = false,
         )
 
-        // 1. Initial write persists and requests Glance update.
+        // 1. Initial write persists and requests Glance update; delivery is confirmed afterward.
         assertTrue(WidgetSnapshotStore.write(store, snap1, nowUnixMs = t0))
         assertEquals(1, store.writeCount.get())
         assertEquals(snap1.netRealizableDisplay, WidgetSnapshotStore.read(store, t0).netRealizableDisplay)
+        WidgetSnapshotStore.markWidgetPushDelivered(store, snap1, pushedAtEpochMs = t0)
+        assertEquals(2, store.writeCount.get())
 
         // 2. 100 identical writes (both inside and past 60s debounce) perform ZERO DataStore writes.
         for (i in 1..100) {
             assertFalse(WidgetSnapshotStore.write(store, snap1, nowUnixMs = t0 + i * 1_000L))
         }
-        assertEquals(1, store.writeCount.get())
+        assertEquals(2, store.writeCount.get())
 
         // 3. Distinct update inside 60s debounce persists new snapshot, returns false (debounced).
         val snap2 = snap1.copy(updatedAtUnixMs = t0 + 10_000L, netRealizableDisplay = "12,600.00 USDC")
         assertFalse(WidgetSnapshotStore.write(store, snap2, nowUnixMs = t0 + 10_000L))
-        assertEquals(2, store.writeCount.get())
+        assertEquals(3, store.writeCount.get())
         assertEquals("12,600.00 USDC", WidgetSnapshotStore.read(store, t0 + 10_000L).netRealizableDisplay)
 
         // 4. Duplicate of debounced snap2 while still inside 60s window skips redundant write.
         assertFalse(WidgetSnapshotStore.write(store, snap2, nowUnixMs = t0 + 25_000L))
-        assertEquals(2, store.writeCount.get())
+        assertEquals(3, store.writeCount.get())
 
         // 5. Same snap2 once 60s debounce elapses flushes the pending Glance push once.
         assertTrue(WidgetSnapshotStore.write(store, snap2, nowUnixMs = t0 + 65_000L))
-        assertEquals(3, store.writeCount.get())
+        assertEquals(4, store.writeCount.get())
+        WidgetSnapshotStore.markWidgetPushDelivered(store, snap2, pushedAtEpochMs = t0 + 65_000L)
+        assertEquals(5, store.writeCount.get())
 
-        // 6. Further identical snap2 writes after flush skip writes again.
+        // 6. Further identical snap2 writes after delivery confirmation skip writes again.
         assertFalse(WidgetSnapshotStore.write(store, snap2, nowUnixMs = t0 + 130_000L))
-        assertEquals(3, store.writeCount.get())
+        assertEquals(5, store.writeCount.get())
 
         // 7. Global privacy escalation bypasses debounce immediately and enforces redaction.
         val snapPrivate = snap2.copy(globalPrivacyEnforced = true, privacyRedacted = false)
         assertTrue(WidgetSnapshotStore.write(store, snapPrivate, nowUnixMs = t0 + 131_000L))
-        assertEquals(4, store.writeCount.get())
+        assertEquals(6, store.writeCount.get())
+        WidgetSnapshotStore.markWidgetPushDelivered(store, snapPrivate, pushedAtEpochMs = t0 + 131_000L)
+        assertEquals(7, store.writeCount.get())
         val readPrivate = WidgetSnapshotStore.read(store, t0 + 131_000L)
         assertTrue(readPrivate.globalPrivacyEnforced)
         assertTrue(readPrivate.privacyRedacted)
@@ -334,7 +344,7 @@ class AndroidRepoPushWidgetParityTest {
                 forceImmediate = true,
             ),
         )
-        assertEquals(5, store.writeCount.get())
+        assertEquals(8, store.writeCount.get())
 
         // 9. Oversized payload (> 32 KiB UTF-8, incl. multi-byte chars) fails closed before touching DataStore.
         val hugeSnap = snap2.copy(sentinelHeadline = "\u2022".repeat(12_000)) // 36,000 UTF-8 bytes
@@ -344,6 +354,131 @@ class AndroidRepoPushWidgetParityTest {
         } catch (_: IllegalArgumentException) {
             // Expected fail-closed ceiling enforcement.
         }
+        assertEquals(8, store.writeCount.get())
+    }
+
+    @Test
+    fun widgetSnapshotStoreTreatsLegacySnapshotWithoutPendingKeyAsPending() = runTest {
+        val store = CountingPreferencesDataStore()
+        val t0 = 1_795_876_200_000L
+        val legacySnap = GlacierWidgetSnapshot(
+            updatedAtUnixMs = t0,
+            staleAfterUnixMs = t0 + 300_000L,
+            asOfLabel = "as of 0s ago",
+            netRealizableDisplay = "12,450.00 USDC",
+            accountingMarkDisplay = "12,500.00 USDC",
+            isConnected = true,
+            privacyRedacted = true,
+            globalPrivacyEnforced = false,
+        )
+
+        // Seed pre-upgrade DataStore state: snapshot JSON & debounce timestamp exist, but
+        // widget_pending_push is absent (legacy build persisted snapshots during debounced writes).
+        store.edit { prefs ->
+            prefs[stringPreferencesKey("widget_snapshot_v1_json")] =
+                WidgetSnapshotStore.encodeSnapshot(legacySnap)
+            prefs[booleanPreferencesKey("widget_privacy_redacted")] = true
+            prefs[booleanPreferencesKey("widget_global_privacy_enforced")] = false
+            prefs[longPreferencesKey("widget_last_push_unix_ms")] = t0
+        }
+        store.writeCount.set(0)
+
+        // Inside 60s debounce window: identical write respects debounce and skips DataStore edit.
+        assertFalse(WidgetSnapshotStore.write(store, legacySnap, nowUnixMs = t0 + 20_000L))
+        assertEquals(0, store.writeCount.get())
+
+        // Once 60s debounce elapses: absent widget_pending_push defaults to pending (true), so a
+        // widget refresh runs at least once instead of being suppressed indefinitely.
+        assertTrue(WidgetSnapshotStore.write(store, legacySnap, nowUnixMs = t0 + 60_000L))
+        assertEquals(1, store.writeCount.get())
+
+        // After Glance delivery is confirmed, steady-state deduplication skips identical writes.
+        WidgetSnapshotStore.markWidgetPushDelivered(store, legacySnap, pushedAtEpochMs = t0 + 60_000L)
+        assertEquals(2, store.writeCount.get())
+        assertFalse(WidgetSnapshotStore.write(store, legacySnap, nowUnixMs = t0 + 130_000L))
+        assertEquals(2, store.writeCount.get())
+    }
+
+    @Test
+    fun widgetSnapshotStoreRetriesInterruptedWidgetDeliveryAfterDebounce() = runTest {
+        val store = CountingPreferencesDataStore()
+        val t0 = 1_795_876_200_000L
+        val snap = GlacierWidgetSnapshot(
+            updatedAtUnixMs = t0,
+            staleAfterUnixMs = t0 + 300_000L,
+            asOfLabel = "as of 0s ago",
+            netRealizableDisplay = "12,450.00 USDC",
+            accountingMarkDisplay = "12,500.00 USDC",
+            isConnected = true,
+            privacyRedacted = true,
+            globalPrivacyEnforced = false,
+        )
+
+        // Initial write succeeds and signals Glance update, but updateAllWidgets() fails/cancels
+        // before markWidgetPushDelivered() can run.
+        assertTrue(WidgetSnapshotStore.write(store, snap, nowUnixMs = t0))
+        assertEquals(1, store.writeCount.get())
+
+        // Still inside 60s debounce window: does not retry-storm Glance or rewrite DataStore.
+        assertFalse(WidgetSnapshotStore.write(store, snap, nowUnixMs = t0 + 20_000L))
+        assertEquals(1, store.writeCount.get())
+
+        // Once 60s debounce elapses: pending flag is still true, so identical write retries delivery.
+        assertTrue(WidgetSnapshotStore.write(store, snap, nowUnixMs = t0 + 60_000L))
+        assertEquals(2, store.writeCount.get())
+
+        // Once delivery actually completes, subsequent identical writes deduplicate cleanly.
+        WidgetSnapshotStore.markWidgetPushDelivered(store, snap, pushedAtEpochMs = t0 + 60_000L)
+        assertEquals(3, store.writeCount.get())
+        assertFalse(WidgetSnapshotStore.write(store, snap, nowUnixMs = t0 + 130_000L))
+        assertEquals(3, store.writeCount.get())
+    }
+
+    @Test
+    fun widgetSnapshotStoreIgnoresStaleDeliveryAckWhenNewerSnapshotPersisted() = runTest {
+        val store = CountingPreferencesDataStore()
+        val t0 = 1_795_876_200_000L
+        val snapA = GlacierWidgetSnapshot(
+            updatedAtUnixMs = t0,
+            staleAfterUnixMs = t0 + 300_000L,
+            asOfLabel = "as of 0s ago",
+            netRealizableDisplay = "12,450.00 USDC",
+            accountingMarkDisplay = "12,500.00 USDC",
+            isConnected = true,
+            privacyRedacted = true,
+            globalPrivacyEnforced = false,
+        )
+        val snapB = snapA.copy(
+            updatedAtUnixMs = t0 + 10_000L,
+            netRealizableDisplay = "12,900.00 USDC",
+        )
+
+        // 1. Write snapA -> starts Glance update (pending remains true).
+        assertTrue(WidgetSnapshotStore.write(store, snapA, nowUnixMs = t0))
+        assertEquals(1, store.writeCount.get())
+
+        // 2. Concurrent newer snapB persists inside 60s debounce window (debounced, pending = true).
+        assertFalse(WidgetSnapshotStore.write(store, snapB, nowUnixMs = t0 + 10_000L))
+        assertEquals(2, store.writeCount.get())
+
+        // 3. Stale ack for snapA arrives late (via both snapshot & JSON overloads): MUST NOT clear
+        //    snapB's pending flag or advance snapB's debounce timestamp.
+        WidgetSnapshotStore.markWidgetPushDelivered(store, snapA, pushedAtEpochMs = t0 + 11_000L)
+        WidgetSnapshotStore.markWidgetPushDelivered(
+            store,
+            WidgetSnapshotStore.encodeSnapshot(snapA),
+            pushedAtEpochMs = t0 + 12_000L,
+        )
+        assertEquals(4, store.writeCount.get())
+
+        // 4. At t0 + 60s (exact debounce boundary from snapA's write), snapB flushes cleanly.
+        assertTrue(WidgetSnapshotStore.write(store, snapB, nowUnixMs = t0 + 60_000L))
         assertEquals(5, store.writeCount.get())
+
+        // 5. Confirm snapB delivery -> steady-state dedup skips further identical writes.
+        WidgetSnapshotStore.markWidgetPushDelivered(store, snapB, pushedAtEpochMs = t0 + 60_000L)
+        assertEquals(6, store.writeCount.get())
+        assertFalse(WidgetSnapshotStore.write(store, snapB, nowUnixMs = t0 + 130_000L))
+        assertEquals(6, store.writeCount.get())
     }
 }
