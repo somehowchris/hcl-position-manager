@@ -18,6 +18,8 @@
 //!    protection cost caps via [`hpm_kernel::griefing_budget_exceeded`] (`E9112`), and reorg
 //!    rollback of charges from orphaned blocks.
 
+use std::collections::VecDeque;
+
 use alloy_primitives::{Address, B256, Bytes, U256};
 use hashbrown::HashMap;
 use hpm_domain::Chain;
@@ -729,11 +731,488 @@ pub struct GriefingCostCharge {
     pub cost_base: U256,
 }
 
+/// Tracks whether `PositionChargeBucket::total_cost` is an exact mathematical sum (`<= U256::MAX`)
+/// or has saturated above `U256::MAX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SumState {
+    #[default]
+    Exact,
+    Saturated,
+}
+
+/// Per-position sliding-window charge bucket maintaining O(1) cooldown, 24-hour cumulative
+/// protection spend, and amortized O(1) monotonic prune/rollback metadata with bit-exact
+/// `U256::MAX` saturation semantics.
+#[derive(Clone, Debug)]
+struct PositionChargeBucket {
+    total_cost: U256,
+    min_timestamp: u64,
+    max_timestamp: u64,
+    max_block: u64,
+    sum_state: SumState,
+    monotonic_ts: bool,
+    monotonic_block: bool,
+    entries: VecDeque<GriefingCostCharge>,
+}
+
+impl Default for PositionChargeBucket {
+    fn default() -> Self {
+        Self {
+            total_cost: U256::ZERO,
+            min_timestamp: 0,
+            max_timestamp: 0,
+            max_block: 0,
+            sum_state: SumState::Exact,
+            monotonic_ts: true,
+            monotonic_block: true,
+            entries: VecDeque::new(),
+        }
+    }
+}
+
+impl PositionChargeBucket {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, GriefingCostCharge> {
+        self.entries.iter()
+    }
+
+    fn max_timestamp(&self) -> Option<u64> {
+        if self.entries.is_empty() {
+            None
+        } else {
+            Some(self.max_timestamp)
+        }
+    }
+
+    const fn reset_empty(&mut self) {
+        self.total_cost = U256::ZERO;
+        self.sum_state = SumState::Exact;
+        self.min_timestamp = 0;
+        self.max_timestamp = 0;
+        self.max_block = 0;
+        self.monotonic_ts = true;
+        self.monotonic_block = true;
+    }
+
+    fn push_first(&mut self, charge: GriefingCostCharge) {
+        self.entries.push_back(charge);
+        self.total_cost = charge.cost_base;
+        self.sum_state = SumState::Exact;
+        self.min_timestamp = charge.timestamp_secs;
+        self.max_timestamp = charge.timestamp_secs;
+        self.max_block = charge.block_number;
+        self.monotonic_ts = true;
+        self.monotonic_block = true;
+    }
+
+    fn add_to_sum(&mut self, cost_base: U256) {
+        if self.sum_state == SumState::Saturated {
+            return;
+        }
+        if let Some(sum) = self.total_cost.checked_add(cost_base) {
+            self.total_cost = sum;
+        } else {
+            self.total_cost = U256::MAX;
+            self.sum_state = SumState::Saturated;
+        }
+    }
+
+    fn push_entry(&mut self, charge: GriefingCostCharge) {
+        if self.entries.is_empty() {
+            self.push_first(charge);
+            return;
+        }
+        if let Some(back) = self.entries.back() {
+            if charge.timestamp_secs < back.timestamp_secs {
+                self.monotonic_ts = false;
+            }
+            if charge.block_number < back.block_number {
+                self.monotonic_block = false;
+            }
+        }
+        self.entries.push_back(charge);
+        self.min_timestamp = self.min_timestamp.min(charge.timestamp_secs);
+        self.max_timestamp = self.max_timestamp.max(charge.timestamp_secs);
+        self.max_block = self.max_block.max(charge.block_number);
+        self.add_to_sum(charge.cost_base);
+    }
+
+    fn spent_24h_base(&self, now_secs: u64) -> U256 {
+        if self.entries.is_empty() {
+            return U256::ZERO;
+        }
+        if now_secs.saturating_sub(self.min_timestamp) < GRIEFING_BUDGET_WINDOW_SECS {
+            return self.total_cost;
+        }
+        if now_secs.saturating_sub(self.max_timestamp) >= GRIEFING_BUDGET_WINDOW_SECS {
+            return U256::ZERO;
+        }
+        if self.monotonic_ts {
+            return self.spent_24h_monotonic(now_secs);
+        }
+        let mut total = U256::ZERO;
+        for charge in &self.entries {
+            if now_secs.saturating_sub(charge.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS {
+                total = total.saturating_add(charge.cost_base);
+                if total == U256::MAX {
+                    break;
+                }
+            }
+        }
+        total
+    }
+
+    fn partition_point_expired(&self, now_secs: u64) -> usize {
+        let is_expired = |c: &GriefingCostCharge| {
+            now_secs.saturating_sub(c.timestamp_secs) >= GRIEFING_BUDGET_WINDOW_SECS
+        };
+        let (front, back) = self.entries.as_slices();
+        if front.is_empty() {
+            return back.partition_point(is_expired);
+        }
+        if front.last().is_some_and(is_expired) {
+            front.len().saturating_add(back.partition_point(is_expired))
+        } else {
+            front.partition_point(is_expired)
+        }
+    }
+
+    fn spent_24h_monotonic(&self, now_secs: u64) -> U256 {
+        // Common live-chain case: only a handful of entries at the front expired since the last
+        // `record_charge`. Summing a tiny front prefix avoids random binary-search probes across
+        // large deques while keeping worst-case queries O(log N + min(expired, live)).
+        const SMALL_EXPIRED_PREFIX_LIMIT: usize = 8;
+        if self.sum_state == SumState::Exact {
+            let mut expired_sum = U256::ZERO;
+            for (checked, charge) in self.entries.iter().enumerate() {
+                if now_secs.saturating_sub(charge.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS {
+                    return self.total_cost.saturating_sub(expired_sum);
+                }
+                expired_sum = expired_sum.saturating_add(charge.cost_base);
+                if checked.saturating_add(1) == SMALL_EXPIRED_PREFIX_LIMIT {
+                    break;
+                }
+            }
+        }
+
+        let first_live = self.partition_point_expired(now_secs);
+        let live_count = self.entries.len().saturating_sub(first_live);
+        let (front, back) = self.entries.as_slices();
+        if self.sum_state == SumState::Exact && first_live < live_count {
+            let mut expired_sum = U256::ZERO;
+            let front_take = first_live.min(front.len());
+            if let Some(slice) = front.get(..front_take) {
+                for charge in slice {
+                    expired_sum = expired_sum.saturating_add(charge.cost_base);
+                }
+            }
+            let back_take = first_live.saturating_sub(front_take);
+            if let Some(slice) = back.get(..back_take) {
+                for charge in slice {
+                    expired_sum = expired_sum.saturating_add(charge.cost_base);
+                }
+            }
+            return self.total_cost.saturating_sub(expired_sum);
+        }
+
+        let mut total = U256::ZERO;
+        if let Some(front_tail) = front.get(first_live..) {
+            for charge in front_tail {
+                total = total.saturating_add(charge.cost_base);
+                if total == U256::MAX {
+                    return total;
+                }
+            }
+            for charge in back {
+                total = total.saturating_add(charge.cost_base);
+                if total == U256::MAX {
+                    return total;
+                }
+            }
+        } else if let Some(back_tail) = back.get(first_live.saturating_sub(front.len())..) {
+            for charge in back_tail {
+                total = total.saturating_add(charge.cost_base);
+                if total == U256::MAX {
+                    return total;
+                }
+            }
+        }
+        total
+    }
+
+    fn record_charge(&mut self, charge: GriefingCostCharge) {
+        if self.entries.is_empty() {
+            self.push_first(charge);
+            return;
+        }
+        let now_secs = charge.timestamp_secs;
+        if now_secs.saturating_sub(self.max_timestamp) >= GRIEFING_BUDGET_WINDOW_SECS {
+            self.entries.clear();
+            self.push_first(charge);
+            return;
+        }
+        if now_secs.saturating_sub(self.min_timestamp) < GRIEFING_BUDGET_WINDOW_SECS {
+            self.push_entry(charge);
+            return;
+        }
+        if self.monotonic_ts {
+            self.prune_front_and_push(charge);
+        } else {
+            self.entries.retain(|c| {
+                now_secs.saturating_sub(c.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS
+            });
+            self.entries.push_back(charge);
+            self.recompute_all_stats();
+        }
+    }
+
+    fn prune_front_and_push(&mut self, charge: GriefingCostCharge) {
+        let now_secs = charge.timestamp_secs;
+        let mut needs_recompute_sum = false;
+        let mut needs_recompute_block = false;
+        while let Some(front) = self.entries.front() {
+            if now_secs.saturating_sub(front.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS {
+                break;
+            }
+            if let Some(removed) = self.entries.pop_front() {
+                match self.sum_state {
+                    SumState::Exact => {
+                        self.total_cost = self.total_cost.saturating_sub(removed.cost_base);
+                    }
+                    SumState::Saturated => {
+                        if !removed.cost_base.is_zero() {
+                            needs_recompute_sum = true;
+                        }
+                    }
+                }
+                if !self.monotonic_block && removed.block_number == self.max_block {
+                    needs_recompute_block = true;
+                }
+            }
+        }
+
+        if self.entries.is_empty() {
+            self.push_first(charge);
+            return;
+        }
+
+        if let Some(front) = self.entries.front() {
+            self.min_timestamp = front.timestamp_secs;
+        }
+        if let Some(back) = self.entries.back() {
+            if charge.timestamp_secs < back.timestamp_secs {
+                self.monotonic_ts = false;
+            }
+            if charge.block_number < back.block_number {
+                self.monotonic_block = false;
+            }
+        }
+        self.entries.push_back(charge);
+
+        self.min_timestamp = self.min_timestamp.min(charge.timestamp_secs);
+        self.max_timestamp = self.max_timestamp.max(charge.timestamp_secs);
+        if needs_recompute_block {
+            self.recompute_block_stats();
+        } else {
+            self.max_block = self.max_block.max(charge.block_number);
+        }
+        if needs_recompute_sum {
+            self.recompute_sum();
+        } else {
+            self.add_to_sum(charge.cost_base);
+        }
+    }
+
+    fn rollback_above(&mut self, reverted_to_block: u64) -> usize {
+        if self.entries.is_empty() || self.max_block <= reverted_to_block {
+            return 0;
+        }
+        if self.monotonic_block {
+            if self
+                .entries
+                .front()
+                .is_some_and(|front| front.block_number > reverted_to_block)
+            {
+                let removed = self.entries.len();
+                self.entries.clear();
+                self.reset_empty();
+                return removed;
+            }
+            return self.rollback_back_monotonic(reverted_to_block);
+        }
+        let before = self.entries.len();
+        self.entries.retain(|c| c.block_number <= reverted_to_block);
+        let removed = before.saturating_sub(self.entries.len());
+        if removed > 0 {
+            self.recompute_all_stats();
+        }
+        removed
+    }
+
+    fn rollback_back_monotonic(&mut self, reverted_to_block: u64) -> usize {
+        let mut removed: usize = 0;
+        let mut needs_recompute_sum = false;
+        let mut needs_recompute_ts = false;
+        while let Some(back) = self.entries.back() {
+            if back.block_number <= reverted_to_block {
+                break;
+            }
+            if let Some(popped) = self.entries.pop_back() {
+                removed = removed.saturating_add(1);
+                match self.sum_state {
+                    SumState::Exact => {
+                        self.total_cost = self.total_cost.saturating_sub(popped.cost_base);
+                    }
+                    SumState::Saturated => {
+                        if !popped.cost_base.is_zero() {
+                            needs_recompute_sum = true;
+                        }
+                    }
+                }
+                if !self.monotonic_ts
+                    && (popped.timestamp_secs == self.min_timestamp
+                        || popped.timestamp_secs == self.max_timestamp)
+                {
+                    needs_recompute_ts = true;
+                }
+            }
+        }
+
+        if self.entries.is_empty() {
+            self.reset_empty();
+            return removed;
+        }
+        if let Some(back) = self.entries.back() {
+            self.max_block = back.block_number;
+            if self.monotonic_ts {
+                self.max_timestamp = back.timestamp_secs;
+            }
+        }
+        if needs_recompute_ts {
+            self.recompute_ts_stats();
+        }
+        if needs_recompute_sum {
+            self.recompute_sum();
+        }
+        removed
+    }
+
+    fn recompute_sum(&mut self) {
+        let mut total = U256::ZERO;
+        let mut state = SumState::Exact;
+        for charge in &self.entries {
+            if let Some(sum) = total.checked_add(charge.cost_base) {
+                total = sum;
+            } else {
+                total = U256::MAX;
+                state = SumState::Saturated;
+                break;
+            }
+        }
+        self.total_cost = total;
+        self.sum_state = state;
+    }
+
+    fn recompute_block_stats(&mut self) {
+        let mut iter = self.entries.iter();
+        let Some(first) = iter.next() else {
+            self.reset_empty();
+            return;
+        };
+        let mut max_block = first.block_number;
+        let mut prev_block = first.block_number;
+        let mut monotonic_block = true;
+        for charge in iter {
+            if charge.block_number < prev_block {
+                monotonic_block = false;
+            }
+            max_block = max_block.max(charge.block_number);
+            prev_block = charge.block_number;
+        }
+        self.max_block = max_block;
+        self.monotonic_block = monotonic_block;
+    }
+
+    fn recompute_ts_stats(&mut self) {
+        let mut iter = self.entries.iter();
+        let Some(first) = iter.next() else {
+            self.reset_empty();
+            return;
+        };
+        let mut min_ts = first.timestamp_secs;
+        let mut max_ts = first.timestamp_secs;
+        let mut prev_ts = first.timestamp_secs;
+        let mut monotonic_ts = true;
+        for charge in iter {
+            if charge.timestamp_secs < prev_ts {
+                monotonic_ts = false;
+            }
+            min_ts = min_ts.min(charge.timestamp_secs);
+            max_ts = max_ts.max(charge.timestamp_secs);
+            prev_ts = charge.timestamp_secs;
+        }
+        self.min_timestamp = min_ts;
+        self.max_timestamp = max_ts;
+        self.monotonic_ts = monotonic_ts;
+    }
+
+    fn recompute_all_stats(&mut self) {
+        let mut iter = self.entries.iter();
+        let Some(first) = iter.next() else {
+            self.reset_empty();
+            return;
+        };
+        let mut total = first.cost_base;
+        let mut sum_state = SumState::Exact;
+        let mut min_ts = first.timestamp_secs;
+        let mut max_ts = first.timestamp_secs;
+        let mut prev_ts = first.timestamp_secs;
+        let mut monotonic_ts = true;
+        let mut max_block = first.block_number;
+        let mut prev_block = first.block_number;
+        let mut monotonic_block = true;
+
+        for charge in iter {
+            if sum_state == SumState::Exact {
+                if let Some(sum) = total.checked_add(charge.cost_base) {
+                    total = sum;
+                } else {
+                    total = U256::MAX;
+                    sum_state = SumState::Saturated;
+                }
+            }
+            if charge.timestamp_secs < prev_ts {
+                monotonic_ts = false;
+            }
+            min_ts = min_ts.min(charge.timestamp_secs);
+            max_ts = max_ts.max(charge.timestamp_secs);
+            prev_ts = charge.timestamp_secs;
+
+            if charge.block_number < prev_block {
+                monotonic_block = false;
+            }
+            max_block = max_block.max(charge.block_number);
+            prev_block = charge.block_number;
+        }
+
+        self.total_cost = total;
+        self.sum_state = sum_state;
+        self.min_timestamp = min_ts;
+        self.max_timestamp = max_ts;
+        self.max_block = max_block;
+        self.monotonic_ts = monotonic_ts;
+        self.monotonic_block = monotonic_block;
+    }
+}
+
 /// Layer-4 stateful anti-griefing ledger enforcing per-position cooldowns, rolling 24-hour
 /// cumulative protection cost caps (`E9112`), and reorg rollback (`SPEC-14 §3.5`).
 #[derive(Clone, Debug, Default)]
 pub struct AntiGriefingLedger {
-    charges_by_position: HashMap<B256, Vec<GriefingCostCharge>>,
+    charges_by_position: HashMap<B256, PositionChargeBucket>,
 }
 
 impl AntiGriefingLedger {
@@ -753,7 +1232,7 @@ impl AntiGriefingLedger {
                 .charges_by_position
                 .entry(charge.position_key)
                 .or_default()
-                .push(charge);
+                .push_entry(charge);
         }
         ledger
     }
@@ -773,11 +1252,10 @@ impl AntiGriefingLedger {
         if cooldown_secs == 0 {
             return Ok(());
         }
-        let Some(entries) = self.charges_by_position.get(&position_key) else {
+        let Some(bucket) = self.charges_by_position.get(&position_key) else {
             return Ok(());
         };
-        let last_ts = entries.iter().map(|c| c.timestamp_secs).max();
-        if let Some(prev_ts) = last_ts
+        if let Some(prev_ts) = bucket.max_timestamp()
             && now_secs.saturating_sub(prev_ts) < cooldown_secs
         {
             return Err(SentinelError::AntiBaitCredibilityFailed(format!(
@@ -791,16 +1269,10 @@ impl AntiGriefingLedger {
     /// Computes cumulative trailing 24-hour protection cost for `position_key` at `now_secs`.
     #[must_use]
     pub fn spent_24h_base(&self, position_key: B256, now_secs: u64) -> U256 {
-        let Some(entries) = self.charges_by_position.get(&position_key) else {
+        let Some(bucket) = self.charges_by_position.get(&position_key) else {
             return U256::ZERO;
         };
-        let mut total = U256::ZERO;
-        for charge in entries {
-            if now_secs.saturating_sub(charge.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS {
-                total = total.saturating_add(charge.cost_base);
-            }
-        }
-        total
+        bucket.spent_24h_base(now_secs)
     }
 
     /// Checks whether adding `next_cost_base` would exceed `max_protection_cost_bps_per_24h` of
@@ -840,31 +1312,28 @@ impl AntiGriefingLedger {
 
     /// Records a newly emitted protection exit charge and prunes records older than 24 hours.
     pub fn record_charge(&mut self, charge: GriefingCostCharge) {
-        let now_secs = charge.timestamp_secs;
-        let entries = self
-            .charges_by_position
+        self.charges_by_position
             .entry(charge.position_key)
-            .or_default();
-        entries.retain(|c| now_secs.saturating_sub(c.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS);
-        entries.push(charge);
+            .or_default()
+            .record_charge(charge);
     }
 
     /// Rolls back all recorded charges belonging to orphaned canonical blocks strictly above
     /// `reverted_to_block` after a chain reorg or revert.
     pub fn rollback_orphaned_blocks(&mut self, reverted_to_block: u64) -> usize {
         let mut removed: usize = 0;
-        for entries in self.charges_by_position.values_mut() {
-            let before = entries.len();
-            entries.retain(|c| c.block_number <= reverted_to_block);
-            removed = removed.saturating_add(before.saturating_sub(entries.len()));
-        }
-        self.charges_by_position.retain(|_, v| !v.is_empty());
+        self.charges_by_position.retain(|_, bucket| {
+            removed = removed.saturating_add(bucket.rollback_above(reverted_to_block));
+            !bucket.is_empty()
+        });
         removed
     }
 
     /// Iterates over all active recorded charges across all positions.
     pub fn all_charges(&self) -> impl Iterator<Item = &GriefingCostCharge> {
-        self.charges_by_position.values().flat_map(|v| v.iter())
+        self.charges_by_position
+            .values()
+            .flat_map(PositionChargeBucket::iter)
     }
 }
 
@@ -1298,5 +1767,840 @@ mod tests {
         let stale_le = stale.staticCallUintLeChecks.first().expect("one le check");
         assert_eq!(stale_le.wordOffset, 3);
         assert_eq!(stale_le.maxValue, U256::from(1_799_990_000u64));
+    }
+
+    /// Naive `Vec`-scanning reference implementation matching the original `AntiGriefingLedger`
+    /// semantics line-for-line for differential parity proofs.
+    #[derive(Clone, Debug, Default)]
+    struct NaiveAntiGriefingLedger {
+        charges_by_position: HashMap<B256, Vec<GriefingCostCharge>>,
+    }
+
+    impl NaiveAntiGriefingLedger {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn from_charges(charges: impl IntoIterator<Item = GriefingCostCharge>) -> Self {
+            let mut ledger = Self::new();
+            for charge in charges {
+                ledger
+                    .charges_by_position
+                    .entry(charge.position_key)
+                    .or_default()
+                    .push(charge);
+            }
+            ledger
+        }
+
+        fn check_cooldown(
+            &self,
+            position_key: B256,
+            now_secs: u64,
+            cooldown_secs: u64,
+        ) -> Result<(), SentinelError> {
+            if cooldown_secs == 0 {
+                return Ok(());
+            }
+            let Some(entries) = self.charges_by_position.get(&position_key) else {
+                return Ok(());
+            };
+            let last_ts = entries.iter().map(|c| c.timestamp_secs).max();
+            if let Some(prev_ts) = last_ts
+                && now_secs.saturating_sub(prev_ts) < cooldown_secs
+            {
+                return Err(SentinelError::AntiBaitCredibilityFailed(format!(
+                    "position {position_key} is in exit cooldown ({}s elapsed < {cooldown_secs}s)",
+                    now_secs.saturating_sub(prev_ts)
+                )));
+            }
+            Ok(())
+        }
+
+        fn spent_24h_base(&self, position_key: B256, now_secs: u64) -> U256 {
+            let Some(entries) = self.charges_by_position.get(&position_key) else {
+                return U256::ZERO;
+            };
+            let mut total = U256::ZERO;
+            for charge in entries {
+                if now_secs.saturating_sub(charge.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS {
+                    total = total.saturating_add(charge.cost_base);
+                }
+            }
+            total
+        }
+
+        fn check_24h_griefing_budget(
+            &self,
+            position_key: B256,
+            now_secs: u64,
+            v_pre_base: U256,
+            next_cost_base: U256,
+            max_bps: u16,
+        ) -> Result<U256, SentinelError> {
+            let spent_24h = self.spent_24h_base(position_key, now_secs);
+            let exceeded = griefing_budget_exceeded(
+                v_pre_base.into_limbs(),
+                spent_24h.into_limbs(),
+                next_cost_base.into_limbs(),
+                max_bps,
+            )?;
+            if exceeded {
+                return Err(SentinelError::GriefingBudgetExhausted {
+                    position_key,
+                    spent_24h_base: spent_24h,
+                    next_cost_base,
+                    max_bps,
+                });
+            }
+            Ok(spent_24h)
+        }
+
+        fn record_charge(&mut self, charge: GriefingCostCharge) {
+            let now_secs = charge.timestamp_secs;
+            let entries = self
+                .charges_by_position
+                .entry(charge.position_key)
+                .or_default();
+            entries.retain(|c| {
+                now_secs.saturating_sub(c.timestamp_secs) < GRIEFING_BUDGET_WINDOW_SECS
+            });
+            entries.push(charge);
+        }
+
+        fn rollback_orphaned_blocks(&mut self, reverted_to_block: u64) -> usize {
+            let mut removed: usize = 0;
+            for entries in self.charges_by_position.values_mut() {
+                let before = entries.len();
+                entries.retain(|c| c.block_number <= reverted_to_block);
+                removed = removed.saturating_add(before.saturating_sub(entries.len()));
+            }
+            self.charges_by_position.retain(|_, v| !v.is_empty());
+            removed
+        }
+
+        fn all_charges(&self) -> impl Iterator<Item = &GriefingCostCharge> {
+            self.charges_by_position.values().flat_map(|v| v.iter())
+        }
+    }
+
+    /// Deterministic xorshift64* generator for reproducible differential fuzzing without extra deps.
+    struct SplitMixPrng {
+        state: u64,
+    }
+
+    impl SplitMixPrng {
+        const fn new(seed: u64) -> Self {
+            Self { state: seed }
+        }
+
+        const fn next_u64(&mut self) -> u64 {
+            let mut x = self.state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.state = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn range(&mut self, upper: u64) -> u64 {
+            self.next_u64().checked_rem(upper).unwrap_or(0)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FuzzRegime {
+        Monotonic,
+        OutOfOrderChaos,
+        SaturationStress,
+        WrapAroundChurn,
+    }
+
+    fn pos_key(idx: u8) -> B256 {
+        let mut raw = [0u8; 32];
+        if let Some(first) = raw.first_mut() {
+            *first = idx;
+        }
+        if let Some(last) = raw.last_mut() {
+            *last = idx.wrapping_mul(37).wrapping_add(11);
+        }
+        B256::from(raw)
+    }
+
+    fn assert_bucket_invariants(ledger: &AntiGriefingLedger) {
+        for (key, bucket) in &ledger.charges_by_position {
+            assert!(
+                !bucket.entries.is_empty(),
+                "bucket for {key} must never remain empty in ledger map"
+            );
+            let mut exact_sum = U256::ZERO;
+            let mut expected_state = SumState::Exact;
+            let mut min_ts = u64::MAX;
+            let mut max_ts = 0u64;
+            let mut max_blk = 0u64;
+            let mut prev_ts: Option<u64> = None;
+            let mut prev_blk: Option<u64> = None;
+            let mut true_mono_ts = true;
+            let mut true_mono_blk = true;
+
+            for charge in &bucket.entries {
+                assert_eq!(charge.position_key, *key);
+                if expected_state == SumState::Exact {
+                    if let Some(sum) = exact_sum.checked_add(charge.cost_base) {
+                        exact_sum = sum;
+                    } else {
+                        exact_sum = U256::MAX;
+                        expected_state = SumState::Saturated;
+                    }
+                }
+                min_ts = min_ts.min(charge.timestamp_secs);
+                max_ts = max_ts.max(charge.timestamp_secs);
+                max_blk = max_blk.max(charge.block_number);
+                if let Some(pts) = prev_ts
+                    && charge.timestamp_secs < pts
+                {
+                    true_mono_ts = false;
+                }
+                if let Some(pblk) = prev_blk
+                    && charge.block_number < pblk
+                {
+                    true_mono_blk = false;
+                }
+                prev_ts = Some(charge.timestamp_secs);
+                prev_blk = Some(charge.block_number);
+            }
+
+            assert_eq!(bucket.total_cost, exact_sum);
+            assert_eq!(bucket.sum_state, expected_state);
+            assert_eq!(bucket.min_timestamp, min_ts);
+            assert_eq!(bucket.max_timestamp, max_ts);
+            assert_eq!(bucket.max_block, max_blk);
+            if bucket.monotonic_ts {
+                assert!(
+                    true_mono_ts,
+                    "monotonic_ts=true violated for {key}: entries not non-decreasing"
+                );
+            }
+            if bucket.monotonic_block {
+                assert!(
+                    true_mono_blk,
+                    "monotonic_block=true violated for {key}: entries not non-decreasing"
+                );
+            }
+        }
+    }
+
+    fn group_charges(
+        iter: impl Iterator<Item = GriefingCostCharge>,
+    ) -> std::collections::BTreeMap<B256, Vec<GriefingCostCharge>> {
+        let mut grouped: std::collections::BTreeMap<B256, Vec<GriefingCostCharge>> =
+            std::collections::BTreeMap::new();
+        for charge in iter {
+            grouped.entry(charge.position_key).or_default().push(charge);
+        }
+        grouped
+    }
+
+    fn assert_ledgers_identical(
+        actual: &AntiGriefingLedger,
+        expected: &NaiveAntiGriefingLedger,
+        positions: &[B256],
+        probe_timestamps: &[u64],
+    ) {
+        assert_bucket_invariants(actual);
+        let actual_grouped = group_charges(actual.all_charges().copied());
+        let expected_grouped = group_charges(expected.all_charges().copied());
+        assert_eq!(actual_grouped, expected_grouped);
+
+        let cooldowns = [0u64, 1, 60, 600, GRIEFING_BUDGET_WINDOW_SECS];
+        let v_pre = U256::from(1_000_000u64);
+        let next_cost = U256::from(5_000u64);
+        for &pos in positions {
+            for &ts in probe_timestamps {
+                assert_eq!(
+                    actual.spent_24h_base(pos, ts),
+                    expected.spent_24h_base(pos, ts),
+                    "spent_24h_base mismatch for {pos} at ts={ts}"
+                );
+                for cd in cooldowns {
+                    let a_cd = actual.check_cooldown(pos, ts, cd);
+                    let e_cd = expected.check_cooldown(pos, ts, cd);
+                    match (a_cd, e_cd) {
+                        (Ok(()), Ok(())) => {}
+                        (Err(ae), Err(ee)) => {
+                            assert_eq!(ae.diag_code(), ee.diag_code());
+                            assert_eq!(ae.to_string(), ee.to_string());
+                        }
+                        (a, e) => {
+                            assert_eq!(
+                                a.is_ok(),
+                                e.is_ok(),
+                                "cooldown mismatch at ts={ts} cd={cd}"
+                            );
+                        }
+                    }
+                }
+                let a_bud = actual.check_24h_griefing_budget(pos, ts, v_pre, next_cost, 300);
+                let e_bud = expected.check_24h_griefing_budget(pos, ts, v_pre, next_cost, 300);
+                match (a_bud, e_bud) {
+                    (Ok(av), Ok(ev)) => assert_eq!(av, ev),
+                    (Err(ae), Err(ee)) => {
+                        assert_eq!(ae.diag_code(), ee.diag_code());
+                        assert_eq!(ae.to_string(), ee.to_string());
+                    }
+                    (a, e) => assert_eq!(a.is_ok(), e.is_ok(), "budget mismatch at ts={ts}"),
+                }
+            }
+        }
+    }
+
+    const fn charge(
+        position_key: B256,
+        block_number: u64,
+        timestamp_secs: u64,
+        cost_base: U256,
+    ) -> GriefingCostCharge {
+        GriefingCostCharge {
+            position_key,
+            block_number,
+            timestamp_secs,
+            cost_base,
+        }
+    }
+
+    const U256_HALF_MAX: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1]);
+
+    #[test]
+    fn ledger_empty_single_and_1000_charge_monotonic_sliding_window_parity() {
+        let p0 = pos_key(0);
+        let p1 = pos_key(1);
+        let positions = [p0, p1];
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+
+        assert_ledgers_identical(&actual, &expected, &positions, &[0, 1_000, u64::MAX]);
+
+        let first = charge(p0, 10, 1_000_000, U256::from(7_500u64));
+        actual.record_charge(first);
+        expected.record_charge(first);
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &positions,
+            &[
+                0,
+                999_999,
+                1_000_000,
+                1_000_000 + GRIEFING_BUDGET_WINDOW_SECS - 1,
+                1_000_000 + GRIEFING_BUDGET_WINDOW_SECS,
+                u64::MAX,
+            ],
+        );
+
+        let mut ts = 2_000_000u64;
+        let mut blk = 1_000u64;
+        for i in 0u64..1_000 {
+            ts += 80;
+            blk += 2;
+            let c = charge(p0, blk, ts, U256::from(1_000u64 + (i % 97) * 13));
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        for i in 0u64..50 {
+            ts += 800;
+            blk += 5;
+            let c = charge(p0, blk, ts, U256::from(2_000u64 + i * 7));
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+
+        let bucket = actual
+            .charges_by_position
+            .get(&p0)
+            .expect("p0 bucket present");
+        let (front, back) = bucket.entries.as_slices();
+        assert!(
+            !front.is_empty() && !back.is_empty(),
+            "test must exercise wrapped VecDeque with both slices non-empty"
+        );
+
+        let probes = [
+            ts,
+            ts + 100,
+            ts + 1_000,
+            ts + 15_000,
+            ts + GRIEFING_BUDGET_WINDOW_SECS / 2,
+            ts + GRIEFING_BUDGET_WINDOW_SECS - 10_000,
+            ts + GRIEFING_BUDGET_WINDOW_SECS - 1,
+            ts + GRIEFING_BUDGET_WINDOW_SECS,
+            ts + GRIEFING_BUDGET_WINDOW_SECS + 5_000,
+        ];
+        assert_ledgers_identical(&actual, &expected, &positions, &probes);
+
+        for target in [blk + 50, blk - 100] {
+            assert_eq!(
+                actual.rollback_orphaned_blocks(target),
+                expected.rollback_orphaned_blocks(target)
+            );
+            assert_ledgers_identical(&actual, &expected, &positions, &probes);
+        }
+
+        let jump = charge(
+            p0,
+            blk + 1_000,
+            ts + GRIEFING_BUDGET_WINDOW_SECS * 3,
+            U256::from(42u64),
+        );
+        actual.record_charge(jump);
+        expected.record_charge(jump);
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &positions,
+            &[jump.timestamp_secs, jump.timestamp_secs + 10],
+        );
+        assert_eq!(
+            actual.rollback_orphaned_blocks(0),
+            expected.rollback_orphaned_blocks(0)
+        );
+        assert_ledgers_identical(&actual, &expected, &positions, &[jump.timestamp_secs]);
+    }
+
+    #[test]
+    fn ledger_out_of_order_timestamps_blocks_and_rehydration_parity() {
+        let p0 = pos_key(2);
+        let p1 = pos_key(3);
+        let positions = [p0, p1];
+
+        let seed_charges = vec![
+            charge(p0, 500, 1_000_000, U256::from(300u64)),
+            charge(p0, 200, 1_050_000, U256::from(400u64)),
+            charge(p0, 300, 1_020_000, U256::from(500u64)),
+            charge(p1, 0, 0, U256::from(100u64)),
+            charge(p1, u64::MAX, u64::MAX, U256::from(200u64)),
+        ];
+
+        let mut actual = AntiGriefingLedger::from_charges(seed_charges.iter().copied());
+        let mut expected = NaiveAntiGriefingLedger::from_charges(seed_charges);
+        let probes = [
+            0,
+            100,
+            GRIEFING_BUDGET_WINDOW_SECS,
+            1_000_000,
+            1_050_000,
+            1_086_400,
+            1_120_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        assert_ledgers_identical(&actual, &expected, &positions, &probes);
+
+        let c_no_prune = charge(p0, 250, 1_010_000, U256::from(77u64));
+        actual.record_charge(c_no_prune);
+        expected.record_charge(c_no_prune);
+        assert_ledgers_identical(&actual, &expected, &positions, &probes);
+
+        let c_heal = charge(p0, 600, 1_110_000, U256::from(88u64));
+        actual.record_charge(c_heal);
+        expected.record_charge(c_heal);
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &positions,
+            &[1_050_000, 1_110_000, 1_150_000],
+        );
+        let p0_bucket = actual.charges_by_position.get(&p0).expect("p0 present");
+        assert!(
+            p0_bucket.monotonic_ts && p0_bucket.monotonic_block,
+            "bucket should heal monotonic flags once out-of-order entries expire"
+        );
+
+        assert_eq!(
+            actual.rollback_orphaned_blocks(u64::MAX - 1),
+            expected.rollback_orphaned_blocks(u64::MAX - 1)
+        );
+        assert_ledgers_identical(&actual, &expected, &positions, &[0, 100, u64::MAX]);
+    }
+
+    #[test]
+    fn ledger_mixed_monotonicity_front_prune_and_back_rollback_parity() {
+        let p2 = pos_key(4);
+        let p3 = pos_key(5);
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+
+        for c in [
+            charge(p2, 900, 500_000, U256::from(10u64)),
+            charge(p2, 400, 560_000, U256::from(20u64)),
+            charge(
+                p2,
+                450,
+                500_000 + GRIEFING_BUDGET_WINDOW_SECS,
+                U256::from(30u64),
+            ),
+        ] {
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        assert_ledgers_identical(&actual, &expected, &[p2, p3], &[560_000, 586_400]);
+
+        for c in [
+            charge(p3, 10, 700_000, U256::from(11u64)),
+            charge(p3, 20, 690_000, U256::from(22u64)),
+            charge(p3, 30, 750_000, U256::from(33u64)),
+        ] {
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        assert_eq!(
+            actual.rollback_orphaned_blocks(15),
+            expected.rollback_orphaned_blocks(15)
+        );
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &[p2, p3],
+            &[690_000, 700_000, 750_000, 786_400],
+        );
+    }
+
+    #[test]
+    fn ledger_u256_max_saturation_and_prune_desaturation_transitions() {
+        let p0 = pos_key(10);
+        let positions = [p0];
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+
+        for c in [
+            charge(p0, 1, 1_000_000, U256::ZERO),
+            charge(p0, 2, 1_000_100, U256::MAX),
+        ] {
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        assert_eq!(
+            actual.charges_by_position.get(&p0).map(|b| b.sum_state),
+            Some(SumState::Exact)
+        );
+        assert_ledgers_identical(&actual, &expected, &positions, &[1_000_100]);
+
+        let c_small = charge(p0, 3, 1_050_000, U256::from(50u64));
+        actual.record_charge(c_small);
+        expected.record_charge(c_small);
+        assert_eq!(
+            actual.charges_by_position.get(&p0).map(|b| b.sum_state),
+            Some(SumState::Saturated)
+        );
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &positions,
+            &[
+                1_050_000,
+                1_000_000 + GRIEFING_BUDGET_WINDOW_SECS,
+                1_000_100 + GRIEFING_BUDGET_WINDOW_SECS,
+                1_050_000 + GRIEFING_BUDGET_WINDOW_SECS,
+            ],
+        );
+
+        let c_prune_zero = charge(
+            p0,
+            4,
+            1_000_050 + GRIEFING_BUDGET_WINDOW_SECS,
+            U256::from(7u64),
+        );
+        actual.record_charge(c_prune_zero);
+        expected.record_charge(c_prune_zero);
+        assert_eq!(
+            actual.charges_by_position.get(&p0).map(|b| b.sum_state),
+            Some(SumState::Saturated)
+        );
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &positions,
+            &[
+                c_prune_zero.timestamp_secs,
+                1_000_100 + GRIEFING_BUDGET_WINDOW_SECS,
+            ],
+        );
+
+        let c_prune_max = charge(
+            p0,
+            5,
+            1_000_100 + GRIEFING_BUDGET_WINDOW_SECS,
+            U256::from(9u64),
+        );
+        actual.record_charge(c_prune_max);
+        expected.record_charge(c_prune_max);
+        assert_eq!(
+            actual.charges_by_position.get(&p0).map(|b| b.sum_state),
+            Some(SumState::Exact)
+        );
+        assert_eq!(
+            actual.spent_24h_base(p0, c_prune_max.timestamp_secs),
+            U256::from(66u64)
+        );
+        assert_ledgers_identical(
+            &actual,
+            &expected,
+            &positions,
+            &[c_prune_max.timestamp_secs],
+        );
+    }
+
+    #[test]
+    fn ledger_u256_max_saturation_rollback_desaturation_transitions() {
+        let p1 = pos_key(11);
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+        let half_plus_one = U256_HALF_MAX.saturating_add(U256::from(1u64));
+
+        for c in [
+            charge(p1, 100, 2_000_000, U256::from(123u64)),
+            charge(p1, 101, 2_000_010, half_plus_one),
+            charge(p1, 102, 2_000_020, half_plus_one),
+        ] {
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        assert_eq!(
+            actual.charges_by_position.get(&p1).map(|b| b.sum_state),
+            Some(SumState::Saturated)
+        );
+        assert_eq!(
+            actual.rollback_orphaned_blocks(101),
+            expected.rollback_orphaned_blocks(101)
+        );
+        assert_eq!(
+            actual.charges_by_position.get(&p1).map(|b| b.sum_state),
+            Some(SumState::Exact)
+        );
+        assert_ledgers_identical(&actual, &expected, &[p1], &[2_000_020]);
+    }
+
+    #[test]
+    fn ledger_clone_independence_across_mutations() {
+        let p0 = pos_key(20);
+        let p1 = pos_key(21);
+        let positions = [p0, p1];
+        let mut orig = AntiGriefingLedger::new();
+        let mut orig_ref = NaiveAntiGriefingLedger::new();
+
+        for (i, charge) in [
+            GriefingCostCharge {
+                position_key: p0,
+                block_number: 10,
+                timestamp_secs: 1_000_000,
+                cost_base: U256::MAX,
+            },
+            GriefingCostCharge {
+                position_key: p0,
+                block_number: 11,
+                timestamp_secs: 1_000_100,
+                cost_base: U256::from(500u64),
+            },
+            GriefingCostCharge {
+                position_key: p1,
+                block_number: 50,
+                timestamp_secs: 1_000_200,
+                cost_base: U256::from(700u64),
+            },
+            GriefingCostCharge {
+                position_key: p1,
+                block_number: 30,
+                timestamp_secs: 1_000_150,
+                cost_base: U256::from(800u64),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = i;
+            orig.record_charge(charge);
+            orig_ref.record_charge(charge);
+        }
+
+        let mut cloned = orig.clone();
+        let mut cloned_ref = orig_ref.clone();
+
+        // Mutate clone: prune saturated p0 and rollback p1
+        let clone_charge = GriefingCostCharge {
+            position_key: p0,
+            block_number: 12,
+            timestamp_secs: 1_000_000 + GRIEFING_BUDGET_WINDOW_SECS,
+            cost_base: U256::from(42u64),
+        };
+        cloned.record_charge(clone_charge);
+        cloned_ref.record_charge(clone_charge);
+        assert_eq!(
+            cloned.rollback_orphaned_blocks(35),
+            cloned_ref.rollback_orphaned_blocks(35)
+        );
+
+        let probes = [
+            1_000_200,
+            1_000_000 + GRIEFING_BUDGET_WINDOW_SECS,
+            1_000_200 + GRIEFING_BUDGET_WINDOW_SECS,
+        ];
+        // Original must be completely untouched
+        assert_ledgers_identical(&orig, &orig_ref, &positions, &probes);
+        // Clone must match mutated reference
+        assert_ledgers_identical(&cloned, &cloned_ref, &positions, &probes);
+
+        // Mutate original independently and confirm clone is untouched
+        assert_eq!(
+            orig.rollback_orphaned_blocks(0),
+            orig_ref.rollback_orphaned_blocks(0)
+        );
+        assert_ledgers_identical(&orig, &orig_ref, &positions, &probes);
+        assert_ledgers_identical(&cloned, &cloned_ref, &positions, &probes);
+    }
+
+    fn pick_fuzz_cost(prng: &mut SplitMixPrng, regime: FuzzRegime) -> U256 {
+        match regime {
+            FuzzRegime::SaturationStress => match prng.range(6) {
+                0 => U256::ZERO,
+                1 => U256::from(1u64),
+                2 => U256::MAX,
+                3 => U256_HALF_MAX,
+                4 => U256_HALF_MAX.saturating_add(U256::from(1u64)),
+                _ => U256::from(prng.range(10_000)),
+            },
+            FuzzRegime::Monotonic | FuzzRegime::OutOfOrderChaos | FuzzRegime::WrapAroundChurn => {
+                if prng.range(25) == 0 {
+                    U256::ZERO
+                } else {
+                    U256::from(prng.range(100_000))
+                }
+            }
+        }
+    }
+
+    fn next_fuzz_coords(
+        prng: &mut SplitMixPrng,
+        regime: FuzzRegime,
+        cur_blk: &mut u64,
+        cur_ts: &mut u64,
+    ) -> (u64, u64) {
+        match regime {
+            FuzzRegime::Monotonic => {
+                *cur_blk = cur_blk.saturating_add(prng.range(4));
+                *cur_ts = cur_ts.saturating_add(prng.range(12_000));
+                (*cur_blk, *cur_ts)
+            }
+            FuzzRegime::WrapAroundChurn => {
+                *cur_blk = cur_blk.saturating_add(prng.range(3).saturating_add(1));
+                *cur_ts = cur_ts.saturating_add(prng.range(14_400).saturating_add(3_600));
+                (*cur_blk, *cur_ts)
+            }
+            FuzzRegime::OutOfOrderChaos => {
+                let blk = if prng.range(3) == 0 {
+                    cur_blk.saturating_sub(prng.range(60))
+                } else {
+                    *cur_blk = cur_blk.saturating_add(prng.range(5));
+                    *cur_blk
+                };
+                let ts = match prng.range(5) {
+                    0 => cur_ts.saturating_sub(prng.range(120_000)),
+                    1 => cur_ts
+                        .saturating_add(GRIEFING_BUDGET_WINDOW_SECS)
+                        .saturating_add(prng.range(500)),
+                    _ => {
+                        *cur_ts = cur_ts.saturating_add(prng.range(20_000));
+                        *cur_ts
+                    }
+                };
+                (blk, ts)
+            }
+            FuzzRegime::SaturationStress => {
+                let blk = if prng.range(4) == 0 {
+                    cur_blk.saturating_sub(prng.range(20))
+                } else {
+                    *cur_blk = cur_blk.saturating_add(prng.range(4));
+                    *cur_blk
+                };
+                let ts = if prng.range(4) == 0 {
+                    cur_ts.saturating_sub(prng.range(30_000))
+                } else {
+                    *cur_ts = cur_ts.saturating_add(prng.range(40_000));
+                    *cur_ts
+                };
+                (blk, ts)
+            }
+        }
+    }
+
+    fn run_differential_regime(seed: u64, regime: FuzzRegime, steps: usize) {
+        let mut prng = SplitMixPrng::new(seed);
+        let positions = [pos_key(30), pos_key(31), pos_key(32), pos_key(33)];
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+        let mut cur_ts = 1_700_000_000u64;
+        let mut cur_blk = 10_000u64;
+
+        for step in 0..steps {
+            let op = prng.range(20);
+            if op < 13 {
+                let pos_idx = usize::try_from(prng.range(4)).unwrap_or(0);
+                let position_key = positions
+                    .get(pos_idx)
+                    .copied()
+                    .unwrap_or_else(|| pos_key(30));
+                let (block_number, timestamp_secs) =
+                    next_fuzz_coords(&mut prng, regime, &mut cur_blk, &mut cur_ts);
+                let c = charge(
+                    position_key,
+                    block_number,
+                    timestamp_secs,
+                    pick_fuzz_cost(&mut prng, regime),
+                );
+                actual.record_charge(c);
+                expected.record_charge(c);
+            } else if op < 17 {
+                let target_blk = match prng.range(4) {
+                    0 => cur_blk.saturating_add(10),
+                    1 => cur_blk.saturating_sub(prng.range(25)),
+                    2 => cur_blk.saturating_sub(prng.range(200)),
+                    _ => 0,
+                };
+                assert_eq!(
+                    actual.rollback_orphaned_blocks(target_blk),
+                    expected.rollback_orphaned_blocks(target_blk),
+                    "rollback count mismatch at step {step}"
+                );
+            } else if op == 17 {
+                let snapshot: Vec<GriefingCostCharge> = expected.all_charges().copied().collect();
+                actual = AntiGriefingLedger::from_charges(snapshot.iter().copied());
+                expected = NaiveAntiGriefingLedger::from_charges(snapshot);
+            } else {
+                let cloned_actual = actual.clone();
+                let cloned_expected = expected.clone();
+                assert_ledgers_identical(
+                    &cloned_actual,
+                    &cloned_expected,
+                    &positions,
+                    &[cur_ts, cur_ts.saturating_add(43_200)],
+                );
+            }
+
+            let probes = [
+                cur_ts.saturating_sub(30_000),
+                cur_ts,
+                cur_ts.saturating_add(300),
+                cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS / 2),
+                cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS - 1),
+                cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS),
+            ];
+            assert_ledgers_identical(&actual, &expected, &positions, &probes);
+        }
+    }
+
+    #[test]
+    fn ledger_randomized_differential_against_naive_reference() {
+        run_differential_regime(0x10a5_0001, FuzzRegime::Monotonic, 220);
+        run_differential_regime(0x10a5_0002, FuzzRegime::OutOfOrderChaos, 220);
+        run_differential_regime(0x10a5_0003, FuzzRegime::SaturationStress, 220);
+        run_differential_regime(0x10a5_0004, FuzzRegime::WrapAroundChurn, 220);
     }
 }
