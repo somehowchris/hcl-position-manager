@@ -6,7 +6,8 @@ import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useSseStore } from "@/lib/api/sse-store";
 import { formatDecimalString, scaleRawToDecimalString } from "@/lib/format/amount";
 import { StudioCompare } from "./StudioCompare";
-import { fleetPortfolio, STUDIO_NOW, studioFixtures } from "./studioFixtures";
+import { STUDIO_NOW, studioFixtures } from "./studioFixtures";
+import { fleetPortfolio } from "./studioFleetFixture";
 
 const meta = {
   title: "Studio/Shared/Studio Smoke",
