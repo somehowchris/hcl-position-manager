@@ -6,7 +6,7 @@
 //! confirmation check is pinned strictly to canonical EIP-1898 block headers.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
@@ -910,12 +910,11 @@ impl<'a> ArrivalVerifier<'a> {
                 (BlockNumberOrTag::Safe, min_confirmations)
             }
         };
-        let anchor_header = self
-            .erpc
-            .fetch_snapshot_header(req.src_chain, anchor_tag)
-            .await?;
-
-        let logs = self.erpc.get_logs_adaptive(&scan).await?;
+        let (anchor_header, logs) = try_join2(
+            self.erpc.fetch_snapshot_header(req.src_chain, anchor_tag),
+            self.erpc.get_logs_adaptive(&scan),
+        )
+        .await?;
         for log in &logs {
             if log.removed {
                 continue;
@@ -1671,6 +1670,10 @@ impl<'a> ArrivalVerifier<'a> {
         Ok(FillScanResult::Pending)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coalesces >2 candidate blocks into bounded eth_getLogs spans while preserving ascending block order and strict non-candidate block filtering"
+    )]
     async fn scan_relay_erc20_fill(
         &self,
         req: &ArrivalVerificationRequest,
@@ -1683,9 +1686,12 @@ impl<'a> ArrivalVerifier<'a> {
         // Issue ONE strictly filtered `Transfer(dst_router, recipient, _)` query across
         // `[window.from_block, window.to_block]`. When zero matching transfers exist, return
         // `Pending` immediately (0 router scans, 1 RPC call total). Otherwise, query `dst_router`
-        // strictly for the deduplicated candidate block(s) and enforce the exact V2/V3
-        // `(prev_solver_idx, solver_idx)` windowing, single-use transfer tracking, and FC-08
-        // block-hash binding.
+        // strictly for the deduplicated candidate block(s) (coalescing >2 candidate blocks into
+        // bounded <= 10_000-block spans while filtering out intervening non-candidate blocks) and
+        // enforce the exact V2/V3 `(prev_solver_idx, solver_idx)` windowing, single-use transfer
+        // tracking, and FC-08 block-hash binding.
+        const MAX_RELAY_ROUTER_SPAN_BLOCKS: u64 = 10_000;
+
         let mut xfer_scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
         xfer_scan.addresses.push(expected_tok);
         xfer_scan.topics[0] = Some(vec![erc20_transfer_topic()]);
@@ -1724,63 +1730,97 @@ impl<'a> ArrivalVerifier<'a> {
             return Ok(FillScanResult::Pending);
         }
 
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        if candidate_blocks.len() <= 2 {
+            // Preserve exact single-block router scans for 1-2 candidate blocks (`p8_16`).
+            for &blk in &candidate_blocks {
+                spans.push((blk, blk));
+            }
+        } else {
+            for &blk in &candidate_blocks {
+                if let Some((start, end)) = spans.last_mut()
+                    && blk.saturating_sub(*start) <= MAX_RELAY_ROUTER_SPAN_BLOCKS
+                {
+                    *end = blk;
+                } else {
+                    spans.push((blk, blk));
+                }
+            }
+        }
+
         let mut consumed_transfers_by_tx: BTreeMap<(B256, B256, u64), BTreeSet<u64>> =
             BTreeMap::new();
-        for block_number in candidate_blocks {
-            let mut router_scan = LogScanRequest::new(req.dst_chain, block_number, block_number);
+        for (span_from, span_to) in spans {
+            let mut router_scan = LogScanRequest::new(req.dst_chain, span_from, span_to);
             router_scan.addresses.push(dst_router);
             router_scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
 
             let router_logs = self.erpc.get_logs_adaptive(&router_scan).await?;
-            let tx_solver_windows = collect_sorted_solver_indices_by_tx(&router_logs, dst_router);
-
+            // Strictly filter out any router logs from intervening non-candidate blocks inside a
+            // coalesced span before building per-tx solver windows or attempting fill matching.
+            let mut logs_by_block: BTreeMap<u64, Vec<&Log>> = BTreeMap::new();
             for log in &router_logs {
                 if log.removed || log.address() != dst_router {
                     continue;
                 }
-                let Some((block_hash, log_block_number, tx_hash, log_index)) =
-                    extract_log_meta(log)
-                else {
+                let Some((block_hash, log_block_number, _, _)) = extract_log_meta(log) else {
                     continue;
                 };
-                if log_block_number != block_number || block_hash.is_zero() {
-                    continue;
+                if !block_hash.is_zero() && candidate_blocks.contains(&log_block_number) {
+                    logs_by_block.entry(log_block_number).or_default().push(log);
                 }
-                let Some(tx_xfers) = xfers_by_tx.get(&(block_number, block_hash, tx_hash)) else {
-                    continue;
-                };
-                let window_key = (tx_hash, block_hash, block_number);
-                let prev_solver_idx = tx_solver_windows
-                    .get(&window_key)
-                    .and_then(|sorted| previous_solver_log_index(sorted, log_index));
-                let consumed = consumed_transfers_by_tx.entry(window_key).or_default();
-                let Some((delivered_amount, matched_xfer_idx)) = match_relay_erc20_solver_log(
-                    req,
-                    dst_router,
-                    expected_tok,
-                    request_id,
-                    block_hash,
-                    block_number,
-                    tx_hash,
-                    prev_solver_idx,
-                    log_index,
-                    consumed,
-                    tx_xfers,
-                    log,
-                ) else {
-                    continue;
-                };
-                let _ = consumed.insert(matched_xfer_idx);
-                let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
-                    .canonical_receipt_key(req.src_chain, req.dst_chain);
-                return Ok(FillScanResult::Found(CandidateFill {
-                    receipt_key,
-                    tx_hash,
-                    log_index,
-                    block_hash,
-                    block_number,
-                    delivered_amount,
-                }));
+            }
+
+            for (block_number, block_logs) in logs_by_block {
+                let tx_solver_windows =
+                    collect_sorted_solver_indices_by_tx(block_logs.iter().copied(), dst_router);
+
+                for log in block_logs {
+                    let Some((block_hash, log_block_number, tx_hash, log_index)) =
+                        extract_log_meta(log)
+                    else {
+                        continue;
+                    };
+                    if log_block_number != block_number || block_hash.is_zero() {
+                        continue;
+                    }
+                    let Some(tx_xfers) = xfers_by_tx.get(&(block_number, block_hash, tx_hash))
+                    else {
+                        continue;
+                    };
+                    let window_key = (tx_hash, block_hash, block_number);
+                    let prev_solver_idx = tx_solver_windows
+                        .get(&window_key)
+                        .and_then(|sorted| previous_solver_log_index(sorted, log_index));
+                    let consumed = consumed_transfers_by_tx.entry(window_key).or_default();
+                    let Some((delivered_amount, matched_xfer_idx)) = match_relay_erc20_solver_log(
+                        req,
+                        dst_router,
+                        expected_tok,
+                        request_id,
+                        block_hash,
+                        block_number,
+                        tx_hash,
+                        prev_solver_idx,
+                        log_index,
+                        consumed,
+                        tx_xfers,
+                        log,
+                    ) else {
+                        continue;
+                    };
+                    let _ = consumed.insert(matched_xfer_idx);
+                    let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
+                        .canonical_receipt_key(req.src_chain, req.dst_chain);
+                    return Ok(FillScanResult::Found(CandidateFill {
+                        receipt_key,
+                        tx_hash,
+                        log_index,
+                        block_hash,
+                        block_number,
+                        delivered_amount,
+                    }));
+                }
             }
         }
         Ok(FillScanResult::Pending)
@@ -1800,7 +1840,8 @@ impl<'a> ArrivalVerifier<'a> {
         mailbox_scan.topics[0] = Some(vec![hyperlane_process_id_topic()]);
         mailbox_scan.topics[1] = Some(vec![message_id]);
         let mailbox_logs = self.erpc.get_logs_adaptive(&mailbox_scan).await?;
-        let mut processed_txs: Vec<(u64, B256)> = Vec::new();
+        let mut processed_txs: HashSet<(u64, B256, B256)> = HashSet::new();
+        let mut block_bounds: Option<(u64, u64)> = None;
         for mlog in &mailbox_logs {
             if mlog.removed
                 || mlog.address() != dst_mailbox
@@ -1808,19 +1849,26 @@ impl<'a> ArrivalVerifier<'a> {
             {
                 continue;
             }
-            let Some((_, m_blk, m_tx, _)) = extract_log_meta(mlog) else {
+            let Some((m_hash, m_blk, m_tx, _)) = extract_log_meta(mlog) else {
                 continue;
             };
+            if m_hash.is_zero() || m_blk < window.from_block || m_blk > window.to_block {
+                continue;
+            }
             if decode_hyperlane_process_id(mlog.topics(), mlog.data().data.as_ref())? == message_id
             {
-                processed_txs.push((m_blk, m_tx));
+                let _ = processed_txs.insert((m_blk, m_hash, m_tx));
+                block_bounds = Some(match block_bounds {
+                    Some((lo, hi)) => (lo.min(m_blk), hi.max(m_blk)),
+                    None => (m_blk, m_blk),
+                });
             }
         }
-        if processed_txs.is_empty() {
+        let Some((min_blk, max_blk)) = block_bounds else {
             return Ok(FillScanResult::Pending);
-        }
+        };
 
-        let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
+        let mut scan = LogScanRequest::new(req.dst_chain, min_blk, max_blk);
         scan.addresses.push(dst_warp_route);
         scan.topics[0] = Some(vec![hyperlane_received_transfer_topic()]);
         scan.topics[2] = Some(vec![req.recipient.into_word()]);
@@ -1834,7 +1882,7 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
-            if !processed_txs.contains(&(block_number, tx_hash)) {
+            if !processed_txs.contains(&(block_number, block_hash, tx_hash)) {
                 continue;
             }
             let (origin, recipient, amount) =
@@ -1883,13 +1931,61 @@ impl<'a> ArrivalVerifier<'a> {
                 detail: Cow::Borrowed("SuperchainERC20 requires ERC-20 destination asset"),
             });
         };
-        let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
+
+        // M6: Query canonical L2ToL2CrossDomainMessenger.RelayedMessage(
+        //   uint256 indexed source, uint256 indexed nonce, bytes32 indexed messageHash,
+        //   bytes32 returnDataHash) FIRST using all three indexed correlation topics!
+        // When zero matching messages exist, return `Pending` immediately (1 RPC total, 0 token
+        // bridge scans); otherwise bound `RelayERC20` strictly to the matched block span and
+        // correlate in O(1).
+        let expected_source = req.src_chain.chain_id().0;
+        let mut mscan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
+        mscan.addresses.push(messenger);
+        mscan.topics[0] = Some(vec![superchain_relayed_message_topic()]);
+        mscan.topics[1] = Some(vec![B256::from(U256::from(expected_source))]);
+        mscan.topics[2] = Some(vec![B256::from(expected_nonce)]);
+        mscan.topics[3] = Some(vec![expected_msg_hash]);
+
+        let mlogs = self.erpc.get_logs_adaptive(&mscan).await?;
+        let mut relayed_txs: HashSet<(u64, B256, B256)> = HashSet::new();
+        let mut block_bounds: Option<(u64, u64)> = None;
+        for ml in &mlogs {
+            if ml.removed
+                || ml.address() != messenger
+                || ml.topics().first() != Some(&superchain_relayed_message_topic())
+            {
+                continue;
+            }
+            let Some((m_hash, m_blk, m_tx, _)) = extract_log_meta(ml) else {
+                continue;
+            };
+            if m_hash.is_zero() || m_blk < window.from_block || m_blk > window.to_block {
+                continue;
+            }
+            if decode_superchain_relayed_message(ml.topics(), ml.data().data.as_ref()).is_ok_and(
+                |ev| {
+                    ev.source_chain_id == expected_source
+                        && ev.nonce == expected_nonce
+                        && ev.message_hash == expected_msg_hash
+                },
+            ) {
+                let _ = relayed_txs.insert((m_blk, m_hash, m_tx));
+                block_bounds = Some(match block_bounds {
+                    Some((lo, hi)) => (lo.min(m_blk), hi.max(m_blk)),
+                    None => (m_blk, m_blk),
+                });
+            }
+        }
+        let Some((min_blk, max_blk)) = block_bounds else {
+            return Ok(FillScanResult::Pending);
+        };
+
+        let mut scan = LogScanRequest::new(req.dst_chain, min_blk, max_blk);
         scan.addresses.push(token_bridge);
         scan.topics[0] = Some(vec![superchain_relay_erc20_topic()]);
         scan.topics[1] = Some(vec![expected_tok.into_word()]);
         scan.topics[3] = Some(vec![req.recipient.into_word()]);
 
-        let expected_source = req.src_chain.chain_id().0;
         let logs = self.erpc.get_logs_adaptive(&scan).await?;
         for log in &logs {
             if log.removed || log.address() != token_bridge {
@@ -1898,34 +1994,12 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
+            if !relayed_txs.contains(&(block_number, block_hash, tx_hash)) {
+                continue;
+            }
             let (token, to, amount, source) =
                 decode_superchain_relay_erc20(log.topics(), log.data().data.as_ref())?;
             if token != expected_tok || to != req.recipient || source != expected_source {
-                continue;
-            }
-            // M6: Verify canonical L2ToL2CrossDomainMessenger.RelayedMessage(
-            //   uint256 indexed source, uint256 indexed nonce, bytes32 indexed messageHash,
-            //   bytes32 returnDataHash) verifying topics 1, 2, AND 3 in the same block & tx!
-            let mut mscan = LogScanRequest::new(req.dst_chain, block_number, block_number);
-            mscan.addresses.push(messenger);
-            mscan.topics[0] = Some(vec![superchain_relayed_message_topic()]);
-            mscan.topics[1] = Some(vec![B256::from(U256::from(expected_source))]);
-            mscan.topics[2] = Some(vec![B256::from(expected_nonce)]);
-            mscan.topics[3] = Some(vec![expected_msg_hash]);
-            let mlogs = self.erpc.get_logs_adaptive(&mscan).await?;
-            let msg_matched = mlogs.iter().any(|ml| {
-                !ml.removed
-                    && ml.address() == messenger
-                    && ml.transaction_hash == Some(tx_hash)
-                    && ml.topics().first() == Some(&superchain_relayed_message_topic())
-                    && decode_superchain_relayed_message(ml.topics(), ml.data().data.as_ref())
-                        .is_ok_and(|ev| {
-                            ev.source_chain_id == expected_source
-                                && ev.nonce == expected_nonce
-                                && ev.message_hash == expected_msg_hash
-                        })
-            });
-            if !msg_matched {
                 continue;
             }
             let receipt_key = SourceBridgeCorrelationId::SuperchainMessageHash(expected_msg_hash)
@@ -1958,14 +2032,14 @@ impl<'a> ArrivalVerifier<'a> {
                 ),
             });
         }
-        let relayed_txs = self
+        let (relayed_txs, Some((min_blk, max_blk))) = self
             .scan_relayed_message_txs(req.dst_chain, window, messenger, expected_msg_hash)
-            .await?;
-        if relayed_txs.is_empty() {
+            .await?
+        else {
             return Ok(FillScanResult::Pending);
-        }
+        };
 
-        let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
+        let mut scan = LogScanRequest::new(req.dst_chain, min_blk, max_blk);
         scan.addresses.push(dst_bridge);
         scan.topics[0] = Some(op_bridge_finalized_topics().to_vec());
 
@@ -1977,7 +2051,7 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
-            if !relayed_txs.contains(&(block_number, tx_hash)) {
+            if !relayed_txs.contains(&(block_number, block_hash, tx_hash)) {
                 continue;
             }
             let ev = decode_op_bridge_finalized(log.topics(), log.data().data.as_ref())?;
@@ -2013,14 +2087,15 @@ impl<'a> ArrivalVerifier<'a> {
         window: &ArrivalScanWindow,
         messenger: Address,
         expected_msg_hash: B256,
-    ) -> Result<Vec<(u64, B256)>, BridgeError> {
+    ) -> Result<(HashSet<(u64, B256, B256)>, Option<(u64, u64)>), BridgeError> {
         let mut msg_scan = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
         msg_scan.addresses.push(messenger);
         msg_scan.topics[0] = Some(vec![op_relayed_message_topic()]);
         msg_scan.topics[1] = Some(vec![expected_msg_hash]);
 
         let logs = self.erpc.get_logs_adaptive(&msg_scan).await?;
-        let mut matched = Vec::new();
+        let mut matched: HashSet<(u64, B256, B256)> = HashSet::new();
+        let mut block_bounds: Option<(u64, u64)> = None;
         for log in &logs {
             if log.removed
                 || log.address() != messenger
@@ -2028,19 +2103,26 @@ impl<'a> ArrivalVerifier<'a> {
             {
                 continue;
             }
-            let Some((_, blk_num, tx_hash, _)) = extract_log_meta(log) else {
+            let Some((blk_hash, blk_num, tx_hash, _)) = extract_log_meta(log) else {
                 continue;
             };
+            if blk_hash.is_zero() || blk_num < window.from_block || blk_num > window.to_block {
+                continue;
+            }
             if decode_op_relayed_message(
                 BridgeProtocol::NativeOpStack,
                 log.topics(),
                 log.data().data.as_ref(),
             )? == expected_msg_hash
             {
-                matched.push((blk_num, tx_hash));
+                let _ = matched.insert((blk_num, blk_hash, tx_hash));
+                block_bounds = Some(match block_bounds {
+                    Some((lo, hi)) => (lo.min(blk_num), hi.max(blk_num)),
+                    None => (blk_num, blk_num),
+                });
             }
         }
-        Ok(matched)
+        Ok((matched, block_bounds))
     }
 
     #[expect(
@@ -2707,8 +2789,8 @@ fn match_relay_erc20_solver_log(
     None
 }
 
-fn collect_sorted_solver_indices_by_tx(
-    router_logs: &[Log],
+fn collect_sorted_solver_indices_by_tx<'a>(
+    router_logs: impl IntoIterator<Item = &'a Log>,
     router: Address,
 ) -> BTreeMap<(B256, B256, u64), Vec<u64>> {
     let mut map: BTreeMap<(B256, B256, u64), Vec<u64>> = BTreeMap::new();
@@ -3341,4 +3423,1259 @@ fn extract_log_meta(log: &Log) -> Option<(B256, u64, B256, u64)> {
         log.transaction_hash?,
         log.log_index?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, address};
+    use alloy_sol_types::{SolCall, SolEvent};
+    use hpm_domain::{AssetId, Chain};
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Barrier, Mutex as AsyncMutex};
+    use url::Url;
+
+    use super::{
+        ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
+        ArrivalVerifier, ConfirmationPolicy, RefundCheckOutcome, RefundVerificationRequest,
+    };
+    use crate::adapters::{BridgeProtocol, hyperlane_domain};
+    use crate::error::BridgeError;
+
+    mod ev_sol {
+        alloy_sol_types::sol! {
+            event Transfer(address indexed from, address indexed to, uint256 value);
+            function transfer(address to, uint256 amount) external returns (bool);
+            event SolverCallExecuted(address to, bytes data, uint256 amount);
+            event RelayERC20(
+                address indexed token,
+                address indexed from,
+                address indexed to,
+                uint256 amount,
+                uint256 source
+            );
+            event ProcessId(bytes32 indexed messageId);
+            event ReceivedTransferRemote(
+                uint32 indexed origin,
+                bytes32 indexed recipient,
+                uint256 amount
+            );
+            event RelayedMessage(bytes32 indexed msgHash);
+            event ERC20BridgeFinalized(
+                address indexed localToken,
+                address indexed remoteToken,
+                address indexed from,
+                address to,
+                uint256 amount,
+                bytes extraData
+            );
+            event Settled(
+                bytes32 indexed _intentId,
+                address _account,
+                address _asset,
+                uint256 _amount
+            );
+        }
+    }
+
+    mod l2_l2_ev_sol {
+        alloy_sol_types::sol! {
+            event RelayedMessage(
+                uint256 indexed source,
+                uint256 indexed nonce,
+                bytes32 indexed messageHash,
+                bytes32 returnDataHash
+            );
+        }
+    }
+
+    struct StoredLog {
+        block_number: u64,
+        address: Address,
+        topics: Vec<B256>,
+        json: Value,
+    }
+
+    struct MockRpcState {
+        finalized_block: u64,
+        balance_return: U256,
+        logs: Vec<StoredLog>,
+        get_logs_calls: Vec<(String, u64, u64)>,
+        fail_get_logs: bool,
+        fail_anchor_header: bool,
+        barrier_on_refund: Option<Arc<Barrier>>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl MockRpcState {
+        fn new(finalized_block: u64, balance_return: U256) -> Self {
+            Self {
+                finalized_block,
+                balance_return,
+                logs: Vec::new(),
+                get_logs_calls: Vec::new(),
+                fail_get_logs: false,
+                fail_anchor_header: false,
+                barrier_on_refund: None,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                max_in_flight: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    fn det_hash(salt: u8, n: u64) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = salt;
+        bytes[24..32].copy_from_slice(&n.to_be_bytes());
+        B256::from(bytes)
+    }
+
+    fn parse_hex_u64(v: Option<&Value>) -> Option<u64> {
+        let s = v?.as_str()?;
+        let hex_part = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+        u64::from_str_radix(hex_part, 16).ok()
+    }
+
+    fn make_block_json(num: u64, salt: u8) -> Value {
+        let hash = det_hash(salt, num);
+        let parent = det_hash(salt, num.saturating_sub(1));
+        json!({
+            "number": format!("{num:#x}"),
+            "hash": format!("{hash:#x}"),
+            "parentHash": format!("{parent:#x}"),
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": format!("{:#x}", det_hash(0xaa, num)),
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x4200000000000000000000000000000000000011",
+            "mixHash": format!("{:#x}", det_hash(0xbb, num)),
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": format!("{:#x}", 1_750_000_000u64.saturating_add(num.saturating_mul(2))),
+            "baseFeePerGas": "0x3b9aca00",
+            "excessBlobGas": "0x0",
+            "transactions": [],
+            "uncles": []
+        })
+    }
+
+    const TEST_USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    const TEST_RELAY_ROUTER: Address = address!("0xf70da97812CB96acDF810712Aa562db8dfA3dbEF");
+    const TEST_RECIPIENT: Address = address!("0x1111111111111111111111111111111111111111");
+    const TEST_SENDER: Address = address!("0x2222222222222222222222222222222222222222");
+
+    #[derive(Clone, Copy)]
+    struct LogLoc {
+        blk_salt: u8,
+        blk_num: u64,
+        tx_hash: B256,
+        log_idx: u64,
+    }
+
+    fn ensure_eq<T: PartialEq + core::fmt::Debug>(
+        actual: &T,
+        expected: &T,
+        msg: &str,
+    ) -> Result<(), String> {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!("{msg}: actual={actual:?}, expected={expected:?}"))
+        }
+    }
+
+    fn push_raw_log(
+        state: &mut MockRpcState,
+        addr: Address,
+        log_data: &alloy_primitives::LogData,
+        loc: LogLoc,
+    ) {
+        let blk_hash = det_hash(loc.blk_salt, loc.blk_num);
+        let topics = log_data.topics();
+        let topics_json: Vec<String> = topics.iter().map(|t| format!("{t:#x}")).collect();
+        let entry = json!({
+            "address": format!("{addr:#x}"),
+            "topics": topics_json,
+            "data": format!("0x{}", hex::encode(log_data.data.as_ref())),
+            "blockHash": format!("{blk_hash:#x}"),
+            "blockNumber": format!("{:#x}", loc.blk_num),
+            "transactionHash": format!("{:#x}", loc.tx_hash),
+            "transactionIndex": "0x0",
+            "logIndex": format!("{:#x}", loc.log_idx),
+            "removed": false
+        });
+        state.logs.push(StoredLog {
+            block_number: loc.blk_num,
+            address: addr,
+            topics: topics.to_vec(),
+            json: entry,
+        });
+    }
+
+    fn log_matches_filter(log: &StoredLog, filter: &Value) -> bool {
+        let from_b = parse_hex_u64(filter.get("fromBlock")).unwrap_or(0);
+        let to_b = parse_hex_u64(filter.get("toBlock")).unwrap_or(u64::MAX);
+        if log.block_number < from_b || log.block_number > to_b {
+            return false;
+        }
+        let log_addr = format!("{:#x}", log.address).to_ascii_lowercase();
+        match filter.get("address") {
+            Some(Value::String(s)) if !s.eq_ignore_ascii_case(&log_addr) => return false,
+            Some(Value::Array(arr))
+                if !arr.is_empty()
+                    && !arr.iter().any(|v| {
+                        v.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&log_addr))
+                    }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        if let Some(tf) = filter.get("topics").and_then(Value::as_array) {
+            for (idx, slot) in tf.iter().enumerate() {
+                if slot.is_null() {
+                    continue;
+                }
+                let Some(actual) = log.topics.get(idx) else {
+                    return false;
+                };
+                let actual_s = format!("{actual:#x}");
+                let matched = match slot {
+                    Value::String(s) => s.eq_ignore_ascii_case(&actual_s),
+                    Value::Array(arr) => arr.iter().any(|v| {
+                        v.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&actual_s))
+                    }),
+                    _ => true,
+                };
+                if !matched {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn read_http_body(sock: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut total = 0usize;
+        let header_end = loop {
+            if total == buf.len() {
+                buf.resize(buf.len().saturating_mul(2), 0);
+            }
+            let slice = buf.get_mut(total..)?;
+            let n = sock.read(slice).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            total = total.saturating_add(n);
+            if let Some(pos) = buf.get(..total)?.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos.saturating_add(4);
+            }
+        };
+        let hdr_str = String::from_utf8_lossy(buf.get(..header_end)?);
+        let content_len: usize = hdr_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let need = header_end.saturating_add(content_len);
+        while total < need {
+            if total == buf.len() {
+                buf.resize(need.max(buf.len().saturating_mul(2)), 0);
+            }
+            let slice = buf.get_mut(total..)?;
+            let n = sock.read(slice).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            total = total.saturating_add(n);
+        }
+        Some(buf.get(header_end..need)?.to_vec())
+    }
+
+    async fn handle_mock_rpc_request(
+        state: &Arc<AsyncMutex<MockRpcState>>,
+        req: &Value,
+        blk_salt: u8,
+    ) -> Value {
+        let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").and_then(Value::as_array);
+
+        let (barrier, in_flight, max_in_flight) = {
+            let g = state.lock().await;
+            (
+                g.barrier_on_refund.as_ref().map(Arc::clone),
+                Arc::clone(&g.in_flight),
+                Arc::clone(&g.max_in_flight),
+            )
+        };
+        let is_refund_pair = method == "eth_getLogs"
+            || (method == "eth_getBlockByNumber"
+                && params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .is_some_and(|tag| tag == "finalized" || tag == "safe"));
+        if is_refund_pair && let Some(b) = barrier {
+            let active = in_flight.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+            let _ = max_in_flight.fetch_max(active, Ordering::SeqCst);
+            let _ = b.wait().await;
+            let _ = in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        let mut g = state.lock().await;
+        match method {
+            "eth_getBlockByNumber" => {
+                let tag = params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("finalized");
+                if (tag == "finalized" || tag == "safe") && g.fail_anchor_header {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32000, "message": "injected anchor header error"}
+                    });
+                }
+                let num = match tag {
+                    "finalized" | "safe" | "latest" => g.finalized_block,
+                    other => u64::from_str_radix(other.trim_start_matches("0x"), 16)
+                        .unwrap_or(g.finalized_block),
+                };
+                json!({"jsonrpc": "2.0", "id": id, "result": make_block_json(num, blk_salt)})
+            }
+            "eth_getBlockByHash" => {
+                let hash_hex = params
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim_start_matches("0x");
+                let num = hash_hex
+                    .get(hash_hex.len().saturating_sub(16)..)
+                    .and_then(|tail| u64::from_str_radix(tail, 16).ok())
+                    .unwrap_or(g.finalized_block);
+                json!({"jsonrpc": "2.0", "id": id, "result": make_block_json(num, blk_salt)})
+            }
+            "eth_call" => {
+                let data = params
+                    .and_then(|p| p.first())
+                    .and_then(|tx| tx.get("input").or_else(|| tx.get("data")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let hex_word = if data.starts_with("0x70a08231") {
+                    format!("0x{:064x}", g.balance_return)
+                } else {
+                    format!("0x{:064x}", 1u64)
+                };
+                json!({"jsonrpc": "2.0", "id": id, "result": hex_word})
+            }
+            "eth_getLogs" => handle_mock_get_logs(&mut g, &id, params),
+            _ => json!({"jsonrpc": "2.0", "id": id, "result": Value::Null}),
+        }
+    }
+
+    fn handle_mock_get_logs(
+        g: &mut MockRpcState,
+        id: &Value,
+        params: Option<&Vec<Value>>,
+    ) -> Value {
+        if g.fail_get_logs {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32000, "message": "injected eth_getLogs error"}
+            });
+        }
+        let filter = params
+            .and_then(|p| p.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let from_b = parse_hex_u64(filter.get("fromBlock")).unwrap_or(0);
+        let to_b = parse_hex_u64(filter.get("toBlock")).unwrap_or(u64::MAX);
+        let addr_str = match filter.get("address") {
+            Some(Value::String(s)) => s.to_ascii_lowercase(),
+            Some(Value::Array(arr)) => arr
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        g.get_logs_calls.push((addr_str, from_b, to_b));
+        let matched: Vec<Value> = g
+            .logs
+            .iter()
+            .filter(|l| log_matches_filter(l, &filter))
+            .map(|l| l.json.clone())
+            .collect();
+        json!({"jsonrpc": "2.0", "id": id, "result": Value::Array(matched)})
+    }
+
+    async fn spawn_mock_rpc(
+        state: Arc<AsyncMutex<MockRpcState>>,
+        blk_salt: u8,
+    ) -> Result<(Url, tokio::task::JoinHandle<()>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?;
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    while let Some(body) = read_http_body(&mut sock).await {
+                        let req = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                        let resp_val = handle_mock_rpc_request(&state, &req, blk_salt).await;
+                        let resp_body = serde_json::to_vec(&resp_val).unwrap_or_default();
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            resp_body.len()
+                        );
+                        if sock.write_all(resp_hdr.as_bytes()).await.is_err()
+                            || sock.write_all(&resp_body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}")).map_err(|e| format!("url parse: {e}"))?;
+        Ok((url, handle))
+    }
+
+    fn build_test_erpc(chain: Chain, url: Url) -> Result<ErpcClient, String> {
+        let mut endpoints = BTreeMap::new();
+        let _ = endpoints.insert(chain, url);
+        let cfg = ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .map_err(|e| format!("erpc config: {e}"))?;
+        ErpcClient::new(cfg).map_err(|e| format!("erpc client: {e}"))
+    }
+
+    fn make_relay_solver_log(
+        usdc: Address,
+        recipient: Address,
+        amount: U256,
+        request_id: B256,
+    ) -> alloy_primitives::LogData {
+        let mut payload = ev_sol::transferCall {
+            to: recipient,
+            amount,
+        }
+        .abi_encode();
+        payload.extend_from_slice(request_id.as_slice());
+        ev_sol::SolverCallExecuted {
+            to: usdc,
+            data: AlloyBytes::from(payload),
+            amount: U256::ZERO,
+        }
+        .encode_log_data()
+    }
+
+    fn seed_relay_transfer_and_solver(
+        state: &mut MockRpcState,
+        usdc: Address,
+        dst_router: Address,
+        recipient: Address,
+        delivered: U256,
+        req_id: B256,
+        loc: LogLoc,
+    ) {
+        let xfer = ev_sol::Transfer {
+            from: dst_router,
+            to: recipient,
+            value: delivered,
+        }
+        .encode_log_data();
+        push_raw_log(state, usdc, &xfer, loc);
+        let solver = make_relay_solver_log(usdc, recipient, delivered, req_id);
+        push_raw_log(
+            state,
+            dst_router,
+            &solver,
+            LogLoc {
+                log_idx: loc.log_idx.saturating_add(1),
+                ..loc
+            },
+        );
+    }
+
+    fn make_relay_req(delivered: U256, request_id: B256) -> ArrivalVerificationRequest {
+        ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::Relay {
+                dst_router: TEST_RELAY_ROUTER,
+                request_id,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_erc20_coalesced_span_filters_intervening_non_candidate_blocks()
+    -> Result<(), String> {
+        let delivered = U256::from(2_500_000u64);
+        let target_req_id = det_hash(0x41, 999);
+        let base_blk = 25_000_000u64;
+        let salt = 0x11u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(20_000),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            let cand_offsets = [2u64, 6, 10, 14, 18];
+            for (idx, off) in cand_offsets.iter().copied().enumerate() {
+                let blk = base_blk.saturating_add(off);
+                let tx = det_hash(0x21, off);
+                let loc = LogLoc {
+                    blk_salt: salt,
+                    blk_num: blk,
+                    tx_hash: tx,
+                    log_idx: 1,
+                };
+                let earlier = make_relay_solver_log(
+                    TEST_USDC,
+                    TEST_RECIPIENT,
+                    delivered,
+                    det_hash(0x22, off),
+                );
+                push_raw_log(&mut g, TEST_RELAY_ROUTER, &earlier, loc);
+                let req_here = if idx.saturating_add(1) == cand_offsets.len() {
+                    target_req_id
+                } else {
+                    det_hash(0x23, off)
+                };
+                seed_relay_transfer_and_solver(
+                    &mut g,
+                    TEST_USDC,
+                    TEST_RELAY_ROUTER,
+                    TEST_RECIPIENT,
+                    delivered,
+                    req_here,
+                    LogLoc { log_idx: 2, ..loc },
+                );
+            }
+            // Intervening NON-candidate block carrying spoofed SolverCallExecuted for target_req_id.
+            let decoy = make_relay_solver_log(TEST_USDC, TEST_RECIPIENT, delivered, target_req_id);
+            push_raw_log(
+                &mut g,
+                TEST_RELAY_ROUTER,
+                &decoy,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(4),
+                    tx_hash: det_hash(0x29, 4),
+                    log_idx: 3,
+                },
+            );
+        }
+
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = make_relay_req(delivered, target_req_id);
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(20),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let outcome = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("verify_arrival coalesced failed: {e}"))?;
+        let ArrivalCheckOutcome::Finalized(arrival) = outcome else {
+            return Err(format!("expected Finalized, got {outcome:?}"));
+        };
+        ensure_eq(
+            &arrival.dst_block_number(),
+            &base_blk.saturating_add(18),
+            "coalesced Relay scan must ignore intervening non-candidate decoy block",
+        )?;
+        ensure_eq(&arrival.delivered_amount(), &delivered, "delivered amount")?;
+        {
+            let g = state.lock().await;
+            ensure_eq(
+                &g.get_logs_calls.len(),
+                &2,
+                "5 candidate blocks must coalesce into 1 token + 1 router eth_getLogs",
+            )?;
+            let router_call = g
+                .get_logs_calls
+                .get(1)
+                .ok_or_else(|| "missing router call".to_owned())?;
+            ensure_eq(
+                &(router_call.1, router_call.2),
+                &(base_blk.saturating_add(2), base_blk.saturating_add(18)),
+                "coalesced router span bounds",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_erc20_preserves_small_single_block_scans() -> Result<(), String> {
+        let delivered = U256::from(2_500_000u64);
+        let target_req_id = det_hash(0x42, 777);
+        let base_blk = 26_000_000u64;
+        let salt = 0x12u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(20_000),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            for (off, req_here) in [(3u64, det_hash(0x31, 3)), (7u64, target_req_id)] {
+                seed_relay_transfer_and_solver(
+                    &mut g,
+                    TEST_USDC,
+                    TEST_RELAY_ROUTER,
+                    TEST_RECIPIENT,
+                    delivered,
+                    req_here,
+                    LogLoc {
+                        blk_salt: salt,
+                        blk_num: base_blk.saturating_add(off),
+                        tx_hash: det_hash(0x32, off),
+                        log_idx: 1,
+                    },
+                );
+            }
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = make_relay_req(delivered, target_req_id);
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(20),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("small relay failed: {e}"))?
+        else {
+            return Err("expected Finalized for 2-candidate scan".to_owned());
+        };
+        ensure_eq(
+            &arr.dst_block_number(),
+            &base_blk.saturating_add(7),
+            "2-cand hit",
+        )?;
+        let router_addr = format!("{TEST_RELAY_ROUTER:#x}").to_ascii_lowercase();
+        {
+            let g = state.lock().await;
+            let calls: Vec<(u64, u64)> = g
+                .get_logs_calls
+                .iter()
+                .filter(|(a, _, _)| *a == router_addr)
+                .map(|(_, lo, hi)| (*lo, *hi))
+                .collect();
+            ensure_eq(
+                &calls,
+                &vec![
+                    (base_blk.saturating_add(3), base_blk.saturating_add(3)),
+                    (base_blk.saturating_add(7), base_blk.saturating_add(7)),
+                ],
+                "<=2 candidate blocks must preserve exact single-block router scans",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_erc20_splits_coalesced_spans_beyond_10_000_blocks() -> Result<(), String> {
+        let delivered = U256::from(2_500_000u64);
+        let target_req_id = det_hash(0x43, 888);
+        let base_blk = 27_000_000u64;
+        let salt = 0x13u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(20_000),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            for (off, req_here) in [
+                (1u64, det_hash(0x33, 1)),
+                (2u64, det_hash(0x33, 2)),
+                (12_005u64, target_req_id),
+            ] {
+                seed_relay_transfer_and_solver(
+                    &mut g,
+                    TEST_USDC,
+                    TEST_RELAY_ROUTER,
+                    TEST_RECIPIENT,
+                    delivered,
+                    req_here,
+                    LogLoc {
+                        blk_salt: salt,
+                        blk_num: base_blk.saturating_add(off),
+                        tx_hash: det_hash(0x34, off),
+                        log_idx: 1,
+                    },
+                );
+            }
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = make_relay_req(delivered, target_req_id);
+        let wide_window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(13_000),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &wide_window)
+            .await
+            .map_err(|e| format!("wide relay failed: {e}"))?
+        else {
+            return Err("expected Finalized for wide split scan".to_owned());
+        };
+        ensure_eq(
+            &arr.dst_block_number(),
+            &base_blk.saturating_add(12_005),
+            "wide gap hit",
+        )?;
+        let router_addr = format!("{TEST_RELAY_ROUTER:#x}").to_ascii_lowercase();
+        {
+            let g = state.lock().await;
+            let calls: Vec<(u64, u64)> = g
+                .get_logs_calls
+                .iter()
+                .filter(|(a, _, _)| *a == router_addr)
+                .map(|(_, lo, hi)| (*lo, *hi))
+                .collect();
+            ensure_eq(
+                &calls,
+                &vec![
+                    (base_blk.saturating_add(1), base_blk.saturating_add(2)),
+                    (
+                        base_blk.saturating_add(12_005),
+                        base_blk.saturating_add(12_005),
+                    ),
+                ],
+                "spans must split when width exceeds 10_000 blocks",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    fn seed_superchain_background_fills(
+        state: &mut MockRpcState,
+        token_bridge: Address,
+        base_blk: u64,
+        delivered: U256,
+        salt: u8,
+        count: u64,
+    ) {
+        for i in 0u64..count {
+            let raw = ev_sol::RelayERC20 {
+                token: TEST_USDC,
+                from: TEST_SENDER,
+                to: TEST_RECIPIENT,
+                amount: delivered,
+                source: U256::from(Chain::Optimism.chain_id().0),
+            }
+            .encode_log_data();
+            push_raw_log(
+                state,
+                token_bridge,
+                &raw,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(i),
+                    tx_hash: det_hash(0x52, i),
+                    log_idx: 1,
+                },
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn superchain_inverted_scan_returns_pending_in_one_rpc() -> Result<(), String> {
+        let token_bridge = address!("0x4200000000000000000000000000000000000028");
+        let messenger = address!("0x4200000000000000000000000000000000000023");
+        let delivered = U256::from(5_000_000u64);
+        let base_blk = 30_000_000u64;
+        let salt = 0x51u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(50),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            seed_superchain_background_fills(&mut g, token_bridge, base_blk, delivered, salt, 20);
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::Optimism,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::SuperchainErc20 {
+                token_bridge,
+                messenger,
+                expected_nonce: U256::from(77u64),
+                expected_msg_hash: det_hash(0x55, 77),
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(25),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let pending = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("superchain pending failed: {e}"))?;
+        ensure_eq(&pending, &ArrivalCheckOutcome::Pending, "absent message")?;
+        {
+            let g = state.lock().await;
+            ensure_eq(
+                &g.get_logs_calls.len(),
+                &1,
+                "zero-match Superchain scan must issue strictly 1 messenger eth_getLogs",
+            )?;
+            let only = g
+                .get_logs_calls
+                .first()
+                .ok_or_else(|| "missing messenger call".to_owned())?;
+            ensure_eq(
+                &only.0,
+                &format!("{messenger:#x}").to_ascii_lowercase(),
+                "first Superchain call must target messenger",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn superchain_inverted_scan_matches_among_background_fills_in_two_rpcs()
+    -> Result<(), String> {
+        let token_bridge = address!("0x4200000000000000000000000000000000000028");
+        let messenger = address!("0x4200000000000000000000000000000000000023");
+        let delivered = U256::from(5_000_000u64);
+        let expected_nonce = U256::from(77u64);
+        let expected_msg_hash = det_hash(0x55, 77);
+        let base_blk = 30_000_000u64;
+        let salt = 0x51u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(50),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            seed_superchain_background_fills(&mut g, token_bridge, base_blk, delivered, salt, 20);
+            let rm = l2_l2_ev_sol::RelayedMessage {
+                source: U256::from(Chain::Optimism.chain_id().0),
+                nonce: expected_nonce,
+                messageHash: expected_msg_hash,
+                returnDataHash: B256::ZERO,
+            }
+            .encode_log_data();
+            push_raw_log(
+                &mut g,
+                messenger,
+                &rm,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(19),
+                    tx_hash: det_hash(0x52, 19),
+                    log_idx: 2,
+                },
+            );
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::Optimism,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::SuperchainErc20 {
+                token_bridge,
+                messenger,
+                expected_nonce,
+                expected_msg_hash,
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(25),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("superchain finalized failed: {e}"))?
+        else {
+            return Err("expected Finalized for matched Superchain fill".to_owned());
+        };
+        ensure_eq(
+            &arr.dst_block_number(),
+            &base_blk.saturating_add(19),
+            "hit blk",
+        )?;
+        ensure_eq(&arr.dst_tx_hash(), &det_hash(0x52, 19), "hit tx")?;
+        {
+            let g = state.lock().await;
+            ensure_eq(
+                &g.get_logs_calls.len(),
+                &2,
+                "matched Superchain scan must issue strictly 2 eth_getLogs calls",
+            )?;
+            let bridge_call = g
+                .get_logs_calls
+                .get(1)
+                .ok_or_else(|| "missing token_bridge call".to_owned())?;
+            ensure_eq(
+                &(bridge_call.1, bridge_call.2),
+                &(base_blk.saturating_add(19), base_blk.saturating_add(19)),
+                "token_bridge scan must narrow to matched RelayedMessage span",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hyperlane_narrows_secondary_warp_route_scan_bounds() -> Result<(), String> {
+        let dst_warp_route = address!("0x3333333333333333333333333333333333333333");
+        let dst_mailbox = address!("0x4444444444444444444444444444444444444444");
+        let delivered = U256::from(1_250_000u64);
+        let base_blk = 40_000_000u64;
+        let hit_blk = base_blk.saturating_add(312);
+        let hit_tx = det_hash(0x63, 312);
+        let message_id = det_hash(0x62, 312);
+        let salt = 0x61u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(6_000),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            let hit_loc = LogLoc {
+                blk_salt: salt,
+                blk_num: hit_blk,
+                tx_hash: hit_tx,
+                log_idx: 1,
+            };
+            let proc_ev = ev_sol::ProcessId {
+                messageId: message_id,
+            }
+            .encode_log_data();
+            push_raw_log(&mut g, dst_mailbox, &proc_ev, hit_loc);
+            let recv_ev = ev_sol::ReceivedTransferRemote {
+                origin: hyperlane_domain(Chain::EthereumMainnet),
+                recipient: TEST_RECIPIENT.into_word(),
+                amount: delivered,
+            }
+            .encode_log_data();
+            push_raw_log(
+                &mut g,
+                dst_warp_route,
+                &recv_ev,
+                LogLoc {
+                    log_idx: 2,
+                    ..hit_loc
+                },
+            );
+            push_raw_log(
+                &mut g,
+                dst_warp_route,
+                &recv_ev,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(10),
+                    tx_hash: det_hash(0x63, 10),
+                    log_idx: 2,
+                },
+            );
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::Hyperlane {
+                dst_warp_route,
+                dst_mailbox,
+                message_id,
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(5_000),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("hyperlane failed: {e}"))?
+        else {
+            return Err("expected Finalized for Hyperlane".to_owned());
+        };
+        ensure_eq(&arr.dst_block_number(), &hit_blk, "Hyperlane hit block")?;
+        let warp_addr = format!("{dst_warp_route:#x}").to_ascii_lowercase();
+        {
+            let g = state.lock().await;
+            let warp_calls: Vec<(u64, u64)> = g
+                .get_logs_calls
+                .iter()
+                .filter(|(a, _, _)| *a == warp_addr)
+                .map(|(_, lo, hi)| (*lo, *hi))
+                .collect();
+            ensure_eq(
+                &warp_calls,
+                &vec![(hit_blk, hit_blk)],
+                "Hyperlane warp route scan must issue 1 narrowed call on matched ProcessId span",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_op_stack_narrows_secondary_bridge_scan_bounds() -> Result<(), String> {
+        let dst_bridge = address!("0x4200000000000000000000000000000000000010");
+        let messenger = address!("0x4200000000000000000000000000000000000007");
+        let delivered = U256::from(1_250_000u64);
+        let base_blk = 41_000_000u64;
+        let hit_blk = base_blk.saturating_add(415);
+        let hit_tx = det_hash(0x65, 415);
+        let msg_hash = det_hash(0x64, 415);
+        let salt = 0x62u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(6_000),
+            delivered,
+        )));
+        {
+            let mut g = state.lock().await;
+            let hit_loc = LogLoc {
+                blk_salt: salt,
+                blk_num: hit_blk,
+                tx_hash: hit_tx,
+                log_idx: 1,
+            };
+            let rm_ev = ev_sol::RelayedMessage { msgHash: msg_hash }.encode_log_data();
+            push_raw_log(&mut g, messenger, &rm_ev, hit_loc);
+            let fin_ev = ev_sol::ERC20BridgeFinalized {
+                localToken: TEST_USDC,
+                remoteToken: address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                from: TEST_RECIPIENT,
+                to: TEST_RECIPIENT,
+                amount: delivered,
+                extraData: AlloyBytes::new(),
+            }
+            .encode_log_data();
+            push_raw_log(
+                &mut g,
+                dst_bridge,
+                &fin_ev,
+                LogLoc {
+                    log_idx: 2,
+                    ..hit_loc
+                },
+            );
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::NativeOpStack {
+                dst_bridge,
+                messenger,
+                expected_msg_hash: msg_hash,
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(5_000),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("op stack failed: {e}"))?
+        else {
+            return Err("expected Finalized for Native OP Stack".to_owned());
+        };
+        ensure_eq(&arr.dst_block_number(), &hit_blk, "OP Stack hit block")?;
+        let bridge_addr = format!("{dst_bridge:#x}").to_ascii_lowercase();
+        {
+            let g = state.lock().await;
+            let bridge_calls: Vec<(u64, u64)> = g
+                .get_logs_calls
+                .iter()
+                .filter(|(a, _, _)| *a == bridge_addr)
+                .map(|(_, lo, hi)| (*lo, *hi))
+                .collect();
+            ensure_eq(
+                &bridge_calls,
+                &vec![(hit_blk, hit_blk)],
+                "Native OP Stack bridge scan must issue 1 narrowed call on matched RelayedMessage span",
+            )?;
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_source_refund_overlaps_anchor_and_log_scan_and_propagates_errors()
+    -> Result<(), String> {
+        let spoke = address!("0x5555555555555555555555555555555555555555");
+        let intent_id = det_hash(0x71, 42);
+        let refund_amount = U256::from(3_000_000u64);
+        let base_blk = 50_000_000u64;
+        let hit_blk = base_blk.saturating_add(5);
+        let salt = 0x72u8;
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(100),
+            refund_amount,
+        )));
+        {
+            let mut g = state.lock().await;
+            g.barrier_on_refund = Some(Arc::new(Barrier::new(2)));
+            let settled = ev_sol::Settled {
+                _intentId: intent_id,
+                _account: TEST_RECIPIENT,
+                _asset: TEST_USDC,
+                _amount: refund_amount,
+            }
+            .encode_log_data();
+            push_raw_log(
+                &mut g,
+                spoke,
+                &settled,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: hit_blk,
+                    tx_hash: det_hash(0x73, 5),
+                    log_idx: 1,
+                },
+            );
+        }
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = RefundVerificationRequest {
+            protocol: BridgeProtocol::Everclear,
+            src_chain: Chain::Base,
+            src_contract: spoke,
+            src_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            refund_recipient: TEST_RECIPIENT,
+            intent_id: Some(intent_id),
+            min_refund_amount: refund_amount,
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(20),
+            policy: ConfirmationPolicy::Finalized,
+        };
+
+        let out = verifier
+            .verify_source_refund(&req, &window)
+            .await
+            .map_err(|e| format!("verify_source_refund failed: {e}"))?;
+        ensure_eq(
+            &out,
+            &RefundCheckOutcome::Refunded {
+                src_tx_hash: det_hash(0x73, 5),
+                src_block_hash: det_hash(salt, hit_blk),
+                src_block_number: hit_blk,
+                refunded_amount: refund_amount,
+            },
+            "concurrent verify_source_refund outcome",
+        )?;
+        {
+            let g = state.lock().await;
+            if g.max_in_flight.load(Ordering::SeqCst) < 2 {
+                return Err("anchor fetch and eth_getLogs must overlap concurrently".to_owned());
+            }
+        }
+
+        {
+            let mut g = state.lock().await;
+            g.barrier_on_refund = None;
+            g.fail_get_logs = true;
+        }
+        if !matches!(
+            verifier.verify_source_refund(&req, &window).await,
+            Err(BridgeError::Rpc(_))
+        ) {
+            return Err("eth_getLogs failure must propagate as BridgeError::Rpc".to_owned());
+        }
+
+        {
+            let mut g = state.lock().await;
+            g.fail_get_logs = false;
+            g.fail_anchor_header = true;
+        }
+        if !matches!(
+            verifier.verify_source_refund(&req, &window).await,
+            Err(BridgeError::Rpc(_))
+        ) {
+            return Err("anchor header failure must propagate as BridgeError::Rpc".to_owned());
+        }
+
+        srv.abort();
+        Ok(())
+    }
 }
