@@ -2,7 +2,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
@@ -10,6 +10,7 @@ use hpm_domain::{
     ReceiptStandard, SourceSpan,
 };
 use hpm_execution_ir::model::{AccountDecl, Reserve};
+use smallvec::SmallVec;
 
 use crate::ast::{
     AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind,
@@ -420,7 +421,7 @@ pub(super) fn compile_locals(
     env: &mut EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) {
-    let mut raw_locals: BTreeMap<String, (ExprId, SourceSpan)> = BTreeMap::new();
+    let mut raw_locals: BTreeMap<&str, (ExprId, SourceSpan)> = BTreeMap::new();
     for block in arena
         .blocks(&arena.top_blocks)
         .filter(|b| b.kind == BlockKind::Locals)
@@ -444,7 +445,7 @@ pub(super) fn compile_locals(
                 );
                 continue;
             }
-            raw_locals.insert(String::from(key), (attr.value, attr.key_span));
+            raw_locals.insert(key, (attr.value, attr.key_span));
         }
     }
 
@@ -452,50 +453,81 @@ pub(super) fn compile_locals(
         return;
     }
 
-    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (name, &(expr_id, _)) in &raw_locals {
-        let mut refs = BTreeSet::new();
-        collect_local_refs(arena, expr_id, &mut refs);
-        deps.insert(String::from(name.as_str()), refs);
+    let local_count = raw_locals.len();
+    let mut names: Vec<&str> = Vec::with_capacity(local_count);
+    let mut entries: Vec<(ExprId, SourceSpan)> = Vec::with_capacity(local_count);
+    let mut name_to_id: HashMap<&str, usize> = HashMap::with_capacity(local_count);
+    for (name, entry) in raw_locals {
+        let id = names.len();
+        names.push(name);
+        entries.push(entry);
+        name_to_id.insert(name, id);
     }
 
-    let mut state: BTreeMap<String, u8> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::with_capacity(raw_locals.len());
-    let keys: Vec<String> = raw_locals
-        .keys()
-        .map(|k| String::from(k.as_str()))
-        .collect();
+    let mut deps: Vec<SmallVec<[usize; 4]>> = Vec::with_capacity(local_count);
+    let mut expr_stack: Vec<ExprId> = Vec::new();
+    for &(expr_id, _) in &entries {
+        let mut refs: SmallVec<[usize; 4]> = SmallVec::new();
+        collect_local_refs(arena, expr_id, &name_to_id, &mut expr_stack, &mut refs);
+        refs.sort_unstable();
+        refs.dedup();
+        deps.push(refs);
+    }
 
-    for root in keys {
-        if state.get(root.as_str()).copied().unwrap_or(0) != 0 {
+    let order = topo_sort_locals(&names, &entries, &deps, diagnostics);
+    for id in order {
+        let Some(&(expr_id, _)) = entries.get(id) else {
+            continue;
+        };
+        let Some(&name) = names.get(id) else {
+            continue;
+        };
+        if let Some(tv) = eval_expr_in_scope(arena, expr_id, EvalScope::from_env(env), diagnostics)
+        {
+            env.locals.insert(String::from(name), tv);
+        }
+    }
+}
+
+fn topo_sort_locals(
+    names: &[&str],
+    entries: &[(ExprId, SourceSpan)],
+    deps: &[SmallVec<[usize; 4]>],
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Vec<usize> {
+    let n = names.len();
+    let mut state: Vec<u8> = vec![0; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
+    for root in 0..n {
+        if state.get(root).copied().unwrap_or(0) != 0 {
             continue;
         }
-        let mut stack: Vec<(String, Vec<String>, usize)> = Vec::new();
-        let root_deps: Vec<String> = deps
-            .get(root.as_str())
-            .map_or_default(|s| s.iter().map(|d| String::from(d.as_str())).collect());
-        state.insert(String::from(root.as_str()), 1);
-        stack.push((root, root_deps, 0));
+        if let Some(slot) = state.get_mut(root) {
+            *slot = 1;
+        }
+        stack.push((root, 0));
 
-        while let Some((node, node_deps, idx)) = stack.last_mut() {
-            if let Some(dep_name) = node_deps.get(*idx) {
-                let dep_name = String::from(dep_name.as_str());
-                *idx = idx.saturating_add(1);
-                if !raw_locals.contains_key(dep_name.as_str()) {
-                    continue;
-                }
-                match state.get(dep_name.as_str()).copied().unwrap_or(0) {
+        while let Some((node, idx)) = stack.last_mut() {
+            let current_node = *node;
+            let current_idx = *idx;
+            if let Some(&dep_id) = deps
+                .get(current_node)
+                .and_then(|list| list.get(current_idx))
+            {
+                *idx = current_idx.saturating_add(1);
+                match state.get(dep_id).copied().unwrap_or(0) {
                     0 => {
-                        let next_deps: Vec<String> =
-                            deps.get(dep_name.as_str()).map_or_default(|s| {
-                                s.iter().map(|d| String::from(d.as_str())).collect()
-                            });
-                        state.insert(String::from(dep_name.as_str()), 1);
-                        stack.push((dep_name, next_deps, 0));
+                        if let Some(slot) = state.get_mut(dep_id) {
+                            *slot = 1;
+                        }
+                        stack.push((dep_id, 0));
                     }
                     1 => {
-                        let span = raw_locals
-                            .get(dep_name.as_str())
+                        let dep_name = names.get(dep_id).copied().unwrap_or("");
+                        let span = entries
+                            .get(dep_id)
                             .map_or(SourceSpan::new(hpm_domain::FileId(0), 0, 0), |&(_, sp)| sp);
                         diagnostics.push(
                             Diagnostic::new(
@@ -508,27 +540,26 @@ pub(super) fn compile_locals(
                     _ => {}
                 }
             } else {
-                let done_name = String::from(node.as_str());
                 stack.pop();
-                state.insert(String::from(done_name.as_str()), 2);
-                order.push(done_name);
+                if let Some(slot) = state.get_mut(current_node) {
+                    *slot = 2;
+                }
+                order.push(current_node);
             }
         }
     }
-
-    for name in order {
-        let Some(&(expr_id, _)) = raw_locals.get(name.as_str()) else {
-            continue;
-        };
-        if let Some(tv) = eval_expr_in_scope(arena, expr_id, EvalScope::from_env(env), diagnostics)
-        {
-            env.locals.insert(name, tv);
-        }
-    }
+    order
 }
 
-fn collect_local_refs(arena: &AstArena, start: ExprId, out: &mut BTreeSet<String>) {
-    let mut stack = vec![start];
+fn collect_local_refs(
+    arena: &AstArena,
+    start: ExprId,
+    name_to_id: &HashMap<&str, usize>,
+    stack: &mut Vec<ExprId>,
+    out: &mut SmallVec<[usize; 4]>,
+) {
+    stack.clear();
+    stack.push(start);
     while let Some(id) = stack.pop() {
         let Some(expr) = arena.get_expr(id) else {
             continue;
@@ -543,7 +574,9 @@ fn collect_local_refs(arena: &AstArena, start: ExprId, out: &mut BTreeSet<String
                     && let TraversalOpKind::GetAttr(field) = step.kind
                     && let Some(name) = arena.resolve(field)
                 {
-                    out.insert(String::from(name));
+                    if let Some(&dep_id) = name_to_id.get(name) {
+                        out.push(dep_id);
+                    }
                 } else {
                     stack.push(root);
                 }
@@ -1211,5 +1244,114 @@ pub(super) fn eval_bps(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_domain::{FileId, SourceFile};
+
+    use super::*;
+    use crate::parser::parse_source;
+
+    fn run_locals(src: &str) -> (EvalEnv, DiagnosticEnvelope) {
+        let file = SourceFile::new(FileId(0), "locals_test.hcl", src).expect("valid source");
+        let parsed = parse_source(&file);
+        assert!(
+            !parsed.diagnostics.has_errors(),
+            "parse errors: {:?}",
+            parsed.diagnostics
+        );
+        let mut env = EvalEnv::default();
+        let mut diags = DiagnosticEnvelope::new();
+        compile_locals(&parsed.arena, &mut env, &mut diags);
+        (env, diags)
+    }
+
+    #[test]
+    fn compile_locals_evaluates_chained_and_diamond_dependencies_in_topo_order() {
+        let (env, diags) = run_locals(
+            "
+            locals {
+              d = local.b + local.c
+              b = local.a + 1
+              c = local.a + 2
+              a = 10
+            }
+            ",
+        );
+        assert!(!diags.has_errors(), "unexpected diagnostics: {diags:?}");
+        assert_eq!(
+            env.locals.get("a").map(|v| &v.payload),
+            Some(&EvalPayload::Const(ConstValue::Uint256(U256::from(10u64))))
+        );
+        assert_eq!(
+            env.locals.get("b").map(|v| &v.payload),
+            Some(&EvalPayload::Const(ConstValue::Uint256(U256::from(11u64))))
+        );
+        assert_eq!(
+            env.locals.get("c").map(|v| &v.payload),
+            Some(&EvalPayload::Const(ConstValue::Uint256(U256::from(12u64))))
+        );
+        assert_eq!(
+            env.locals.get("d").map(|v| &v.payload),
+            Some(&EvalPayload::Const(ConstValue::Uint256(U256::from(23u64))))
+        );
+    }
+
+    #[test]
+    fn compile_locals_reports_cycles_unknowns_and_duplicates_with_exact_codes() {
+        // 2-node cycle -> E2003 naming `local.x` (visited first in lexicographical order).
+        let (_env, cycle_diags) = run_locals(
+            "
+            locals {
+              y = local.x + 1
+              x = local.y + 1
+            }
+            ",
+        );
+        assert!(
+            cycle_diags
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E2003 && d.message.contains("cyclic `local.x`")),
+            "expected E2003 cycle diagnostic for local.x, got {cycle_diags:?}"
+        );
+
+        // Unknown local reference -> must not emit E2003 cycle, reports evaluation error instead.
+        let (_env, unknown_diags) = run_locals(
+            "
+            locals {
+              a = local.missing + 1
+            }
+            ",
+        );
+        assert!(unknown_diags.has_errors());
+        assert!(
+            unknown_diags
+                .diagnostics
+                .iter()
+                .all(|d| d.code != DiagCode::E2003),
+            "unknown local must not be reported as a cycle: {unknown_diags:?}"
+        );
+
+        // Duplicate local across blocks -> E2001 with secondary label on first declaration.
+        let (_env, dup_diags) = run_locals(
+            "
+            locals {
+              dup = 1
+            }
+            locals {
+              dup = 2
+            }
+            ",
+        );
+        assert!(
+            dup_diags
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E2001 && !d.labels.is_empty()),
+            "expected E2001 duplicate diagnostic with primary/secondary span, got {dup_diags:?}"
+        );
     }
 }
