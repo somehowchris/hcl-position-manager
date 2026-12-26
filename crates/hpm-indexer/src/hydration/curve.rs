@@ -28,48 +28,92 @@ pub(crate) async fn read_curve_metadata(
     pools: impl IntoIterator<Item = (Address, Option<Address>)>,
 ) -> Result<BTreeMap<Address, CurveMetadata>, IndexerError> {
     let pools: BTreeMap<_, _> = pools.into_iter().collect();
-    let mut call_specs = Vec::new();
-    let mut calls = Vec::new();
+    if pools.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut call_specs = Vec::with_capacity(pools.len());
+    let mut calls = Vec::with_capacity(pools.len().saturating_mul(7));
     for (&pool, &registry) in &pools {
-        let registry = registry.unwrap_or(pool);
-        call_specs.push(pool);
+        let start = calls.len();
         calls.extend([
             mc_allow(pool, curve_ng_ext::base_poolCall {}.abi_encode()),
-            mc_allow(
-                registry,
-                curve_ng_ext::get_base_poolCall { pool }.abi_encode(),
-            ),
-            mc_allow(
-                registry,
-                curve_ng_ext::get_underlying_coinsCall { pool }.abi_encode(),
-            ),
-            mc_allow(
-                registry,
-                curve_ng_ext::get_lp_tokenCall { pool }.abi_encode(),
-            ),
+            // Fold pool-as-LP `totalSupply()` into Round 1 so plain StableSwap-NG pools
+            // (and any pool where `lp_token == pool`) need zero Round-2 RPCs.
+            mc_allow(pool, erc20_abi::totalSupplyCall {}.abi_encode()),
             mc_allow(pool, curve_ng_ext::base_virtual_priceCall {}.abi_encode()),
             mc_allow(pool, curve_ng_ext::base_cache_updatedCall {}.abi_encode()),
         ]);
+        if let Some(reg) = registry {
+            calls.extend([
+                mc_allow(reg, curve_ng_ext::get_base_poolCall { pool }.abi_encode()),
+                mc_allow(
+                    reg,
+                    curve_ng_ext::get_underlying_coinsCall { pool }.abi_encode(),
+                ),
+                mc_allow(reg, curve_ng_ext::get_lp_tokenCall { pool }.abi_encode()),
+            ]);
+        }
+        call_specs.push((pool, registry, start..calls.len()));
     }
     let head = client
         .multicall3_pinned_concurrent(header, &calls, HYDRATION_MULTICALL_CONCURRENCY)
         .await?;
     let mut meta = BTreeMap::new();
-    let mut finalized = Vec::new();
-    let mut calls = Vec::new();
-    for (pool, results) in call_specs.into_iter().zip(head.as_chunks::<6>().0.iter()) {
-        let registry = pools.get(&pool).copied().flatten();
+    let mut finalized = Vec::with_capacity(call_specs.len());
+    let mut round2_calls = Vec::new();
+    for (pool, registry, range) in call_specs {
+        let Some(results) = head.get(range) else {
+            continue;
+        };
         let native_base =
             native::read::<curve_ng_ext::base_poolCall>(results, 0, "Curve.base_pool")
                 .ok()
                 .filter(|base| !base.is_zero());
-        let registry_base = native::read::<curve_ng_ext::get_base_poolCall>(
+        let pool_total_supply =
+            native::read::<erc20_abi::totalSupplyCall>(results, 1, "Curve LP totalSupply").ok();
+        let cached_vp = native::read::<curve_ng_ext::base_virtual_priceCall>(
             results,
-            1,
-            "CurveRegistry.get_base_pool",
+            2,
+            "Curve.base_virtual_price",
+        )
+        .unwrap_or_default();
+        let cached_at = native::read::<curve_ng_ext::base_cache_updatedCall>(
+            results,
+            3,
+            "Curve.base_cache_updated",
         )
         .ok()
-        .filter(|base| !base.is_zero());
+        .and_then(|value| u64::try_from(value).ok());
+        let (registry_base, mut underlying_coins, lp_token) = if registry.is_some() {
+            let registry_base = native::read::<curve_ng_ext::get_base_poolCall>(
+                results,
+                4,
+                "CurveRegistry.get_base_pool",
+            )
+            .ok()
+            .filter(|base| !base.is_zero());
+            let underlying_coins = results
+                .get(5)
+                .filter(|result| result.succeeded)
+                .and_then(|result| crate::pool_discovery::decode_curve_coins(&result.return_data))
+                .map(|coins| {
+                    coins
+                        .into_iter()
+                        .map(hpm_pool_state::AddressBytes::to_address)
+                        .collect::<Vec<_>>()
+                });
+            let lp_token = native::read::<curve_ng_ext::get_lp_tokenCall>(
+                results,
+                6,
+                "CurveRegistry.get_lp_token",
+            )
+            .ok()
+            .filter(|token| !token.is_zero())
+            .unwrap_or(pool);
+            (registry_base, underlying_coins, lp_token)
+        } else {
+            (None, None, pool)
+        };
         if native_base
             .zip(registry_base)
             .is_some_and(|(native, registry)| native != registry)
@@ -77,59 +121,37 @@ pub(crate) async fn read_curve_metadata(
             continue;
         }
         let base_pool = native_base.or(registry_base).unwrap_or_default();
-        let mut underlying_coins = results
-            .get(2)
-            .filter(|result| result.succeeded)
-            .and_then(|result| crate::pool_discovery::decode_curve_coins(&result.return_data))
-            .map(|coins| {
-                coins
-                    .into_iter()
-                    .map(hpm_pool_state::AddressBytes::to_address)
-                    .collect::<Vec<_>>()
-            });
-        let lp_token = native::read::<curve_ng_ext::get_lp_tokenCall>(
-            results,
-            3,
-            "CurveRegistry.get_lp_token",
-        )
-        .ok()
-        .filter(|token| !token.is_zero())
-        .unwrap_or(pool);
-        let cached_vp = native::read::<curve_ng_ext::base_virtual_priceCall>(
-            results,
-            4,
-            "Curve.base_virtual_price",
-        )
-        .unwrap_or_default();
-        let cached_at = native::read::<curve_ng_ext::base_cache_updatedCall>(
-            results,
-            5,
-            "Curve.base_cache_updated",
-        )
-        .ok()
-        .and_then(|value| u64::try_from(value).ok());
         // Legacy cached prices apply for 10 minutes. NG metapools use the base pool's live VP.
         let cache_current =
             cached_at.is_some_and(|ts| ts <= header.timestamp && header.timestamp - ts <= 600);
-        let start = calls.len();
-        calls.push(mc_allow(
-            lp_token,
-            erc20_abi::totalSupplyCall {}.abi_encode(),
-        ));
-        if !base_pool.is_zero() {
-            calls.push(mc_allow(
+        let lp_supply_idx = if lp_token == pool {
+            None
+        } else {
+            let idx = round2_calls.len();
+            round2_calls.push(mc_allow(
+                lp_token,
+                erc20_abi::totalSupplyCall {}.abi_encode(),
+            ));
+            Some(idx)
+        };
+        let vp_idx = if !base_pool.is_zero() && (!cache_current || cached_vp.is_zero()) {
+            let idx = round2_calls.len();
+            round2_calls.push(mc_allow(
                 base_pool,
                 curve_ng_ext::get_virtual_priceCall {}.abi_encode(),
             ));
-        }
-        let index_start = calls.len();
-        if let (Some(registry), Some(coins)) = (registry, underlying_coins.as_ref())
+            Some(idx)
+        } else {
+            None
+        };
+        let index_start = round2_calls.len();
+        if let (Some(reg), Some(coins)) = (registry, underlying_coins.as_ref())
             && !base_pool.is_zero()
             && let Some((&from, rest)) = coins.split_first()
         {
             for &to in rest {
-                calls.push(mc_allow(
-                    registry,
+                round2_calls.push(mc_allow(
+                    reg,
                     curve_ng_ext::get_coin_indicesCall { pool, from, to }.abi_encode(),
                 ));
             }
@@ -139,32 +161,50 @@ pub(crate) async fn read_curve_metadata(
         finalized.push((
             pool,
             base_pool,
+            pool_total_supply,
+            lp_supply_idx,
             cached_vp,
             cache_current,
+            vp_idx,
             underlying_coins,
-            start,
-            index_start..calls.len(),
+            index_start..round2_calls.len(),
         ));
     }
-    let state = client
-        .multicall3_pinned_concurrent(header, &calls, HYDRATION_MULTICALL_CONCURRENCY)
-        .await?;
-    for (pool, base_pool, cached_vp, cache_current, mut underlying_coins, start, indices) in
-        finalized
+    let state = if round2_calls.is_empty() {
+        Vec::new()
+    } else {
+        client
+            .multicall3_pinned_concurrent(header, &round2_calls, HYDRATION_MULTICALL_CONCURRENCY)
+            .await?
+    };
+    for (
+        pool,
+        base_pool,
+        pool_total_supply,
+        lp_supply_idx,
+        cached_vp,
+        cache_current,
+        vp_idx,
+        mut underlying_coins,
+        indices,
+    ) in finalized
     {
-        let lp_total_supply =
-            native::read::<erc20_abi::totalSupplyCall>(&state, start, "Curve LP totalSupply").ok();
+        let lp_total_supply = lp_supply_idx.map_or(pool_total_supply, |idx| {
+            native::read::<erc20_abi::totalSupplyCall>(&state, idx, "Curve LP totalSupply").ok()
+        });
         let base_virtual_price = if base_pool.is_zero() {
             U256::ZERO
         } else if cache_current && !cached_vp.is_zero() {
             cached_vp
-        } else {
+        } else if let Some(idx) = vp_idx {
             native::read::<curve_ng_ext::get_virtual_priceCall>(
                 &state,
-                start + 1,
+                idx,
                 "Curve base pool get_virtual_price",
             )
             .unwrap_or_default()
+        } else {
+            U256::ZERO
         };
         if !indices.is_empty()
             && !indices.enumerate().all(|(index, result)| {

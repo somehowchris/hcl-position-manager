@@ -10,7 +10,7 @@
 //! - Zero `dyn`, zero `unsafe`, zero `f32`/`f64`, zero silent zero-fill on reverted view calls.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -81,7 +81,7 @@ pub const DEFAULT_ACTIVE_TICK_WINDOW_WORDS: u16 = 4;
 pub const DEFAULT_ACTIVE_BIN_WINDOW: u16 = 32;
 
 /// Bounded concurrency for `ErpcClient::multicall3_pinned_concurrent` hydration chunks.
-const HYDRATION_MULTICALL_CONCURRENCY: usize = 8;
+const HYDRATION_MULTICALL_CONCURRENCY: usize = 16;
 
 /// Conservative `TickLens.getPopulatedTicksInWord` word count per `Multicall3` batch.
 ///
@@ -1106,9 +1106,23 @@ pub async fn hydrate_pool_snapshot_with_store(
         let start = requests.len();
         let meta = resolve_pool_venue_meta(config.chain, seed, venue_meta_overrides);
         let protocol = meta.map(|meta| meta.protocol_id);
+        let codehash = verified_codes.get(&address).copied();
         let native = native::append_pool_calls(seed, protocol, header.timestamp, &mut requests);
+        let mut slim_curve_ng = false;
         if !native {
-            append_pass1_calls(seed, config.chain, request.strictness, &mut requests)?;
+            if let PoolSeed::CurveNg {
+                address: pool_addr,
+                coins,
+                ..
+            } = seed
+                && let Some(ch) = codehash
+                && is_known_curve_stable_ng(header.chain, *pool_addr, ch)
+            {
+                append_curve_ng_slim_calls(*pool_addr, coins.len(), &mut requests);
+                slim_curve_ng = true;
+            } else {
+                append_pass1_calls(seed, config.chain, request.strictness, &mut requests)?;
+            }
         }
         if !native
             && let PoolSeed::Erc4626 {
@@ -1134,6 +1148,8 @@ pub async fn hydrate_pool_snapshot_with_store(
         spans.push(PassOneSpan {
             meta,
             native,
+            slim_curve_ng,
+            codehash,
             seed,
             admission,
             start,
@@ -1141,16 +1157,46 @@ pub async fn hydrate_pool_snapshot_with_store(
         });
     }
 
-    let (pass1_results, bancor, solidly_fees, curve_metadata) = tokio::try_join!(
+    let (hint_hook_meta, hint_hook_reqs) = collect_balancer_surge_hook_hints(header.chain, &spans);
+
+    let ((pass1_results, hook_reads), bancor, solidly_fees, curve_metadata) = tokio::try_join!(
         async {
-            client
-                .multicall3_pinned_concurrent(
-                    header,
-                    &requests,
-                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-                )
-                .await
-                .map_err(IndexerError::Rpc)
+            let (pass1_results, hint_hook_results) = tokio::try_join!(
+                async {
+                    client
+                        .multicall3_pinned_concurrent(
+                            header,
+                            &requests,
+                            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                        )
+                        .await
+                        .map_err(IndexerError::Rpc)
+                },
+                async {
+                    if hint_hook_reqs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        client
+                            .multicall3_pinned_concurrent(
+                                header,
+                                &hint_hook_reqs,
+                                HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                            )
+                            .await
+                            .map_err(IndexerError::Rpc)
+                    }
+                },
+            )?;
+            let hook_reads = hydrate_balancer_hooks(
+                client,
+                header,
+                &spans,
+                &pass1_results,
+                &hint_hook_meta,
+                &hint_hook_results,
+            )
+            .await?;
+            Ok::<_, IndexerError>((pass1_results, hook_reads))
         },
         native::read_bancor_states(
             client,
@@ -1194,7 +1240,49 @@ pub async fn hydrate_pool_snapshot_with_store(
             }),
         ),
     )?;
-    let hook_reads = hydrate_balancer_hooks(client, header, &spans, &pass1_results).await?;
+
+    // Fail-closed automatic fallback if any slim-probed CurveNg pool reverted on `balances(uint256)`
+    // or `stored_rates()` (e.g., an upgraded proxy whose implementation changed ABI shape).
+    let mut curve_fallback_reqs = Vec::new();
+    let mut curve_fallback_spans = Vec::new();
+    for (span_idx, span) in spans.iter().enumerate() {
+        if !span.slim_curve_ng {
+            continue;
+        }
+        let PoolSeed::CurveNg { address, coins, .. } = span.seed else {
+            continue;
+        };
+        let slice = pass1_results.get(span.start..span.end).unwrap_or_default();
+        let slim_ok = slice
+            .get(..=coins.len())
+            .is_some_and(|head| head.iter().all(|r| r.succeeded));
+        if !slim_ok {
+            if let Some(ch) = span.codehash {
+                forget_curve_stable_ng(header.chain, *address, ch);
+            }
+            let fb_start = curve_fallback_reqs.len();
+            append_pass1_calls(
+                span.seed,
+                config.chain,
+                request.strictness,
+                &mut curve_fallback_reqs,
+            )?;
+            curve_fallback_spans.push((span_idx, fb_start..curve_fallback_reqs.len()));
+        }
+    }
+    let curve_fallback_results = if curve_fallback_reqs.is_empty() {
+        Vec::new()
+    } else {
+        client
+            .multicall3_pinned_concurrent(
+                header,
+                &curve_fallback_reqs,
+                HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+            )
+            .await?
+    };
+    let curve_fallback_ranges: HashMap<usize, std::ops::Range<usize>> =
+        curve_fallback_spans.into_iter().collect();
 
     // 5. Decode Pass 1 responses into intermediate hydrated pool records + orthogonal PoolVenueMeta.
     let tables = TokenTables {
@@ -1203,7 +1291,7 @@ pub async fn hydrate_pool_snapshot_with_store(
     };
     let mut hydrated = Vec::with_capacity(spans.len());
     let mut hydrated_venue_metas = Vec::with_capacity(spans.len());
-    for span in spans {
+    for (span_idx, span) in spans.into_iter().enumerate() {
         if let PoolSeed::ShiftedCp {
             flavor: ShiftedFlavor::CarbonAsym,
             token0,
@@ -1245,8 +1333,11 @@ pub async fn hydrate_pool_snapshot_with_store(
             }
             continue;
         }
-        let decoded = pass1_results
-            .get(span.start..span.end)
+        let raw_slice = curve_fallback_ranges.get(&span_idx).map_or_else(
+            || pass1_results.get(span.start..span.end),
+            |fb_range| curve_fallback_results.get(fb_range.start..fb_range.end),
+        );
+        let decoded = raw_slice
             .ok_or(PassOneFailure::Failed(Cow::Borrowed(
                 "Multicall3 response slice truncated",
             )))
@@ -1268,6 +1359,16 @@ pub async fn hydrate_pool_snapshot_with_store(
                 } else {
                     decode_pass1_pool(span.seed, results, tables, span.admission, header.timestamp)?
                 };
+                if !span.slim_curve_ng
+                    && let HydratedPoolData::CurveNg {
+                        address,
+                        flavor: CurveStableFlavor::StableNg,
+                        ..
+                    } = record
+                    && let Some(ch) = span.codehash
+                {
+                    record_curve_stable_ng(header.chain, address, ch);
+                }
                 if let Some(meta) = curve_metadata.get(&span.seed.verification_address()) {
                     curve::apply_curve_metadata(&mut record, meta, tables)?;
                 }
@@ -1331,15 +1432,11 @@ pub async fn hydrate_pool_snapshot_with_store(
         }
     }
 
-    // 6. Optional Pass 2: batched CLMM initialized tick-page & DiscreteBin active bin-page
+    // 6. Optional Pass 2: parallel batched Ekubo || CLMM tick-page || DiscreteBin active bin-page
     //    hydration (skipped in `TickHydrationMode::HeaderOnly`, deferred to Tier-2 lazy cache).
     if config.tick_mode.hydrates_pages() {
-        let mut failed_tick_pools = hydrate_clmm_tick_pages(client, header, &mut hydrated).await?;
-        let failed_bin_pools =
-            hydrate_discrete_bin_pages_checked(client, header, &mut hydrated, false).await?;
-        for (idx, reason) in failed_bin_pools {
-            failed_tick_pools.entry(idx).or_insert(reason);
-        }
+        let mut failed_tick_pools =
+            hydrate_pass2_pages(client, header, &mut hydrated, false).await?;
         if !failed_tick_pools.is_empty() {
             let mut kept = Vec::with_capacity(hydrated.len());
             let mut kept_metas = Vec::with_capacity(hydrated_venue_metas.len());
@@ -1390,6 +1487,8 @@ pub async fn hydrate_pool_snapshot_with_store(
 struct PassOneSpan<'a> {
     meta: Option<PoolVenueMeta>,
     native: bool,
+    slim_curve_ng: bool,
+    codehash: Option<B256>,
     seed: &'a PoolSeed,
     admission: PoolAdmission,
     /// The first of the pool's calls in the batch.
@@ -2793,19 +2892,132 @@ fn append_pass1_calls(
     Ok(())
 }
 
+const MAX_CURVE_ABI_SHAPE_HINTS: usize = 8_192;
+const MAX_BALANCER_SURGE_HOOK_HINTS: usize = 4_096;
+
+fn curve_stable_ng_hints() -> &'static scc::HashMap<(Chain, Address, B256), ()> {
+    static HINTS: std::sync::OnceLock<scc::HashMap<(Chain, Address, B256), ()>> =
+        std::sync::OnceLock::new();
+    HINTS.get_or_init(scc::HashMap::new)
+}
+
+fn is_known_curve_stable_ng(chain: Chain, address: Address, codehash: B256) -> bool {
+    curve_stable_ng_hints().contains_sync(&(chain, address, codehash))
+}
+
+fn record_curve_stable_ng(chain: Chain, address: Address, codehash: B256) {
+    let hints = curve_stable_ng_hints();
+    if hints.len() < MAX_CURVE_ABI_SHAPE_HINTS || hints.contains_sync(&(chain, address, codehash)) {
+        let _ = hints.upsert_sync((chain, address, codehash), ());
+    }
+}
+
+fn forget_curve_stable_ng(chain: Chain, address: Address, codehash: B256) {
+    let _ = curve_stable_ng_hints().remove_sync(&(chain, address, codehash));
+}
+
+fn append_curve_ng_slim_calls(address: Address, n: usize, out: &mut Vec<MulticallRequest>) {
+    for idx in 0..n {
+        out.push(mc_allow(
+            address,
+            curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
+        ));
+    }
+    out.extend([
+        mc_allow(address, curve_ng_ext::stored_ratesCall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::initial_ACall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::future_ACall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::initial_A_timeCall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::future_A_timeCall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::feeCall {}.abi_encode()),
+        mc_allow(
+            address,
+            curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+        ),
+        mc_allow(address, curve_ng_ext::admin_feeCall {}.abi_encode()),
+    ]);
+}
+
+fn balancer_surge_hook_hints() -> &'static scc::HashMap<(Chain, Address, Address), Address> {
+    static HINTS: std::sync::OnceLock<scc::HashMap<(Chain, Address, Address), Address>> =
+        std::sync::OnceLock::new();
+    HINTS.get_or_init(scc::HashMap::new)
+}
+
+fn collect_balancer_surge_hook_hints(
+    chain: Chain,
+    spans: &[PassOneSpan<'_>],
+) -> (Vec<(usize, Address, usize)>, Vec<MulticallRequest>) {
+    let hints = balancer_surge_hook_hints();
+    let mut meta = Vec::new();
+    let mut reqs = Vec::new();
+    for span in spans {
+        let PoolSeed::Balancer {
+            address,
+            vault_binding: BalancerVaultBinding::V3 { vault },
+            ..
+        } = span.seed
+        else {
+            continue;
+        };
+        if let Some(hook_contract) = hints
+            .read_sync(&(chain, *vault, *address), |_, &hook| hook)
+            .filter(|hook| !hook.is_zero())
+        {
+            let offset = reqs.len();
+            reqs.extend([
+                mc_allow(
+                    hook_contract,
+                    balancer_ext::getMaxSurgeFeePercentageCall { pool: *address }.abi_encode(),
+                ),
+                mc_allow(
+                    hook_contract,
+                    balancer_ext::getSurgeThresholdPercentageCall { pool: *address }.abi_encode(),
+                ),
+            ]);
+            meta.push((span.start, hook_contract, offset));
+        }
+    }
+    (meta, reqs)
+}
+
+fn decode_balancer_surge_pair(
+    fee: &hpm_rpc::MulticallResult,
+    threshold: &hpm_rpc::MulticallResult,
+) -> Option<(u64, u64)> {
+    if !fee.succeeded || !threshold.succeeded {
+        return None;
+    }
+    let fee = balancer_ext::getMaxSurgeFeePercentageCall::abi_decode_returns(&fee.return_data)
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())?;
+    let threshold =
+        balancer_ext::getSurgeThresholdPercentageCall::abi_decode_returns(&threshold.return_data)
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())?;
+    Some((fee, threshold))
+}
+
 async fn hydrate_balancer_hooks(
     client: &ErpcClient,
     header: &SnapshotHeader,
     spans: &[PassOneSpan<'_>],
     pass1: &[hpm_rpc::MulticallResult],
+    hint_meta: &[(usize, Address, usize)],
+    hint_results: &[hpm_rpc::MulticallResult],
 ) -> Result<BTreeMap<usize, (bool, Option<(u64, u64)>)>, IndexerError> {
+    let hints = balancer_surge_hook_hints();
+    let hint_by_span: HashMap<usize, (Address, usize)> = hint_meta
+        .iter()
+        .map(|&(start, hook, offset)| (start, (hook, offset)))
+        .collect();
     let mut hooks = BTreeMap::new();
     let mut requests = Vec::new();
     let mut spans_with_hooks = Vec::new();
     for span in spans {
         let PoolSeed::Balancer {
             address,
-            vault_binding: BalancerVaultBinding::V3 { .. },
+            vault_binding: BalancerVaultBinding::V3 { vault },
             ..
         } = span.seed
         else {
@@ -2829,6 +3041,24 @@ async fn hydrate_balancer_hooks(
         if !config.shouldCallComputeDynamicSwapFee || config.hooksContract.is_zero() {
             continue;
         }
+        if let Some(&(hint_hook, offset)) = hint_by_span.get(&span.start)
+            && hint_hook == config.hooksContract
+        {
+            if let (Some(fee), Some(threshold)) = (
+                hint_results.get(offset),
+                hint_results.get(offset.saturating_add(1)),
+            ) && let Some(decoded) = decode_balancer_surge_pair(fee, threshold)
+                && let Some((_, fees)) = hooks.get_mut(&span.start)
+            {
+                *fees = Some(decoded);
+            }
+            continue;
+        }
+        if hints.len() < MAX_BALANCER_SURGE_HOOK_HINTS
+            || hints.contains_sync(&(header.chain, *vault, *address))
+        {
+            let _ = hints.upsert_sync((header.chain, *vault, *address), config.hooksContract);
+        }
         spans_with_hooks.push(span.start);
         requests.extend([
             mc_allow(
@@ -2841,24 +3071,24 @@ async fn hydrate_balancer_hooks(
             ),
         ]);
     }
+    if requests.is_empty() {
+        return Ok(hooks);
+    }
     let responses = client
-        .multicall3_pinned_concurrent(header, &requests, HYDRATION_MULTICALL_CONCURRENCY)
+        .multicall3_pinned_concurrent(
+            header,
+            &requests,
+            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+        )
         .await?;
     for (start, [fee, threshold]) in spans_with_hooks
         .into_iter()
         .zip(responses.as_chunks::<2>().0)
     {
-        if fee.succeeded
-            && threshold.succeeded
-            && let Ok(fee) =
-                balancer_ext::getMaxSurgeFeePercentageCall::abi_decode_returns(&fee.return_data)
-            && let Ok(threshold) = balancer_ext::getSurgeThresholdPercentageCall::abi_decode_returns(
-                &threshold.return_data,
-            )
-            && let (Ok(fee), Ok(threshold)) = (u64::try_from(fee), u64::try_from(threshold))
+        if let Some(decoded) = decode_balancer_surge_pair(fee, threshold)
             && let Some((_, fees)) = hooks.get_mut(&start)
         {
-            *fees = Some((fee, threshold));
+            *fees = Some(decoded);
         }
     }
     Ok(hooks)
@@ -6189,15 +6419,29 @@ async fn fetch_clmm_tick_pages_batch(
     Ok((outcomes, multicalls))
 }
 
-async fn hydrate_clmm_tick_pages(
+#[expect(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "runs independent Pass-2 Ekubo, CLMM TickLens/bitmap+ticks, and DiscreteBin Multicall3 hydration phases concurrently via tokio::try_join! with deterministic apply and fail-closed gap rejection"
+)]
+async fn hydrate_pass2_pages(
     client: &ErpcClient,
     header: &SnapshotHeader,
     hydrated: &mut [HydratedPoolData],
+    require_complete_bins: bool,
 ) -> Result<BTreeMap<usize, Cow<'static, str>>, IndexerError> {
+    struct BinCallMeta {
+        hydrated_idx: usize,
+        bin_id: i32,
+        flavor: BinFlavor,
+    }
+
     let mut ekubo_pages = Vec::new();
     let mut ekubo_indices = Vec::new();
     let mut clmm_targets = Vec::new();
     let mut clmm_indices = Vec::new();
+    let mut bin_reqs = Vec::new();
+    let mut bin_meta = Vec::new();
 
     for (idx, item) in hydrated.iter().enumerate() {
         match item {
@@ -6256,11 +6500,129 @@ async fn hydrate_clmm_tick_pages(
                     tick_window_words: *tick_window_words,
                 });
             }
+            HydratedPoolData::DiscreteBin {
+                address,
+                flavor,
+                active_id,
+                pool_key_id,
+                bin_step,
+                bin_window,
+                ..
+            } if *bin_window > 0 => {
+                let half = i32::from(*bin_window);
+                match flavor {
+                    BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
+                        for offset in -half..=half {
+                            let Some(bid) = active_id.checked_add(offset) else {
+                                continue;
+                            };
+                            let Ok(bid_u32) = u32::try_from(bid) else {
+                                continue;
+                            };
+                            let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
+                                continue;
+                            };
+                            bin_reqs.push(mc_allow(
+                                *address,
+                                if *flavor == BinFlavor::PancakeInfinityBin {
+                                    singleton_ext::getBinCall {
+                                        id: *pool_key_id,
+                                        binId: bid_u24,
+                                    }
+                                    .abi_encode()
+                                } else {
+                                    discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
+                                },
+                            ));
+                            bin_meta.push(BinCallMeta {
+                                hydrated_idx: idx,
+                                bin_id: bid,
+                                flavor: *flavor,
+                            });
+                        }
+                    }
+                    BinFlavor::MaverickV1V2 => {
+                        let step = i32::from((*bin_step).max(1));
+                        for offset in -half..=half {
+                            let Some(delta) = offset.checked_mul(step) else {
+                                continue;
+                            };
+                            let Some(tick_id) = active_id.checked_add(delta) else {
+                                continue;
+                            };
+                            bin_reqs.push(mc_allow(
+                                *address,
+                                discrete_bin_ext::getTickCall { tick: tick_id }.abi_encode(),
+                            ));
+                            bin_meta.push(BinCallMeta {
+                                hydrated_idx: idx,
+                                bin_id: tick_id,
+                                flavor: *flavor,
+                            });
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    let ((native_pages, _), (clmm_outcomes, _)) = tokio::try_join!(
+    let concurrency = HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY);
+
+    let bin_fut = async {
+        let mut failed_bins: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
+        let mut bins_by_idx: BTreeMap<usize, Vec<(i32, u128, u128)>> = BTreeMap::new();
+        if bin_reqs.is_empty() {
+            return Ok::<_, IndexerError>((bins_by_idx, failed_bins));
+        }
+        let outputs = client
+            .multicall3_pinned_concurrent(header, &bin_reqs, concurrency)
+            .await?;
+        if outputs.len() != bin_meta.len() {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "Multicall3 discrete-bin response count mismatch",
+            )));
+        }
+        for (m, res) in bin_meta.iter().zip(outputs.iter()) {
+            let parsed = if res.succeeded {
+                match m.flavor {
+                    BinFlavor::PancakeInfinityBin => {
+                        singleton_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
+                            .ok()
+                            .map(|b| (b.binReserveX, b.binReserveY))
+                    }
+                    BinFlavor::LiquidityBook => {
+                        discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
+                            .ok()
+                            .map(|b| (b.binReserveX, b.binReserveY))
+                    }
+                    BinFlavor::MaverickV1V2 => {
+                        discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
+                            .ok()
+                            .map(|t| (t.reserveA, t.reserveB))
+                    }
+                }
+            } else {
+                None
+            };
+            let Some((rx, ry)) = parsed else {
+                if require_complete_bins {
+                    failed_bins.insert(m.hydrated_idx, Cow::Borrowed("incomplete pinned bin page"));
+                }
+                continue;
+            };
+            if rx == 0 && ry == 0 {
+                continue;
+            }
+            bins_by_idx
+                .entry(m.hydrated_idx)
+                .or_default()
+                .push((m.bin_id, rx, ry));
+        }
+        Ok((bins_by_idx, failed_bins))
+    };
+
+    let ((native_pages, _), (clmm_outcomes, _), (bins_by_idx, failed_bins)) = tokio::try_join!(
         Box::pin(async {
             if ekubo_pages.is_empty() {
                 Ok((Vec::new(), 0usize))
@@ -6269,8 +6631,10 @@ async fn hydrate_clmm_tick_pages(
             }
         }),
         Box::pin(fetch_clmm_tick_pages_batch(client, header, &clmm_targets)),
+        Box::pin(bin_fut),
     )?;
 
+    // Deterministic apply phase across Ekubo, CLMM (TickLens + fallback), and DiscreteBin.
     let mut failed_pools: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
     apply_clmm_page_outcomes(
         hydrated,
@@ -6280,6 +6644,22 @@ async fn hydrate_clmm_tick_pages(
         clmm_outcomes,
         &mut failed_pools,
     );
+
+    for (idx, mut fetched) in bins_by_idx {
+        if let Some(HydratedPoolData::DiscreteBin { bins, .. }) = hydrated.get_mut(idx) {
+            bins.append(&mut fetched);
+        }
+    }
+    for item in hydrated.iter_mut() {
+        if let HydratedPoolData::DiscreteBin { bins, .. } = item {
+            bins.sort_unstable_by_key(|&(id, _, _)| id);
+            bins.dedup_by_key(|(id, _, _)| *id);
+        }
+    }
+    for (idx, reason) in failed_bins {
+        failed_pools.entry(idx).or_insert(reason);
+    }
+
     Ok(failed_pools)
 }
 
@@ -6332,160 +6712,6 @@ fn apply_clmm_page_outcomes(
             }
         }
     }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    clippy::fn_params_excessive_bools,
-    reason = "batched Multicall3 discrete-bin page hydration around active_id for LiquidityBook and MaverickV1V2"
-)]
-async fn hydrate_discrete_bin_pages_checked(
-    client: &ErpcClient,
-    header: &SnapshotHeader,
-    hydrated: &mut [HydratedPoolData],
-    require_complete: bool,
-) -> Result<BTreeMap<usize, Cow<'static, str>>, IndexerError> {
-    struct BinCallMeta {
-        hydrated_idx: usize,
-        bin_id: i32,
-        flavor: BinFlavor,
-    }
-
-    let mut reqs = Vec::new();
-    let mut meta = Vec::new();
-    for (idx, item) in hydrated.iter().enumerate() {
-        let HydratedPoolData::DiscreteBin {
-            address,
-            flavor,
-            active_id,
-            pool_key_id,
-            bin_step,
-            bin_window,
-            ..
-        } = item
-        else {
-            continue;
-        };
-        if *bin_window == 0 {
-            continue;
-        }
-        let half = i32::from(*bin_window);
-        match flavor {
-            BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
-                for offset in -half..=half {
-                    let Some(bid) = active_id.checked_add(offset) else {
-                        continue;
-                    };
-                    let Ok(bid_u32) = u32::try_from(bid) else {
-                        continue;
-                    };
-                    let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
-                        continue;
-                    };
-                    reqs.push(mc_allow(
-                        *address,
-                        if *flavor == BinFlavor::PancakeInfinityBin {
-                            singleton_ext::getBinCall {
-                                id: *pool_key_id,
-                                binId: bid_u24,
-                            }
-                            .abi_encode()
-                        } else {
-                            discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
-                        },
-                    ));
-                    meta.push(BinCallMeta {
-                        hydrated_idx: idx,
-                        bin_id: bid,
-                        flavor: *flavor,
-                    });
-                }
-            }
-            BinFlavor::MaverickV1V2 => {
-                let step = i32::from((*bin_step).max(1));
-                for offset in -half..=half {
-                    let Some(delta) = offset.checked_mul(step) else {
-                        continue;
-                    };
-                    let Some(tick_id) = active_id.checked_add(delta) else {
-                        continue;
-                    };
-                    reqs.push(mc_allow(
-                        *address,
-                        discrete_bin_ext::getTickCall { tick: tick_id }.abi_encode(),
-                    ));
-                    meta.push(BinCallMeta {
-                        hydrated_idx: idx,
-                        bin_id: tick_id,
-                        flavor: *flavor,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut failed: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
-    if reqs.is_empty() {
-        return Ok(failed);
-    }
-
-    let outputs = client
-        .multicall3_pinned_concurrent(
-            header,
-            &reqs,
-            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-        )
-        .await?;
-    if outputs.len() != meta.len() {
-        return Err(IndexerError::InvalidInput(Cow::Borrowed(
-            "Multicall3 discrete-bin response count mismatch",
-        )));
-    }
-
-    for (m, res) in meta.iter().zip(outputs.iter()) {
-        let parsed = if res.succeeded {
-            match m.flavor {
-                BinFlavor::PancakeInfinityBin => {
-                    singleton_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
-                        .ok()
-                        .map(|b| (b.binReserveX, b.binReserveY))
-                }
-                BinFlavor::LiquidityBook => {
-                    discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
-                        .ok()
-                        .map(|b| (b.binReserveX, b.binReserveY))
-                }
-                BinFlavor::MaverickV1V2 => {
-                    discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
-                        .ok()
-                        .map(|t| (t.reserveA, t.reserveB))
-                }
-            }
-        } else {
-            None
-        };
-        let Some((rx, ry)) = parsed else {
-            if require_complete {
-                failed.insert(m.hydrated_idx, Cow::Borrowed("incomplete pinned bin page"));
-            }
-            continue;
-        };
-        if rx == 0 && ry == 0 {
-            continue;
-        }
-        if let Some(HydratedPoolData::DiscreteBin { bins, .. }) = hydrated.get_mut(m.hydrated_idx) {
-            bins.push((m.bin_id, rx, ry));
-        }
-    }
-
-    for item in hydrated.iter_mut() {
-        if let HydratedPoolData::DiscreteBin { bins, .. } = item {
-            bins.sort_unstable_by_key(|&(id, _, _)| id);
-            bins.dedup_by_key(|(id, _, _)| *id);
-        }
-    }
-
-    Ok(failed)
 }
 
 /// Resolves the orthogonal [`PoolVenueMeta`] for `seed` on `chain` using:
@@ -7451,10 +7677,15 @@ pub struct LazyPageCache {
     chains: Mutex<BTreeMap<Chain, ChainPageEpoch>>,
 }
 
+/// Maximum reorged `(expected, observed)` block-hash tombstones retained per chain in
+/// [`LazyPageCache`] so already-detected reorgs immediately reject resident snapshots fail-closed.
+const MAX_REORGED_BLOCK_TOMBSTONES: usize = 64;
+
 #[derive(Debug, Default)]
 struct ChainPageEpoch {
     block: Option<(u64, B256)>,
     generation: u64,
+    reorged_blocks: VecDeque<(B256, B256)>,
 }
 
 struct PageCacheWrite<'a> {
@@ -7506,6 +7737,41 @@ impl LazyPageCache {
             .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == block_hash));
     }
 
+    /// Evicts all cached pages for `(chain, expected)` and records a bounded reorg tombstone so
+    /// subsequent calls referencing the orphaned block fail closed immediately even when pages
+    /// are already resident in a caller's [`PoolSnapshot`].
+    fn record_reorg(&self, chain: Chain, expected: B256, observed: B256) {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(chain).or_default();
+        if state.block.is_some_and(|(_, hash)| hash == expected) {
+            state.block = None;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        self.pages
+            .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == expected));
+        if !state
+            .reorged_blocks
+            .iter()
+            .any(|&(orphaned, _)| orphaned == expected)
+        {
+            if state.reorged_blocks.len() >= MAX_REORGED_BLOCK_TOMBSTONES {
+                let _ = state.reorged_blocks.pop_front();
+            }
+            state.reorged_blocks.push_back((expected, observed));
+        }
+    }
+
+    /// Returns the observed canonical hash if `(chain, block_hash)` was previously tombstoned as
+    /// reorged out of the canonical chain.
+    fn reorg_observed(&self, chain: Chain, block_hash: B256) -> Option<B256> {
+        self.chains.lock().get(&chain).and_then(|state| {
+            state
+                .reorged_blocks
+                .iter()
+                .find_map(|&(orphaned, observed)| (orphaned == block_hash).then_some(observed))
+        })
+    }
+
     /// Evicts all cached pages on `chain` whose pinned `block_hash != current_block_hash`.
     pub fn evict_other_blocks(&self, chain: Chain, current_block_hash: B256) {
         let mut chains = self.chains.lock();
@@ -7527,6 +7793,7 @@ impl LazyPageCache {
         let state = chains.entry(chain).or_default();
         state.generation = state.generation.wrapping_add(1);
         state.block = None;
+        state.reorged_blocks.clear();
         self.pages.retain_sync(|&(c, _, _, _), _| c != chain);
     }
 
@@ -7543,6 +7810,10 @@ impl LazyPageCache {
         let requested = (header.block_number, header.block_hash);
         let generation = if state.generation != checked_generation
             || state.block.is_some_and(|(number, _)| number > requested.0)
+            || state
+                .reorged_blocks
+                .iter()
+                .any(|&(orphaned, _)| orphaned == requested.1)
         {
             // A superseded check or historical read may hydrate without moving the cache head.
             None
@@ -7577,6 +7848,7 @@ pub struct LazyPageHydrationReport {
 }
 
 struct PendingClmm {
+    pid: PoolId,
     key: LazyPageKey,
     tag: PoolKindTag,
     flavor: ClmmFlavor,
@@ -7588,6 +7860,7 @@ struct PendingClmm {
     tick_spacing: i32,
 }
 struct PendingBin {
+    pid: PoolId,
     key: LazyPageKey,
     row: usize,
     address: Address,
@@ -7596,13 +7869,48 @@ struct PendingBin {
     bin_step: u16,
 }
 
+enum CachedCandidateHit {
+    Clmm {
+        pid: PoolId,
+        tag: PoolKindTag,
+        row: usize,
+        coverage: TickWordCoverage,
+        ticks: Vec<(i32, i128, u128)>,
+    },
+    Bin {
+        pid: PoolId,
+        row: usize,
+        bins: Vec<(i32, u128, u128)>,
+    },
+}
+
+enum BinCacheLookup {
+    AlreadyInSnapshot,
+    CacheHit(Vec<(i32, u128, u128)>),
+    Miss,
+}
+
 /// Tier-2 subgraph-scoped lazy page hydration for candidate CLMM & `DiscreteBin` pools.
 ///
 /// Hydrates CLMM `tickBitmap` + initialized `ticks` (`UniV3`/`AeroCl`/`UniV4`) and active
 /// `DiscreteBin` pages (`±bin_window` bins around `active_id`) ONLY for `candidate_pool_ids`
 /// surviving Stage-1 screening. Pages are cached in `cache` pinned strictly to
-/// `(header.chain, header.block_hash, canonical pool identity, coverage)`, automatically evicting entries from superseded
-/// blocks on chain advance or reorg.
+/// `(header.chain, header.block_hash, canonical pool identity, coverage)`, automatically evicting
+/// entries from superseded blocks on chain advance or reorg.
+///
+/// Fast paths & concurrency:
+/// - **Bounded reorg tombstone:** Rejects any block already proven reorged by an earlier request
+///   immediately fail-closed with [`hpm_rpc::RpcError::ReorgDetected`], even if pages are already
+///   resident in `snapshot`.
+/// - **Snapshot-resident warm path:** When every candidate pool is already hydrated in `snapshot`
+///   at `header` (zero `LazyPageCache` splices and zero `Multicall3` fetches needed), still
+///   verifies live canonicality fail-closed (evicting and tombstoning `cache` on reorg), avoids
+///   all `Multicall3` RPCs, and validates touched rows incrementally in O(k).
+/// - **`LazyPageCache` hit:** Verifies canonicality fail-closed before splicing cross-block cached
+///   pages (evicting and tombstoning `cache` on reorg), then validates mutated pools incrementally.
+/// - **Cold miss:** Overlaps `verify_header_canonical` with parallel `Ekubo || CLMM || DiscreteBin`
+///   read-only `Multicall3` probes via `tokio::try_join!` (`6 -> 2` RTTs), discarding all fetched
+///   results fail-closed if the canonicality check fails.
 ///
 /// # Errors
 ///
@@ -7610,7 +7918,7 @@ struct PendingBin {
 /// failure.
 #[expect(
     clippy::too_many_lines,
-    reason = "orchestrates block-hash cache eviction, cache-hit splicing, and batched Tier-2 Multicall3 CLMM + DiscreteBin page hydration"
+    reason = "orchestrates fail-closed canonicality and reorg-tombstone checks, zero-Multicall3 resident warm path, parallel cold waterfall, deterministic splicing, and O(mutated) incremental invariant validation"
 )]
 pub async fn hydrate_candidate_pages(
     client: &ErpcClient,
@@ -7633,21 +7941,25 @@ pub async fn hydrate_candidate_pages(
         )));
     }
 
-    let checked_generation = cache.generation(header.chain);
-    if let Err(error) = client.verify_header_canonical(header).await {
-        cache.invalidate_block(header.chain, header.block_hash);
-        return Err(error.into());
+    if let Some(observed) = cache.reorg_observed(header.chain, header.block_hash) {
+        return Err(hpm_rpc::RpcError::ReorgDetected {
+            chain: header.chain,
+            expected: header.block_hash,
+            observed,
+        }
+        .into());
     }
-    // Evict stale entries only after confirming the requested block is canonical.
-    let cache_write = cache.begin_pages(header, checked_generation);
 
-    let mut report = LazyPageHydrationReport::default();
     let mut seen = BTreeSet::new();
-
+    let mut existing_pids: Vec<PoolId> = Vec::new();
+    let mut existing_rows: Vec<(PoolKindTag, usize)> = Vec::new();
+    let mut cached_hits: Vec<CachedCandidateHit> = Vec::new();
     let mut pending_clmm: Vec<PendingClmm> = Vec::new();
-    let mut pending_ekubo = Vec::new();
+    let mut pending_ekubo: Vec<(PoolId, LazyPageKey, usize, singleton::EkuboPageRequest)> =
+        Vec::new();
     let mut pending_bin: Vec<PendingBin> = Vec::new();
 
+    // 1. Pre-classify candidates without mutating `snapshot` or issuing any RPC.
     for &pid in candidate_pool_ids {
         if !seen.insert(pid) {
             continue;
@@ -7692,7 +8004,19 @@ pub async fn hydrate_candidate_pages(
                 if table.flavor_at(row) == Some(ClmmFlavor::AmbientL)
                     || (ekubo && !snapshot.needs_route_pages(pid))
                 {
+                    existing_pids.push(pid);
+                    existing_rows.push((loc.protocol_tag, row));
                     continue;
+                }
+                if let Some(&TickWordCoverage::InclusiveWords(min_word, max_word)) =
+                    table.hydrated_word_bounds.get(row)
+                    && min_word > max_word
+                {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{:?} hydrated_word_bounds invalid: min_word {min_word} > max_word {max_word}",
+                        loc.protocol_tag
+                    ))
+                    .into());
                 }
                 let already_hydrated = table
                     .hydrated_word_bounds
@@ -7708,6 +8032,8 @@ pub async fn hydrate_candidate_pages(
                         first <= word.saturating_sub(window) && last >= word.saturating_add(window)
                     });
                 if already_hydrated {
+                    existing_pids.push(pid);
+                    existing_rows.push((loc.protocol_tag, row));
                     continue;
                 }
                 let hit = cache.pages.read_sync(&cache_key, |_, v| match v {
@@ -7717,14 +8043,13 @@ pub async fn hydrate_candidate_pages(
                     CachedPoolPage::DiscreteBin { .. } => None,
                 });
                 if let Some(Some((coverage, ticks))) = hit {
-                    splice_clmm_page_into_snapshot(
-                        snapshot,
-                        loc.protocol_tag,
+                    cached_hits.push(CachedCandidateHit::Clmm {
+                        pid,
+                        tag: loc.protocol_tag,
                         row,
                         coverage,
-                        &ticks,
-                    )?;
-                    report.cache_hits = report.cache_hits.saturating_add(1);
+                        ticks,
+                    });
                     continue;
                 }
                 match loc.protocol_tag {
@@ -7737,6 +8062,7 @@ pub async fn hydrate_candidate_pages(
                         {
                             if ekubo {
                                 pending_ekubo.push((
+                                    pid,
                                     cache_key,
                                     row,
                                     singleton::EkuboPageRequest {
@@ -7750,6 +8076,7 @@ pub async fn hydrate_candidate_pages(
                                 continue;
                             }
                             pending_clmm.push(PendingClmm {
+                                pid,
                                 key: cache_key,
                                 tag: PoolKindTag::UniV3,
                                 flavor: table.flavor_at(row).unwrap_or_default(),
@@ -7774,6 +8101,7 @@ pub async fn hydrate_candidate_pages(
                         ) && ts > 0
                         {
                             pending_clmm.push(PendingClmm {
+                                pid,
                                 key: cache_key,
                                 tag: PoolKindTag::AeroCl,
                                 flavor: ClmmFlavor::UniV3Q96,
@@ -7798,6 +8126,7 @@ pub async fn hydrate_candidate_pages(
                                 .find_map(|v| v.lens_or_quoter)
                         {
                             pending_clmm.push(PendingClmm {
+                                pid,
                                 key: cache_key,
                                 tag: PoolKindTag::UniV4,
                                 flavor: ClmmFlavor::UniV3Q96,
@@ -7817,14 +8146,56 @@ pub async fn hydrate_candidate_pages(
                 if bin_window == 0 {
                     continue;
                 }
-                let hit = cache.pages.read_sync(&cache_key, |_, v| match v {
-                    CachedPoolPage::DiscreteBin { bins } => Some(bins.as_slice().to_vec()),
-                    CachedPoolPage::Clmm { .. } => None,
-                });
-                if let Some(Some(bins)) = hit {
-                    splice_bin_page_into_snapshot(snapshot, row, &bins)?;
-                    report.cache_hits = report.cache_hits.saturating_add(1);
-                    continue;
+                let existing_bins = match snapshot.discrete_bin.bin_page_range.get(row) {
+                    Some(&bounds) if bounds.len > 0 => {
+                        let Some(page) = snapshot.discrete_bin.bins.page(bounds) else {
+                            return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                                "DiscreteBin bin_page_range row {row} out of BinPageStore bounds"
+                            ))
+                            .into());
+                        };
+                        if page.0.windows(2).any(|w| matches!(w, [a, b] if a >= b)) {
+                            return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                                "DiscreteBin bin page row {row} is not strictly ascending"
+                            ))
+                            .into());
+                        }
+                        Some(page)
+                    }
+                    _ => None,
+                };
+                let lookup = cache
+                    .pages
+                    .read_sync(&cache_key, |_, v| match v {
+                        CachedPoolPage::DiscreteBin { bins } => {
+                            if let Some((ids, rx, ry)) = existing_bins
+                                && ids.len() == bins.len()
+                                && ids
+                                    .iter()
+                                    .zip(rx)
+                                    .zip(ry)
+                                    .zip(bins)
+                                    .all(|(((&id, &x), &y), &bin)| (id, x, y) == bin)
+                            {
+                                BinCacheLookup::AlreadyInSnapshot
+                            } else {
+                                BinCacheLookup::CacheHit(bins.as_slice().to_vec())
+                            }
+                        }
+                        CachedPoolPage::Clmm { .. } => BinCacheLookup::Miss,
+                    })
+                    .unwrap_or(BinCacheLookup::Miss);
+                match lookup {
+                    BinCacheLookup::AlreadyInSnapshot => {
+                        existing_pids.push(pid);
+                        existing_rows.push((PoolKindTag::DiscreteBin, row));
+                        continue;
+                    }
+                    BinCacheLookup::CacheHit(bins) => {
+                        cached_hits.push(CachedCandidateHit::Bin { pid, row, bins });
+                        continue;
+                    }
+                    BinCacheLookup::Miss => {}
                 }
                 if let (Some(&addr), Some(&flavor), Some(&active_id), Some(&bin_step)) = (
                     snapshot.discrete_bin.addresses.get(row),
@@ -7833,6 +8204,7 @@ pub async fn hydrate_candidate_pages(
                     snapshot.discrete_bin.bin_step.get(row),
                 ) {
                     pending_bin.push(PendingBin {
+                        pid,
                         key: cache_key,
                         row,
                         address: addr.to_address(),
@@ -7846,10 +8218,205 @@ pub async fn hydrate_candidate_pages(
         }
     }
 
+    // 2. Snapshot-resident warm path: every candidate is already hydrated in `snapshot` at
+    //    `header` — skip all Multicall3 RPCs, still verify live canonicality fail-closed (since
+    //    `SnapshotHeader` carries no finality proof), and validate touched rows in O(k).
+    if cached_hits.is_empty()
+        && pending_ekubo.is_empty()
+        && pending_clmm.is_empty()
+        && pending_bin.is_empty()
+    {
+        verify_header_canonical_or_invalidate(client, header, cache).await?;
+        snapshot.validate_incremental_reserve_mutation(&existing_pids)?;
+        validate_mutated_candidate_pages(snapshot, &existing_rows)?;
+        return Ok(LazyPageHydrationReport::default());
+    }
+
+    // 3. Overlap `verify_header_canonical` with parallel `Ekubo || CLMM (TickLens+fallback) || DiscreteBin`
+    //    read-only Multicall3 fetches. Any canonicality failure invalidates `cache` and discards
+    //    all fetched results fail-closed without mutating `snapshot`.
+    let checked_generation = cache.generation(header.chain);
     let ekubo_requests: Vec<_> = pending_ekubo
         .iter()
-        .map(|&(_, _, request)| request)
+        .map(|&(_, _, _, request)| request)
         .collect();
+
+    let (
+        (ekubo_pages, ekubo_multicalls),
+        (clmm_results, clmm_multicalls),
+        (bin_results, bin_multicalls),
+    ) = Box::pin(fetch_candidate_pages_parallel(
+        client,
+        header,
+        cache,
+        &ekubo_requests,
+        &pending_clmm,
+        &pending_bin,
+        tick_window_words,
+        bin_window,
+    ))
+    .await?;
+
+    // 4. Re-check reorg tombstones in case another concurrent request observed a reorg while
+    //    Multicall3 was in flight, evict stale entries, then apply cached and freshly fetched
+    //    pages in exact deterministic order.
+    if let Some(observed) = cache.reorg_observed(header.chain, header.block_hash) {
+        return Err(hpm_rpc::RpcError::ReorgDetected {
+            chain: header.chain,
+            expected: header.block_hash,
+            observed,
+        }
+        .into());
+    }
+    let cache_write = cache.begin_pages(header, checked_generation);
+    let mut report = LazyPageHydrationReport {
+        cache_hits: 0,
+        hydrated_clmm_pools: 0,
+        hydrated_bin_pools: 0,
+        rpc_multicalls: ekubo_multicalls
+            .saturating_add(clmm_multicalls)
+            .saturating_add(bin_multicalls),
+    };
+    let mut mutated_pids: Vec<PoolId> = Vec::with_capacity(
+        cached_hits
+            .len()
+            .saturating_add(pending_ekubo.len())
+            .saturating_add(pending_clmm.len())
+            .saturating_add(pending_bin.len()),
+    );
+    let mut mutated_rows: Vec<(PoolKindTag, usize)> = Vec::with_capacity(mutated_pids.capacity());
+
+    for hit in cached_hits {
+        match hit {
+            CachedCandidateHit::Clmm {
+                pid,
+                tag,
+                row,
+                coverage,
+                ticks,
+            } => {
+                splice_clmm_page_into_snapshot(snapshot, tag, row, coverage, &ticks)?;
+                report.cache_hits = report.cache_hits.saturating_add(1);
+                mutated_pids.push(pid);
+                mutated_rows.push((tag, row));
+            }
+            CachedCandidateHit::Bin { pid, row, bins } => {
+                splice_bin_page_into_snapshot(snapshot, row, &bins)?;
+                report.cache_hits = report.cache_hits.saturating_add(1);
+                mutated_pids.push(pid);
+                mutated_rows.push((PoolKindTag::DiscreteBin, row));
+            }
+        }
+    }
+
+    for ((pid, key, row, _), page) in pending_ekubo.into_iter().zip(ekubo_pages) {
+        if let Some((coverage, ticks)) = page {
+            splice_clmm_page_into_snapshot(snapshot, PoolKindTag::UniV3, row, coverage, &ticks)?;
+            cache_write.insert(key, CachedPoolPage::Clmm { coverage, ticks });
+            report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
+            mutated_pids.push(pid);
+            mutated_rows.push((PoolKindTag::UniV3, row));
+        }
+    }
+
+    for (p, maybe_page) in pending_clmm.into_iter().zip(clmm_results) {
+        if let Some((cov, ticks)) = maybe_page {
+            splice_clmm_page_into_snapshot(snapshot, p.tag, p.row, cov, &ticks)?;
+            cache_write.insert(
+                p.key,
+                CachedPoolPage::Clmm {
+                    coverage: cov,
+                    ticks,
+                },
+            );
+            report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
+            mutated_pids.push(p.pid);
+            mutated_rows.push((p.tag, p.row));
+        }
+    }
+
+    for (b, maybe_bins) in pending_bin.into_iter().zip(bin_results) {
+        if let Some(bins) = maybe_bins {
+            splice_bin_page_into_snapshot(snapshot, b.row, &bins)?;
+            cache_write.insert(b.key, CachedPoolPage::DiscreteBin { bins });
+            report.hydrated_bin_pools = report.hydrated_bin_pools.saturating_add(1);
+            mutated_pids.push(b.pid);
+            mutated_rows.push((PoolKindTag::DiscreteBin, b.row));
+        }
+    }
+
+    // 5. O(k) incremental validation across all touched (mutated + resident) candidate pools
+    //    instead of a full-snapshot O(N) re-scan.
+    mutated_pids.extend(existing_pids);
+    mutated_rows.extend(existing_rows);
+    snapshot.validate_incremental_reserve_mutation(&mutated_pids)?;
+    validate_mutated_candidate_pages(snapshot, &mutated_rows)?;
+    Ok(report)
+}
+
+type LazyClmmPageResult = Option<(TickWordCoverage, Vec<(i32, i128, u128)>)>;
+type LazyBinPageResult = Option<Vec<(i32, u128, u128)>>;
+type ParallelCandidateFetch = (
+    (Vec<Option<singleton::ClmmPage>>, usize),
+    (Vec<LazyClmmPageResult>, usize),
+    (Vec<LazyBinPageResult>, usize),
+);
+
+async fn verify_header_canonical_or_invalidate(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    cache: &LazyPageCache,
+) -> Result<(), IndexerError> {
+    if let Err(error) = client.verify_header_canonical(header).await {
+        if let hpm_rpc::RpcError::ReorgDetected {
+            chain,
+            expected,
+            observed,
+        } = error
+        {
+            cache.record_reorg(chain, expected, observed);
+        } else {
+            cache.invalidate_block(header.chain, header.block_hash);
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn record_rpc_reorg_if_detected(cache: &LazyPageCache, err: &IndexerError) {
+    if let IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+        chain,
+        expected,
+        observed,
+    }) = err
+    {
+        cache.record_reorg(*chain, *expected, *observed);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "isolates the 4-way candidate-page try_join! future off the caller's stack frame"
+)]
+async fn fetch_candidate_pages_parallel(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    cache: &LazyPageCache,
+    ekubo_requests: &[singleton::EkuboPageRequest],
+    pending_clmm: &[PendingClmm],
+    pending_bin: &[PendingBin],
+    tick_window_words: u16,
+    bin_window: u16,
+) -> Result<ParallelCandidateFetch, IndexerError> {
+    let canonical_fut = verify_header_canonical_or_invalidate(client, header, cache);
+    let ekubo_fut = async {
+        if ekubo_requests.is_empty() {
+            return Ok::<_, IndexerError>((Vec::new(), 0usize));
+        }
+        singleton::hydrate_ekubo_pages(client, header, ekubo_requests)
+            .await
+            .inspect_err(|err| record_rpc_reorg_if_detected(cache, err))
+    };
     let clmm_targets: Vec<ClmmPageTarget> = pending_clmm
         .iter()
         .map(|p| ClmmPageTarget {
@@ -7863,71 +8430,43 @@ pub async fn hydrate_candidate_pages(
             tick_window_words,
         })
         .collect();
-
-    // Hydrate Ekubo, UniV3/AeroCL/UniV4 (via TickLens + fallback), and DiscreteBin pages
-    // concurrently, then splice all hydrated pages in exact deterministic order.
-    let (
-        (ekubo_pages, ekubo_multicalls),
-        (clmm_outcomes, clmm_multicalls),
-        (bin_pages, bin_multicalls),
-    ) = tokio::try_join!(
-        Box::pin(async {
-            if ekubo_requests.is_empty() {
-                Ok((Vec::new(), 0usize))
-            } else {
-                singleton::hydrate_ekubo_pages(client, header, &ekubo_requests).await
-            }
-        }),
-        Box::pin(fetch_clmm_tick_pages_batch(client, header, &clmm_targets)),
-        Box::pin(fetch_lazy_bin_pages_batch(
-            client,
-            header,
-            &pending_bin,
-            bin_window
-        )),
+    let clmm_fut = async {
+        let (outcomes, multicalls) = fetch_clmm_tick_pages_batch(client, header, &clmm_targets)
+            .await
+            .inspect_err(|err| record_rpc_reorg_if_detected(cache, err))?;
+        let pages = outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                ClmmPageOutcome::Hydrated { coverage, ticks } => Some((coverage, ticks)),
+                ClmmPageOutcome::Failed(_) => None,
+            })
+            .collect();
+        Ok::<_, IndexerError>((pages, multicalls))
+    };
+    let bin_fut = async {
+        fetch_lazy_bin_pages(client, header, pending_bin, bin_window)
+            .await
+            .inspect_err(|err| record_rpc_reorg_if_detected(cache, err))
+    };
+    let ((), ekubo, clmm, bin) = tokio::try_join!(
+        canonical_fut,
+        Box::pin(ekubo_fut),
+        Box::pin(clmm_fut),
+        Box::pin(bin_fut),
     )?;
-
-    report.rpc_multicalls = report
-        .rpc_multicalls
-        .saturating_add(ekubo_multicalls)
-        .saturating_add(clmm_multicalls)
-        .saturating_add(bin_multicalls);
-
-    for ((key, row, _), page) in pending_ekubo.into_iter().zip(ekubo_pages) {
-        if let Some((coverage, ticks)) = page {
-            splice_clmm_page_into_snapshot(snapshot, PoolKindTag::UniV3, row, coverage, &ticks)?;
-            cache_write.insert(key, CachedPoolPage::Clmm { coverage, ticks });
-            report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
-        }
-    }
-    for (p, outcome) in pending_clmm.into_iter().zip(clmm_outcomes) {
-        if let ClmmPageOutcome::Hydrated { coverage, ticks } = outcome {
-            splice_clmm_page_into_snapshot(snapshot, p.tag, p.row, coverage, &ticks)?;
-            cache_write.insert(p.key, CachedPoolPage::Clmm { coverage, ticks });
-            report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
-        }
-    }
-    for (b, bins_opt) in pending_bin.into_iter().zip(bin_pages) {
-        if let Some(bins) = bins_opt {
-            splice_bin_page_into_snapshot(snapshot, b.row, &bins)?;
-            cache_write.insert(b.key, CachedPoolPage::DiscreteBin { bins });
-            report.hydrated_bin_pools = report.hydrated_bin_pools.saturating_add(1);
-        }
-    }
-    snapshot.validate_invariants()?;
-    Ok(report)
+    Ok((ekubo, clmm, bin))
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "batches active-bin pages across three ABI families"
+    reason = "fetches active-bin pages across three ABI families without mutating snapshot so it can overlap with Ekubo, CLMM, and canonicality check"
 )]
-async fn fetch_lazy_bin_pages_batch(
+async fn fetch_lazy_bin_pages(
     client: &ErpcClient,
     header: &SnapshotHeader,
     pending: &[PendingBin],
     bin_window: u16,
-) -> Result<(Vec<Option<Vec<(i32, u128, u128)>>>, usize), IndexerError> {
+) -> Result<(Vec<LazyBinPageResult>, usize), IndexerError> {
     if pending.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -7991,10 +8530,12 @@ async fn fetch_lazy_bin_pages_batch(
         )
         .await?;
     let mut per_pool_bins: Vec<Vec<(i32, u128, u128)>> = vec![Vec::new(); pending.len()];
-    let mut failed = BTreeSet::new();
+    let mut failed = vec![false; pending.len()];
     for (&(b_idx, bin_id, flavor), res) in bin_meta.iter().zip(bin_out.iter()) {
         if !res.succeeded {
-            failed.insert(b_idx);
+            if let Some(flag) = failed.get_mut(b_idx) {
+                *flag = true;
+            }
             continue;
         }
         let parsed = match flavor {
@@ -8015,7 +8556,9 @@ async fn fetch_lazy_bin_pages_batch(
             }
         };
         let Some((rx, ry)) = parsed else {
-            failed.insert(b_idx);
+            if let Some(flag) = failed.get_mut(b_idx) {
+                *flag = true;
+            }
             continue;
         };
         if (rx > 0 || ry > 0)
@@ -8026,18 +8569,119 @@ async fn fetch_lazy_bin_pages_batch(
     }
     let pages = per_pool_bins
         .into_iter()
-        .enumerate()
-        .map(|(idx, mut bins)| {
-            if failed.contains(&idx) {
-                None
-            } else {
-                bins.sort_unstable_by_key(|&(id, _, _)| id);
-                bins.dedup_by_key(|(id, _, _)| *id);
-                Some(bins)
+        .zip(failed)
+        .map(|(mut bins, is_failed)| {
+            if is_failed {
+                return None;
             }
+            bins.sort_unstable_by_key(|&(id, _, _)| id);
+            bins.dedup_by_key(|(id, _, _)| *id);
+            Some(bins)
         })
         .collect();
     Ok((pages, 1))
+}
+
+fn validate_mutated_candidate_pages(
+    snapshot: &PoolSnapshot,
+    mutated_rows: &[(PoolKindTag, usize)],
+) -> Result<(), IndexerError> {
+    for &(tag, row) in mutated_rows {
+        match tag {
+            PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => {
+                let table = match tag {
+                    PoolKindTag::UniV3 => &snapshot.uni_v3,
+                    PoolKindTag::AeroCl => &snapshot.aero_cl,
+                    _ => &snapshot.uni_v4.clmm,
+                };
+                if table.ticks.tick_idx.len() != table.ticks.liquidity_net.len()
+                    || table.ticks.tick_idx.len() != table.ticks.liquidity_gross.len()
+                {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} TickPageStore length mismatch"
+                    ))
+                    .into());
+                }
+                let Some(&cov) = table.hydrated_word_bounds.get(row) else {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} hydrated_word_bounds row {row} out of bounds"
+                    ))
+                    .into());
+                };
+                if let TickWordCoverage::InclusiveWords(min_word, max_word) = cov
+                    && min_word > max_word
+                {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} hydrated_word_bounds invalid: min_word {min_word} > max_word {max_word}"
+                    ))
+                    .into());
+                }
+                let Some(&range) = table.tick_page_range.get(row) else {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} tick_page_range row {row} out of bounds"
+                    ))
+                    .into());
+                };
+                let Some((ticks, _, gross)) = table.ticks.page_with_gross(range) else {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} tick_page_range row {row} out of TickPageStore bounds"
+                    ))
+                    .into());
+                };
+                for pair in ticks.windows(2) {
+                    if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1))
+                        && a >= b
+                    {
+                        return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                            "{tag:?} tick page is not strictly ascending: {a} >= {b}"
+                        ))
+                        .into());
+                    }
+                }
+                if gross.contains(&0) {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} TickPageStore contains uninitialized tick with liquidity_gross == 0"
+                    ))
+                    .into());
+                }
+            }
+            PoolKindTag::DiscreteBin => {
+                let db = &snapshot.discrete_bin;
+                if db.bins.bin_id.len() != db.bins.reserve_x.len()
+                    || db.bins.bin_id.len() != db.bins.reserve_y.len()
+                {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} BinPageStore length mismatch"
+                    ))
+                    .into());
+                }
+                let Some(&range) = db.bin_page_range.get(row) else {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} bin_page_range row {row} out of bounds"
+                    ))
+                    .into());
+                };
+                let Some((bin_ids, _, _)) = db.bins.page(range) else {
+                    return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                        "{tag:?} bin_page_range row {row} out of BinPageStore bounds"
+                    ))
+                    .into());
+                };
+                for pair in bin_ids.windows(2) {
+                    if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1))
+                        && a >= b
+                    {
+                        return Err(hpm_pool_state::PoolStateError::Archive(format!(
+                            "{tag:?} bin page is not strictly ascending: {a} >= {b}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Hydrates candidate pages using the block header carried by a routing snapshot.
