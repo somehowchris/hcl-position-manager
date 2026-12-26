@@ -302,6 +302,7 @@ pub async fn post_plan(
                     diagnostics: outcome.diagnostics.diagnostics,
                 });
             };
+            let program = Arc::new(program);
 
             let target = if let Some(raw_backend) = req.backend.as_deref() {
                 let Some(parsed) = parse_execution_target_label(raw_backend) else {
@@ -372,6 +373,7 @@ pub async fn post_plan(
                 );
             }
 
+            let has_compile_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
             let planned = state
                 .runtime()
                 .plan_and_route(PlanAndRouteRequest {
@@ -432,6 +434,7 @@ pub async fn post_plan(
             let bundle_count = response.dag.atomic_bundles.len();
             let boundary_count = response.dag.async_boundaries.len();
 
+            let default_backend = program.workspace.default_backend;
             state.cache_plan(
                 session_key.as_str(),
                 plan_id_str.as_str(),
@@ -441,9 +444,14 @@ pub async fn post_plan(
                     input_bindings,
                     sender,
                     executor,
-                    backend: target.unwrap_or(program.workspace.default_backend),
+                    backend: target.unwrap_or(default_backend),
                     async_strategy,
                     base_currency,
+                    program: if has_compile_diagnostics {
+                        None
+                    } else {
+                        Some(program)
+                    },
                     response: Arc::clone(&response),
                 },
             );
@@ -576,60 +584,70 @@ pub async fn post_simulate(
         });
     };
 
-    let outcome = if !req.input_bindings.is_empty() {
-        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-        compile_str(
-            path_ref,
-            source_ref,
-            Some(state.runtime().registry()),
-            &opts,
-        )
-    } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
-        let mut restored = BTreeMap::new();
-        for (k, v) in bindings_ref {
-            let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
-        }
-        let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
-        compile_str(
-            path_ref,
-            source_ref,
-            Some(state.runtime().registry()),
-            &opts,
-        )
+    let (program, initial_diagnostics): (Arc<CompiledProgram>, Vec<hpm_domain::Diagnostic>) = if req
+        .source
+        .is_none()
+        && let Some(cached) = cached_plan.as_deref()
+        && let Some(cached_program) = cached.program.as_ref()
+    {
+        (Arc::clone(cached_program), Vec::new())
     } else {
-        compile_str(
-            path_ref,
-            source_ref,
-            Some(state.runtime().registry()),
-            state.base_compile_options(CompileMode::Check),
-        )
-    };
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed Before Simulation",
-            detail: format!(
-                "strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
+        let outcome = if !req.input_bindings.is_empty() {
+            let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                &opts,
+            )
+        } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
+            let mut restored = BTreeMap::new();
+            for (k, v) in bindings_ref {
+                let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
+            }
+            let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                &opts,
+            )
+        } else {
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                state.base_compile_options(CompileMode::Check),
+            )
+        };
+        if outcome.diagnostics.has_errors() {
+            return Err(ApiError::Unprocessable {
+                diag_code: outcome
+                    .diagnostics
+                    .diagnostics
+                    .first()
+                    .map_or(DiagCode::E0001, |d| d.code),
+                title: "HCL Compilation Failed Before Simulation",
+                detail: format!(
+                    "strategy failed compilation with {} diagnostic(s)",
+                    outcome.diagnostics.diagnostics.len()
+                ),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        }
+        let Some(compiled_program) = outcome.program else {
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E0001,
+                title: "HCL Compilation Produced No Program",
+                detail: String::from("compiler returned no CompiledProgram"),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        };
+        (Arc::new(compiled_program), outcome.diagnostics.diagnostics)
     };
 
     // 2. Honor explicit backend override, cached plan backend, or workspace `default_backend`
@@ -874,7 +892,7 @@ pub async fn post_simulate(
                 },
             )?,
             planner_config: Some(planner_cfg),
-            initial_diagnostics: outcome.diagnostics.diagnostics,
+            initial_diagnostics,
             route_request: None,
             pool_snapshot: None,
         })
@@ -3797,5 +3815,173 @@ mod tests {
             serde_json::to_vec(&owned).ok(),
             "ExecuteUnsignedResponseView must serialize byte-for-byte identically to ExecuteUnsignedResponse"
         );
+    }
+
+    async fn post_authed_json<T: serde::de::DeserializeOwned>(
+        app: axum::Router,
+        token: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> T {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use tower::ServiceExt as _;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::SESSION_HEADER, token)
+            .body(Body::from(payload.to_string()))
+            .expect("request");
+        let resp = app.oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body bytes");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "POST {uri} failed ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).expect("deserialize json")
+    }
+
+    const TEST_CACHED_PLAN_WETH_HCL: &str = r#"
+workspace "cached_plan_weth_wrap" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "weth_direct" {
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}
+call "wrap_eth" {
+  chain = "base"
+  call  = weth_direct::deposit()
+  value = 100000000000000000
+}
+"#;
+
+    #[tokio::test]
+    async fn cached_plan_program_reused_on_simulate_plan_id_with_identical_digest_and_zero_recompile()
+     {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let token = "unit-cached-plan-token-0123456789abcdef0123456789abcdef";
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let state = ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState");
+        let app = crate::build_router(state.share());
+        let source = TEST_CACHED_PLAN_WETH_HCL;
+
+        // 1. POST /v1/plan populates CachedPlan.program with `Some(Arc<CompiledProgram>)`.
+        let planned: PlanApiResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/plan",
+            serde_json::json!({ "source": source }),
+        )
+        .await;
+        let session_key = AuthenticatedSession::from_token(token).session_key;
+        let cached = state
+            .get_plan(session_key.as_str(), planned.plan_id.as_str())
+            .expect("plan cached");
+        let cached_program = cached
+            .program
+            .as_ref()
+            .map(Arc::clone)
+            .expect("CachedPlan must retain Arc<CompiledProgram>");
+
+        // 2. POST /v1/simulate by `plan_id` matches direct `source` simulation bit-for-bit.
+        let sim_plan: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({ "plan_id": planned.plan_id, "chain": "base" }),
+        )
+        .await;
+        let sim_src: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({ "source": source, "chain": "base" }),
+        )
+        .await;
+        assert_eq!(
+            sim_plan.report.approval_digest,
+            sim_src.report.approval_digest
+        );
+        assert_eq!(sim_plan.execution_id, sim_src.execution_id);
+        assert_eq!(sim_plan.plan_id, sim_src.plan_id);
+        assert_eq!(sim_plan.report.success, sim_src.report.success);
+
+        // 3. Proof of zero recompile: `program: Some(Arc)` succeeds even with invalid sentinel
+        //    source, while `program: None` falls back cleanly to compiling `cached.source`.
+        let sentinel_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fallback_id = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (id, src_text, prog_opt) in [
+            (
+                sentinel_id,
+                "not { valid hcl syntax !!!",
+                Some(Arc::clone(&cached_program)),
+            ),
+            (fallback_id, source, None),
+        ] {
+            state.cache_plan(
+                session_key.as_str(),
+                id,
+                CachedPlan {
+                    path: String::from("cached.hcl"),
+                    source: String::from(src_text),
+                    input_bindings: BTreeMap::new(),
+                    sender: cached.sender,
+                    executor: cached.executor,
+                    backend: cached.backend,
+                    async_strategy: cached.async_strategy,
+                    base_currency: cached.base_currency,
+                    program: prog_opt,
+                    response: Arc::clone(&cached.response),
+                },
+            );
+            let sim: SimulateResponse = post_authed_json(
+                app.clone(),
+                token,
+                "/v1/simulate",
+                serde_json::json!({ "plan_id": id, "chain": "base" }),
+            )
+            .await;
+            assert_eq!(sim.report.approval_digest, sim_plan.report.approval_digest);
+        }
     }
 }

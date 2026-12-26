@@ -13,7 +13,7 @@ use hpm_domain::{
     InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION, SignedBaseAmountDto,
     SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
-use hpm_hcl::{CompileMode, CompileOptions, compile_str};
+use hpm_hcl::{CompileMode, CompileOptions, CompiledProgram, compile_str};
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
@@ -64,6 +64,9 @@ pub struct CachedPlan {
     pub async_strategy: AsyncExecutionStrategy,
     /// Base denominator currency used when building this plan.
     pub base_currency: AssetId,
+    /// Pre-compiled `CompileMode::Check` program retained for zero-recompile reuse in
+    /// `POST /v1/simulate` by `plan_id` (shared zero-copy via `Arc`).
+    pub program: Option<Arc<CompiledProgram>>,
     /// Planned response payload (shared zero-copy via `Arc`).
     pub response: Arc<PlanApiResponse>,
 }
