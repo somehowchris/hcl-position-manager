@@ -174,7 +174,7 @@ impl SecantState {
                         .min(self.upper.saturating_sub(one)),
                 )
             };
-            if lo_safe <= hi_safe
+            if hi_safe > lo_safe.saturating_add(one)
                 && let Some(cand) = secant_estimate(self, target, gap)
             {
                 let clamped = cand.clamp(lo_safe, hi_safe);
@@ -882,6 +882,137 @@ mod tests {
             "{} disagreements, first: {:?}",
             failures.len(),
             failures.first()
+        );
+    }
+
+    #[test]
+    fn exact_out_u128_max_and_power_of_two_ceilings_match_least_cover_parity() {
+        // Test power-of-two / 2^k - 1 / 2^k - 2 ceilings where `hi_safe <= lo_safe + 1`
+        // holds across every tight bisection step, plus normal caps and `u128::MAX`.
+        let reserve_in = U256::from(20_000_000u64) * U256::from(1_000_000u64);
+        let reserve_out = U256::from(20_000_000u64) * U256::from(1_000_000u64);
+        let cp = |x: U256| constant_product_out(reserve_in, reserve_out, x);
+
+        let caps = [
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(3u64),
+            U256::from(4u64),
+            U256::from(7u64),
+            U256::from(8u64),
+            U256::from(255u64),
+            U256::from(256u64),
+            U256::from(1_000_000u64) * U256::from(1_000_000u64),
+            (U256::from(1u64) << 64) - U256::from(2u64),
+            U256::from(u64::MAX),
+            U256::from(1u64) << 64,
+            U256::from(u128::MAX) - U256::from(1u64),
+            U256::from(u128::MAX),
+        ];
+
+        // 1. Constant-product pool across normal caps and `u128::MAX`: verify exact least cover.
+        let target_cp = U256::from(120_000u64) * U256::from(1_000_000u64);
+        let norm_cap = U256::from(1_000_000u64) * U256::from(1_000_000u64);
+        let norm_sol =
+            solve_exact_in_for_out(target_cp, norm_cap, |x| Ok(cp(x))).expect("normal cap covers");
+        let max_sol = solve_exact_in_for_out(target_cp, U256::from(u128::MAX), |x| Ok(cp(x)))
+            .expect("u128::MAX ceiling covers");
+        assert_eq!(
+            (norm_sol.amount_in, norm_sol.amount_out),
+            (max_sol.amount_in, max_sol.amount_out),
+            "u128::MAX and normal cap must find the identical least covering input"
+        );
+        assert!(max_sol.amount_out >= target_cp, "covers target");
+        assert!(
+            cp(max_sol.amount_in - U256::from(1u64)) < target_cp,
+            "strictly least covering input"
+        );
+        assert!(
+            max_sol.iterations <= MAX_BISECTION_ITERATIONS,
+            "respects 128-iteration ceiling"
+        );
+
+        // 2. Identity & unreachable targets across all tight-bracket caps (`hi_safe <= lo_safe + 1`).
+        for cap in caps {
+            let cap_bits = u32::try_from(cap.saturating_sub(U256::from(1u64)).bit_len())
+                .unwrap_or(MAX_BISECTION_ITERATIONS);
+            let test_targets = [
+                U256::from(1u64),
+                cap.wrapping_shr(1).max(U256::from(1u64)),
+                cap,
+            ];
+            for target in test_targets {
+                let sol = solve_exact_in_for_out(target, cap, Ok).expect("identity covers");
+                assert_eq!(
+                    (sol.amount_in, sol.amount_out),
+                    (target, target),
+                    "exact least cover for cap={cap}, target={target}"
+                );
+                assert!(
+                    sol.iterations <= cap_bits,
+                    "iterations {} > cap_bits {cap_bits} for cap={cap}",
+                    sol.iterations
+                );
+            }
+
+            let too_high = cap.saturating_add(U256::from(1u64));
+            let err = solve_exact_in_for_out(too_high, cap, Ok).expect_err("above cap");
+            assert!(
+                matches!(err, RoutingError::CoverUnreachable { amount_out, max_out }
+                    if amount_out == too_high && max_out == cap),
+                "unexpected error for cap={cap}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_out_tight_bracket_next_probe_skips_secant_jitter() {
+        // Direct tight-bracket check on `SecantState::next_probe` where `hi_safe == lo_safe + 1`:
+        // must select exact midpoint directly without invoking 512-bit secant divisions.
+        let mut tight_state = SecantState {
+            short: U256::ZERO,
+            out_short: U256::ZERO,
+            upper: U256::from(u128::MAX),
+            out_upper: Some(U256::from(u128::MAX)),
+            prev_cover: None,
+            prev_gap: U256::from(u128::MAX),
+            last_step: ProbeStep::Midpoint,
+            stall_count: 0,
+            secant_streak: 0,
+            upper_streak: 1,
+            short_streak: 0,
+        };
+        let gap = tight_state.upper.saturating_sub(tight_state.short);
+        let expected_mid = tight_state.short.saturating_add(gap.wrapping_shr(1));
+        let probe = tight_state.next_probe(U256::from(10u64).pow(U256::from(30u64)), gap, 128);
+        assert_eq!(
+            probe, expected_mid,
+            "tight bracket (hi_safe == lo_safe + 1) must select exact midpoint"
+        );
+        assert!(
+            tight_state.last_step == ProbeStep::Midpoint,
+            "tight bracket must classify step as Midpoint, not Secant"
+        );
+
+        // Tight 3-point bracket (`gap == 3`, `rem > gap_bits`, so `lo_safe = 11, hi_safe = 12 == lo_safe + 1`).
+        let mut small_tight = SecantState {
+            short: U256::from(10u64),
+            out_short: U256::from(10u64),
+            upper: U256::from(13u64),
+            out_upper: Some(U256::from(13u64)),
+            prev_cover: None,
+            prev_gap: U256::from(6u64),
+            last_step: ProbeStep::Midpoint,
+            stall_count: 0,
+            secant_streak: 0,
+            upper_streak: 1,
+            short_streak: 0,
+        };
+        let small_probe = small_tight.next_probe(U256::from(12u64), U256::from(3u64), 10);
+        assert_eq!(
+            small_probe,
+            U256::from(11u64),
+            "gap=3 tight bracket must select midpoint 11"
         );
     }
 

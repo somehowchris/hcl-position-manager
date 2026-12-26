@@ -51,22 +51,69 @@ pub fn u256_mul_div(a: U256, b: U256, d: U256, rounding: Rounding) -> Result<U25
     Ok(U256::from_limbs(limbs))
 }
 
-/// Exact integer floor square root of `U256` (Babylonian / Newton's method, panic-free).
+/// Exact `a * a` as `U256` for any `a: u128` (`(2^128 - 1)^2 < 2^256`, never overflows).
+#[inline]
+fn square_u128_to_u256(a: u128) -> U256 {
+    let lo = u64::try_from(a & u128::from(u64::MAX)).unwrap_or(0);
+    let hi = u64::try_from(a >> 64).unwrap_or(0);
+    let lo_sq = u128::from(lo).wrapping_mul(u128::from(lo));
+    let cross = u128::from(lo).wrapping_mul(u128::from(hi));
+    let hi_sq = u128::from(hi).wrapping_mul(u128::from(hi));
+
+    let l0 = u64::try_from(lo_sq & u128::from(u64::MAX)).unwrap_or(0);
+    let lo_sq_hi = lo_sq >> 64;
+    let cross_lo = cross & u128::from(u64::MAX);
+    let cross_hi = cross >> 64;
+
+    let mid = lo_sq_hi.wrapping_add(cross_lo).wrapping_add(cross_lo);
+    let l1 = u64::try_from(mid & u128::from(u64::MAX)).unwrap_or(0);
+    let carry = mid >> 64;
+
+    let top = hi_sq
+        .wrapping_add(cross_hi)
+        .wrapping_add(cross_hi)
+        .wrapping_add(carry);
+    let l2 = u64::try_from(top & u128::from(u64::MAX)).unwrap_or(0);
+    let l3 = u64::try_from(top >> 64).unwrap_or(0);
+    U256::from_limbs([l0, l1, l2, l3])
+}
+
+/// Exact integer floor square root of `U256` (panic-free, 0-wei exact across all 256-bit inputs).
+///
+/// Uses `u64::isqrt` / `u128::isqrt` directly for inputs `< 2^128` and a 128-bit top-bit seed
+/// with a single `U256` Heron division plus exact final adjustment for inputs `>= 2^128`.
 #[must_use]
 pub fn u256_isqrt(n: U256) -> U256 {
-    if n <= U256::from(1u64) {
-        return n;
-    }
-    let bit_len = n.bit_len();
-    let shift = bit_len.saturating_add(1) / 2;
-    let mut x = U256::from(1u64).wrapping_shl(shift);
-    loop {
-        let q = n.checked_div(x).unwrap_or(U256::ZERO);
-        let next = x.saturating_add(q).wrapping_shr(1);
-        if next >= x {
-            return x;
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    if l2 == 0 && l3 == 0 {
+        if l1 == 0 {
+            return U256::from(l0.isqrt());
         }
-        x = next;
+        let v = (u128::from(l1) << 64) | u128::from(l0);
+        return U256::from(v.isqrt());
+    }
+    // `n >= 2^128`, so `bit_len in 129..=256`. Shift right by an even `2 * shift` so `top`
+    // has 127 or 128 bits (`2^126 <= top < 2^128`), giving `s = isqrt(top) >= 2^63` and
+    // `x0 = s * 2^shift <= sqrt(n) < x0 + 2^shift`. One Heron step has error
+    // `(sqrt(n) - x0)^2 / (2 * x0) < 2^(2*shift) / (2 * 2^63 * 2^shift) = 2^shift / 2^64 <= 1`,
+    // so `x1 = floor((x0 + floor(n / x0)) / 2)` is strictly in `{floor(sqrt(n)), floor(sqrt(n)) + 1}`.
+    let shift = n.bit_len().saturating_sub(127) >> 1;
+    let shift_bits = shift << 1;
+    let [t0, t1, _, _] = *n.wrapping_shr(shift_bits).as_limbs();
+    let top = (u128::from(t1) << 64) | u128::from(t0);
+    let x0 = U256::from(top.isqrt()).wrapping_shl(shift);
+    let q = n.checked_div(x0).unwrap_or(U256::ZERO);
+    let x1 = x0.wrapping_add(q).wrapping_shr(1);
+    let [x0_l, x1_l, x2_l, _] = *x1.as_limbs();
+    if x2_l != 0 {
+        // `x1 == 2^128` occurs only when `floor(sqrt(n)) == u128::MAX` (e.g. `n == U256::MAX`).
+        return U256::from(u128::MAX);
+    }
+    let x1_u128 = (u128::from(x1_l) << 64) | u128::from(x0_l);
+    if square_u128_to_u256(x1_u128) > n {
+        U256::from(x1_u128.saturating_sub(1))
+    } else {
+        x1
     }
 }
 
@@ -473,6 +520,141 @@ mod tests {
             let rel = ((got - expected) / expected).abs();
             assert!(rel <= 1e-14, "10^{d}: got={got}, expected={expected}");
             expected *= 10.0_f64;
+        }
+    }
+
+    fn reference_u256_isqrt(n: U256) -> U256 {
+        if n <= U256::from(1u64) {
+            return n;
+        }
+        let bit_len = n.bit_len();
+        let shift = bit_len.saturating_add(1) / 2;
+        let mut x = U256::from(1u64).wrapping_shl(shift);
+        loop {
+            let q = n.checked_div(x).unwrap_or(U256::ZERO);
+            let next = x.saturating_add(q).wrapping_shr(1);
+            if next >= x {
+                return x;
+            }
+            x = next;
+        }
+    }
+
+    fn assert_isqrt_exact(n: U256) {
+        let r = u256_isqrt(n);
+        let expected = reference_u256_isqrt(n);
+        assert_eq!(r, expected, "u256_isqrt({n}) diverged from reference");
+        // Direct mathematical proof: r^2 <= n < (r + 1)^2.
+        let r_sq = r.checked_mul(r).expect("floor(sqrt(n))^2 fits in U256");
+        assert!(r_sq <= n, "r^2 > n for n={n}, r={r}");
+        if let Some(r_plus_1) = r.checked_add(U256::from(1u64))
+            && let Some(next_sq) = r_plus_1.checked_mul(r_plus_1)
+        {
+            assert!(next_sq > n, "(r + 1)^2 <= n for n={n}, r={r}");
+        }
+    }
+
+    #[test]
+    fn u256_isqrt_exact_across_boundaries_squares_and_extremes() {
+        let one = U256::from(1u64);
+        let boundary_inputs = [
+            U256::ZERO,
+            one,
+            U256::from(2u64),
+            U256::from(3u64),
+            U256::from(4u64),
+            U256::from(u64::MAX).saturating_sub(one),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX).saturating_add(one),
+            U256::from(u128::MAX).saturating_sub(one),
+            U256::from(u128::MAX),
+            one.wrapping_shl(128),
+            one.wrapping_shl(128).saturating_add(one),
+            U256::MAX.saturating_sub(one),
+            U256::MAX,
+        ];
+        for n in boundary_inputs {
+            assert_isqrt_exact(n);
+        }
+        assert_eq!(u256_isqrt(U256::ZERO), U256::ZERO);
+        assert_eq!(u256_isqrt(one), one);
+        assert_eq!(u256_isqrt(U256::from(u128::MAX)), U256::from(u64::MAX));
+        assert_eq!(u256_isqrt(one.wrapping_shl(128)), one.wrapping_shl(64));
+        assert_eq!(u256_isqrt(U256::MAX), U256::from(u128::MAX));
+
+        // Check k^2 - 1, k^2, k^2 + 1 around every power-of-two root from 2^0 up to 2^128 - 1.
+        let mut roots: Vec<U256> = Vec::new();
+        for bit in 0usize..128 {
+            let p = one.wrapping_shl(bit);
+            roots.push(p);
+            if p > one {
+                roots.push(p.saturating_sub(one));
+            }
+            if let Some(p_plus) = p.checked_add(one)
+                && p_plus <= U256::from(u128::MAX)
+            {
+                roots.push(p_plus);
+            }
+        }
+        roots.push(U256::from(u128::MAX).saturating_sub(one));
+        roots.push(U256::from(u128::MAX));
+
+        for k in roots {
+            let sq = k.checked_mul(k).expect("k <= u128::MAX squares in U256");
+            if sq > U256::ZERO {
+                assert_eq!(
+                    u256_isqrt(sq.saturating_sub(one)),
+                    k.saturating_sub(one),
+                    "k^2 - 1 for k={k}"
+                );
+            }
+            assert_eq!(u256_isqrt(sq), k, "k^2 for k={k}");
+            if let Some(sq_plus) = sq.checked_add(one) {
+                assert_eq!(u256_isqrt(sq_plus), k, "k^2 + 1 for k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn u256_isqrt_randomized_parity_across_all_bit_widths() {
+        let mut s0 = 0x243F_6A88_85A3_08D3u64;
+        let mut s1 = 0x1319_8A2E_0370_7344u64;
+        let mut s2 = 0xA409_3822_299F_31D0u64;
+        let mut s3 = 0x082E_FA98_EC4E_6C89u64;
+
+        let next_u64 = |st: &mut u64| -> u64 {
+            *st = st
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *st
+        };
+
+        // 2,048 deterministic random samples spanning every bit width 1..=256 plus near-squares.
+        for bit_width in 1usize..=256 {
+            for _ in 0..8 {
+                let raw = U256::from_limbs([
+                    next_u64(&mut s0),
+                    next_u64(&mut s1),
+                    next_u64(&mut s2),
+                    next_u64(&mut s3),
+                ]);
+                let shift = 256usize.saturating_sub(bit_width);
+                let val = raw.wrapping_shr(shift)
+                    | U256::from(1u64).wrapping_shl(bit_width.saturating_sub(1));
+                assert_isqrt_exact(val);
+
+                // Also test exact square perturbation around `u128` root of `val`.
+                let root = u256_isqrt(val);
+                if let Some(sq) = root.checked_mul(root) {
+                    if sq > U256::ZERO {
+                        assert_isqrt_exact(sq.saturating_sub(U256::from(1u64)));
+                    }
+                    assert_isqrt_exact(sq);
+                    if let Some(sq_plus) = sq.checked_add(U256::from(1u64)) {
+                        assert_isqrt_exact(sq_plus);
+                    }
+                }
+            }
         }
     }
 }
