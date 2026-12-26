@@ -25,19 +25,31 @@ const MIN_DECLARED_PROTOCOLS: usize = 50;
 
 pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     let contracts_dir = workspace_root.join("contracts");
-    let contract_registry = ContractRegistry::load_from_dir(&contracts_dir)
-        .map_err(|err| format!("failed loading ContractRegistry: {err}"))?;
-
-    let protocol_registry = ProtocolModuleRegistry::load_from_workspace(workspace_root)
-        .map_err(|err| format!("failed loading ProtocolModuleRegistry: {err}"))?;
-
-    let manifest_hcl_files: BTreeSet<String> = protocol_registry
-        .entries()
-        .keys()
-        .map(|k| String::from(k.as_str()))
-        .collect();
-    let disk_hcl_files =
-        check_disk_parity(workspace_root, &manifest_hcl_files).map_err(|err| err.to_string())?;
+    let (contract_res, protocol_res) = std::thread::scope(|scope| {
+        let contracts_handle = scope.spawn(|| {
+            ContractRegistry::load_from_dir(&contracts_dir)
+                .map_err(|err| format!("failed loading ContractRegistry: {err}"))
+        });
+        let protocol_res = (|| {
+            let protocol_registry = ProtocolModuleRegistry::load_from_workspace(workspace_root)
+                .map_err(|err| format!("failed loading ProtocolModuleRegistry: {err}"))?;
+            let manifest_hcl_files: BTreeSet<String> = protocol_registry
+                .entries()
+                .keys()
+                .map(|k| String::from(k.as_str()))
+                .collect();
+            let disk_hcl_files = check_disk_parity(workspace_root, &manifest_hcl_files)
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>((protocol_registry, disk_hcl_files))
+        })();
+        let contract_res = match contracts_handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (contract_res, protocol_res)
+    });
+    let contract_registry = contract_res?;
+    let (protocol_registry, disk_hcl_files) = protocol_res?;
 
     let summary = protocol_registry
         .verify_all_modules(&contract_registry)
@@ -348,7 +360,11 @@ mod tests {
     fn verify_protocols_passes_on_workspace() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root = manifest_dir.parent().unwrap_or(&manifest_dir);
-        let report = run(root);
-        assert!(report.is_ok(), "verify-protocols failed: {report:?}");
+        let report_a = run(root).expect("verify-protocols run 1");
+        let report_b = run(root).expect("verify-protocols run 2");
+        assert_eq!(
+            report_a, report_b,
+            "parallel verify-protocols report must be byte-identical across runs"
+        );
     }
 }
