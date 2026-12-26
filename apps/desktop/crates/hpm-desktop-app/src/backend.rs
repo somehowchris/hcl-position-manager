@@ -1634,23 +1634,22 @@ fn convert_saga_wire(w: SagaRecordWire) -> BridgeSagaRecord {
         .as_deref()
         .and_then(|s| s.trim().parse::<u128>().ok());
     let now_ms = current_unix_ms();
-    let short_tail = w
-        .saga_id
-        .trim_start_matches("0x")
-        .chars()
+    let trimmed_saga = w.saga_id.trim_start_matches("0x");
+    let short_tail_slice = trimmed_saga
+        .char_indices()
         .rev()
-        .take(6)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
+        .nth(5)
+        .map_or(trimmed_saga, |(idx, _)| {
+            trimmed_saga.get(idx..).unwrap_or(trimmed_saga)
+        });
+    let saga_id_short = if short_tail_slice.is_empty() {
+        abbreviate_hex_id(&w.saga_id)
+    } else {
+        short_tail_slice.to_owned()
+    };
     BridgeSagaRecord {
-        saga_id: w.saga_id.clone(),
-        saga_id_short: if short_tail.is_empty() {
-            abbreviate_hex_id(&w.saga_id)
-        } else {
-            short_tail
-        },
+        saga_id: w.saga_id,
+        saga_id_short,
         bridge_protocol: w.protocol,
         src_chain_id: src_id,
         src_chain_label: humanize_chain_short(&w.src_chain, src_id),
@@ -1685,27 +1684,117 @@ fn convert_saga_wire(w: SagaRecordWire) -> BridgeSagaRecord {
 }
 
 fn chain_slug_to_id(slug: &str) -> u64 {
-    match slug.trim().to_ascii_lowercase().as_str() {
-        "optimism" | "op" => 10,
-        "base" => 8453,
-        "arbitrum" | "arb" => 42161,
-        _ => 1,
+    let trimmed = slug.trim();
+    if trimmed.eq_ignore_ascii_case("optimism") || trimmed.eq_ignore_ascii_case("op") {
+        10
+    } else if trimmed.eq_ignore_ascii_case("base") {
+        8453
+    } else if trimmed.eq_ignore_ascii_case("arbitrum") || trimmed.eq_ignore_ascii_case("arb") {
+        42161
+    } else {
+        1
     }
 }
 
 fn humanize_chain_short(slug: &str, chain_id: u64) -> String {
-    match slug.trim().to_ascii_lowercase().as_str() {
-        "mainnet" | "ethereum" | "eth" => "ETH".to_owned(),
-        "base" => "Base".to_owned(),
-        "optimism" | "op" => "OP".to_owned(),
-        "arbitrum" | "arb" => "ARB".to_owned(),
-        _ => match chain_id {
+    let trimmed = slug.trim();
+    if trimmed.eq_ignore_ascii_case("mainnet")
+        || trimmed.eq_ignore_ascii_case("ethereum")
+        || trimmed.eq_ignore_ascii_case("eth")
+    {
+        "ETH".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("base") {
+        "Base".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("optimism") || trimmed.eq_ignore_ascii_case("op") {
+        "OP".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("arbitrum") || trimmed.eq_ignore_ascii_case("arb") {
+        "ARB".to_owned()
+    } else {
+        match chain_id {
             1 => "ETH".to_owned(),
             10 => "OP".to_owned(),
             8453 => "Base".to_owned(),
             42161 => "ARB".to_owned(),
             other => format!("Chain {other}"),
-        },
+        }
+    }
+}
+
+#[cfg(test)]
+mod saga_wire_parity_tests {
+    use super::{
+        SagaRecordWire, abbreviate_hex_id, chain_slug_to_id, convert_saga_wire,
+        humanize_chain_short,
+    };
+
+    fn make_wire(saga_id: &str, src_chain: &str, dst_chain: &str) -> SagaRecordWire {
+        SagaRecordWire {
+            saga_id: saga_id.to_owned(),
+            protocol: "across".to_owned(),
+            state: "settled".to_owned(),
+            src_chain: src_chain.to_owned(),
+            dst_chain: dst_chain.to_owned(),
+            amount_in_raw: "1000000".to_owned(),
+            verified_delivered_amount_raw: Some("999500".to_owned()),
+            source_tx_hash: None,
+            dst_block_number: Some(42),
+            dst_block_hash: None,
+        }
+    }
+
+    #[test]
+    fn saga_short_tail_and_chain_helpers_match_reference() {
+        for raw_id in [
+            "",
+            "0x",
+            "0x0x",
+            "0xabc",
+            "0x123456",
+            "0xdeadbeef123456",
+            "0xαβγδεζηθ",
+            "saga-unicode-日本",
+        ] {
+            let ref_tail: String = raw_id
+                .trim_start_matches("0x")
+                .chars()
+                .rev()
+                .take(6)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let expected_short = if ref_tail.is_empty() {
+                abbreviate_hex_id(raw_id)
+            } else {
+                ref_tail
+            };
+            let rec = convert_saga_wire(make_wire(raw_id, " Base ", "ARB"));
+            assert_eq!(rec.saga_id, raw_id);
+            assert_eq!(rec.saga_id_short, expected_short);
+            assert_eq!(rec.src_chain_id, 8453);
+            assert_eq!(rec.src_chain_label, "Base");
+            assert_eq!(rec.dst_chain_id, 42161);
+            assert_eq!(rec.dst_chain_label, "ARB");
+        }
+
+        for (slug, cid, exp_id, exp_label) in [
+            (" OPTIMISM ", 1, 10, "OP"),
+            ("op", 1, 10, "OP"),
+            ("Base", 1, 8453, "Base"),
+            ("Arbitrum", 1, 42161, "ARB"),
+            ("  arb  ", 1, 42161, "ARB"),
+            ("Mainnet", 999, 1, "ETH"),
+            ("ETHEREUM", 999, 1, "ETH"),
+            ("eth", 999, 1, "ETH"),
+            ("unknown", 1, 1, "ETH"),
+            ("unknown", 10, 1, "OP"),
+            ("unknown", 8453, 1, "Base"),
+            ("unknown", 42161, 1, "ARB"),
+            ("unknown", 777, 1, "Chain 777"),
+        ] {
+            assert_eq!(chain_slug_to_id(slug), exp_id);
+            assert_eq!(humanize_chain_short(slug, cid), exp_label);
+        }
     }
 }
 

@@ -891,20 +891,28 @@ const fn fleet_row_risk(row: &FleetRowView) -> (GlacierSymbol, &'static str, Bad
 
 /// Collects sorted distinct lowercase chain slugs from `fl.rows` (preserving any active filter).
 fn collect_chain_chips(fl: &FleetSlice) -> Vec<String> {
-    let mut chips: Vec<String> = Vec::new();
+    let mut chips: Vec<String> = Vec::with_capacity(8);
     for r in &fl.rows {
-        let slug = r.chain.trim().to_ascii_lowercase();
-        if !slug.is_empty() && !chips.contains(&slug) {
-            chips.push(slug);
+        let trimmed = r.chain.trim();
+        if !trimmed.is_empty()
+            && !chips
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            chips.push(trimmed.to_ascii_lowercase());
         }
     }
     if let Some(active) = fl.chain_filter.as_deref() {
-        let slug = active.trim().to_ascii_lowercase();
-        if !slug.is_empty() && !chips.contains(&slug) {
-            chips.push(slug);
+        let trimmed = active.trim();
+        if !trimmed.is_empty()
+            && !chips
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            chips.push(trimmed.to_ascii_lowercase());
         }
     }
-    chips.sort();
+    chips.sort_unstable();
     chips
 }
 
@@ -1004,5 +1012,60 @@ mod tests {
         let mut mismatched = fleet_en;
         mismatched.total_firn_mark.unit = String::from("ETH");
         assert_eq!(format_mark_to_exit_gap_display(&mismatched), "39 bps");
+    }
+
+    #[test]
+    fn collect_chain_chips_preserves_exact_ordering_case_folding_and_active_filter() {
+        let core = AppCore::with_fixture_demo(TestHarnessConfig::default());
+        let mut fleet = core.snapshot().fleet.clone();
+        let Some(template_row) = fleet.rows.first().cloned() else {
+            assert!(!fleet.rows.is_empty(), "demo fleet must have rows");
+            return;
+        };
+        fleet.rows.clear();
+        for chain in [
+            "  Base ",
+            "ARBITRUM",
+            "",
+            "   ",
+            "base",
+            "Optimism",
+            "Éthereum",
+            "ÉTHEREUM",
+            "arbitrum",
+        ] {
+            let mut row = template_row.clone();
+            row.chain = chain.to_owned();
+            fleet.rows.push(row);
+        }
+        fleet.chain_filter = Some("  Polygon  ".to_owned());
+
+        let mut expected: Vec<String> = Vec::new();
+        for r in &fleet.rows {
+            let slug = r.chain.trim().to_ascii_lowercase();
+            if !slug.is_empty() && !expected.contains(&slug) {
+                expected.push(slug);
+            }
+        }
+        if let Some(active) = fleet.chain_filter.as_deref() {
+            let slug = active.trim().to_ascii_lowercase();
+            if !slug.is_empty() && !expected.contains(&slug) {
+                expected.push(slug);
+            }
+        }
+        expected.sort();
+
+        assert_eq!(collect_chain_chips(&fleet), expected);
+        assert_eq!(
+            expected,
+            vec!["arbitrum", "base", "optimism", "polygon", "Éthereum"]
+        );
+
+        // Duplicate active filter (different casing/whitespace) is not duplicated
+        fleet.chain_filter = Some(" BASE ".to_owned());
+        assert_eq!(
+            collect_chain_chips(&fleet),
+            vec!["arbitrum", "base", "optimism", "Éthereum"]
+        );
     }
 }
