@@ -127,9 +127,47 @@ function focusRailEvidence(id: string) {
 /** Compact pills show up to this many label lines before clamping (full text stays in `title`). */
 const COMPACT_LABEL_LINES = 3;
 
+const RAIL_CHECKSUM_CACHE_MAX = 512;
+const RAIL_CHECKSUM_CACHE = new Map<string, string>();
+
+function cachedChecksumAddress(address: string): string {
+  let cached = RAIL_CHECKSUM_CACHE.get(address);
+  if (cached !== undefined) return cached;
+  cached = toChecksumAddress(address);
+  if (RAIL_CHECKSUM_CACHE.size >= RAIL_CHECKSUM_CACHE_MAX) {
+    const oldest = RAIL_CHECKSUM_CACHE.keys().next().value;
+    if (oldest !== undefined) RAIL_CHECKSUM_CACHE.delete(oldest);
+  }
+  RAIL_CHECKSUM_CACHE.set(address, cached);
+  return cached;
+}
+
 /** ASCII `...` elisions from the backend render as a true ellipsis. */
 function tidyEllipsis(text: string): string {
-  return text.replace(/\.\.\./g, "…");
+  return text.includes("...") ? text.replace(/\.\.\./g, "…") : text;
+}
+
+function splitSoftBreakPieces(token: string): string[] | null {
+  const len = token.length;
+  let pieces: string[] | null = null;
+  let start = 0;
+  for (let i = 1; i < len; i += 1) {
+    const prev = token.charCodeAt(i - 1);
+    const curr = token.charCodeAt(i);
+    if (
+      prev === 46 ||
+      prev === 95 ||
+      prev === 47 ||
+      (((prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57)) && curr >= 65 && curr <= 90)
+    ) {
+      if (pieces === null) pieces = [];
+      pieces.push(token.slice(start, i));
+      start = i;
+    }
+  }
+  if (pieces === null) return null;
+  pieces.push(token.slice(start));
+  return pieces;
 }
 
 /**
@@ -137,9 +175,47 @@ function tidyEllipsis(text: string): string {
  * at semantic boundaries (`.`, `_`, `/`, camelCase) with `<wbr>`, preventing mid-word breaks.
  */
 function softBreakLabel(label: string): React.ReactNode {
+  const len = label.length;
+  if (len === 0) return label;
+  let hasWhitespace = false;
+  let hasDelim = false;
+  for (let i = 0; i < len; i += 1) {
+    const c = label.charCodeAt(i);
+    if (c <= 32 || c === 160 || c >= 0x2000) {
+      hasWhitespace = true;
+      break;
+    }
+    if (c === 46 || c === 95 || c === 47) hasDelim = true;
+  }
+  if (!hasWhitespace) {
+    if (len < 10 && !hasDelim) return label;
+    const pieces = splitSoftBreakPieces(label);
+    if (pieces === null) return label;
+    return (
+      <React.Fragment>
+        {pieces.map((piece, pIdx) => (
+          <React.Fragment key={`${pIdx}-${piece}`}>
+            {pIdx > 0 && <wbr />}
+            {piece}
+          </React.Fragment>
+        ))}
+      </React.Fragment>
+    );
+  }
   return label.split(/(\s+)/).map((token, idx) => {
-    if ((token.length < 10 && !/[._/]/.test(token)) || /^\s+$/.test(token)) return token;
-    const pieces = token.split(/(?<=[._/])|(?<=[a-z0-9])(?=[A-Z])/);
+    if (token.length === 0) return token;
+    const c0 = token.charCodeAt(0);
+    if (c0 <= 32 && /^\s+$/.test(token)) return token;
+    if (
+      token.length < 10 &&
+      !token.includes(".") &&
+      !token.includes("_") &&
+      !token.includes("/")
+    ) {
+      return token;
+    }
+    const pieces = splitSoftBreakPieces(token);
+    if (pieces === null) return token;
     return (
       <React.Fragment key={`${idx}-${token}`}>
         {pieces.map((piece, pIdx) => (
@@ -397,63 +473,99 @@ function normalizeDottedKey(key: string): string {
   return segments.join(".");
 }
 
+function isTupleFieldKey(key: string): boolean {
+  const len = key.length;
+  if (len === 0) return false;
+  const c0 = key.charCodeAt(0);
+  if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95)) {
+    return false;
+  }
+  for (let i = 1; i < len; i += 1) {
+    const c = key.charCodeAt(i);
+    if (
+      !(
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95 ||
+        c === 46
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function parseTupleFields(
   rawValue: string,
 ): readonly { readonly key: string | null; readonly value: string }[] | null {
   const trimmed = rawValue.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+  const len = trimmed.length;
+  if (len < 2 || trimmed.charCodeAt(0) !== 123 || trimmed.charCodeAt(len - 1) !== 125) {
     return null;
   }
-  const stack: string[] = [];
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (ch === "{") stack.push("}");
-    else if (ch === "(") stack.push(")");
-    else if (ch === "[") stack.push("]");
-    else if (ch === "}" || ch === ")" || ch === "]") {
-      if (stack.length === 0 || stack[stack.length - 1] !== ch) {
+
+  let innerStart = 1;
+  let innerEnd = len - 1;
+  while (innerStart < innerEnd && trimmed.charCodeAt(innerStart) <= 32) innerStart += 1;
+  while (innerEnd > innerStart && trimmed.charCodeAt(innerEnd - 1) <= 32) innerEnd -= 1;
+  if (innerStart >= innerEnd) {
+    return null;
+  }
+
+  // Single-pass bracket validation + top-level comma boundary capture using slices (zero `buf += ch`).
+  const stack: number[] = [125]; // expects '}'
+  const fields: { readonly key: string | null; readonly value: string }[] = [];
+  let partStart = innerStart;
+
+  const pushPart = (endIdx: number) => {
+    const part = trimmed.slice(partStart, endIdx).trim();
+    let eq = -1;
+    for (let k = 0; k < part.length; k += 1) {
+      const ch = part.charCodeAt(k);
+      if (ch === 61 || ch === 58) {
+        eq = k;
+        break;
+      }
+    }
+    if (eq > 0) {
+      const candidateKey = part.slice(0, eq).trim();
+      if (isTupleFieldKey(candidateKey)) {
+        fields.push({ key: candidateKey, value: part.slice(eq + 1).trim() });
+        return;
+      }
+    }
+    fields.push({ key: null, value: part });
+  };
+
+  for (let i = 1; i < len; i += 1) {
+    const c = trimmed.charCodeAt(i);
+    if (c === 123) {
+      stack.push(125); // '{' -> '}'
+    } else if (c === 40) {
+      stack.push(41); // '(' -> ')'
+    } else if (c === 91) {
+      stack.push(93); // '[' -> ']'
+    } else if (c === 125 || c === 41 || c === 93) {
+      if (stack.length === 0 || stack[stack.length - 1] !== c) {
         return null;
       }
       stack.pop();
-      if (stack.length === 0 && i < trimmed.length - 1) {
+      if (stack.length === 0 && i < len - 1) {
         return null;
       }
+    } else if (c === 44 && stack.length === 1 && i >= innerStart && i < innerEnd) {
+      pushPart(i);
+      partStart = i + 1;
     }
   }
   if (stack.length !== 0) {
     return null;
   }
 
-  const inner = trimmed.slice(1, -1).trim();
-  if (!inner) {
-    return null;
-  }
-
-  const parts: string[] = [];
-  let buf = "";
-  let depth = 0;
-  for (const ch of inner) {
-    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
-    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
-    if (ch === "," && depth === 0) {
-      parts.push(buf.trim());
-      buf = "";
-    } else {
-      buf += ch;
-    }
-  }
-  parts.push(buf.trim());
-  if (parts.length === 0) {
-    return null;
-  }
-
-  return parts.map((part) => {
-    const eq = part.search(/[=:]/);
-    if (eq > 0 && /^[A-Za-z_][\w.]*$/.test(part.slice(0, eq).trim())) {
-      return { key: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() };
-    }
-    return { key: null, value: part };
-  });
+  pushPart(innerEnd);
+  return fields.length > 0 ? fields : null;
 }
 
 function getAllowedTupleFields(
@@ -990,6 +1102,12 @@ function getRoleTokenKeys(role: PendleTokenRole): readonly string[] {
   }
 }
 
+const INDEXED_AMOUNT_KEY_CACHE_MAX = 512;
+const INDEXED_AMOUNT_KEY_CACHE = new Map<
+  string,
+  { readonly slot: string; readonly direction: "out" | "in" | "neutral" } | null
+>();
+
 /**
  * Anchored full-key matcher for indexed slot amount keys (`amount0`, `minAmount0`, `amount0Min`,
  * `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
@@ -998,9 +1116,25 @@ function getRoleTokenKeys(role: PendleTokenRole): readonly string[] {
 function matchIndexedAmountKey(
   compactKey: string,
 ): { readonly slot: string; readonly direction: "out" | "in" | "neutral" } | null {
-  if (!/\d/.test(compactKey)) {
+  let hasDigit = false;
+  for (let i = 0; i < compactKey.length; i += 1) {
+    const c = compactKey.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      hasDigit = true;
+      break;
+    }
+  }
+  if (!hasDigit) {
     return null;
   }
+
+  const cached = INDEXED_AMOUNT_KEY_CACHE.get(compactKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  let matched: { readonly slot: string; readonly direction: "out" | "in" | "neutral" } | null =
+    null;
 
   // Explicitly output-indexed slot keys (`amountout0`, `minout0`, `minamountout0`, `amountoutmin0`,
   // `amount0out`, `token0out`, `token0amountout`). Never matches combined `in`+`out` keys.
@@ -1009,47 +1143,54 @@ function matchIndexedAmountKey(
       compactKey,
     );
   if (outPrefixMatch?.[1]) {
-    return { slot: outPrefixMatch[1], direction: "out" };
-  }
-  const outSuffixMatch =
-    /^(?:(?:min|minimum|exact|expected|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:min|minimum)?(?:amounts?|qty)?(?:out|output)(?:min|minimum)?$/.exec(
-      compactKey,
-    );
-  if (outSuffixMatch?.[1]) {
-    return { slot: outSuffixMatch[1], direction: "out" };
+    matched = { slot: outPrefixMatch[1], direction: "out" };
+  } else {
+    const outSuffixMatch =
+      /^(?:(?:min|minimum|exact|expected|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:min|minimum)?(?:amounts?|qty)?(?:out|output)(?:min|minimum)?$/.exec(
+        compactKey,
+      );
+    if (outSuffixMatch?.[1]) {
+      matched = { slot: outSuffixMatch[1], direction: "out" };
+    } else {
+      // Explicitly input-indexed slot keys (`amountin0`, `maxamountin0`, `amountinmax0`, `inamount0`,
+      // `inputamount0`, `amount0in`, `token0in`, `token0amountin`).
+      const inPrefixMatch =
+        /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)(?:in|input)(?:max|maximum)?|(?:max|maximum|exact|net|desired)(?:in|input)(?:amounts?|assets|shares)?(?:max|maximum)?|(?:in|input)(?:amounts?|assets|shares)(?:max|maximum)?)(\d+)(?:max|maximum)?$/.exec(
+          compactKey,
+        );
+      if (inPrefixMatch?.[1]) {
+        matched = { slot: inPrefixMatch[1], direction: "in" };
+      } else {
+        const inSuffixMatch =
+          /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:max|maximum)?(?:amounts?|qty)?(?:in|input)(?:max|maximum)?$/.exec(
+            compactKey,
+          );
+        if (inSuffixMatch?.[1]) {
+          matched = { slot: inSuffixMatch[1], direction: "in" };
+        } else {
+          // Direction-neutral indexed pair/slot keys (`amount0`, `minamount0`, `amount0min`,
+          // `amount0desired`, `amount0owed`, `amount0requested`, `assets0`, `shares0`, `token0amount`).
+          const neutralMatch =
+            /^(?:(?:min|minimum|max|maximum)?(?:amounts?|assets|shares))(\d+)(?:min|minimum|max|maximum|desired|delta|received|owed|requested)?$/.exec(
+              compactKey,
+            ) ??
+            /^(?:token|asset|currency)(\d+)(?:min|minimum|max|maximum)?(?:amounts?|qty|desired)(?:min|minimum|max|maximum)?$/.exec(
+              compactKey,
+            );
+          if (neutralMatch?.[1]) {
+            matched = { slot: neutralMatch[1], direction: "neutral" };
+          }
+        }
+      }
+    }
   }
 
-  // Explicitly input-indexed slot keys (`amountin0`, `maxamountin0`, `amountinmax0`, `inamount0`,
-  // `inputamount0`, `amount0in`, `token0in`, `token0amountin`).
-  const inPrefixMatch =
-    /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)(?:in|input)(?:max|maximum)?|(?:max|maximum|exact|net|desired)(?:in|input)(?:amounts?|assets|shares)?(?:max|maximum)?|(?:in|input)(?:amounts?|assets|shares)(?:max|maximum)?)(\d+)(?:max|maximum)?$/.exec(
-      compactKey,
-    );
-  if (inPrefixMatch?.[1]) {
-    return { slot: inPrefixMatch[1], direction: "in" };
+  if (INDEXED_AMOUNT_KEY_CACHE.size >= INDEXED_AMOUNT_KEY_CACHE_MAX) {
+    const oldest = INDEXED_AMOUNT_KEY_CACHE.keys().next().value;
+    if (oldest !== undefined) INDEXED_AMOUNT_KEY_CACHE.delete(oldest);
   }
-  const inSuffixMatch =
-    /^(?:(?:max|maximum|exact|net|desired)?(?:amounts?|assets|shares)|(?:token|asset|currency))(\d+)(?:max|maximum)?(?:amounts?|qty)?(?:in|input)(?:max|maximum)?$/.exec(
-      compactKey,
-    );
-  if (inSuffixMatch?.[1]) {
-    return { slot: inSuffixMatch[1], direction: "in" };
-  }
-
-  // Direction-neutral indexed pair/slot keys (`amount0`, `minamount0`, `amount0min`,
-  // `amount0desired`, `amount0owed`, `amount0requested`, `assets0`, `shares0`, `token0amount`).
-  const neutralMatch =
-    /^(?:(?:min|minimum|max|maximum)?(?:amounts?|assets|shares))(\d+)(?:min|minimum|max|maximum|desired|delta|received|owed|requested)?$/.exec(
-      compactKey,
-    ) ??
-    /^(?:token|asset|currency)(\d+)(?:min|minimum|max|maximum)?(?:amounts?|qty|desired)(?:min|minimum|max|maximum)?$/.exec(
-      compactKey,
-    );
-  if (neutralMatch?.[1]) {
-    return { slot: neutralMatch[1], direction: "neutral" };
-  }
-
-  return null;
+  INDEXED_AMOUNT_KEY_CACHE.set(compactKey, matched);
+  return matched;
 }
 
 interface TokenMeta {
@@ -1122,6 +1263,7 @@ function resolveAliasTokenHint(
   argLookup: ReadonlyMap<string, readonly string[]>,
   keys: readonly string[],
   expectedChain: string,
+  tokenHintCache?: Map<string, TokenArgHint>,
 ): TokenArgHint {
   let resolved: TokenArgHint | null = null;
   let hasBlank = false;
@@ -1135,7 +1277,19 @@ function resolveAliasTokenHint(
         continue;
       }
       hasNonBlank = true;
-      const next = resolveTokenHintFromArg(rawVal, expectedChain);
+      let next: TokenArgHint;
+      if (tokenHintCache) {
+        const cacheKey = `${expectedChain}\0${rawVal}`;
+        const cached = tokenHintCache.get(cacheKey);
+        if (cached !== undefined) {
+          next = cached;
+        } else {
+          next = resolveTokenHintFromArg(rawVal, expectedChain);
+          tokenHintCache.set(cacheKey, next);
+        }
+      } else {
+        next = resolveTokenHintFromArg(rawVal, expectedChain);
+      }
       if (next.explicitUnknown) {
         return UNKNOWN_TOKEN_HINT;
       }
@@ -1466,6 +1620,8 @@ function resolvePairSlotOutputTokenMeta(
   minAmountOutAsset: string | null | undefined,
   explicitTokenOutAssets: readonly string[] | undefined,
   sourceChainKey: string | null,
+  precheckedFloorValid?: boolean,
+  precheckedExplicitHasMinOut?: boolean,
 ): TokenMeta | null {
   if (!hint.known || hint.explicitUnknown) {
     return null;
@@ -1473,12 +1629,15 @@ function resolvePairSlotOutputTokenMeta(
   const explicitOuts = explicitTokenOutAssets ?? [];
   const minOut = minAmountOutAsset?.trim() || null;
   if (minOut) {
-    const floorMatchesAnyAbiSlot = abiOutputSlotHints.some(
-      (slotHint) =>
-        slotHint.known !== null &&
-        !slotHint.explicitUnknown &&
-        resolveConsistentTokenMeta(slotHint, minOut, sourceChainKey, false) !== null,
-    );
+    const floorMatchesAnyAbiSlot =
+      precheckedFloorValid !== undefined
+        ? precheckedFloorValid
+        : abiOutputSlotHints.some(
+            (slotHint) =>
+              slotHint.known !== null &&
+              !slotHint.explicitUnknown &&
+              resolveConsistentTokenMeta(slotHint, minOut, sourceChainKey, false) !== null,
+          );
     if (!floorMatchesAnyAbiSlot) {
       return null;
     }
@@ -1489,8 +1648,14 @@ function resolvePairSlotOutputTokenMeta(
     }
     return hint.known;
   }
-  if (minOut && !explicitOuts.some((asset) => assetsMatch(minOut, asset))) {
-    return null;
+  if (minOut) {
+    const hasMinOut =
+      precheckedExplicitHasMinOut !== undefined
+        ? precheckedExplicitHasMinOut
+        : explicitOuts.some((asset) => assetsMatch(minOut, asset));
+    if (!hasMinOut) {
+      return null;
+    }
   }
   for (const asset of explicitOuts) {
     const matched = resolveConsistentTokenMeta(hint, asset, sourceChainKey, false);
@@ -3259,11 +3424,25 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         map.set(groupKey, { slot, values: [rawValue] });
       }
     };
-    for (const arg of expandedArgs) {
-      if (arg.rawOnly) continue;
-      const compactKey = resolveClassifiedKey(arg.semanticKey);
-      if (!compactKey) continue;
-      const classified = classifyAmountKey(compactKey, fnContract, fnMethod, selectedNode.protocol);
+    const classifiedBySemanticKey = new Map<
+      string,
+      { readonly compactKey: string; readonly classified: ClassifiedAmountKey | null }
+    >();
+    for (let argIdx = 0; argIdx < expandedArgs.length; argIdx += 1) {
+      const arg = expandedArgs[argIdx]!;
+      if (arg.rawOnly || !arg.semanticKey) {
+        continue;
+      }
+      let entry = classifiedBySemanticKey.get(arg.semanticKey);
+      if (entry === undefined) {
+        const ck = resolveClassifiedKey(arg.semanticKey);
+        entry = {
+          compactKey: ck,
+          classified: ck ? classifyAmountKey(ck, fnContract, fnMethod, selectedNode.protocol) : null,
+        };
+        classifiedBySemanticKey.set(arg.semanticKey, entry);
+      }
+      const { compactKey, classified } = entry;
       if (!classified) continue;
       switch (classified.kind) {
         case "indexed":
@@ -3336,6 +3515,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
     const destChain = resolveDestinationChain(argLookup);
 
+    // Per-call memoization tables eliminating O(A * S * K) repeated hint/slot/floor resolution.
+    const tokenHintCache = new Map<string, TokenArgHint>();
+    const indexedSlotHintCache = new Map<string, TokenArgHint>();
+    const roleHintCache = new Map<string, TokenArgHint>();
+
     const getIndexedSlotKeys = (slot: string): readonly string[] => [
       `token${slot}`,
       `token_${slot}`,
@@ -3346,10 +3530,133 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       ...(isUniswapV3LiqMethod ? [`params.token${slot}`] : []),
     ];
 
-    const getPresentIndexedOutputSlotHints = (): readonly TokenArgHint[] =>
-      [...presentIndexedOutputSlots].map((s) =>
-        resolveAliasTokenHint(argLookup, getIndexedSlotKeys(s), selectedNode.chain),
-      );
+    const getIndexedSlotHint = (slot: string, expectedChain: string): TokenArgHint => {
+      const cacheKey = `${expectedChain}\0${slot}`;
+      let hint = indexedSlotHintCache.get(cacheKey);
+      if (hint === undefined) {
+        hint = resolveAliasTokenHint(
+          argLookup,
+          getIndexedSlotKeys(slot),
+          expectedChain,
+          tokenHintCache,
+        );
+        indexedSlotHintCache.set(cacheKey, hint);
+      }
+      return hint;
+    };
+
+    const trimmedMinOut = selectedNode.minAmountOutAsset?.trim() || null;
+    const explicitOuts = selectedNode.explicitTokenOutAssets ?? [];
+    const precheckedExplicitHasMinOut =
+      trimmedMinOut !== null && explicitOuts.length > 0
+        ? explicitOuts.some((asset) => assetsMatch(trimmedMinOut, asset))
+        : undefined;
+
+    let cachedPresentIndexedOutputSlotHints: readonly TokenArgHint[] | null = null;
+    let cachedIndexedFloorValid: boolean | undefined;
+    const getPresentIndexedOutputSlotState = (): {
+      readonly hints: readonly TokenArgHint[];
+      readonly floorValid: boolean | undefined;
+    } => {
+      if (cachedPresentIndexedOutputSlotHints === null) {
+        const hints: TokenArgHint[] = [];
+        for (const s of presentIndexedOutputSlots) {
+          hints.push(getIndexedSlotHint(s, selectedNode.chain));
+        }
+        cachedPresentIndexedOutputSlotHints = hints;
+        if (trimmedMinOut !== null) {
+          cachedIndexedFloorValid = hints.some(
+            (slotHint) =>
+              slotHint.known !== null &&
+              !slotHint.explicitUnknown &&
+              resolveConsistentTokenMeta(slotHint, trimmedMinOut, sourceChainKey, false) !== null,
+          );
+        }
+      }
+      return {
+        hints: cachedPresentIndexedOutputSlotHints,
+        floorValid: cachedIndexedFloorValid,
+      };
+    };
+
+    let cachedPairLetterState: {
+      readonly a: TokenArgHint;
+      readonly b: TokenArgHint;
+      readonly present: readonly TokenArgHint[];
+      readonly floorValid: boolean | undefined;
+    } | null = null;
+    const getPairLetterState = () => {
+      if (cachedPairLetterState === null) {
+        const a = resolveAliasTokenHint(
+          argLookup,
+          ["tokena", "token_a"],
+          selectedNode.chain,
+          tokenHintCache,
+        );
+        const b = resolveAliasTokenHint(
+          argLookup,
+          ["tokenb", "token_b"],
+          selectedNode.chain,
+          tokenHintCache,
+        );
+        const present: TokenArgHint[] = [];
+        if (presentPairOutputSlots.has("a")) present.push(a);
+        if (presentPairOutputSlots.has("b")) present.push(b);
+        const floorValid =
+          trimmedMinOut !== null
+            ? present.some(
+                (slotHint) =>
+                  slotHint.known !== null &&
+                  !slotHint.explicitUnknown &&
+                  resolveConsistentTokenMeta(slotHint, trimmedMinOut, sourceChainKey, false) !==
+                    null,
+              )
+            : undefined;
+        cachedPairLetterState = { a, b, present, floorValid };
+      }
+      return cachedPairLetterState;
+    };
+
+    let cachedEthPairState: {
+      readonly token: TokenArgHint;
+      readonly eth: TokenArgHint;
+      readonly present: readonly TokenArgHint[];
+      readonly floorValid: boolean | undefined;
+    } | null = null;
+    const getEthPairState = () => {
+      if (cachedEthPairState === null) {
+        const token = resolveAliasTokenHint(
+          argLookup,
+          ["token"],
+          selectedNode.chain,
+          tokenHintCache,
+        );
+        const eth: TokenArgHint =
+          sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)
+            ? {
+                known: { symbol: "ETH", decimals: 18 },
+                canonicalAssetId: `${sourceChainKey}:native`,
+                explicitChainKey: sourceChainKey,
+                explicitUnknown: false,
+              }
+            : EMPTY_TOKEN_HINT;
+        const present: TokenArgHint[] = [];
+        if (presentEthPairOutputSlots.has("token")) present.push(token);
+        if (presentEthPairOutputSlots.has("eth")) present.push(eth);
+        const floorValid =
+          trimmedMinOut !== null
+            ? present.some(
+                (slotHint) =>
+                  slotHint.known !== null &&
+                  !slotHint.explicitUnknown &&
+                  resolveConsistentTokenMeta(slotHint, trimmedMinOut, sourceChainKey, false) !==
+                    null,
+              )
+            : undefined;
+        cachedEthPairState = { token, eth, present, floorValid };
+      }
+      return cachedEthPairState;
+    };
 
     const formatArgDetail = (
       key: string | null,
@@ -3364,29 +3671,21 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         };
       }
       if (isFullEvmAddress(trimmed)) {
-        return { detail: <AddressChip address={toChecksumAddress(trimmed)} />, mono: false };
+        return { detail: <AddressChip address={cachedChecksumAddress(trimmed)} />, mono: false };
       }
 
-      const compactKey = resolveClassifiedKey(key);
+      const classified = key ? (classifiedBySemanticKey.get(key)?.classified ?? null) : null;
 
-      if (compactKey && /^\d{5,}$/.test(trimmed)) {
-        const classified = classifyAmountKey(
-          compactKey,
-          fnContract,
-          fnMethod,
-          selectedNode.protocol,
-        );
-
+      if (classified !== null && /^\d{5,}$/.test(trimmed)) {
         let inferred: TokenMeta | null = null;
 
-        if (classified?.kind === "indexed") {
+        if (classified.kind === "indexed") {
           // Rule A: Anchored indexed slot keys (`amount0`, `minAmount0`, `amount0Min`,
           // `amount0Desired`, `amountOut0`, `amountIn1`, `minOut0`, `token0Amount`, `token0Out`, ...).
           // Resolve strictly from matching `token{slot}` / `asset{slot}` / `currency{slot}` arg;
           // Uniswap V3 liquidity slots, Beefy CLM deposit/withdraw slots, and local-only indexed
           // slots cross-check against structured node assets on `sourceChainKey`.
           const { slot, direction } = classified;
-          const slotKeys = getIndexedSlotKeys(slot);
           if (
             (isUniswapV3LiqInputMethod && direction !== "out") ||
             (isBeefyClmDeposit && direction !== "out") ||
@@ -3395,7 +3694,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             if (!sourceChainKey) {
               inferred = null;
             } else {
-              const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+              const indexedTokenHint = getIndexedSlotHint(slot, selectedNode.chain);
               inferred = resolvePairSlotTokenMeta(
                 indexedTokenHint,
                 selectedNode.explicitTokenInAssets,
@@ -3410,13 +3709,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             if (!sourceChainKey) {
               inferred = null;
             } else {
-              const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, selectedNode.chain);
+              const indexedTokenHint = getIndexedSlotHint(slot, selectedNode.chain);
+              const slotState = getPresentIndexedOutputSlotState();
               inferred = resolvePairSlotOutputTokenMeta(
                 indexedTokenHint,
-                getPresentIndexedOutputSlotHints(),
+                slotState.hints,
                 selectedNode.minAmountOutAsset,
                 selectedNode.explicitTokenOutAssets,
                 sourceChainKey,
+                slotState.floorValid,
+                precheckedExplicitHasMinOut,
               );
             }
           } else if (direction === "out" && destChain.conflict) {
@@ -3424,102 +3726,75 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           } else {
             const slotChain =
               direction === "out" ? (destChain.chain ?? selectedNode.chain) : selectedNode.chain;
-            const indexedTokenHint = resolveAliasTokenHint(argLookup, slotKeys, slotChain);
+            const indexedTokenHint = getIndexedSlotHint(slot, slotChain);
             if (!indexedTokenHint.explicitUnknown) {
               inferred = indexedTokenHint.known;
             }
           }
-        } else if (classified?.kind === "pair_letter") {
+        } else if (classified.kind === "pair_letter") {
           // Rule A2: Uniswap V2 / Aerodrome / Velodrome liquidity pair slots (`amountAMin`,
           // `amountADesired`, `amountBMin`, `amountBDesired`). Bind strictly to `tokenA`/`tokenB`
           // on `selectedNode.chain`, verified against structured assets (and scalar floor for outputs).
-          const tokenAHint = resolveAliasTokenHint(
-            argLookup,
-            ["tokena", "token_a"],
-            selectedNode.chain,
-          );
-          const tokenBHint = resolveAliasTokenHint(
-            argLookup,
-            ["tokenb", "token_b"],
-            selectedNode.chain,
-          );
-          const pairHint = classified.slot === "a" ? tokenAHint : tokenBHint;
-          const presentPairSlotHints: TokenArgHint[] = [];
-          if (presentPairOutputSlots.has("a")) presentPairSlotHints.push(tokenAHint);
-          if (presentPairOutputSlots.has("b")) presentPairSlotHints.push(tokenBHint);
+          const pairState = getPairLetterState();
+          const pairHint = classified.slot === "a" ? pairState.a : pairState.b;
           inferred =
             classified.direction === "out"
               ? resolvePairSlotOutputTokenMeta(
                   pairHint,
-                  presentPairSlotHints,
+                  pairState.present,
                   selectedNode.minAmountOutAsset,
                   selectedNode.explicitTokenOutAssets,
                   sourceChainKey,
+                  pairState.floorValid,
+                  precheckedExplicitHasMinOut,
                 )
               : resolvePairSlotTokenMeta(
                   pairHint,
                   selectedNode.explicitTokenInAssets,
                   sourceChainKey,
                 );
-        } else if (classified?.kind === "pair_token") {
+        } else if (classified.kind === "pair_token") {
           // Rule A3a: Uniswap V2 / Aero / Velo `addLiquidityETH` / `removeLiquidityETH*` token slot
           // (`amountTokenDesired` / `amountTokenMin`). Bind strictly to `token` arg on `selectedNode.chain`.
-          const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
-          const nativeEthHint: TokenArgHint =
-            sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)
-              ? {
-                  known: { symbol: "ETH", decimals: 18 },
-                  canonicalAssetId: `${sourceChainKey}:native`,
-                  explicitChainKey: sourceChainKey,
-                  explicitUnknown: false,
-                }
-              : EMPTY_TOKEN_HINT;
-          const presentEthPairSlotHints: TokenArgHint[] = [];
-          if (presentEthPairOutputSlots.has("token")) presentEthPairSlotHints.push(tokenHint);
-          if (presentEthPairOutputSlots.has("eth")) presentEthPairSlotHints.push(nativeEthHint);
+          const ethPair = getEthPairState();
           inferred =
             classified.direction === "out"
               ? resolvePairSlotOutputTokenMeta(
-                  tokenHint,
-                  presentEthPairSlotHints,
+                  ethPair.token,
+                  ethPair.present,
                   selectedNode.minAmountOutAsset,
                   selectedNode.explicitTokenOutAssets,
                   sourceChainKey,
+                  ethPair.floorValid,
+                  precheckedExplicitHasMinOut,
                 )
               : resolvePairSlotTokenMeta(
-                  tokenHint,
+                  ethPair.token,
                   selectedNode.explicitTokenInAssets,
                   sourceChainKey,
                 );
-        } else if (classified?.kind === "pair_eth") {
+        } else if (classified.kind === "pair_eth") {
           // Rule A3b: Uniswap V2 / Aero / Velo `amountETHMin` on supported EVM ETH chains.
           if (sourceChainKey && SUPPORTED_SYMBOLIC_CHAINS.has(sourceChainKey)) {
-            const tokenHint = resolveAliasTokenHint(argLookup, ["token"], selectedNode.chain);
-            const nativeEthHint: TokenArgHint = {
-              known: { symbol: "ETH", decimals: 18 },
-              canonicalAssetId: `${sourceChainKey}:native`,
-              explicitChainKey: sourceChainKey,
-              explicitUnknown: false,
-            };
-            const presentEthPairSlotHints: TokenArgHint[] = [];
-            if (presentEthPairOutputSlots.has("token")) presentEthPairSlotHints.push(tokenHint);
-            if (presentEthPairOutputSlots.has("eth")) presentEthPairSlotHints.push(nativeEthHint);
+            const ethPair = getEthPairState();
             inferred =
               classified.direction === "out"
                 ? resolvePairSlotOutputTokenMeta(
-                    nativeEthHint,
-                    presentEthPairSlotHints,
+                    ethPair.eth,
+                    ethPair.present,
                     selectedNode.minAmountOutAsset,
                     selectedNode.explicitTokenOutAssets,
                     sourceChainKey,
+                    ethPair.floorValid,
+                    precheckedExplicitHasMinOut,
                   )
                 : resolvePairSlotTokenMeta(
-                    nativeEthHint,
+                    ethPair.eth,
                     selectedNode.explicitTokenInAssets,
                     sourceChainKey,
                   );
           }
-        } else if (classified?.kind === "generic_out") {
+        } else if (classified.kind === "generic_out") {
           // Rule B1: Exact generic/swap/bridge/vault output keys (including local-only same-chain
           // outputs `assets` on `withdraw`/`borrow`, `shares` on `mint`, `amountLD` on Stargate V2
           // `retryReceiveToken`, `ibts` on `withdrawIBT`, `redeemAmount` on `redeemUnderlying`,
@@ -3535,17 +3810,27 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               ? selectedNode.chain
               : (destChain.chain ?? selectedNode.chain);
             const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
-            const outTokenKeys = [
-              ...GENERIC_OUT_TOKEN_KEYS,
-              ...(isPendleOutputTupleCall ? ["output.tokenout"] : []),
-              ...(isUniswapV3SingleSwapCall ? ["params.tokenout"] : []),
-              ...(classified.roleBucket === "bpt" &&
+            const isBalancerBptAdd =
+              classified.roleBucket === "bpt" &&
               fnContract === "balancerv3vault" &&
-              fnMethod === "addliquidity"
-                ? ["pool", "params.pool"]
-                : []),
-            ];
-            const outArgHint = resolveAliasTokenHint(argLookup, outTokenKeys, effectiveOutChain);
+              fnMethod === "addliquidity";
+            const outCacheKey = `gout\0${effectiveOutChain}\0${isBalancerBptAdd ? "1" : "0"}`;
+            let outArgHint = roleHintCache.get(outCacheKey);
+            if (outArgHint === undefined) {
+              const outTokenKeys = [
+                ...GENERIC_OUT_TOKEN_KEYS,
+                ...(isPendleOutputTupleCall ? ["output.tokenout"] : []),
+                ...(isUniswapV3SingleSwapCall ? ["params.tokenout"] : []),
+                ...(isBalancerBptAdd ? ["pool", "params.pool"] : []),
+              ];
+              outArgHint = resolveAliasTokenHint(
+                argLookup,
+                outTokenKeys,
+                effectiveOutChain,
+                tokenHintCache,
+              );
+              roleHintCache.set(outCacheKey, outArgHint);
+            }
             const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
               outArgHint,
               selectedNode.minAmountOutAsset,
@@ -3566,7 +3851,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     isAcrossV3Call,
                   );
           }
-        } else if (classified?.kind === "role_out") {
+        } else if (classified.kind === "role_out") {
           // Rule B2: Exact role-specific Pendle/LP output keys (`minPtOut`, `minPyOut`, `minSyOut`,
           // `minYtOut`, `minLpOut`, `exactPtOut`, ...). Look ONLY for a matching role-specific token
           // arg — NEVER borrow generic `tokenOut`/`outputToken` — and on multi-output calls
@@ -3580,11 +3865,17 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               ? selectedNode.chain
               : (destChain.chain ?? selectedNode.chain);
             const effectiveDestChainKey = localOnly ? sourceChainKey : destChain.chainKey;
-            const roleOutArgHint = resolveAliasTokenHint(
-              argLookup,
-              getRoleTokenKeys(classified.role),
-              effectiveOutChain,
-            );
+            const roleOutCacheKey = `rout\0${effectiveOutChain}\0${classified.role}`;
+            let roleOutArgHint = roleHintCache.get(roleOutCacheKey);
+            if (roleOutArgHint === undefined) {
+              roleOutArgHint = resolveAliasTokenHint(
+                argLookup,
+                getRoleTokenKeys(classified.role),
+                effectiveOutChain,
+                tokenHintCache,
+              );
+              roleHintCache.set(roleOutCacheKey, roleOutArgHint);
+            }
             const effectiveMinOutAsset = shouldSuppressScalarFloorOnMultiOutput(
               roleOutArgHint,
               selectedNode.minAmountOutAsset,
@@ -3605,17 +3896,23 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     isAcrossV3Call,
                   );
           }
-        } else if (classified?.kind === "role_in") {
+        } else if (classified.kind === "role_in") {
           // Rule C1: Exact role-specific Pendle/LP input keys (`exactPtIn`, `netPtIn`, `netSyIn`,
           // `netYtIn`, `netPyIn`, `netLpIn`, `netLpToRemove`, ...). Look ONLY for a matching
           // role-specific token arg — NEVER borrow generic `tokenIn`/`inputToken` — and on
           // multi-input calls (`isMultiInputCall`) REQUIRE that role-specific arg rather than
           // falling back to `explicitTokenInAssets[0]`.
-          const roleInArgHint = resolveAliasTokenHint(
-            argLookup,
-            getRoleTokenKeys(classified.role),
-            selectedNode.chain,
-          );
+          const roleInCacheKey = `rin\0${selectedNode.chain}\0${classified.role}`;
+          let roleInArgHint = roleHintCache.get(roleInCacheKey);
+          if (roleInArgHint === undefined) {
+            roleInArgHint = resolveAliasTokenHint(
+              argLookup,
+              getRoleTokenKeys(classified.role),
+              selectedNode.chain,
+              tokenHintCache,
+            );
+            roleHintCache.set(roleInCacheKey, roleInArgHint);
+          }
           inferred =
             isMultiInputCall && !roleInArgHint.known
               ? null
@@ -3625,10 +3922,20 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                   sourceChainKey,
                   isAcrossV3Call,
                 );
-        } else if (classified?.kind === "token_specific_in") {
+        } else if (classified.kind === "token_specific_in") {
           // Rule C2a: Token-named input keys (`_stETHAmount` -> STETH, `_wstETHAmount` -> WSTETH).
           // Fail closed to raw whenever the resolved input token symbol does not match exactly.
-          const inArgHint = resolveAliasTokenHint(argLookup, GENERIC_IN_TOKEN_KEYS, selectedNode.chain);
+          const tokInCacheKey = `tin\0${selectedNode.chain}`;
+          let inArgHint = roleHintCache.get(tokInCacheKey);
+          if (inArgHint === undefined) {
+            inArgHint = resolveAliasTokenHint(
+              argLookup,
+              GENERIC_IN_TOKEN_KEYS,
+              selectedNode.chain,
+              tokenHintCache,
+            );
+            roleHintCache.set(tokInCacheKey, inArgHint);
+          }
           const candidate =
             isMultiInputCall && !inArgHint.known
               ? null
@@ -3642,27 +3949,41 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             candidate && candidate.symbol.toUpperCase() === classified.expectedSymbol
               ? candidate
               : null;
-        } else if (classified?.kind === "generic_in") {
+        } else if (classified.kind === "generic_in") {
           // Rule C2b: Exact input / generic single-asset keys ONLY (`inputAmount`, `amountIn`,
           // `amountLD`/`minAmountLD` on Stargate V2 sends, `netTokenIn`, `amount`, `value`, `wad`,
           // `dx`, `maxShares`, `maxBptAmountIn`, `ibts` on `depositIBT`, plus direction-sensitive
           // `assets`/`shares` on input methods). On multi-input calls (`isMultiInputCall`), REQUIRE
           // an explicit matching input token arg.
-          const inTokenKeys = [
-            ...GENERIC_IN_TOKEN_KEYS,
-            ...(isPendleInputTupleCall ? ["input.tokenin"] : []),
-            ...(isUniswapV3SingleSwapCall ? ["params.tokenin"] : []),
-            ...(isPermit2TransferMethod ? ["permit.permitted.token"] : []),
-            ...(classified.roleBucket === "bpt" &&
+          const isBalancerBptRemove =
+            classified.roleBucket === "bpt" &&
             fnContract === "balancerv3vault" &&
-            fnMethod === "removeliquidity"
-              ? ["pool", "params.pool"]
-              : []),
-          ];
-          const inArgHint =
-            isPermit2TransferMethod && permit2OpaqueToken
-              ? UNKNOWN_TOKEN_HINT
-              : resolveAliasTokenHint(argLookup, inTokenKeys, selectedNode.chain);
+            fnMethod === "removeliquidity";
+          let inArgHint: TokenArgHint;
+          if (isPermit2TransferMethod && permit2OpaqueToken) {
+            inArgHint = UNKNOWN_TOKEN_HINT;
+          } else {
+            const genInCacheKey = `gin\0${selectedNode.chain}\0${isBalancerBptRemove ? "1" : "0"}`;
+            const cachedIn = roleHintCache.get(genInCacheKey);
+            if (cachedIn !== undefined) {
+              inArgHint = cachedIn;
+            } else {
+              const inTokenKeys = [
+                ...GENERIC_IN_TOKEN_KEYS,
+                ...(isPendleInputTupleCall ? ["input.tokenin"] : []),
+                ...(isUniswapV3SingleSwapCall ? ["params.tokenin"] : []),
+                ...(isPermit2TransferMethod ? ["permit.permitted.token"] : []),
+                ...(isBalancerBptRemove ? ["pool", "params.pool"] : []),
+              ];
+              inArgHint = resolveAliasTokenHint(
+                argLookup,
+                inTokenKeys,
+                selectedNode.chain,
+                tokenHintCache,
+              );
+              roleHintCache.set(genInCacheKey, inArgHint);
+            }
+          }
           inferred =
             isMultiInputCall && !inArgHint.known
               ? null
