@@ -464,36 +464,53 @@ pub fn seal_envelope(
     aad: &[u8],
     payload: &SigningHandoffPayload,
 ) -> Result<Vec<u8>, LinkError> {
-    let plaintext = serde_json::to_vec(payload)
-        .map_err(|e| LinkError::MalformedEnvelope(format!("payload encode failed: {e}")))?;
-    let total_len = ENVELOPE_HEADER_LEN
-        .saturating_add(aad.len())
-        .saturating_add(plaintext.len())
-        .saturating_add(ENVELOPE_TAG_LEN);
-    if total_len > MAX_LINK_ENVELOPE_BYTES {
-        return Err(LinkError::MalformedEnvelope(format!(
-            "envelope size {total_len} exceeds {MAX_LINK_ENVELOPE_BYTES}-byte limit"
-        )));
-    }
-
     let aad_len_u32 = u32::try_from(aad.len())
         .map_err(|_| LinkError::MalformedEnvelope(String::from("aad length overflow")))?;
-    let ct_len_u32 = u32::try_from(plaintext.len())
-        .map_err(|_| LinkError::MalformedEnvelope(String::from("ciphertext length overflow")))?;
-
-    let mut ciphertext = plaintext;
-    let enc_key = shared_key.enc_key();
-    apply_keystream(&enc_key, &nonce, seq, &mut ciphertext);
-
-    let mut out = Vec::with_capacity(total_len);
+    let ct_start = ENVELOPE_HEADER_LEN.saturating_add(aad.len());
+    // Account for JSON field names, escaped quotes in `unsigned_payload_json`, and metadata
+    // strings so `out` avoids a 2x capacity-doubling reallocation on large handoff payloads.
+    let estimated_ct = payload
+        .unsigned_payload_json
+        .len()
+        .saturating_add(payload.execution_id.len())
+        .saturating_add(payload.approval_digest.len())
+        .saturating_add(payload.sender_device_id.len())
+        .saturating_add(payload.unsigned_payload_json.len() / 16)
+        .saturating_add(512);
+    let mut out = Vec::with_capacity(
+        ct_start
+            .saturating_add(estimated_ct)
+            .saturating_add(ENVELOPE_TAG_LEN),
+    );
     out.extend_from_slice(&ENVELOPE_MAGIC);
     out.push(ENVELOPE_VERSION);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&aad_len_u32.to_le_bytes());
-    out.extend_from_slice(&ct_len_u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
     out.extend_from_slice(aad);
-    out.extend_from_slice(&ciphertext);
+
+    serde_json::to_writer(&mut out, payload)
+        .map_err(|e| LinkError::MalformedEnvelope(format!("payload encode failed: {e}")))?;
+
+    let ct_len = out.len().saturating_sub(ct_start);
+    let total_len = out.len().saturating_add(ENVELOPE_TAG_LEN);
+    if total_len > MAX_LINK_ENVELOPE_BYTES {
+        out.zeroize();
+        return Err(LinkError::MalformedEnvelope(format!(
+            "envelope size {total_len} exceeds {MAX_LINK_ENVELOPE_BYTES}-byte limit"
+        )));
+    }
+    let ct_len_u32 = u32::try_from(ct_len)
+        .map_err(|_| LinkError::MalformedEnvelope(String::from("ciphertext length overflow")))?;
+    if let Some(len_slot) = out.get_mut(45..49) {
+        len_slot.copy_from_slice(&ct_len_u32.to_le_bytes());
+    }
+
+    let enc_key = shared_key.enc_key();
+    if let Some(ciphertext) = out.get_mut(ct_start..) {
+        apply_keystream(&enc_key, &nonce, seq, ciphertext);
+    }
 
     let mac_key = shared_key.mac_key();
     let tag = compute_envelope_mac(&mac_key, &out)?;
@@ -643,48 +660,50 @@ pub fn verify_approval_digest_match(
     actual_digest_hex: &str,
     expected_digest_hex: &str,
 ) -> Result<(), LinkError> {
-    let actual_norm = strip_0x_lower(actual_digest_hex);
-    let expected_norm = strip_0x_lower(expected_digest_hex);
-
-    let actual_bytes = hex::decode(&actual_norm).map_err(|_| LinkError::DigestMismatch {
+    let mismatch = || LinkError::DigestMismatch {
         expected: String::from(expected_digest_hex),
         actual: String::from(actual_digest_hex),
-    })?;
-    let expected_bytes = hex::decode(&expected_norm).map_err(|_| LinkError::DigestMismatch {
-        expected: String::from(expected_digest_hex),
-        actual: String::from(actual_digest_hex),
-    })?;
+    };
+    let actual_hex = strip_0x_trimmed(actual_digest_hex);
+    let expected_hex = strip_0x_trimmed(expected_digest_hex);
 
-    let matched = match expected_bytes.len() {
-        32 if actual_bytes.len() == 32 => {
-            bool::from(actual_bytes.as_slice().ct_eq(expected_bytes.as_slice()))
+    if !actual_hex.len().is_multiple_of(2)
+        || !expected_hex.len().is_multiple_of(2)
+        || !actual_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(mismatch());
+    }
+
+    let matched = match expected_hex.len() {
+        64 if actual_hex.len() == 64 => {
+            let mut actual_bytes = [0u8; 32];
+            let mut expected_bytes = [0u8; 32];
+            hex::decode_to_slice(actual_hex, &mut actual_bytes).map_err(|_| mismatch())?;
+            hex::decode_to_slice(expected_hex, &mut expected_bytes).map_err(|_| mismatch())?;
+            bool::from(actual_bytes.ct_eq(&expected_bytes))
         }
-        3 if actual_bytes.len() >= 3 => {
-            let start = actual_bytes.len().saturating_sub(3);
-            actual_bytes
-                .get(start..)
-                .is_some_and(|tail| bool::from(tail.ct_eq(expected_bytes.as_slice())))
+        6 if actual_hex.len() >= 6 => {
+            let tail_start = actual_hex.len().saturating_sub(6);
+            let actual_tail_hex = actual_hex.get(tail_start..).ok_or_else(mismatch)?;
+            let mut actual_tail = [0u8; 3];
+            let mut expected_bytes = [0u8; 3];
+            hex::decode_to_slice(actual_tail_hex, &mut actual_tail).map_err(|_| mismatch())?;
+            hex::decode_to_slice(expected_hex, &mut expected_bytes).map_err(|_| mismatch())?;
+            bool::from(actual_tail.ct_eq(&expected_bytes))
         }
         _ => false,
     };
 
-    if matched {
-        Ok(())
-    } else {
-        Err(LinkError::DigestMismatch {
-            expected: String::from(expected_digest_hex),
-            actual: String::from(actual_digest_hex),
-        })
-    }
+    if matched { Ok(()) } else { Err(mismatch()) }
 }
 
-fn strip_0x_lower(raw: &str) -> String {
+fn strip_0x_trimmed(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let stripped = trimmed
+    trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    stripped.to_ascii_lowercase()
+        .unwrap_or(trimmed)
 }
 
 fn apply_keystream(enc_key: &[u8; 32], nonce: &[u8; 24], seq: u64, buf: &mut [u8]) {
@@ -693,12 +712,18 @@ fn apply_keystream(enc_key: &[u8; 32], nonce: &[u8; 24], seq: u64, buf: &mut [u8
     hasher.update(nonce);
     hasher.update(&seq.to_le_bytes());
     let mut reader = hasher.finalize_xof();
-    let mut chunk_mask = [0u8; 64];
+    let mut chunk_mask = [0u8; 256];
     for chunk in buf.chunks_mut(chunk_mask.len()) {
         let len = chunk.len();
         if let Some(mask_slice) = chunk_mask.get_mut(..len) {
             reader.fill(mask_slice);
-            for (b, m) in chunk.iter_mut().zip(mask_slice.iter()) {
+            let (chunk_words, chunk_rem) = chunk.as_chunks_mut::<8>();
+            let (mask_words, mask_rem) = mask_slice.as_chunks::<8>();
+            for (cw, mw) in chunk_words.iter_mut().zip(mask_words.iter()) {
+                let xored = u64::from_ne_bytes(*cw) ^ u64::from_ne_bytes(*mw);
+                *cw = xored.to_ne_bytes();
+            }
+            for (b, m) in chunk_rem.iter_mut().zip(mask_rem.iter()) {
                 *b ^= *m;
             }
         }
@@ -712,4 +737,190 @@ fn compute_envelope_mac(mac_key: &[u8; 32], body: &[u8]) -> Result<[u8; 32], Lin
     mac.update(b"hpm-link/1:mac:");
     mac.update(body);
     Ok(mac.finalize().into_bytes().into())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests combine ? propagation with assert_eq! diagnostics"
+)]
+mod link_crypto_parity_tests {
+    use super::{
+        ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_TAG_LEN, ENVELOPE_VERSION, LinkError,
+        LinkSharedKey, MAX_LINK_ENVELOPE_BYTES, SigningHandoffPayload, apply_keystream,
+        compute_envelope_mac, open_envelope, seal_envelope, verify_approval_digest_match,
+    };
+
+    /// Reference byte-by-byte keystream implementation (pre-optimization baseline).
+    fn ref_apply_keystream(enc_key: &[u8; 32], nonce: &[u8; 24], seq: u64, buf: &mut [u8]) {
+        let mut hasher = blake3::Hasher::new_keyed(enc_key);
+        hasher.update(b"hpm-link/1:stream:");
+        hasher.update(nonce);
+        hasher.update(&seq.to_le_bytes());
+        let mut reader = hasher.finalize_xof();
+        let mut chunk_mask = [0u8; 64];
+        for chunk in buf.chunks_mut(chunk_mask.len()) {
+            let len = chunk.len();
+            if let Some(mask_slice) = chunk_mask.get_mut(..len) {
+                reader.fill(mask_slice);
+                for (b, m) in chunk.iter_mut().zip(mask_slice.iter()) {
+                    *b ^= *m;
+                }
+            }
+        }
+    }
+
+    /// Reference two-buffer `seal_envelope` implementation (pre-optimization baseline).
+    fn ref_seal_envelope(
+        shared_key: &LinkSharedKey,
+        nonce: [u8; 24],
+        seq: u64,
+        aad: &[u8],
+        payload: &SigningHandoffPayload,
+    ) -> Result<Vec<u8>, LinkError> {
+        let mut ciphertext = serde_json::to_vec(payload)
+            .map_err(|e| LinkError::MalformedEnvelope(format!("payload encode failed: {e}")))?;
+        let total_len = ENVELOPE_HEADER_LEN
+            .saturating_add(aad.len())
+            .saturating_add(ciphertext.len())
+            .saturating_add(ENVELOPE_TAG_LEN);
+        if total_len > MAX_LINK_ENVELOPE_BYTES {
+            return Err(LinkError::MalformedEnvelope(format!(
+                "envelope size {total_len} exceeds {MAX_LINK_ENVELOPE_BYTES}-byte limit"
+            )));
+        }
+        let aad_len_u32 = u32::try_from(aad.len())
+            .map_err(|_| LinkError::MalformedEnvelope(String::from("aad length overflow")))?;
+        let ct_len_u32 = u32::try_from(ciphertext.len()).map_err(|_| {
+            LinkError::MalformedEnvelope(String::from("ciphertext length overflow"))
+        })?;
+        let enc_key = shared_key.enc_key();
+        ref_apply_keystream(&enc_key, &nonce, seq, &mut ciphertext);
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&ENVELOPE_MAGIC);
+        out.push(ENVELOPE_VERSION);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&aad_len_u32.to_le_bytes());
+        out.extend_from_slice(&ct_len_u32.to_le_bytes());
+        out.extend_from_slice(aad);
+        out.extend_from_slice(&ciphertext);
+        let mac_key = shared_key.mac_key();
+        let tag = compute_envelope_mac(&mac_key, &out)?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    #[test]
+    fn link_keystream_and_envelope_exact_wire_parity_unaligned_and_large() -> Result<(), String> {
+        let key = LinkSharedKey::from_bytes([0x5Au8; 32]);
+        let enc_key = key.enc_key();
+        let nonce = [0xA5u8; 24];
+
+        // 1. Keystream parity across every unaligned / boundary length.
+        for len in [
+            0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 257, 513, 4099,
+        ] {
+            let mut actual: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                .collect();
+            let mut expected = actual.clone();
+            apply_keystream(&enc_key, &nonce, 42, &mut actual);
+            ref_apply_keystream(&enc_key, &nonce, 42, &mut expected);
+            assert_eq!(actual, expected, "keystream mismatch at len={len}");
+        }
+
+        // 2. Envelope wire-format parity: empty, odd-length, escaped-quote, and 200 KiB payloads.
+        let aad = b"hpm-link-parity-aad";
+        for (seq, json) in [
+            (1u64, String::new()),
+            (2, String::from("{\"k\":\"v\"}")),
+            (3, format!("{{\"quotes\":\"{}\"}}", "\\\"".repeat(333))),
+            (4, format!("{{\"blob\":\"{}\"}}", "f".repeat(200_000))),
+        ] {
+            let payload = SigningHandoffPayload {
+                execution_id: format!("0x{}", "ab".repeat(32)),
+                approval_digest: format!("0x{}", "cd".repeat(32)),
+                chain_id: 8453,
+                nonce: seq,
+                unsigned_payload_json: json,
+                expires_at_unix_ms: 1_800_000_000_000,
+                sender_device_id: String::from("workstation-linux-1"),
+            };
+            let actual =
+                seal_envelope(&key, nonce, seq, aad, &payload).map_err(|e| e.to_string())?;
+            let expected =
+                ref_seal_envelope(&key, nonce, seq, aad, &payload).map_err(|e| e.to_string())?;
+            assert_eq!(actual, expected, "envelope wire mismatch for seq={seq}");
+
+            let opened = open_envelope(&key, &actual, aad).map_err(|e| e.to_string())?;
+            assert_eq!(opened.payload, payload);
+            assert_eq!(opened.seq, seq);
+        }
+
+        // 3. Oversized envelope rejection (> MAX_LINK_ENVELOPE_BYTES).
+        let huge = SigningHandoffPayload {
+            execution_id: String::from("0x01"),
+            approval_digest: format!("0x{}", "11".repeat(32)),
+            chain_id: 1,
+            nonce: 9,
+            unsigned_payload_json: "z".repeat(MAX_LINK_ENVELOPE_BYTES),
+            expires_at_unix_ms: 1_800_000_000_000,
+            sender_device_id: String::from("dev"),
+        };
+        assert!(matches!(
+            seal_envelope(&key, nonce, 9, aad, &huge),
+            Err(LinkError::MalformedEnvelope(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn link_verify_approval_digest_match_edge_cases() {
+        let full_lower = format!("0x{}a1b2c3", "01".repeat(29));
+        let full_upper = format!("0X{}A1B2C3", "01".repeat(29));
+        let full_bare = format!("{}a1B2c3", "01".repeat(29));
+
+        // Full 64-hex matches with mixed case, prefix variants, and surrounding whitespace.
+        assert!(verify_approval_digest_match(&full_lower, &full_upper).is_ok());
+        assert!(verify_approval_digest_match(&full_upper, &full_bare).is_ok());
+        assert!(
+            verify_approval_digest_match(&format!("  {full_lower}\n"), &format!("\t{full_upper} "))
+                .is_ok()
+        );
+
+        // Exact 6-hex tail matches (full actual and shorter even-length actual >= 3 bytes).
+        assert!(verify_approval_digest_match(&full_lower, "a1b2c3").is_ok());
+        assert!(verify_approval_digest_match(&full_lower, "0xA1B2C3").is_ok());
+        assert!(verify_approval_digest_match("0xdeadbeef010203a1b2c3", "A1b2C3").is_ok());
+        assert!(verify_approval_digest_match("a1b2c3", "a1b2c3").is_ok());
+
+        // Mismatches and malformed inputs must fail closed with DigestMismatch.
+        for (actual, expected) in [
+            (full_lower.as_str(), "a1b2c4"),
+            (full_lower.as_str(), "0x01"),
+            (full_lower.as_str(), ""),
+            (full_lower.as_str(), "a1b2"),
+            (full_lower.as_str(), "a1b2c3d4"),
+            (full_lower.as_str(), "a1b2c"),
+            // Invalid hex in prefix even when 6-hex tail matches must still fail closed!
+            ("0xzzzzzz0000a1b2c3", "a1b2c3"),
+            // Odd-length actual hex with matching 6-hex tail must fail closed!
+            ("0x1a1b2c3", "a1b2c3"),
+            // Short actual (< 3 bytes) cannot match 6-hex tail.
+            ("0x1234", "001234"),
+            // Expected 64-hex against non-64-hex actual must fail closed.
+            ("0x123456", full_lower.as_str()),
+            // Non-hex character in expected.
+            (full_lower.as_str(), "a1b2g3"),
+        ] {
+            assert!(
+                matches!(
+                    verify_approval_digest_match(actual, expected),
+                    Err(LinkError::DigestMismatch { .. })
+                ),
+                "expected DigestMismatch for actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
 }

@@ -165,23 +165,63 @@ impl ResourceAddress {
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_display(self);
     }
-
-    /// Bytes of the display text after the shared `position.` prefix.
-    fn text_bytes(&self) -> impl Iterator<Item = u8> + '_ {
-        let index = self.key.iter().flat_map(|key| {
-            b"[\""
-                .iter()
-                .copied()
-                .chain(key.bytes())
-                .chain(b"\"]".iter().copied())
-        });
-        self.name.bytes().chain(index)
-    }
 }
 
 impl Ord for ResourceAddress {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.text_bytes().cmp(other.text_bytes())
+        // Equivalent to lexicographical ordering of `{name}` or `{name}["{key}"]`:
+        // - `name` is validated as `[A-Za-z_][A-Za-z0-9_]*`, so it never contains `b'['` (0x5B).
+        // - `key` is validated as `[A-Za-z0-9_-]{1..=64}`, so every byte is `>= b'-'` (0x2D),
+        //   strictly greater than the closing quote `b'"'` (0x22).
+        let a = self.name.as_bytes();
+        let b = other.name.as_bytes();
+        match a.len().cmp(&b.len()) {
+            Ordering::Equal => match a.cmp(b) {
+                Ordering::Equal => match (self.key.as_deref(), other.key.as_deref()) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
+                    (Some(ka), Some(kb)) => ka.as_bytes().cmp(kb.as_bytes()),
+                },
+                ord => ord,
+            },
+            Ordering::Less => {
+                if let Some((b_prefix, b_rest)) = b.split_at_checked(a.len()) {
+                    match a.cmp(b_prefix) {
+                        Ordering::Equal => {
+                            if self.key.is_some() {
+                                b_rest
+                                    .first()
+                                    .map_or(Ordering::Greater, |next_b| b'['.cmp(next_b))
+                            } else {
+                                Ordering::Less
+                            }
+                        }
+                        ord => ord,
+                    }
+                } else {
+                    a.cmp(b)
+                }
+            }
+            Ordering::Greater => {
+                if let Some((a_prefix, a_rest)) = a.split_at_checked(b.len()) {
+                    match a_prefix.cmp(b) {
+                        Ordering::Equal => {
+                            if other.key.is_some() {
+                                a_rest
+                                    .first()
+                                    .map_or(Ordering::Less, |next_a| next_a.cmp(&b'['))
+                            } else {
+                                Ordering::Greater
+                            }
+                        }
+                        ord => ord,
+                    }
+                } else {
+                    a.cmp(b)
+                }
+            }
+        }
     }
 }
 
@@ -619,5 +659,97 @@ mod resource_address_tests {
             digest(|w| unindexed.write_canonical(w)),
             digest(|w| indexed.write_canonical(w))
         );
+    }
+
+    /// Reference byte-iterator ordering matching the canonical `{name}` / `{name}["{key}"]` text.
+    fn reference_text_bytes_cmp(left: &ResourceAddress, right: &ResourceAddress) -> Ordering {
+        fn bytes(addr: &ResourceAddress) -> impl Iterator<Item = u8> + '_ {
+            let index = addr.key().into_iter().flat_map(|key| {
+                b"[\""
+                    .iter()
+                    .copied()
+                    .chain(key.bytes())
+                    .chain(b"\"]".iter().copied())
+            });
+            addr.name().bytes().chain(index)
+        }
+        bytes(left).cmp(bytes(right))
+    }
+
+    #[test]
+    fn resource_address_slice_cmp_matches_reference_edge_cases() {
+        let max_key_a = "k".repeat(MAX_INSTANCE_KEY_LEN);
+        let mut max_key_b = "k".repeat(MAX_INSTANCE_KEY_LEN - 1);
+        max_key_b.push('l');
+        let prefix_63 = "k".repeat(MAX_INSTANCE_KEY_LEN - 1);
+        let cases = [
+            address("a", None),
+            address("a", Some("-")),
+            address("a", Some("--")),
+            address("a", Some("0")),
+            address("a", Some("A")),
+            address("a", Some("Z")),
+            address("a", Some("_")),
+            address("a", Some("a")),
+            address("a", Some("a-")),
+            address("a", Some("a0")),
+            address("a", Some("aa")),
+            address("a", Some(&prefix_63)),
+            address("a", Some(&max_key_a)),
+            address("a", Some(&max_key_b)),
+            // Prefix collisions around ASCII '[' (0x5B): '0'=0x30, 'Z'=0x5A < '[' < '_'=0x5F, 'a'=0x61.
+            address("a0", None),
+            address("a0", Some("-")),
+            address("a9", None),
+            address("aA", None),
+            address("aZ", None),
+            address("aZ", Some("-")),
+            address("a_", None),
+            address("a_", Some("-")),
+            address("aa", None),
+            address("aa", Some("z")),
+            address("az", None),
+            address("_a", None),
+            address("_a", Some("0")),
+            address("Z", None),
+            address("Z", Some("-")),
+        ];
+
+        for left in &cases {
+            for right in &cases {
+                let actual = left.cmp(right);
+                let ref_iter = reference_text_bytes_cmp(left, right);
+                let ref_display = left.to_string().cmp(&right.to_string());
+                assert_eq!(actual, ref_iter, "slice vs iter: {left} vs {right}");
+                assert_eq!(actual, ref_display, "slice vs display: {left} vs {right}");
+                assert_eq!(actual, right.cmp(left).reverse(), "antisymmetry");
+            }
+        }
+        // Check transitivity on sorted edge-case table.
+        let mut sorted = cases.to_vec();
+        sorted.sort();
+        for pair in sorted.windows(2) {
+            if let [first, second] = pair {
+                assert_eq!(first.cmp(second), Ordering::Less);
+                assert!(first.to_string() < second.to_string());
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn resource_address_slice_cmp_matches_reference_byte_iterator_wide(
+            a in "[A-Za-z_][A-Za-z0-9_]{0,24}",
+            b in "[A-Za-z_][A-Za-z0-9_]{0,24}",
+            ka in proptest::option::of("[A-Za-z0-9_-]{1,64}"),
+            kb in proptest::option::of("[A-Za-z0-9_-]{1,64}"),
+        ) {
+            let left = ResourceAddress::new(&a, ka.as_deref()).expect("valid by construction");
+            let right = ResourceAddress::new(&b, kb.as_deref()).expect("valid by construction");
+            let actual = left.cmp(&right);
+            prop_assert_eq!(actual, reference_text_bytes_cmp(&left, &right));
+            prop_assert_eq!(actual, left.to_string().cmp(&right.to_string()));
+            prop_assert_eq!(actual, right.cmp(&left).reverse());
+        }
     }
 }

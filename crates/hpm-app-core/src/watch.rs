@@ -605,6 +605,130 @@ pub enum WatchError {
     },
 }
 
+struct BoundedVecWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for BoundedVecWriter<'_> {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::other("watch snapshot size limit exceeded"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::other("watch snapshot size limit exceeded"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Strictly conservative lower bound on the compact JSON byte length of `snapshot`.
+///
+/// Exact minimal serialized lengths:
+/// - Empty-string `WatchSnapshotV1` with `privacy_redacted: true`, `Some(0)`/`Some("")` optionals,
+///   0 alerts, and 0 sagas: `346` bytes.
+/// - Minimal `WatchAlertSummary` (`avoided_loss_bps: Some(0)`, `acknowledged: true`, empty strings):
+///   `104` bytes (plus commas between entries).
+/// - Minimal `WatchSagaSummary` (empty strings, zero integers): `107` bytes.
+/// - Every UTF-8 byte of a string serializes to at least 1 byte in JSON.
+///
+/// Because this bound never overestimates, whenever `min_json_bytes_lower_bound(self) > 16,384`,
+/// the unpruned snapshot is guaranteed to exceed [`WATCH_SNAPSHOT_MAX_BYTES`] and skips directly
+/// to pruning without allocating or serializing the oversized payload.
+#[inline]
+const fn min_json_bytes_lower_bound(snapshot: &WatchSnapshotV1) -> usize {
+    const ROOT_MIN_BYTES: usize = 346;
+    const ALERT_MIN_BYTES: usize = 104;
+    const SAGA_MIN_BYTES: usize = 107;
+    ROOT_MIN_BYTES
+        .saturating_add(snapshot.base_currency.len())
+        .saturating_add(snapshot.net_realizable_display.len())
+        .saturating_add(snapshot.delta_24h_display.len())
+        .saturating_add(snapshot.sentinel_summary.len())
+        .saturating_add(snapshot.active_alerts.len().saturating_mul(ALERT_MIN_BYTES))
+        .saturating_add(snapshot.active_sagas.len().saturating_mul(SAGA_MIN_BYTES))
+}
+
+/// Provable upper bound on the compact JSON byte length of `snapshot`.
+///
+/// Every UTF-8 byte in a JSON string expands to at most 6 bytes (`\u00XX`), so when this upper
+/// bound is `<= limit` we can serialize directly into `Vec<u8>` without per-token bounds checks.
+#[inline]
+fn max_json_bytes_upper_bound(snapshot: &WatchSnapshotV1) -> usize {
+    const ROOT_OVERHEAD: usize = 512;
+    const ALERT_OVERHEAD: usize = 160;
+    const SAGA_OVERHEAD: usize = 160;
+    let mut sum = ROOT_OVERHEAD
+        .saturating_add(snapshot.base_currency.len().saturating_mul(6))
+        .saturating_add(snapshot.net_realizable_display.len().saturating_mul(6))
+        .saturating_add(snapshot.delta_24h_display.len().saturating_mul(6))
+        .saturating_add(snapshot.sentinel_summary.len().saturating_mul(6))
+        .saturating_add(
+            snapshot
+                .active_signing_digest_tail
+                .as_deref()
+                .map_or(0, |s| s.len().saturating_mul(6)),
+        );
+    for a in &snapshot.active_alerts {
+        sum = sum
+            .saturating_add(ALERT_OVERHEAD)
+            .saturating_add(a.event_id.len().saturating_mul(6))
+            .saturating_add(a.chain_label.len().saturating_mul(6))
+            .saturating_add(a.trigger_kind.len().saturating_mul(6));
+    }
+    for s in &snapshot.active_sagas {
+        sum = sum
+            .saturating_add(SAGA_OVERHEAD)
+            .saturating_add(s.saga_id_short.len().saturating_mul(6))
+            .saturating_add(s.route_label.len().saturating_mul(6))
+            .saturating_add(s.phase_label.len().saturating_mul(6))
+            .saturating_add(s.confirmations_text.len().saturating_mul(6));
+    }
+    sum
+}
+
+fn try_encode_json_bounded(
+    snapshot: &WatchSnapshotV1,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> Result<bool, WatchError> {
+    if buf
+        .len()
+        .saturating_add(max_json_bytes_upper_bound(snapshot))
+        <= limit
+    {
+        serde_json::to_writer(&mut *buf, snapshot)
+            .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
+        return Ok(buf.len() <= limit);
+    }
+    let mut writer = BoundedVecWriter {
+        buf,
+        limit,
+        overflowed: false,
+    };
+    match serde_json::to_writer(&mut writer, snapshot) {
+        Ok(()) => Ok(true),
+        Err(_) if writer.overflowed => Ok(false),
+        Err(e) => Err(WatchError::Codec(format!("json encode failed: {e}"))),
+    }
+}
+
 impl WatchSnapshotV1 {
     /// Encodes this snapshot as compact JSON, failing closed with
     /// [`WatchError::WatchSnapshotTooLarge`] if the output exceeds `16,384` bytes.
@@ -631,9 +755,17 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] if even a pruned snapshot exceeds `16,384` bytes.
     pub fn encode_json_pruned(&self) -> Result<Vec<u8>, WatchError> {
-        if let Ok(bytes) = self.encode_json_strict() {
-            return Ok(bytes);
-        }
+        let mut buf = if min_json_bytes_lower_bound(self) <= WATCH_SNAPSHOT_MAX_BYTES {
+            let mut fast_buf = Vec::with_capacity(
+                min_json_bytes_lower_bound(self).clamp(512, WATCH_SNAPSHOT_MAX_BYTES),
+            );
+            if try_encode_json_bounded(self, &mut fast_buf, WATCH_SNAPSHOT_MAX_BYTES)? {
+                return Ok(fast_buf);
+            }
+            fast_buf
+        } else {
+            Vec::new()
+        };
         let mut pruned = Self {
             schema_version: self.schema_version,
             generated_at_unix_ms: self.generated_at_unix_ms,
@@ -679,7 +811,15 @@ impl WatchSnapshotV1 {
             pause_capability_nonce: self.pause_capability_nonce,
         };
 
-        while let Err(WatchError::WatchSnapshotTooLarge { .. }) = pruned.encode_json_strict() {
+        if buf.capacity() == 0 {
+            buf.reserve(min_json_bytes_lower_bound(&pruned).clamp(512, WATCH_SNAPSHOT_MAX_BYTES));
+        }
+
+        loop {
+            buf.clear();
+            if try_encode_json_bounded(&pruned, &mut buf, WATCH_SNAPSHOT_MAX_BYTES)? {
+                return Ok(buf);
+            }
             if !pruned.active_sagas.is_empty() {
                 let _ = pruned.active_sagas.pop();
             } else if !pruned.active_alerts.is_empty() {
@@ -698,24 +838,34 @@ impl WatchSnapshotV1 {
     ///
     /// Returns [`WatchError::WatchSnapshotTooLarge`] or [`WatchError::Codec`].
     pub fn encode_binary(&self) -> Result<Vec<u8>, WatchError> {
-        let payload = serde_json::to_vec(self)
-            .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
-        let total_len = WATCH_BIN_HEADER_LEN
-            .saturating_add(payload.len())
-            .saturating_add(WATCH_BIN_CHECKSUM_LEN);
-        if total_len > WATCH_SNAPSHOT_MAX_BYTES {
+        let body_limit = WATCH_SNAPSHOT_MAX_BYTES.saturating_sub(WATCH_BIN_CHECKSUM_LEN);
+        let mut frame = Vec::with_capacity(
+            min_json_bytes_lower_bound(self)
+                .saturating_add(WATCH_BIN_HEADER_LEN)
+                .saturating_add(WATCH_BIN_CHECKSUM_LEN)
+                .clamp(512, WATCH_SNAPSHOT_MAX_BYTES),
+        );
+        frame.extend_from_slice(&WATCH_BIN_MAGIC);
+        frame.extend_from_slice(&self.schema_version.to_le_bytes());
+        frame.extend_from_slice(&[0u8; 4]);
+        if !try_encode_json_bounded(self, &mut frame, body_limit)? {
+            // Only compute exact serialized length on the rare oversized error path.
+            let payload = serde_json::to_vec(self)
+                .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
+            let total_len = WATCH_BIN_HEADER_LEN
+                .saturating_add(payload.len())
+                .saturating_add(WATCH_BIN_CHECKSUM_LEN);
             return Err(WatchError::WatchSnapshotTooLarge {
                 actual_bytes: total_len,
                 max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
             });
         }
-        let payload_len_u32 = u32::try_from(payload.len())
+        let payload_len = frame.len().saturating_sub(WATCH_BIN_HEADER_LEN);
+        let payload_len_u32 = u32::try_from(payload_len)
             .map_err(|_| WatchError::Codec(String::from("payload length exceeds u32")))?;
-        let mut frame = Vec::with_capacity(total_len);
-        frame.extend_from_slice(&WATCH_BIN_MAGIC);
-        frame.extend_from_slice(&self.schema_version.to_le_bytes());
-        frame.extend_from_slice(&payload_len_u32.to_le_bytes());
-        frame.extend_from_slice(&payload);
+        if let Some(len_slot) = frame.get_mut(6..10) {
+            len_slot.copy_from_slice(&payload_len_u32.to_le_bytes());
+        }
         let digest = blake3::hash(&frame);
         let tag = digest
             .as_bytes()
@@ -885,4 +1035,358 @@ pub fn project_watch_snapshot(
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
     input.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests combine ? propagation with assert_eq! diagnostics"
+)]
+mod watch_encode_parity_tests {
+    use super::{
+        WATCH_BIN_CHECKSUM_LEN, WATCH_BIN_HEADER_LEN, WATCH_BIN_MAGIC, WATCH_MAX_ALERTS,
+        WATCH_MAX_SAGAS, WATCH_MAX_SUMMARY_CHARS, WATCH_SNAPSHOT_MAX_BYTES, WatchAlertSummary,
+        WatchError, WatchSagaSummary, WatchSnapshotV1, max_json_bytes_upper_bound,
+        min_json_bytes_lower_bound, truncate_chars,
+    };
+
+    /// Reference implementation of `encode_json_pruned` (pre-optimization baseline).
+    fn ref_encode_json_pruned(snapshot: &WatchSnapshotV1) -> Result<Vec<u8>, WatchError> {
+        if let Ok(bytes) = snapshot.encode_json_strict() {
+            return Ok(bytes);
+        }
+        let mut pruned = WatchSnapshotV1 {
+            schema_version: snapshot.schema_version,
+            generated_at_unix_ms: snapshot.generated_at_unix_ms,
+            stale_after_unix_ms: snapshot.stale_after_unix_ms,
+            privacy_redacted: snapshot.privacy_redacted,
+            base_currency: truncate_chars(&snapshot.base_currency, 16),
+            net_realizable_display: truncate_chars(&snapshot.net_realizable_display, 48),
+            delta_24h_display: truncate_chars(&snapshot.delta_24h_display, 48),
+            exit_gap_bps: snapshot.exit_gap_bps,
+            min_health_factor_bps: snapshot.min_health_factor_bps,
+            sentinel_severity: snapshot.sentinel_severity,
+            sentinel_summary: truncate_chars(&snapshot.sentinel_summary, WATCH_MAX_SUMMARY_CHARS),
+            active_alerts: snapshot
+                .active_alerts
+                .iter()
+                .take(WATCH_MAX_ALERTS)
+                .map(|a| WatchAlertSummary {
+                    event_id: truncate_chars(&a.event_id, 48),
+                    chain_label: truncate_chars(&a.chain_label, 16),
+                    trigger_kind: truncate_chars(&a.trigger_kind, 48),
+                    severity: a.severity,
+                    avoided_loss_bps: a.avoided_loss_bps,
+                    acknowledged: a.acknowledged,
+                })
+                .collect(),
+            active_sagas: snapshot
+                .active_sagas
+                .iter()
+                .take(WATCH_MAX_SAGAS)
+                .map(|s| WatchSagaSummary {
+                    saga_id_short: truncate_chars(&s.saga_id_short, 12),
+                    route_label: truncate_chars(&s.route_label, 40),
+                    phase_index: s.phase_index,
+                    phase_label: truncate_chars(&s.phase_label, 32),
+                    eta_secs: s.eta_secs,
+                    confirmations_text: truncate_chars(&s.confirmations_text, 16),
+                })
+                .collect(),
+            active_signing_digest_tail: snapshot
+                .active_signing_digest_tail
+                .as_deref()
+                .map(|t| truncate_chars(t, 12)),
+            pause_capability_nonce: snapshot.pause_capability_nonce,
+        };
+        while let Err(WatchError::WatchSnapshotTooLarge { .. }) = pruned.encode_json_strict() {
+            if !pruned.active_sagas.is_empty() {
+                let _ = pruned.active_sagas.pop();
+            } else if !pruned.active_alerts.is_empty() {
+                let _ = pruned.active_alerts.pop();
+            } else {
+                break;
+            }
+        }
+        pruned.encode_json_strict()
+    }
+
+    /// Reference implementation of `encode_binary` (pre-optimization baseline).
+    fn ref_encode_binary(snapshot: &WatchSnapshotV1) -> Result<Vec<u8>, WatchError> {
+        let payload = serde_json::to_vec(snapshot)
+            .map_err(|e| WatchError::Codec(format!("json encode failed: {e}")))?;
+        let total_len = WATCH_BIN_HEADER_LEN
+            .saturating_add(payload.len())
+            .saturating_add(WATCH_BIN_CHECKSUM_LEN);
+        if total_len > WATCH_SNAPSHOT_MAX_BYTES {
+            return Err(WatchError::WatchSnapshotTooLarge {
+                actual_bytes: total_len,
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            });
+        }
+        let payload_len_u32 = u32::try_from(payload.len())
+            .map_err(|_| WatchError::Codec(String::from("payload length exceeds u32")))?;
+        let mut frame = Vec::with_capacity(total_len);
+        frame.extend_from_slice(&WATCH_BIN_MAGIC);
+        frame.extend_from_slice(&snapshot.schema_version.to_le_bytes());
+        frame.extend_from_slice(&payload_len_u32.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        let digest = blake3::hash(&frame);
+        let tag = digest
+            .as_bytes()
+            .get(..WATCH_BIN_CHECKSUM_LEN)
+            .ok_or_else(|| WatchError::FrameIntegrity(String::from("failed deriving checksum")))?;
+        frame.extend_from_slice(tag);
+        Ok(frame)
+    }
+
+    fn minimal_snapshot() -> WatchSnapshotV1 {
+        WatchSnapshotV1 {
+            schema_version: 0,
+            generated_at_unix_ms: 0,
+            stale_after_unix_ms: 0,
+            privacy_redacted: true,
+            base_currency: String::new(),
+            net_realizable_display: String::new(),
+            delta_24h_display: String::new(),
+            exit_gap_bps: 0,
+            min_health_factor_bps: Some(0),
+            sentinel_severity: 0,
+            sentinel_summary: String::new(),
+            active_alerts: Vec::new(),
+            active_sagas: Vec::new(),
+            active_signing_digest_tail: Some(String::new()),
+            pause_capability_nonce: Some(0),
+        }
+    }
+
+    fn minimal_alert() -> WatchAlertSummary {
+        WatchAlertSummary {
+            event_id: String::new(),
+            chain_label: String::new(),
+            trigger_kind: String::new(),
+            severity: 0,
+            avoided_loss_bps: Some(0),
+            acknowledged: true,
+        }
+    }
+
+    fn minimal_saga() -> WatchSagaSummary {
+        WatchSagaSummary {
+            saga_id_short: String::new(),
+            route_label: String::new(),
+            phase_index: 0,
+            phase_label: String::new(),
+            eta_secs: 0,
+            confirmations_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn watch_size_bounds_are_mathematically_sound() -> Result<(), String> {
+        // 1. Minimal root snapshot (absolute minimum serialized JSON size).
+        let min_root = minimal_snapshot();
+        let min_root_len = serde_json::to_vec(&min_root)
+            .map_err(|e| e.to_string())?
+            .len();
+        assert_eq!(min_root_len, 346);
+        assert!(min_json_bytes_lower_bound(&min_root) <= min_root_len);
+        assert!(min_root_len <= max_json_bytes_upper_bound(&min_root));
+
+        // 2. Minimal alert & saga entries (verifies 104 B alert / 107 B saga lower bounds never
+        //    overestimate even with `Some(0)` and `true`).
+        let mut with_alerts = minimal_snapshot();
+        for _ in 0..10 {
+            with_alerts.active_alerts.push(minimal_alert());
+        }
+        let alerts_len = serde_json::to_vec(&with_alerts)
+            .map_err(|e| e.to_string())?
+            .len();
+        assert!(
+            min_json_bytes_lower_bound(&with_alerts) <= alerts_len,
+            "lower bound {} > actual {}",
+            min_json_bytes_lower_bound(&with_alerts),
+            alerts_len
+        );
+
+        let mut with_sagas = minimal_snapshot();
+        for _ in 0..10 {
+            with_sagas.active_sagas.push(minimal_saga());
+        }
+        let sagas_len = serde_json::to_vec(&with_sagas)
+            .map_err(|e| e.to_string())?
+            .len();
+        assert!(
+            min_json_bytes_lower_bound(&with_sagas) <= sagas_len,
+            "lower bound {} > actual {}",
+            min_json_bytes_lower_bound(&with_sagas),
+            sagas_len
+        );
+
+        // 3. Worst-case JSON escaping (`\u0000`, `"`, `\`) + MAX integers -> upper bound holds.
+        let esc = "\u{0000}\u{0001}\"\\\u{001f}".repeat(8);
+        let worst = WatchSnapshotV1 {
+            schema_version: u16::MAX,
+            generated_at_unix_ms: u64::MAX,
+            stale_after_unix_ms: u64::MAX,
+            privacy_redacted: false,
+            base_currency: esc.clone(),
+            net_realizable_display: esc.clone(),
+            delta_24h_display: esc.clone(),
+            exit_gap_bps: u32::MAX,
+            min_health_factor_bps: Some(u32::MAX),
+            sentinel_severity: u8::MAX,
+            sentinel_summary: esc.clone(),
+            active_alerts: vec![WatchAlertSummary {
+                event_id: esc.clone(),
+                chain_label: esc.clone(),
+                trigger_kind: esc.clone(),
+                severity: u8::MAX,
+                avoided_loss_bps: Some(u32::MAX),
+                acknowledged: false,
+            }],
+            active_sagas: vec![WatchSagaSummary {
+                saga_id_short: esc.clone(),
+                route_label: esc.clone(),
+                phase_index: u8::MAX,
+                phase_label: esc.clone(),
+                eta_secs: u64::MAX,
+                confirmations_text: esc.clone(),
+            }],
+            active_signing_digest_tail: Some(esc),
+            pause_capability_nonce: Some(u64::MAX),
+        };
+        let worst_len = serde_json::to_vec(&worst).map_err(|e| e.to_string())?.len();
+        assert!(
+            worst_len <= max_json_bytes_upper_bound(&worst),
+            "actual {} > upper bound {}",
+            worst_len,
+            max_json_bytes_upper_bound(&worst)
+        );
+        assert!(min_json_bytes_lower_bound(&worst) <= worst_len);
+        Ok(())
+    }
+
+    fn sample_tiny_snapshot() -> WatchSnapshotV1 {
+        WatchSnapshotV1 {
+            schema_version: 1,
+            generated_at_unix_ms: 1_795_876_200_000,
+            stale_after_unix_ms: 1_795_877_100_000,
+            privacy_redacted: false,
+            base_currency: String::from("USDC"),
+            net_realizable_display: String::from("125,430.12 USDC"),
+            delta_24h_display: String::from("+1,240.50 USDC"),
+            exit_gap_bps: 41,
+            min_health_factor_bps: Some(21_400),
+            sentinel_severity: 1,
+            sentinel_summary: String::from("Nominal"),
+            active_alerts: vec![minimal_alert()],
+            active_sagas: vec![minimal_saga()],
+            active_signing_digest_tail: Some(String::from("ab12cd")),
+            pause_capability_nonce: Some(7),
+        }
+    }
+
+    #[test]
+    fn watch_encode_exact_json_and_binary_boundaries() -> Result<(), String> {
+        let tiny = sample_tiny_snapshot();
+        assert_eq!(
+            tiny.encode_json_pruned().map_err(|e| e.to_string())?,
+            ref_encode_json_pruned(&tiny).map_err(|e| e.to_string())?
+        );
+        let tiny_bin = tiny.encode_binary().map_err(|e| e.to_string())?;
+        assert_eq!(
+            tiny_bin,
+            ref_encode_binary(&tiny).map_err(|e| e.to_string())?
+        );
+        assert_eq!(
+            WatchSnapshotV1::decode_binary(&tiny_bin).map_err(|e| e.to_string())?,
+            tiny
+        );
+
+        // Exact JSON boundary: 16,383 / 16,384 / 16,385 bytes.
+        let mut base = minimal_snapshot();
+        base.schema_version = 1;
+        let base_len = serde_json::to_vec(&base).map_err(|e| e.to_string())?.len();
+        for target_len in [
+            WATCH_SNAPSHOT_MAX_BYTES - 1,
+            WATCH_SNAPSHOT_MAX_BYTES,
+            WATCH_SNAPSHOT_MAX_BYTES + 1,
+        ] {
+            let mut snap = base.clone();
+            snap.sentinel_summary = "x".repeat(target_len.saturating_sub(base_len));
+            let raw_len = serde_json::to_vec(&snap).map_err(|e| e.to_string())?.len();
+            assert_eq!(raw_len, target_len);
+
+            let got = snap.encode_json_pruned().map_err(|e| e.to_string())?;
+            let expected = ref_encode_json_pruned(&snap).map_err(|e| e.to_string())?;
+            assert_eq!(got, expected, "pruned parity at {target_len} bytes");
+            if target_len <= WATCH_SNAPSHOT_MAX_BYTES {
+                assert_eq!(got.len(), target_len);
+            } else {
+                assert!(got.len() <= WATCH_SNAPSHOT_MAX_BYTES);
+            }
+        }
+
+        // Exact binary boundary: total frame = 16,384 (Ok) vs 16,385 (WatchSnapshotTooLarge).
+        let max_bin_payload =
+            WATCH_SNAPSHOT_MAX_BYTES - WATCH_BIN_HEADER_LEN - WATCH_BIN_CHECKSUM_LEN;
+        let mut bin_ok = base.clone();
+        bin_ok.sentinel_summary = "y".repeat(max_bin_payload.saturating_sub(base_len));
+        let got_bin_ok = bin_ok.encode_binary().map_err(|e| e.to_string())?;
+        assert_eq!(got_bin_ok.len(), WATCH_SNAPSHOT_MAX_BYTES);
+        assert_eq!(
+            got_bin_ok,
+            ref_encode_binary(&bin_ok).map_err(|e| e.to_string())?
+        );
+        assert_eq!(
+            WatchSnapshotV1::decode_binary(&got_bin_ok).map_err(|e| e.to_string())?,
+            bin_ok
+        );
+
+        let mut bin_over = base;
+        bin_over.sentinel_summary = "y".repeat(max_bin_payload.saturating_sub(base_len) + 1);
+        assert_eq!(
+            bin_over.encode_binary(),
+            Err(WatchError::WatchSnapshotTooLarge {
+                actual_bytes: WATCH_SNAPSHOT_MAX_BYTES + 1,
+                max_bytes: WATCH_SNAPSHOT_MAX_BYTES,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_encode_json_pruned_massive_and_borderline_parity() -> Result<(), String> {
+        let tiny = sample_tiny_snapshot();
+        for (n_alerts, n_sagas, pad) in [(25usize, 10usize, 300usize), (500, 100, 120)] {
+            let mut big = tiny.clone();
+            big.sentinel_summary = "s".repeat(pad);
+            big.active_alerts = (0..n_alerts)
+                .map(|i| WatchAlertSummary {
+                    event_id: format!("evt_{i:04}_{}", "a".repeat(pad)),
+                    chain_label: String::from("Base"),
+                    trigger_kind: format!("Pool Reserve Drain {}", "b".repeat(pad)),
+                    severity: 2,
+                    avoided_loss_bps: Some(250),
+                    acknowledged: false,
+                })
+                .collect();
+            big.active_sagas = (0..n_sagas)
+                .map(|i| WatchSagaSummary {
+                    saga_id_short: format!("{i:06x}"),
+                    route_label: format!("ETH->Base USDC {}", "c".repeat(pad)),
+                    phase_index: 2,
+                    phase_label: String::from("Bridge Transit"),
+                    eta_secs: 90,
+                    confirmations_text: String::from("4/6"),
+                })
+                .collect();
+            let got = big.encode_json_pruned().map_err(|e| e.to_string())?;
+            let expected = ref_encode_json_pruned(&big).map_err(|e| e.to_string())?;
+            assert_eq!(got, expected, "parity for {n_alerts}a/{n_sagas}s");
+            assert!(got.len() <= WATCH_SNAPSHOT_MAX_BYTES);
+        }
+        Ok(())
+    }
 }
