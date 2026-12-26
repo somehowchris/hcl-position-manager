@@ -1,0 +1,26 @@
+# Default root .dockerignore for HCL Position Manager.
+# Protects legacy (non-BuildKit) and root-context Docker builds from shipping VCS history,
+# local Cargo/Node build artifacts, benchmark outputs, and local env files.
+# BuildKit also applies per-Dockerfile ignore files when present:
+#   - bench/Dockerfile.dockerignore
+#   - infra/docker/Dockerfile.hpm-api.dockerignore
+#   - infra/docker/Dockerfile.web.dockerignore
+.git
+.github
+**/target
+**/node_modules
+apps/docs/.vocs
+apps/docs/docs/dist
+apps/web/.next
+apps/web/coverage
+apps/web/playwright-report
+apps/web/test-results
+contracts/out
+contracts/cache
+contracts/lib
+bench/results
+reports
+*.log
+.env
+.env.*
+!.env.example
