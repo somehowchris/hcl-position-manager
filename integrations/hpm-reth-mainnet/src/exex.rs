@@ -40,17 +40,18 @@ use hpm_domain::{BlockRef, CanonicalWriter, Chain, SwapWireAbi};
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleConditioningMode, BundleDiffView,
     CanonicalBlockFrame, CanonicalStateReader, ChainFeedEvent, CommittedBlockTransition,
-    CommittedReceiptLog, DeployedCodeDiff, DiscoveredEntityKind, DiscoveryTrustTier, DualLaneItem,
-    ExExCheckpoint, GuardianConfirmationTier, GuardianCustodyTier, IndexerIpcEvent, OverlayPin,
-    ProtocolRiskSignal, RawCommittedTx, SentinelWatchlistSync, StateOverlayStack, StorageSlotDiff,
-    TxExecutionStatus,
+    CommittedReceiptLog, DEFAULT_STATE_CHANNEL_CAPACITY, DeployedCodeDiff, DiscoveredEntityKind,
+    DiscoveryTrustTier, DualLaneItem, ExExCheckpoint, GuardianConfirmationTier,
+    GuardianCustodyTier, IndexerIpcEvent, OverlayPin, ProtocolRiskSignal, RawCommittedTx,
+    SentinelWatchlistSync, SharedCodeCache, StateOverlayStack, StorageSlotDiff, TxExecutionStatus,
 };
 use hpm_exex_indexer::discovery::SAFETY_FLAGS_ALL_CLEAN;
 use hpm_exex_indexer::{
-    DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_WATCHLIST_CHANNEL_CAPACITY, DiscoveredEntityRecord,
-    DiscoveredPoolParams, ExExIndexerConfig, ExExIndexerEngine, ExExUndoWal,
+    Ch3TxMeta, DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_WATCHLIST_CHANNEL_CAPACITY, DiscoveredEntityRecord,
+    DiscoveredPoolParams, ExExIndexerConfig, ExExIndexerEngine, ExExUndoWal, ExtractionWatchSets,
     IndexerSubscriberReceiver, InitialLiquidity, PoolSnapshotMutator, SnapshotPublisher,
-    decode_univ2_slot8, decode_univ3_slot0, find_pool_by_address,
+    channel3_replay_prefix_end, decode_univ2_slot8, decode_univ3_slot0, diff_may_expand_watch_sets,
+    find_pool_by_address,
 };
 use hpm_exex_sentinel::{
     ActionLadderConfig, AdminMutationFlags, AntiGriefingConfig, AntiGriefingFlags, BidTierSpec,
@@ -85,15 +86,13 @@ use reth_node_api::{FullNodeComponents, NodeTypes};
 use reth_provider::{HeaderProvider, StateProviderFactory};
 use reth_transaction_pool::{PoolTransaction, TransactionPool, ValidPoolTransaction};
 use revm::database::states::reverts::AccountInfoRevert;
-use revm::database::states::{
-    AccountRevert, AccountStatus, BundleAccount, BundleState, RevertToSlot,
-};
+use revm::database::states::{AccountRevert, AccountStatus, BundleState, RevertToSlot};
 use revm::state::AccountInfo;
 use smallvec::SmallVec;
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::mdbx_bridge::pin_canonical_mdbx_reader;
+use crate::mdbx_bridge::{PersistentMdbxBridge, pin_canonical_mdbx_reader};
 
 /// Canonical Reth `ExEx` registration identifier for `ExEx` #2 (Discovery & Indexer).
 pub const INDEXER_EXEX_ID: &str = "hpm-indexer";
@@ -567,6 +566,7 @@ pub struct SharedMainnetExExBus {
     watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
     watchlist_rx: Arc<Mutex<Option<mpsc::Receiver<SentinelWatchlistSync>>>>,
     sentinel_outcomes_tx: broadcast::Sender<SentinelHostOutcome>,
+    code_cache: SharedCodeCache,
 }
 
 impl Default for SharedMainnetExExBus {
@@ -588,7 +588,15 @@ impl SharedMainnetExExBus {
             watchlist_tx,
             watchlist_rx: Arc::new(Mutex::new(Some(watchlist_rx))),
             sentinel_outcomes_tx,
+            code_cache: SharedCodeCache::default(),
         }
+    }
+
+    /// Returns a shared handle to the bounded cross-block immutable bytecode cache shared between
+    /// co-hosted `"hpm-indexer"` and `"hpm-sentinel"` persistent MDBX bridges.
+    #[must_use]
+    pub fn code_cache(&self) -> SharedCodeCache {
+        self.code_cache.share()
     }
 
     /// Publishes `"hpm-indexer"`'s live [`SnapshotPublisher`] handle to co-hosted consumers.
@@ -1181,10 +1189,130 @@ pub fn extract_chain_bundle_diff(chain: &RethChain<EthPrimitives>) -> BundleDiff
     diff
 }
 
+#[inline]
+fn encode_tx_2718_reusing<T: Encodable2718>(tx: &T, scratch: &mut Vec<u8>) -> Bytes {
+    scratch.clear();
+    tx.encode_2718(scratch);
+    Bytes::copy_from_slice(scratch.as_slice())
+}
+
+fn decompose_mainnet_per_block_diffs(
+    chain: &RethChain<EthPrimitives>,
+) -> eyre::Result<Vec<BundleDiffView>> {
+    let block_numbers: Vec<u64> = chain
+        .blocks_iter()
+        .map(alloy_consensus::BlockHeader::number)
+        .collect();
+    if block_numbers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut logs_by_block = extract_per_block_receipt_logs(chain);
+    if block_numbers.len() == 1 {
+        let outcome = chain.execution_outcome();
+        let mut diff = extract_bundle_state_diffs(outcome.first_block, &outcome.bundle);
+        diff.receipt_logs = logs_by_block.into_iter().next().unwrap_or_default();
+        return Ok(vec![diff]);
+    }
+
+    let outcome = chain.execution_outcome();
+    let bundle = &outcome.bundle;
+
+    if bundle.state.is_empty() && bundle.contracts.is_empty() {
+        let mut diffs = Vec::with_capacity(block_numbers.len());
+        let mut logs_iter = logs_by_block.into_iter();
+        for block_number in block_numbers {
+            diffs.push(BundleDiffView {
+                first_block: block_number,
+                receipt_logs: logs_iter.next().unwrap_or_default(),
+                ..BundleDiffView::default()
+            });
+        }
+        return Ok(diffs);
+    }
+
+    if bundle.reverts.len() != block_numbers.len() {
+        eyre::bail!(
+            "refusing multi-block transition extraction ({} blocks) with non-empty aggregate \
+             BundleState but bundle.reverts.len() == {} (expected exact per-block reverts)",
+            block_numbers.len(),
+            bundle.reverts.len()
+        );
+    }
+
+    let prefix_len = bundle.reverts.len().saturating_sub(1);
+    let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
+        revm::primitives::HashMap::default();
+    for (idx, block_reverts) in bundle.reverts.iter().take(prefix_len).enumerate() {
+        for (addr, _) in block_reverts {
+            earliest_revert_block.entry(*addr).or_insert(idx);
+        }
+    }
+
+    let mut cursor = SparseRevertOverlay::new(bundle);
+    let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(block_numbers.len());
+
+    for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
+        let Some(&block_number) = block_numbers.get(idx) else {
+            eyre::bail!("missing block number at index {idx} during transition decomposition");
+        };
+        let mut diff =
+            extract_single_block_diff_from_revert(block_number, &cursor, bundle, block_reverts);
+        if idx > 0 {
+            for (address, acct_revert) in block_reverts {
+                if earliest_revert_block
+                    .get(address)
+                    .is_some_and(|&first_idx| first_idx < idx)
+                {
+                    cursor.apply_revert(*address, acct_revert);
+                }
+            }
+        }
+        if let Some(logs) = logs_by_block.get_mut(idx) {
+            diff.receipt_logs = core::mem::take(logs);
+        }
+        diffs_rev.push(diff);
+    }
+
+    diffs_rev.reverse();
+    Ok(diffs_rev)
+}
+
+fn compute_mainnet_block_ch3_prefix_end(
+    block: &reth_primitives_traits::RecoveredBlock<reth_ethereum_primitives::Block>,
+    receipts: &[reth_ethereum_primitives::Receipt],
+    diff: &BundleDiffView,
+    watch: &ExtractionWatchSets,
+    tx_metas: &mut Vec<Ch3TxMeta>,
+) -> Option<usize> {
+    let tx_count = block.body().transactions.len();
+    if tx_count == 0 {
+        return None;
+    }
+    tx_metas.clear();
+    tx_metas.reserve(tx_count);
+    for (tx_idx, (tx, &sender)) in block
+        .body()
+        .transactions
+        .iter()
+        .zip(block.senders().iter())
+        .enumerate()
+    {
+        let succeeded = receipts.get(tx_idx).is_none_or(TxReceipt::status);
+        tx_metas.push(Ch3TxMeta {
+            tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
+            sender,
+            to: tx.to(),
+            succeeded,
+        });
+    }
+    channel3_replay_prefix_end(block.number(), tx_metas, diff, watch)
+        .and_then(|idx| usize::try_from(idx).ok())
+}
+
 /// Extracts exact per-block [`CommittedBlockTransition`]s from a Reth Ethereum
 /// [`RethChain<EthPrimitives>`], decomposing multi-block [`BundleState`] transitions via REVM's
-/// per-block `reverts` so every intermediate block receives its exact pre/post account, storage,
-/// deployed-code, and receipt-log diff (`W2-05(a)`, `D1-03`).
+/// per-block `reverts` without cloning `BundleState` or `BundleAccount` (`W2-05(a)`, `D1-03`).
 ///
 /// # Errors
 ///
@@ -1193,149 +1321,289 @@ pub fn extract_chain_bundle_diff(chain: &RethChain<EthPrimitives>) -> BundleDiff
 pub fn extract_committed_transitions(
     chain: &RethChain<EthPrimitives>,
 ) -> eyre::Result<Vec<CommittedBlockTransition>> {
-    let frames = extract_block_frames(chain);
-    if frames.is_empty() {
+    extract_committed_transitions_filtered(chain, |_, _, _, _, _| true)
+}
+
+/// Extracts exact per-block [`CommittedBlockTransition`]s from a Reth Ethereum
+/// [`RethChain<EthPrimitives>`] without cloning `BundleState`, lazily EIP-2718-encoding ONLY
+/// transactions accepted by `should_encode` using a single reusable scratch `Vec<u8>`.
+///
+/// # Errors
+///
+/// Fails closed if a multi-block chain contains non-empty aggregate state diffs without matching
+/// per-block `bundle.reverts` entries.
+pub fn extract_committed_transitions_filtered<F>(
+    chain: &RethChain<EthPrimitives>,
+    should_encode: F,
+) -> eyre::Result<Vec<CommittedBlockTransition>>
+where
+    F: FnMut(usize, usize, Address, Option<Address>, &reth_ethereum_primitives::Receipt) -> bool,
+{
+    let diffs = decompose_mainnet_per_block_diffs(chain)?;
+    if diffs.is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut logs_by_block = extract_per_block_receipt_logs(chain);
-    if frames.len() == 1 {
-        let outcome = chain.execution_outcome();
-        let mut diff = extract_bundle_state_diffs(outcome.first_block, &outcome.bundle);
-        diff.receipt_logs = logs_by_block.into_iter().next().unwrap_or_default();
-        let Some(frame) = frames.into_iter().next() else {
-            return Ok(Vec::new());
-        };
-        return Ok(vec![CommittedBlockTransition {
+    let frames = extract_block_frames_filtered(chain, should_encode);
+    Ok(frames
+        .into_iter()
+        .zip(diffs)
+        .map(|(frame, diff)| CommittedBlockTransition {
             frame,
             diff: Arc::new(diff),
-        }]);
+        })
+        .collect())
+}
+
+/// Extracts exact per-block [`CommittedBlockTransition`]s for `"hpm-indexer"` without cloning
+/// `BundleState`, lazily EIP-2718-encoding ONLY the exact replay prefix `0..=max_admitted_tx_index`
+/// required by `ThreeChannelExtractor` when `watch` is `Some` (zero encoded bytes when `watch` is
+/// `None` or zero Channel-3 candidates are admitted).
+///
+/// # Errors
+///
+/// Fails closed if a multi-block chain contains non-empty aggregate state diffs without matching
+/// per-block `bundle.reverts` entries.
+pub fn extract_committed_transitions_for_watch(
+    chain: &RethChain<EthPrimitives>,
+    watch: Option<&ExtractionWatchSets>,
+) -> eyre::Result<Vec<CommittedBlockTransition>> {
+    let diffs = decompose_mainnet_per_block_diffs(chain)?;
+    if diffs.is_empty() {
+        return Ok(Vec::new());
     }
-
-    let outcome = chain.execution_outcome();
-    let bundle = &outcome.bundle;
-
-    if bundle.state.is_empty() && bundle.contracts.is_empty() {
-        let mut transitions = Vec::with_capacity(frames.len());
-        let mut logs_iter = logs_by_block.into_iter();
-        for frame in frames {
-            let block_number = frame.header.number;
-            let diff = BundleDiffView {
-                first_block: block_number,
-                receipt_logs: logs_iter.next().unwrap_or_default(),
-                ..BundleDiffView::default()
+    let per_block_prefix_ends: Vec<Option<usize>> = if let Some(watch_sets) = watch {
+        let mut tx_metas: Vec<Ch3TxMeta> = Vec::new();
+        let last_block_idx = diffs.len().saturating_sub(1);
+        let mut prior_block_may_discover = false;
+        let mut ends = Vec::with_capacity(diffs.len());
+        for (idx, (block, receipts)) in chain.blocks_and_receipts().enumerate() {
+            let prefix_end = if prior_block_may_discover {
+                block.body().transactions.len().checked_sub(1)
+            } else {
+                diffs.get(idx).and_then(|diff| {
+                    compute_mainnet_block_ch3_prefix_end(
+                        block,
+                        receipts,
+                        diff,
+                        watch_sets,
+                        &mut tx_metas,
+                    )
+                })
             };
-            transitions.push(CommittedBlockTransition {
-                frame,
-                diff: Arc::new(diff),
-            });
+            ends.push(prefix_end);
+            if idx < last_block_idx
+                && !prior_block_may_discover
+                && diffs.get(idx).is_some_and(diff_may_expand_watch_sets)
+            {
+                prior_block_may_discover = true;
+            }
         }
-        return Ok(transitions);
-    }
-
-    if bundle.reverts.len() != frames.len() {
-        eyre::bail!(
-            "refusing multi-block transition extraction ({} blocks) with non-empty aggregate \
-             BundleState but bundle.reverts.len() == {} (expected exact per-block reverts)",
-            frames.len(),
-            bundle.reverts.len()
-        );
-    }
-
-    let mut cursor = SparseBundleCursor::new(bundle);
-    let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(frames.len());
-
-    for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
-        let Some(frame) = frames.get(idx) else {
-            eyre::bail!("missing block frame at index {idx} during transition decomposition");
-        };
-        let revert_step = if idx == 0 {
-            RevertStep::FinalBlock
-        } else {
-            RevertStep::ApplyAfter
-        };
-        let mut diff = extract_single_block_diff_from_revert(
-            frame.header.number,
-            &mut cursor,
-            bundle,
-            block_reverts,
-            revert_step,
-        );
-        if let Some(logs) = logs_by_block.get_mut(idx) {
-            diff.receipt_logs = core::mem::take(logs);
-        }
-        diffs_rev.push(diff);
-    }
-
-    diffs_rev.reverse();
-    let mut transitions = Vec::with_capacity(frames.len());
-    for (frame, diff) in frames.into_iter().zip(diffs_rev) {
-        transitions.push(CommittedBlockTransition {
+        ends
+    } else {
+        vec![None; diffs.len()]
+    };
+    let frames = extract_block_frames_filtered(chain, |block_idx, tx_idx, _, _, _| {
+        per_block_prefix_ends
+            .get(block_idx)
+            .and_then(|opt| *opt)
+            .is_some_and(|max_inclusive| tx_idx <= max_inclusive)
+    });
+    Ok(frames
+        .into_iter()
+        .zip(diffs)
+        .map(|(frame, diff)| CommittedBlockTransition {
             frame,
             diff: Arc::new(diff),
-        });
+        })
+        .collect())
+}
+
+/// Borrowed sparse reverse-state overlay avoiding `BundleState::clone()`, `BundleAccount::clone()`,
+/// and `AccountRevert::clone()` during per-block revert decomposition.
+struct SparseAccountOverlay<'a> {
+    info: Option<&'a AccountInfo>,
+    status: AccountStatus,
+    storage_wiped: bool,
+    storage_overrides: revm::primitives::HashMap<U256, Option<U256>>,
+}
+
+enum AccountOverlayState<'b, 'a> {
+    Unmodified,
+    Deleted,
+    Overridden(&'b SparseAccountOverlay<'a>),
+}
+
+struct SparseAccountView<'b, 'a> {
+    base_acct: Option<&'a revm::database::BundleAccount>,
+    overlay: AccountOverlayState<'b, 'a>,
+}
+
+impl<'a> SparseAccountView<'_, 'a> {
+    #[inline]
+    fn info(&self) -> Option<&'a AccountInfo> {
+        match self.overlay {
+            AccountOverlayState::Overridden(ov) => ov.info,
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Unmodified => self.base_acct.and_then(|a| a.info.as_ref()),
+        }
     }
-    Ok(transitions)
+
+    #[inline]
+    fn status(&self) -> Option<AccountStatus> {
+        match self.overlay {
+            AccountOverlayState::Overridden(ov) => Some(ov.status),
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Unmodified => self.base_acct.map(|a| a.status),
+        }
+    }
+
+    #[inline]
+    fn slot_value(&self, slot: U256) -> U256 {
+        match self.overlay {
+            AccountOverlayState::Deleted => U256::ZERO,
+            AccountOverlayState::Overridden(ov) => {
+                if let Some(overridden) = ov.storage_overrides.get(&slot) {
+                    return overridden.unwrap_or(U256::ZERO);
+                }
+                if ov.storage_wiped {
+                    return U256::ZERO;
+                }
+                self.base_acct
+                    .and_then(|a| a.storage.get(&slot))
+                    .map_or(U256::ZERO, |s| s.present_value)
+            }
+            AccountOverlayState::Unmodified => self
+                .base_acct
+                .and_then(|a| a.storage.get(&slot))
+                .map_or(U256::ZERO, |s| s.present_value),
+        }
+    }
+
+    fn for_each_nonzero_slot(&self, mut f: impl FnMut(U256, U256)) {
+        match self.overlay {
+            AccountOverlayState::Deleted => {}
+            AccountOverlayState::Overridden(ov) => {
+                for (&slot, &val_opt) in &ov.storage_overrides {
+                    if let Some(v) = val_opt
+                        && !v.is_zero()
+                    {
+                        f(slot, v);
+                    }
+                }
+                if !ov.storage_wiped
+                    && let Some(base_acct) = self.base_acct
+                {
+                    for (&slot, s_val) in &base_acct.storage {
+                        if !ov.storage_overrides.contains_key(&slot)
+                            && !s_val.present_value.is_zero()
+                        {
+                            f(slot, s_val.present_value);
+                        }
+                    }
+                }
+            }
+            AccountOverlayState::Unmodified => {
+                if let Some(base_acct) = self.base_acct {
+                    for (&slot, s_val) in &base_acct.storage {
+                        if !s_val.present_value.is_zero() {
+                            f(slot, s_val.present_value);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RevertStep {
-    ApplyAfter,
-    FinalBlock,
-}
-
-/// Sparse reverse-state overlay avoiding full `BundleState::clone()` during per-block revert
-/// decomposition: untouched accounts and all deployed bytecodes are borrowed directly from `base`,
-/// while only accounts traversed across earlier blocks are materialized lazily in `overrides`.
-struct SparseBundleCursor<'a> {
+struct SparseRevertOverlay<'a> {
     base: &'a BundleState,
-    overrides: HashMap<Address, Option<BundleAccount>>,
+    overlays: revm::primitives::HashMap<Address, Option<SparseAccountOverlay<'a>>>,
 }
 
-impl<'a> SparseBundleCursor<'a> {
+impl<'a> SparseRevertOverlay<'a> {
     fn new(base: &'a BundleState) -> Self {
         Self {
             base,
-            overrides: HashMap::new(),
+            overlays: revm::primitives::HashMap::default(),
         }
     }
 
-    fn get(&self, address: &Address) -> Option<&BundleAccount> {
-        match self.overrides.get(address) {
-            Some(opt) => opt.as_ref(),
-            None => self.base.state.get(address),
-        }
-    }
-
-    fn apply_revert(&mut self, address: Address, acct_revert: AccountRevert) {
-        let entry = self
-            .overrides
-            .entry(address)
-            .or_insert_with(|| self.base.state.get(&address).cloned());
-        if let Some(account) = entry {
-            if account.revert(acct_revert) {
-                *entry = None;
-            }
+    #[inline]
+    fn account_view<'b>(&'b self, address: &Address) -> SparseAccountView<'b, 'a> {
+        let overlay = if self.overlays.is_empty() {
+            AccountOverlayState::Unmodified
         } else {
-            let mut account = BundleAccount::new(
-                None,
-                None,
-                revm::primitives::HashMap::default(),
-                AccountStatus::LoadedNotExisting,
-            );
-            if !account.revert(acct_revert) {
-                *entry = Some(account);
+            match self.overlays.get(address) {
+                Some(Some(ov)) => AccountOverlayState::Overridden(ov),
+                Some(None) => AccountOverlayState::Deleted,
+                None => AccountOverlayState::Unmodified,
+            }
+        };
+        let base_acct = match overlay {
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Overridden(ov) if ov.storage_wiped => None,
+            AccountOverlayState::Overridden(_) | AccountOverlayState::Unmodified => {
+                self.base.state.get(address)
+            }
+        };
+        SparseAccountView { base_acct, overlay }
+    }
+
+    fn apply_revert(&mut self, address: Address, revert: &'a AccountRevert) {
+        let base_acct = self.base.state.get(&address);
+        let original_info_is_none = base_acct.is_none_or(|a| a.original_info.is_none());
+
+        let slot = self.overlays.entry(address).or_insert_with(|| {
+            base_acct.map(|acct| SparseAccountOverlay {
+                info: acct.info.as_ref(),
+                status: acct.status,
+                storage_wiped: false,
+                storage_overrides: revm::primitives::HashMap::default(),
+            })
+        });
+
+        let ov = slot.get_or_insert_with(|| SparseAccountOverlay {
+            info: None,
+            status: AccountStatus::LoadedNotExisting,
+            storage_wiped: true,
+            storage_overrides: revm::primitives::HashMap::default(),
+        });
+
+        ov.status = revert.previous_status;
+        match &revert.account {
+            AccountInfoRevert::DoNothing => {}
+            AccountInfoRevert::DeleteIt => {
+                ov.info = None;
+                ov.storage_wiped = true;
+                ov.storage_overrides.clear();
+                if original_info_is_none {
+                    *slot = None;
+                }
+                return;
+            }
+            AccountInfoRevert::RevertTo(info) => {
+                ov.info = Some(info);
+            }
+        }
+
+        for (&key, &rev_slot) in &revert.storage {
+            match rev_slot {
+                RevertToSlot::Some(value) => {
+                    ov.storage_overrides.insert(key, Some(value));
+                }
+                RevertToSlot::Destroyed => {
+                    ov.storage_overrides.insert(key, None);
+                }
             }
         }
     }
 }
 
-fn extract_single_block_diff_from_revert(
+fn extract_single_block_diff_from_revert<'a>(
     block_number: u64,
-    cursor: &mut SparseBundleCursor<'_>,
-    full_bundle: &BundleState,
-    block_reverts: &[(Address, AccountRevert)],
-    revert_step: RevertStep,
+    cursor: &SparseRevertOverlay<'a>,
+    full_bundle: &'a BundleState,
+    block_reverts: &'a [(Address, AccountRevert)],
 ) -> BundleDiffView {
     let mut account_diffs = Vec::with_capacity(block_reverts.len());
     let mut storage_diffs = Vec::new();
@@ -1343,9 +1611,9 @@ fn extract_single_block_diff_from_revert(
 
     for (address, acct_revert) in block_reverts {
         let address = *address;
-        let post_acct = cursor.get(&address);
-        let post_info = post_acct.and_then(|a| a.info.as_ref());
-        let post_status = post_acct.map(|a| a.status);
+        let view = cursor.account_view(&address);
+        let post_info = view.info();
+        let post_status = view.status();
 
         let pre_info = match &acct_revert.account {
             AccountInfoRevert::DoNothing => post_info,
@@ -1359,9 +1627,7 @@ fn extract_single_block_diff_from_revert(
                 RevertToSlot::Some(v) => v,
                 RevertToSlot::Destroyed => U256::ZERO,
             };
-            let next_value = post_acct
-                .and_then(|a| a.storage.get(&slot).map(|s| s.present_value))
-                .unwrap_or(U256::ZERO);
+            let next_value = view.slot_value(slot);
             if prev_value != next_value {
                 storage_diffs.push(StorageSlotDiff {
                     address,
@@ -1373,21 +1639,18 @@ fn extract_single_block_diff_from_revert(
             }
         }
 
-        if let Some(pa) = post_acct
-            && (matches!(acct_revert.account, AccountInfoRevert::DeleteIt)
-                || acct_revert.wipe_storage)
-        {
-            for (&slot, slot_val) in &pa.storage {
-                if !acct_revert.storage.contains_key(&slot) && !slot_val.present_value.is_zero() {
+        if matches!(acct_revert.account, AccountInfoRevert::DeleteIt) || acct_revert.wipe_storage {
+            view.for_each_nonzero_slot(|slot, present_value| {
+                if !acct_revert.storage.contains_key(&slot) {
                     storage_diffs.push(StorageSlotDiff {
                         address,
                         slot,
                         prev_value: U256::ZERO,
-                        next_value: slot_val.present_value,
+                        next_value: present_value,
                     });
                     addr_had_storage_diff = true;
                 }
-            }
+            });
         }
 
         let storage_presence = if addr_had_storage_diff {
@@ -1422,10 +1685,6 @@ fn extract_single_block_diff_from_revert(
             {
                 deployed_codes_map.insert(next_codehash, bytecode.original_bytes());
             }
-        }
-
-        if revert_step == RevertStep::ApplyAfter {
-            cursor.apply_revert(address, acct_revert.clone());
         }
     }
 
@@ -1492,12 +1751,21 @@ fn classify_reverted_block_account_transition(
     }
 }
 
-/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`].
+/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`],
+/// lazily EIP-2718-encoding ONLY transactions accepted by `should_encode` with one reusable
+/// scratch `Vec<u8>`.
 #[must_use]
-pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBlockFrame> {
+pub fn extract_block_frames_filtered<F>(
+    chain: &RethChain<EthPrimitives>,
+    mut should_encode: F,
+) -> Vec<CanonicalBlockFrame>
+where
+    F: FnMut(usize, usize, Address, Option<Address>, &reth_ethereum_primitives::Receipt) -> bool,
+{
     let mut frames = Vec::with_capacity(chain.len());
+    let mut scratch = Vec::new();
 
-    for (block, receipts) in chain.blocks_and_receipts() {
+    for (block_idx, (block, receipts)) in chain.blocks_and_receipts().enumerate() {
         let header = block.header();
         let block_ref = BlockRef {
             chain: Chain::EthereumMainnet,
@@ -1523,7 +1791,12 @@ pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBl
             let gas_used = cumulative.saturating_sub(prev_cumulative_gas);
             prev_cumulative_gas = cumulative;
 
-            let raw_eip2718 = Bytes::from(tx.encoded_2718());
+            let to = tx.to();
+            let raw_eip2718 = if should_encode(block_idx, tx_idx, sender, to, receipt) {
+                encode_tx_2718_reusing(tx, &mut scratch)
+            } else {
+                Bytes::new()
+            };
             let status_code = if receipt.status() {
                 TxExecutionStatus::Succeeded
             } else {
@@ -1534,7 +1807,7 @@ pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBl
                 tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
                 tx_hash: *tx.tx_hash(),
                 sender,
-                to: tx.to(),
+                to,
                 raw_eip2718,
                 status_code,
                 gas_used,
@@ -1552,6 +1825,12 @@ pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBl
     }
 
     frames
+}
+
+/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`].
+#[must_use]
+pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBlockFrame> {
+    extract_block_frames_filtered(chain, |_, _, _, _, _| true)
 }
 
 /// Extracts ascending [`BlockRef`] metadata for every block in a Reth [`RethChain<EthPrimitives>`].
@@ -1645,6 +1924,29 @@ where
                 timestamp: hdr.timestamp(),
             })
     })
+}
+
+fn translate_notification_for_sentinel<P>(
+    notification: &ExExNotification<EthPrimitives>,
+    provider: &P,
+) -> ChainFeedEvent
+where
+    P: HeaderProvider,
+{
+    match notification {
+        ExExNotification::ChainCommitted { new } => ChainFeedEvent::CanonicalCommitted {
+            chain: Chain::EthereumMainnet,
+            blocks: extract_block_frames_filtered(new, |_, _, _, _, _| false),
+            diff: Arc::new(BundleDiffView::default()),
+        },
+        ExExNotification::ChainReorged { old, new } => ChainFeedEvent::CanonicalReorged {
+            chain: Chain::EthereumMainnet,
+            reverted_blocks: extract_block_refs(old),
+            committed_blocks: extract_block_frames_filtered(new, |_, _, _, _, _| false),
+            new_diff: Arc::new(BundleDiffView::default()),
+        },
+        ExExNotification::ChainReverted { .. } => translate_notification(notification, provider),
+    }
 }
 
 /// Translates an Ethereum L1 P2P transaction pool notification (`ValidPoolTransaction`) into
@@ -1936,6 +2238,12 @@ where
         "hpm-indexer ExEx started and aligned to ExExCheckpoint"
     );
 
+    let mut mdbx_bridge = PersistentMdbxBridge::spawn_idle_with_code_cache(
+        Chain::EthereumMainnet,
+        DEFAULT_STATE_CHANNEL_CAPACITY,
+        bus.code_cache(),
+    )?;
+
     let mut watchlist_rx = bus.take_watchlist_receiver().await;
 
     loop {
@@ -1958,7 +2266,13 @@ where
                     break;
                 };
                 run_off_reactor_blocking(|| {
-                    process_indexer_notification(&ctx, &mut engine, &notification)
+                    process_indexer_notification(
+                        &ctx,
+                        &mut engine,
+                        &mut mdbx_bridge,
+                        &config,
+                        &notification,
+                    )
                 })?;
             }
         }
@@ -2002,6 +2316,8 @@ fn apply_indexer_watchlist_sync(engine: &mut ExExIndexerEngine, sync: &SentinelW
 fn process_indexer_notification<Node>(
     ctx: &ExExContext<Node>,
     engine: &mut ExExIndexerEngine,
+    mdbx_bridge: &mut PersistentMdbxBridge,
+    config: &MainnetExExConfig,
     notification: &ExExNotification<EthPrimitives>,
 ) -> eyre::Result<()>
 where
@@ -2009,7 +2325,7 @@ where
 {
     let is_reverted = matches!(notification, ExExNotification::ChainReverted { .. });
     let (pre_num, pre_hash) = notification_pre_state_pin(notification);
-    match pin_canonical_mdbx_reader(ctx.provider(), Chain::EthereumMainnet, pre_num, pre_hash) {
+    match mdbx_bridge.switch_head_from_factory(ctx.provider(), pre_num, pre_hash) {
         Ok(reader) => engine.set_state_reader(Some(reader)),
         Err(err) => {
             warn!(
@@ -2020,17 +2336,19 @@ where
                 "unable to pin pre-state MDBX reader for notification; proceeding with diff-only view"
             );
             engine.set_state_reader(None);
+            mdbx_bridge.release_head();
         }
     }
 
+    let watch = config.enable_channel3_replay.then(|| engine.watch_sets());
     let step_result = match notification {
         ExExNotification::ChainCommitted { new } => {
-            let transitions = extract_committed_transitions(new)?;
+            let transitions = extract_committed_transitions_for_watch(new, watch)?;
             engine.process_committed_transitions(&transitions)
         }
         ExExNotification::ChainReorged { old, new } => {
             let reverted_blocks = extract_block_refs(old);
-            let transitions = extract_committed_transitions(new)?;
+            let transitions = extract_committed_transitions_for_watch(new, watch)?;
             engine.process_reorg_transitions(&reverted_blocks, &transitions)
         }
         ExExNotification::ChainReverted { .. } => {
@@ -2039,8 +2357,10 @@ where
         }
     };
 
-    // Release the MDBX read transaction promptly between notifications.
+    // Release the MDBX read transaction promptly between notifications while retaining the
+    // persistent worker thread and immutable SharedCodeCache.
     engine.set_state_reader(None);
+    mdbx_bridge.release_head();
     let outcome = step_result?;
 
     // Strict post-fsync FinishedHeight barrier from exact durable block pair:
@@ -2252,7 +2572,13 @@ fn refresh_position_hot_exit_plans(
 fn init_mainnet_sentinel<Node>(
     ctx: &mut ExExContext<Node>,
     config: &MainnetExExConfig,
-) -> eyre::Result<(SentinelEngine, ExExHead, Vec<MonitoredPositionSpec>)>
+    code_cache: SharedCodeCache,
+) -> eyre::Result<(
+    SentinelEngine,
+    PersistentMdbxBridge,
+    ExExHead,
+    Vec<MonitoredPositionSpec>,
+)>
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
 {
@@ -2275,12 +2601,17 @@ where
     ctx.notifications.set_with_head(startup_head);
 
     // W2-03: Strict fail-closed historical/canonical MDBX state pin (NEVER substitute latest()).
-    let initial_reader = pin_canonical_mdbx_reader(
+    let mdbx_bridge = PersistentMdbxBridge::from_factory_with_code_cache(
         ctx.provider(),
         Chain::EthereumMainnet,
         initial_pin.canonical_block_number,
         initial_pin.canonical_block_hash,
+        DEFAULT_STATE_CHANNEL_CAPACITY,
+        code_cache,
     )?;
+    let initial_reader = mdbx_bridge
+        .canonical_reader()
+        .ok_or_else(|| eyre::eyre!("missing initial persistent Mainnet Sentinel MDBX reader"))?;
     let overlay = StateOverlayStack::new(initial_pin, initial_reader);
 
     // W2-08: Enforce SO_PEERCRED + pinned Tier-A / Tier-B SHA-256 digests when ONNX is enabled.
@@ -2320,7 +2651,7 @@ where
     }
     refresh_position_hot_exit_plans(&mut engine, &active_positions);
 
-    Ok((engine, startup_head, active_positions))
+    Ok((engine, mdbx_bridge, startup_head, active_positions))
 }
 
 struct SimBatchRequest {
@@ -3095,9 +3426,14 @@ fn escalate_fired_risk_signal(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards ExEx context, sentinel engine, persistent MDBX bridge, active positions, pending metadata, sim worker, and bus"
+)]
 async fn process_sentinel_notification<Node>(
     ctx: &ExExContext<Node>,
     engine: &mut SentinelEngine,
+    mdbx_bridge: &mut PersistentMdbxBridge,
     positions: &[MonitoredPositionSpec],
     pending_meta: &mut HashMap<B256, PendingTxMeta>,
     notification: &ExExNotification<EthPrimitives>,
@@ -3115,9 +3451,8 @@ where
 
     let (pin_num, pin_hash) = notification_state_pin(notification);
     // W2-03: Strictly fail closed if requested canonical/historical MDBX state is unavailable!
-    let next_reader =
-        pin_canonical_mdbx_reader(ctx.provider(), Chain::EthereumMainnet, pin_num, pin_hash)?;
-    let feed_event = translate_notification(notification, ctx.provider());
+    let next_reader = mdbx_bridge.switch_head_from_factory(ctx.provider(), pin_num, pin_hash)?;
+    let feed_event = translate_notification_for_sentinel(notification, ctx.provider());
     let outcome = engine
         .on_chain_event(feed_event, Some(next_reader), None, current_unix_secs())
         .await?;
@@ -3197,7 +3532,8 @@ where
     validate_mainnet_chain_id(ctx.config.chain.chain().id())?;
     validate_mainnet_chain_id(ctx.provider().chain_spec().chain().id())?;
 
-    let (mut engine, startup_head, active_positions) = init_mainnet_sentinel(&mut ctx, &config)?;
+    let (mut engine, mut mdbx_bridge, startup_head, active_positions) =
+        init_mainnet_sentinel(&mut ctx, &config, bus.code_cache())?;
 
     // Push initial watchlist sync to co-hosted hpm-indexer.
     let watchlist_tx = bus.watchlist_sender();
@@ -3271,6 +3607,7 @@ where
                 process_sentinel_notification(
                     &ctx,
                     &mut engine,
+                    &mut mdbx_bridge,
                     &active_positions,
                     &mut pending_meta,
                     &notification,

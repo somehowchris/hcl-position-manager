@@ -3,20 +3,23 @@
 //!
 //! Exposes a concrete zero-`dyn` [`MdbxSnapshotHandle`] (`CanonicalStateReader::MdbxLocal`)
 //! honoring `TMPO19-13` / `TMPO19-19` (absent and EIP-161 empty accounts return `Ok(None)`),
-//! `TMPO19-24` (snapshot-pinned cache dropped on block advance), and `TMPO19-29` (`basic_account`
-//! strips inline `code` to `None`; runtime bytecode is resolved strictly via `code_by_hash`).
+//! `TMPO19-24` (block-scoped mutable caches dropped on block advance), and `TMPO19-29`
+//! (`basic_account` strips inline `code` to `None`; runtime bytecode is resolved strictly via
+//! `code_by_hash` with single-pass cryptographic verification and cross-block [`SharedCodeCache`]
+//! reuse).
 
 use std::fmt;
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use hpm_domain::Chain;
 use hpm_exex_core::{
-    CanonicalStateReader, DEFAULT_STATE_CHANNEL_CAPACITY, MdbxSnapshotHandle, StateReadRequest,
+    CanonicalStateReader, DEFAULT_STATE_CHANNEL_CAPACITY, MdbxSnapshotHandle,
+    PersistentBridgeMessage, PersistentHeadPin, SharedCodeCache, StateReadRequest,
 };
 use hpm_sim::{SimAccountInfo, SimBytecode, SimError};
-use reth_provider::{StateProviderBox, StateProviderFactory};
+use reth_provider::{StateProvider, StateProviderBox, StateProviderFactory};
 use reth_storage_errors::provider::ProviderError;
 use thiserror::Error;
 
@@ -44,6 +47,12 @@ pub enum MdbxBridgeError {
         /// Underlying OS thread spawn error.
         #[source]
         source: std::io::Error,
+    },
+    /// Persistent `op-reth` MDBX bridge worker exited before acknowledging a head switch.
+    #[error("op-reth MDBX persistent bridge worker disconnected at block {block_number}")]
+    WorkerDisconnected {
+        /// Canonical block number requested.
+        block_number: u64,
     },
 }
 
@@ -106,28 +115,13 @@ impl MdbxStateBridge {
 
     /// Serves a single synchronous [`StateReadRequest`] against the pinned MDBX snapshot.
     pub fn serve_request(&self, request: StateReadRequest) {
-        match request {
-            StateReadRequest::BasicAccount { address, reply } => {
-                let res = self.read_basic_account(address);
-                let _ = reply.send(res);
-            }
-            StateReadRequest::CodeByHash { code_hash, reply } => {
-                let res = self.read_code_by_hash(code_hash);
-                let _ = reply.send(res);
-            }
-            StateReadRequest::StorageAt {
-                address,
-                slot,
-                reply,
-            } => {
-                let res = self.read_storage_at(address, slot);
-                let _ = reply.send(res);
-            }
-            StateReadRequest::BlockHash { number, reply } => {
-                let res = self.read_block_hash(number);
-                let _ = reply.send(res);
-            }
-        }
+        serve_provider_request(
+            self.provider.as_ref(),
+            self.chain,
+            self.block_number,
+            self.block_hash,
+            request,
+        );
     }
 
     /// Serves requests until all [`MdbxSnapshotHandle`] clones drop, releasing the MDBX RO txn.
@@ -162,87 +156,622 @@ impl MdbxStateBridge {
             })?;
         Ok(handle)
     }
+}
 
-    fn provider_unavailable(&self, op: &'static str, err: &ProviderError) -> SimError {
-        SimError::RpcUnavailable {
-            chain: self.chain,
-            block_hash: self.block_hash,
-            reason: format!(
-                "op-reth MDBX {op} failed at block {} ({}): {err}",
-                self.block_number, self.block_hash
-            ),
-        }
+enum PendingHeadUpdate {
+    Switch {
+        head_generation: u64,
+        block_number: u64,
+        block_hash: B256,
+        provider: StateProviderBox,
+    },
+    Release {
+        head_generation: u64,
+    },
+    Shutdown {
+        head_generation: u64,
+    },
+}
+
+struct PersistentWorkerState {
+    chain: Chain,
+    head_generation: u64,
+    block_number: u64,
+    block_hash: B256,
+    provider: Option<StateProviderBox>,
+}
+
+/// Long-lived single-thread `op-reth` MDBX state bridge reusing ONE OS worker thread and a
+/// bounded cross-block immutable [`SharedCodeCache`] (`B256 -> SimBytecode`) across canonical
+/// blocks, 200 ms Flashblocks, and chain reorgs.
+pub struct PersistentMdbxBridge {
+    chain: Chain,
+    tx: mpsc::SyncSender<PersistentBridgeMessage>,
+    control_tx: mpsc::SyncSender<PendingHeadUpdate>,
+    head_pin: PersistentHeadPin,
+    code_cache: SharedCodeCache,
+    current_handle: Option<MdbxSnapshotHandle>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for PersistentMdbxBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentMdbxBridge")
+            .field("chain", &self.chain)
+            .field("generation", &self.head_pin.generation())
+            .field("block_hash", &self.head_pin.block_hash())
+            .field("cached_bytecodes", &self.code_cache.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersistentMdbxBridge {
+    /// Spawns one persistent `op-reth` MDBX worker thread initially idle with a default
+    /// [`SharedCodeCache`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ThreadSpawn`] if the OS refuses to spawn the worker thread.
+    pub fn spawn_idle(chain: Chain, capacity: usize) -> Result<Self, MdbxBridgeError> {
+        Self::spawn_idle_with_code_cache(chain, capacity, SharedCodeCache::default())
     }
 
-    fn read_basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        let maybe_acct = self
-            .provider
-            .basic_account(&address)
-            .map_err(|err| self.provider_unavailable("basic_account", &err))?;
+    /// Spawns one persistent `op-reth` MDBX worker thread initially idle, sharing `code_cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ThreadSpawn`] if the OS refuses to spawn the worker thread.
+    pub fn spawn_idle_with_code_cache(
+        chain: Chain,
+        capacity: usize,
+        code_cache: SharedCodeCache,
+    ) -> Result<Self, MdbxBridgeError> {
+        let (tx, rx) = mpsc::sync_channel::<PersistentBridgeMessage>(capacity.max(1));
+        let (control_tx, control_rx) = mpsc::sync_channel::<PendingHeadUpdate>(1);
+        let head_pin = PersistentHeadPin::new(0, B256::ZERO);
 
-        let Some(acct) = maybe_acct else {
-            return Ok(None);
-        };
+        let worker = thread::Builder::new()
+            .name("hpm-mdbx-op".to_owned())
+            .spawn(move || {
+                run_persistent_worker_loop(
+                    PersistentWorkerState {
+                        chain,
+                        head_generation: 0,
+                        block_number: 0,
+                        block_hash: B256::ZERO,
+                        provider: None,
+                    },
+                    &rx,
+                    &control_rx,
+                );
+            })
+            .map_err(|source| MdbxBridgeError::ThreadSpawn {
+                block_number: 0,
+                source,
+            })?;
 
-        let code_hash = acct.get_bytecode_hash();
-        if acct.balance.is_zero() && acct.nonce == 0 && code_hash == KECCAK256_EMPTY {
-            return Ok(None);
-        }
-
-        Ok(Some(SimAccountInfo::new(
-            acct.balance,
-            acct.nonce,
-            code_hash,
-            None,
-        )))
-    }
-
-    fn read_code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
-        if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
-            return Ok(SimBytecode::empty());
-        }
-
-        let maybe_code = self
-            .provider
-            .bytecode_by_hash(&code_hash)
-            .map_err(|err| self.provider_unavailable("bytecode_by_hash", &err))?;
-
-        let Some(bytecode) = maybe_code else {
-            return Err(SimError::MissingWitness {
-                key: format!(
-                    "bytecode {code_hash} missing in op-reth MDBX snapshot at block {} ({})",
-                    self.block_number, self.block_hash
-                ),
-            });
-        };
-
-        let sim_code = SimBytecode::from_stored(bytecode.original_bytes());
-        sim_code.seed_hash(code_hash);
-        Ok(sim_code)
-    }
-
-    fn read_storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
-        let key = B256::from(slot);
-        let value = self
-            .provider
-            .storage(address, key)
-            .map_err(|err| self.provider_unavailable("storage", &err))?;
-        Ok(value.unwrap_or(U256::ZERO))
-    }
-
-    fn read_block_hash(&self, number: u64) -> Result<B256, SimError> {
-        let maybe_hash = self
-            .provider
-            .block_hash(number)
-            .map_err(|err| self.provider_unavailable("block_hash", &err))?;
-
-        maybe_hash.ok_or_else(|| SimError::MissingWitness {
-            key: format!(
-                "canonical block hash for height {number} missing in op-reth MDBX snapshot at block {}",
-                self.block_number
-            ),
+        Ok(Self {
+            chain,
+            tx,
+            control_tx,
+            head_pin,
+            code_cache,
+            current_handle: None,
+            worker: Some(worker),
         })
     }
+
+    /// Spawns one persistent `op-reth` MDBX worker thread initially pinned to `(block_number,
+    /// block_hash, provider)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ThreadSpawn`] if the OS refuses to spawn the worker thread.
+    pub fn spawn(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        provider: StateProviderBox,
+        capacity: usize,
+    ) -> Result<Self, MdbxBridgeError> {
+        Self::spawn_with_code_cache(
+            chain,
+            block_number,
+            block_hash,
+            provider,
+            capacity,
+            SharedCodeCache::default(),
+        )
+    }
+
+    /// Spawns one persistent `op-reth` MDBX worker thread initially pinned to `(block_number,
+    /// block_hash, provider)` while sharing `code_cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ThreadSpawn`] if the OS refuses to spawn the worker thread.
+    pub fn spawn_with_code_cache(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        provider: StateProviderBox,
+        capacity: usize,
+        code_cache: SharedCodeCache,
+    ) -> Result<Self, MdbxBridgeError> {
+        let mut bridge = Self::spawn_idle_with_code_cache(chain, capacity, code_cache)?;
+        let _ = bridge.switch_head(block_number, block_hash, provider)?;
+        Ok(bridge)
+    }
+
+    /// Pins a block-hash-locked [`StateProviderBox`] from `provider_factory` fail-closed (`W2-03`)
+    /// and spawns one persistent `op-reth` MDBX worker thread serving it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ProviderPin`] if `op-reth` cannot open state at `block_hash`, or
+    /// [`MdbxBridgeError::ThreadSpawn`] if worker thread creation fails.
+    pub fn from_factory<P>(
+        provider_factory: &P,
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        capacity: usize,
+    ) -> Result<Self, MdbxBridgeError>
+    where
+        P: StateProviderFactory,
+    {
+        Self::from_factory_with_code_cache(
+            provider_factory,
+            chain,
+            block_number,
+            block_hash,
+            capacity,
+            SharedCodeCache::default(),
+        )
+    }
+
+    /// Pins a block-hash-locked [`StateProviderBox`] from `provider_factory` fail-closed (`W2-03`)
+    /// and spawns one persistent `op-reth` MDBX worker thread sharing `code_cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ProviderPin`] if `op-reth` cannot open state at `block_hash`, or
+    /// [`MdbxBridgeError::ThreadSpawn`] if worker thread creation fails.
+    pub fn from_factory_with_code_cache<P>(
+        provider_factory: &P,
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        capacity: usize,
+        code_cache: SharedCodeCache,
+    ) -> Result<Self, MdbxBridgeError>
+    where
+        P: StateProviderFactory,
+    {
+        let provider = open_pinned_provider(provider_factory, block_number, block_hash)?;
+        Self::spawn_with_code_cache(
+            chain,
+            block_number,
+            block_hash,
+            provider,
+            capacity,
+            code_cache,
+        )
+    }
+
+    /// Swaps the pinned `op-reth` [`StateProviderBox`] in-place on the persistent worker thread,
+    /// immediately drops the prior provider and invalidates older handles (`TMPO19-24`), and
+    /// returns a fresh [`MdbxSnapshotHandle`] sharing [`SharedCodeCache`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::WorkerDisconnected`] if the persistent worker has exited.
+    pub fn switch_head(
+        &mut self,
+        block_number: u64,
+        block_hash: B256,
+        provider: StateProviderBox,
+    ) -> Result<MdbxSnapshotHandle, MdbxBridgeError> {
+        let next_gen = self.head_pin.advance(block_hash);
+        self.control_tx
+            .send(PendingHeadUpdate::Switch {
+                head_generation: next_gen,
+                block_number,
+                block_hash,
+                provider,
+            })
+            .map_err(|_| MdbxBridgeError::WorkerDisconnected { block_number })?;
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(PersistentBridgeMessage::SwitchHead { ack: ack_tx })
+            .map_err(|_| MdbxBridgeError::WorkerDisconnected { block_number })?;
+        ack_rx
+            .recv()
+            .map_err(|_| MdbxBridgeError::WorkerDisconnected { block_number })?;
+
+        let handle = MdbxSnapshotHandle::from_persistent(
+            self.chain,
+            block_number,
+            block_hash,
+            next_gen,
+            self.head_pin.share(),
+            self.tx.clone(),
+            self.code_cache.share(),
+        );
+        self.current_handle = Some(handle.share());
+        Ok(handle)
+    }
+
+    /// Opens a strict block-hash-pinned [`StateProviderBox`] from `provider_factory` (`W2-03`,
+    /// never falling back to `latest()`) and switches the persistent worker to it in-place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MdbxBridgeError::ProviderPin`] if `op-reth` cannot open state at `block_hash`, or
+    /// [`MdbxBridgeError::WorkerDisconnected`] if the worker thread exited.
+    pub fn switch_head_from_factory<P>(
+        &mut self,
+        provider_factory: &P,
+        block_number: u64,
+        block_hash: B256,
+    ) -> Result<CanonicalStateReader, MdbxBridgeError>
+    where
+        P: StateProviderFactory,
+    {
+        let provider = open_pinned_provider(provider_factory, block_number, block_hash)?;
+        let handle = self.switch_head(block_number, block_hash, provider)?;
+        Ok(CanonicalStateReader::MdbxLocal(handle))
+    }
+
+    /// Releases the currently pinned MDBX [`StateProviderBox`] in-place without terminating the
+    /// persistent worker thread or clearing [`SharedCodeCache`].
+    pub fn release_head(&mut self) {
+        self.current_handle = None;
+        let next_gen = self.head_pin.advance(B256::ZERO);
+        if self
+            .control_tx
+            .send(PendingHeadUpdate::Release {
+                head_generation: next_gen,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(PersistentBridgeMessage::SwitchHead { ack: ack_tx })
+            .is_ok()
+        {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    /// Returns a shared [`MdbxSnapshotHandle`] for the currently pinned head, if any.
+    #[must_use]
+    pub fn handle(&self) -> Option<MdbxSnapshotHandle> {
+        self.current_handle.as_ref().map(MdbxSnapshotHandle::share)
+    }
+
+    /// Returns a concrete [`CanonicalStateReader::MdbxLocal`] for the currently pinned head, if
+    /// any.
+    #[must_use]
+    pub fn canonical_reader(&self) -> Option<CanonicalStateReader> {
+        self.handle().map(CanonicalStateReader::MdbxLocal)
+    }
+
+    /// Returns a shared handle to the cross-block immutable [`SharedCodeCache`].
+    #[must_use]
+    pub fn code_cache(&self) -> SharedCodeCache {
+        self.code_cache.share()
+    }
+
+    /// Cleanly shuts down the persistent worker thread and drops any active MDBX read transaction.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.current_handle = None;
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let next_gen = self.head_pin.advance(B256::ZERO);
+        if self
+            .control_tx
+            .send(PendingHeadUpdate::Shutdown {
+                head_generation: next_gen,
+            })
+            .is_ok()
+        {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if self
+                .tx
+                .send(PersistentBridgeMessage::SwitchHead { ack: ack_tx })
+                .is_ok()
+            {
+                let _ = ack_rx.recv();
+            }
+        }
+        let _ = worker.join();
+    }
+}
+
+impl Drop for PersistentMdbxBridge {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn run_persistent_worker_loop(
+    mut state: PersistentWorkerState,
+    rx: &mpsc::Receiver<PersistentBridgeMessage>,
+    control_rx: &mpsc::Receiver<PendingHeadUpdate>,
+) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            PersistentBridgeMessage::SwitchHead { ack } => {
+                let update = control_rx.try_recv().ok();
+                let should_exit = match update {
+                    Some(PendingHeadUpdate::Switch {
+                        head_generation,
+                        block_number,
+                        block_hash,
+                        provider,
+                    }) => {
+                        state.head_generation = head_generation;
+                        state.block_number = block_number;
+                        state.block_hash = block_hash;
+                        state.provider = None;
+                        state.provider = Some(provider);
+                        false
+                    }
+                    Some(PendingHeadUpdate::Release { head_generation }) => {
+                        state.head_generation = head_generation;
+                        state.block_number = 0;
+                        state.block_hash = B256::ZERO;
+                        state.provider = None;
+                        false
+                    }
+                    Some(PendingHeadUpdate::Shutdown { head_generation }) => {
+                        state.head_generation = head_generation;
+                        state.provider = None;
+                        true
+                    }
+                    None => false,
+                };
+                let _ = ack.send(());
+                if should_exit {
+                    break;
+                }
+            }
+            PersistentBridgeMessage::Read {
+                head_generation,
+                expected_block_hash,
+                request,
+            } => {
+                if head_generation != state.head_generation {
+                    reply_stale_head(request, expected_block_hash, state.block_hash);
+                    continue;
+                }
+                match state.provider.as_ref() {
+                    Some(provider) => {
+                        serve_provider_request(
+                            provider.as_ref(),
+                            state.chain,
+                            state.block_number,
+                            state.block_hash,
+                            request,
+                        );
+                    }
+                    None => {
+                        reply_provider_released(
+                            request,
+                            state.chain,
+                            expected_block_hash,
+                            state.block_number,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reply_stale_head(request: StateReadRequest, expected: B256, observed: B256) {
+    let err = SimError::ReorgDetected { expected, observed };
+    match request {
+        StateReadRequest::BasicAccount { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        StateReadRequest::CodeByHash { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        StateReadRequest::StorageAt { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        StateReadRequest::BlockHash { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+    }
+}
+
+fn reply_provider_released(
+    request: StateReadRequest,
+    chain: Chain,
+    block_hash: B256,
+    block_number: u64,
+) {
+    let err = SimError::RpcUnavailable {
+        chain,
+        block_hash,
+        reason: format!("op-reth MDBX snapshot released at block {block_number} ({block_hash})"),
+    };
+    match request {
+        StateReadRequest::BasicAccount { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        StateReadRequest::CodeByHash { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        StateReadRequest::StorageAt { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        StateReadRequest::BlockHash { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+    }
+}
+
+fn provider_unavailable(
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    op: &'static str,
+    err: &ProviderError,
+) -> SimError {
+    SimError::RpcUnavailable {
+        chain,
+        block_hash,
+        reason: format!("op-reth MDBX {op} failed at block {block_number} ({block_hash}): {err}"),
+    }
+}
+
+fn serve_provider_request(
+    provider: &dyn StateProvider,
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    request: StateReadRequest,
+) {
+    match request {
+        StateReadRequest::BasicAccount { address, reply } => {
+            let res = read_basic_account(provider, chain, block_number, block_hash, address);
+            let _ = reply.send(res);
+        }
+        StateReadRequest::CodeByHash { code_hash, reply } => {
+            let res = read_code_by_hash(provider, chain, block_number, block_hash, code_hash);
+            let _ = reply.send(res);
+        }
+        StateReadRequest::StorageAt {
+            address,
+            slot,
+            reply,
+        } => {
+            let res = read_storage_at(provider, chain, block_number, block_hash, address, slot);
+            let _ = reply.send(res);
+        }
+        StateReadRequest::BlockHash { number, reply } => {
+            let res = read_block_hash(provider, chain, block_number, block_hash, number);
+            let _ = reply.send(res);
+        }
+    }
+}
+
+fn read_basic_account(
+    provider: &dyn StateProvider,
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    address: Address,
+) -> Result<Option<SimAccountInfo>, SimError> {
+    let maybe_acct = provider.basic_account(&address).map_err(|err| {
+        provider_unavailable(chain, block_number, block_hash, "basic_account", &err)
+    })?;
+
+    let Some(acct) = maybe_acct else {
+        return Ok(None);
+    };
+
+    let code_hash = acct.get_bytecode_hash();
+    if acct.balance.is_zero() && acct.nonce == 0 && code_hash == KECCAK256_EMPTY {
+        return Ok(None);
+    }
+
+    Ok(Some(SimAccountInfo::new(
+        acct.balance,
+        acct.nonce,
+        code_hash,
+        None,
+    )))
+}
+
+fn read_code_by_hash(
+    provider: &dyn StateProvider,
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    code_hash: B256,
+) -> Result<SimBytecode, SimError> {
+    if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+        return Ok(SimBytecode::empty());
+    }
+
+    let maybe_code = provider.bytecode_by_hash(&code_hash).map_err(|err| {
+        provider_unavailable(chain, block_number, block_hash, "bytecode_by_hash", &err)
+    })?;
+
+    let Some(bytecode) = maybe_code else {
+        return Err(SimError::MissingWitness {
+            key: format!(
+                "bytecode {code_hash} missing in op-reth MDBX snapshot at block {block_number} ({block_hash})"
+            ),
+        });
+    };
+
+    // Single cryptographic keccak256 verification cached inside Evm2Bytecode's OnceLock<B256>.
+    SimBytecode::from_stored_verified(bytecode.original_bytes(), code_hash)
+}
+
+fn read_storage_at(
+    provider: &dyn StateProvider,
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    address: Address,
+    slot: U256,
+) -> Result<U256, SimError> {
+    let key = B256::from(slot);
+    let value = provider
+        .storage(address, key)
+        .map_err(|err| provider_unavailable(chain, block_number, block_hash, "storage", &err))?;
+    Ok(value.unwrap_or(U256::ZERO))
+}
+
+fn read_block_hash(
+    provider: &dyn StateProvider,
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    number: u64,
+) -> Result<B256, SimError> {
+    let maybe_hash = provider
+        .block_hash(number)
+        .map_err(|err| provider_unavailable(chain, block_number, block_hash, "block_hash", &err))?;
+
+    maybe_hash.ok_or_else(|| SimError::MissingWitness {
+        key: format!(
+            "canonical block hash for height {number} missing in op-reth MDBX snapshot at block {block_number}"
+        ),
+    })
+}
+
+fn open_pinned_provider<P>(
+    provider_factory: &P,
+    block_number: u64,
+    block_hash: B256,
+) -> Result<StateProviderBox, MdbxBridgeError>
+where
+    P: StateProviderFactory,
+{
+    provider_factory
+        .state_by_block_hash(block_hash)
+        .map_err(|source| MdbxBridgeError::ProviderPin {
+            block_number,
+            block_hash,
+            source,
+        })
 }
 
 /// Pins a block-hash-locked `op-reth` MDBX [`StateProviderBox`] from `provider_factory` and wraps
@@ -261,13 +790,7 @@ pub fn pin_canonical_mdbx_reader<P>(
 where
     P: StateProviderFactory,
 {
-    let provider = provider_factory
-        .state_by_block_hash(block_hash)
-        .map_err(|source| MdbxBridgeError::ProviderPin {
-            block_number,
-            block_hash,
-            source,
-        })?;
+    let provider = open_pinned_provider(provider_factory, block_number, block_hash)?;
     let handle = MdbxStateBridge::spawn(
         chain,
         block_number,

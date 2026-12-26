@@ -227,6 +227,20 @@ impl SimBytecode {
         Self::from_evm2(Evm2Bytecode::from_stored(bytes))
     }
 
+    /// Decodes stored runtime bytecode and cryptographically verifies that
+    /// `keccak256(bytes) == expected_hash` once, caching the verified digest inside the internal
+    /// `OnceLock<B256>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::VerificationFailed`] (`E3031`) when the true `keccak256` digest of
+    /// `bytes` differs from `expected_hash`.
+    pub fn from_stored_verified(bytes: Bytes, expected_hash: B256) -> Result<Self, SimError> {
+        let code = Self::from_stored(bytes);
+        code.verify_code_hash(expected_hash)?;
+        Ok(code)
+    }
+
     /// Wraps raw bytes unconditionally as legacy bytecode (for negative security tests that seed
     /// malformed delegation prefixes directly).
     #[must_use]
@@ -249,19 +263,36 @@ impl SimBytecode {
         }
     }
 
-    /// Pre-seeds the cached keccak256 hash after verifying it against
-    /// [`Self::original_byte_slice`].
+    /// Pre-seeds the cached keccak256 hash using the true digest of [`Self::original_byte_slice`].
     ///
-    /// Always caches the true `keccak256` digest of the bytecode so a mismatched caller-supplied
-    /// hash can never poison cached verification hashes.
+    /// Computes `keccak256` at most once and caches it inside `Evm2Bytecode`'s internal
+    /// `OnceLock<B256>`, so subsequent calls are an `O(1)` atomic load and a mismatched
+    /// caller-supplied hash can never poison cached verification hashes.
     #[inline]
-    pub fn seed_hash(&self, hash: B256) {
-        let actual = keccak256(self.original_byte_slice());
-        if actual == hash {
-            self.inner.seed_hash(hash);
-        } else {
-            self.inner.seed_hash(actual);
+    pub fn seed_hash(&self, _hash: B256) {
+        let _ = self.inner.hash_slow();
+    }
+
+    /// Cryptographically verifies that this bytecode's true `keccak256` digest equals
+    /// `expected_hash`, computing and caching `keccak256` at most once via `OnceLock<B256>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::VerificationFailed`] (`E3031`) when the true digest differs from
+    /// `expected_hash`.
+    #[inline]
+    pub fn verify_code_hash(&self, expected_hash: B256) -> Result<(), SimError> {
+        let actual = self.code_hash();
+        if actual != expected_hash {
+            return Err(SimError::VerificationFailed {
+                code: hpm_domain::DiagCode::E3031,
+                address: Address::ZERO,
+                detail: format!(
+                    "bytecode keccak256 {actual:#x} disagrees with expected code_hash {expected_hash:#x}"
+                ),
+            });
         }
+        Ok(())
     }
 
     /// Internal fast-path hash seed used only immediately after computing `keccak256` over the
@@ -2970,6 +3001,41 @@ mod tests {
                 .get_copied(&(addr, U256::from(1u64)))
                 .is_none(),
             "storage cache must be cleared"
+        );
+    }
+
+    #[test]
+    fn sim_bytecode_from_stored_verified_accepts_valid_and_rejects_forged_digest() {
+        const RAW: &[u8] = &[0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let raw = Bytes::from_static(RAW);
+        let real_hash = keccak256(&raw);
+        let forged_hash = B256::repeat_byte(0xfe);
+
+        let verified = SimBytecode::from_stored_verified(Bytes::clone(&raw), real_hash)
+            .expect("matching digest must verify cleanly");
+        assert_eq!(verified.original_byte_slice(), RAW);
+        assert_eq!(verified.code_hash(), real_hash);
+        verified
+            .verify_code_hash(real_hash)
+            .expect("cached OnceLock digest re-verifies in O(1)");
+        verified.seed_hash(forged_hash);
+        assert_eq!(
+            verified.code_hash(),
+            real_hash,
+            "seed_hash must never poison the true keccak256 digest"
+        );
+
+        let err = SimBytecode::from_stored_verified(raw, forged_hash)
+            .expect_err("mismatched digest must fail closed with E3031");
+        assert!(
+            matches!(
+                err,
+                SimError::VerificationFailed {
+                    code: hpm_domain::DiagCode::E3031,
+                    ..
+                }
+            ),
+            "expected E3031 verification failure, got {err:?}"
         );
     }
 }

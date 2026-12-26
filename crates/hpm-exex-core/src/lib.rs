@@ -79,7 +79,8 @@ pub use onnx_wire::{
     encode_head_tail_tokens,
 };
 pub use overlay::{
-    CanonicalStateReader, DEFAULT_STATE_CHANNEL_CAPACITY, MAX_PRECONF_SUBBLOCK_COUNT,
-    MdbxSnapshotHandle, NitroStateHandle, PreconfApplyOutcome, PreconfSubblock, StateOverlayStack,
+    CanonicalStateReader, DEFAULT_IMMUTABLE_CODE_CACHE_CAPACITY, DEFAULT_STATE_CHANNEL_CAPACITY,
+    MAX_PRECONF_SUBBLOCK_COUNT, MdbxSnapshotHandle, NitroStateHandle, PersistentBridgeMessage,
+    PersistentHeadPin, PreconfApplyOutcome, PreconfSubblock, SharedCodeCache, StateOverlayStack,
     StateReadRequest,
 };

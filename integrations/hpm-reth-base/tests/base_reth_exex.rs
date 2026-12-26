@@ -53,10 +53,12 @@ use hpm_reth_base::{
     BASE_CHAIN, BASE_DENIM_BLOCK_INTERVAL_MS, BASE_DENIM_RKYV_CADENCE_BLOCKS, BASE_DENIM_TIMESTAMP,
     BASE_TIME_PREDEPLOY, BaseBootstrapPoolSeed, BaseExExError, BaseIndexerExExDriver,
     BaseMdbxStateBridge, BaseMonitoredPosition, BaseSentinelExExDriver, BaseSentinelSignalAction,
-    HpmBaseExExExtension, HpmBaseHostConfig, MdbxBridgeError, SharedBaseExExBus,
-    build_base_onnx_client_config, build_empty_base_snapshot, chain_to_committed_transitions,
-    extract_base_timestamp_ms, install_hpm_base_exexes, open_pinned_state_reader,
-    translate_notification, validate_base_chain_spec, validate_base_mainnet_chain_id,
+    HpmBaseExExExtension, HpmBaseHostConfig, MdbxBridgeError, PersistentBaseMdbxBridge,
+    SharedBaseExExBus, build_base_onnx_client_config, build_empty_base_snapshot,
+    chain_to_committed_transitions, chain_to_committed_transitions_for_sentinel,
+    chain_to_committed_transitions_for_watch, extract_base_timestamp_ms, install_hpm_base_exexes,
+    open_pinned_state_reader, translate_notification, validate_base_chain_spec,
+    validate_base_mainnet_chain_id,
 };
 use hpm_sim::{LayeredOverlayDb, SimError, SimStateRead};
 use reth_chain_state::ExecutedBlock;
@@ -2855,6 +2857,1228 @@ fn w2_09_base_host_rejects_non_mainnet_chain_ids_including_base_sepolia() -> eyr
             observed: 10,
         })
     ));
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::items_after_statements)]
+fn w3_persistent_mdbx_bridge_reuses_worker_preserves_code_cache_and_enforces_reorg_safety()
+-> eyre::Result<()> {
+    use hpm_exex_core::SharedCodeCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug)]
+    struct CountingBlockProvider {
+        inner: MockBaseProvider,
+        bytecode_reads: Arc<AtomicUsize>,
+        storage_reads: Arc<AtomicUsize>,
+    }
+
+    impl AccountReader for CountingBlockProvider {
+        fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+            self.inner.basic_account(address)
+        }
+    }
+    impl BytecodeReader for CountingBlockProvider {
+        fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+            self.bytecode_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.bytecode_by_hash(code_hash)
+        }
+    }
+    impl BlockHashReader for CountingBlockProvider {
+        fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+            self.inner.block_hash(number)
+        }
+        fn canonical_hashes_range(&self, start: u64, end: u64) -> ProviderResult<Vec<B256>> {
+            self.inner.canonical_hashes_range(start, end)
+        }
+    }
+    impl StateRootProvider for CountingBlockProvider {
+        fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
+            self.inner.state_root(state)
+        }
+        fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
+            self.inner.state_root_from_nodes(input)
+        }
+        fn state_root_with_updates(
+            &self,
+            state: HashedPostState,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            self.inner.state_root_with_updates(state)
+        }
+        fn state_root_from_nodes_with_updates(
+            &self,
+            input: TrieInput,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            self.inner.state_root_from_nodes_with_updates(input)
+        }
+    }
+    impl StorageRootProvider for CountingBlockProvider {
+        fn storage_root(
+            &self,
+            address: Address,
+            hashed_storage: HashedStorage,
+        ) -> ProviderResult<B256> {
+            self.inner.storage_root(address, hashed_storage)
+        }
+        fn storage_proof(
+            &self,
+            address: Address,
+            slot: B256,
+            hashed_storage: HashedStorage,
+        ) -> ProviderResult<StorageProof> {
+            self.inner.storage_proof(address, slot, hashed_storage)
+        }
+        fn storage_multiproof(
+            &self,
+            address: Address,
+            slots: &[B256],
+            hashed_storage: HashedStorage,
+        ) -> ProviderResult<StorageMultiProof> {
+            self.inner
+                .storage_multiproof(address, slots, hashed_storage)
+        }
+    }
+    impl StateProofProvider for CountingBlockProvider {
+        fn proof(
+            &self,
+            input: TrieInput,
+            address: Address,
+            slots: &[B256],
+        ) -> ProviderResult<AccountProof> {
+            self.inner.proof(input, address, slots)
+        }
+        fn multiproof(
+            &self,
+            input: TrieInput,
+            targets: MultiProofTargets,
+        ) -> ProviderResult<MultiProof> {
+            self.inner.multiproof(input, targets)
+        }
+        fn multiproof_v2(
+            &self,
+            input: TrieInput,
+            targets: MultiProofTargetsV2,
+        ) -> ProviderResult<DecodedMultiProofV2> {
+            self.inner.multiproof_v2(input, targets)
+        }
+        fn witness(
+            &self,
+            input: TrieInput,
+            target: HashedPostState,
+            mode: ExecutionWitnessMode,
+        ) -> ProviderResult<Vec<Bytes>> {
+            self.inner.witness(input, target, mode)
+        }
+    }
+    impl HashedPostStateProvider for CountingBlockProvider {
+        fn hashed_post_state(&self, bundle_state: &BundleState) -> ProviderResult<HashedPostState> {
+            self.inner.hashed_post_state(bundle_state)
+        }
+    }
+    impl StateProvider for CountingBlockProvider {
+        fn storage(
+            &self,
+            account: Address,
+            storage_key: StorageKey,
+        ) -> ProviderResult<Option<StorageValue>> {
+            self.storage_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.storage(account, storage_key)
+        }
+    }
+    impl BlockNumReader for CountingBlockProvider {
+        fn chain_info(&self) -> ProviderResult<ChainInfo> {
+            self.inner.chain_info()
+        }
+        fn best_block_number(&self) -> ProviderResult<u64> {
+            self.inner.best_block_number()
+        }
+        fn last_block_number(&self) -> ProviderResult<u64> {
+            self.inner.last_block_number()
+        }
+        fn block_number(&self, hash: B256) -> ProviderResult<Option<u64>> {
+            self.inner.block_number(hash)
+        }
+    }
+    impl BlockIdReader for CountingBlockProvider {
+        fn pending_block_num_hash(&self) -> ProviderResult<Option<BlockNumHash>> {
+            self.inner.pending_block_num_hash()
+        }
+        fn safe_block_num_hash(&self) -> ProviderResult<Option<BlockNumHash>> {
+            self.inner.safe_block_num_hash()
+        }
+        fn finalized_block_num_hash(&self) -> ProviderResult<Option<BlockNumHash>> {
+            self.inner.finalized_block_num_hash()
+        }
+    }
+    impl StateProviderFactory for CountingBlockProvider {
+        type Primitives = BasePrimitives;
+        fn latest(&self) -> ProviderResult<StateProviderBox> {
+            Ok(Box::new(self.clone()))
+        }
+        fn state_with_block_appended(
+            &self,
+            _parent_hash: B256,
+            _block: ExecutedBlock<Self::Primitives>,
+        ) -> ProviderResult<StateProviderBox> {
+            Ok(Box::new(self.clone()))
+        }
+        fn state_by_block_id(&self, _block_id: BlockId) -> ProviderResult<StateProviderBox> {
+            self.latest()
+        }
+        fn state_by_block_number_or_tag(
+            &self,
+            _number_or_tag: BlockNumberOrTag,
+        ) -> ProviderResult<StateProviderBox> {
+            self.latest()
+        }
+        fn history_by_block_number(&self, _block: u64) -> ProviderResult<StateProviderBox> {
+            self.latest()
+        }
+        fn history_by_block_hash(&self, block: B256) -> ProviderResult<StateProviderBox> {
+            self.state_by_block_hash(block)
+        }
+        fn state_by_block_hash(&self, block: B256) -> ProviderResult<StateProviderBox> {
+            let snap = self.inner.snapshot_for_block(block);
+            Ok(Box::new(Self {
+                inner: snap,
+                bytecode_reads: Arc::clone(&self.bytecode_reads),
+                storage_reads: Arc::clone(&self.storage_reads),
+            }))
+        }
+        fn pending(&self) -> ProviderResult<StateProviderBox> {
+            self.latest()
+        }
+        fn pending_state_by_hash(
+            &self,
+            _block_hash: B256,
+        ) -> ProviderResult<Option<StateProviderBox>> {
+            Ok(Some(Box::new(self.clone())))
+        }
+        fn maybe_pending(&self) -> ProviderResult<Option<StateProviderBox>> {
+            Ok(Some(Box::new(self.clone())))
+        }
+    }
+
+    let pool = Address::repeat_byte(0x55);
+    let slot0 = U256::from(8u64);
+    let valid_code = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x00]);
+    let valid_hash = keccak256(&valid_code);
+    let forged_hash = B256::repeat_byte(0xee);
+
+    let blk1_hash = deterministic_hash(0x11, 1);
+    let blk2_hash = deterministic_hash(0x22, 2);
+    let reorg_hash = deterministic_hash(0x33, 2);
+
+    let mut mock = MockBaseProvider::new();
+    mock.insert_header(
+        blk1_hash,
+        Header {
+            number: 1,
+            ..Default::default()
+        },
+    );
+    mock.insert_header(
+        blk2_hash,
+        Header {
+            number: 2,
+            parent_hash: blk1_hash,
+            ..Default::default()
+        },
+    );
+    mock.insert_header(
+        reorg_hash,
+        Header {
+            number: 2,
+            parent_hash: blk1_hash,
+            ..Default::default()
+        },
+    );
+    mock.insert_bytecode(valid_hash, Bytes::clone(&valid_code));
+    // Intentionally insert mismatched bytes under `forged_hash` to verify E3031 fail-closed check.
+    mock.insert_bytecode(forged_hash, Bytes::from_static(&[0xfe, 0xfe]));
+    mock.insert_block_storage(blk1_hash, pool, slot0, U256::from(100u64));
+    mock.insert_block_storage(blk2_hash, pool, slot0, U256::from(200u64));
+    mock.insert_block_storage(reorg_hash, pool, slot0, U256::from(999u64));
+    mock.insert_block_account(
+        blk1_hash,
+        pool,
+        Account::new(1, U256::from(10u64), Some(valid_hash)),
+    );
+    mock.insert_block_account(
+        blk2_hash,
+        pool,
+        Account::new(2, U256::from(20u64), Some(valid_hash)),
+    );
+    mock.insert_block_account(
+        reorg_hash,
+        pool,
+        Account::new(9, U256::from(99u64), Some(valid_hash)),
+    );
+
+    let provider = CountingBlockProvider {
+        inner: mock,
+        bytecode_reads: Arc::new(AtomicUsize::new(0)),
+        storage_reads: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let shared_cache = SharedCodeCache::new(64);
+    let mut bridge = PersistentBaseMdbxBridge::from_factory_with_code_cache(
+        &provider,
+        BASE_CHAIN,
+        1,
+        blk1_hash,
+        DEFAULT_STATE_CHANNEL_CAPACITY,
+        shared_cache.share(),
+    )?;
+
+    let r1 = bridge
+        .canonical_reader()
+        .ok_or_else(|| eyre::eyre!("expected reader at blk1"))?;
+    assert_eq!(r1.storage_at(pool, slot0)?, U256::from(100u64));
+    assert_eq!(
+        r1.basic_account(pool)?
+            .ok_or_else(|| eyre::eyre!("acct blk1"))?
+            .nonce,
+        1
+    );
+    assert_eq!(
+        r1.code_by_hash(valid_hash)?.original_byte_slice(),
+        valid_code.as_ref()
+    );
+    assert_eq!(provider.bytecode_reads.load(Ordering::SeqCst), 1);
+
+    // Corrupted MDBX bytecode MUST fail closed with E3031 and not poison SharedCodeCache.
+    assert!(matches!(
+        r1.code_by_hash(forged_hash),
+        Err(SimError::VerificationFailed {
+            code: hpm_domain::DiagCode::E3031,
+            ..
+        })
+    ));
+    assert!(shared_cache.get(&forged_hash).is_none());
+
+    // Switch head in-place to block 2 (reusing the SAME worker thread and SharedCodeCache).
+    let r2 = bridge.switch_head_from_factory(&provider, 2, blk2_hash)?;
+    assert_eq!(r2.storage_at(pool, slot0)?, U256::from(200u64));
+    assert_eq!(
+        r2.basic_account(pool)?
+            .ok_or_else(|| eyre::eyre!("acct blk2"))?
+            .nonce,
+        2
+    );
+    // Stale block-1 handle MUST fail closed on mutable reads immediately!
+    assert!(matches!(
+        r1.storage_at(pool, slot0),
+        Err(SimError::ReorgDetected { expected, observed })
+            if expected == blk1_hash && observed == blk2_hash
+    ));
+    // Immutable code_by_hash hits caller-side SharedCodeCache with ZERO extra provider reads!
+    let reads_before_hit = provider.bytecode_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        r2.code_by_hash(valid_hash)?.original_byte_slice(),
+        valid_code.as_ref()
+    );
+    assert_eq!(
+        provider.bytecode_reads.load(Ordering::SeqCst),
+        reads_before_hit
+    );
+
+    // Reorg to alternative block 2: mutable state reflects reorg fork, old r2 fails closed,
+    // immutable verified bytecode remains warm with 0 provider reads.
+    let r_reorg = bridge.switch_head_from_factory(&provider, 2, reorg_hash)?;
+    assert_eq!(r_reorg.storage_at(pool, slot0)?, U256::from(999u64));
+    assert_eq!(
+        r_reorg
+            .basic_account(pool)?
+            .ok_or_else(|| eyre::eyre!("acct reorg"))?
+            .nonce,
+        9
+    );
+    assert!(matches!(
+        r2.basic_account(pool),
+        Err(SimError::ReorgDetected { expected, observed })
+            if expected == blk2_hash && observed == reorg_hash
+    ));
+    assert_eq!(
+        r_reorg.code_by_hash(valid_hash)?.original_byte_slice(),
+        valid_code.as_ref()
+    );
+    assert_eq!(
+        provider.bytecode_reads.load(Ordering::SeqCst),
+        reads_before_hit
+    );
+
+    // release_head drops provider without killing worker or clearing SharedCodeCache.
+    bridge.release_head();
+    assert!(bridge.canonical_reader().is_none());
+    assert!(matches!(
+        r_reorg.storage_at(pool, slot0),
+        Err(SimError::ReorgDetected { .. })
+    ));
+    assert!(shared_cache.get(&valid_hash).is_some());
+
+    // Subsequent switch_head_from_factory re-pins cleanly on the same worker!
+    let r_again = bridge.switch_head_from_factory(&provider, 1, blk1_hash)?;
+    assert_eq!(r_again.storage_at(pool, slot0)?, U256::from(100u64));
+    bridge.shutdown();
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w3_sparse_revert_overlay_bit_exact_parity_and_lazy_eip2718_encoding() -> eyre::Result<()> {
+    use alloy_consensus::{Signed, TxEip1559};
+    use alloy_primitives::Signature;
+    use hpm_exex_core::{AccountDiff, BundleDiffView, DeployedCodeDiff, StorageSlotDiff};
+    use hpm_exex_indexer::ExtractionWatchSets;
+    use hpm_exex_sentinel::WatchlistRegistry;
+    use reth_primitives_traits::SealedBlock;
+    use revm::database::states::reverts::AccountInfoRevert;
+    use revm::database::states::{AccountRevert, RevertToSlot};
+
+    // Baseline reference implementation using full BundleState::clone() + revert_latest().
+    fn reference_clone_decompose(
+        bundle: &BundleState,
+        block_numbers: &[u64],
+    ) -> Vec<BundleDiffView> {
+        let mut working = bundle.clone();
+        let mut out_rev = Vec::with_capacity(block_numbers.len());
+        for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
+            let mut ordered: BTreeMap<Address, &AccountRevert> = BTreeMap::new();
+            for (addr, rev) in block_reverts {
+                ordered.insert(*addr, rev);
+            }
+            let mut account_diffs = Vec::new();
+            let mut storage_diffs = Vec::new();
+            let mut codes_by_hash: BTreeMap<B256, Bytes> = BTreeMap::new();
+
+            for (address, revert) in ordered {
+                let post_acct = working.state.get(&address);
+                let next_info = post_acct.and_then(|a| a.info.as_ref());
+                let post_status = post_acct.map(|a| a.status);
+                let prev_info = match &revert.account {
+                    AccountInfoRevert::DoNothing => next_info,
+                    AccountInfoRevert::DeleteIt => None,
+                    AccountInfoRevert::RevertTo(info) => Some(info),
+                };
+                let norm = |h: B256| if h.is_zero() { KECCAK256_EMPTY } else { h };
+                let (prev_nonce, prev_balance, prev_codehash) = prev_info
+                    .map_or((0, U256::ZERO, KECCAK256_EMPTY), |i| {
+                        (i.nonce, i.balance, norm(i.code_hash))
+                    });
+                let (next_nonce, next_balance, next_codehash) =
+                    next_info.map_or((0, U256::ZERO, KECCAK256_EMPTY), |i| {
+                        let ch = norm(i.code_hash);
+                        if ch != KECCAK256_EMPTY && ch != prev_codehash {
+                            if let Some(bc) = bundle.contracts.get(&ch) {
+                                let raw = bc.original_bytes();
+                                if !raw.is_empty() {
+                                    codes_by_hash.entry(ch).or_insert(raw);
+                                }
+                            } else if let Some(ic) = i.code.as_ref() {
+                                let raw = ic.original_bytes();
+                                if !raw.is_empty() {
+                                    codes_by_hash.entry(ch).or_insert(raw);
+                                }
+                            }
+                        }
+                        (i.nonce, i.balance, ch)
+                    });
+
+                let mut slot_map: BTreeMap<U256, (U256, U256)> = BTreeMap::new();
+                for (&slot, &rev_slot) in &revert.storage {
+                    let prev_val = match rev_slot {
+                        RevertToSlot::Some(v) => v,
+                        RevertToSlot::Destroyed => U256::ZERO,
+                    };
+                    let next_val = post_acct
+                        .and_then(|a| a.storage.get(&slot))
+                        .map_or(U256::ZERO, |s| s.present_value);
+                    if prev_val != next_val || revert.wipe_storage || next_info.is_none() {
+                        slot_map.insert(slot, (prev_val, next_val));
+                    }
+                }
+                if (matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage)
+                    && let Some(acct) = post_acct
+                {
+                    for (&slot, s_val) in &acct.storage {
+                        if !s_val.present_value.is_zero() {
+                            slot_map
+                                .entry(slot)
+                                .or_insert((U256::ZERO, s_val.present_value));
+                        }
+                    }
+                }
+
+                let acct_changed = prev_info.is_some() != next_info.is_some()
+                    || prev_nonce != next_nonce
+                    || prev_balance != next_balance
+                    || prev_codehash != next_codehash
+                    || revert.wipe_storage;
+                if acct_changed || !slot_map.is_empty() {
+                    let status = if next_info.is_none() {
+                        match post_status {
+                            Some(AccountStatus::DestroyedAgain) => {
+                                AccountTransitionKind::DestroyedAgain
+                            }
+                            _ => AccountTransitionKind::Destroyed,
+                        }
+                    } else if revert.wipe_storage {
+                        AccountTransitionKind::DestroyedChanged
+                    } else if prev_info.is_none()
+                        || matches!(revert.account, AccountInfoRevert::DeleteIt)
+                    {
+                        AccountTransitionKind::Created
+                    } else {
+                        AccountTransitionKind::Changed
+                    };
+                    account_diffs.push(AccountDiff {
+                        address,
+                        status,
+                        prev_nonce,
+                        next_nonce,
+                        prev_balance,
+                        next_balance,
+                        prev_codehash,
+                        next_codehash,
+                    });
+                    for (slot, (prev_value, next_value)) in slot_map {
+                        storage_diffs.push(StorageSlotDiff {
+                            address,
+                            slot,
+                            prev_value,
+                            next_value,
+                        });
+                    }
+                }
+            }
+            let _ = working.revert_latest();
+            out_rev.push(BundleDiffView {
+                first_block: block_numbers.get(idx).copied().unwrap_or(0),
+                account_diffs,
+                storage_diffs,
+                deployed_codes: codes_by_hash
+                    .into_iter()
+                    .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
+                    .collect(),
+                receipt_logs: Vec::new(),
+            });
+        }
+        out_rev.reverse();
+        out_rev
+    }
+
+    let watched_vault = Address::repeat_byte(0xaa);
+    let shared_eoa = Address::repeat_byte(0x05);
+    let unrelated_to = Address::repeat_byte(0xbb);
+    let contract_created = Address::repeat_byte(0xc1);
+    let contract_recreated = Address::repeat_byte(0xc2);
+    let contract_destroyed = Address::repeat_byte(0xc3);
+
+    let code_v1 = Bytes::from_static(&[0x60, 0x01, 0x00]);
+    let code_v1_hash = keccak256(&code_v1);
+    let code_v2 = Bytes::from_static(&[0x60, 0x02, 0x00]);
+    let code_v2_hash = keccak256(&code_v2);
+
+    // Build 4 blocks with mixed watched, predecessor (same-sender + CREATE), and unrelated txs.
+    let mut blocks = Vec::new();
+    let mut receipts_all = Vec::new();
+    let mut parent = B256::repeat_byte(0x01);
+    for blk_num in 1..=4u64 {
+        let mut txs = Vec::new();
+        let mut senders = Vec::new();
+        let mut receipts = Vec::new();
+        for t in 0..20usize {
+            let (sender, kind) = if blk_num == 1 && t == 2 {
+                // D1-09 predecessor: same sender as watched tx at idx 10.
+                (shared_eoa, TxKind::Call(unrelated_to))
+            } else if blk_num == 1 && t == 10 {
+                // Direct watched custody/singleton tx.
+                (shared_eoa, TxKind::Call(watched_vault))
+            } else {
+                (
+                    Address::repeat_byte(u8::try_from(t.saturating_add(20)).unwrap_or(20)),
+                    TxKind::Call(unrelated_to),
+                )
+            };
+            let tx = TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: u64::try_from(t).unwrap_or(0),
+                gas_limit: 50_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: kind,
+                value: U256::from(10u64),
+                access_list: alloy_eips::eip2930::AccessList::default(),
+                input: Bytes::from(vec![0xab_u8; 64]),
+            };
+            let signed = Signed::new_unchecked(
+                tx,
+                Signature::test_signature(),
+                keccak256([blk_num.to_le_bytes().as_slice(), t.to_le_bytes().as_slice()].concat()),
+            );
+            txs.push(BaseTxEnvelope::Eip1559(signed));
+            senders.push(sender);
+            receipts.push(BaseReceipt::Eip1559(Receipt {
+                status: Eip658Value::Eip658(true),
+                cumulative_gas_used: u64::try_from(t.saturating_add(1))
+                    .unwrap_or(1)
+                    .saturating_mul(21_000),
+                logs: Vec::new(),
+            }));
+        }
+        let header = Header {
+            parent_hash: parent,
+            number: blk_num,
+            timestamp: BASE_DENIM_TIMESTAMP.saturating_add(blk_num),
+            base_fee_per_gas: Some(1_000_000),
+            ..Default::default()
+        };
+        let sealed = SealedBlock::seal_slow(BaseBlock {
+            header,
+            body: BlockBody {
+                transactions: txs,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        });
+        parent = sealed.hash();
+        blocks.push(RecoveredBlock::new_sealed(sealed, senders));
+        receipts_all.push(receipts);
+    }
+
+    // Build complex multi-block BundleState covering:
+    // - Block 1: create `contract_created` with code_v1 + slot 0 = 11
+    // - Block 2: mutate `contract_created` slot 0: 11 -> 22, slot 1: 0 -> 33
+    // - Block 3: destroy + recreate `contract_recreated` (wipe_storage=true, code_v1 -> code_v2)
+    // - Block 4: destroy `contract_destroyed` (next_info = None) & mutate `contract_created` slot 0: 22 -> 44
+    let mut bundle = BundleState::default();
+    bundle.contracts.insert(
+        code_v1_hash,
+        revm::bytecode::Bytecode::new_raw(Bytes::clone(&code_v1)),
+    );
+    bundle.contracts.insert(
+        code_v2_hash,
+        revm::bytecode::Bytecode::new_raw(Bytes::clone(&code_v2)),
+    );
+
+    let info_c1_b1 = AccountInfo::new(
+        U256::from(10u64),
+        1,
+        code_v1_hash,
+        revm::bytecode::Bytecode::default(),
+    );
+    let info_c1_b2 = AccountInfo::new(
+        U256::from(20u64),
+        2,
+        code_v1_hash,
+        revm::bytecode::Bytecode::default(),
+    );
+    let info_c1_b4 = AccountInfo::new(
+        U256::from(40u64),
+        3,
+        code_v1_hash,
+        revm::bytecode::Bytecode::default(),
+    );
+    bundle.state.insert(
+        contract_created,
+        BundleAccount::new(
+            None,
+            Some(info_c1_b4),
+            revm::primitives::HashMap::from_iter([
+                (
+                    U256::from(0u64),
+                    StorageSlot::new_changed(U256::ZERO, U256::from(44u64)),
+                ),
+                (
+                    U256::from(1u64),
+                    StorageSlot::new_changed(U256::ZERO, U256::from(33u64)),
+                ),
+            ]),
+            AccountStatus::InMemoryChange,
+        ),
+    );
+
+    let info_c2_old = AccountInfo::new(
+        U256::from(5u64),
+        1,
+        code_v1_hash,
+        revm::bytecode::Bytecode::default(),
+    );
+    let info_c2_new = AccountInfo::new(
+        U256::from(7u64),
+        1,
+        code_v2_hash,
+        revm::bytecode::Bytecode::default(),
+    );
+    bundle.state.insert(
+        contract_recreated,
+        BundleAccount::new(
+            Some(info_c2_old.clone()),
+            Some(info_c2_new),
+            revm::primitives::HashMap::from_iter([(
+                U256::from(5u64),
+                StorageSlot::new_changed(U256::from(500u64), U256::from(777u64)),
+            )]),
+            AccountStatus::DestroyedChanged,
+        ),
+    );
+
+    let info_c3_old = AccountInfo::new(
+        U256::from(99u64),
+        4,
+        KECCAK256_EMPTY,
+        revm::bytecode::Bytecode::default(),
+    );
+    bundle.state.insert(
+        contract_destroyed,
+        BundleAccount::new(
+            Some(info_c3_old.clone()),
+            None,
+            revm::primitives::HashMap::from_iter([(
+                U256::from(9u64),
+                StorageSlot::new_changed(U256::from(900u64), U256::ZERO),
+            )]),
+            AccountStatus::Destroyed,
+        ),
+    );
+
+    bundle.reverts = revm::database::states::reverts::Reverts::new(vec![
+        // Block 1 reverts
+        vec![(
+            contract_created,
+            AccountRevert {
+                account: AccountInfoRevert::DeleteIt,
+                storage: revm::primitives::HashMap::from_iter([(
+                    U256::from(0u64),
+                    RevertToSlot::Destroyed,
+                )]),
+                previous_status: AccountStatus::LoadedNotExisting,
+                wipe_storage: false,
+            },
+        )],
+        // Block 2 reverts
+        vec![(
+            contract_created,
+            AccountRevert {
+                account: AccountInfoRevert::RevertTo(info_c1_b1),
+                storage: revm::primitives::HashMap::from_iter([
+                    (U256::from(0u64), RevertToSlot::Some(U256::from(11u64))),
+                    (U256::from(1u64), RevertToSlot::Destroyed),
+                ]),
+                previous_status: AccountStatus::InMemoryChange,
+                wipe_storage: false,
+            },
+        )],
+        // Block 3 reverts
+        vec![(
+            contract_recreated,
+            AccountRevert {
+                account: AccountInfoRevert::RevertTo(info_c2_old),
+                storage: revm::primitives::HashMap::from_iter([(
+                    U256::from(5u64),
+                    RevertToSlot::Some(U256::from(500u64)),
+                )]),
+                previous_status: AccountStatus::Loaded,
+                wipe_storage: true,
+            },
+        )],
+        // Block 4 reverts
+        vec![
+            (
+                contract_created,
+                AccountRevert {
+                    account: AccountInfoRevert::RevertTo(info_c1_b2),
+                    storage: revm::primitives::HashMap::from_iter([(
+                        U256::from(0u64),
+                        RevertToSlot::Some(U256::from(22u64)),
+                    )]),
+                    previous_status: AccountStatus::InMemoryChange,
+                    wipe_storage: false,
+                },
+            ),
+            (
+                contract_destroyed,
+                AccountRevert {
+                    account: AccountInfoRevert::RevertTo(info_c3_old),
+                    storage: revm::primitives::HashMap::from_iter([(
+                        U256::from(9u64),
+                        RevertToSlot::Some(U256::from(900u64)),
+                    )]),
+                    previous_status: AccountStatus::Loaded,
+                    wipe_storage: false,
+                },
+            ),
+        ],
+    ]);
+
+    bundle.state_size = bundle.state.values().map(BundleAccount::size_hint).sum();
+    bundle.reverts_size = bundle
+        .reverts
+        .iter()
+        .flatten()
+        .map(|(_, rev)| rev.size_hint())
+        .sum();
+    let expected_diffs = reference_clone_decompose(&bundle, &[1, 2, 3, 4]);
+    let chain = RethChain::new(
+        blocks,
+        ExecutionOutcome::new(bundle, receipts_all, 1, Vec::new()),
+        BTreeMap::new(),
+    );
+
+    // 1. Prove 100% bit-exact parity across ALL 4 blocks!
+    let actual = chain_to_committed_transitions(&chain)?;
+    assert_eq!(actual.len(), expected_diffs.len());
+    for (tr, exp) in actual.iter().zip(expected_diffs.iter()) {
+        assert_eq!(
+            tr.diff.as_ref(),
+            exp,
+            "per-block diff mismatch at block {}",
+            exp.first_block
+        );
+    }
+
+    // 2. Verify lazy EIP-2718 encoding when Channel 3 is disabled (`None`) -> 0 encoded bytes!
+    let disabled = chain_to_committed_transitions_for_watch(&chain, None)?;
+    let disabled_bytes: usize = disabled
+        .iter()
+        .flat_map(|t| t.frame.transactions.iter())
+        .map(|tx| tx.raw_eip2718.len())
+        .sum();
+    assert_eq!(disabled_bytes, 0);
+
+    // 3. Verify lazy EIP-2718 encoding with watch set skips unrelated blocks/txs while preserving
+    //    both watched tx (blk 1 idx 10) AND D1-09 same-sender predecessor (blk 1 idx 2)!
+    let mut watch = ExtractionWatchSets::for_chain(BASE_CHAIN);
+    watch.watched_custody_accounts.insert(watched_vault);
+    watch.rebuild_addr_flags();
+    // Use block 2..=4 vs block 1 without deployed contract trigger: test sentinel filter directly
+    // and verify watch filter on a chain without contract deployment too.
+    let mut wl = WatchlistRegistry::new(BASE_CHAIN);
+    wl.watch_protocol_or_proxy(watched_vault);
+    let sentinel_trs = chain_to_committed_transitions_for_sentinel(&chain, &wl)?;
+    let sentinel_encoded_count: usize = sentinel_trs
+        .iter()
+        .flat_map(|t| t.frame.transactions.iter())
+        .filter(|tx| !tx.raw_eip2718.is_empty())
+        .count();
+    assert_eq!(
+        sentinel_encoded_count, 1,
+        "sentinel lazy filter must encode ONLY the single watched tx across 80 txs"
+    );
+
+    // Verify D1-09 predecessor preservation on a clean block with no contract creation.
+    let blk1_receipts = chain
+        .execution_outcome()
+        .receipts()
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("missing block 1 receipts"))?;
+    let blk1_only = RethChain::new(
+        vec![chain.first().clone()],
+        ExecutionOutcome::new(BundleState::default(), vec![blk1_receipts], 1, Vec::new()),
+        BTreeMap::new(),
+    );
+    let watch_trs = chain_to_committed_transitions_for_watch(&blk1_only, Some(&watch))?;
+    let blk1_txs = &watch_trs
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing block 1 transition"))?
+        .frame
+        .transactions;
+    for idx in 0..=10usize {
+        assert!(
+            blk1_txs
+                .get(idx)
+                .is_some_and(|tx| !tx.raw_eip2718.is_empty()),
+            "complete prefix tx idx {idx} (0..=10) must be encoded for sound D1-09 replay"
+        );
+    }
+    for idx in 11..20usize {
+        assert!(
+            blk1_txs
+                .get(idx)
+                .is_some_and(|tx| tx.raw_eip2718.is_empty()),
+            "post-candidate tail tx idx {idx} must remain unencoded"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w3_codex_p1_ch3_prefix_preserves_other_sender_funding_and_post_32_priority_candidates()
+-> eyre::Result<()> {
+    use alloy_consensus::{Signed, TxEip1559};
+    use alloy_primitives::Signature;
+    use hpm_exex_core::CanonicalStateReader;
+    use hpm_exex_indexer::{Channel3TriggerReason, ExtractionWatchSets, ThreeChannelExtractor};
+    use hpm_sim::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+    use reth_primitives_traits::SealedBlock;
+
+    let funder_a = Address::repeat_byte(0xa1);
+    let sender_b = Address::repeat_byte(0xb2);
+    let watched_vault = Address::repeat_byte(0xb9);
+    let reverter_c = Address::repeat_byte(0xc3);
+    let other_d = Address::repeat_byte(0xd4);
+    let ordinary_to = Address::repeat_byte(0x99);
+    let deployed_addr = Address::repeat_byte(0xf6);
+
+    let mut watch = ExtractionWatchSets::for_chain(BASE_CHAIN);
+    watch.watched_custody_accounts.insert(watched_vault);
+    watch.rebuild_addr_flags();
+
+    let make_eip1559 = |nonce: u64, to: TxKind, value: U256, tag: u8| -> BaseTxEnvelope {
+        let tx = TxEip1559 {
+            chain_id: BASE_CHAIN.chain_id().0,
+            nonce,
+            gas_limit: 50_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            to,
+            value,
+            access_list: alloy_eips::eip2930::AccessList::default(),
+            input: Bytes::new(),
+        };
+        BaseTxEnvelope::Eip1559(Signed::new_unchecked(
+            tx,
+            Signature::test_signature(),
+            keccak256([tag, u8::try_from(nonce % 251).unwrap_or(0)]),
+        ))
+    };
+
+    // === P1 #1: Earlier completely non-watched tx from sender A funds unwatched sender B at tx 0,
+    //     enabling sender B's subsequent custody deposit to watched_vault at tx 3 ===
+    let two_eth = U256::from(2_000_000_000_000_000_000u128);
+    let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    let tiny_eth = U256::from(1_000_000_000_000_000u128); // 0.001 ETH — cannot pay 1 ETH without tx 0!
+
+    let mut p1_txs = Vec::with_capacity(10);
+    let mut p1_senders = Vec::with_capacity(10);
+    let mut p1_receipts = Vec::with_capacity(10);
+    // tx 0: funder_a -> sender_b (BOTH unwatched, no CREATE, no watched logs — NOT admitted!)
+    p1_txs.push(make_eip1559(0, TxKind::Call(sender_b), two_eth, 10));
+    p1_senders.push(funder_a);
+    p1_receipts.push(BaseReceipt::Eip1559(Receipt {
+        status: Eip658Value::Eip658(true),
+        cumulative_gas_used: 21_000,
+        logs: Vec::new(),
+    }));
+    // tx 1: reverted predecessor in 0..=3 (still needs encoding for nonce/gas state)
+    p1_txs.push(make_eip1559(
+        0,
+        TxKind::Call(ordinary_to),
+        U256::from(1u64),
+        11,
+    ));
+    p1_senders.push(reverter_c);
+    p1_receipts.push(BaseReceipt::Eip1559(Receipt {
+        status: Eip658Value::Eip658(false),
+        cumulative_gas_used: 42_000,
+        logs: Vec::new(),
+    }));
+    // tx 2: ordinary non-watched transfer from sender D
+    p1_txs.push(make_eip1559(
+        0,
+        TxKind::Call(ordinary_to),
+        U256::from(10u64),
+        12,
+    ));
+    p1_senders.push(other_d);
+    p1_receipts.push(BaseReceipt::Eip1559(Receipt {
+        status: Eip658Value::Eip658(true),
+        cumulative_gas_used: 63_000,
+        logs: Vec::new(),
+    }));
+    // tx 3: sender_b -> watched_vault (ONLY admitted Trigger-1 candidate in the block!)
+    p1_txs.push(make_eip1559(0, TxKind::Call(watched_vault), one_eth, 13));
+    p1_senders.push(sender_b);
+    p1_receipts.push(BaseReceipt::Eip1559(Receipt {
+        status: Eip658Value::Eip658(true),
+        cumulative_gas_used: 84_000,
+        logs: Vec::new(),
+    }));
+    // tx 4..10: unrelated tail txs after last admitted candidate
+    for i in 4..10usize {
+        let sender = Address::repeat_byte(u8::try_from(i.saturating_add(40)).unwrap_or(40));
+        p1_txs.push(make_eip1559(
+            0,
+            TxKind::Call(ordinary_to),
+            U256::from(5u64),
+            u8::try_from(i.saturating_add(10)).unwrap_or(0),
+        ));
+        p1_senders.push(sender);
+        p1_receipts.push(BaseReceipt::Eip1559(Receipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: u64::try_from(i.saturating_add(1))
+                .unwrap_or(1)
+                .saturating_mul(21_000),
+            logs: Vec::new(),
+        }));
+    }
+
+    let p1_header = Header {
+        parent_hash: B256::repeat_byte(0x01),
+        number: 100,
+        timestamp: BASE_DENIM_TIMESTAMP.saturating_add(100),
+        base_fee_per_gas: Some(1_000_000),
+        gas_limit: 30_000_000,
+        ..Default::default()
+    };
+    let p1_sealed = SealedBlock::seal_slow(BaseBlock {
+        header: p1_header,
+        body: BlockBody {
+            transactions: p1_txs,
+            ommers: Vec::new(),
+            withdrawals: None,
+        },
+    });
+    let p1_chain = RethChain::new(
+        vec![RecoveredBlock::new_sealed(p1_sealed, p1_senders)],
+        ExecutionOutcome::new(BundleState::default(), vec![p1_receipts], 100, Vec::new()),
+        BTreeMap::new(),
+    );
+
+    let full_trs = chain_to_committed_transitions(&p1_chain)?;
+    let lazy_trs = chain_to_committed_transitions_for_watch(&p1_chain, Some(&watch))?;
+    let lazy_tr = lazy_trs
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing lazy transition"))?;
+    let full_tr = full_trs
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing full transition"))?;
+
+    // Prefix 0..=3 MUST all be encoded; tail 4..10 MUST remain empty.
+    for idx in 0..=3usize {
+        assert!(
+            lazy_tr
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|tx| !tx.raw_eip2718.is_empty()),
+            "P1 #1: prefix tx {idx} must have non-empty raw_eip2718"
+        );
+    }
+    for idx in 4..10usize {
+        assert!(
+            lazy_tr
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|tx| tx.raw_eip2718.is_empty()),
+            "P1 #1: tail tx {idx} after last candidate must remain empty"
+        );
+    }
+
+    // Prove end-to-end ThreeChannelExtractor replay parity against parent OfflineWitnessDb!
+    let mut snap = OfflineWitnessSnapshot::new();
+    snap.insert_eoa(funder_a, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_eoa(sender_b, tiny_eth, 0);
+    snap.insert_eoa(reverter_c, one_eth, 0);
+    snap.insert_eoa(other_d, one_eth, 0);
+    let parent_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::AllowEmptyAccountLookup,
+    ));
+
+    let extractor = ThreeChannelExtractor::new(BASE_CHAIN);
+    let full_res = extractor.extract_block(
+        &full_tr.frame,
+        full_tr.diff.as_ref(),
+        &watch,
+        Some(&parent_reader),
+    )?;
+    let lazy_res = extractor.extract_block(
+        &lazy_tr.frame,
+        lazy_tr.diff.as_ref(),
+        &watch,
+        Some(&parent_reader),
+    )?;
+
+    assert_eq!(lazy_res.ch3_admitted, full_res.ch3_admitted);
+    assert_eq!(lazy_res.ch3_admitted.len(), 1);
+    assert_eq!(lazy_res.ch3_traces.len(), 1);
+    assert_eq!(full_res.ch3_traces.len(), 1);
+    let lazy_trace = lazy_res
+        .ch3_traces
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing lazy trace"))?;
+    let full_trace = full_res
+        .ch3_traces
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing full trace"))?;
+    assert_eq!(lazy_trace.tx_index, 3);
+    assert!(
+        lazy_trace.succeeded,
+        "custody tx 3 MUST succeed using ETH funded by non-watched sender A's tx 0"
+    );
+    assert_eq!(lazy_trace.succeeded, full_trace.succeeded);
+    assert_eq!(lazy_trace.gas_used, full_trace.gas_used);
+    assert_eq!(lazy_trace.state_delta, full_trace.state_delta);
+
+    // === P1 #2: Contract creation at tx 0 + 38 ordinary successes + custody tx at index 39 ===
+    let mut p2_txs = Vec::with_capacity(55);
+    let mut p2_senders = Vec::with_capacity(55);
+    let mut p2_receipts = Vec::with_capacity(55);
+    for i in 0..55usize {
+        let sender = Address::repeat_byte(u8::try_from(i.saturating_add(1)).unwrap_or(1));
+        let kind = if i == 0 {
+            TxKind::Create
+        } else if i == 39 {
+            TxKind::Call(watched_vault)
+        } else {
+            TxKind::Call(ordinary_to)
+        };
+        p2_txs.push(make_eip1559(
+            0,
+            kind,
+            U256::from(1u64),
+            u8::try_from(i.saturating_add(100)).unwrap_or(0),
+        ));
+        p2_senders.push(sender);
+        p2_receipts.push(BaseReceipt::Eip1559(Receipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: u64::try_from(i.saturating_add(1))
+                .unwrap_or(1)
+                .saturating_mul(21_000),
+            logs: Vec::new(),
+        }));
+    }
+
+    let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+    let codehash = keccak256(&code);
+    let mut p2_bundle = BundleState::default();
+    p2_bundle.contracts.insert(
+        codehash,
+        revm::bytecode::Bytecode::new_raw(Bytes::clone(&code)),
+    );
+    p2_bundle.state.insert(
+        deployed_addr,
+        BundleAccount::new(
+            None,
+            Some(AccountInfo::new(
+                U256::ZERO,
+                1,
+                codehash,
+                revm::bytecode::Bytecode::default(),
+            )),
+            revm::primitives::HashMap::default(),
+            AccountStatus::InMemoryChange,
+        ),
+    );
+    let p2_header = Header {
+        parent_hash: B256::repeat_byte(0x02),
+        number: 101,
+        timestamp: BASE_DENIM_TIMESTAMP.saturating_add(101),
+        base_fee_per_gas: Some(1_000_000),
+        gas_limit: 30_000_000,
+        ..Default::default()
+    };
+    let p2_sealed = SealedBlock::seal_slow(BaseBlock {
+        header: p2_header,
+        body: BlockBody {
+            transactions: p2_txs,
+            ommers: Vec::new(),
+            withdrawals: None,
+        },
+    });
+    let p2_chain = RethChain::new(
+        vec![RecoveredBlock::new_sealed(p2_sealed, p2_senders)],
+        ExecutionOutcome::new(p2_bundle, vec![p2_receipts], 101, Vec::new()),
+        BTreeMap::new(),
+    );
+
+    let p2_transitions = chain_to_committed_transitions_for_watch(&p2_chain, Some(&watch))?;
+    let p2_transition = p2_transitions
+        .first()
+        .ok_or_else(|| eyre::eyre!("missing p2 transition"))?;
+    for idx in 0..=39usize {
+        assert!(
+            p2_transition
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|tx| !tx.raw_eip2718.is_empty()),
+            "P1 #2: tx {idx} in prefix 0..=39 must be encoded despite tx 0 contract creation"
+        );
+    }
+    for idx in 40..55usize {
+        assert!(
+            p2_transition
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|tx| tx.raw_eip2718.is_empty()),
+            "P1 #2: tail tx {idx} after index 39 must remain empty"
+        );
+    }
+    let p2_extract = extractor.extract_block(
+        &p2_transition.frame,
+        p2_transition.diff.as_ref(),
+        &watch,
+        None,
+    )?;
+    assert!(
+        p2_extract.ch3_admitted.iter().any(|c| {
+            c.tx_index == 39 && c.reason == Channel3TriggerReason::CustodyOrBridgeDeepWrapper
+        }),
+        "ThreeChannelExtractor must admit higher-priority custody tx 39"
+    );
+
+    // === Zero-candidate block: 0 txs encoded ===
+    let mut z_txs = Vec::with_capacity(40);
+    let mut z_senders = Vec::with_capacity(40);
+    let mut z_receipts = Vec::with_capacity(40);
+    for i in 0..40usize {
+        let sender = Address::repeat_byte(u8::try_from(i.saturating_add(1)).unwrap_or(1));
+        z_txs.push(make_eip1559(
+            0,
+            TxKind::Call(ordinary_to),
+            U256::from(1u64),
+            u8::try_from(i.saturating_add(180)).unwrap_or(0),
+        ));
+        z_senders.push(sender);
+        z_receipts.push(BaseReceipt::Eip1559(Receipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: u64::try_from(i.saturating_add(1))
+                .unwrap_or(1)
+                .saturating_mul(21_000),
+            logs: Vec::new(),
+        }));
+    }
+    let z_header = Header {
+        parent_hash: B256::repeat_byte(0x03),
+        number: 102,
+        timestamp: BASE_DENIM_TIMESTAMP.saturating_add(102),
+        base_fee_per_gas: Some(1_000_000),
+        ..Default::default()
+    };
+    let z_sealed = SealedBlock::seal_slow(BaseBlock {
+        header: z_header,
+        body: BlockBody {
+            transactions: z_txs,
+            ommers: Vec::new(),
+            withdrawals: None,
+        },
+    });
+    let z_chain = RethChain::new(
+        vec![RecoveredBlock::new_sealed(z_sealed, z_senders)],
+        ExecutionOutcome::new(BundleState::default(), vec![z_receipts], 102, Vec::new()),
+        BTreeMap::new(),
+    );
+    let zero_transitions = chain_to_committed_transitions_for_watch(&z_chain, Some(&watch))?;
+    assert!(
+        zero_transitions
+            .first()
+            .ok_or_else(|| eyre::eyre!("missing zero transition"))?
+            .frame
+            .transactions
+            .iter()
+            .all(|tx| tx.raw_eip2718.is_empty()),
+        "zero-candidate block must encode 0 transactions"
+    );
 
     Ok(())
 }

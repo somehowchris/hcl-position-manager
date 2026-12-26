@@ -46,7 +46,7 @@ use hpm_exex_core::{
     CommittedBlockTransition, DEFAULT_INDEXER_SOCKET_PATH, DEFAULT_STATE_CHANNEL_CAPACITY,
     DualLaneItem, ExExCheckpoint, ExExCoreError, GuardianConfirmationTier, GuardianCustodyTier,
     IndexerIpcEvent, OverlayPin, PeerUidAllowlist, ProtocolRiskKind, ProtocolRiskSignal,
-    RawCommittedTx, SentinelWatchlistSync, StateOverlayStack, WatchlistAck,
+    RawCommittedTx, SentinelWatchlistSync, SharedCodeCache, StateOverlayStack, WatchlistAck,
 };
 use hpm_exex_indexer::{
     DEFAULT_WATCHLIST_CHANNEL_CAPACITY, ExExIndexerConfig, ExExIndexerEngine, ExExIndexerError,
@@ -84,9 +84,11 @@ pub use crate::bootstrap::{
     hydrate_base_bootstrap_snapshot_from_mdbx, load_and_verify_seed_snapshot,
     load_and_verify_seed_snapshot_at_anchor,
 };
-use crate::mdbx_bridge::{BaseMdbxStateBridge, MdbxBridgeError};
+use crate::mdbx_bridge::{BaseMdbxStateBridge, MdbxBridgeError, PersistentBaseMdbxBridge};
 pub use crate::transitions::{
-    chain_to_block_frames, chain_to_bundle_diff, chain_to_committed_transitions,
+    chain_to_block_frames, chain_to_block_frames_filtered, chain_to_bundle_diff,
+    chain_to_committed_transitions, chain_to_committed_transitions_filtered,
+    chain_to_committed_transitions_for_sentinel, chain_to_committed_transitions_for_watch,
     execution_outcome_to_bundle_diff, extract_base_timestamp_ms, header_to_block_ref,
     recovered_block_to_ref, translate_notification, translate_notification_with_provider,
 };
@@ -541,6 +543,7 @@ pub struct SharedBaseExExBus {
     publisher_ready: Notify,
     watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
     watchlist_rx: Mutex<Option<mpsc::Receiver<SentinelWatchlistSync>>>,
+    code_cache: SharedCodeCache,
 }
 
 impl Default for SharedBaseExExBus {
@@ -551,6 +554,7 @@ impl Default for SharedBaseExExBus {
             publisher_ready: Notify::new(),
             watchlist_tx,
             watchlist_rx: Mutex::new(Some(watchlist_rx)),
+            code_cache: SharedCodeCache::default(),
         }
     }
 }
@@ -559,6 +563,12 @@ impl SharedBaseExExBus {
     /// Creates a new shared in-process bus for co-hosted Base `ExEx`es.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Returns a shared handle to the bounded cross-block immutable bytecode cache shared between
+    /// co-hosted `"hpm-indexer"` and `"hpm-sentinel"` persistent MDBX bridges.
+    pub fn code_cache(&self) -> SharedCodeCache {
+        self.code_cache.share()
     }
 
     /// Registers `"hpm-indexer"`'s [`SnapshotPublisher`] and wakes any waiting `"hpm-sentinel"`
@@ -703,13 +713,15 @@ pub struct BaseIndexerExExDriver {
     bus: Arc<SharedBaseExExBus>,
     watchlist_rx: Option<mpsc::Receiver<SentinelWatchlistSync>>,
     mdbx_capacity: usize,
+    enable_channel3_replay: bool,
+    mdbx_bridge: Option<PersistentBaseMdbxBridge>,
 }
 
 impl BaseIndexerExExDriver {
     /// Opens (or cold-starts) `"hpm-indexer"` anchored at `anchor` and registers its
     /// [`SnapshotPublisher`] onto `bus` for immediate in-process sharing with `"hpm-sentinel"`.
     ///
-    /// Enforces [`W2-05b`] non-genesis bootstrap safety:
+    /// Enforces `W2-05b` non-genesis bootstrap safety:
     /// - If a persisted `redb` checkpoint exists, warm-restarts cleanly from disk.
     /// - Else if [`HpmBaseHostConfig::seed_snapshot_path`] is set, loads & verifies the seed
     ///   snapshot against `anchor`.
@@ -774,6 +786,8 @@ impl BaseIndexerExExDriver {
             bus,
             watchlist_rx,
             mdbx_capacity: config.mdbx_channel_capacity.max(1),
+            enable_channel3_replay: config.enable_channel3_replay,
+            mdbx_bridge: None,
         })
     }
 
@@ -805,45 +819,38 @@ impl BaseIndexerExExDriver {
     {
         let idx_cfg = config.indexer_config();
         let existing_ckpt = peek_existing_indexer_checkpoint(&idx_cfg)?;
+        let mdbx_capacity = config.mdbx_channel_capacity.max(1);
+        let mut mdbx_bridge = PersistentBaseMdbxBridge::spawn_idle_with_code_cache(
+            BASE_CHAIN,
+            mdbx_capacity,
+            bus.code_cache(),
+        )?;
 
         let (initial_pools, initial_reader) = if let Some(ckpt) = existing_ckpt {
             let ckpt_hash = ckpt.block_hash.to_b256();
             let (ckpt_ref, _, _) =
                 resolve_header_metadata_from_provider(provider, ckpt.block_number, ckpt_hash)?;
-            let reader = open_pinned_state_reader(
-                provider,
-                ckpt.block_number,
-                ckpt_hash,
-                config.mdbx_channel_capacity,
-            )?;
+            let reader =
+                mdbx_bridge.switch_head_from_factory(provider, ckpt.block_number, ckpt_hash)?;
             (build_empty_base_snapshot(ckpt_ref), Some(reader))
         } else {
             let (anchor, base_fee_wei, prevrandao) =
                 resolve_header_metadata_from_provider(provider, node_head.number, node_head.hash)?;
             if let Some(seed_path) = &config.seed_snapshot_path {
                 let seed_pools = load_and_verify_seed_snapshot(seed_path, anchor, provider)?;
-                let seed_reader = open_pinned_state_reader(
+                let seed_reader = mdbx_bridge.switch_head_from_factory(
                     provider,
                     seed_pools.header.block_number,
                     seed_pools.header.block_hash.to_b256(),
-                    config.mdbx_channel_capacity,
                 )?;
                 (seed_pools, Some(seed_reader))
             } else if anchor.number == 0 {
-                let reader = open_pinned_state_reader(
-                    provider,
-                    anchor.number,
-                    anchor.hash,
-                    config.mdbx_channel_capacity,
-                )?;
+                let reader =
+                    mdbx_bridge.switch_head_from_factory(provider, anchor.number, anchor.hash)?;
                 (build_empty_base_snapshot(anchor), Some(reader))
             } else {
-                let reader = open_pinned_state_reader(
-                    provider,
-                    anchor.number,
-                    anchor.hash,
-                    config.mdbx_channel_capacity,
-                )?;
+                let reader =
+                    mdbx_bridge.switch_head_from_factory(provider, anchor.number, anchor.hash)?;
                 let hydrated = hydrate_base_bootstrap_snapshot_from_mdbx(
                     anchor,
                     base_fee_wei,
@@ -870,7 +877,9 @@ impl BaseIndexerExExDriver {
             engine,
             bus,
             watchlist_rx,
-            mdbx_capacity: config.mdbx_channel_capacity.max(1),
+            mdbx_capacity,
+            enable_channel3_replay: config.enable_channel3_replay,
+            mdbx_bridge: Some(mdbx_bridge),
         })
     }
 
@@ -909,7 +918,7 @@ impl BaseIndexerExExDriver {
         &self.bus
     }
 
-    /// Forces an explicit [`redb::Durability::Immediate`] `fdatasync` barrier on the underlying
+    /// Forces an explicit `redb::Durability::Immediate` `fdatasync` barrier on the underlying
     /// WAL and returns the exact durable [`BlockNumHash`] safe to report via
     /// [`reth_exex::ExExEvent::FinishedHeight`] (`W2-05a`).
     ///
@@ -982,6 +991,35 @@ impl BaseIndexerExExDriver {
     ///
     /// Returns [`BaseExExError`] on translation, missing per-block reverts, unavailable historical
     /// MDBX state, continuity, invariant, or WAL errors.
+    fn switch_mdbx_head<P>(
+        &mut self,
+        provider: &P,
+        block_number: u64,
+        block_hash: B256,
+    ) -> Result<CanonicalStateReader, BaseExExError>
+    where
+        P: StateProviderFactory,
+    {
+        if self.mdbx_bridge.is_none() {
+            self.mdbx_bridge = Some(PersistentBaseMdbxBridge::spawn_idle_with_code_cache(
+                BASE_CHAIN,
+                self.mdbx_capacity,
+                self.bus.code_cache(),
+            )?);
+        }
+        let bridge = self.mdbx_bridge.as_mut().ok_or_else(|| {
+            BaseExExError::Provider("persistent MDBX bridge unavailable".to_owned())
+        })?;
+        Ok(bridge.switch_head_from_factory(provider, block_number, block_hash)?)
+    }
+
+    /// Processes one Reth [`ExExNotification<BasePrimitives>`] inside `"hpm-indexer"`, reusing the
+    /// persistent MDBX bridge worker and lazily EIP-2718-encoding only Channel-3 candidate txs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BaseExExError`] if watchlist sync, transition extraction, fail-closed MDBX state
+    /// pinning, or indexer WAL/continuity processing fails.
     pub fn handle_notification<P>(
         &mut self,
         notification: &ExExNotification<BasePrimitives>,
@@ -994,7 +1032,10 @@ impl BaseIndexerExExDriver {
 
         let step = match notification {
             ExExNotification::ChainCommitted { new } => {
-                let transitions = chain_to_committed_transitions(new)?;
+                let watch = self
+                    .enable_channel3_replay
+                    .then(|| self.engine.watch_sets());
+                let transitions = chain_to_committed_transitions_for_watch(new, watch)?;
                 let first = new.first();
                 let parent_num = first.number().checked_sub(1).ok_or_else(|| {
                     BaseExExError::Provider(format!(
@@ -1002,12 +1043,8 @@ impl BaseIndexerExExDriver {
                         first.number()
                     ))
                 })?;
-                let pre_reader = open_pinned_state_reader(
-                    provider,
-                    parent_num,
-                    first.parent_hash(),
-                    self.mdbx_capacity,
-                )?;
+                let pre_reader =
+                    self.switch_mdbx_head(provider, parent_num, first.parent_hash())?;
                 self.engine.set_state_reader(Some(pre_reader));
                 self.engine.process_committed_transitions(&transitions)?
             }
@@ -1019,7 +1056,10 @@ impl BaseIndexerExExDriver {
                     .blocks_iter()
                     .map(|b| recovered_block_to_ref(b))
                     .collect();
-                let transitions = chain_to_committed_transitions(new)?;
+                let watch = self
+                    .enable_channel3_replay
+                    .then(|| self.engine.watch_sets());
+                let transitions = chain_to_committed_transitions_for_watch(new, watch)?;
                 let first = new.first();
                 let parent_num = first.number().checked_sub(1).ok_or_else(|| {
                     BaseExExError::Provider(format!(
@@ -1027,12 +1067,8 @@ impl BaseIndexerExExDriver {
                         first.number()
                     ))
                 })?;
-                let pre_reader = open_pinned_state_reader(
-                    provider,
-                    parent_num,
-                    first.parent_hash(),
-                    self.mdbx_capacity,
-                )?;
+                let pre_reader =
+                    self.switch_mdbx_head(provider, parent_num, first.parent_hash())?;
                 self.engine.set_state_reader(Some(pre_reader));
                 self.engine
                     .process_reorg_transitions(&reverted_blocks, &transitions)?
@@ -1040,12 +1076,8 @@ impl BaseIndexerExExDriver {
             ExExNotification::ChainReverted { .. } => {
                 let feed_event = translate_notification_with_provider(notification, provider)?;
                 if let ChainFeedEvent::CanonicalReverted { reverted_to, .. } = &feed_event {
-                    let ancestor_reader = open_pinned_state_reader(
-                        provider,
-                        reverted_to.number,
-                        reverted_to.hash,
-                        self.mdbx_capacity,
-                    )?;
+                    let ancestor_reader =
+                        self.switch_mdbx_head(provider, reverted_to.number, reverted_to.hash)?;
                     self.engine.set_state_reader(Some(ancestor_reader));
                 }
                 self.engine.process_event(feed_event)?
@@ -1099,6 +1131,7 @@ pub struct BaseSentinelExExDriver {
     publisher: Arc<SnapshotPublisher>,
     subscriber_id: u64,
     mdbx_capacity: usize,
+    mdbx_bridge: Option<PersistentBaseMdbxBridge>,
     monitored_positions: Vec<BaseMonitoredPosition>,
     base_da_model: RollupDaModel,
     signal_actions: Vec<BaseSentinelSignalAction>,
@@ -1201,6 +1234,7 @@ impl BaseSentinelExExDriver {
             prevrandao,
             reorg_epoch,
             initial_reader,
+            None,
             bus,
             publisher,
         )
@@ -1253,6 +1287,12 @@ impl BaseSentinelExExDriver {
     {
         let state_store = open_sentinel_state_store(config)?;
         let persisted_ckpt = state_store.load_checkpoint(BASE_CHAIN.chain_id().0)?;
+        let mdbx_capacity = config.mdbx_channel_capacity.max(1);
+        let mut mdbx_bridge = PersistentBaseMdbxBridge::spawn_idle_with_code_cache(
+            BASE_CHAIN,
+            mdbx_capacity,
+            bus.code_cache(),
+        )?;
 
         let (pin_ref, base_fee_wei, prevrandao, reorg_epoch, initial_reader) = if let Some(ckpt) =
             persisted_ckpt
@@ -1270,22 +1310,14 @@ impl BaseSentinelExExDriver {
                     observed_hash: hdr_ref.hash,
                 });
             }
-            let reader = open_pinned_state_reader(
-                provider,
-                ckpt.block_number,
-                ckpt_hash,
-                config.mdbx_channel_capacity,
-            )?;
+            let reader =
+                mdbx_bridge.switch_head_from_factory(provider, ckpt.block_number, ckpt_hash)?;
             (hdr_ref, fee_wei, randao, ckpt.reorg_epoch, reader)
         } else {
             let (head_ref, fee_wei, randao) =
                 resolve_header_metadata_from_provider(provider, node_head.number, node_head.hash)?;
-            let reader = open_pinned_state_reader(
-                provider,
-                head_ref.number,
-                head_ref.hash,
-                config.mdbx_channel_capacity,
-            )?;
+            let reader =
+                mdbx_bridge.switch_head_from_factory(provider, head_ref.number, head_ref.hash)?;
             (head_ref, fee_wei, randao, 0, reader)
         };
 
@@ -1297,6 +1329,7 @@ impl BaseSentinelExExDriver {
             prevrandao,
             reorg_epoch,
             initial_reader,
+            Some(mdbx_bridge),
             bus,
             publisher,
         )
@@ -1304,7 +1337,7 @@ impl BaseSentinelExExDriver {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal constructor receiving verified state store, resolved pin metadata, reader, bus, and publisher"
+        reason = "internal constructor receiving verified state store, resolved pin metadata, reader, persistent bridge, bus, and publisher"
     )]
     fn finish_open(
         config: &HpmBaseHostConfig,
@@ -1314,6 +1347,7 @@ impl BaseSentinelExExDriver {
         prevrandao: B256,
         reorg_epoch: u64,
         initial_reader: CanonicalStateReader,
+        mdbx_bridge: Option<PersistentBaseMdbxBridge>,
         bus: Arc<SharedBaseExExBus>,
         publisher: Arc<SnapshotPublisher>,
     ) -> Result<Self, BaseExExError> {
@@ -1371,6 +1405,7 @@ impl BaseSentinelExExDriver {
             publisher,
             subscriber_id,
             mdbx_capacity: config.mdbx_channel_capacity.max(1),
+            mdbx_bridge,
             monitored_positions: config.monitored_positions.clone(),
             base_da_model: config.base_da_model,
             signal_actions: Vec::new(),
@@ -1621,6 +1656,36 @@ impl BaseSentinelExExDriver {
     ///
     /// Returns [`BaseExExError`] on translation, unavailable historical MDBX state, continuity,
     /// or durable checkpoint failure.
+    fn switch_mdbx_head<P>(
+        &mut self,
+        provider: &P,
+        block_number: u64,
+        block_hash: B256,
+    ) -> Result<CanonicalStateReader, BaseExExError>
+    where
+        P: StateProviderFactory,
+    {
+        if self.mdbx_bridge.is_none() {
+            self.mdbx_bridge = Some(PersistentBaseMdbxBridge::spawn_idle_with_code_cache(
+                BASE_CHAIN,
+                self.mdbx_capacity,
+                self.bus.code_cache(),
+            )?);
+        }
+        let bridge = self.mdbx_bridge.as_mut().ok_or_else(|| {
+            BaseExExError::Provider("persistent MDBX bridge unavailable".to_owned())
+        })?;
+        Ok(bridge.switch_head_from_factory(provider, block_number, block_hash)?)
+    }
+
+    /// Processes one Reth [`ExExNotification<BasePrimitives>`] inside `"hpm-sentinel"`, reusing
+    /// the persistent MDBX bridge worker and lazily EIP-2718-encoding only watchlisted candidate
+    /// transactions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BaseExExError`] if notification translation, fail-closed MDBX head pinning, or
+    /// sentinel chain-event evaluation fails.
     pub async fn handle_notification<P>(
         &mut self,
         notification: &ExExNotification<BasePrimitives>,
@@ -1634,7 +1699,8 @@ impl BaseSentinelExExDriver {
 
         let (finished_height, chain_outcomes) = match notification {
             ExExNotification::ChainCommitted { new } => {
-                let transitions = chain_to_committed_transitions(new)?;
+                let transitions =
+                    chain_to_committed_transitions_for_sentinel(new, self.engine.watchlist())?;
                 self.handle_committed_transitions(
                     transitions,
                     provider,
@@ -1651,9 +1717,7 @@ impl BaseSentinelExExDriver {
                     .blocks_iter()
                     .map(|b| recovered_block_to_ref(b))
                     .collect();
-                let transitions = chain_to_committed_transitions(new)?;
-                let frames: Vec<CanonicalBlockFrame> =
-                    transitions.iter().map(|t| t.frame.clone()).collect();
+                let frames = chain_to_block_frames_filtered(new, |_, _, _, _, _, _| false);
                 let consolidated_diff = Arc::new(chain_to_bundle_diff(new));
                 self.handle_reorged_chain(
                     BASE_CHAIN,
@@ -1675,12 +1739,8 @@ impl BaseSentinelExExDriver {
                 else {
                     return Err(BaseExExError::EmptyChainNotification);
                 };
-                let reader = open_pinned_state_reader(
-                    provider,
-                    reverted_to.number,
-                    reverted_to.hash,
-                    self.mdbx_capacity,
-                )?;
+                let reader =
+                    self.switch_mdbx_head(provider, reverted_to.number, reverted_to.hash)?;
                 let outcome = self
                     .engine
                     .on_chain_event(
@@ -1735,12 +1795,7 @@ impl BaseSentinelExExDriver {
             self.signal_actions.extend(block_actions.iter().cloned());
             signal_actions.extend(block_actions);
 
-            let reader = open_pinned_state_reader(
-                provider,
-                frame.header.number,
-                frame.header.hash,
-                self.mdbx_capacity,
-            )?;
+            let reader = self.switch_mdbx_head(provider, frame.header.number, frame.header.hash)?;
             let single_event = ChainFeedEvent::CanonicalCommitted {
                 chain: BASE_CHAIN,
                 blocks: vec![frame],
@@ -2256,8 +2311,7 @@ impl BaseSentinelExExDriver {
             },
             |tip| (tip.header.number, tip.header.hash),
         );
-        let reader =
-            open_pinned_state_reader(provider, target_num, target_hash, self.mdbx_capacity)?;
+        let reader = self.switch_mdbx_head(provider, target_num, target_hash)?;
         let outcome = self
             .engine
             .on_chain_event(
