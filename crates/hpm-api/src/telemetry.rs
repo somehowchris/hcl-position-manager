@@ -11,6 +11,7 @@ use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use hpm_domain::DiagCode;
+use serde::{Serialize, Serializer};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -306,12 +307,12 @@ impl OtlpSpanExporter {
                         Err(_) => break,
                     }
                 }
-                let payload = encode_otlp_json_batch(&batch);
+                let payload_bytes = encode_otlp_json_bytes(&batch);
                 let count = u64::try_from(batch.len()).unwrap_or(1);
                 match client
                     .post(&traces_url)
                     .header("content-type", "application/json")
-                    .json(&payload)
+                    .body(payload_bytes)
                     .send()
                     .await
                 {
@@ -390,6 +391,236 @@ pub fn encode_otlp_json_batch(spans: &[CompletedHttpSpan]) -> serde_json::Value 
             }]
         }]
     })
+}
+
+/// Stack-buffered base-10 `u128` serializer (`u128::MAX` is 39 decimal digits).
+struct U128DecimalStr(u128);
+
+impl Serialize for U128DecimalStr {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut buf = [0u8; 39];
+        let mut n = self.0;
+        let mut pos = buf.len();
+        loop {
+            pos = pos.saturating_sub(1);
+            let rem = u8::try_from(n % 10).unwrap_or(0);
+            if let Some(slot) = buf.get_mut(pos) {
+                *slot = b'0'.saturating_add(rem);
+            }
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let slice = buf.get(pos..).unwrap_or(b"0");
+        match std::str::from_utf8(slice) {
+            Ok(s) => serializer.serialize_str(s),
+            Err(_) => serializer.serialize_str("0"),
+        }
+    }
+}
+
+/// Stack-buffered `"{method} {path}"` serializer with streaming fallback when longer than 128 bytes.
+struct MethodPathName<'a> {
+    method: &'a str,
+    path: &'a str,
+}
+
+impl Serialize for MethodPathName<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let m = self.method.as_bytes();
+        let p = self.path.as_bytes();
+        if let Some(total) = m.len().checked_add(1).and_then(|n| n.checked_add(p.len()))
+            && total <= 128
+        {
+            let mut buf = [b' '; 128];
+            let mid = m.len().saturating_add(1);
+            if let Some(m_dst) = buf.get_mut(..m.len()) {
+                m_dst.copy_from_slice(m);
+            }
+            if let Some(p_dst) = buf.get_mut(mid..total) {
+                p_dst.copy_from_slice(p);
+            }
+            if let Some(slice) = buf.get(..total)
+                && let Ok(s) = std::str::from_utf8(slice)
+            {
+                return serializer.serialize_str(s);
+            }
+        }
+        serializer.collect_str(&format_args!("{} {}", self.method, self.path))
+    }
+}
+
+#[derive(Serialize)]
+struct OtlpExportTraceRequest<'a> {
+    #[serde(rename = "resourceSpans")]
+    resource_spans: [OtlpResourceSpans<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OtlpResourceSpans<'a> {
+    resource: OtlpResource,
+    #[serde(rename = "scopeSpans")]
+    scope_spans: [OtlpScopeSpans<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OtlpResource {
+    attributes: [OtlpStringAttr<'static>; 2],
+}
+
+#[derive(Serialize)]
+struct OtlpScopeSpans<'a> {
+    scope: OtlpScope,
+    spans: OtlpSpanSeq<'a>,
+}
+
+#[derive(Serialize)]
+struct OtlpScope {
+    name: &'static str,
+}
+
+#[derive(Serialize)]
+struct OtlpStringAttr<'a> {
+    key: &'static str,
+    value: OtlpStringValue<'a>,
+}
+
+#[derive(Serialize)]
+struct OtlpStringValue<'a> {
+    #[serde(rename = "stringValue")]
+    string_value: &'a str,
+}
+
+#[derive(Serialize)]
+struct OtlpIntAttr {
+    key: &'static str,
+    value: OtlpIntValue,
+}
+
+#[derive(Serialize)]
+struct OtlpIntValue {
+    #[serde(rename = "intValue")]
+    int_value: u16,
+}
+
+#[derive(Serialize)]
+struct OtlpSpanStatus {
+    code: u8,
+}
+
+// Field order strictly matches `serde_json::Map` (`BTreeMap`) alphabetical serialization order
+// so `encode_otlp_json_bytes` is 100% byte-for-byte identical to `encode_otlp_json_batch`.
+#[derive(Serialize)]
+struct OtlpSpan<'a> {
+    attributes: (OtlpStringAttr<'a>, OtlpStringAttr<'a>, OtlpIntAttr),
+    #[serde(rename = "endTimeUnixNano")]
+    end_time_unix_nano: U128DecimalStr,
+    kind: u8,
+    name: MethodPathName<'a>,
+    #[serde(rename = "parentSpanId", skip_serializing_if = "Option::is_none")]
+    parent_span_id: Option<&'a str>,
+    #[serde(rename = "spanId")]
+    span_id: &'a str,
+    #[serde(rename = "startTimeUnixNano")]
+    start_time_unix_nano: U128DecimalStr,
+    status: OtlpSpanStatus,
+    #[serde(rename = "traceId")]
+    trace_id: &'a str,
+}
+
+impl<'a> OtlpSpan<'a> {
+    fn from_completed(span: &'a CompletedHttpSpan) -> Self {
+        Self {
+            attributes: (
+                OtlpStringAttr {
+                    key: "http.request.method",
+                    value: OtlpStringValue {
+                        string_value: span.method.as_str(),
+                    },
+                },
+                OtlpStringAttr {
+                    key: "url.path",
+                    value: OtlpStringValue {
+                        string_value: span.path.as_str(),
+                    },
+                },
+                OtlpIntAttr {
+                    key: "http.response.status_code",
+                    value: OtlpIntValue {
+                        int_value: span.status_code,
+                    },
+                },
+            ),
+            end_time_unix_nano: U128DecimalStr(span.end_time_unix_nano),
+            kind: 2,
+            name: MethodPathName {
+                method: span.method.as_str(),
+                path: span.path.as_str(),
+            },
+            parent_span_id: span.parent_span_id.as_deref(),
+            span_id: span.span_id.as_str(),
+            start_time_unix_nano: U128DecimalStr(span.start_time_unix_nano),
+            status: OtlpSpanStatus {
+                code: if span.status_code >= 500 { 2 } else { 1 },
+            },
+            trace_id: span.trace_id.as_str(),
+        }
+    }
+}
+
+struct OtlpSpanSeq<'a>(&'a [CompletedHttpSpan]);
+
+impl Serialize for OtlpSpanSeq<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(self.0.iter().map(OtlpSpan::from_completed))
+    }
+}
+
+/// Zero-DOM streaming OTLP/HTTP JSON encoder producing byte-for-byte identical JSON to
+/// `serde_json::to_vec(&encode_otlp_json_batch(spans))` with a single pre-sized buffer allocation.
+fn encode_otlp_json_bytes(spans: &[CompletedHttpSpan]) -> Vec<u8> {
+    let payload = OtlpExportTraceRequest {
+        resource_spans: [OtlpResourceSpans {
+            resource: OtlpResource {
+                attributes: [
+                    OtlpStringAttr {
+                        key: "service.name",
+                        value: OtlpStringValue {
+                            string_value: "hpm-api",
+                        },
+                    },
+                    OtlpStringAttr {
+                        key: "service.version",
+                        value: OtlpStringValue {
+                            string_value: env!("CARGO_PKG_VERSION"),
+                        },
+                    },
+                ],
+            },
+            scope_spans: [OtlpScopeSpans {
+                scope: OtlpScope {
+                    name: "hpm-api.http",
+                },
+                spans: OtlpSpanSeq(spans),
+            }],
+        }],
+    };
+    let capacity = 256_usize.saturating_add(spans.len().saturating_mul(440));
+    let mut out = Vec::with_capacity(capacity);
+    if serde_json::to_writer(&mut out, &payload).is_ok() {
+        return out;
+    }
+    serde_json::to_vec(&encode_otlp_json_batch(spans)).unwrap_or_default()
 }
 
 /// Initializes structured JSON `tracing-subscriber` logging to `stderr` (idempotent; safe if a
@@ -770,7 +1001,10 @@ pub fn now_unix_nanos() -> u128 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{TraceContext, parse_w3c_traceparent};
+    use super::{
+        CompletedHttpSpan, TraceContext, encode_otlp_json_batch, encode_otlp_json_bytes,
+        parse_w3c_traceparent,
+    };
 
     #[test]
     fn trace_context_stack_header_matches_to_traceparent() {
@@ -813,6 +1047,155 @@ mod tests {
             parse_w3c_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
                 .is_none(),
             "all-zero trace_id must be rejected"
+        );
+    }
+
+    fn assert_otlp_bytes_parity(label: &str, spans: &[CompletedHttpSpan]) {
+        let dom_bytes = serde_json::to_vec(&encode_otlp_json_batch(spans))
+            .expect("DOM OTLP batch serialization must succeed");
+        let fast_bytes = encode_otlp_json_bytes(spans);
+        assert_eq!(
+            fast_bytes, dom_bytes,
+            "zero-DOM OTLP JSON must match encode_otlp_json_batch byte-for-byte for case '{label}'"
+        );
+    }
+
+    #[test]
+    fn otlp_json_bytes_matches_dom_encoder_byte_for_byte_across_edge_cases() {
+        // 1. Empty batch
+        assert_otlp_bytes_parity("empty", &[]);
+
+        // 2. Single span without parentSpanId, boundary timestamps (0, 1)
+        assert_otlp_bytes_parity(
+            "single_no_parent_zero_ts",
+            &[CompletedHttpSpan {
+                trace_id: String::from("4bf92f3577b34da6a3ce929d0e0e4736"),
+                span_id: String::from("00f067aa0ba902b7"),
+                parent_span_id: None,
+                method: String::from("GET"),
+                path: String::from("/healthz"),
+                status_code: 200,
+                start_time_unix_nano: 0,
+                end_time_unix_nano: 1,
+            }],
+        );
+
+        // 3. Single span with parentSpanId and u128::MAX timestamps + 500 error status
+        assert_otlp_bytes_parity(
+            "single_with_parent_u128_max",
+            &[CompletedHttpSpan {
+                trace_id: String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                span_id: String::from("1111111111111111"),
+                parent_span_id: Some(String::from("2222222222222222")),
+                method: String::from("POST"),
+                path: String::from("/v1/execute"),
+                status_code: 500,
+                start_time_unix_nano: u128::MAX - 1,
+                end_time_unix_nano: u128::MAX,
+            }],
+        );
+
+        // 4. 16-span mixed batch (status boundaries, methods, optional parentSpanId)
+        let status_cases: [u16; 16] = [
+            0,
+            100,
+            199,
+            200,
+            201,
+            204,
+            302,
+            400,
+            401,
+            404,
+            429,
+            499,
+            500,
+            502,
+            503,
+            u16::MAX,
+        ];
+        let methods = [
+            "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "PROPFIND",
+        ];
+        let batch_16: Vec<CompletedHttpSpan> = status_cases
+            .iter()
+            .enumerate()
+            .map(|(i, &code)| CompletedHttpSpan {
+                trace_id: format!(
+                    "{:032x}",
+                    0x1000_u128.saturating_add(u128::try_from(i).unwrap_or(0))
+                ),
+                span_id: format!(
+                    "{:016x}",
+                    0x2000_u64.saturating_add(u64::try_from(i).unwrap_or(0))
+                ),
+                parent_span_id: if i.is_multiple_of(2) {
+                    Some(format!(
+                        "{:016x}",
+                        0x3000_u64.saturating_add(u64::try_from(i).unwrap_or(0))
+                    ))
+                } else {
+                    None
+                },
+                method: String::from(*methods.get(i % methods.len()).unwrap_or(&"GET")),
+                path: format!("/v1/sagas/saga_{i}"),
+                status_code: code,
+                start_time_unix_nano: 1_795_000_000_000_000_000_u128
+                    .saturating_add(u128::try_from(i).unwrap_or(0).saturating_mul(1_000_000)),
+                end_time_unix_nano: 1_795_000_000_000_250_000_u128
+                    .saturating_add(u128::try_from(i).unwrap_or(0).saturating_mul(1_000_000)),
+            })
+            .collect();
+        assert_otlp_bytes_parity("batch_16_mixed", &batch_16);
+    }
+
+    #[test]
+    fn otlp_json_bytes_matches_dom_encoder_on_long_paths_and_json_escaping() {
+        // 5. Method + path stack buffer exact boundaries (127, 128, 129, 260 bytes)
+        for path_len in [122_usize, 123, 124, 256] {
+            let long_path = format!("/{}", "a".repeat(path_len.saturating_sub(1)));
+            assert_otlp_bytes_parity(
+                &format!("path_len_{path_len}"),
+                &[CompletedHttpSpan {
+                    trace_id: String::from("0123456789abcdef0123456789abcdef"),
+                    span_id: String::from("fedcba9876543210"),
+                    parent_span_id: Some(String::from("0011223344556677")),
+                    method: String::from("POST"), // 4 + 1 + path_len = 127, 128, 129, 261
+                    path: long_path,
+                    status_code: 200,
+                    start_time_unix_nano: 999_999_999,
+                    end_time_unix_nano: 1_000_000_000,
+                }],
+            );
+        }
+
+        // 6. Special JSON-escaped characters and multi-byte UTF-8 (both <= 128 B and > 128 B)
+        let special_short = CompletedHttpSpan {
+            trace_id: String::from("trace\"\\id\n\r\t\u{0007}"),
+            span_id: String::from("span\"\\id\n"),
+            parent_span_id: Some(String::from("parent\"\\id\t")),
+            method: String::from("X\"\\M"),
+            path: String::from("/v1/\"quoted\"/\\slash\\/\nnewline/\t/é/−12.5%"),
+            status_code: 499,
+            start_time_unix_nano: 10,
+            end_time_unix_nano: 10,
+        };
+        let special_long = CompletedHttpSpan {
+            trace_id: String::from("ffffffffffffffffffffffffffffffff"),
+            span_id: String::from("eeeeeeeeeeeeeeee"),
+            parent_span_id: None,
+            method: String::from("CUSTOM\"METHOD\\"),
+            path: format!(
+                "/v1/long/\"escaped\"/\\path\\/\nline2/\u{0008}/é/−/{}",
+                "x\"\\".repeat(50)
+            ),
+            status_code: 503,
+            start_time_unix_nano: 123_456_789_012_345_678_901_234_567_890_u128,
+            end_time_unix_nano: 123_456_789_012_345_678_901_234_567_999_u128,
+        };
+        assert_otlp_bytes_parity(
+            "special_json_escaping_short_and_long",
+            &[special_short, special_long],
         );
     }
 }
