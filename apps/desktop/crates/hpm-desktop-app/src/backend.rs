@@ -1,0 +1,1989 @@
+//! Strictly RPC-only (`ADR-001`) zero-new-dependency HTTP/1.1 + SSE client for self-hosted
+//! `hpm serve` (`crates/hpm-api`) and optional local `eRPC` JSON-RPC nonce checks (`P0-01`, `P0-02`,
+//! `P0-06`, `P0-07`, `P0-08`).
+//!
+//! Architectural guarantees:
+//! - Talks **ONLY** to the operator-configured `hpm serve` base URL (and optional `HPM_ERPC_URL`).
+//!   Zero third-party indexers, analytics, or external simulation APIs (`ADR-001`).
+//! - Zero private keys, zero seeds, zero signing dependencies (`INV-CLI-06`).
+//! - Zero `unsafe`, zero `dyn`, zero non-test `unwrap`/`expect`/`panic!`/`as`, zero `indexing_slicing`.
+//! - Every blocking socket operation is executed off the UI thread inside `tokio::task::spawn_blocking`.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hpm_app_core::engine::{
+    HistoryPointInput, HistoryQueryResultPayload, LiveFleetRowInput, LiveSnapshotPayload,
+    SimulationResultPayload,
+};
+use hpm_app_core::signing_journal::{
+    AccountNonceObservation, NonceObservation, SafeExecutionLog, VerifiedUnsignedExecution,
+    WalletFeedback,
+};
+use hpm_app_core::{
+    BridgeSagaRecord, BridgeSagaState, GuardCheckView, HazardItem, SimulationCertificateMeta,
+    StatusTone, Wave1ResimReceipt, abbreviate_hex_id, is_valid_canonical_b256_hex,
+    is_valid_evm_address,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Environment variable providing an optional `X-HPM-Session` bearer token for `hpm serve`.
+pub const HPM_SESSION_TOKEN_ENV: &str = "HPM_SESSION_TOKEN";
+
+/// Environment variable providing an optional self-hosted `eRPC` base URL for on-chain nonce queries.
+pub const HPM_ERPC_URL_ENV: &str = "HPM_ERPC_URL";
+
+/// Upper bound on any HTTP response body read from local `hpm serve` (`8 MiB`).
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SSE_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Typed error emitted by the self-hosted `hpm serve` HTTP/SSE client.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum BackendError {
+    /// Configured backend URL is empty, unsupported, or contains invalid characters.
+    #[error("invalid hpm serve URL `{url}`: {reason}")]
+    InvalidUrl {
+        /// Supplied base URL.
+        url: String,
+        /// Validation explanation.
+        reason: String,
+    },
+    /// TCP connection or socket I/O error talking to self-hosted `hpm serve`.
+    #[error("unable to reach local hpm serve at {endpoint}: {detail}")]
+    Transport {
+        /// Target `host:port`.
+        endpoint: String,
+        /// OS socket error detail.
+        detail: String,
+    },
+    /// Non-2xx HTTP response returned by `hpm serve`.
+    #[error("hpm serve returned HTTP {status} on {path}: {detail}")]
+    HttpStatus {
+        /// HTTP status code.
+        status: u16,
+        /// Request path.
+        path: String,
+        /// Sanitized response detail / RFC 9457 message.
+        detail: String,
+    },
+    /// Malformed HTTP framing or JSON response payload.
+    #[error("invalid response from hpm serve on {path}: {detail}")]
+    Protocol {
+        /// Request path.
+        path: String,
+        /// Parser failure description.
+        detail: String,
+    },
+}
+
+/// Parsed `http://host[:port][/base_path]` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    /// Target host or loopback IP.
+    pub host: String,
+    /// Target TCP port.
+    pub port: u16,
+    /// Optional base path prefix (either empty or starting with `/` without trailing `/`).
+    pub base_path: String,
+}
+
+impl ParsedHttpUrl {
+    /// Parse a self-hosted `http://...` URL strictly, rejecting CR/LF injection and unsupported schemes.
+    pub fn parse(raw: &str) -> Result<Self, BackendError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(BackendError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "URL must not be empty".to_owned(),
+            });
+        }
+        if trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(BackendError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "URL contains control characters".to_owned(),
+            });
+        }
+        let Some(rest) = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("HTTP://"))
+        else {
+            return Err(BackendError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "only plain local/self-hosted http:// URLs are supported without TLS proxy"
+                    .to_owned(),
+            });
+        };
+        let (authority, path_part) = match rest.split_once('/') {
+            Some((auth, p)) => (auth, format!("/{}", p.trim_end_matches('/'))),
+            None => (rest, String::new()),
+        };
+        let base_path = if path_part == "/" {
+            String::new()
+        } else {
+            path_part
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return Err(BackendError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "missing host or unsupported userinfo in authority".to_owned(),
+            });
+        }
+
+        let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+            let Some((ipv6_host, suffix)) = after_bracket.split_once(']') else {
+                return Err(BackendError::InvalidUrl {
+                    url: raw.to_owned(),
+                    reason: "unterminated IPv6 host bracket".to_owned(),
+                });
+            };
+            let port = if let Some(port_str) = suffix.strip_prefix(':') {
+                port_str
+                    .parse::<u16>()
+                    .map_err(|_| BackendError::InvalidUrl {
+                        url: raw.to_owned(),
+                        reason: format!("invalid port `{port_str}`"),
+                    })?
+            } else if suffix.is_empty() {
+                80
+            } else {
+                return Err(BackendError::InvalidUrl {
+                    url: raw.to_owned(),
+                    reason: "unexpected characters after IPv6 host".to_owned(),
+                });
+            };
+            (format!("[{ipv6_host}]"), port)
+        } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| BackendError::InvalidUrl {
+                    url: raw.to_owned(),
+                    reason: format!("invalid port `{port_str}`"),
+                })?;
+            (h.to_owned(), port)
+        } else {
+            (authority.to_owned(), 80)
+        };
+
+        if host.trim().is_empty() {
+            return Err(BackendError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: "host must not be empty".to_owned(),
+            });
+        }
+        Ok(Self {
+            host,
+            port,
+            base_path,
+        })
+    }
+
+    fn socket_host(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.host)
+    }
+
+    fn host_header(&self) -> String {
+        if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn endpoint_display(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    fn full_path(&self, suffix: &str) -> String {
+        if self.base_path.is_empty() {
+            suffix.to_owned()
+        } else {
+            format!("{}{}", self.base_path, suffix)
+        }
+    }
+}
+
+/// Summary returned by `GET /healthz`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendHealthInfo {
+    /// Service name (`"hpm-api"`).
+    pub service: String,
+    /// Schema version (`"1.0.0"`).
+    pub schema_version: String,
+    /// Server uptime in seconds.
+    pub uptime_secs: u64,
+    /// Local host observation Unix ms.
+    pub observed_unix_ms: u64,
+}
+
+/// Arbitrary-wallet history query result plus canonical CSV/JSON exports bound to `completed_address`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedHistoryBundle {
+    /// Core `AppCommand::HistoryQueryCompleted` payload.
+    pub payload: HistoryQueryResultPayload,
+    /// Deterministic RFC 4180 CSV reconciliation export bound strictly to `payload.address`.
+    pub reconciliation_csv: String,
+    /// Canonical JSON reconciliation export bound strictly to `payload.address`.
+    pub reconciliation_json: String,
+}
+
+/// Parsed Server-Sent Event received from `GET /v1/events`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseParsedEvent {
+    /// Optional resumable `id:` cursor (`Last-Event-ID`).
+    pub id: Option<String>,
+    /// Event type (`"heartbeat"`, `"stream.resync_required"`, `"block.head"`, etc.).
+    pub event: String,
+    /// Raw JSON or text payload from `data:` line(s).
+    pub data: String,
+}
+
+/// Result of one bounded SSE poll step on `GET /v1/events`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SsePollResult {
+    /// Parsed events delivered during this poll window.
+    pub events: Vec<SseParsedEvent>,
+    /// Most recent `Last-Event-ID` cursor seen.
+    pub last_event_id: Option<String>,
+}
+
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS)
+}
+
+fn session_token_from_env() -> Option<String> {
+    std::env::var(HPM_SESSION_TOKEN_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n'))
+}
+
+fn connect_stream(url: &ParsedHttpUrl, read_timeout: Duration) -> Result<TcpStream, BackendError> {
+    let endpoint = url.endpoint_display();
+    let addrs: Vec<_> = (url.socket_host(), url.port)
+        .to_socket_addrs()
+        .map_err(|err| BackendError::Transport {
+            endpoint: endpoint.clone(),
+            detail: err.to_string(),
+        })?
+        .collect();
+    let Some(first_addr) = addrs.first().copied() else {
+        return Err(BackendError::Transport {
+            endpoint,
+            detail: "DNS resolution returned zero addresses".to_owned(),
+        });
+    };
+
+    let mut last_err: Option<std::io::Error> = None;
+    let mut connected: Option<TcpStream> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    let Some(stream) = connected else {
+        let detail = last_err.map_or_else(
+            || format!("connection failed to {first_addr}"),
+            |e| e.to_string(),
+        );
+        return Err(BackendError::Transport { endpoint, detail });
+    };
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn http_request(
+    url: &ParsedHttpUrl,
+    method: &str,
+    path_suffix: &str,
+    body_json: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+) -> Result<HttpResponse, BackendError> {
+    let full_path = url.full_path(path_suffix);
+    let mut stream = connect_stream(url, READ_TIMEOUT)?;
+    let endpoint = url.endpoint_display();
+
+    let mut req = String::new();
+    let _ = write!(req, "{method} {full_path} HTTP/1.1\r\n");
+    let _ = write!(req, "Host: {}\r\n", url.host_header());
+    req.push_str("User-Agent: hpm-desktop/0.1.0\r\n");
+    req.push_str("Accept: application/json\r\n");
+    req.push_str("Connection: close\r\n");
+    if let Some(tok) = session_token_from_env() {
+        let _ = write!(req, "X-HPM-Session: {tok}\r\n");
+    }
+    for (k, v) in extra_headers {
+        let _ = write!(req, "{k}: {v}\r\n");
+    }
+    if let Some(body) = body_json {
+        req.push_str("Content-Type: application/json\r\n");
+        let _ = write!(req, "Content-Length: {}\r\n", body.len());
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| BackendError::Transport {
+            endpoint: endpoint.clone(),
+            detail: err.to_string(),
+        })?;
+    if let Some(body) = body_json {
+        stream
+            .write_all(body)
+            .map_err(|err| BackendError::Transport {
+                endpoint: endpoint.clone(),
+                detail: err.to_string(),
+            })?;
+    }
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|err| BackendError::Transport {
+            endpoint: endpoint.clone(),
+            detail: err.to_string(),
+        })?;
+    if n == 0 {
+        return Err(BackendError::Protocol {
+            path: full_path,
+            detail: "connection closed before HTTP status line".to_owned(),
+        });
+    }
+    let status = parse_status_code(&status_line).ok_or_else(|| BackendError::Protocol {
+        path: full_path.clone(),
+        detail: format!("malformed HTTP status line `{}`", status_line.trim()),
+    })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|err| BackendError::Transport {
+                endpoint: endpoint.clone(),
+                detail: err.to_string(),
+            })?;
+        if bytes == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if lower == "content-length" {
+                content_length = v.parse::<usize>().ok();
+            } else if lower == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body = if is_chunked {
+        read_chunked_body(&mut reader, &full_path)?
+    } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BYTES {
+            return Err(BackendError::Protocol {
+                path: full_path,
+                detail: format!("response exceeds {MAX_RESPONSE_BYTES} byte limit"),
+            });
+        }
+        let mut buf = vec![0_u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|err| BackendError::Transport {
+                endpoint,
+                detail: err.to_string(),
+            })?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        let mut limited = reader.take(u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX));
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|err| BackendError::Transport {
+                endpoint,
+                detail: err.to_string(),
+            })?;
+        buf
+    };
+
+    Ok(HttpResponse { status, body })
+}
+
+fn parse_status_code(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, BackendError> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|err| BackendError::Protocol {
+                path: path.to_owned(),
+                detail: format!("chunk header read failed: {err}"),
+            })?;
+        if n == 0 {
+            break;
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len =
+            usize::from_str_radix(hex_part, 16).map_err(|_| BackendError::Protocol {
+                path: path.to_owned(),
+                detail: format!("invalid chunk size `{hex_part}`"),
+            })?;
+        if chunk_len == 0 {
+            // Drain trailing CRLF/trailers.
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
+            return Err(BackendError::Protocol {
+                path: path.to_owned(),
+                detail: format!("chunked response exceeds {MAX_RESPONSE_BYTES} byte limit"),
+            });
+        }
+        let mut chunk = vec![0_u8; chunk_len];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|err| BackendError::Protocol {
+                path: path.to_owned(),
+                detail: format!("chunk body read failed: {err}"),
+            })?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+    }
+    Ok(out)
+}
+
+fn extract_error_detail(body: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(detail) = val.get("detail").and_then(serde_json::Value::as_str) {
+            return detail.to_owned();
+        }
+        if let Some(title) = val.get("title").and_then(serde_json::Value::as_str) {
+            return title.to_owned();
+        }
+        if let Some(err) = val.get("error").and_then(serde_json::Value::as_str) {
+            return err.to_owned();
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        "empty error body".to_owned()
+    } else {
+        trimmed.chars().take(240).collect()
+    }
+}
+
+fn ensure_success(resp: &HttpResponse, path: &str) -> Result<(), BackendError> {
+    if (200..300).contains(&resp.status) {
+        return Ok(());
+    }
+    let detail = if resp.status == 401 || resp.status == 403 {
+        format!(
+            "{} (set HPM_SESSION_TOKEN to match hpm serve X-HPM-Session)",
+            extract_error_detail(&resp.body)
+        )
+    } else {
+        extract_error_detail(&resp.body)
+    };
+    Err(BackendError::HttpStatus {
+        status: resp.status,
+        path: path.to_owned(),
+        detail,
+    })
+}
+
+// ============================================================================
+// Wire DTO Mirrors (matching crates/hpm-api/src/dto.rs 1:1)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct HealthzWire {
+    #[serde(default)]
+    service: String,
+    #[serde(default)]
+    schema_version: String,
+    #[serde(default)]
+    uptime_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct BlockRefWire {
+    #[serde(default)]
+    chain: String,
+    #[serde(default)]
+    chain_id: u64,
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    hash: String,
+    #[serde(default)]
+    timestamp: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches canonical hpm-api OpenAPI JSON field names verbatim"
+)]
+struct FrictionWire {
+    #[serde(default)]
+    slippage_base: String,
+    #[serde(default)]
+    protocol_exit_fees_base: String,
+    #[serde(default)]
+    gas_cost_base: String,
+    #[serde(default)]
+    unexplained_leak_base: String,
+}
+
+#[derive(Deserialize, Default)]
+struct DualValuationWire {
+    #[serde(default)]
+    onchain_mark_base: Option<String>,
+    #[serde(default)]
+    swap_realizable_base: Option<String>,
+    #[serde(default)]
+    joint_realizable_base: Option<String>,
+    #[serde(default)]
+    inefficiency_gap_bps: Option<u32>,
+    #[serde(default)]
+    friction_breakdown: FrictionWire,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct PositionNodeWire {
+    position_id: String,
+    label: String,
+    chain: String,
+    protocol: String,
+    #[serde(default)]
+    is_look_through_only: bool,
+    #[serde(default)]
+    dual_valuation: DualValuationWire,
+    #[serde(default)]
+    health_factor_bps: Option<u32>,
+    #[serde(default)]
+    risk_flags: Vec<String>,
+    #[serde(default)]
+    children: Vec<Self>,
+}
+
+#[derive(Deserialize)]
+struct PortfolioSnapshotWire {
+    #[serde(default)]
+    block_refs: Vec<BlockRefWire>,
+    #[serde(default)]
+    observed_unix_ms: u64,
+    #[serde(default)]
+    positions: Vec<PositionNodeWire>,
+}
+
+#[derive(Deserialize)]
+struct SagaRecordWire {
+    saga_id: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    src_chain: String,
+    #[serde(default)]
+    dst_chain: String,
+    #[serde(default)]
+    amount_in_raw: String,
+    #[serde(default)]
+    verified_delivered_amount_raw: Option<String>,
+    #[serde(default)]
+    source_tx_hash: Option<String>,
+    #[serde(default)]
+    dst_block_number: Option<u64>,
+    #[serde(default)]
+    dst_block_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SagaListWire {
+    #[serde(default)]
+    sagas: Vec<SagaRecordWire>,
+}
+
+#[derive(Serialize)]
+struct SimulateReqWire<'a> {
+    source: &'a str,
+    path: &'a str,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SimCertWire {
+    execution_id: String,
+    approval_digest: String,
+    block_ref: SimCertBlockRefWire,
+    mandate_hash: String,
+    expires_at_unix_secs: u64,
+    simulation_outcome_digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SimCertBlockRefWire {
+    chain: String,
+    chain_id: u64,
+    number: u64,
+    hash: String,
+    #[serde(default)]
+    parent_hash: String,
+    #[serde(default)]
+    state_root: String,
+    #[serde(default)]
+    timestamp: u64,
+}
+
+#[derive(Deserialize)]
+struct AnomalyAlertWire {
+    #[serde(default)]
+    alert_id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    blocks_approval: bool,
+}
+
+#[derive(Deserialize)]
+struct SimReportWire {
+    #[serde(default)]
+    risk_alerts: Vec<AnomalyAlertWire>,
+}
+
+#[derive(Deserialize)]
+struct GuardReceiptWire {
+    #[serde(default)]
+    guard_address: String,
+    #[serde(default)]
+    min_output_check_count: u32,
+    #[serde(default)]
+    health_check_count: u32,
+    #[serde(default)]
+    codehash_pin_count: u32,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct SimulateRespWire {
+    plan_id: String,
+    execution_id: String,
+    approval_digest: String,
+    #[serde(default)]
+    approval_digest_suffix: String,
+    #[serde(default)]
+    confirmation_tier: String,
+    #[serde(default)]
+    guard_verified_onchain: bool,
+    #[serde(default)]
+    signable: bool,
+    report: SimReportWire,
+    #[serde(default)]
+    certificate: Option<SimCertWire>,
+    #[serde(default)]
+    dual_valuation: DualValuationWire,
+    #[serde(default)]
+    guard_pin_receipts: Vec<GuardReceiptWire>,
+}
+
+#[derive(Serialize)]
+struct ExecuteReqWire<'a> {
+    execution_id: &'a str,
+    approval_digest: &'a str,
+    certificate: &'a SimCertWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest_confirmation_suffix: Option<&'a str>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct UnsignedTxWire {
+    chain_id: u64,
+    from: String,
+    to: String,
+    nonce: u64,
+    value_wei: String,
+    max_fee_per_gas_wei: String,
+    #[serde(default)]
+    max_priority_fee_per_gas_wei: String,
+    gas_limit: u64,
+    data_hex: String,
+    calldata_blake3: String,
+    #[serde(default)]
+    calldata_keccak: Option<String>,
+    #[serde(default)]
+    safe_tx_hash: Option<String>,
+    #[serde(default)]
+    method_label: Option<String>,
+    #[serde(default)]
+    operation_label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExecuteRespWire {
+    #[serde(default)]
+    unsigned_transactions: Vec<UnsignedTxWire>,
+}
+
+#[derive(Serialize)]
+struct AnalyzeReqWire<'a> {
+    address: &'a str,
+    chain: &'a str,
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    interval: &'a str,
+}
+
+#[derive(Deserialize, Default)]
+struct AnalyzeSummaryWire {
+    #[serde(default)]
+    cumulative_twr_bps: Option<i64>,
+    #[serde(default)]
+    cumulative_mwr_bps: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct AnalyzeCheckpointWire {
+    timestamp_unix_secs: u64,
+    #[serde(default)]
+    chain: String,
+    #[serde(default)]
+    block_number: u64,
+    #[serde(default)]
+    onchain_mark_base_raw: Option<String>,
+    #[serde(default)]
+    swap_realizable_base_raw: Option<String>,
+    #[serde(default)]
+    inefficiency_gap_bps: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct AnalyzeExportWire {
+    #[serde(default)]
+    summary: AnalyzeSummaryWire,
+    #[serde(default)]
+    series: Vec<AnalyzeCheckpointWire>,
+}
+
+#[derive(Deserialize)]
+struct AnalyzeRespWire {
+    address: String,
+    #[serde(default)]
+    chain: String,
+    #[serde(default)]
+    export: AnalyzeExportWire,
+    #[serde(default)]
+    reconciliation_csv: String,
+    #[serde(default)]
+    reconciliation_json: String,
+}
+
+#[derive(Serialize)]
+struct PausePolicyReqWire<'a> {
+    policy_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_id: Option<&'a str>,
+    pause_ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct PausePolicyRespWire {
+    paused_until_unix_ms: u64,
+}
+
+#[derive(Serialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches canonical hpm-api JSON request schema verbatim"
+)]
+struct SentinelExitReqWire<'a> {
+    event_id: &'a str,
+    policy_id: &'a str,
+    chain_id: u64,
+}
+
+#[derive(Serialize)]
+struct Wave1ResimReqWire<'a> {
+    dst_chain_id: u64,
+    dst_block_hash: &'a str,
+    actual_delivered_amount_raw: &'a str,
+}
+
+// ============================================================================
+// Public Self-Hosted Backend Operations
+// ============================================================================
+
+/// Probe `GET /healthz` on the configured self-hosted `hpm serve` instance.
+pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let resp = http_request(&url, "GET", "/healthz", None, &[])?;
+    ensure_success(&resp, "/healthz")?;
+    let parsed: HealthzWire =
+        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
+            path: "/healthz".to_owned(),
+            detail: err.to_string(),
+        })?;
+    Ok(BackendHealthInfo {
+        service: if parsed.service.is_empty() {
+            "hpm-api".to_owned()
+        } else {
+            parsed.service
+        },
+        schema_version: parsed.schema_version,
+        uptime_secs: parsed.uptime_secs,
+        observed_unix_ms: current_unix_ms(),
+    })
+}
+
+/// Fetch live portfolio positions (`GET /v1/positions`) and tracked sagas (`GET /v1/sagas`)
+/// from self-hosted `hpm serve`.
+pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let pos_resp = http_request(&url, "GET", "/v1/positions", None, &[])?;
+    ensure_success(&pos_resp, "/v1/positions")?;
+    let snap: PortfolioSnapshotWire =
+        serde_json::from_slice(&pos_resp.body).map_err(|err| BackendError::Protocol {
+            path: "/v1/positions".to_owned(),
+            detail: err.to_string(),
+        })?;
+
+    let mut fleet_rows = Vec::new();
+    flatten_positions(&snap.positions, &mut fleet_rows);
+
+    let sagas = match http_request(&url, "GET", "/v1/sagas", None, &[]) {
+        Ok(sr) if (200..300).contains(&sr.status) => {
+            serde_json::from_slice::<SagaListWire>(&sr.body)
+                .map_or_default(|l| l.sagas.into_iter().map(convert_saga_wire).collect())
+        }
+        _ => Vec::new(),
+    };
+
+    let (chain_id, chain_label, block_number, block_hash, observed_ms) =
+        if let Some(bref) = snap.block_refs.first() {
+            let obs = if snap.observed_unix_ms > 0 {
+                snap.observed_unix_ms
+            } else {
+                bref.timestamp.saturating_mul(1_000).max(current_unix_ms())
+            };
+            (
+                bref.chain_id,
+                humanize_chain_short(&bref.chain, bref.chain_id),
+                bref.number,
+                bref.hash.clone(),
+                obs,
+            )
+        } else {
+            (
+                8453,
+                "Base".to_owned(),
+                0,
+                "0x0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+                if snap.observed_unix_ms > 0 {
+                    snap.observed_unix_ms
+                } else {
+                    current_unix_ms()
+                },
+            )
+        };
+
+    Ok(LiveSnapshotPayload {
+        server_now_unix_ms: observed_ms,
+        chain_id,
+        chain_label,
+        block_number,
+        block_hash,
+        fleet_rows,
+        sagas,
+    })
+}
+
+/// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
+/// transaction artifact) strictly against self-hosted `hpm serve`.
+pub fn simulate_strategy(
+    api_base_url: &str,
+    request_seq: u64,
+    file_path: &str,
+    source_blake3_hex: &str,
+    hcl_source: &str,
+) -> Result<SimulationResultPayload, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let body = serde_json::to_vec(&SimulateReqWire {
+        source: hcl_source,
+        path: file_path,
+    })
+    .map_err(|err| BackendError::Protocol {
+        path: "/v1/simulate".to_owned(),
+        detail: err.to_string(),
+    })?;
+    let resp = http_request(&url, "POST", "/v1/simulate", Some(&body), &[])?;
+    ensure_success(&resp, "/v1/simulate")?;
+    let sim: SimulateRespWire =
+        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
+            path: "/v1/simulate".to_owned(),
+            detail: err.to_string(),
+        })?;
+    Ok(convert_simulate_response(
+        &url,
+        request_seq,
+        Some(source_blake3_hex),
+        sim,
+    ))
+}
+
+/// Run an incident-bound Sentinel emergency exit simulation against self-hosted `hpm serve`.
+pub fn simulate_sentinel_exit(
+    api_base_url: &str,
+    request_seq: u64,
+    event_id: &str,
+    policy_id: &str,
+    chain_id: u64,
+) -> Result<SimulationResultPayload, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let body = serde_json::to_vec(&SentinelExitReqWire {
+        event_id,
+        policy_id,
+        chain_id,
+    })
+    .map_err(|err| BackendError::Protocol {
+        path: "/v1/sentinel/exit/simulate".to_owned(),
+        detail: err.to_string(),
+    })?;
+    let resp = http_request(&url, "POST", "/v1/sentinel/exit/simulate", Some(&body), &[])?;
+    ensure_success(&resp, "/v1/sentinel/exit/simulate")?;
+    let sim: SimulateRespWire =
+        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
+            path: "/v1/sentinel/exit/simulate".to_owned(),
+            detail: err.to_string(),
+        })?;
+    Ok(convert_simulate_response(&url, request_seq, None, sim))
+}
+
+fn convert_simulate_response(
+    url: &ParsedHttpUrl,
+    request_seq: u64,
+    source_blake3_hex: Option<&str>,
+    sim: SimulateRespWire,
+) -> SimulationResultPayload {
+    let hazards: Vec<HazardItem> = sim
+        .report
+        .risk_alerts
+        .into_iter()
+        .map(|a| HazardItem {
+            diag_code: if a.alert_id.is_empty() {
+                "E5000".to_owned()
+            } else {
+                a.alert_id
+            },
+            title: humanize_snake(&a.kind),
+            detail: a.summary,
+            blocks_approval: a.blocks_approval,
+        })
+        .collect();
+
+    let guard_checks: Vec<GuardCheckView> = sim
+        .guard_pin_receipts
+        .into_iter()
+        .map(|g| {
+            let tone = if g.status == "enforced_verified" {
+                StatusTone::Lagoon
+            } else if g.status == "failed_revert" {
+                StatusTone::Garnet
+            } else {
+                StatusTone::Neutral
+            };
+            GuardCheckView {
+                guard_address: g.guard_address,
+                label: "HpmPostConditionGuardV2".to_owned(),
+                status: g.status,
+                codehash_pin_count: g.codehash_pin_count,
+                min_output_check_count: g.min_output_check_count,
+                health_check_count: g.health_check_count,
+                tone,
+            }
+        })
+        .collect();
+
+    let mut unsigned_execution: Option<VerifiedUnsignedExecution> = None;
+    if sim.signable
+        && let Some(cert_wire) = sim.certificate.as_ref()
+    {
+        let suffix_opt = if sim.confirmation_tier == "tier_2_caution_digest"
+            && !sim.approval_digest_suffix.is_empty()
+        {
+            Some(sim.approval_digest_suffix.as_str())
+        } else {
+            None
+        };
+        if let Ok(exec_body) = serde_json::to_vec(&ExecuteReqWire {
+            execution_id: &sim.execution_id,
+            approval_digest: &sim.approval_digest,
+            certificate: cert_wire,
+            digest_confirmation_suffix: suffix_opt,
+        }) && let Ok(exec_resp) = http_request(url, "POST", "/v1/execute", Some(&exec_body), &[])
+            && (200..300).contains(&exec_resp.status)
+            && let Ok(parsed_exec) = serde_json::from_slice::<ExecuteRespWire>(&exec_resp.body)
+            && let Some(tx) = parsed_exec.unsigned_transactions.first()
+        {
+            let payload_json = serde_json::to_string_pretty(tx).unwrap_or_default();
+            let digest_hex = tx
+                .calldata_keccak
+                .as_deref()
+                .filter(|h| is_valid_canonical_b256_hex(h))
+                .or_else(|| {
+                    is_valid_canonical_b256_hex(&tx.calldata_blake3)
+                        .then_some(tx.calldata_blake3.as_str())
+                });
+            if let Some(calldata_hash) = digest_hex
+                && is_valid_evm_address(&tx.from)
+                && is_valid_evm_address(&tx.to)
+            {
+                let candidate = VerifiedUnsignedExecution {
+                    execution_id: sim.execution_id.clone(),
+                    approval_digest: sim.approval_digest.clone(),
+                    plan_id: sim.plan_id.clone(),
+                    chain_id: tx.chain_id,
+                    holder: tx.from.clone(),
+                    submitter: tx.from.clone(),
+                    to: tx.to.clone(),
+                    nonce: tx.nonce,
+                    value_wei: tx.value_wei.clone(),
+                    value_display: format_wei_to_eth_display(&tx.value_wei),
+                    gas_ceiling: tx.gas_limit,
+                    max_fee_ceiling_wei: tx.max_fee_per_gas_wei.clone(),
+                    calldata_keccak: calldata_hash.to_owned(),
+                    method_label: tx
+                        .method_label
+                        .clone()
+                        .unwrap_or_else(|| "executeBatch".to_owned()),
+                    operation_label: tx
+                        .operation_label
+                        .clone()
+                        .unwrap_or_else(|| "Call".to_owned()),
+                    safe_tx_hash: tx.safe_tx_hash.clone(),
+                    eip712_domain_hash: None,
+                    eip712_message_hash: None,
+                    passkey_rp_id: None,
+                    unsigned_payload_json: payload_json,
+                };
+                if candidate.is_complete_and_valid() {
+                    unsigned_execution = Some(candidate);
+                }
+            }
+        }
+    }
+
+    let now_ms = current_unix_ms();
+    let certificate = sim.certificate.map(|c| {
+        let observed_ms = if c.block_ref.timestamp > 0 {
+            c.block_ref.timestamp.saturating_mul(1_000)
+        } else {
+            now_ms
+        };
+        SimulationCertificateMeta {
+            execution_id: c.execution_id,
+            approval_digest: c.approval_digest,
+            expires_at_unix_ms: c.expires_at_unix_secs.saturating_mul(1_000),
+            chain_id: c.block_ref.chain_id,
+            block_number: c.block_ref.number,
+            block_hash: c.block_ref.hash,
+            block_observed_at_unix_ms: observed_ms,
+            guard_verified: sim.guard_verified_onchain && sim.signable,
+            source_blake3_hex: source_blake3_hex.map(ToOwned::to_owned),
+            unsigned_execution,
+        }
+    });
+
+    let dv = sim.dual_valuation;
+    SimulationResultPayload {
+        request_seq,
+        certificate,
+        guard_checks,
+        hazards,
+        firn_mark_raw: parse_i128_opt(dv.onchain_mark_base.as_deref()),
+        ice_realizable_raw: parse_i128_opt(dv.swap_realizable_base.as_deref()),
+        joint_realizable_raw: dv
+            .joint_realizable_base
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i128>().ok()),
+        gap_bps: dv.inefficiency_gap_bps.unwrap_or(0),
+        gas_cost_raw: parse_i128_str(&dv.friction_breakdown.gas_cost_base),
+        protocol_exit_fees_raw: parse_i128_str(&dv.friction_breakdown.protocol_exit_fees_base),
+        slippage_raw: parse_i128_str(&dv.friction_breakdown.slippage_base),
+        unexplained_leak_raw: parse_i128_str(&dv.friction_breakdown.unexplained_leak_base),
+    }
+}
+
+/// Fetch arbitrary-wallet RPC-only historical analytics via `POST /v1/analyze` (`ADR-010`, `P0-02`).
+pub fn fetch_history_analytics(
+    api_base_url: &str,
+    request_seq: u64,
+    address: &str,
+    window_days: u16,
+    now_unix_ms: u64,
+) -> Result<FetchedHistoryBundle, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let to_unix_secs = (now_unix_ms / 1_000).max(86_400);
+    let span_secs = u64::from(window_days.max(1)).saturating_mul(86_400);
+    let from_unix_secs = to_unix_secs.saturating_sub(span_secs);
+
+    let req_body = serde_json::to_vec(&AnalyzeReqWire {
+        address,
+        chain: "base",
+        from_unix_secs,
+        to_unix_secs,
+        interval: "daily",
+    })
+    .map_err(|err| BackendError::Protocol {
+        path: "/v1/analyze".to_owned(),
+        detail: err.to_string(),
+    })?;
+    let resp = http_request(&url, "POST", "/v1/analyze", Some(&req_body), &[])?;
+    ensure_success(&resp, "/v1/analyze")?;
+    let parsed: AnalyzeRespWire =
+        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
+            path: "/v1/analyze".to_owned(),
+            detail: err.to_string(),
+        })?;
+
+    let mut points = Vec::with_capacity(parsed.export.series.len());
+    let mut latest_pin = format!("{}#0", parsed.chain);
+    for row in &parsed.export.series {
+        if row.block_number > 0 {
+            let chain_slug = if row.chain.is_empty() {
+                parsed.chain.as_str()
+            } else {
+                row.chain.as_str()
+            };
+            latest_pin = format!("{chain_slug}#{}", row.block_number);
+        }
+        points.push(HistoryPointInput {
+            timestamp_unix_ms: row.timestamp_unix_secs.saturating_mul(1_000),
+            date_label: format_utc_date_from_unix_secs(row.timestamp_unix_secs),
+            mark_raw: row
+                .onchain_mark_base_raw
+                .as_deref()
+                .and_then(|s| s.trim().parse::<i128>().ok()),
+            realizable_raw: row
+                .swap_realizable_base_raw
+                .as_deref()
+                .and_then(|s| s.trim().parse::<i128>().ok()),
+            exit_gap_bps: row.inefficiency_gap_bps,
+        });
+    }
+
+    Ok(FetchedHistoryBundle {
+        payload: HistoryQueryResultPayload {
+            request_seq,
+            address: parsed.address,
+            window_days,
+            twr_bps: parsed.export.summary.cumulative_twr_bps.unwrap_or(0),
+            mwr_bps: parsed.export.summary.cumulative_mwr_bps.unwrap_or(0),
+            snapshot_pin_label: latest_pin,
+            points,
+        },
+        reconciliation_csv: parsed.reconciliation_csv,
+        reconciliation_json: parsed.reconciliation_json,
+    })
+}
+
+/// Request a confirmed disarm-only remote pause on self-hosted `hpm serve` / Guardian (`P0-07`).
+pub fn pause_policy_remote(
+    api_base_url: &str,
+    policy_id: &str,
+    position_id: Option<&str>,
+    pause_ttl_secs: u64,
+) -> Result<u64, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let body = serde_json::to_vec(&PausePolicyReqWire {
+        policy_id,
+        position_id,
+        pause_ttl_secs,
+    })
+    .map_err(|err| BackendError::Protocol {
+        path: "/v1/sentinel/policies/pause".to_owned(),
+        detail: err.to_string(),
+    })?;
+    let resp = http_request(
+        &url,
+        "POST",
+        "/v1/sentinel/policies/pause",
+        Some(&body),
+        &[],
+    )?;
+    ensure_success(&resp, "/v1/sentinel/policies/pause")?;
+    let parsed: PausePolicyRespWire =
+        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
+            path: "/v1/sentinel/policies/pause".to_owned(),
+            detail: err.to_string(),
+        })?;
+    Ok(parsed.paused_until_unix_ms)
+}
+
+/// Request fresh destination-chain Wave-1 re-simulation bound to `actual_delivered_amount_raw` (`P0-08`).
+pub fn request_wave1_resimulation(
+    api_base_url: &str,
+    saga_id: &str,
+    dst_chain_id: u64,
+    dst_block_hash: &str,
+    actual_delivered_amount_raw: &str,
+) -> Result<Wave1ResimReceipt, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let path = format!("/v1/sagas/{saga_id}/wave1/resimulate");
+    let body = serde_json::to_vec(&Wave1ResimReqWire {
+        dst_chain_id,
+        dst_block_hash,
+        actual_delivered_amount_raw,
+    })
+    .map_err(|err| BackendError::Protocol {
+        path: path.clone(),
+        detail: err.to_string(),
+    })?;
+    let resp = http_request(&url, "POST", &path, Some(&body), &[])?;
+    ensure_success(&resp, &path)?;
+    serde_json::from_slice::<Wave1ResimReceipt>(&resp.body).map_err(|err| BackendError::Protocol {
+        path,
+        detail: err.to_string(),
+    })
+}
+
+/// Reconcile an active unsigned signing intent's nonce strictly via self-hosted RPC (`P0-06`).
+///
+/// Safety law:
+/// - **NEVER** fabricates `WalletFeedback::Abandoned` or fake transaction hashes!
+/// - Returns fail-closed [`NonceObservation`] (`WalletFeedback::None`, or
+///   `SafeExecutionLog::Unverified` when node cannot answer definitively) so retry remains
+///   blocked until authentic on-chain or wallet evidence arrives.
+#[must_use]
+pub fn reconcile_nonce_on_chain(
+    api_base_url: &str,
+    intent_id: &str,
+    chain_id: u64,
+    submitter: &str,
+    leased_nonce: u64,
+    safe_tx_hash: Option<&str>,
+    now_unix_ms: u64,
+) -> NonceObservation {
+    // 1. Try self-hosted `hpm serve` reconciliation endpoint if exposed.
+    if let Ok(url) = ParsedHttpUrl::parse(api_base_url) {
+        let path = format!("/v1/intents/{intent_id}/reconcile");
+        if let Ok(resp) = http_request(&url, "GET", &path, None, &[])
+            && (200..300).contains(&resp.status)
+            && let Ok(mut obs) = serde_json::from_slice::<NonceObservation>(&resp.body)
+        {
+            // Never allow an untrusted response to fabricate Abandoned when no wallet callback occurred.
+            if matches!(obs.wallet_feedback, WalletFeedback::Abandoned) {
+                obs.wallet_feedback = WalletFeedback::None;
+            }
+            return obs;
+        }
+    }
+
+    // 2. Try direct local `HPM_ERPC_URL` JSON-RPC `eth_getTransactionCount(submitter, "pending")` for EOA.
+    if safe_tx_hash.is_none()
+        && let Ok(erpc_base) = std::env::var(HPM_ERPC_URL_ENV)
+        && !erpc_base.trim().is_empty()
+    {
+        let rpc_endpoint = format!(
+            "{}/main/evm/{chain_id}",
+            erpc_base.trim().trim_end_matches('/')
+        );
+        if let Ok(pending_nonce) = query_erpc_pending_nonce(&rpc_endpoint, submitter) {
+            return NonceObservation {
+                now_unix_ms,
+                account: AccountNonceObservation::Eoa {
+                    pending_nonce,
+                    tx_at_leased_nonce: None,
+                },
+                wallet_feedback: WalletFeedback::None,
+            };
+        }
+    }
+
+    // 3. Fail closed: node did not definitively confirm tx status — keep retry strictly blocked!
+    if safe_tx_hash.is_some() {
+        NonceObservation {
+            now_unix_ms,
+            account: AccountNonceObservation::Safe {
+                safe_nonce: leased_nonce,
+                execution_log: SafeExecutionLog::Unverified,
+            },
+            wallet_feedback: WalletFeedback::None,
+        }
+    } else {
+        NonceObservation {
+            now_unix_ms,
+            account: AccountNonceObservation::Eoa {
+                pending_nonce: leased_nonce,
+                tx_at_leased_nonce: None,
+            },
+            wallet_feedback: WalletFeedback::None,
+        }
+    }
+}
+
+fn query_erpc_pending_nonce(rpc_url: &str, submitter: &str) -> Result<u64, BackendError> {
+    let url = ParsedHttpUrl::parse(rpc_url)?;
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionCount",
+        "params": [submitter, "pending"]
+    });
+    let body = serde_json::to_vec(&payload).map_err(|err| BackendError::Protocol {
+        path: "/".to_owned(),
+        detail: err.to_string(),
+    })?;
+    let resp = http_request(&url, "POST", "", Some(&body), &[])?;
+    ensure_success(&resp, &url.base_path)?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
+            path: url.base_path.clone(),
+            detail: err.to_string(),
+        })?;
+    let hex_str = json
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| BackendError::Protocol {
+            path: url.base_path.clone(),
+            detail: "missing JSON-RPC result".to_owned(),
+        })?;
+    let stripped = hex_str
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex_str.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| hex_str.trim());
+    u64::from_str_radix(stripped, 16).map_err(|err| BackendError::Protocol {
+        path: url.base_path,
+        detail: format!("invalid nonce hex `{hex_str}`: {err}"),
+    })
+}
+
+/// Poll one bounded batch of Server-Sent Events from `GET /v1/events` with optional `Last-Event-ID`.
+pub fn poll_sse_events(
+    api_base_url: &str,
+    last_event_id: Option<&str>,
+) -> Result<SsePollResult, BackendError> {
+    let url = ParsedHttpUrl::parse(api_base_url)?;
+    let full_path = url.full_path("/v1/events");
+    let mut stream = connect_stream(&url, SSE_READ_TIMEOUT)?;
+    let endpoint = url.endpoint_display();
+
+    let mut req = String::new();
+    let _ = write!(req, "GET {full_path} HTTP/1.1\r\n");
+    let _ = write!(req, "Host: {}\r\n", url.host_header());
+    req.push_str("User-Agent: hpm-desktop/0.1.0\r\n");
+    req.push_str("Accept: text/event-stream\r\n");
+    req.push_str("Cache-Control: no-cache\r\n");
+    req.push_str("Connection: close\r\n");
+    if let Some(tok) = session_token_from_env() {
+        let _ = write!(req, "X-HPM-Session: {tok}\r\n");
+    }
+    if let Some(id) = last_event_id
+        && !id.trim().is_empty()
+        && !id.bytes().any(|b| b == b'\r' || b == b'\n')
+    {
+        let _ = write!(req, "Last-Event-ID: {}\r\n", id.trim());
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| BackendError::Transport {
+            endpoint: endpoint.clone(),
+            detail: err.to_string(),
+        })?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|err| BackendError::Transport {
+            endpoint: endpoint.clone(),
+            detail: err.to_string(),
+        })?;
+    if n == 0 {
+        return Err(BackendError::Protocol {
+            path: full_path,
+            detail: "SSE stream closed before status line".to_owned(),
+        });
+    }
+    let status = parse_status_code(&status_line).ok_or_else(|| BackendError::Protocol {
+        path: full_path.clone(),
+        detail: format!("malformed SSE status `{}`", status_line.trim()),
+    })?;
+    if !(200..300).contains(&status) {
+        return Err(BackendError::HttpStatus {
+            status,
+            path: full_path,
+            detail: "SSE subscription rejected by hpm serve".to_owned(),
+        });
+    }
+
+    // Consume response headers.
+    loop {
+        let mut hdr = String::new();
+        match reader.read_line(&mut hdr) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+            Ok(_) => {}
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut latest_id = last_event_id.map(ToOwned::to_owned);
+    let mut cur_id: Option<String> = None;
+    let mut cur_event = String::new();
+    let mut cur_data = String::new();
+
+    for _ in 0..256_usize {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                flush_sse_frame(
+                    &mut cur_id,
+                    &mut cur_event,
+                    &mut cur_data,
+                    &mut events,
+                    &mut latest_id,
+                );
+                break;
+            }
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    flush_sse_frame(
+                        &mut cur_id,
+                        &mut cur_event,
+                        &mut cur_data,
+                        &mut events,
+                        &mut latest_id,
+                    );
+                    if events.len() >= 16 {
+                        break;
+                    }
+                    continue;
+                }
+                if trimmed.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("id:") {
+                    cur_id = Some(rest.trim().to_owned());
+                } else if let Some(rest) = trimmed.strip_prefix("event:") {
+                    rest.trim().clone_into(&mut cur_event);
+                } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                    if !cur_data.is_empty() {
+                        cur_data.push('\n');
+                    }
+                    cur_data.push_str(rest.trim_start());
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                flush_sse_frame(
+                    &mut cur_id,
+                    &mut cur_event,
+                    &mut cur_data,
+                    &mut events,
+                    &mut latest_id,
+                );
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    Ok(SsePollResult {
+        events,
+        last_event_id: latest_id,
+    })
+}
+
+fn flush_sse_frame(
+    cur_id: &mut Option<String>,
+    cur_event: &mut String,
+    cur_data: &mut String,
+    events: &mut Vec<SseParsedEvent>,
+    latest_id: &mut Option<String>,
+) {
+    if cur_event.is_empty() && cur_data.is_empty() {
+        return;
+    }
+    let ev_name = if cur_event.is_empty() {
+        "message".to_owned()
+    } else {
+        std::mem::take(cur_event)
+    };
+    let id = cur_id.take();
+    if let Some(ref s) = id {
+        *latest_id = Some(s.clone());
+    }
+    events.push(SseParsedEvent {
+        id,
+        event: ev_name,
+        data: std::mem::take(cur_data),
+    });
+}
+
+// ============================================================================
+// Pure Mapping & Integer Formatting Helpers (Zero Floats!)
+// ============================================================================
+
+fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput>) {
+    for node in nodes {
+        if !node.is_look_through_only {
+            let firn = parse_i128_opt(node.dual_valuation.onchain_mark_base.as_deref());
+            let ice = parse_i128_opt(node.dual_valuation.swap_realizable_base.as_deref());
+            let gap_bps = node.dual_valuation.inefficiency_gap_bps.unwrap_or(0);
+            let is_crit = node.dual_valuation.status == "critical_anomaly_or_trap"
+                || gap_bps >= 250
+                || node.health_factor_bps.is_some_and(|hf| hf < 11_500);
+            let needs_attention = is_crit || !node.risk_flags.is_empty() || gap_bps >= 100;
+            let tone = if is_crit {
+                StatusTone::Garnet
+            } else if needs_attention {
+                StatusTone::Saffron
+            } else {
+                StatusTone::Lagoon
+            };
+            out.push(LiveFleetRowInput {
+                id: node.position_id.clone(),
+                label: node.label.clone(),
+                protocol: node.protocol.clone(),
+                chain: node.chain.clone(),
+                firn_mark_raw: firn,
+                ice_realizable_raw: ice,
+                delta_24h_raw: 0,
+                exit_gap_bps: gap_bps,
+                health_factor_bps: node.health_factor_bps,
+                needs_attention,
+                attention_reason: node.risk_flags.first().cloned(),
+                tone,
+            });
+        }
+        flatten_positions(&node.children, out);
+    }
+}
+
+fn convert_saga_wire(w: SagaRecordWire) -> BridgeSagaRecord {
+    let state = match w.state.as_str() {
+        "created" | "wave0_pending" => BridgeSagaState::Wave0Pending,
+        "dest_observed_unfinalized" => BridgeSagaState::DestObservedUnfinalized,
+        "credit_reserved" | "settled_reserved" => BridgeSagaState::SettledReserved,
+        "wave1_resim_required" => BridgeSagaState::Wave1ResimRequired,
+        "post_async_approved" | "wave1_approved" => BridgeSagaState::Wave1Approved,
+        "settled" | "completed" => BridgeSagaState::Completed,
+        "custody_hold" | "recoverable_custody_hold" => BridgeSagaState::RecoverableCustodyHold,
+        _ => BridgeSagaState::SourceConfirmed,
+    };
+    let src_id = chain_slug_to_id(&w.src_chain);
+    let dst_id = chain_slug_to_id(&w.dst_chain);
+    let expected = w.amount_in_raw.trim().parse::<u128>().unwrap_or(0);
+    let delivered = w
+        .verified_delivered_amount_raw
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u128>().ok());
+    let now_ms = current_unix_ms();
+    let short_tail = w
+        .saga_id
+        .trim_start_matches("0x")
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    BridgeSagaRecord {
+        saga_id: w.saga_id.clone(),
+        saga_id_short: if short_tail.is_empty() {
+            abbreviate_hex_id(&w.saga_id)
+        } else {
+            short_tail
+        },
+        bridge_protocol: w.protocol,
+        src_chain_id: src_id,
+        src_chain_label: humanize_chain_short(&w.src_chain, src_id),
+        dst_chain_id: dst_id,
+        dst_chain_label: humanize_chain_short(&w.dst_chain, dst_id),
+        asset_symbol: "USDC".to_owned(),
+        asset_decimals: 6,
+        expected_amount_raw: expected,
+        actual_delivered_amount_raw: delivered,
+        state,
+        src_tx_hash: w.source_tx_hash.unwrap_or_default(),
+        src_confirmed_block: None,
+        dst_block_number: w.dst_block_number,
+        dst_block_hash: w.dst_block_hash,
+        current_confirmations: 0,
+        target_confirmations: 6,
+        reorg_rollback_count: 0,
+        wave1_resim: None,
+        wave1_approved_digest: None,
+        wave1_tx_hash: None,
+        eta_p50_secs: 0,
+        eta_p95_secs: 0,
+        started_at_unix_ms: now_ms,
+        updated_at_unix_ms: now_ms,
+        status_note: state.label().to_owned(),
+        op_stack_phase: None,
+        op_stack_proven_at_unix_ms: None,
+        op_stack_initiate_tx_hash: None,
+        op_stack_prove_tx_hash: None,
+        op_stack_finalize_tx_hash: None,
+    }
+}
+
+fn chain_slug_to_id(slug: &str) -> u64 {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "optimism" | "op" => 10,
+        "base" => 8453,
+        "arbitrum" | "arb" => 42161,
+        _ => 1,
+    }
+}
+
+fn humanize_chain_short(slug: &str, chain_id: u64) -> String {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "ethereum" | "eth" => "ETH".to_owned(),
+        "base" => "Base".to_owned(),
+        "optimism" | "op" => "OP".to_owned(),
+        "arbitrum" | "arb" => "ARB".to_owned(),
+        _ => match chain_id {
+            1 => "ETH".to_owned(),
+            10 => "OP".to_owned(),
+            8453 => "Base".to_owned(),
+            42161 => "ARB".to_owned(),
+            other => format!("Chain {other}"),
+        },
+    }
+}
+
+fn humanize_snake(raw: &str) -> String {
+    let mut out = String::new();
+    for (idx, word) in raw.split(['_', '-']).filter(|w| !w.is_empty()).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            if idx == 0 {
+                out.extend(first.to_uppercase());
+            } else {
+                out.push(first);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        "Simulation Alert".to_owned()
+    } else {
+        out
+    }
+}
+
+fn parse_i128_opt(raw: Option<&str>) -> i128 {
+    raw.map_or(0, parse_i128_str)
+}
+
+fn parse_i128_str(raw: &str) -> i128 {
+    raw.trim().parse::<i128>().unwrap_or(0)
+}
+
+/// Pure integer formatting of wei decimal string into `"0.0000 ETH"` (zero floats!).
+fn format_wei_to_eth_display(wei_str: &str) -> String {
+    let wei = wei_str.trim().parse::<u128>().unwrap_or(0);
+    let whole = wei / 1_000_000_000_000_000_000_u128;
+    let frac4 = (wei % 1_000_000_000_000_000_000_u128) / 100_000_000_000_000_u128;
+    format!("{whole}.{frac4:04} ETH")
+}
+
+/// Pure integer UTC `YYYY-MM-DD` date formatter from Unix seconds (Howard Hinnant's civil algorithm).
+#[must_use]
+pub fn format_utc_date_from_unix_secs(unix_secs: u64) -> String {
+    let z = i64::try_from(unix_secs / 86_400)
+        .unwrap_or(0)
+        .saturating_add(719_468);
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use hpm_app_core::fixtures::{
+        DEMO_CLEAN_APPROVAL_DIGEST, DEMO_CLEAN_EXECUTION_ID, DEMO_HOLDER_ADDRESS,
+        DEMO_SUBMITTER_ADDRESS,
+    };
+
+    use super::*;
+
+    fn read_full_http_request(sock: &mut std::net::TcpStream) {
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let mut header_end: Option<usize> = None;
+        let mut expected_total: Option<usize> = None;
+        while let Ok(n) = sock.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = chunk.get(..n) {
+                received.extend_from_slice(slice);
+            }
+            if header_end.is_none()
+                && let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let body_start = pos.saturating_add(4);
+                header_end = Some(body_start);
+                let headers = received
+                    .get(..pos)
+                    .map_or_default(|b| String::from_utf8_lossy(b));
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(body_start.saturating_add(content_len));
+            }
+            if let Some(total) = expected_total
+                && received.len() >= total
+            {
+                break;
+            }
+        }
+    }
+
+    fn spawn_one_shot_http_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        let handle = thread::spawn(move || {
+            for (_expected_prefix, raw_http) in responses {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    // Drain the complete request (headers + Content-Length body) before replying so
+                    // Windows Winsock never emits TCP RST on drop with unread bytes in the buffer.
+                    read_full_http_request(&mut sock);
+                    let _ = sock.write_all(raw_http.as_bytes());
+                    let _ = sock.flush();
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut drain = [0_u8; 64];
+                    while let Ok(n) = sock.read(&mut drain) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn parses_http_urls_and_rejects_injection_or_unsupported_schemes() {
+        let u = ParsedHttpUrl::parse("http://127.0.0.1:8787/api/").expect("valid loopback");
+        assert_eq!(u.host, "127.0.0.1");
+        assert_eq!(u.port, 8787);
+        assert_eq!(u.base_path, "/api");
+
+        assert!(ParsedHttpUrl::parse("https://example.com").is_err());
+        assert!(ParsedHttpUrl::parse("http://127.0.0.1:8787\r\nX-Bad: 1").is_err());
+        assert!(ParsedHttpUrl::parse("").is_err());
+    }
+
+    #[test]
+    fn utc_date_and_wei_formatting_are_exact_integer_math() {
+        assert_eq!(format_utc_date_from_unix_secs(0), "1970-01-01");
+        assert_eq!(format_utc_date_from_unix_secs(1_795_876_200), "2026-11-28");
+        assert_eq!(format_wei_to_eth_display("0"), "0.0000 ETH");
+        assert_eq!(
+            format_wei_to_eth_display("1250000000000000000"),
+            "1.2500 ETH"
+        );
+    }
+
+    #[test]
+    fn end_to_end_http_positions_simulate_execute_analyze_and_sse_against_local_mock() {
+        let health_body =
+            r#"{"status":"alive","service":"hpm-api","schema_version":"1.0.0","uptime_secs":42}"#;
+        let health_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            health_body.len(),
+            health_body
+        );
+
+        let pos_body = r#"{"schema_version":"1.0.0","owner":"0x1111000000000000000000000000000000001111","base_currency":"8453:USDC","block_refs":[{"chain":"base","chain_id":8453,"number":54218499,"hash":"0x8f4c0000000000000000000000000000000000000000000000000000000057e3","timestamp":1795876200}],"observed_unix_ms":1795876200000,"positions":[{"position_id":"pos_live_1","label":"Live Aerodrome LP","chain":"base","protocol":"aerodrome","is_look_through_only":false,"dual_valuation":{"onchain_mark_base":"100000000000","swap_realizable_base":"99600000000","inefficiency_gap_bps":40,"status":"nominal"},"risk_flags":[],"children":[]}]}"#;
+        // Exercise Transfer-Encoding: chunked decoding!
+        let pos_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            pos_body.len(),
+            pos_body
+        );
+        let sagas_body = r#"{"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#;
+        let sagas_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            sagas_body.len(),
+            sagas_body
+        );
+
+        let sim_body = format!(
+            r#"{{"schema_version":"1.0.0","plan_id":"0x9999000000000000000000000000000000000000000000000000000000009999","execution_id":"{DEMO_CLEAN_EXECUTION_ID}","approval_digest":"{DEMO_CLEAN_APPROVAL_DIGEST}","approval_digest_suffix":"bc8299","confirmation_tier":"tier_1_clean","simulation_mode":"live_fork","guard_verified_onchain":true,"can_approve":true,"signable":true,"report":{{"risk_alerts":[]}},"certificate":{{"execution_id":"{DEMO_CLEAN_EXECUTION_ID}","approval_digest":"{DEMO_CLEAN_APPROVAL_DIGEST}","block_ref":{{"chain":"base","chain_id":8453,"number":54218499,"hash":"0x8f4c0000000000000000000000000000000000000000000000000000000057e3","timestamp":1795876200}},"mandate_hash":"0x1111000000000000000000000000000000000000000000000000000000001111","expires_at_unix_secs":1795876320,"simulation_outcome_digest":"0x2222000000000000000000000000000000000000000000000000000000002222"}},"dual_valuation":{{"onchain_mark_base":"42805000000","swap_realizable_base":"42630500000","inefficiency_gap_bps":41,"friction_breakdown":{{"gas_cost_base":"14500000","protocol_exit_fees_base":"45000000","slippage_base":"115000000","unexplained_leak_base":"0"}}}},"guard_pin_receipts":[{{"guard_address":"0x3333000000000000000000000000000000003333","min_output_check_count":2,"health_check_count":1,"codehash_pin_count":4,"status":"enforced_verified"}}],"unsigned_tx_count":1}}"#
+        );
+        let sim_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            sim_body.len(),
+            sim_body
+        );
+        let exec_body = format!(
+            r#"{{"schema_version":"1.0.0","unsigned_transactions":[{{"chain_id":8453,"from":"{DEMO_SUBMITTER_ADDRESS}","to":"0x3333000000000000000000000000000000003333","nonce":77,"value_wei":"0","max_fee_per_gas_wei":"4000000000","gas_limit":350000,"data_hex":"0x1234","calldata_blake3":"0x4444444444444444444444444444444444444444444444444444444444444444"}}]}}"#
+        );
+        let exec_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            exec_body.len(),
+            exec_body
+        );
+
+        let analyze_body = format!(
+            r#"{{"schema_version":"1.0.0","address":"{DEMO_HOLDER_ADDRESS}","chain":"base","export":{{"summary":{{"cumulative_twr_bps":842,"cumulative_mwr_bps":790}},"series":[{{"timestamp_unix_secs":1795876200,"chain":"base","block_number":54218499,"onchain_mark_base_raw":"100000000000","swap_realizable_base_raw":"99600000000","inefficiency_gap_bps":40}}]}},"reconciliation_csv":"date,mark\n2026-11-28,100000\n","reconciliation_json":"{{\"ok\":true}}"}}"#
+        );
+        let analyze_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            analyze_body.len(),
+            analyze_body
+        );
+
+        let sse_http = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: evt-42\nevent: heartbeat\ndata: {\"unix_ms\":1795876201000}\n\nid: evt-43\nevent: stream.resync_required\ndata: {\"reason\":\"lagged\"}\n\n".to_owned();
+
+        let (base_url, handle) = spawn_one_shot_http_server(vec![
+            ("GET /healthz", health_http),
+            ("GET /v1/positions", pos_http),
+            ("GET /v1/sagas", sagas_http),
+            ("POST /v1/simulate", sim_http),
+            ("POST /v1/execute", exec_http),
+            ("POST /v1/analyze", analyze_http),
+            ("GET /v1/events", sse_http),
+        ]);
+
+        let health = probe_health(&base_url).expect("healthz");
+        assert_eq!(health.service, "hpm-api");
+        assert_eq!(health.uptime_secs, 42);
+
+        let snap = fetch_live_snapshot(&base_url).expect("positions");
+        assert_eq!(snap.block_number, 54_218_499);
+        assert_eq!(snap.fleet_rows.len(), 1);
+        assert_eq!(
+            snap.fleet_rows.first().map(|r| r.id.as_str()),
+            Some("pos_live_1")
+        );
+
+        let sim = simulate_strategy(&base_url, 9, "test.hcl", "abcd", "workspace \"w\" {}")
+            .expect("simulate");
+        assert_eq!(sim.request_seq, 9);
+        let cert = sim.certificate.expect("cert minted");
+        assert!(cert.guard_verified);
+        let unsigned = cert.unsigned_execution.expect("unsigned tx attached");
+        assert_eq!(unsigned.nonce, 77);
+        assert!(unsigned.is_complete_and_valid());
+
+        let hist =
+            fetch_history_analytics(&base_url, 10, DEMO_HOLDER_ADDRESS, 90, 1_795_876_200_000)
+                .expect("analyze");
+        assert_eq!(hist.payload.address, DEMO_HOLDER_ADDRESS);
+        assert_eq!(hist.payload.twr_bps, 842);
+        assert_eq!(hist.payload.points.len(), 1);
+        assert!(hist.reconciliation_csv.contains("2026-11-28"));
+
+        let sse = poll_sse_events(&base_url, Some("evt-41")).expect("sse");
+        assert_eq!(sse.events.len(), 2);
+        assert_eq!(sse.last_event_id.as_deref(), Some("evt-43"));
+        assert_eq!(
+            sse.events.get(1).map(|e| e.event.as_str()),
+            Some("stream.resync_required")
+        );
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn reconcile_nonce_fails_closed_without_fabricating_abandoned_when_unreachable() {
+        let obs = reconcile_nonce_on_chain(
+            "http://127.0.0.1:1",
+            "intent_0001_bc8299",
+            8453,
+            DEMO_SUBMITTER_ADDRESS,
+            77,
+            None,
+            1_795_876_210_000,
+        );
+        assert_eq!(obs.wallet_feedback, WalletFeedback::None);
+    }
+}

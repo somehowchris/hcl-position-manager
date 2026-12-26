@@ -156,7 +156,41 @@ function buildDiagnosticDom(diag: {
   return wrap;
 }
 
-function toCmDiagnostics(
+export function buildLineStarts(source: string): number[] {
+  const starts = [0];
+  let pos = 0;
+  while (true) {
+    const nl = source.indexOf("\n", pos);
+    if (nl === -1) break;
+    starts.push(nl + 1);
+    pos = nl + 1;
+  }
+  return starts;
+}
+
+export function lineColFromStarts(
+  source: string,
+  lineStarts: readonly number[],
+  line: number,
+  col: number,
+): number {
+  const targetLine = Math.max(1, line);
+  const targetCol = Math.max(1, col);
+  const lastIdx = Math.max(0, lineStarts.length - 1);
+  const lineIndex = Number.isNaN(targetLine)
+    ? 0
+    : Math.min(Math.ceil(targetLine) - 1, lastIdx);
+  const lineStart = lineStarts[lineIndex] ?? 0;
+  const nextLineStart = lineStarts[lineIndex + 1];
+  let lineEnd = source.length;
+  if (nextLineStart !== undefined) {
+    const nlIdx = nextLineStart - 1;
+    lineEnd = nlIdx > lineStart && source.charCodeAt(nlIdx - 1) === 0x0d ? nlIdx - 1 : nlIdx;
+  }
+  return Math.min(lineStart + (targetCol - 1), lineEnd);
+}
+
+export function toCmDiagnostics(
   docText: string,
   liveDiags: readonly IntelDiagnosticDto[],
   serverDiags: readonly HclDiagnosticItem[],
@@ -207,13 +241,20 @@ function toCmDiagnostics(
     });
   }
 
+  let lineStarts: number[] | null = null;
   for (const sd of serverDiags) {
     const normalizedCode = sd.code.replace(/^HPM-/, "");
     const dedupeKey = `${normalizedCode}:${sd.line}:${sd.col}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const from = lineColToUtf16Offset(docText, sd.line, sd.col);
+    let from: number;
+    if (serverDiags.length > 1) {
+      lineStarts ??= buildLineStarts(docText);
+      from = lineColFromStarts(docText, lineStarts, sd.line, sd.col);
+    } else {
+      from = lineColToUtf16Offset(docText, sd.line, sd.col);
+    }
     const to = Math.min(docLength, Math.max(from, from + Math.max(1, sd.length)));
     const hpmCode = sd.code.startsWith("HPM-") ? sd.code : `HPM-${sd.code}`;
 
@@ -545,20 +586,32 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
-    const source = context.state.doc.toString();
     const pos = context.pos;
 
     if (!context.explicit) {
       const line = context.state.doc.lineAt(pos);
       const lineBefore = line.text.slice(0, pos - line.from);
       let unescapedQuotes = 0;
+      let inString = false;
       for (let i = 0; i < lineBefore.length; i++) {
-        if (lineBefore[i] === "\\" && i + 1 < lineBefore.length) {
-          i += 1;
+        const ch = lineBefore[i];
+        if (inString) {
+          if (ch === "\\" && i + 1 < lineBefore.length) {
+            i += 1;
+            continue;
+          }
+          if (ch === '"') {
+            inString = false;
+            unescapedQuotes += 1;
+          }
           continue;
         }
-        if (lineBefore[i] === '"') {
+        if (ch === '"') {
+          inString = true;
           unescapedQuotes += 1;
+        } else if (ch === "#" || (ch === "/" && lineBefore[i + 1] === "/")) {
+          // Typing inside a comment should never trigger background autocomplete RPCs.
+          return null;
         }
       }
       const trimmedBefore = lineBefore.trimEnd();
@@ -578,6 +631,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       return null;
     }
 
+    const source = context.state.doc.toString();
     const res = await client.complete({ source, cursor_utf16: pos });
     if (context.aborted || res.items.length === 0) return null;
 

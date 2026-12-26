@@ -21,10 +21,10 @@ use hpm_pool_state::{
 use hpm_protocols::amm_registry::{
     AMM_VENUES, SINGLETON_GROUP_AMBIENT, SINGLETON_GROUP_BALANCER_V2, SINGLETON_GROUP_BALANCER_V3,
     SINGLETON_GROUP_EKUBO, SINGLETON_GROUP_NONE, SINGLETON_GROUP_PANCAKE_INFINITY,
-    SINGLETON_GROUP_UNIV4, distinct_protocol_count, distinct_protocol_family_count,
-    gas_profile_for_wire_abi, router_for_venue, singleton_group_for_anchor, venue_by_factory,
-    venues_by_factory, venues_for_chain, venues_for_pool_kind, venues_for_protocol,
-    venues_for_protocol_on_chain,
+    SINGLETON_GROUP_UNIV4, clmm_tick_lens_for_chain, distinct_protocol_count,
+    distinct_protocol_family_count, gas_profile_for_wire_abi, router_for_venue,
+    singleton_group_for_anchor, venue_by_factory, venues_by_factory, venues_for_chain,
+    venues_for_pool_kind, venues_for_protocol, venues_for_protocol_on_chain,
 };
 use hpm_protocols::discovery::factories_for_chain;
 use hpm_protocols::math::balancer::{
@@ -597,6 +597,31 @@ fn amm_registry_covers_all_29_protocols_and_verified_eip55_addresses() {
         ),
         SINGLETON_GROUP_UNIV4
     );
+
+    // Check manifest-pinned canonical TickLens parity across all 4 chains & AeroCl safety guard.
+    let manifest_registry = ContractRegistry::load_from_dir(&workspace_contracts_dir()).unwrap();
+    for (chain, id) in [
+        (Chain::EthereumMainnet, "uniswap_v3_tick_lens_eth"),
+        (Chain::Optimism, "uniswap_v3_tick_lens_op"),
+        (Chain::Base, "uniswap_v3_tick_lens_base"),
+        (Chain::ArbitrumOne, "uniswap_v3_tick_lens_arb"),
+    ] {
+        let pinned = manifest_registry
+            .iter_contracts()
+            .find(|c| c.id.as_str() == id);
+        assert!(pinned.is_some(), "missing manifest contract {id}");
+        let pinned = pinned.unwrap();
+        assert_eq!(pinned.chain_id, chain.chain_id());
+        assert_eq!(
+            clmm_tick_lens_for_chain(chain, PoolKindTag::UniV3),
+            Some(pinned.address),
+            "amm_registry TickLens must equal manifest pin {id}"
+        );
+        // Slipstream AeroCl ticks(int24) returns 10 fields vs UniV3's 8, so UniV3 TickLens
+        // must never be dispatched for AeroCl.
+        assert_eq!(clmm_tick_lens_for_chain(chain, PoolKindTag::AeroCl), None);
+        assert_eq!(clmm_tick_lens_for_chain(chain, PoolKindTag::UniV4), None);
+    }
     assert_eq!(
         singleton_group_for_anchor(
             Chain::Base,

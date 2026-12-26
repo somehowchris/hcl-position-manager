@@ -46,6 +46,7 @@ Crates are grouped into the layers below. A crate depends only on crates in its 
 - [hpm-runtime](/reference/crates/hpm-runtime): Top-level runtime that coordinates compile, plan, simulate, approve, execute, cross-chain sagas, and wallet analytics.
 - [hpm-api](/reference/crates/hpm-api): Axum HTTP, SSE, and WebSocket server with an OpenAPI 3.1 spec, backing the Glacier Ledger web UI.
 - [hpm-wasm](/reference/crates/hpm-wasm): Sans-IO WebAssembly HCL language intelligence engine and solved Flow DAG analyzer for the browser editor.
+- [hpm-app-core](/reference/crates/hpm-app-core): Shared sans-IO native application core with view-model slices, fail-closed signing gate, HCL intel, and durable intent journal.
 - [hpm-cli](/reference/crates/hpm-cli): The hpm command-line tool, built as a binary and a library.
 
 [hpm-fork-proofs](/reference/crates/hpm-fork-proofs) is test-only and not in Rustdoc. It holds proofs that settle EOA-signed transactions on ephemeral Anvil forks of Ethereum and Base.

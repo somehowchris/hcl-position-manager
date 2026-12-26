@@ -11,33 +11,110 @@ function readRustFixture(filename: string): JsonRecord {
   return JSON.parse(fs.readFileSync(fullPath, "utf8")) as JsonRecord;
 }
 
+function readFixtureHead(filename: string, maxBytes = 512): string {
+  const fullPath = path.join(RUST_FIXTURES_DIR, filename);
+  const fd = fs.openSync(fullPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.toString("utf8", 0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-const RAW_01_REVIEW = readRustFixture("01-review-desk-dual-valuation.json");
-const RAW_02_RAIL = readRustFixture("02-rail-map-multiwave-fc07.json");
-const RAW_03_STRATA = readRustFixture("03-strata-4layer-nested.json");
-const RAW_04_FLEET = readRustFixture("04-ledger-wall-fleet-500.json");
-const RAW_05_HISTORY = readRustFixture("05-historical-analytics-reconcile.json");
-const RAW_06_HAZARD = readRustFixture("06-hazard-slab-guard-anomaly.json");
-const RAW_07_SCORE = readRustFixture("07-score-editor-catalog.json");
-
-export async function installCatalogFixture(page: Page): Promise<void> {
-  await page.route("**/api/hpm/v1/protocols", (route) => route.fulfill({ json: RAW_07_SCORE.catalog }));
+function lazyFixture(filename: string): () => JsonRecord {
+  let cached: JsonRecord | undefined;
+  return () => {
+    if (cached === undefined) {
+      cached = readRustFixture(filename);
+    }
+    return cached;
+  };
 }
 
-// Derived directly from canonical Rust fixture epoch (single source of truth).
-export const FROZEN_UNIX_SECS = Number(RAW_01_REVIEW.frozen_unix_secs ?? 1795876200);
+// Lazily load canonical Rust fixtures on first demand so non-fleet workers never
+// read or parse the 1.38 MB fleet-500 fixture on module import.
+const getRaw01Review = lazyFixture("01-review-desk-dual-valuation.json");
+const getRaw02Rail = lazyFixture("02-rail-map-multiwave-fc07.json");
+const getRaw03Strata = lazyFixture("03-strata-4layer-nested.json");
+const getRaw05History = lazyFixture("05-historical-analytics-reconcile.json");
+const getRaw06Hazard = lazyFixture("06-hazard-slab-guard-anomaly.json");
+const getRaw07Score = lazyFixture("07-score-editor-catalog.json");
+
+let catalogJsonCache: string | undefined;
+let strataPositionsJsonCache: string | undefined;
+let fleetPositionsJsonCache: string | undefined;
+const reviewLatestJsonCache = new Map<string, string>();
+const analyzeJsonCache = new Map<string, string>();
+
+function getCatalogJson(): string {
+  if (catalogJsonCache === undefined) {
+    catalogJsonCache = JSON.stringify(getRaw07Score().catalog);
+  }
+  return catalogJsonCache;
+}
+
+function getStrataPositionsJson(): string {
+  if (strataPositionsJsonCache === undefined) {
+    strataPositionsJsonCache = JSON.stringify(getRaw03Strata());
+  }
+  return strataPositionsJsonCache;
+}
+
+function getFleetPositionsJson(): string {
+  if (fleetPositionsJsonCache === undefined) {
+    fleetPositionsJsonCache = JSON.stringify(
+      readRustFixture("04-ledger-wall-fleet-500.json"),
+    );
+  }
+  return fleetPositionsJsonCache;
+}
+
+export async function installCatalogFixture(page: Page): Promise<void> {
+  await page.route("**/api/hpm/v1/protocols", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: getCatalogJson(),
+    }),
+  );
+}
+
+// Derived directly from canonical Rust fixture epoch (single source of truth)
+// without eagerly parsing full fixture payloads on module import.
+function resolveFrozenUnixSecs(): number {
+  const head = readFixtureHead("01-review-desk-dual-valuation.json");
+  const match = head.match(/"frozen_unix_secs"\s*:\s*(\d+)/);
+  if (match?.[1]) {
+    return Number(match[1]);
+  }
+  return Number(getRaw01Review().frozen_unix_secs ?? 1795876200);
+}
+
+function resolveHistoryFixtureAddress(): string {
+  const head = readFixtureHead("05-historical-analytics-reconcile.json");
+  const match = head.match(/"analysis"\s*:\s*\{[^}]*?"address"\s*:\s*"([^"]+)"/);
+  if (match?.[1]) {
+    return match[1];
+  }
+  return String(
+    (getRaw05History().analysis as JsonRecord | undefined)?.address ??
+      "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
+  );
+}
+
+export const FROZEN_UNIX_SECS = resolveFrozenUnixSecs();
 export const FROZEN_ISO = new Date(FROZEN_UNIX_SECS * 1000).toISOString();
 
-export const HISTORY_FIXTURE_ADDRESS = String(
-  (RAW_05_HISTORY.analysis as JsonRecord | undefined)?.address ??
-    "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38",
-);
+export const HISTORY_FIXTURE_ADDRESS = resolveHistoryFixtureAddress();
 
 export async function fillHistoryFixtureDates(page: Page): Promise<void> {
-  const analysis = RAW_05_HISTORY.analysis as JsonRecord;
+  const analysis = getRaw05History().analysis as JsonRecord;
   const historyExport = analysis.export as JsonRecord;
   const fromDate = new Date(Number(historyExport.from_unix_secs) * 1000).toISOString().slice(0, 10);
   const toDate = new Date(Number(historyExport.to_unix_secs) * 1000).toISOString().slice(0, 10);
@@ -53,7 +130,7 @@ export type ReviewFixtureKind =
   | "expiring"
   | "empty";
 
-export function buildReviewLatestFixture(
+function assembleReviewLatestFixture(
   kind: ReviewFixtureKind,
   opts?: { ttlRemainingSecs?: number },
 ): JsonRecord {
@@ -70,10 +147,10 @@ export function buildReviewLatestFixture(
     };
   }
 
-  const plan = cloneJson(RAW_02_RAIL.parallel_pre_async as JsonRecord);
+  const plan = cloneJson(getRaw02Rail().parallel_pre_async as JsonRecord);
 
   if (kind === "hazard") {
-    const sim = cloneJson(RAW_06_HAZARD.simulation as JsonRecord);
+    const sim = cloneJson(getRaw06Hazard().simulation as JsonRecord);
     const report = sim.report as JsonRecord;
     const alerts = (report.risk_alerts as JsonRecord[]) ?? [];
     if (alerts[0]) {
@@ -97,7 +174,7 @@ export function buildReviewLatestFixture(
   }
 
   if (kind === "caution") {
-    const sim = cloneJson(RAW_01_REVIEW.tier_2_caution as JsonRecord);
+    const sim = cloneJson(getRaw01Review().tier_2_caution as JsonRecord);
     return {
       schema_version: "1.0.0",
       status: "ready",
@@ -110,7 +187,7 @@ export function buildReviewLatestFixture(
     };
   }
 
-  const sim = cloneJson(RAW_01_REVIEW.tier_1_clean as JsonRecord);
+  const sim = cloneJson(getRaw01Review().tier_1_clean as JsonRecord);
 
   if (kind === "incomplete") {
     const dv = sim.dual_valuation as JsonRecord;
@@ -170,35 +247,79 @@ export function buildReviewLatestFixture(
   };
 }
 
+function getReviewLatestJson(
+  kind: ReviewFixtureKind,
+  ttlRemainingSecs?: number,
+): string {
+  const key =
+    kind === "expiring"
+      ? `${kind}:${ttlRemainingSecs ?? 25}`
+      : kind;
+  let cached = reviewLatestJsonCache.get(key);
+  if (cached === undefined) {
+    cached = JSON.stringify(
+      assembleReviewLatestFixture(kind, { ttlRemainingSecs }),
+    );
+    if (reviewLatestJsonCache.size < 32) {
+      reviewLatestJsonCache.set(key, cached);
+    }
+  }
+  return cached;
+}
+
+export function buildReviewLatestFixture(
+  kind: ReviewFixtureKind,
+  opts?: { ttlRemainingSecs?: number },
+): JsonRecord {
+  return JSON.parse(
+    getReviewLatestJson(kind, opts?.ttlRemainingSecs),
+  ) as JsonRecord;
+}
+
 export function buildStrataPositionsFixture(): JsonRecord {
-  return cloneJson(RAW_03_STRATA);
+  return JSON.parse(getStrataPositionsJson()) as JsonRecord;
 }
 
 export function buildFleetPositionsFixture(): JsonRecord {
-  return cloneJson(RAW_04_FLEET);
+  return JSON.parse(getFleetPositionsJson()) as JsonRecord;
+}
+
+function getHistoricalAnalyzeJson(request?: JsonRecord): string {
+  const fromUnix = request?.from_unix_secs;
+  const toUnix = request?.to_unix_secs;
+  const rawAnalysis = getRaw05History().analysis as JsonRecord;
+  const rawExport = rawAnalysis.export as JsonRecord;
+  const widensWindow =
+    typeof fromUnix === "number" &&
+    typeof toUnix === "number" &&
+    fromUnix <= Number(rawExport.from_unix_secs) &&
+    toUnix >= Number(rawExport.to_unix_secs);
+  const key = widensWindow ? `${fromUnix}:${toUnix}` : "default";
+  let cached = analyzeJsonCache.get(key);
+  if (cached === undefined) {
+    if (!widensWindow) {
+      cached = JSON.stringify(rawAnalysis);
+    } else {
+      const response = cloneJson(rawAnalysis);
+      const historyExport = response.export as JsonRecord;
+      historyExport.from_unix_secs = fromUnix;
+      historyExport.to_unix_secs = toUnix;
+      const json = JSON.parse(String(response.reconciliation_json)) as JsonRecord;
+      json.from_unix_secs = fromUnix;
+      json.to_unix_secs = toUnix;
+      response.reconciliation_json = JSON.stringify(json, null, 2);
+      cached = JSON.stringify(response);
+    }
+    if (analyzeJsonCache.size < 16) {
+      analyzeJsonCache.set(key, cached);
+    }
+  }
+  return cached;
 }
 
 export function buildHistoricalAnalyzeFixture(request?: JsonRecord): JsonRecord {
   // Rust fixture 05 spans 2026-09-01..2026-11-28 with Base Nov-2026 anchors & single partial/unpriced checkpoint at 2026-10-19.
-  const response = cloneJson(RAW_05_HISTORY.analysis as JsonRecord);
-  const fromUnix = request?.from_unix_secs;
-  const toUnix = request?.to_unix_secs;
-  const historyExport = response.export as JsonRecord;
-  if (
-    typeof fromUnix === "number" &&
-    typeof toUnix === "number" &&
-    fromUnix <= Number(historyExport.from_unix_secs) &&
-    toUnix >= Number(historyExport.to_unix_secs)
-  ) {
-    // The API echoes a requested window encompassing the checkpoint evidence.
-    historyExport.from_unix_secs = fromUnix;
-    historyExport.to_unix_secs = toUnix;
-    const json = JSON.parse(String(response.reconciliation_json)) as JsonRecord;
-    json.from_unix_secs = fromUnix;
-    json.to_unix_secs = toUnix;
-    response.reconciliation_json = JSON.stringify(json, null, 2);
-  }
-  return response;
+  return JSON.parse(getHistoricalAnalyzeJson(request)) as JsonRecord;
 }
 
 export type ExecuteFaultKind =
@@ -231,8 +352,9 @@ export function buildUnsignedExecuteFixture(opts?: {
   expiresAtUnixSecs?: number;
   fault?: ExecuteFaultKind;
 }): JsonRecord {
-  const preview = cloneJson(RAW_01_REVIEW.unsigned_tx_preview as JsonRecord[]);
-  const tier1 = RAW_01_REVIEW.tier_1_clean as JsonRecord | undefined;
+  const raw01Review = getRaw01Review();
+  const preview = cloneJson(raw01Review.unsigned_tx_preview as JsonRecord[]);
+  const tier1 = raw01Review.tier_1_clean as JsonRecord | undefined;
   const defaultExecId = String(
     tier1?.execution_id ??
       "0x1917025a220de90f538ec12d6e58ab49b1270fdb1505926e80c3c0fe5428fddc",
@@ -354,6 +476,37 @@ export const OFFLINE_503_PROBLEM: JsonRecord = {
   signable: false,
 };
 
+const OFFLINE_503_BODY = JSON.stringify(OFFLINE_503_PROBLEM);
+
+const SSE_EVENT_BODY = `id: 42\nevent: portfolio.updated\ndata: ${JSON.stringify({
+  schema_version: "1.0.0",
+  seq: 42,
+  event: "portfolio.updated",
+  timestamp_unix_ms: FROZEN_UNIX_SECS * 1000,
+  data: {
+    chain: "Base",
+    block_number: 54218400,
+    summary: "Pinned Base #54,218,400",
+  },
+})}\n\n`;
+
+const HAZARD_BLOCKED_BODY = JSON.stringify({
+  status: 403,
+  code: "HPM-HAZARD-BLOCKED",
+  title: "Critical guard anomaly blocks execution",
+  detail: "Blocked plans cannot export unsigned transactions.",
+  signable: false,
+});
+
+const DIGEST_CONFIRMATION_REQUIRED_BODY = JSON.stringify({
+  status: 403,
+  code: "HPM-DIGEST-CONFIRMATION-REQUIRED",
+  title: "Approval digest suffix confirmation required",
+  detail:
+    "Tier-2 caution plans require the 6-character approval_digest suffix.",
+  signable: false,
+});
+
 export interface FixtureRouteOptions {
   reviewKind?: ReviewFixtureKind;
   ttlRemainingSecs?: number;
@@ -382,30 +535,19 @@ export async function installFixtureRoutes(
       await route.fulfill({
         status: 503,
         contentType: "application/problem+json",
-        body: JSON.stringify(OFFLINE_503_PROBLEM),
+        body: OFFLINE_503_BODY,
       });
       return;
     }
 
     if (pathname.endsWith("/v1/events")) {
-      const ssePayload = JSON.stringify({
-        schema_version: "1.0.0",
-        seq: 42,
-        event: "portfolio.updated",
-        timestamp_unix_ms: FROZEN_UNIX_SECS * 1000,
-        data: {
-          chain: "Base",
-          block_number: 54218400,
-          summary: "Pinned Base #54,218,400",
-        },
-      });
       await route.fulfill({
         status: 200,
         headers: {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache",
         },
-        body: `id: 42\nevent: portfolio.updated\ndata: ${ssePayload}\n\n`,
+        body: SSE_EVENT_BODY,
       });
       return;
     }
@@ -414,24 +556,19 @@ export async function installFixtureRoutes(
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify(
-          buildReviewLatestFixture(reviewKind, {
-            ttlRemainingSecs: options.ttlRemainingSecs,
-          }),
-        ),
+        body: getReviewLatestJson(reviewKind, options.ttlRemainingSecs),
       });
       return;
     }
 
     if (pathname.endsWith("/v1/positions")) {
-      const body =
-        positionsKind === "fleet"
-          ? buildFleetPositionsFixture()
-          : buildStrataPositionsFixture();
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify(body),
+        body:
+          positionsKind === "fleet"
+            ? getFleetPositionsJson()
+            : getStrataPositionsJson(),
       });
       return;
     }
@@ -440,7 +577,9 @@ export async function installFixtureRoutes(
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify(buildHistoricalAnalyzeFixture(route.request().postDataJSON() as JsonRecord)),
+        body: getHistoricalAnalyzeJson(
+          route.request().postDataJSON() as JsonRecord,
+        ),
       });
       return;
     }
@@ -458,13 +597,7 @@ export async function installFixtureRoutes(
         await route.fulfill({
           status: 403,
           contentType: "application/problem+json",
-          body: JSON.stringify({
-            status: 403,
-            code: "HPM-HAZARD-BLOCKED",
-            title: "Critical guard anomaly blocks execution",
-            detail: "Blocked plans cannot export unsigned transactions.",
-            signable: false,
-          }),
+          body: HAZARD_BLOCKED_BODY,
         });
         return;
       }
@@ -480,7 +613,7 @@ export async function installFixtureRoutes(
 
       if (reviewKind === "caution") {
         const expectedDigest = String(
-          (RAW_01_REVIEW.tier_2_caution as JsonRecord | undefined)
+          (getRaw01Review().tier_2_caution as JsonRecord | undefined)
             ?.approval_digest ?? "",
         ).toLowerCase();
         const expectedSuffix = expectedDigest.slice(-6);
@@ -493,14 +626,7 @@ export async function installFixtureRoutes(
           await route.fulfill({
             status: 403,
             contentType: "application/problem+json",
-            body: JSON.stringify({
-              status: 403,
-              code: "HPM-DIGEST-CONFIRMATION-REQUIRED",
-              title: "Approval digest suffix confirmation required",
-              detail:
-                "Tier-2 caution plans require the 6-character approval_digest suffix.",
-              signable: false,
-            }),
+            body: DIGEST_CONFIRMATION_REQUIRED_BODY,
           });
           return;
         }

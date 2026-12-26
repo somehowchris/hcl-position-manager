@@ -16,8 +16,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::Address;
 use hpm_domain::{Chain, ContractId, FileId, Severity, SourceFile};
@@ -34,6 +36,83 @@ use crate::error::ProtocolError;
 
 /// Canonical schema version expected in `protocols/manifest.toml`.
 pub const PROTOCOLS_MANIFEST_SCHEMA_VERSION: &str = "1.0.0";
+
+/// Upper bound on scoped worker threads used by [`ProtocolModuleRegistry::load_from_workspace`]
+/// and [`ProtocolModuleRegistry::verify_all_modules`].
+const MAX_PROTOCOL_VERIFY_WORKERS: usize = 8;
+
+fn cached_worker_count(item_count: usize) -> usize {
+    static PARALLELISM: OnceLock<usize> = OnceLock::new();
+    if item_count <= 2 {
+        return 1;
+    }
+    let cores = *PARALLELISM
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
+    cores.min(MAX_PROTOCOL_VERIFY_WORKERS).min(item_count)
+}
+
+/// Lock-free `AtomicUsize` work-stealing scoped mapper returning results in exact `0..items.len()`
+/// input order. Runs sequentially for `<= 2` items or single-core hosts.
+fn run_scoped_ordered<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let workers = cached_worker_count(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next_idx = AtomicUsize::new(0);
+    let next_ref = &next_idx;
+    let f_ref = &f;
+    let mut buckets: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 1..workers {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(idx) else {
+                        break;
+                    };
+                    local.push((idx, f_ref(item)));
+                }
+                local
+            }));
+        }
+        let mut main_local = Vec::new();
+        loop {
+            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            main_local.push((idx, f_ref(item)));
+        }
+        let mut all = Vec::with_capacity(workers);
+        all.push(main_local);
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => all.push(local),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        all
+    });
+    let mut flat: Vec<(usize, R)> = Vec::with_capacity(items.len());
+    for bucket in &mut buckets {
+        flat.append(bucket);
+    }
+    flat.sort_unstable_by_key(|(idx, _)| *idx);
+    flat.into_iter().map(|(_, val)| val).collect()
+}
+
+struct ModuleVerificationOutcome {
+    kind: ProtocolModuleKind,
+    protocols_declared: Vec<String>,
+    contracts_verified: usize,
+    provider_report: Option<ProviderVerificationReport>,
+}
 
 /// Classification of a declarative `.hcl` module registered in `protocols/manifest.toml`.
 #[expect(
@@ -184,16 +263,14 @@ impl ProtocolModuleRegistry {
             });
         }
 
-        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
-        let mut sources: BTreeMap<String, String> = BTreeMap::new();
-
-        for entry in parsed.modules {
+        let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_paths: BTreeSet<&str> = BTreeSet::new();
+        for entry in &parsed.modules {
             validate_rel_module_path(&entry.path)?;
             for dep in &entry.depends_on {
                 validate_rel_module_path(dep)?;
             }
-            if !seen_ids.insert(String::from(entry.id.as_str())) {
+            if !seen_ids.insert(entry.id.as_str()) {
                 return Err(ProtocolError::ProtocolManifestParse {
                     detail: format!(
                         "duplicate module id '{}' in protocols/manifest.toml",
@@ -201,7 +278,7 @@ impl ProtocolModuleRegistry {
                     ),
                 });
             }
-            if entries.contains_key(entry.path.as_str()) {
+            if !seen_paths.insert(entry.path.as_str()) {
                 return Err(ProtocolError::ProtocolManifestParse {
                     detail: format!(
                         "duplicate module path '{}' in protocols/manifest.toml",
@@ -209,20 +286,26 @@ impl ProtocolModuleRegistry {
                     ),
                 });
             }
+        }
 
+        let loaded_sources = run_scoped_ordered(&parsed.modules, |entry| {
             let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
-
             let actual_sha = sha256_hex(source_text.as_bytes());
             if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
                 return Err(ProtocolError::ProtocolModuleHashMismatch {
-                    module_id: entry.id,
-                    expected: entry.sha256,
+                    module_id: String::from(entry.id.as_str()),
+                    expected: String::from(entry.sha256.as_str()),
                     actual: actual_sha,
                 });
             }
+            validate_ast_import_edges_match_manifest(entry, source_text.as_str())?;
+            Ok(source_text)
+        });
 
-            validate_ast_import_edges_match_manifest(&entry, source_text.as_str())?;
-
+        let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
+        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+        for (entry, loaded) in parsed.modules.into_iter().zip(loaded_sources) {
+            let source_text = loaded?;
             let path_key = String::from(entry.path.as_str());
             sources.insert(String::from(entry.path.as_str()), source_text);
             entries.insert(path_key, entry);
@@ -414,6 +497,15 @@ impl ProtocolModuleRegistry {
     ) -> Result<ProtocolModuleVerificationSummary, ProtocolError> {
         validate_dependency_dag(&self.entries)?;
 
+        let work_items: Vec<(&str, &ProtocolModuleEntry)> = self
+            .entries
+            .iter()
+            .map(|(path, entry)| (path.as_str(), entry))
+            .collect();
+        let outcomes = run_scoped_ordered(&work_items, |&(path, entry)| {
+            self.verify_single_module(path, entry, registry)
+        });
+
         let mut summary = ProtocolModuleVerificationSummary {
             modules_verified: 0,
             archetypes_verified: 0,
@@ -426,49 +518,16 @@ impl ProtocolModuleRegistry {
             contracts_verified: 0,
         };
 
-        for (path, entry) in &self.entries {
-            let src = self.sources.get(path.as_str()).ok_or_else(|| {
-                ProtocolError::ProtocolModuleNotFound {
-                    path: String::from(path.as_str()),
-                }
-            })?;
-            let actual_sha = sha256_hex(src.as_bytes());
-            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
-                return Err(ProtocolError::ProtocolModuleHashMismatch {
-                    module_id: String::from(entry.id.as_str()),
-                    expected: String::from(entry.sha256.as_str()),
-                    actual: actual_sha,
-                });
-            }
-            validate_ast_import_edges_match_manifest(entry, src.as_str())?;
-
-            if entry.kind == ProtocolModuleKind::Provider {
-                self.verify_provider_entry(path.as_str(), entry, registry, &mut summary)?;
-                continue;
-            }
-
-            let compiled = self.compile_module(path.as_str(), registry)?;
-            for expected_slug in &entry.protocols {
-                if !compiled.protocols.contains_key(expected_slug.as_str()) {
-                    return Err(ProtocolError::ProtocolManifestParse {
-                        detail: format!(
-                            "module '{}' lists protocol '{expected_slug}' in manifest.toml, but compiled HCL did not declare `protocol \"{expected_slug}\"`",
-                            entry.path
-                        ),
-                    });
-                }
-            }
-
-            for slug in compiled.protocols.keys() {
-                summary
-                    .protocols_declared
-                    .insert(String::from(slug.as_str()));
+        for outcome_res in outcomes {
+            let outcome = outcome_res?;
+            for slug in outcome.protocols_declared {
+                summary.protocols_declared.insert(slug);
             }
             summary.contracts_verified = summary
                 .contracts_verified
-                .saturating_add(compiled.contracts.len());
+                .saturating_add(outcome.contracts_verified);
             summary.modules_verified = summary.modules_verified.saturating_add(1);
-            match entry.kind {
+            match outcome.kind {
                 ProtocolModuleKind::Archetype => {
                     summary.archetypes_verified = summary.archetypes_verified.saturating_add(1);
                 }
@@ -480,11 +539,70 @@ impl ProtocolModuleRegistry {
                     summary.catalog_modules_verified =
                         summary.catalog_modules_verified.saturating_add(1);
                 }
-                ProtocolModuleKind::Provider => {}
+                ProtocolModuleKind::Provider => {
+                    summary.providers_verified = summary.providers_verified.saturating_add(1);
+                    if let Some(report) = outcome.provider_report {
+                        summary.provider_resources_verified = summary
+                            .provider_resources_verified
+                            .saturating_add(report.resources);
+                        summary.provider_reports.push(report);
+                    }
+                }
             }
         }
 
         Ok(summary)
+    }
+
+    fn verify_single_module(
+        &self,
+        path: &str,
+        entry: &ProtocolModuleEntry,
+        registry: &ContractRegistry,
+    ) -> Result<ModuleVerificationOutcome, ProtocolError> {
+        let src = self
+            .sources
+            .get(path)
+            .ok_or_else(|| ProtocolError::ProtocolModuleNotFound {
+                path: String::from(path),
+            })?;
+        let actual_sha = sha256_hex(src.as_bytes());
+        if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
+            return Err(ProtocolError::ProtocolModuleHashMismatch {
+                module_id: String::from(entry.id.as_str()),
+                expected: String::from(entry.sha256.as_str()),
+                actual: actual_sha,
+            });
+        }
+        validate_ast_import_edges_match_manifest(entry, src.as_str())?;
+
+        if entry.kind == ProtocolModuleKind::Provider {
+            return self.verify_provider_entry(path, entry, registry);
+        }
+
+        let compiled = self.compile_module(path, registry)?;
+        for expected_slug in &entry.protocols {
+            if !compiled.protocols.contains_key(expected_slug.as_str()) {
+                return Err(ProtocolError::ProtocolManifestParse {
+                    detail: format!(
+                        "module '{}' lists protocol '{expected_slug}' in manifest.toml, but compiled HCL did not declare `protocol \"{expected_slug}\"`",
+                        entry.path
+                    ),
+                });
+            }
+        }
+
+        let protocols_declared: Vec<String> = compiled
+            .protocols
+            .keys()
+            .map(|slug| String::from(slug.as_str()))
+            .collect();
+        Ok(ModuleVerificationOutcome {
+            kind: entry.kind,
+            protocols_declared,
+            contracts_verified: compiled.contracts.len(),
+            provider_report: None,
+        })
     }
 
     fn verify_provider_entry(
@@ -492,8 +610,7 @@ impl ProtocolModuleRegistry {
         path: &str,
         entry: &ProtocolModuleEntry,
         registry: &ContractRegistry,
-        summary: &mut ProtocolModuleVerificationSummary,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<ModuleVerificationOutcome, ProtocolError> {
         if !entry.depends_on.is_empty() {
             return Err(ProtocolError::ProtocolManifestParse {
                 detail: format!(
@@ -514,32 +631,27 @@ impl ProtocolModuleRegistry {
                 });
             }
         }
+        let mut protocols_declared = Vec::new();
         if let Some(proto) = &compiled.protocol {
-            summary
-                .protocols_declared
-                .insert(String::from(proto.slug.as_str()));
+            protocols_declared.push(String::from(proto.slug.as_str()));
         }
         let resource_count = compiled.resources.len();
         let executable = compiled
             .resources
             .values()
             .any(|res| res.actions.values().any(|act| !act.calls.is_empty()));
-        summary.contracts_verified = summary
-            .contracts_verified
-            .saturating_add(compiled.namespaces.contract_count());
-        summary.modules_verified = summary.modules_verified.saturating_add(1);
-        summary.providers_verified = summary.providers_verified.saturating_add(1);
-        summary.provider_resources_verified = summary
-            .provider_resources_verified
-            .saturating_add(resource_count);
-        summary.provider_reports.push(ProviderVerificationReport {
-            id: String::from(entry.id.as_str()),
-            path: String::from(entry.path.as_str()),
-            version: String::from(entry.version.as_str()),
-            resources: resource_count,
-            executable,
-        });
-        Ok(())
+        Ok(ModuleVerificationOutcome {
+            kind: ProtocolModuleKind::Provider,
+            protocols_declared,
+            contracts_verified: compiled.namespaces.contract_count(),
+            provider_report: Some(ProviderVerificationReport {
+                id: String::from(entry.id.as_str()),
+                path: String::from(entry.path.as_str()),
+                version: String::from(entry.version.as_str()),
+                resources: resource_count,
+                executable,
+            }),
+        })
     }
 }
 
@@ -882,6 +994,62 @@ mod tests {
         assert!(
             shared_c.contains_key(custom_path),
             "new options must include newly registered custom module"
+        );
+    }
+
+    #[test]
+    fn run_scoped_ordered_preserves_exact_order_across_sizes() {
+        for n in [0_usize, 1, 2, 3, 17, 64] {
+            let inputs: Vec<usize> = (0..n).collect();
+            let outputs =
+                super::run_scoped_ordered(&inputs, |&x| x.saturating_mul(3).saturating_add(1));
+            let expected: Vec<usize> = inputs
+                .iter()
+                .map(|&x| x.saturating_mul(3).saturating_add(1))
+                .collect();
+            assert_eq!(outputs, expected, "order mismatch for n={n}");
+        }
+    }
+
+    #[test]
+    fn parallel_load_and_verify_all_modules_are_deterministic_and_sorted() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let contract_registry =
+            hpm_registry::ContractRegistry::load_from_dir(&workspace_root.join("contracts"))
+                .expect("load contracts");
+
+        let reg1 = ProtocolModuleRegistry::load_from_workspace(workspace_root).expect("load 1");
+        let reg2 = ProtocolModuleRegistry::load_from_workspace(workspace_root).expect("load 2");
+        assert_eq!(reg1.entries(), reg2.entries());
+        for path in reg1.entries().keys() {
+            assert_eq!(reg1.module_source(path), reg2.module_source(path));
+        }
+
+        let sum1 = reg1
+            .verify_all_modules(&contract_registry)
+            .expect("verify 1");
+        let sum2 = reg2
+            .verify_all_modules(&contract_registry)
+            .expect("verify 2");
+        let sum3 = reg1
+            .verify_all_modules(&contract_registry)
+            .expect("verify 3");
+        assert_eq!(
+            sum1, sum2,
+            "repeated parallel loads must verify identically"
+        );
+        assert_eq!(
+            sum1, sum3,
+            "repeated parallel verifies must match byte-for-byte"
+        );
+        assert!(
+            sum1.provider_reports
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.path < b.path)),
+            "provider_reports must remain in canonical lexicographical path order"
         );
     }
 }

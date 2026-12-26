@@ -3338,8 +3338,45 @@ fn recover(store: &StateStore, mut world: World) {
     panic!("recovery did not converge");
 }
 
+fn verify_crash_prefix_recovery(
+    order: &[Write],
+    prefix: usize,
+    world: World,
+    reference: &hpm_execution_ir::model::StateSnapshot,
+) {
+    let fixture = Fixture::new();
+    {
+        let store = crash_store(&fixture);
+        for &write in order.iter().take(prefix) {
+            apply_write(&store, write).expect("prefix");
+        }
+        if let Some(&last) = prefix.checked_sub(1).and_then(|last| order.get(last)) {
+            apply_write(&store, last).expect("the last write repeats safely");
+        }
+    } // crash: the process ends, nothing else is written
+    let store = fixture.open();
+    store
+        .verify_invariants()
+        .expect("every prefix is consistent");
+    recover(&store, world);
+    store
+        .verify_invariants()
+        .expect("the recovered store is consistent");
+    assert_eq!(
+        &snapshot(&store),
+        reference,
+        "prefix {prefix} of {order:?} in {world:?}"
+    );
+}
+
 #[test]
 fn state_store_every_prefix_of_the_write_order_recovers() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::num::NonZeroUsize;
+    use std::thread;
+
+    const MAX_CRASH_PREFIX_WORKERS: usize = 12;
+
     let reference = {
         let fixture = Fixture::new();
         let store = crash_store(&fixture);
@@ -3386,35 +3423,45 @@ fn state_store_every_prefix_of_the_write_order_recovers() {
         (export_each_step(), external),
         (export_found_by_nonce(), external),
     ];
-    for (order, worlds) in cases {
+    let mut work_items: Vec<(usize, usize, World)> = Vec::new();
+    for (case_idx, (order, worlds)) in cases.iter().enumerate() {
         for prefix in 0..=order.len() {
-            for world in worlds {
-                let fixture = Fixture::new();
-                {
-                    let store = crash_store(&fixture);
-                    for &write in order.iter().take(prefix) {
-                        apply_write(&store, write).expect("prefix");
-                    }
-                    if let Some(&last) = prefix.checked_sub(1).and_then(|last| order.get(last)) {
-                        apply_write(&store, last).expect("the last write repeats safely");
-                    }
-                } // crash: the process ends, nothing else is written
-                let store = fixture.open();
-                store
-                    .verify_invariants()
-                    .expect("every prefix is consistent");
-                recover(&store, world);
-                store
-                    .verify_invariants()
-                    .expect("the recovered store is consistent");
-                assert_eq!(
-                    snapshot(&store),
-                    reference,
-                    "prefix {prefix} of {order:?} in {world:?}"
-                );
+            for &world in worlds {
+                work_items.push((case_idx, prefix, world));
             }
         }
     }
+
+    let worker_count = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_CRASH_PREFIX_WORKERS)
+        .min(work_items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let cases_ref = &cases;
+    let items_ref = &work_items;
+    let reference_ref = &reference;
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next = &next_idx;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(case_idx, prefix, world)) = items_ref.get(idx) else {
+                        break;
+                    };
+                    let (order, _) = cases_ref.get(case_idx).expect("valid case_idx");
+                    verify_crash_prefix_recovery(order, prefix, world, reference_ref);
+                }
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("crash-prefix recovery worker panicked");
+        }
+    });
 }
 
 fn strip_secondary_indexes(path: &std::path::Path) {

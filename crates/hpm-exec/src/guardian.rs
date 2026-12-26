@@ -45,6 +45,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -104,16 +105,20 @@ use tokio::task::JoinSet;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::broadcaster::BroadcastClock;
+use crate::broadcaster::{
+    BATCH_CAPABILITY_SUPPORTED, BATCH_CAPABILITY_UNKNOWN, BATCH_CAPABILITY_UNSUPPORTED,
+    BatchProbeOutcome, BatchSupport, BroadcastClock, CHAIN_SLOT_COUNT, chain_slot,
+    probe_json_rpc_batch_support,
+};
 use crate::error::ExecError;
 use crate::gate::{PendingPbsRetryPolicy, verify_executable_gate_with_pbs_policy};
 use crate::journal::{
-    ExecutableReservation, ExecutionJournal, PbsBundleConditioning, SubmissionRail, TxJournalState,
-    executable_row, min_replacement_fee_bump,
+    ExecutableReservation, ExecutionJournal, PbsBundleConditioning, ReplacedEntryUpdate,
+    SubmissionRail, TxJournalState, executable_row, min_replacement_fee_bump,
 };
 use crate::signer::{
     CANCEL_GAS_LIMIT, ExecutionSigner, SignedEnvelope, TxFees, eoa_tx, sign_eoa_executable,
-    sign_eoa_tx_to_raw_rlp,
+    sign_eoa_txs_to_raw_rlp,
 };
 
 /// Maximum Weiroll/Makina state slot count permitted by `Caliber.sol` / `WeirollComponent.sol`.
@@ -125,6 +130,10 @@ const GUARDIAN_MAX_CALL_FRAMES: usize = 4_096;
 /// Maximum concurrent in-flight HTTP requests when fanning out L1 PBS bundle submissions or
 /// cancellations across builders (`#29`).
 const MAX_CONCURRENT_BUILDER_REQUESTS: usize = 16;
+
+/// Maximum number of L2 replacement transactions packed into a single ordered JSON-RPC 2.0
+/// `eth_sendRawTransaction` batch (`C2-14`).
+const MAX_L2_CANCEL_BATCH_SIZE: usize = 64;
 
 /// Legacy key under [`GUARDIAN_SEQ_TABLE`] storing a pre-v2 global `last_accepted_seq` floor.
 const LAST_ACCEPTED_SEQ_KEY: &str = "last_accepted_seq";
@@ -1226,6 +1235,41 @@ fn remove_active_l2_exit(
     Ok(())
 }
 
+/// Atomically commits all succeeded `(mark_replaced + remove_active_l2_exit)` updates inside a
+/// SINGLE `Durability::Immediate` `redb` write transaction (`2N -> 1` fsyncs, `C2-14`).
+fn commit_replaced_l2_exits_atomic(
+    journal: &ExecutionJournal,
+    updates: &[ReplacedEntryUpdate],
+    exits_to_remove: &[(Chain, B256, ExecutableId)],
+) -> Result<(), GuardianError> {
+    if updates.is_empty() && exits_to_remove.is_empty() {
+        return Ok(());
+    }
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    let _ = ExecutionJournal::mark_replaced_batch_in_write_txn(&write_txn, updates)?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+        })?;
+        for &(chain, pinned_block_hash, executable_id) in exits_to_remove {
+            let key = encode_l2_exit_key(chain, pinned_block_hash, executable_id);
+            let _ = table.remove(&key).map_err(|e| {
+                GuardianError::Storage(format!("remove active l2 exit failed: {e}"))
+            })?;
+        }
+    }
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!("commit atomic L2 replacement cancel failed: {e}"))
+    })?;
+    Ok(())
+}
+
 // ============================================================================
 // Overlay-Pin-Bound Replay State Abstraction (Zero-`dyn`, `FC-08`, `C2-02`)
 // ============================================================================
@@ -1457,24 +1501,118 @@ impl GuardianReplayState for ErpcForkDb {
     }
 }
 
-/// Live EIP-1898 block-hash-pinned eRPC replay state provider that constructs and verifies a fresh
-/// [`ErpcForkDb`] per requested canonical [`OverlayPin`] (`C2-01`, `C2-02`).
+/// Maximum warm `(chain, block_hash)` [`ErpcForkDb`] handles retained by
+/// [`ErpcReplayStateProvider`] before LRU eviction.
+const ERPC_FORK_DB_CACHE_CAPACITY: usize = 4;
+
+#[derive(Debug)]
+struct CachedForkDbEntry {
+    key: (Chain, B256),
+    db: ErpcForkDb,
+}
+
+/// Live EIP-1898 block-hash-pinned eRPC replay state provider (`C2-01`, `C2-02`).
+///
+/// Retains a bounded 4-entry LRU cache of warm [`ErpcForkDb`] handles keyed by
+/// `(chain, canonical_block_hash)` so bursts of triggers pinned to the same canonical block reuse
+/// warm storage/account caches without spawning redundant OS threads, while still running live
+/// [`ErpcForkDb::verify_header_canonical`] on every pin resolution.
 #[derive(Debug)]
 pub struct ErpcReplayStateProvider {
     client: Arc<ErpcClient>,
+    cache: tokio::sync::Mutex<Vec<CachedForkDbEntry>>,
 }
 
 impl ErpcReplayStateProvider {
-    /// Creates an EIP-1898 replay provider backed by `client`.
+    /// Creates an EIP-1898 replay provider backed by `client` with an empty bounded LRU cache.
     #[must_use]
     pub const fn new(client: Arc<ErpcClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            cache: tokio::sync::Mutex::const_new(Vec::new()),
+        }
     }
 
     /// Borrows the underlying [`ErpcClient`].
     #[must_use]
     pub fn client(&self) -> &ErpcClient {
         &self.client
+    }
+
+    /// Returns the number of warm block-pinned [`ErpcForkDb`] handles currently cached.
+    #[must_use]
+    pub fn cached_block_count(&self) -> usize {
+        self.lock_cache().len()
+    }
+
+    fn lock_cache(&self) -> tokio::sync::MutexGuard<'_, Vec<CachedForkDbEntry>> {
+        let mut spins: u32 = 0;
+        loop {
+            if let Ok(guard) = self.cache.try_lock() {
+                return guard;
+            }
+            if spins < 16 {
+                std::hint::spin_loop();
+                spins = spins.saturating_add(1);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn lookup_warm_db(&self, key: (Chain, B256), expected: &SnapshotHeader) -> Option<ErpcForkDb> {
+        let mut cache = self.lock_cache();
+        let pos = cache
+            .iter()
+            .position(|entry| entry.key == key && entry.db.header() == expected)?;
+        let entry = cache.remove(pos);
+        let shared = entry.db.share();
+        cache.push(entry);
+        Some(shared)
+    }
+
+    fn evict_key(&self, key: (Chain, B256), expected: &SnapshotHeader) {
+        let evicted = {
+            let mut cache = self.lock_cache();
+            cache
+                .iter()
+                .position(|entry| entry.key == key && entry.db.header() == expected)
+                .map(|pos| cache.remove(pos))
+        };
+        drop(evicted);
+    }
+
+    fn insert_warm_db(
+        &self,
+        key: (Chain, B256),
+        expected: &SnapshotHeader,
+        fresh: ErpcForkDb,
+    ) -> ErpcForkDb {
+        let mut to_drop: Option<CachedForkDbEntry> = None;
+        let selected = {
+            let mut cache = self.lock_cache();
+            if let Some(pos) = cache
+                .iter()
+                .position(|entry| entry.key == key && entry.db.header() == expected)
+            {
+                let entry = cache.remove(pos);
+                let shared = entry.db.share();
+                cache.push(entry);
+                to_drop = Some(CachedForkDbEntry { key, db: fresh });
+                shared
+            } else {
+                if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+                    to_drop = Some(cache.remove(pos));
+                } else if cache.len() >= ERPC_FORK_DB_CACHE_CAPACITY {
+                    to_drop = Some(cache.remove(0));
+                }
+                let shared = fresh.share();
+                cache.push(CachedForkDbEntry { key, db: fresh });
+                shared
+            }
+        };
+        drop(to_drop);
+        selected
     }
 }
 
@@ -1488,10 +1626,22 @@ impl GuardianReplayState for ErpcReplayStateProvider {
                 pin.preconf_index
             ))));
         }
-        let header = overlay_pin_to_snapshot_header(pin);
-        let fork_db = ErpcForkDb::new(Arc::clone(&self.client), header, BTreeMap::new())?;
+        let key = (pin.chain, pin.canonical_block_hash);
+        let expected_header = overlay_pin_to_snapshot_header(pin);
+
+        if let Some(warm_db) = self.lookup_warm_db(key, &expected_header) {
+            if let Err(err) = warm_db.verify_header_canonical() {
+                if matches!(err, SimError::ReorgDetected { .. }) {
+                    self.evict_key(key, &expected_header);
+                }
+                return Err(err.into());
+            }
+            return Ok(warm_db);
+        }
+
+        let fork_db = ErpcForkDb::new(Arc::clone(&self.client), expected_header, BTreeMap::new())?;
         fork_db.verify_header_canonical()?;
-        Ok(fork_db)
+        Ok(self.insert_warm_db(key, &expected_header, fork_db))
     }
 }
 
@@ -3998,325 +4148,809 @@ fn read_live_runtime_codehash<S: SimStateRead>(
 // Sealed Code-Pin & EIP-7702 Delegate Revalidation (`C2-07`)
 // ============================================================================
 
-fn verify_sealed_code_pins<S: SimStateRead>(
-    live_state: &S,
+/// Maximum verified `(ExecutableId, code_pins_digest)` entries retained per immutable canonical
+/// pin (`C2-07`).
+const MAX_CACHED_VERIFIED_PLANS_PER_PIN: usize = 256;
+
+/// Maximum verified per-address codehash, bytecode digest, and static view target entries
+/// retained per immutable canonical pin (`C2-07`).
+const MAX_CACHED_VERIFIED_ENTRIES_PER_PIN: usize = 1_024;
+
+/// Cache key for static view target resolution: `(target, fn_selector, arg_selector_or_zero)`.
+type ViewTargetKey = (Address, [u8; 4], [u8; 4]);
+
+/// Strictly immutable canonical block pin key eligible for single-pin code verification caching.
+///
+/// Preconfirmation pins (`preconf_index.is_some()`) and pins with a zero `canonical_block_hash`
+/// or zero `canonical_state_root` are NEVER cacheable (`C2-07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CanonicalPinKey {
     chain: Chain,
-    exe: &SealedExecutable,
-) -> Result<(), GuardianError> {
-    for pin in &exe.code_pins {
-        verify_single_sealed_code_pin(live_state, chain, pin)?;
-    }
-    Ok(())
+    canonical_block_number: u64,
+    canonical_block_hash: B256,
+    canonical_state_root: B256,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive verification of all 8 SealedProxyExpectation variants against live replay state"
-)]
-fn verify_single_sealed_code_pin<S: SimStateRead>(
-    live_state: &S,
-    chain: Chain,
-    pin: &SealedCodePin,
-) -> Result<(), GuardianError> {
-    if pin.address.is_zero() || is_empty_or_zero_codehash(pin.expected_runtime_codehash) {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: "sealed code pin has zero address or empty expected_runtime_codehash"
-                .to_owned(),
-        }));
-    }
-    let Some(account) = live_state.basic_account(pin.address)? else {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: "sealed code pin target has no deployed account in bound replay state"
-                .to_owned(),
-        }));
-    };
-    let live_code_hash = account.normalized_code_hash();
-    if is_empty_or_zero_codehash(live_code_hash) {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: "sealed code pin target has empty runtime code in bound replay state"
-                .to_owned(),
-        }));
-    }
-    let live_bytecode = live_state.code_by_hash(live_code_hash)?;
-    let raw_bytes = live_bytecode.original_byte_slice();
-    let computed_hash = keccak256(raw_bytes);
-    if computed_hash != live_code_hash || computed_hash != pin.expected_runtime_codehash {
-        if matches!(
-            pin.proxy,
-            SealedProxyExpectation::Eip7702DelegatedEoa { .. }
-        ) {
-            return Err(GuardianError::Eip7702Unpinned(format!(
-                "EIP-7702 account {} live designator codehash {computed_hash} != sealed {} (E7107)",
-                pin.address, pin.expected_runtime_codehash
-            )));
+impl CanonicalPinKey {
+    fn from_overlay_pin(pin: &OverlayPin) -> Option<Self> {
+        if pin.preconf_index.is_some()
+            || pin.canonical_block_hash.is_zero()
+            || pin.canonical_state_root.is_zero()
+        {
+            return None;
         }
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: format!(
-                "sealed runtime codehash drifted: live={computed_hash}, expected={}",
-                pin.expected_runtime_codehash
-            ),
-        }));
+        Some(Self {
+            chain: pin.chain,
+            canonical_block_number: pin.canonical_block_number,
+            canonical_block_hash: pin.canonical_block_hash,
+            canonical_state_root: pin.canonical_state_root,
+        })
+    }
+}
+
+/// Bounded single-pin code-pin verification cache owned by [`GuardianDaemon`] (`C2-07`).
+///
+/// Security invariants:
+/// 1. Active ONLY for immutable canonical pins (`preconf_index.is_none() &&
+///    !canonical_block_hash.is_zero() && !canonical_state_root.is_zero()`).
+/// 2. Cleared immediately whenever the active pin changes or a non-canonical pin arrives.
+/// 3. Never caches failed verifications (entries are committed strictly after `Ok(())`).
+/// 4. Verified plan keys bind `(exe.id, hash_sealed_code_pins(&exe.code_pins))`, preventing a
+///    mutated executable reusing an `ExecutableId` from hitting an untampered cache entry.
+/// 5. Bounded to `<= 256` plans and `<= 1,024` per-pin address/digest/view entries.
+#[derive(Debug, Default)]
+struct PinCodeVerificationCache {
+    active_pin: Option<CanonicalPinKey>,
+    verified_plans: BTreeSet<(ExecutableId, B256)>,
+    verified_addr_codehash: BTreeMap<Address, B256>,
+    verified_codehashes: BTreeSet<B256>,
+    verified_view_targets: BTreeMap<ViewTargetKey, Address>,
+}
+
+impl PinCodeVerificationCache {
+    fn clear(&mut self) {
+        self.active_pin = None;
+        self.verified_plans.clear();
+        self.verified_addr_codehash.clear();
+        self.verified_codehashes.clear();
+        self.verified_view_targets.clear();
     }
 
-    match &pin.proxy {
-        SealedProxyExpectation::None => Ok(()),
-        SealedProxyExpectation::Eip1967 {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let word = live_state.storage_at(
-                pin.address,
-                U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
-            )?;
-            let impl_addr = address_from_storage_word(word, "EIP-1967 implementation")?;
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
+    fn prepare_for_pin(&mut self, pin: &OverlayPin) -> Option<CanonicalPinKey> {
+        let Some(key) = CanonicalPinKey::from_overlay_pin(pin) else {
+            self.clear();
+            return None;
+        };
+        if self.active_pin != Some(key) {
+            self.clear();
+            self.active_pin = Some(key);
         }
-        SealedProxyExpectation::Eip1967Beacon {
-            expected_beacon_address,
-            expected_beacon_codehash,
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let Some(exp_beacon) = *expected_beacon_address else {
+        Some(key)
+    }
+
+    fn commit_verified(
+        &mut self,
+        pin_key: CanonicalPinKey,
+        plan_key: (ExecutableId, B256),
+        facts: VerifiedPinFacts,
+    ) {
+        if self.active_pin != Some(pin_key) {
+            return;
+        }
+        if self.verified_plans.len() < MAX_CACHED_VERIFIED_PLANS_PER_PIN {
+            self.verified_plans.insert(plan_key);
+        }
+        for (addr, hash) in facts.addr_codehash {
+            if self.verified_addr_codehash.len() >= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN {
+                break;
+            }
+            self.verified_addr_codehash.insert(addr, hash);
+        }
+        for hash in facts.codehashes {
+            if self.verified_codehashes.len() >= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN {
+                break;
+            }
+            self.verified_codehashes.insert(hash);
+        }
+        for (view_key, addr) in facts.view_targets {
+            if self.verified_view_targets.len() >= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN {
+                break;
+            }
+            self.verified_view_targets.insert(view_key, addr);
+        }
+    }
+}
+
+struct VerifiedPinFacts {
+    addr_codehash: BTreeMap<Address, B256>,
+    codehashes: BTreeSet<B256>,
+    view_targets: BTreeMap<ViewTargetKey, Address>,
+}
+
+fn feed_opt_address(hasher: &mut Keccak256, addr: Option<Address>) {
+    match addr {
+        Some(a) => {
+            hasher.update([1u8]);
+            hasher.update(a.as_slice());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn feed_opt_b256(hasher: &mut Keccak256, value: Option<B256>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.as_slice());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// Zero-allocation domain-tagged `keccak256` commitment over every field of `pins`.
+fn hash_sealed_code_pins(pins: &[SealedCodePin]) -> B256 {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"hpm.guardian.sealed_code_pins.v1");
+    hasher.update(u64::try_from(pins.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for pin in pins {
+        hasher.update(pin.address.as_slice());
+        hasher.update(pin.expected_runtime_codehash.as_slice());
+        hasher.update(
+            u64::try_from(pin.invoked_selectors.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        for sel in &pin.invoked_selectors {
+            hasher.update(sel);
+        }
+        match &pin.proxy {
+            SealedProxyExpectation::None => hasher.update([0u8]),
+            SealedProxyExpectation::Eip1967 {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([1u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip1967Beacon {
+                expected_beacon_address,
+                expected_beacon_codehash,
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([2u8]);
+                feed_opt_address(&mut hasher, *expected_beacon_address);
+                feed_opt_b256(&mut hasher, *expected_beacon_codehash);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip1167Clone {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([3u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+                hasher.update([4u8]);
+                hasher.update(
+                    u64::try_from(selector_facets.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for facet in selector_facets {
+                    hasher.update(facet.selector);
+                    hasher.update(facet.expected_facet_address.as_slice());
+                    hasher.update(facet.expected_facet_codehash.as_slice());
+                }
+            }
+            SealedProxyExpectation::CompoundMTokenDelegator {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([5u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::CompoundUnitroller {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([6u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip7702DelegatedEoa {
+                expected_delegate_address,
+                expected_delegate_codehash,
+            } => {
+                hasher.update([7u8]);
+                hasher.update(expected_delegate_address.as_slice());
+                hasher.update(expected_delegate_codehash.as_slice());
+            }
+        }
+    }
+    hasher.finalize()
+}
+
+/// Reusable per-trigger verifier for sealed `code_pins` that lazily creates at most ONE
+/// [`Evm2ReplaySession`] across all Diamond/Beacon/Compound/Unitroller static view calls and
+/// deduplicates `(Address -> B256)`, `B256` bytecode `keccak256` checks, and static view targets.
+struct SealedPinVerifier<'a, S: SimStateRead> {
+    live_state: &'a S,
+    chain: Chain,
+    shared_cache: Option<&'a PinCodeVerificationCache>,
+    view_session: Option<Evm2ReplaySession<'a, S>>,
+    local_addr_codehash: BTreeMap<Address, B256>,
+    local_codehashes: BTreeSet<B256>,
+    local_view_targets: BTreeMap<ViewTargetKey, Address>,
+}
+
+impl<'a, S: SimStateRead> SealedPinVerifier<'a, S> {
+    const fn new(
+        live_state: &'a S,
+        chain: Chain,
+        shared_cache: Option<&'a PinCodeVerificationCache>,
+    ) -> Self {
+        Self {
+            live_state,
+            chain,
+            shared_cache,
+            view_session: None,
+            local_addr_codehash: BTreeMap::new(),
+            local_codehashes: BTreeSet::new(),
+            local_view_targets: BTreeMap::new(),
+        }
+    }
+
+    fn verify_executable(&mut self, exe: &SealedExecutable) -> Result<(), GuardianError> {
+        for pin in &exe.code_pins {
+            self.verify_single_pin(pin)?;
+        }
+        Ok(())
+    }
+
+    fn is_codehash_verified(&self, code_hash: B256) -> bool {
+        self.local_codehashes.contains(&code_hash)
+            || self
+                .shared_cache
+                .is_some_and(|cache| cache.verified_codehashes.contains(&code_hash))
+    }
+
+    fn cached_addr_codehash(&self, address: Address) -> Option<B256> {
+        self.local_addr_codehash.get(&address).copied().or_else(|| {
+            self.shared_cache
+                .and_then(|cache| cache.verified_addr_codehash.get(&address).copied())
+        })
+    }
+
+    fn cached_view_target(&self, key: ViewTargetKey) -> Option<Address> {
+        self.local_view_targets.get(&key).copied().or_else(|| {
+            self.shared_cache
+                .and_then(|cache| cache.verified_view_targets.get(&key).copied())
+        })
+    }
+
+    fn read_pin_target_codehash(&mut self, address: Address) -> Result<B256, GuardianError> {
+        if let Some(hash) = self.cached_addr_codehash(address) {
+            return Ok(hash);
+        }
+        let Some(account) = self.live_state.basic_account(address)? else {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address,
+                detail: "sealed code pin target has no deployed account in bound replay state"
+                    .to_owned(),
+            }));
+        };
+        let live_code_hash = account.normalized_code_hash();
+        if is_empty_or_zero_codehash(live_code_hash) {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address,
+                detail: "sealed code pin target has empty runtime code in bound replay state"
+                    .to_owned(),
+            }));
+        }
+        if !self.is_codehash_verified(live_code_hash) {
+            let live_bytecode = self.live_state.code_by_hash(live_code_hash)?;
+            let raw_bytes = live_bytecode.original_byte_slice();
+            let computed_hash = keccak256(raw_bytes);
+            if computed_hash != live_code_hash {
                 return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: "EIP-1967 beacon pin is missing expected_beacon_address".to_owned(),
-                }));
-            };
-            let word =
-                live_state.storage_at(pin.address, U256::from_be_bytes(EIP1967_BEACON_SLOT.0))?;
-            let live_beacon = address_from_storage_word(word, "EIP-1967 beacon")?;
-            if live_beacon != exp_beacon {
-                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
+                    code: DiagCode::E3031,
+                    address,
                     detail: format!(
-                        "EIP-1967 beacon drifted: live={live_beacon}, expected={exp_beacon}"
+                        "sealed runtime codehash drifted: live={computed_hash}, expected={live_code_hash}"
                     ),
                 }));
             }
-            if let Some(exp_beacon_hash) = *expected_beacon_codehash {
-                let live_beacon_hash = read_live_runtime_codehash(live_state, live_beacon)
+            self.local_codehashes.insert(live_code_hash);
+        }
+        self.local_addr_codehash.insert(address, live_code_hash);
+        Ok(live_code_hash)
+    }
+
+    fn read_live_runtime_codehash(&mut self, address: Address) -> Result<B256, GuardianError> {
+        if let Some(hash) = self.cached_addr_codehash(address) {
+            return Ok(hash);
+        }
+        let account = self
+            .live_state
+            .basic_account(address)
+            .map_err(|err| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "failed reading live account {address}: {err} (E7106)"
+                ))
+            })?
+            .ok_or_else(|| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "contract {address} has no deployed account in live pinned state (E7106)"
+                ))
+            })?;
+        let code_hash = account.normalized_code_hash();
+        if is_empty_or_zero_codehash(code_hash) {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "contract {address} has empty runtime code in live pinned state (E7106)"
+            )));
+        }
+        if !self.is_codehash_verified(code_hash) {
+            let bytecode = self.live_state.code_by_hash(code_hash).map_err(|err| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "failed reading live bytecode for {address} (codehash {code_hash}): {err} (E7106)"
+                ))
+            })?;
+            let raw_bytes = bytecode.original_byte_slice();
+            if raw_bytes.is_empty() {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "contract {address} resolved empty runtime bytecode (E7106)"
+                )));
+            }
+            let computed = keccak256(raw_bytes);
+            if computed != code_hash {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "contract {address} live bytecode keccak {computed} != account code_hash {code_hash} (E7106)"
+                )));
+            }
+            self.local_codehashes.insert(code_hash);
+        }
+        self.local_addr_codehash.insert(address, code_hash);
+        Ok(code_hash)
+    }
+
+    fn static_call_returns_address(
+        &mut self,
+        target: Address,
+        fn_selector: [u8; 4],
+        arg_selector: [u8; 4],
+        calldata: &[u8],
+        context: &str,
+    ) -> Result<Address, GuardianError> {
+        let cache_key = (target, fn_selector, arg_selector);
+        if let Some(addr) = self.cached_view_target(cache_key) {
+            return Ok(addr);
+        }
+        if self.view_session.is_none() {
+            let view_sim = build_view_chain_simulator_for_chain(self.chain)?;
+            self.view_session = Some(Evm2ReplaySession::new(view_sim, self.live_state));
+        }
+        let Some(session) = self.view_session.as_mut() else {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "static view session unavailable for {context} on {target} (E7106)"
+            )));
+        };
+        let output = session.static_view_bytes(target, calldata).map_err(|err| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "static view call failed for {context} on {target}: {err} (E7106)"
+            ))
+        })?;
+        if output.len() != 32 {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "static view call for {context} on {target} returned {} bytes (expected 32; E7106)",
+                output.len()
+            )));
+        }
+        let word = U256::from_be_slice(output.as_ref());
+        let addr = address_from_storage_word(word, context)?;
+        self.local_view_targets.insert(cache_key, addr);
+        Ok(addr)
+    }
+
+    fn verify_impl_target(
+        &mut self,
+        proxy_address: Address,
+        expected_impl_address: Option<Address>,
+        live_impl_address: Address,
+        expected_impl_codehash: B256,
+    ) -> Result<(), GuardianError> {
+        if live_impl_address.is_zero() || is_empty_or_zero_codehash(expected_impl_codehash) {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: proxy_address,
+                detail: "proxy resolved zero live implementation or empty expected impl codehash"
+                    .to_owned(),
+            }));
+        }
+        if let Some(exp_addr) = expected_impl_address
+            && live_impl_address != exp_addr
+        {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: proxy_address,
+                detail: format!(
+                    "proxy implementation address drifted: live={live_impl_address}, expected={exp_addr}"
+                ),
+            }));
+        }
+        let live_impl_hash = self
+            .read_live_runtime_codehash(live_impl_address)
+            .map_err(|err| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: live_impl_address,
+                detail: err.to_string(),
+            })?;
+        if live_impl_hash != expected_impl_codehash {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: live_impl_address,
+                detail: format!(
+                    "proxy implementation codehash drifted: live={live_impl_hash}, expected={expected_impl_codehash}"
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive verification of all 8 SealedProxyExpectation variants against live replay state"
+    )]
+    fn verify_single_pin(&mut self, pin: &SealedCodePin) -> Result<(), GuardianError> {
+        if pin.address.is_zero() || is_empty_or_zero_codehash(pin.expected_runtime_codehash) {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: pin.address,
+                detail: "sealed code pin has zero address or empty expected_runtime_codehash"
+                    .to_owned(),
+            }));
+        }
+
+        // Only EIP-1167 minimal clones and EIP-7702 delegated EOAs inspect the raw bytecode of
+        // `pin.address` directly; all other 6 variants only need its verified runtime codehash.
+        if matches!(
+            pin.proxy,
+            SealedProxyExpectation::Eip1167Clone { .. }
+                | SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+        ) {
+            let Some(account) = self.live_state.basic_account(pin.address)? else {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: pin.address,
+                    detail: "sealed code pin target has no deployed account in bound replay state"
+                        .to_owned(),
+                }));
+            };
+            let live_code_hash = account.normalized_code_hash();
+            if is_empty_or_zero_codehash(live_code_hash) {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: pin.address,
+                    detail: "sealed code pin target has empty runtime code in bound replay state"
+                        .to_owned(),
+                }));
+            }
+            let live_bytecode = self.live_state.code_by_hash(live_code_hash)?;
+            let raw_bytes = live_bytecode.original_byte_slice();
+            let computed_hash = keccak256(raw_bytes);
+            if computed_hash != live_code_hash || computed_hash != pin.expected_runtime_codehash {
+                if matches!(
+                    pin.proxy,
+                    SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+                ) {
+                    return Err(GuardianError::Eip7702Unpinned(format!(
+                        "EIP-7702 account {} live designator codehash {computed_hash} != sealed {} (E7107)",
+                        pin.address, pin.expected_runtime_codehash
+                    )));
+                }
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: pin.address,
+                    detail: format!(
+                        "sealed runtime codehash drifted: live={computed_hash}, expected={}",
+                        pin.expected_runtime_codehash
+                    ),
+                }));
+            }
+            self.local_codehashes.insert(live_code_hash);
+            self.local_addr_codehash.insert(pin.address, live_code_hash);
+            return match &pin.proxy {
+                SealedProxyExpectation::Eip1167Clone {
+                    expected_impl_address,
+                    expected_impl_codehash,
+                } => {
+                    let Some(impl_addr) = extract_eip1167_clone_target(raw_bytes) else {
+                        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                            code: DiagCode::E3032,
+                            address: pin.address,
+                            detail: "EIP-1167 clone bytecode invalid in bound replay state"
+                                .to_owned(),
+                        }));
+                    };
+                    self.verify_impl_target(
+                        pin.address,
+                        *expected_impl_address,
+                        impl_addr,
+                        *expected_impl_codehash,
+                    )
+                }
+                SealedProxyExpectation::Eip7702DelegatedEoa {
+                    expected_delegate_address,
+                    expected_delegate_codehash,
+                } => {
+                    if is_empty_or_zero_codehash(*expected_delegate_codehash) {
+                        return Err(GuardianError::Eip7702Unpinned(format!(
+                            "EIP-7702 EOA {} sealed pin has empty expected_delegate_codehash (E7107)",
+                            pin.address
+                        )));
+                    }
+                    let verified_designator_hash = verify_eip7702_designator_bytes(
+                        pin.address,
+                        raw_bytes,
+                        *expected_delegate_address,
+                    )
+                    .map_err(|err| GuardianError::Eip7702Unpinned(format!("{err} (E7107)")))?;
+                    let expected_designator_hash =
+                        eip7702_designator_codehash(*expected_delegate_address);
+                    if verified_designator_hash != expected_designator_hash {
+                        return Err(GuardianError::Eip7702Unpinned(format!(
+                            "EIP-7702 EOA {} designator hash mismatch (E7107)",
+                            pin.address
+                        )));
+                    }
+                    let live_delegate_hash = self
+                        .read_live_runtime_codehash(*expected_delegate_address)
+                        .map_err(|err| {
+                            GuardianError::Eip7702Unpinned(format!(
+                                "EIP-7702 delegate {expected_delegate_address} for EOA {} failed live code check: {err} (E7107)",
+                                pin.address
+                            ))
+                        })?;
+                    if live_delegate_hash != *expected_delegate_codehash {
+                        return Err(GuardianError::Eip7702Unpinned(format!(
+                            "EIP-7702 delegate {expected_delegate_address} for EOA {} runtime codehash {live_delegate_hash} != pinned {expected_delegate_codehash} (E7107)",
+                            pin.address
+                        )));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+        }
+
+        let live_code_hash = self.read_pin_target_codehash(pin.address)?;
+        if live_code_hash != pin.expected_runtime_codehash {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: pin.address,
+                detail: format!(
+                    "sealed runtime codehash drifted: live={live_code_hash}, expected={}",
+                    pin.expected_runtime_codehash
+                ),
+            }));
+        }
+
+        match &pin.proxy {
+            SealedProxyExpectation::Eip1967 {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let word = self.live_state.storage_at(
+                    pin.address,
+                    U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+                )?;
+                let impl_addr = address_from_storage_word(word, "EIP-1967 implementation")?;
+                self.verify_impl_target(
+                    pin.address,
+                    *expected_impl_address,
+                    impl_addr,
+                    *expected_impl_codehash,
+                )
+            }
+            SealedProxyExpectation::Eip1967Beacon {
+                expected_beacon_address,
+                expected_beacon_codehash,
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let Some(exp_beacon) = *expected_beacon_address else {
+                    return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: "EIP-1967 beacon pin is missing expected_beacon_address".to_owned(),
+                    }));
+                };
+                let word = self
+                    .live_state
+                    .storage_at(pin.address, U256::from_be_bytes(EIP1967_BEACON_SLOT.0))?;
+                let live_beacon = address_from_storage_word(word, "EIP-1967 beacon")?;
+                if live_beacon != exp_beacon {
+                    return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: format!(
+                            "EIP-1967 beacon drifted: live={live_beacon}, expected={exp_beacon}"
+                        ),
+                    }));
+                }
+                if let Some(exp_beacon_hash) = *expected_beacon_codehash {
+                    let live_beacon_hash =
+                        self.read_live_runtime_codehash(live_beacon)
+                            .map_err(|err| RegistryError::VerificationFailed {
+                                code: DiagCode::E3032,
+                                address: live_beacon,
+                                detail: err.to_string(),
+                            })?;
+                    if live_beacon_hash != exp_beacon_hash {
+                        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                            code: DiagCode::E3032,
+                            address: live_beacon,
+                            detail: format!(
+                                "EIP-1967 beacon codehash drifted: live={live_beacon_hash}, expected={exp_beacon_hash}"
+                            ),
+                        }));
+                    }
+                }
+                let impl_addr = self
+                    .static_call_returns_address(
+                        live_beacon,
+                        IMPLEMENTATION_SELECTOR,
+                        [0u8; 4],
+                        &IMPLEMENTATION_SELECTOR,
+                        "EIP-1967 beacon implementation()",
+                    )
                     .map_err(|err| RegistryError::VerificationFailed {
                         code: DiagCode::E3032,
                         address: live_beacon,
                         detail: err.to_string(),
                     })?;
-                if live_beacon_hash != exp_beacon_hash {
+                self.verify_impl_target(
+                    pin.address,
+                    *expected_impl_address,
+                    impl_addr,
+                    *expected_impl_codehash,
+                )
+            }
+            SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+                for facet_pin in selector_facets {
+                    let mut calldata = [0u8; 36];
+                    if let Some(dst) = calldata.get_mut(0..4) {
+                        dst.copy_from_slice(&FACET_ADDRESS_SELECTOR);
+                    }
+                    if let Some(dst) = calldata.get_mut(4..8) {
+                        dst.copy_from_slice(&facet_pin.selector);
+                    }
+                    let live_facet = self
+                        .static_call_returns_address(
+                            pin.address,
+                            FACET_ADDRESS_SELECTOR,
+                            facet_pin.selector,
+                            &calldata,
+                            "EIP-2535 facetAddress(bytes4)",
+                        )
+                        .map_err(|err| RegistryError::VerificationFailed {
+                            code: DiagCode::E3032,
+                            address: pin.address,
+                            detail: err.to_string(),
+                        })?;
+                    self.verify_impl_target(
+                        pin.address,
+                        Some(facet_pin.expected_facet_address),
+                        live_facet,
+                        facet_pin.expected_facet_codehash,
+                    )?;
+                }
+                Ok(())
+            }
+            SealedProxyExpectation::CompoundMTokenDelegator {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let impl_addr = self
+                    .static_call_returns_address(
+                        pin.address,
+                        IMPLEMENTATION_SELECTOR,
+                        [0u8; 4],
+                        &IMPLEMENTATION_SELECTOR,
+                        "Compound MErc20Delegator implementation()",
+                    )
+                    .map_err(|err| RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: err.to_string(),
+                    })?;
+                self.verify_impl_target(
+                    pin.address,
+                    *expected_impl_address,
+                    impl_addr,
+                    *expected_impl_codehash,
+                )
+            }
+            SealedProxyExpectation::CompoundUnitroller {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let slot_word = self.live_state.storage_at(
+                    pin.address,
+                    U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
+                )?;
+                let slot_impl =
+                    address_from_storage_word(slot_word, "Compound Unitroller slot 2 impl")?;
+                let view_impl = self
+                    .static_call_returns_address(
+                        pin.address,
+                        COMPTROLLER_IMPL_SELECTOR,
+                        [0u8; 4],
+                        &COMPTROLLER_IMPL_SELECTOR,
+                        "Compound Unitroller comptrollerImplementation()",
+                    )
+                    .map_err(|err| RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: err.to_string(),
+                    })?;
+                if slot_impl != view_impl {
                     return Err(GuardianError::Registry(RegistryError::VerificationFailed {
                         code: DiagCode::E3032,
-                        address: live_beacon,
+                        address: pin.address,
                         detail: format!(
-                            "EIP-1967 beacon codehash drifted: live={live_beacon_hash}, expected={exp_beacon_hash}"
+                            "Unitroller slot 2 ({slot_impl}) disagrees with comptrollerImplementation() ({view_impl})"
                         ),
                     }));
                 }
-            }
-            let impl_addr = static_call_returns_address(
-                live_state,
-                chain,
-                live_beacon,
-                &IMPLEMENTATION_SELECTOR,
-                "EIP-1967 beacon implementation()",
-            )
-            .map_err(|err| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: live_beacon,
-                detail: err.to_string(),
-            })?;
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
-        }
-        SealedProxyExpectation::Eip1167Clone {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let Some(impl_addr) = extract_eip1167_clone_target(raw_bytes) else {
-                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: "EIP-1167 clone bytecode invalid in bound replay state".to_owned(),
-                }));
-            };
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
-        }
-        SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
-            for facet_pin in selector_facets {
-                let mut calldata = [0u8; 36];
-                if let Some(dst) = calldata.get_mut(0..4) {
-                    dst.copy_from_slice(&FACET_ADDRESS_SELECTOR);
-                }
-                if let Some(dst) = calldata.get_mut(4..8) {
-                    dst.copy_from_slice(&facet_pin.selector);
-                }
-                let live_facet = static_call_returns_address(
-                    live_state,
-                    chain,
+                self.verify_impl_target(
                     pin.address,
-                    &calldata,
-                    "EIP-2535 facetAddress(bytes4)",
+                    *expected_impl_address,
+                    view_impl,
+                    *expected_impl_codehash,
                 )
-                .map_err(|err| RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: err.to_string(),
-                })?;
-                verify_sealed_impl_target(
-                    live_state,
-                    pin.address,
-                    Some(facet_pin.expected_facet_address),
-                    live_facet,
-                    facet_pin.expected_facet_codehash,
-                )?;
             }
-            Ok(())
+            SealedProxyExpectation::None
+            | SealedProxyExpectation::Eip1167Clone { .. }
+            | SealedProxyExpectation::Eip7702DelegatedEoa { .. } => Ok(()),
         }
-        SealedProxyExpectation::CompoundMTokenDelegator {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let impl_addr = static_call_returns_address(
-                live_state,
-                chain,
-                pin.address,
-                &IMPLEMENTATION_SELECTOR,
-                "Compound MErc20Delegator implementation()",
-            )
-            .map_err(|err| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: pin.address,
-                detail: err.to_string(),
-            })?;
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
+    }
+    fn into_verified_facts(self) -> VerifiedPinFacts {
+        VerifiedPinFacts {
+            addr_codehash: self.local_addr_codehash,
+            codehashes: self.local_codehashes,
+            view_targets: self.local_view_targets,
         }
-        SealedProxyExpectation::CompoundUnitroller {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let slot_word = live_state.storage_at(
-                pin.address,
-                U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
-            )?;
-            let slot_impl =
-                address_from_storage_word(slot_word, "Compound Unitroller slot 2 impl")?;
-            let view_impl = static_call_returns_address(
-                live_state,
-                chain,
-                pin.address,
-                &COMPTROLLER_IMPL_SELECTOR,
-                "Compound Unitroller comptrollerImplementation()",
-            )
-            .map_err(|err| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: pin.address,
-                detail: err.to_string(),
-            })?;
-            if slot_impl != view_impl {
-                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: format!(
-                        "Unitroller slot 2 ({slot_impl}) disagrees with comptrollerImplementation() ({view_impl})"
-                    ),
-                }));
-            }
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                view_impl,
-                *expected_impl_codehash,
-            )
-        }
-        SealedProxyExpectation::Eip7702DelegatedEoa {
-            expected_delegate_address,
-            expected_delegate_codehash,
-        } => verify_eip7702_designator_and_delegate_runtime(
-            live_state,
-            pin.address,
-            raw_bytes,
-            *expected_delegate_address,
-            *expected_delegate_codehash,
-        ),
     }
 }
 
-fn verify_sealed_impl_target<S: SimStateRead>(
+fn verify_sealed_code_pins_with_cache<S: SimStateRead>(
     live_state: &S,
-    proxy_address: Address,
-    expected_impl_address: Option<Address>,
-    live_impl_address: Address,
-    expected_impl_codehash: B256,
+    pin: &OverlayPin,
+    chain: Chain,
+    exe: &SealedExecutable,
+    cache: &mut PinCodeVerificationCache,
 ) -> Result<(), GuardianError> {
-    if live_impl_address.is_zero() || is_empty_or_zero_codehash(expected_impl_codehash) {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: proxy_address,
-            detail: "proxy resolved zero live implementation or empty expected impl codehash"
-                .to_owned(),
-        }));
+    if let Some(pin_key) = cache.prepare_for_pin(pin) {
+        let plan_key = (exe.id, hash_sealed_code_pins(&exe.code_pins));
+        if cache.verified_plans.contains(&plan_key) {
+            return Ok(());
+        }
+        let mut verifier = SealedPinVerifier::new(live_state, chain, Some(cache));
+        verifier.verify_executable(exe)?;
+        let facts = verifier.into_verified_facts();
+        cache.commit_verified(pin_key, plan_key, facts);
+        Ok(())
+    } else {
+        let mut verifier = SealedPinVerifier::new(live_state, chain, None);
+        verifier.verify_executable(exe)
     }
-    if let Some(exp_addr) = expected_impl_address
-        && live_impl_address != exp_addr
-    {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: proxy_address,
-            detail: format!(
-                "proxy implementation address drifted: live={live_impl_address}, expected={exp_addr}"
-            ),
-        }));
-    }
-    let live_impl_hash =
-        read_live_runtime_codehash(live_state, live_impl_address).map_err(|err| {
-            RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: live_impl_address,
-                detail: err.to_string(),
-            }
-        })?;
-    if live_impl_hash != expected_impl_codehash {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: live_impl_address,
-            detail: format!(
-                "proxy implementation codehash drifted: live={live_impl_hash}, expected={expected_impl_codehash}"
-            ),
-        }));
-    }
-    Ok(())
 }
 
 fn verify_eip7702_designator_and_delegate_runtime<S: SimStateRead>(
@@ -4937,6 +5571,7 @@ pub struct GuardianBroadcaster {
     client: reqwest::Client,
     config: GuardianBroadcasterConfig,
     flashbots_signer: Option<ExecutionSigner>,
+    l2_batch_capability: [AtomicU8; CHAIN_SLOT_COUNT],
 }
 
 impl GuardianBroadcaster {
@@ -4949,6 +5584,7 @@ impl GuardianBroadcaster {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms.max(100)))
             .timeout(Duration::from_millis(config.request_timeout_ms.max(250)))
             .build()
@@ -4959,6 +5595,8 @@ impl GuardianBroadcaster {
             client,
             config,
             flashbots_signer: None,
+            l2_batch_capability: [const { AtomicU8::new(BATCH_CAPABILITY_UNKNOWN) };
+                CHAIN_SLOT_COUNT],
         })
     }
 
@@ -5452,6 +6090,294 @@ impl GuardianBroadcaster {
         })
     }
 
+    /// Submits raw EIP-2718 signed transactions via an ordered JSON-RPC 2.0 batch (`C2-14`).
+    ///
+    /// Uses a single JSON-RPC object for `1` tx, one ordered JSON-RPC batch array for `2..=64`
+    /// txs (`N -> 1` HTTP round-trip), and bounded concurrent batches for `> 64` txs, returning an
+    /// exact 1:1 per-transaction outcome vector in input order.
+    ///
+    /// **Strict non-retry policy:** Each raw transaction is transmitted AT MOST ONCE. Ambiguous
+    /// HTTP/network errors are NEVER blindly resent; every unacknowledged item returns
+    /// `Err(GuardianError::SequencerBroadcastFailed)` so callers keep failed exits active for
+    /// deterministic reconciliation or explicit retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::SequencerBroadcastFailed`] (`E6002`) before any network I/O if no
+    /// sequencer RPC URL is configured for `chain` or if pre-flight JSON serialization fails.
+    pub async fn submit_l2_raw_bytes_batch(
+        &self,
+        chain: Chain,
+        txs: &[(B256, &[u8])],
+    ) -> Result<Vec<Result<GuardianBroadcastOutcome, GuardianError>>, GuardianError> {
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(rpc_url) = self.config.sequencer_rpcs.get(&chain) else {
+            return Err(GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!("no sequencer/local RPC URL configured for {chain}"),
+            });
+        };
+        if let &[(expected_tx_hash, raw_eip2718)] = txs {
+            let outcome = self
+                .submit_l2_raw_bytes(chain, expected_tx_hash, raw_eip2718)
+                .await;
+            return Ok(vec![outcome]);
+        }
+        match self.resolve_l2_batch_support(chain, rpc_url).await {
+            Ok(BatchSupport::Supported) => {}
+            Ok(BatchSupport::Unsupported) => {
+                // Gateway rejects JSON-RPC arrays: dispatch singleton `eth_sendRawTransaction`
+                // objects concurrently over the keep-alive pool with strict non-retry semantics.
+                let mut tasks = Vec::with_capacity(txs.len());
+                for &(expected_tx_hash, raw_eip2718) in txs {
+                    tasks.push(self.submit_l2_raw_bytes(chain, expected_tx_hash, raw_eip2718));
+                }
+                return Ok(join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await);
+            }
+            Err(detail) => {
+                let detail_str = detail.as_str();
+                return Ok((0..txs.len())
+                    .map(|_| {
+                        Err(GuardianError::SequencerBroadcastFailed {
+                            chain,
+                            detail: String::from(detail_str),
+                        })
+                    })
+                    .collect());
+            }
+        }
+        if txs.len() <= MAX_L2_CANCEL_BATCH_SIZE {
+            return Ok(self
+                .submit_l2_raw_bytes_batch_chunk(chain, rpc_url, txs)
+                .await);
+        }
+
+        let chunks: Vec<&[(B256, &[u8])]> = txs.chunks(MAX_L2_CANCEL_BATCH_SIZE).collect();
+        let mut prepared_bodies = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            prepared_bodies.push(Self::build_l2_batch_body(chunk));
+        }
+
+        let mut tasks = Vec::with_capacity(chunks.len());
+        for (chunk, body_bytes) in chunks.into_iter().zip(prepared_bodies) {
+            tasks.push(self.dispatch_l2_batch_chunk(chain, rpc_url, chunk, body_bytes));
+        }
+        let chunk_outcomes = join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await;
+
+        let mut all_outcomes = Vec::with_capacity(txs.len());
+        for mut batch_res in chunk_outcomes {
+            all_outcomes.append(&mut batch_res);
+        }
+        Ok(all_outcomes)
+    }
+
+    async fn resolve_l2_batch_support(
+        &self,
+        chain: Chain,
+        rpc_url: &Url,
+    ) -> Result<BatchSupport, String> {
+        let slot = self.l2_batch_capability.get(chain_slot(chain));
+        if let Some(flag) = slot {
+            match flag.load(Ordering::Acquire) {
+                BATCH_CAPABILITY_SUPPORTED => return Ok(BatchSupport::Supported),
+                BATCH_CAPABILITY_UNSUPPORTED => return Ok(BatchSupport::Unsupported),
+                _ => {}
+            }
+        }
+        match probe_json_rpc_batch_support(&self.client, rpc_url).await {
+            BatchProbeOutcome::Supported => {
+                if let Some(flag) = slot {
+                    flag.store(BATCH_CAPABILITY_SUPPORTED, Ordering::Release);
+                }
+                Ok(BatchSupport::Supported)
+            }
+            BatchProbeOutcome::Unsupported => {
+                if let Some(flag) = slot {
+                    flag.store(BATCH_CAPABILITY_UNSUPPORTED, Ordering::Release);
+                }
+                tracing::debug!(
+                    %chain,
+                    "L2 sequencer RPC rejected read-only JSON-RPC batch probe; falling back to concurrent singleton eth_sendRawTransaction calls"
+                );
+                Ok(BatchSupport::Unsupported)
+            }
+            BatchProbeOutcome::TransientFailure(detail) => Err(format!(
+                "pre-cancel JSON-RPC batch capability probe failed: {detail}"
+            )),
+        }
+    }
+
+    async fn submit_l2_raw_bytes_batch_chunk(
+        &self,
+        chain: Chain,
+        rpc_url: &Url,
+        chunk: &[(B256, &[u8])],
+    ) -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+        let body_bytes = Self::build_l2_batch_body(chunk);
+        self.dispatch_l2_batch_chunk(chain, rpc_url, chunk, body_bytes)
+            .await
+    }
+
+    const fn hex_nibble_lower(nibble: u8) -> u8 {
+        match nibble & 0x0f {
+            0 => b'0',
+            1 => b'1',
+            2 => b'2',
+            3 => b'3',
+            4 => b'4',
+            5 => b'5',
+            6 => b'6',
+            7 => b'7',
+            8 => b'8',
+            9 => b'9',
+            10 => b'a',
+            11 => b'b',
+            12 => b'c',
+            13 => b'd',
+            14 => b'e',
+            _ => b'f',
+        }
+    }
+
+    fn push_u64_ascii(buf: &mut Vec<u8>, mut value: u64) {
+        if value == 0 {
+            buf.push(b'0');
+            return;
+        }
+        let mut digits = [0u8; 20];
+        let mut written: usize = 0;
+        for slot in digits.iter_mut().rev() {
+            if value == 0 {
+                break;
+            }
+            let rem = value % 10;
+            value /= 10;
+            *slot = b'0'.saturating_add(u8::try_from(rem).unwrap_or(0));
+            written = written.saturating_add(1);
+        }
+        let start = digits.len().saturating_sub(written);
+        if let Some(slice) = digits.get(start..) {
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    fn encode_l2_batch_entry(buf: &mut Vec<u8>, id: u64, raw_eip2718: &[u8]) {
+        buf.extend_from_slice(br#"{"id":"#);
+        Self::push_u64_ascii(buf, id);
+        buf.extend_from_slice(
+            br#","jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x"#,
+        );
+        for &byte in raw_eip2718 {
+            buf.push(Self::hex_nibble_lower(byte >> 4));
+            buf.push(Self::hex_nibble_lower(byte));
+        }
+        buf.extend_from_slice(br#""]}"#);
+    }
+
+    fn build_l2_batch_body(chunk: &[(B256, &[u8])]) -> Bytes {
+        let mut total_raw_bytes: usize = 0;
+        for &(_expected_hash, raw_eip2718) in chunk {
+            total_raw_bytes = total_raw_bytes.saturating_add(raw_eip2718.len());
+        }
+        let capacity = 2usize
+            .saturating_add(chunk.len().saturating_mul(84))
+            .saturating_add(total_raw_bytes.saturating_mul(2));
+        let mut buf = Vec::with_capacity(capacity);
+        buf.push(b'[');
+        for (idx, &(_expected_hash, raw_eip2718)) in chunk.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            let id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            Self::encode_l2_batch_entry(&mut buf, id, raw_eip2718);
+        }
+        buf.push(b']');
+        Bytes::from(buf)
+    }
+
+    async fn dispatch_l2_batch_chunk(
+        &self,
+        chain: Chain,
+        rpc_url: &Url,
+        chunk: &[(B256, &[u8])],
+        body_bytes: Bytes,
+    ) -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+        let fail_all = |detail: &str| -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+            (0..chunk.len())
+                .map(|_| {
+                    Err(GuardianError::SequencerBroadcastFailed {
+                        chain,
+                        detail: detail.to_owned(),
+                    })
+                })
+                .collect()
+        };
+
+        let response = match self
+            .client
+            .post(rpc_url.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return fail_all(&format!("HTTP transport error: {err}")),
+        };
+        let status = response.status();
+        let text = match response.text().await {
+            Ok(body) => body,
+            Err(err) => return fail_all(&format!("failed reading HTTP body: {err}")),
+        };
+        if !status.is_success() {
+            return fail_all(&format!("HTTP {status}: {text}"));
+        }
+        let parsed: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(val) => val,
+            Err(err) => return fail_all(&format!("invalid JSON-RPC batch response: {err}")),
+        };
+        let Some(resp_items) = parsed.as_array() else {
+            if let Some(rpc_err) = parsed.get("error")
+                && !rpc_err.is_null()
+            {
+                return fail_all(&format!("JSON-RPC batch error: {rpc_err}"));
+            }
+            return fail_all(&format!(
+                "expected JSON-RPC batch array response, received: {parsed}"
+            ));
+        };
+
+        let mut by_id: BTreeMap<u64, Result<&serde_json::Value, ()>> = BTreeMap::new();
+        for item in resp_items {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) {
+                by_id
+                    .entry(id)
+                    .and_modify(|slot| *slot = Err(()))
+                    .or_insert(Ok(item));
+            }
+        }
+
+        let mut outcomes = Vec::with_capacity(chunk.len());
+        for (idx, &(expected_tx_hash, _raw)) in chunk.iter().enumerate() {
+            let expected_id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let outcome = match by_id.get(&expected_id) {
+                None => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("missing JSON-RPC batch response for id {expected_id}"),
+                }),
+                Some(Err(())) => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("duplicate JSON-RPC batch response for id {expected_id}"),
+                }),
+                Some(Ok(resp_obj)) => parse_l2_send_raw_response(chain, expected_tx_hash, resp_obj),
+            };
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
     fn serialize_json_rpc_body(body: &serde_json::Value) -> Result<Bytes, String> {
         serde_json::to_vec(body)
             .map(Bytes::from)
@@ -5527,6 +6453,53 @@ impl GuardianBroadcaster {
                 RpcPostError::Ambiguous("JSON-RPC response missing result field".to_owned())
             })
     }
+}
+
+fn parse_l2_send_raw_response(
+    chain: Chain,
+    expected_tx_hash: B256,
+    resp_obj: &serde_json::Value,
+) -> Result<GuardianBroadcastOutcome, GuardianError> {
+    if let Some(rpc_err) = resp_obj.get("error")
+        && !rpc_err.is_null()
+    {
+        return Err(GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: format!("JSON-RPC error: {rpc_err}"),
+        });
+    }
+    let Some(result) = resp_obj.get("result") else {
+        return Err(GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: "JSON-RPC response missing result field".to_owned(),
+        });
+    };
+    let returned_str = result
+        .as_str()
+        .ok_or_else(|| GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: format!("eth_sendRawTransaction returned non-string result: {result}"),
+        })?;
+    let returned_hash: B256 =
+        returned_str
+            .parse()
+            .map_err(|err| GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!("eth_sendRawTransaction returned invalid tx hash: {err}"),
+            })?;
+    if returned_hash != expected_tx_hash {
+        return Err(GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: format!(
+                "eth_sendRawTransaction returned hash {returned_hash}, expected {expected_tx_hash}"
+            ),
+        });
+    }
+    Ok(GuardianBroadcastOutcome {
+        tx_hash: expected_tx_hash,
+        accepted_endpoints: 1,
+        replacement_uuid: None,
+    })
 }
 
 /// Zero-dependency, zero-`dyn`, zero-`unsafe`, zero-clone bounded concurrent fan-out helper that
@@ -6010,6 +6983,177 @@ async fn execute_prepared_broadcast(
     })
 }
 
+fn apply_l1_bundle_partial_failure(
+    table: &mut redb::Table<'_, &'static [u8; 16], &'static [u8]>,
+    by_block: &mut redb::Table<'_, &'static [u8; 56], ()>,
+    uuid: [u8; 16],
+    chain: Chain,
+    orphaned_block_hash: B256,
+    intent_seq: u64,
+    remaining_builders: Vec<String>,
+) -> Result<(), GuardianError> {
+    if remaining_builders.is_empty() {
+        if let Some(removed) = table
+            .remove(&uuid)
+            .map_err(|e| GuardianError::Storage(format!("remove active bundle failed: {e}")))?
+        {
+            let rec: ActiveBundleRecord = serde_json::from_slice(removed.value()).map_err(|e| {
+                GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+            })?;
+            let idx_key =
+                encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
+            let _ = by_block.remove(&idx_key).map_err(|e| {
+                GuardianError::Storage(format!("remove active bundle block index failed: {e}"))
+            })?;
+        }
+        return Ok(());
+    }
+
+    let (updated, old_idx_key) = {
+        if let Some(existing) = table
+            .get(&uuid)
+            .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
+        {
+            let mut prev: ActiveBundleRecord =
+                serde_json::from_slice(existing.value()).map_err(|e| {
+                    GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                })?;
+            let prev_key =
+                encode_bundle_block_key(prev.chain, prev.pinned_block_hash, prev.replacement_uuid);
+            prev.outstanding_builders = remaining_builders;
+            (prev, Some(prev_key))
+        } else {
+            (
+                ActiveBundleRecord {
+                    replacement_uuid: uuid,
+                    chain,
+                    pinned_block_hash: orphaned_block_hash,
+                    tx_hash: B256::ZERO,
+                    executable_id: ExecutableId(B256::ZERO),
+                    intent_seq,
+                    outstanding_builders: remaining_builders,
+                },
+                None,
+            )
+        }
+    };
+
+    let encoded = serde_json::to_vec(&updated)
+        .map_err(|e| GuardianError::Storage(format!("serialize ActiveBundleRecord failed: {e}")))?;
+    let new_idx_key = encode_bundle_block_key(
+        updated.chain,
+        updated.pinned_block_hash,
+        updated.replacement_uuid,
+    );
+    if let Some(stale_key) = old_idx_key
+        && stale_key != new_idx_key
+    {
+        let _ = by_block.remove(&stale_key).map_err(|e| {
+            GuardianError::Storage(format!("remove stale active bundle index failed: {e}"))
+        })?;
+    }
+    let _ = table
+        .insert(&updated.replacement_uuid, encoded.as_slice())
+        .map_err(|e| GuardianError::Storage(format!("insert active bundle failed: {e}")))?;
+    let _ = by_block.insert(&new_idx_key, ()).map_err(|e| {
+        GuardianError::Storage(format!("insert active bundle block index failed: {e}"))
+    })?;
+    Ok(())
+}
+
+fn reconcile_l1_bundle_cancellations_atomic(
+    journal: &ExecutionJournal,
+    chain: Chain,
+    orphaned_block_hash: B256,
+    intent_seq: u64,
+    results: Vec<BundleCancelResult>,
+) -> Result<(usize, Option<(String, String)>), GuardianError> {
+    if results.is_empty() {
+        return Ok((0, None));
+    }
+
+    let mut fully_cancelled: usize = 0;
+    let mut first_failure: Option<(String, String)> = None;
+
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_BUNDLES_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles failed: {e}"))
+        })?;
+        let mut by_block = write_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+            })?;
+
+        // `C2-13`: Reconcile all full removals and partial unacknowledged-builder updates in one
+        // `Durability::Immediate` `redb` transaction (eliminating N sequential fsync barriers and
+        // any torn partial-commit window across bundles in one reorg epoch).
+        for res in results {
+            if res.failed_builders.is_empty() {
+                if let Some(removed) = table.remove(&res.replacement_uuid).map_err(|e| {
+                    GuardianError::Storage(format!("remove active bundle failed: {e}"))
+                })? {
+                    let rec: ActiveBundleRecord =
+                        serde_json::from_slice(removed.value()).map_err(|e| {
+                            GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                        })?;
+                    let idx_key = encode_bundle_block_key(
+                        rec.chain,
+                        rec.pinned_block_hash,
+                        rec.replacement_uuid,
+                    );
+                    let _ = by_block.remove(&idx_key).map_err(|e| {
+                        GuardianError::Storage(format!(
+                            "remove active bundle block index failed: {e}"
+                        ))
+                    })?;
+                }
+                fully_cancelled = fully_cancelled.saturating_add(1);
+            } else {
+                if first_failure.is_none()
+                    && let Some((endpoint, detail)) = res.failed_builders.first()
+                {
+                    first_failure = Some((
+                        endpoint.to_owned(),
+                        format!(
+                            "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
+                            GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
+                            res.failed_builders.len()
+                        ),
+                    ));
+                }
+                let remaining_urls: Vec<String> = res
+                    .failed_builders
+                    .into_iter()
+                    .map(|(endpoint, _)| endpoint)
+                    .collect();
+                apply_l1_bundle_partial_failure(
+                    &mut table,
+                    &mut by_block,
+                    res.replacement_uuid,
+                    chain,
+                    orphaned_block_hash,
+                    intent_seq,
+                    remaining_urls,
+                )?;
+            }
+        }
+    }
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!(
+            "commit L1 bundle cancellation reconciliation failed: {e}"
+        ))
+    })?;
+    Ok((fully_cancelled, first_failure))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "handles L1 multi-builder cancellation reconciliation and L2 same-nonce replacement"
@@ -6041,43 +7185,13 @@ async fn execute_prepared_cancel(
                 });
             }
             let results = broadcaster.cancel_l1_bundle_targets(&targets).await?;
-            let mut fully_cancelled: usize = 0;
-            let mut first_failure: Option<(String, String)> = None;
-
-            // `C2-13`: Remove ONLY builders that acknowledged cancellation; retain any failing
-            // builder(s) durably in `redb` and fail closed until EVERY builder acknowledges.
-            for res in results {
-                if res.failed_builders.is_empty() {
-                    remove_active_bundles(&journal, &[res.replacement_uuid])?;
-                    fully_cancelled = fully_cancelled.saturating_add(1);
-                } else {
-                    let remaining_urls: Vec<String> = res
-                        .failed_builders
-                        .iter()
-                        .map(|(endpoint, _)| endpoint.to_owned())
-                        .collect();
-                    if first_failure.is_none()
-                        && let Some((endpoint, detail)) = res.failed_builders.first()
-                    {
-                        first_failure = Some((
-                            endpoint.to_owned(),
-                            format!(
-                                "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
-                                GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
-                                res.failed_builders.len()
-                            ),
-                        ));
-                    }
-                    update_active_bundle_builders(
-                        &journal,
-                        &res.replacement_uuid,
-                        chain,
-                        orphaned_block_hash,
-                        intent_seq,
-                        remaining_urls,
-                    )?;
-                }
-            }
+            let (fully_cancelled, first_failure) = reconcile_l1_bundle_cancellations_atomic(
+                &journal,
+                chain,
+                orphaned_block_hash,
+                intent_seq,
+                results,
+            )?;
 
             if let Some((endpoint, detail)) = first_failure {
                 return Err(GuardianError::BuilderBroadcastFailed { endpoint, detail });
@@ -6104,36 +7218,85 @@ async fn execute_prepared_cancel(
             reorg_epoch,
             replacements,
         } => {
+            if replacements.is_empty() {
+                return Ok(ProtectionIntentAck {
+                    intent_seq,
+                    chain_id,
+                    status: GuardianIntentStatus::Cancelled,
+                    diag_code: None,
+                    tx_hash: None,
+                    detail: format!(
+                        "replaced 0 active {chain} exit transaction(s) for reorg epoch {reorg_epoch}"
+                    ),
+                });
+            }
+
             // `C2-14`: Submit every same-nonce zero-value self-transfer replacement tx BEFORE
-            // marking journal `Replaced` and acknowledging `Cancelled`.
-            let mut replaced_count: usize = 0;
+            // marking any journal row `Replaced` or removing any active L2 exit record.
+            let batch_inputs: Vec<(B256, &[u8])> = replacements
+                .iter()
+                .map(|item| (item.cancel_tx_hash, item.cancel_raw_eip2718.as_ref()))
+                .collect();
+            let outcomes = broadcaster
+                .submit_l2_raw_bytes_batch(chain, &batch_inputs)
+                .await?;
+
+            let now_unix = clock.now_unix_secs()?;
+            let mut updates: Vec<ReplacedEntryUpdate> = Vec::with_capacity(replacements.len());
+            let mut exits_to_remove: Vec<(Chain, B256, ExecutableId)> =
+                Vec::with_capacity(replacements.len());
             let mut last_tx_hash: Option<B256> = None;
-            for item in replacements {
-                let outcome = broadcaster
-                    .submit_l2_raw_bytes(
-                        chain,
-                        item.cancel_tx_hash,
-                        item.cancel_raw_eip2718.as_ref(),
-                    )
-                    .await?;
-                let now_unix = clock.now_unix_secs()?;
-                let (exec_id, tx_idx) = executable_row(item.record.executable_id);
-                let _ = journal.mark_replaced(
-                    exec_id,
-                    tx_idx,
-                    outcome.tx_hash,
-                    item.cancel_max_fee_per_gas,
-                    item.cancel_max_priority_fee_per_gas,
-                    now_unix,
-                )?;
-                remove_active_l2_exit(
-                    &journal,
-                    item.record.chain,
-                    item.record.pinned_block_hash,
-                    item.record.executable_id,
-                )?;
-                last_tx_hash = Some(outcome.tx_hash);
-                replaced_count = replaced_count.saturating_add(1);
+            let mut failed_count: usize = 0;
+            let mut first_failure_detail: Option<String> = None;
+
+            for (item, outcome) in replacements.into_iter().zip(outcomes) {
+                match outcome {
+                    Ok(broadcast_ok) => {
+                        let (execution_id, tx_index) = executable_row(item.record.executable_id);
+                        updates.push(ReplacedEntryUpdate {
+                            execution_id,
+                            tx_index,
+                            replacement_tx_hash: broadcast_ok.tx_hash,
+                            replacement_max_fee_per_gas: item.cancel_max_fee_per_gas,
+                            replacement_max_priority_fee_per_gas: item
+                                .cancel_max_priority_fee_per_gas,
+                            now_unix_secs: now_unix,
+                        });
+                        exits_to_remove.push((
+                            item.record.chain,
+                            item.record.pinned_block_hash,
+                            item.record.executable_id,
+                        ));
+                        last_tx_hash = Some(broadcast_ok.tx_hash);
+                    }
+                    Err(err) => {
+                        failed_count = failed_count.saturating_add(1);
+                        if first_failure_detail.is_none() {
+                            first_failure_detail = Some(format!(
+                                "executable {} nonce {} cancel failed: {err}",
+                                item.record.executable_id, item.record.nonce
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let replaced_count = updates.len();
+            // Commit all succeeded `(mark_replaced + remove_active_l2_exit)` updates in ONE atomic
+            // `Durability::Immediate` `redb` write transaction (`2N -> 1` fsyncs, `C2-14`).
+            if !updates.is_empty() {
+                commit_replaced_l2_exits_atomic(&journal, &updates, &exits_to_remove)?;
+            }
+
+            if failed_count > 0 {
+                let first_detail = first_failure_detail
+                    .unwrap_or_else(|| "L2 replacement submission failed".to_owned());
+                return Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!(
+                        "partial L2 cancellation: {replaced_count} replaced, {failed_count} failed ({first_detail})"
+                    ),
+                });
             }
 
             Ok(ProtectionIntentAck {
@@ -6272,6 +7435,7 @@ pub struct GuardianDaemon<S: GuardianReplayState> {
     broadcaster: Arc<GuardianBroadcaster>,
     plans: BTreeMap<(B256, B256), RegisteredExitPlan>,
     threat_txs: BTreeMap<B256, Bytes>,
+    pin_code_cache: PinCodeVerificationCache,
     clock: BroadcastClock,
     last_unsigned_export: Option<UnsignedProtectionExport>,
 }
@@ -6324,6 +7488,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             broadcaster: Arc::new(broadcaster),
             plans: BTreeMap::new(),
             threat_txs: BTreeMap::new(),
+            pin_code_cache: PinCodeVerificationCache::default(),
             clock: BroadcastClock::SystemWallClock,
             last_unsigned_export: None,
         })
@@ -6965,8 +8130,16 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         // `C2-20`, `C2-22`) BEFORE touching any signer or RPC.
         self.verify_custody_policy_for_plan(plan, &bound_db, now_unix_secs)?;
 
-        // 5. `C2-07`: Revalidate ALL sealed `code_pins` against the bound replay state.
-        verify_sealed_code_pins(&bound_db, plan.chain, &plan.outer_executable)?;
+        // 5. `C2-07`: Revalidate ALL sealed `code_pins` against the bound replay state (reusing
+        // a single Evm2ReplaySession and bounded canonical-pin cache while staying strictly live
+        // on preconf/zero-root pins and clearing immediately on any pin change).
+        verify_sealed_code_pins_with_cache(
+            &bound_db,
+            &pin,
+            plan.chain,
+            &plan.outer_executable,
+            &mut self.pin_code_cache,
+        )?;
 
         // 6. Tier 0 fast-path: independent unsigned evm2 replay + JSON export (ZERO signer touch!).
         if matches!(self.policy, GuardianCustodyPolicy::UnsignedOnly { .. }) {
@@ -7359,6 +8532,8 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                     "cannot submit same-nonce {chain} cancellation replacement without ExecutionSigner"
                 ))
             })?;
+            let mut validated_records = Vec::with_capacity(active_l2.len());
+            let mut cancel_txs = Vec::with_capacity(active_l2.len());
             for record in active_l2 {
                 if custody_signer.address() != record.sender {
                     return Err(GuardianError::MissingSigner(format!(
@@ -7379,7 +8554,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                         record.cancel_fee_ceiling.max_priority_fee_per_gas
                     )));
                 }
-                let cancel_tx = TxEip1559 {
+                cancel_txs.push(TxEip1559 {
                     chain_id: chain.chain_id().0,
                     nonce: record.nonce,
                     gas_limit: CANCEL_GAS_LIMIT,
@@ -7389,8 +8564,13 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                     value: U256::ZERO,
                     access_list: AccessList::default(),
                     input: AlloyBytes::new(),
-                };
-                let signed_cancel = sign_eoa_tx_to_raw_rlp(custody_signer, &cancel_tx)?;
+                });
+                validated_records.push((record, bumped_max_fee, bumped_priority));
+            }
+            let signed_cancels = sign_eoa_txs_to_raw_rlp(custody_signer, cancel_txs)?;
+            for ((record, bumped_max_fee, bumped_priority), signed_cancel) in
+                validated_records.into_iter().zip(signed_cancels)
+            {
                 replacements.push(PreparedL2Replacement {
                     record,
                     cancel_tx_hash: signed_cancel.tx_hash,
@@ -8224,6 +9404,92 @@ mod tests {
         }
     }
 
+    fn reference_l2_batch_body_dom(chunk: &[(B256, &[u8])]) -> Bytes {
+        let mut requests = Vec::with_capacity(chunk.len());
+        for (idx, &(_expected_hash, raw_eip2718)) in chunk.iter().enumerate() {
+            let id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let raw_hex = format!("0x{}", hex::encode(raw_eip2718));
+            requests.push(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "eth_sendRawTransaction",
+                "params": [raw_hex]
+            }));
+        }
+        let body = serde_json::Value::Array(requests);
+        GuardianBroadcaster::serialize_json_rpc_body(&body).expect("reference DOM serialize")
+    }
+
+    #[test]
+    fn direct_l2_batch_body_encoding_is_bit_exact_against_serde_json_value() {
+        // 1. Empty batch
+        let empty: &[(B256, &[u8])] = &[];
+        let got_empty = GuardianBroadcaster::build_l2_batch_body(empty);
+        let ref_empty = reference_l2_batch_body_dom(empty);
+        assert_eq!(got_empty.as_ref(), b"[]");
+        assert_eq!(got_empty, ref_empty);
+        assert_eq!(keccak256(got_empty.as_ref()), keccak256(ref_empty.as_ref()));
+
+        // 2. Single-tx batch (both empty payload and full 0x00..=0xff byte range)
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        for payload in [&[][..], all_bytes.as_slice()] {
+            let single = [(B256::repeat_byte(0x11), payload)];
+            let got = GuardianBroadcaster::build_l2_batch_body(&single);
+            let expected = reference_l2_batch_body_dom(&single);
+            assert_eq!(got, expected, "1-tx direct encode must match DOM bit-exact");
+            assert_eq!(keccak256(got.as_ref()), keccak256(expected.as_ref()));
+        }
+
+        // 3. Normal (8-tx) and Stress (64-tx) batches across deterministic varied payloads
+        for (count, payload_len) in [(8usize, 256usize), (64usize, 1024usize)] {
+            let payloads: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    (0..payload_len)
+                        .map(|j| {
+                            u8::try_from((i.saturating_mul(31).saturating_add(j)) & 0xff)
+                                .unwrap_or(0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let chunk: Vec<(B256, &[u8])> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        B256::repeat_byte(u8::try_from(i & 0xff).unwrap_or(0)),
+                        p.as_slice(),
+                    )
+                })
+                .collect();
+            let got = GuardianBroadcaster::build_l2_batch_body(&chunk);
+            let expected = reference_l2_batch_body_dom(&chunk);
+            assert_eq!(
+                got, expected,
+                "{count}-tx direct encode must match serde_json::Value bit-for-bit"
+            );
+            assert_eq!(keccak256(got.as_ref()), keccak256(expected.as_ref()));
+        }
+
+        // 4. High id boundary values (0, 1, 9, 10, u64::MAX - 1, u64::MAX) + full 0x00..=0xff bytes
+        for id in [0u64, 1, 9, 10, 99, 100, u64::MAX - 1, u64::MAX] {
+            let mut buf = Vec::new();
+            GuardianBroadcaster::encode_l2_batch_entry(&mut buf, id, &all_bytes);
+            let expected_val = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "eth_sendRawTransaction",
+                "params": [format!("0x{}", hex::encode(&all_bytes))]
+            });
+            let expected = serde_json::to_vec(&expected_val).expect("serialize high-id ref");
+            assert_eq!(
+                buf, expected,
+                "direct entry encoding for id={id} must match serde_json::Value bit-for-bit"
+            );
+            assert_eq!(keccak256(&buf), keccak256(&expected));
+        }
+    }
+
     #[test]
     fn streaming_makina_leaf_hashes_are_bit_exact() {
         let commands = [B256::repeat_byte(0xaa), B256::repeat_byte(0xbb)];
@@ -8375,6 +9641,373 @@ mod tests {
                 .expect("collect b after backfill"),
             vec![uuid2, uuid3],
             "one-time backfill restores all secondary index entries"
+        );
+    }
+
+    fn dump_guardian_bundle_tables_keccak(journal: &ExecutionJournal) -> B256 {
+        let read_txn = journal.database().begin_read().expect("begin_read");
+        let table = read_txn
+            .open_table(GUARDIAN_BUNDLES_TABLE)
+            .expect("open bundles");
+        let by_block = read_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .expect("open by_block");
+
+        let mut hasher = Keccak256::new();
+        hasher.update(b"bundles:");
+        for entry in table.iter().expect("iter bundles") {
+            let (k, v) = entry.expect("row");
+            hasher.update(k.value());
+            hasher.update(u64::try_from(v.value().len()).unwrap_or(0).to_le_bytes());
+            hasher.update(v.value());
+        }
+        hasher.update(b"by_block:");
+        for entry in by_block.iter().expect("iter by_block") {
+            let (k, _unit) = entry.expect("idx row");
+            hasher.update(k.value());
+        }
+        hasher.finalize()
+    }
+
+    fn seed_active_bundles(journal: &ExecutionJournal, count: usize, blk: B256) -> Vec<[u8; 16]> {
+        let mut uuids = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut uuid = [0u8; 16];
+            let seq = u64::try_from(i).unwrap_or(0).saturating_add(1);
+            uuid[..8].copy_from_slice(&seq.to_be_bytes());
+            uuid[8..].copy_from_slice(&(seq ^ 0xa5a5_5a5a_1234_5678u64).to_be_bytes());
+            let rec = ActiveBundleRecord {
+                replacement_uuid: uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: blk,
+                tx_hash: B256::repeat_byte(u8::try_from(i % 251).unwrap_or(1)),
+                executable_id: ExecutableId(B256::repeat_byte(
+                    u8::try_from(i.saturating_add(7) % 251).unwrap_or(1),
+                )),
+                intent_seq: seq,
+                outstanding_builders: vec![
+                    "https://builder-a.example/".to_owned(),
+                    "https://builder-b.example/".to_owned(),
+                    "https://builder-c.example/".to_owned(),
+                ],
+            };
+            persist_active_bundle(journal, &rec).expect("seed bundle");
+            uuids.push(uuid);
+        }
+        uuids
+    }
+
+    fn reconcile_l1_bundle_cancellations_sequential_ref(
+        journal: &ExecutionJournal,
+        chain: Chain,
+        orphaned_block_hash: B256,
+        intent_seq: u64,
+        results: Vec<BundleCancelResult>,
+    ) -> Result<(usize, Option<(String, String)>), GuardianError> {
+        let mut fully_cancelled: usize = 0;
+        let mut first_failure: Option<(String, String)> = None;
+        for res in results {
+            if res.failed_builders.is_empty() {
+                remove_active_bundles(journal, &[res.replacement_uuid])?;
+                fully_cancelled = fully_cancelled.saturating_add(1);
+            } else {
+                let remaining_urls: Vec<String> = res
+                    .failed_builders
+                    .iter()
+                    .map(|(endpoint, _)| endpoint.to_owned())
+                    .collect();
+                if first_failure.is_none()
+                    && let Some((endpoint, detail)) = res.failed_builders.first()
+                {
+                    first_failure = Some((
+                        endpoint.to_owned(),
+                        format!(
+                            "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
+                            GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
+                            res.failed_builders.len()
+                        ),
+                    ));
+                }
+                update_active_bundle_builders(
+                    journal,
+                    &res.replacement_uuid,
+                    chain,
+                    orphaned_block_hash,
+                    intent_seq,
+                    remaining_urls,
+                )?;
+            }
+        }
+        Ok((fully_cancelled, first_failure))
+    }
+
+    #[test]
+    fn atomic_l1_bundle_cancel_reconciliation_matches_sequential_keccak_across_workloads() {
+        let blk = B256::repeat_byte(0xab);
+        let workloads: [(&str, usize, bool); 3] = [
+            ("normal_5_all_ack", 5, false),
+            ("stress_64_all_ack", 64, false),
+            ("mixed_64_half_partial_failure", 64, true),
+        ];
+
+        for (label, count, mixed) in workloads {
+            let dir_seq = TempDir::new().expect("seq tempdir");
+            let j_seq = ExecutionJournal::open(dir_seq.path().join("seq.redb")).expect("seq db");
+            let _ = init_guardian_tables(&j_seq).expect("init seq");
+            let uuids = seed_active_bundles(&j_seq, count, blk);
+
+            let dir_atm = TempDir::new().expect("atm tempdir");
+            let j_atm = ExecutionJournal::open(dir_atm.path().join("atm.redb")).expect("atm db");
+            let _ = init_guardian_tables(&j_atm).expect("init atm");
+            let uuids_atm = seed_active_bundles(&j_atm, count, blk);
+            assert_eq!(uuids, uuids_atm);
+
+            let make_results = || -> Vec<BundleCancelResult> {
+                uuids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &uuid)| {
+                        if mixed && i % 2 == 1 {
+                            BundleCancelResult {
+                                replacement_uuid: uuid,
+                                acknowledged_builders: vec![
+                                    "https://builder-a.example/".to_owned(),
+                                ],
+                                failed_builders: vec![
+                                    (
+                                        "https://builder-b.example/".to_owned(),
+                                        format!("timeout-b-{i}"),
+                                    ),
+                                    (
+                                        "https://builder-c.example/".to_owned(),
+                                        format!("503-c-{i}"),
+                                    ),
+                                ],
+                            }
+                        } else {
+                            BundleCancelResult {
+                                replacement_uuid: uuid,
+                                acknowledged_builders: vec![
+                                    "https://builder-a.example/".to_owned(),
+                                    "https://builder-b.example/".to_owned(),
+                                    "https://builder-c.example/".to_owned(),
+                                ],
+                                failed_builders: Vec::new(),
+                            }
+                        }
+                    })
+                    .collect()
+            };
+
+            let seq_out = reconcile_l1_bundle_cancellations_sequential_ref(
+                &j_seq,
+                Chain::EthereumMainnet,
+                blk,
+                999,
+                make_results(),
+            )
+            .expect("seq reconcile");
+            let atm_out = reconcile_l1_bundle_cancellations_atomic(
+                &j_atm,
+                Chain::EthereumMainnet,
+                blk,
+                999,
+                make_results(),
+            )
+            .expect("atomic reconcile");
+
+            assert_eq!(
+                atm_out, seq_out,
+                "{label}: outcome & first_failure must match"
+            );
+            assert_eq!(
+                dump_guardian_bundle_tables_keccak(&j_atm),
+                dump_guardian_bundle_tables_keccak(&j_seq),
+                "{label}: full redb table + secondary index Keccak-256 dump must match bit-for-bit"
+            );
+
+            let remaining_idx =
+                collect_active_bundles_for_block(&j_atm, Chain::EthereumMainnet, blk)
+                    .expect("collect remaining");
+            let expected_remaining = if mixed { count / 2 } else { 0 };
+            assert_eq!(
+                remaining_idx.len(),
+                expected_remaining,
+                "{label}: secondary index cardinality must match remaining active bundles"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_l1_bundle_cancel_handles_empty_and_missing_entries_with_seq_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("edge.redb")).expect("open db");
+        let _ = init_guardian_tables(&journal).expect("init");
+        let blk = B256::repeat_byte(0xcc);
+
+        // 1. Empty results is a no-op.
+        assert_eq!(
+            reconcile_l1_bundle_cancellations_atomic(
+                &journal,
+                Chain::EthereumMainnet,
+                blk,
+                1,
+                Vec::new(),
+            )
+            .expect("empty"),
+            (0, None)
+        );
+
+        // 2. Missing UUIDs: full removal succeeds and increments count; partial failure inserts
+        // fallback record + secondary index matching sequential behavior bit-for-bit.
+        let missing_rm = [0x11u8; 16];
+        let missing_partial = [0x22u8; 16];
+        let missing_results = vec![
+            BundleCancelResult {
+                replacement_uuid: missing_rm,
+                acknowledged_builders: vec!["https://builder-a.example/".to_owned()],
+                failed_builders: Vec::new(),
+            },
+            BundleCancelResult {
+                replacement_uuid: missing_partial,
+                acknowledged_builders: Vec::new(),
+                failed_builders: vec![(
+                    "https://builder-b.example/".to_owned(),
+                    "connection refused".to_owned(),
+                )],
+            },
+        ];
+        let dir_seq = TempDir::new().expect("seq tempdir");
+        let j_seq = ExecutionJournal::open(dir_seq.path().join("edge_seq.redb")).expect("seq db");
+        let _ = init_guardian_tables(&j_seq).expect("init seq");
+
+        let seq_missing = reconcile_l1_bundle_cancellations_sequential_ref(
+            &j_seq,
+            Chain::EthereumMainnet,
+            blk,
+            77,
+            missing_results.clone(),
+        )
+        .expect("seq missing");
+        let atm_missing = reconcile_l1_bundle_cancellations_atomic(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            77,
+            missing_results,
+        )
+        .expect("atm missing");
+        assert_eq!(atm_missing, seq_missing);
+        assert_eq!(
+            dump_guardian_bundle_tables_keccak(&journal),
+            dump_guardian_bundle_tables_keccak(&j_seq),
+            "missing-entry fallback records and secondary index must match sequentially"
+        );
+    }
+
+    #[test]
+    fn atomic_l1_bundle_cancel_rolls_back_atomically_on_corrupt_entry_and_cleans_stale_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("corrupt.redb")).expect("open db");
+        let _ = init_guardian_tables(&journal).expect("init");
+        let blk = B256::repeat_byte(0xcc);
+        let other_blk = B256::repeat_byte(0xdd);
+
+        // Full removal cleans secondary index on the record's stored block hash even when different
+        // from the trigger's orphaned_block_hash.
+        let cross_blk_uuid = [0x55u8; 16];
+        persist_active_bundle(
+            &journal,
+            &ActiveBundleRecord {
+                replacement_uuid: cross_blk_uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: other_blk,
+                tx_hash: B256::repeat_byte(0x55),
+                executable_id: ExecutableId(B256::repeat_byte(0x55)),
+                intent_seq: 80,
+                outstanding_builders: vec!["https://builder-a.example/".to_owned()],
+            },
+        )
+        .expect("persist cross block");
+        let (cancelled, failure) = reconcile_l1_bundle_cancellations_atomic(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            81,
+            vec![BundleCancelResult {
+                replacement_uuid: cross_blk_uuid,
+                acknowledged_builders: vec!["https://builder-a.example/".to_owned()],
+                failed_builders: Vec::new(),
+            }],
+        )
+        .expect("reconcile cross block");
+        assert_eq!((cancelled, failure), (1, None));
+        assert!(
+            collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, other_blk)
+                .expect("collect other_blk")
+                .is_empty(),
+            "secondary index entry on stored block hash must be removed"
+        );
+
+        // Corrupt JSON entry fails closed AND rolls back earlier mutations in the same batch.
+        let valid_uuid = [0x33u8; 16];
+        let corrupt_uuid = [0x44u8; 16];
+        persist_active_bundle(
+            &journal,
+            &ActiveBundleRecord {
+                replacement_uuid: valid_uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: blk,
+                tx_hash: B256::repeat_byte(0x33),
+                executable_id: ExecutableId(B256::repeat_byte(0x33)),
+                intent_seq: 88,
+                outstanding_builders: vec!["https://builder-a.example/".to_owned()],
+            },
+        )
+        .expect("persist valid");
+        {
+            let write_txn = journal.database().begin_write().expect("begin_write");
+            {
+                let mut table = write_txn
+                    .open_table(GUARDIAN_BUNDLES_TABLE)
+                    .expect("open bundles");
+                let _ = table
+                    .insert(&corrupt_uuid, b"{not valid json".as_slice())
+                    .expect("insert corrupt");
+            }
+            write_txn.commit().expect("commit corrupt");
+        }
+        let pre_err_digest = dump_guardian_bundle_tables_keccak(&journal);
+        let err = reconcile_l1_bundle_cancellations_atomic(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            89,
+            vec![
+                BundleCancelResult {
+                    replacement_uuid: valid_uuid,
+                    acknowledged_builders: vec!["https://builder-a.example/".to_owned()],
+                    failed_builders: Vec::new(),
+                },
+                BundleCancelResult {
+                    replacement_uuid: corrupt_uuid,
+                    acknowledged_builders: Vec::new(),
+                    failed_builders: vec![(
+                        "https://builder-b.example/".to_owned(),
+                        "timeout".to_owned(),
+                    )],
+                },
+            ],
+        )
+        .expect_err("corrupt JSON entry must fail closed");
+        assert!(
+            matches!(err, GuardianError::Storage(_)),
+            "expected Storage error on corrupt JSON, got {err:?}"
+        );
+        assert_eq!(
+            dump_guardian_bundle_tables_keccak(&journal),
+            pre_err_digest,
+            "atomic transaction rollback must preserve prior bundle state when a later entry is corrupt"
         );
     }
 
@@ -8610,6 +10243,341 @@ mod tests {
         assert!(
             max_seen.load(Ordering::SeqCst) <= 3,
             "concurrency must stay <= max_in_flight (3)"
+        );
+    }
+
+    fn test_addr_to_word(addr: Address) -> U256 {
+        let mut word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(addr.as_slice());
+        }
+        U256::from_be_bytes(word)
+    }
+
+    fn test_beacon_runtime_code(impl_addr: Address) -> Vec<u8> {
+        let mut code = Vec::with_capacity(29);
+        code.push(0x73);
+        code.extend_from_slice(impl_addr.as_slice());
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        code
+    }
+
+    fn test_canonical_pin(block_number: u64, hash_byte: u8, root_byte: u8) -> OverlayPin {
+        OverlayPin {
+            chain: Chain::Base,
+            canonical_block_number: block_number,
+            canonical_block_hash: B256::repeat_byte(hash_byte),
+            canonical_parent_hash: B256::repeat_byte(0x99),
+            canonical_state_root: B256::repeat_byte(root_byte),
+            preconf_index: None,
+            effective_timestamp: BASE_DENIM_TIMESTAMP.saturating_add(600),
+            effective_timestamp_ms: Some(
+                BASE_DENIM_TIMESTAMP
+                    .saturating_add(600)
+                    .saturating_mul(1_000),
+            ),
+            effective_base_fee_wei: 1_000_000_000,
+            prevrandao: B256::repeat_byte(0xCC),
+            reorg_epoch: 1,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FacetFixtureState {
+        Clean,
+        Tampered,
+    }
+
+    fn build_diamond_and_beacon_fixture(
+        state: FacetFixtureState,
+    ) -> (OfflineWitnessDb, SealedExecutable) {
+        use hpm_execution_ir::SealedDiamondFacetPin;
+        use hpm_sim::{OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        // Diamond runtime: slot = CALLDATALOAD(4); RETURN(SLOAD(slot))
+        let diamond_code: &[u8] = &[
+            0x60, 0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let proxy_stub: &[u8] = &[0x60, 0x01, 0x50, 0x00];
+        let diamond_addr = address!("0x7777777777777777777777777777777777777777");
+        let primary_facet = address!("0xf100000000000000000000000000000000000001");
+        let secondary_facet = address!("0xf100000000000000000000000000000000000002");
+        let primary_code = [0x60, 0x0a, 0x50, 0x00];
+        let secondary_code = [0x60, 0x0b, 0x50, 0x00];
+        let tampered_code = [0x60, 0xff, 0x50, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::new();
+        let _ = snap.insert_contract(diamond_addr, diamond_code, U256::ZERO, 1);
+        let _ = snap.insert_contract(
+            primary_facet,
+            match state {
+                FacetFixtureState::Clean => &primary_code,
+                FacetFixtureState::Tampered => &tampered_code,
+            },
+            U256::ZERO,
+            1,
+        );
+        let _ = snap.insert_contract(secondary_facet, &secondary_code, U256::ZERO, 1);
+
+        let mut selector_facets = Vec::new();
+        for idx in 0u8..8u8 {
+            let sel = [0xaa, 0xbb, 0x00, idx.saturating_add(1)];
+            let mut slot = [0u8; 32];
+            if let Some(dst) = slot.get_mut(0..4) {
+                dst.copy_from_slice(&sel);
+            }
+            let (f_addr, f_hash) = if idx % 2 == 0 {
+                (primary_facet, keccak256(primary_code))
+            } else {
+                (secondary_facet, keccak256(secondary_code))
+            };
+            snap.insert_storage(
+                diamond_addr,
+                U256::from_be_bytes(slot),
+                test_addr_to_word(f_addr),
+            );
+            selector_facets.push(SealedDiamondFacetPin {
+                selector: sel,
+                expected_facet_address: f_addr,
+                expected_facet_codehash: f_hash,
+            });
+        }
+
+        let mut code_pins = vec![SealedCodePin {
+            address: diamond_addr,
+            expected_runtime_codehash: keccak256(diamond_code),
+            invoked_selectors: selector_facets.iter().map(|f| f.selector).collect(),
+            proxy: SealedProxyExpectation::Eip2535Diamond { selector_facets },
+        }];
+
+        for b in 1u8..=2u8 {
+            let proxy_addr = Address::new([
+                0xb0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b,
+            ]);
+            let beacon_addr = Address::new([
+                0xb1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b,
+            ]);
+            let impl_addr = Address::new([
+                0xb2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b,
+            ]);
+
+            let impl_code = [0x60, 0x20u8.saturating_add(b), 0x50, 0x00];
+            let beacon_code = test_beacon_runtime_code(impl_addr);
+            let _ = snap.insert_contract(proxy_addr, proxy_stub, U256::ZERO, 1);
+            snap.insert_storage(
+                proxy_addr,
+                U256::from_be_bytes(EIP1967_BEACON_SLOT.0),
+                test_addr_to_word(beacon_addr),
+            );
+            let _ = snap.insert_contract(beacon_addr, &beacon_code, U256::ZERO, 1);
+            let _ = snap.insert_contract(impl_addr, &impl_code, U256::ZERO, 1);
+
+            code_pins.push(SealedCodePin {
+                address: proxy_addr,
+                expected_runtime_codehash: keccak256(proxy_stub),
+                invoked_selectors: Vec::new(),
+                proxy: SealedProxyExpectation::Eip1967Beacon {
+                    expected_beacon_address: Some(beacon_addr),
+                    expected_beacon_codehash: Some(keccak256(&beacon_code)),
+                    expected_impl_address: Some(impl_addr),
+                    expected_impl_codehash: keccak256(impl_code),
+                },
+            });
+        }
+
+        let mut exe = crate::signer::tests::eoa_executable(
+            address!("0x2222222222222222222222222222222222222222"),
+            0,
+            1,
+        );
+        exe.code_pins = code_pins;
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        (db, exe)
+    }
+
+    #[test]
+    fn sealed_pin_verifier_cold_and_warm_diamond_and_beacon_parity() {
+        let (db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Clean);
+        let pin = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        let mut cache = PinCodeVerificationCache::default();
+
+        // Cold verification populates cache after full verification succeeds.
+        verify_sealed_code_pins_with_cache(&db, &pin, Chain::Base, &exe, &mut cache)
+            .expect("cold Diamond+Beacon verification succeeds");
+        assert_eq!(cache.verified_plans.len(), 1);
+        assert!(cache.verified_addr_codehash.len() >= 7);
+        assert!(cache.verified_view_targets.len() >= 10);
+
+        // Warm verification hits verified_plans on the same canonical pin.
+        verify_sealed_code_pins_with_cache(&db, &pin, Chain::Base, &exe, &mut cache)
+            .expect("warm Diamond+Beacon verification succeeds");
+        assert_eq!(cache.verified_plans.len(), 1);
+
+        // A second distinct executable sharing the same Diamond+Beacons on the same canonical pin
+        // reuses cached address/view facts and commits cleanly.
+        let mut exe_two = exe.clone();
+        exe_two.id = ExecutableId(B256::repeat_byte(0x42));
+        verify_sealed_code_pins_with_cache(&db, &pin, Chain::Base, &exe_two, &mut cache)
+            .expect("second executable on same canonical pin succeeds");
+        assert_eq!(cache.verified_plans.len(), 2);
+    }
+
+    #[test]
+    fn pin_code_cache_rejects_tampered_bytecode_and_never_poisons_cache() {
+        let (tampered_db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Tampered);
+        let pin = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        let mut cache = PinCodeVerificationCache::default();
+
+        let err =
+            verify_sealed_code_pins_with_cache(&tampered_db, &pin, Chain::Base, &exe, &mut cache)
+                .expect_err("tampered facet bytecode must fail closed");
+        assert_eq!(err.diag_code(), DiagCode::E3032);
+        assert!(
+            cache.verified_plans.is_empty(),
+            "failed verification must never populate verified_plans"
+        );
+        assert!(
+            cache.verified_addr_codehash.is_empty(),
+            "failed verification must never populate verified_addr_codehash"
+        );
+        assert!(
+            cache.verified_codehashes.is_empty(),
+            "failed verification must never populate verified_codehashes"
+        );
+        assert!(
+            cache.verified_view_targets.is_empty(),
+            "failed verification must never populate verified_view_targets"
+        );
+    }
+
+    #[test]
+    fn pin_code_cache_invalidates_on_pin_change_and_never_caches_preconf_or_zero_roots() {
+        let (good_db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Clean);
+        let (tampered_db, _) = build_diamond_and_beacon_fixture(FacetFixtureState::Tampered);
+        let mut cache = PinCodeVerificationCache::default();
+
+        // Populate cache on canonical pin A.
+        let pin_a = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        verify_sealed_code_pins_with_cache(&good_db, &pin_a, Chain::Base, &exe, &mut cache)
+            .expect("pin A succeeds");
+        assert_eq!(cache.verified_plans.len(), 1);
+
+        // Changing canonical_block_hash invalidates cache immediately and fails closed on tampered DB.
+        let pin_diff_hash = test_canonical_pin(25_000_100, 0xAC, 0xBB);
+        assert!(
+            verify_sealed_code_pins_with_cache(
+                &tampered_db,
+                &pin_diff_hash,
+                Chain::Base,
+                &exe,
+                &mut cache,
+            )
+            .is_err(),
+            "changed block_hash must invalidate cache and fail closed"
+        );
+        assert!(cache.verified_plans.is_empty());
+
+        // Repopulate on pin A, then change canonical_state_root -> invalidates immediately.
+        verify_sealed_code_pins_with_cache(&good_db, &pin_a, Chain::Base, &exe, &mut cache)
+            .expect("repopulate pin A");
+        let pin_diff_root = test_canonical_pin(25_000_100, 0xAA, 0xBC);
+        assert!(
+            verify_sealed_code_pins_with_cache(
+                &tampered_db,
+                &pin_diff_root,
+                Chain::Base,
+                &exe,
+                &mut cache,
+            )
+            .is_err(),
+            "changed state_root must invalidate cache and fail closed"
+        );
+        assert!(cache.verified_plans.is_empty());
+
+        // Preconfirmation pin (`preconf_index.is_some()`), zero block_hash, and zero state_root
+        // must NEVER populate or read cache.
+        let mut preconf_pin = pin_a;
+        preconf_pin.preconf_index = Some(7);
+        let mut zero_hash_pin = pin_a;
+        zero_hash_pin.canonical_block_hash = B256::ZERO;
+        let mut zero_root_pin = pin_a;
+        zero_root_pin.canonical_state_root = B256::ZERO;
+
+        for non_cacheable in [preconf_pin, zero_hash_pin, zero_root_pin] {
+            verify_sealed_code_pins_with_cache(
+                &good_db,
+                &non_cacheable,
+                Chain::Base,
+                &exe,
+                &mut cache,
+            )
+            .expect("valid non-cacheable pin succeeds live");
+            assert!(
+                cache.active_pin.is_none(),
+                "non-cacheable pin must not set active_pin"
+            );
+            assert!(
+                cache.verified_plans.is_empty(),
+                "non-cacheable pin must not cache plans"
+            );
+            assert!(
+                verify_sealed_code_pins_with_cache(
+                    &tampered_db,
+                    &non_cacheable,
+                    Chain::Base,
+                    &exe,
+                    &mut cache,
+                )
+                .is_err(),
+                "non-cacheable pin must re-verify live and reject tampered state"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_code_cache_rejects_mutated_executable_with_same_id_and_enforces_bounds() {
+        let (good_db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Clean);
+        let pin = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        let mut cache = PinCodeVerificationCache::default();
+
+        verify_sealed_code_pins_with_cache(&good_db, &pin, Chain::Base, &exe, &mut cache)
+            .expect("untampered executable succeeds");
+
+        // Mutate a single facet's expected_facet_codehash while preserving the exact same `exe.id`!
+        let mut mutated = exe.clone();
+        if let Some(first_pin) = mutated.code_pins.first_mut()
+            && let SealedProxyExpectation::Eip2535Diamond { selector_facets } = &mut first_pin.proxy
+            && let Some(first_facet) = selector_facets.first_mut()
+        {
+            first_facet.expected_facet_codehash = B256::repeat_byte(0xFE);
+        }
+        assert_eq!(mutated.id, exe.id);
+        assert!(
+            verify_sealed_code_pins_with_cache(&good_db, &pin, Chain::Base, &mutated, &mut cache)
+                .is_err(),
+            "mutated code_pins reusing the same ExecutableId must miss cache and fail closed"
+        );
+
+        // Strict bound check: verifying > MAX_CACHED_VERIFIED_PLANS_PER_PIN plans stays bounded.
+        for idx in 0u32..300u32 {
+            let mut distinct = exe.clone();
+            let mut id_bytes = [0u8; 32];
+            if let Some(dst) = id_bytes.get_mut(28..32) {
+                dst.copy_from_slice(&idx.to_be_bytes());
+            }
+            distinct.id = ExecutableId(B256::from(id_bytes));
+            verify_sealed_code_pins_with_cache(&good_db, &pin, Chain::Base, &distinct, &mut cache)
+                .expect("distinct plan verifies");
+        }
+        assert!(
+            cache.verified_plans.len() <= MAX_CACHED_VERIFIED_PLANS_PER_PIN,
+            "verified_plans exceeded cap: {}",
+            cache.verified_plans.len()
+        );
+        assert!(
+            cache.verified_addr_codehash.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
+                && cache.verified_codehashes.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
+                && cache.verified_view_targets.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
         );
     }
 }

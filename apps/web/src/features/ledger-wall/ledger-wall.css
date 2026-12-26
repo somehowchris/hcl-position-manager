@@ -5,7 +5,7 @@
 
 .portfolio-ledger-row {
   position: relative;
-  min-block-size: 44px;
+  min-block-size: 40px;
 }
 
 .portfolio-ledger-row[aria-selected="true"] {
@@ -17,7 +17,7 @@
   position: absolute;
   inset-block: 0;
   inset-inline-start: 0;
-  border-inline-start: 3px solid var(--ember-ink);
+  border-inline-start: 3px solid var(--brand);
   pointer-events: none;
 }
 
@@ -97,88 +97,17 @@
   }
 }
 
-/* Velvet Dusk-Plum Operate-mode header band + frosted smoked-glass Fleet valuation tray. */
-.fleet-overview.operate-hero-band {
-  padding-block: .85rem .95rem;
+.fleet-body.workbench-route-content { padding-block-start: .95rem; }
+.fleet-overview-heading p, .fleet-selected-point dt { color: var(--ink-2); font-size: .8125rem; }
+.portfolio-ledger { background: var(--surface); border: 1px solid var(--hairline); }
+.portfolio-ledger-head { background: var(--well); }
+.portfolio-ledger-head [role="row"] { padding-block: .25rem; }
+.portfolio-ledger-risk [data-risk="critical"] { color: var(--tone-garnet-fg); background: var(--tone-garnet-bg); }
+@media (width >= 80rem) {
+  .portfolio-ledger-name { position: sticky; left: 0; background: inherit; z-index: 1; }
 }
-
-.fleet-body.workbench-route-content {
-  padding-block-start: .95rem;
-}
-
-.fleet-overview-inner {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: clamp(.85rem, 2.2vw, 2.25rem);
-}
-
-.fleet-overview-heading h1 {
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: clamp(1.75rem, 2.8vw, 2.35rem);
-  font-weight: 400;
-  letter-spacing: -0.03em;
-  line-height: 1.05;
-  text-wrap: balance;
-}
-
-.fleet-overview-heading p {
-  margin-block-start: .3rem;
-  color: var(--ink-2);
-  font-size: .875rem;
-}
-
-.fleet-overview-values {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: end;
-  gap: clamp(.85rem, 1.8vw, 1.65rem);
-  min-inline-size: 0;
-  padding: 0;
-}
-
-.fleet-overview-values dt,
-.fleet-selected-point dt {
-  color: var(--ink-2);
-  font-size: .75rem;
-  line-height: 1.3;
-}
-
-.fleet-primary-value dd {
-  margin-block-start: .15rem;
-}
-
-/* Three Voices Rule: Geist tabular lining numerals for every figure (never Instrument Serif). */
-.fleet-primary-value bdi {
-  font-family: var(--font-sans);
-  font-size: clamp(1.65rem, 2.5vw, 2.35rem);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums lining-nums;
-  letter-spacing: -.03em;
-  line-height: 1;
-  color: var(--ink);
-}
-
-.fleet-valuation-comparison {
-  display: grid;
-  gap: .25rem;
-  padding-inline-start: .9rem;
-  border-inline-start: 1px solid var(--rule);
-}
-
-.fleet-valuation-comparison dd {
-  color: var(--ink);
-  font-size: .875rem;
-  font-variant-numeric: tabular-nums;
-  font-weight: 500;
-}
-
-.fleet-gap-detail {
-  display: block;
-  color: var(--ink-2);
-  font-size: .75rem;
-  font-weight: 400;
+@media (pointer: coarse) {
+  .portfolio-ledger-row { min-block-size: 48px; }
 }
 
 .fleet-analysis {
@@ -201,13 +130,14 @@
 }
 
 .fleet-exceptions {
+  padding-block-start: 0;
   border-inline-start: 1px solid var(--rule);
   padding-inline-start: clamp(1rem, 2vw, 1.75rem);
 }
 
 .fleet-ledger-section {
   border-block-start: 1px solid var(--rule);
-  padding-block-start: 1.25rem;
+  padding-block-start: .625rem;
 }
 
 .fleet-card-head,
@@ -218,15 +148,12 @@
 }
 
 .fleet-ledger-toolbar {
-  padding: 0 0 .85rem;
+  padding: 0 0 .5rem;
   border-block-end: 0;
   background: transparent;
 }
 
-.fleet-card-body,
-.fleet-exceptions-body {
-  padding: .65rem 0 0;
-}
+.fleet-card-body { padding: 0; }
 
 .fleet-exceptions-body {
   padding-block: .25rem 0;
@@ -249,7 +176,7 @@
 
 .fleet-plot-selection {
   fill: none;
-  stroke: var(--signal-ink);
+  stroke: var(--brand);
 }
 
 .fleet-plot-selection line {
@@ -377,25 +304,7 @@
   }
 }
 
-@media (width < 52rem) {
-  .fleet-overview-inner {
-    grid-template-columns: minmax(0, 1fr);
-    gap: .85rem;
-  }
-}
-
 @media (width < 36rem) {
-  .fleet-overview-values {
-    grid-template-columns: minmax(0, .95fr) minmax(0, 1fr);
-    align-items: start;
-    gap: .65rem;
-  }
-
-  .fleet-primary-value dd > span > span {
-    flex-wrap: wrap;
-    gap: .2rem .35rem;
-  }
-
   .fleet-chart-note {
     max-inline-size: 60ch;
   }
@@ -422,3 +331,6 @@
     stroke: Highlight;
   }
 }
+
+.fleet-chart-note { font-size: .75rem; line-height: 1.35; }
+.fleet-selected-point strong { font-weight: 550; }

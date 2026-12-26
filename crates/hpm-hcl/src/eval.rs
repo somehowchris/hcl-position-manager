@@ -220,6 +220,71 @@ pub enum DecimalParseError {
     Overflow(String),
 }
 
+const POW10_U128: [u128; 39] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000_000,
+];
+
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
 /// Parses an exact base-10 decimal string (e.g. `"10.5"`, `"0.000001"`, `"1000"`) into smallest
 /// `U256` token units using `decimals` with **ZERO floating point** and **ZERO silent truncation**.
 ///
@@ -265,30 +330,73 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
         });
     }
 
-    let ten = U256::from(10u64);
-    let mut acc = U256::ZERO;
-
-    for b in int_part.bytes() {
-        let digit = u64::from(b.wrapping_sub(b'0'));
-        acc = acc
-            .checked_mul(ten)
-            .and_then(|v| v.checked_add(U256::from(digit)))
-            .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-    }
-
-    for b in frac_part.bytes() {
-        let digit = u64::from(b.wrapping_sub(b'0'));
-        acc = acc
-            .checked_mul(ten)
-            .and_then(|v| v.checked_add(U256::from(digit)))
-            .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-    }
-
     let pad_zeros = max_decimals.saturating_sub(frac_part.len());
-    for _ in 0..pad_zeros {
+    let total_digits = int_part.len().saturating_add(max_decimals);
+    if total_digits <= 38 {
+        let mut acc_u128 = 0u128;
+        for b in int_part.bytes().chain(frac_part.bytes()) {
+            let digit = u128::from(b.wrapping_sub(b'0'));
+            acc_u128 = acc_u128
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        }
+        if pad_zeros > 0 {
+            let factor = POW10_U128
+                .get(pad_zeros)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+            acc_u128 = acc_u128
+                .checked_mul(factor)
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        }
+        return Ok(U256::from(acc_u128));
+    }
+
+    let mut acc = U256::ZERO;
+    let mut chunk_val = 0u64;
+    let mut chunk_len = 0usize;
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        chunk_val = chunk_val
+            .saturating_mul(10)
+            .saturating_add(u64::from(b.wrapping_sub(b'0')));
+        chunk_len = chunk_len.saturating_add(1);
+        if chunk_len == 19 {
+            let mult = U256::from(POW10_U64[19]);
+            acc = acc
+                .checked_mul(mult)
+                .and_then(|v| v.checked_add(U256::from(chunk_val)))
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+            chunk_val = 0;
+            chunk_len = 0;
+        }
+    }
+    if chunk_len > 0 {
+        let mult = U256::from(
+            POW10_U64
+                .get(chunk_len)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?,
+        );
         acc = acc
-            .checked_mul(ten)
+            .checked_mul(mult)
+            .and_then(|v| v.checked_add(U256::from(chunk_val)))
             .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+    }
+
+    let mut rem_zeros = pad_zeros;
+    while rem_zeros > 0 {
+        let step = rem_zeros.min(19);
+        let mult = U256::from(
+            POW10_U64
+                .get(step)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?,
+        );
+        acc = acc
+            .checked_mul(mult)
+            .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        rem_zeros = rem_zeros.saturating_sub(step);
     }
 
     Ok(acc)
@@ -1190,8 +1298,29 @@ fn eval_traversal(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
-    let steps = arena
-        .traversal_ops(ops_range)
+    let ops = arena.traversal_ops(ops_range);
+
+    // Fast path: pure dotted `Var.a.b...` reference (e.g., `asset.weth_mainnet`,
+    // `position.p.receipt`, `swap.s.outputs.amount_out`) avoids `Step`, `Cow`, and `projection`.
+    if let ExprKind::Var(root_sym) = root_node.kind
+        && !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| matches!(op.kind, TraversalOpKind::GetAttr(_)))
+    {
+        let root_name = arena.resolve(root_sym)?;
+        let mut path: SmallVec<[&str; 4]> = SmallVec::with_capacity(ops.len());
+        for op in ops {
+            if let TraversalOpKind::GetAttr(sym) = op.kind {
+                path.push(arena.resolve(sym)?);
+            }
+        }
+        let mut value = resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?;
+        value.span = span;
+        return Some(value);
+    }
+
+    let steps = ops
         .iter()
         .map(|op| traversal_step(arena, op, diagnostics))
         .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
@@ -4101,88 +4230,675 @@ fn eval_leg_cap_alloc(
     Ok(max_post.saturating_sub(leg.current_value).min(upper_bound))
 }
 
-/// Computes the next strictly smaller iterate `T_next < t` that never jumps below the Knaster-Tarski
-/// greatest fixed point `T*` of `S(T) = total_current + sum_i a_i(T)` (`#465`).
-fn compute_knaster_tarski_next_total(
-    t: U256,
-    s_t: U256,
-    a_vals: &[U256],
-    upper_bounds: &[U256],
-    legs: &[CompoundSweepLeg],
-    total_current: U256,
-) -> Result<U256, CompoundSweepError> {
-    let bps_512 = U512::from(COMPOUND_BPS_SCALE);
-    let t_512 = U512::from(t);
-    let mut t_bp = total_current;
-    let mut sum_u_alloc = U256::ZERO;
-    let mut sum_a_current = U256::ZERO;
-    let mut w_a_sum: u128 = 0;
+/// Exact `(q, r)` decomposition of `t = 10_000 * q + r` (`0 <= r < 10_000`), using native `u128`
+/// arithmetic whenever `t <= u128::MAX` and exact `U256` division otherwise.
+#[derive(Clone, Copy)]
+enum BpsDivRem {
+    U128 { q: u128, r: u128 },
+    U256 { q: U256, r: u64 },
+}
 
-    for (leg, (&u_i, &a_i)) in legs.iter().zip(upper_bounds.iter().zip(a_vals.iter())) {
-        if u_i.is_zero() {
-            continue;
+impl BpsDivRem {
+    fn new(t: U256) -> Self {
+        u128::try_from(t).map_or_else(
+            |_| {
+                let (q, rem) = t.div_rem(U256::from(COMPOUND_BPS_SCALE));
+                Self::U256 {
+                    q,
+                    r: u64::try_from(rem).unwrap_or(0),
+                }
+            },
+            |t_128| {
+                let scale = u128::from(COMPOUND_BPS_SCALE);
+                Self::U128 {
+                    q: t_128 / scale,
+                    r: t_128 % scale,
+                }
+            },
+        )
+    }
+}
+
+/// Computes `floor(t * cap_bps / 10_000)` exactly from `BpsDivRem::new(t)` with zero `U512`
+/// divisions for any `cap_bps <= 10_000`.
+fn mul_bps_down_fast(div_rem: BpsDivRem, cap_bps: u64) -> Result<U256, CompoundSweepError> {
+    match div_rem {
+        BpsDivRem::U128 { q, r } => {
+            let w = u128::from(cap_bps);
+            let scale = u128::from(COMPOUND_BPS_SCALE);
+            let hi = q.checked_mul(w).ok_or(CompoundSweepError::Overflow)?;
+            let lo = r.checked_mul(w).ok_or(CompoundSweepError::Overflow)? / scale;
+            hi.checked_add(lo)
+                .map(U256::from)
+                .ok_or(CompoundSweepError::Overflow)
         }
-        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
-        let cap_wide = U512::from(cap_bps);
-        if a_i == u_i {
-            // Saturated at upper bound (`U`): highest `t < T` leaving `U` is
-            // `floor(((c_i + u_i) * 10_000 - 1) / w_i)`.
-            sum_u_alloc = sum_u_alloc
-                .checked_add(u_i)
+        BpsDivRem::U256 { q, r } => {
+            let hi = q
+                .checked_mul(U256::from(cap_bps))
                 .ok_or(CompoundSweepError::Overflow)?;
-            if !cap_wide.is_zero() {
-                let num =
-                    (U512::from(leg.current_value) + U512::from(u_i)) * bps_512 - U512::from(1u64);
-                let bp = num / cap_wide;
-                if bp < t_512
-                    && let Some(bp_u256) = u512_to_u256(bp)
-                    && bp_u256 > t_bp
-                {
-                    t_bp = bp_u256;
-                }
+            let lo =
+                r.checked_mul(cap_bps).ok_or(CompoundSweepError::Overflow)? / COMPOUND_BPS_SCALE;
+            hi.checked_add(U256::from(lo))
+                .ok_or(CompoundSweepError::Overflow)
+        }
+    }
+}
+
+/// Computes `floor(t * w_a_sum / 10_000)` in `U512` using a `u128` fast-path and exact `U512`
+/// fallback when `t > u128::MAX` or the intermediate product overflows `u128`.
+fn mul_bps_sum_down_wide(t: U256, w_a_sum: u128) -> U512 {
+    if w_a_sum == 0 {
+        return U512::ZERO;
+    }
+    if let Ok(t_128) = u128::try_from(t) {
+        let scale = u128::from(COMPOUND_BPS_SCALE);
+        let q = t_128 / scale;
+        let r = t_128 % scale;
+        if let Some(hi) = q.checked_mul(w_a_sum)
+            && let Some(rem_prod) = r.checked_mul(w_a_sum)
+            && let Some(total) = hi.checked_add(rem_prod / scale)
+        {
+            return U512::from(total);
+        }
+    }
+    (U512::from(t) * U512::from(w_a_sum)) / U512::from(COMPOUND_BPS_SCALE)
+}
+
+/// Computes `floor(base_const * 10_000 / denom)` clamped above by `t`, for `1 <= denom <= 10_000`.
+fn compute_linear_intercept_bound(base_const: U256, denom: u128, t: U256) -> U256 {
+    if denom == 0 {
+        return t;
+    }
+    if let Ok(b_128) = u128::try_from(base_const)
+        && let Some(num) = b_128.checked_mul(u128::from(COMPOUND_BPS_SCALE))
+        && let Some(quot) = num.checked_div(denom)
+    {
+        return U256::from(quot).min(t);
+    }
+    let t_lin_512 = (U512::from(base_const) * U512::from(COMPOUND_BPS_SCALE)) / U512::from(denom);
+    if t_lin_512 >= U512::from(t) {
+        t
+    } else {
+        u512_to_u256(t_lin_512).unwrap_or(t)
+    }
+}
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
+/// Returns `p = 10_000 / gcd(10_000, w)` such that `(t * w) % 10_000 == 0` iff `t % p == 0`.
+/// Defensively handles `w == 0` and `w >= 10_000`; every return value divides `10_000` (`1..=10_000`).
+fn bps_exact_period(w: u64) -> u64 {
+    let w_mod = w % COMPOUND_BPS_SCALE;
+    if w_mod == 0 {
+        return 1;
+    }
+    let g = gcd_u64(COMPOUND_BPS_SCALE, w_mod);
+    COMPOUND_BPS_SCALE
+        .checked_div(g)
+        .unwrap_or(COMPOUND_BPS_SCALE)
+}
+
+/// Updates `acc = lcm(acc, p)` for divisors of `10_000`; guaranteed `1 <= result <= 10_000`.
+fn lcm_bps_divisor(acc: u64, p: u64) -> u64 {
+    if acc <= 1 {
+        return p.clamp(1, COMPOUND_BPS_SCALE);
+    }
+    if p <= 1 {
+        return acc.min(COMPOUND_BPS_SCALE);
+    }
+    let g = gcd_u64(acc, p);
+    acc.checked_div(g)
+        .and_then(|q| q.checked_mul(p))
+        .unwrap_or(COMPOUND_BPS_SCALE)
+        .clamp(1, COMPOUND_BPS_SCALE)
+}
+
+#[derive(Clone, Copy)]
+enum CapBreakpoint {
+    AtOrAboveStart,
+    BelowStart(U256),
+}
+
+/// Computes `bp = floor(((current_value + delta) * 10_000 - 1) / cap_bps)` relative to `t_start`,
+/// using a `u128` fast-path and exact `U512` fallback when any operand or intermediate exceeds
+/// `u128::MAX`. `t <= bp` iff `floor(t * cap_bps / 10_000) < current_value + delta`.
+fn compute_cap_breakpoint(
+    current_value: U256,
+    delta: U256,
+    cap_bps: u64,
+    t_start: U256,
+) -> CapBreakpoint {
+    if cap_bps == 0 {
+        return CapBreakpoint::AtOrAboveStart;
+    }
+    if let (Ok(c_128), Ok(d_128)) = (u128::try_from(current_value), u128::try_from(delta))
+        && let Some(threshold) = c_128.checked_add(d_128)
+        && let Some(scaled) = threshold.checked_mul(u128::from(COMPOUND_BPS_SCALE))
+        && let Some(num) = scaled.checked_sub(1)
+        && let Some(bp_128) = num.checked_div(u128::from(cap_bps))
+    {
+        let bp = U256::from(bp_128);
+        return if bp >= t_start {
+            CapBreakpoint::AtOrAboveStart
+        } else {
+            CapBreakpoint::BelowStart(bp)
+        };
+    }
+    let threshold_512 = U512::from(current_value) + U512::from(delta);
+    let num_512 = (threshold_512 * U512::from(COMPOUND_BPS_SCALE)).saturating_sub(U512::from(1u64));
+    let bp_512 = num_512 / U512::from(cap_bps);
+    if bp_512 >= U512::from(t_start) {
+        CapBreakpoint::AtOrAboveStart
+    } else {
+        u512_to_u256(bp_512).map_or(CapBreakpoint::AtOrAboveStart, CapBreakpoint::BelowStart)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapLegState {
+    SaturatedU,
+    LinearA,
+    ZeroZ,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapEventKind {
+    // Ordered so at identical breakpoints `AToZ` shrinks `sum_a_current` before `UToA` adds to it.
+    AToZ,
+    UToZ,
+    UToA,
+}
+
+impl CapEventKind {
+    const fn tie_rank(self) -> u8 {
+        match self {
+            Self::AToZ => 0,
+            Self::UToZ => 1,
+            Self::UToA => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapEvent {
+    bp: U256,
+    leg_slot: usize,
+    kind: CapEventKind,
+}
+
+struct ActiveCapLeg {
+    orig_idx: usize,
+    current_value: U256,
+    upper_bound: U256,
+    cap_bps: u64,
+    state: CapLegState,
+    a_pos: usize,
+}
+
+struct CapSweepState {
+    active: Vec<ActiveCapLeg>,
+    a_list: Vec<usize>,
+    sum_u_alloc: U256,
+    sum_a_current: U256,
+    w_a_sum: u128,
+}
+
+impl CapSweepState {
+    fn add_to_linear(&mut self, leg_slot: usize) -> Result<(), CompoundSweepError> {
+        let Some(leg) = self.active.get_mut(leg_slot) else {
+            return Ok(());
+        };
+        leg.state = CapLegState::LinearA;
+        leg.a_pos = self.a_list.len();
+        self.a_list.push(leg_slot);
+        self.sum_a_current = self
+            .sum_a_current
+            .checked_add(leg.current_value)
+            .ok_or(CompoundSweepError::Overflow)?;
+        self.w_a_sum = self.w_a_sum.saturating_add(u128::from(leg.cap_bps));
+        Ok(())
+    }
+
+    fn remove_from_linear(&mut self, leg_slot: usize) {
+        let Some(leg) = self.active.get_mut(leg_slot) else {
+            return;
+        };
+        let pos = leg.a_pos;
+        let cur_val = leg.current_value;
+        let cap_bps = leg.cap_bps;
+        leg.state = CapLegState::ZeroZ;
+        leg.a_pos = usize::MAX;
+        self.sum_a_current = self.sum_a_current.saturating_sub(cur_val);
+        self.w_a_sum = self.w_a_sum.saturating_sub(u128::from(cap_bps));
+        if let Some(last_slot) = self.a_list.pop()
+            && pos < self.a_list.len()
+        {
+            if let Some(slot) = self.a_list.get_mut(pos) {
+                *slot = last_slot;
             }
-        } else if !a_i.is_zero() {
-            // Strictly linear interior (`A`): highest `t < T` entering `Z` is
-            // `floor(((c_i + 1) * 10_000 - 1) / w_i)`.
-            sum_a_current = sum_a_current
-                .checked_add(leg.current_value)
-                .ok_or(CompoundSweepError::Overflow)?;
-            w_a_sum = w_a_sum.saturating_add(u128::from(cap_bps));
-            if !cap_wide.is_zero() {
-                let num =
-                    (U512::from(leg.current_value) + U512::from(1u64)) * bps_512 - U512::from(1u64);
-                let bp = num / cap_wide;
-                if bp < t_512
-                    && let Some(bp_u256) = u512_to_u256(bp)
-                    && bp_u256 > t_bp
-                {
-                    t_bp = bp_u256;
-                }
+            if let Some(moved) = self.active.get_mut(last_slot) {
+                moved.a_pos = pos;
             }
         }
     }
 
-    if w_a_sum < u128::from(COMPOUND_BPS_SCALE) {
-        let base_const = total_current
-            .saturating_sub(sum_a_current)
-            .checked_add(sum_u_alloc)
-            .ok_or(CompoundSweepError::Overflow)?;
-        let denom = u128::from(COMPOUND_BPS_SCALE).saturating_sub(w_a_sum);
-        let t_lin_512 = (U512::from(base_const) * bps_512) / U512::from(denom);
-        let t_lin = if t_lin_512 >= t_512 {
-            t
-        } else {
-            u512_to_u256(t_lin_512).unwrap_or(t)
-        };
-        Ok(s_t.min(t_bp.max(t_lin)))
-    } else {
+    fn apply_event(&mut self, ev: CapEvent) -> Result<(), CompoundSweepError> {
+        match ev.kind {
+            CapEventKind::UToA => {
+                if let Some(leg) = self.active.get(ev.leg_slot) {
+                    self.sum_u_alloc = self.sum_u_alloc.saturating_sub(leg.upper_bound);
+                }
+                self.add_to_linear(ev.leg_slot)?;
+            }
+            CapEventKind::UToZ => {
+                if let Some(leg) = self.active.get_mut(ev.leg_slot) {
+                    self.sum_u_alloc = self.sum_u_alloc.saturating_sub(leg.upper_bound);
+                    leg.state = CapLegState::ZeroZ;
+                }
+            }
+            CapEventKind::AToZ => {
+                self.remove_from_linear(ev.leg_slot);
+            }
+        }
+        Ok(())
+    }
+
+    fn slope_one_period_lcm(&self) -> u64 {
+        let mut period_lcm: u64 = 1;
+        for &slot in &self.a_list {
+            if let Some(leg) = self.active.get(slot) {
+                period_lcm = lcm_bps_divisor(period_lcm, bps_exact_period(leg.cap_bps));
+                if period_lcm == COMPOUND_BPS_SCALE {
+                    break;
+                }
+            }
+        }
+        // Every per-leg period `10_000 / gcd(10_000, w_i)` divides `10_000`, so their LCM divides
+        // `10_000` and always satisfies `1 <= period_lcm <= 10_000`.
+        debug_assert!(
+            (1..=COMPOUND_BPS_SCALE).contains(&period_lcm),
+            "slope-1 period LCM must divide 10_000"
+        );
+        period_lcm
+    }
+
+    fn eval_exact_s(&self, t: U256, pos_const: U256) -> Result<U256, CompoundSweepError> {
+        let div_rem = BpsDivRem::new(t);
+        let mut s_t = pos_const;
+        for &slot in &self.a_list {
+            if let Some(leg) = self.active.get(slot) {
+                let max_post = mul_bps_down_fast(div_rem, leg.cap_bps)?;
+                let a_i = max_post
+                    .saturating_sub(leg.current_value)
+                    .min(leg.upper_bound);
+                s_t = s_t.checked_add(a_i).ok_or(CompoundSweepError::Overflow)?;
+            }
+        }
         Ok(s_t)
     }
 }
 
-/// Inner breakpoint-clamped Knaster-Tarski solver returning the exact greatest fixed point
-/// `allocs[i] = a_i(T*)` for fixed upper bounds `upper_bounds` (`#465`).
-fn solve_greatest_cap_fixed_point(
+/// Fallback Knaster-Tarski solver used only if a direct caller supplies synthetic `max_weight_bps >
+/// 10_000` (which `plan_compound_sweep` rejects up front). Preserves `eval_leg_cap_alloc` parity.
+fn solve_greatest_cap_fixed_point_over_bps_fallback(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    loop {
+        let mut total_u = U256::ZERO;
+        for amt in allocs.iter_mut() {
+            if !amt.is_zero() && *amt < min_economic_leg {
+                *amt = U256::ZERO;
+            }
+            total_u = total_u
+                .checked_add(*amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+        }
+        if total_u.is_zero() {
+            return Ok(());
+        }
+        let upper_bounds = Vec::from(&*allocs);
+        let mut t = total_current
+            .checked_add(total_u)
+            .ok_or(CompoundSweepError::Overflow)?;
+        let mut a_vals = vec![U256::ZERO; allocs.len()];
+        loop {
+            let mut s_t = total_current;
+            for ((leg, &u_i), slot) in legs.iter().zip(upper_bounds.iter()).zip(a_vals.iter_mut()) {
+                let a_i = eval_leg_cap_alloc(t, leg, u_i)?;
+                *slot = a_i;
+                s_t = s_t.checked_add(a_i).ok_or(CompoundSweepError::Overflow)?;
+            }
+            if s_t >= t {
+                allocs.copy_from_slice(&a_vals);
+                break;
+            }
+            t = s_t;
+        }
+        let mut dropped_any = false;
+        for amt in allocs.iter_mut() {
+            if !amt.is_zero() && *amt < min_economic_leg {
+                *amt = U256::ZERO;
+                dropped_any = true;
+            }
+        }
+        if !dropped_any {
+            return Ok(());
+        }
+    }
+}
+
+/// Solves the exact Knaster-Tarski greatest fixed point of the monotone thresholded cap operator
+/// `S_b(T) = total_current + sum_i b_i(T)` where `b_i(T) = a_i(T)` if `a_i(T) >= floor` else `0`
+/// (`floor = max(1, min_economic_leg)`), in `O(K log K)` over the `K` funded legs (`#458`, `#465`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass monotonic event sweep with O(K) fast-path, O(1) sandwich bounds, and exact O(1) slope-1 modulo jump"
+)]
+fn solve_greatest_cap_fixed_point_with_floor(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    let bps_scale_u256 = U256::from(COMPOUND_BPS_SCALE);
+    let mut total_u = U256::ZERO;
+    let mut funded_count = 0usize;
+    let mut has_over_bps = false;
+
+    for (leg, amt) in legs.iter().zip(allocs.iter_mut()) {
+        if !amt.is_zero() && *amt < min_economic_leg {
+            *amt = U256::ZERO;
+        }
+        if !amt.is_zero() {
+            total_u = total_u
+                .checked_add(*amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+            funded_count = funded_count.saturating_add(1);
+            if leg.max_weight_bps > bps_scale_u256 {
+                has_over_bps = true;
+            }
+        }
+    }
+    if total_u.is_zero() {
+        return Ok(());
+    }
+    if has_over_bps {
+        return solve_greatest_cap_fixed_point_over_bps_fallback(
+            allocs,
+            legs,
+            total_current,
+            min_economic_leg,
+        );
+    }
+
+    let t_start = total_current
+        .checked_add(total_u)
+        .ok_or(CompoundSweepError::Overflow)?;
+
+    // O(K) zero-allocation fast-path: since `a_i(t_start) <= u_i` and every funded leg already
+    // satisfies `u_i >= min_economic_leg`, `t_start` is a fixed point iff every funded leg is
+    // saturated (`a_i(t_start) == u_i`).
+    let init_div = BpsDivRem::new(t_start);
+    let mut all_saturated = true;
+    for (leg, &u_i) in legs.iter().zip(allocs.iter()) {
+        if u_i.is_zero() {
+            continue;
+        }
+        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
+        if cap_bps == 0 {
+            all_saturated = false;
+            break;
+        }
+        let max_post = mul_bps_down_fast(init_div, cap_bps)?;
+        let a_i = max_post.saturating_sub(leg.current_value).min(u_i);
+        if a_i < u_i {
+            all_saturated = false;
+            break;
+        }
+    }
+    if all_saturated {
+        return Ok(());
+    }
+
+    let floor = min_economic_leg.max(U256::from(1u64));
+    let mut sweep = CapSweepState {
+        active: Vec::with_capacity(funded_count),
+        a_list: Vec::with_capacity(funded_count),
+        sum_u_alloc: U256::ZERO,
+        sum_a_current: U256::ZERO,
+        w_a_sum: 0,
+    };
+    let mut events: Vec<CapEvent> = Vec::with_capacity(funded_count.saturating_mul(2));
+
+    for (orig_idx, (leg, amt)) in legs.iter().zip(allocs.iter_mut()).enumerate() {
+        let u_i = *amt;
+        if u_i.is_zero() {
+            continue;
+        }
+        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
+        if cap_bps == 0 {
+            *amt = U256::ZERO;
+            continue;
+        }
+        let bp_z = compute_cap_breakpoint(leg.current_value, floor, cap_bps, t_start);
+        let CapBreakpoint::BelowStart(z_bp) = bp_z else {
+            // Already below `floor` at `t_start`; monotone so it stays 0 for all `t <= t_start`.
+            *amt = U256::ZERO;
+            continue;
+        };
+        let bp_u = compute_cap_breakpoint(leg.current_value, u_i, cap_bps, t_start);
+        let leg_slot = sweep.active.len();
+        match bp_u {
+            CapBreakpoint::AtOrAboveStart => {
+                sweep.active.push(ActiveCapLeg {
+                    orig_idx,
+                    current_value: leg.current_value,
+                    upper_bound: u_i,
+                    cap_bps,
+                    state: CapLegState::LinearA,
+                    a_pos: usize::MAX,
+                });
+                sweep.add_to_linear(leg_slot)?;
+                if z_bp >= total_current {
+                    events.push(CapEvent {
+                        bp: z_bp,
+                        leg_slot,
+                        kind: CapEventKind::AToZ,
+                    });
+                }
+            }
+            CapBreakpoint::BelowStart(u_bp) => {
+                sweep.active.push(ActiveCapLeg {
+                    orig_idx,
+                    current_value: leg.current_value,
+                    upper_bound: u_i,
+                    cap_bps,
+                    state: CapLegState::SaturatedU,
+                    a_pos: usize::MAX,
+                });
+                sweep.sum_u_alloc = sweep
+                    .sum_u_alloc
+                    .checked_add(u_i)
+                    .ok_or(CompoundSweepError::Overflow)?;
+                if u_bp == z_bp {
+                    if u_bp >= total_current {
+                        events.push(CapEvent {
+                            bp: u_bp,
+                            leg_slot,
+                            kind: CapEventKind::UToZ,
+                        });
+                    }
+                } else {
+                    if u_bp >= total_current {
+                        events.push(CapEvent {
+                            bp: u_bp,
+                            leg_slot,
+                            kind: CapEventKind::UToA,
+                        });
+                    }
+                    if z_bp >= total_current {
+                        events.push(CapEvent {
+                            bp: z_bp,
+                            leg_slot,
+                            kind: CapEventKind::AToZ,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if sweep.active.is_empty() {
+        return Ok(());
+    }
+
+    // Descending by breakpoint; ties process `AToZ` before `UToA` to keep `sum_a_current` minimal.
+    events.sort_unstable_by(|a, b| {
+        b.bp.cmp(&a.bp)
+            .then_with(|| a.kind.tie_rank().cmp(&b.kind.tie_rank()))
+    });
+
+    let bps_scale_128 = u128::from(COMPOUND_BPS_SCALE);
+    let mut ev_idx = 0usize;
+    let mut t = t_start;
+
+    loop {
+        while let Some(&ev) = events.get(ev_idx)
+            && ev.bp >= t
+        {
+            sweep.apply_event(ev)?;
+            ev_idx = ev_idx.saturating_add(1);
+        }
+
+        // At `t == total_current`, non-negativity of `b_i` guarantees `S_b(t) >= t`.
+        if t == total_current {
+            break;
+        }
+
+        let next_bp = events.get(ev_idx).map_or(total_current, |ev| ev.bp);
+        let pos_const = total_current
+            .checked_add(sweep.sum_u_alloc)
+            .ok_or(CompoundSweepError::Overflow)?;
+        let lin_upper = mul_bps_sum_down_wide(t, sweep.w_a_sum);
+        let s_upper_512 =
+            (U512::from(pos_const) + lin_upper).saturating_sub(U512::from(sweep.sum_a_current));
+        let floor_slack = sweep.a_list.len().saturating_sub(1);
+        let s_lower_512 = s_upper_512.saturating_sub(U512::from(floor_slack));
+        let t_512 = U512::from(t);
+
+        if s_lower_512 >= t_512 {
+            break;
+        }
+
+        if s_upper_512 < t_512 {
+            let s_upper = u512_to_u256(s_upper_512).unwrap_or(t);
+            match sweep.w_a_sum.cmp(&bps_scale_128) {
+                std::cmp::Ordering::Less => {
+                    if pos_const < sweep.sum_a_current {
+                        t = s_upper.min(next_bp);
+                    } else {
+                        let base_const = pos_const.saturating_sub(sweep.sum_a_current);
+                        let denom = bps_scale_128.saturating_sub(sweep.w_a_sum);
+                        let t_lin = compute_linear_intercept_bound(base_const, denom, t);
+                        t = s_upper.min(next_bp.max(t_lin));
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    t = s_upper.min(next_bp);
+                }
+                std::cmp::Ordering::Greater => {
+                    t = s_upper;
+                }
+            }
+            continue;
+        }
+
+        // Exact O(1) slope-1 modulo jump: when `w_a_sum == 10_000` and `pos_const == sum_a_current`
+        // (`base_const == 0`), for every `x` in the constant-regime interval `(next_bp, t]`,
+        // `S_b(x) = sum_{i in A} floor(x * w_i / 10_000) == x` iff `10_000 | (x * w_i)` for every
+        // `i in A`, i.e., iff `L | x` where `L = lcm_i(10_000 / gcd(10_000, w_i))`. Hence no fixed
+        // point can exist in `(max(next_bp, t - t % L), t]`, and clamping at `next_bp` guarantees
+        // we never jump past a regime-changing breakpoint inside `(t - t % L, t)`.
+        if sweep.w_a_sum == bps_scale_128 && pos_const == sweep.sum_a_current {
+            let period_lcm = sweep.slope_one_period_lcm();
+            let rem = u128::try_from(t).map_or_else(
+                |_| {
+                    let (_, r_u256) = t.div_rem(U256::from(period_lcm));
+                    u64::try_from(r_u256).unwrap_or(0)
+                },
+                |t_128| u64::try_from(t_128 % u128::from(period_lcm)).unwrap_or(0),
+            );
+            if rem == 0 {
+                break;
+            }
+            let t_mod = t.saturating_sub(U256::from(rem));
+            t = t_mod.max(next_bp);
+            continue;
+        }
+
+        let s_t = sweep.eval_exact_s(t, pos_const)?;
+        if s_t >= t {
+            break;
+        }
+        if sweep.w_a_sum < bps_scale_128 {
+            if pos_const < sweep.sum_a_current {
+                t = s_t.min(next_bp);
+            } else {
+                let base_const = pos_const.saturating_sub(sweep.sum_a_current);
+                let denom = bps_scale_128.saturating_sub(sweep.w_a_sum);
+                let t_lin = compute_linear_intercept_bound(base_const, denom, t);
+                t = s_t.min(next_bp.max(t_lin));
+            }
+        } else {
+            t = s_t;
+        }
+    }
+
+    let final_div = BpsDivRem::new(t);
+    for leg in &sweep.active {
+        let val = match leg.state {
+            CapLegState::SaturatedU => leg.upper_bound,
+            CapLegState::ZeroZ => U256::ZERO,
+            CapLegState::LinearA => {
+                let max_post = mul_bps_down_fast(final_div, leg.cap_bps)?;
+                max_post
+                    .saturating_sub(leg.current_value)
+                    .min(leg.upper_bound)
+            }
+        };
+        if let Some(slot) = allocs.get_mut(leg.orig_idx) {
+            *slot = val;
+        }
+    }
+    Ok(())
+}
+
+/// Enforces every funded leg's `max_weight_bps` concentration cap against the **actual**
+/// post-sweep portfolio total (`total_current + sum(allocs)`) via exact breakpoint-clamped
+/// Knaster-Tarski greatest fixed-point iteration while preserving the `min_economic_leg` floor
+/// (`#458`, `#465`).
+fn enforce_exact_post_sweep_caps(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    solve_greatest_cap_fixed_point_with_floor(allocs, legs, total_current, min_economic_leg)
+}
+
+/// Test-only brute-force Knaster-Tarski reference matching the original fixed-point spec.
+#[cfg(test)]
+fn solve_greatest_cap_fixed_point_ref(
     allocs: &mut [U256],
     legs: &[CompoundSweepLeg],
     total_current: U256,
@@ -4197,12 +4913,10 @@ fn solve_greatest_cap_fixed_point(
     if total_u.is_zero() {
         return Ok(());
     }
-
     let mut t = total_current
         .checked_add(total_u)
         .ok_or(CompoundSweepError::Overflow)?;
-    let mut a_vals = vec![U256::ZERO; legs.len()];
-
+    let mut a_vals = vec![U256::ZERO; allocs.len()];
     loop {
         let mut s_t = total_current;
         for ((leg, &u_i), slot) in legs.iter().zip(upper_bounds.iter()).zip(a_vals.iter_mut()) {
@@ -4214,15 +4928,12 @@ fn solve_greatest_cap_fixed_point(
             allocs.copy_from_slice(&a_vals);
             return Ok(());
         }
-        t = compute_knaster_tarski_next_total(t, s_t, &a_vals, &upper_bounds, legs, total_current)?;
+        t = s_t;
     }
 }
 
-/// Enforces every funded leg's `max_weight_bps` concentration cap against the **actual**
-/// post-sweep portfolio total (`total_current + sum(allocs)`) via exact breakpoint-clamped
-/// Knaster-Tarski greatest fixed-point iteration while preserving the `min_economic_leg` floor
-/// (`#458`, `#465`).
-fn enforce_exact_post_sweep_caps(
+#[cfg(test)]
+fn enforce_exact_post_sweep_caps_ref(
     allocs: &mut [U256],
     legs: &[CompoundSweepLeg],
     total_current: U256,
@@ -4234,7 +4945,7 @@ fn enforce_exact_post_sweep_caps(
                 *amt = U256::ZERO;
             }
         }
-        solve_greatest_cap_fixed_point(allocs, legs, total_current)?;
+        solve_greatest_cap_fixed_point_ref(allocs, legs, total_current)?;
         let mut dropped_any = false;
         for amt in allocs.iter_mut() {
             if !amt.is_zero() && *amt < min_economic_leg {
@@ -4244,6 +4955,319 @@ fn enforce_exact_post_sweep_caps(
         }
         if !dropped_any {
             return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+fn make_cap_test_leg(i: usize, cur: U256, tgt: u64, cap: u64, apy: u64) -> CompoundSweepLeg {
+    CompoundSweepLeg {
+        id: format!("leg_{i}"),
+        current_value: cur,
+        target_weight_bps: U256::from(tgt),
+        max_weight_bps: U256::from(cap),
+        net_apy_bps: U256::from(apy),
+    }
+}
+
+#[test]
+fn knaster_tarski_slope_one_trap_5001_4999_matches_reference() {
+    let legs = vec![
+        make_cap_test_leg(0, U256::from(100_000u64), 5000, 5001, 900),
+        make_cap_test_leg(1, U256::from(100_000u64), 5000, 4999, 800),
+    ];
+    let mut got = vec![U256::from(5_001u64), U256::from(4_998u64)];
+    let mut want = got.clone();
+    let total_current = U256::from(200_000u64);
+
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "fast solver must succeed on slope-1 [5001, 4999]"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "reference solver must succeed on slope-1 [5001, 4999]"
+    );
+
+    assert_eq!(got, want, "slope-1 [5001, 4999] must match reference");
+    assert_eq!(
+        got,
+        vec![U256::from(40u64), U256::ZERO],
+        "greatest fixed point at T=200_040 leaves leg 0 at 40 and leg 1 at 0"
+    );
+}
+
+#[test]
+fn knaster_tarski_slope_one_event_breakpoint_strictly_inside_modulo_jump_interval() {
+    // At T = 209_999, both legs are in A with w_a_sum = 10_000, base_const = 0, L = 10_000,
+    // so T - T % L = 200_000. Leg 1 enters Z at bp = floor((102_501 * 10_000 - 1) / 4999) =
+    // 205_043, which lies strictly inside (200_000, 209_999), and the true greatest fixed point
+    // is T* = 205_041 > 200_000.
+    let legs = vec![
+        make_cap_test_leg(0, U256::from(97_500u64), 5000, 5001, 900),
+        make_cap_test_leg(1, U256::from(102_500u64), 5000, 4999, 800),
+    ];
+    let mut got = vec![U256::from(7_520u64), U256::from(2_479u64)];
+    let mut want = got.clone();
+    let total_current = U256::from(200_000u64);
+
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "fast solver must succeed on interior breakpoint slope-1 case"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "reference solver must succeed on interior breakpoint slope-1 case"
+    );
+
+    assert_eq!(
+        got, want,
+        "slope-1 jump must stop at interior breakpoint and find T* = 205_041"
+    );
+    let post_total = total_current
+        + got.first().copied().unwrap_or(U256::ZERO)
+        + got.get(1).copied().unwrap_or(U256::ZERO);
+    assert_eq!(
+        post_total,
+        U256::from(205_041u64),
+        "post total must equal T* = 205_041 strictly above T - T % L = 200_000"
+    );
+}
+
+#[test]
+fn knaster_tarski_u256_above_u128_max_fallback_exact_parity() {
+    let big_base = U256::from(1u64) << 140usize;
+    let big_delta = U256::from(1u64) << 132usize;
+    // Slope-1 trap above u128::MAX
+    let legs_slope1 = vec![
+        make_cap_test_leg(0, big_base, 5000, 5001, 900),
+        make_cap_test_leg(1, big_base, 5000, 4999, 800),
+    ];
+    let total_cur = big_base + big_base;
+    let mut got_s1 = vec![U256::from(5_555u64), U256::from(4_444u64)];
+    let mut want_s1 = got_s1.clone();
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got_s1, &legs_slope1, total_cur, U256::ZERO),
+        Ok(()),
+        "big slope-1 fast solver must succeed"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want_s1, &legs_slope1, total_cur, U256::ZERO),
+        Ok(()),
+        "big slope-1 reference solver must succeed"
+    );
+    assert_eq!(
+        got_s1, want_s1,
+        "U256 > u128::MAX slope-1 must match reference"
+    );
+
+    // Linear contraction + min_economic_leg cascade above u128::MAX (near 2^200)
+    let huge = U256::from(1u64) << 200usize;
+    let legs_huge = vec![
+        make_cap_test_leg(0, huge, 4000, 3500, 900),
+        make_cap_test_leg(1, huge + big_delta, 3000, 3200, 800),
+        make_cap_test_leg(2, huge * U256::from(2u64), 3000, 2800, 700),
+    ];
+    let total_huge = huge * U256::from(4u64) + big_delta;
+    let reward_huge = huge / U256::from(4u64);
+    let min_leg = big_delta / U256::from(8u64);
+    let mut got_h = vec![
+        reward_huge / U256::from(3u64),
+        reward_huge / U256::from(3u64),
+        reward_huge / U256::from(3u64),
+    ];
+    let mut want_h = got_h.clone();
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got_h, &legs_huge, total_huge, min_leg),
+        Ok(()),
+        "huge cascade fast solver must succeed"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want_h, &legs_huge, total_huge, min_leg),
+        Ok(()),
+        "huge cascade reference solver must succeed"
+    );
+    assert_eq!(
+        got_h, want_h,
+        "U256 > u128::MAX cascade must match reference"
+    );
+}
+
+#[test]
+fn knaster_tarski_min_economic_leg_cascade_and_weight_edges() {
+    // Defensive gcd/lcm period invariants for w == 0, 10_000, > 10_000, and arbitrary divisors
+    assert_eq!(gcd_u64(10_000, 0), 10_000, "gcd(10_000, 0) == 10_000");
+    assert_eq!(bps_exact_period(0), 1, "w == 0 period must be 1");
+    assert_eq!(
+        bps_exact_period(COMPOUND_BPS_SCALE),
+        1,
+        "w == 10_000 period must be 1"
+    );
+    assert_eq!(
+        bps_exact_period(COMPOUND_BPS_SCALE + 5001),
+        10_000,
+        "w > 10_000 period wraps mod 10_000"
+    );
+    for w in [
+        0u64, 1, 2, 5, 25, 100, 250, 500, 4999, 5000, 5001, 10_000, 15_000,
+    ] {
+        let p = bps_exact_period(w);
+        assert!(
+            (1..=COMPOUND_BPS_SCALE).contains(&p) && COMPOUND_BPS_SCALE.is_multiple_of(p),
+            "period {p} for w={w} must divide 10_000"
+        );
+        let l = lcm_bps_divisor(25, p);
+        assert!(
+            (1..=COMPOUND_BPS_SCALE).contains(&l) && COMPOUND_BPS_SCALE.is_multiple_of(l),
+            "lcm {l} must divide 10_000"
+        );
+    }
+
+    // Mixed w == 0, w == 10_000, exact U->Z boundary (u_i == min_economic_leg), and cascade
+    let legs = vec![
+        make_cap_test_leg(0, U256::from(10_000u64), 2500, 0, 900),
+        make_cap_test_leg(1, U256::from(10_000u64), 2500, 10_000, 850),
+        make_cap_test_leg(2, U256::from(10_000u64), 2500, 3_500, 800),
+        make_cap_test_leg(3, U256::from(10_000u64), 2500, 2_900, 750),
+        make_cap_test_leg(4, U256::from(10_000u64), 2500, 2_500, 700),
+    ];
+    let total_current = U256::from(50_000u64);
+    let min_leg = U256::from(2_000u64);
+    let mut got = vec![
+        U256::from(5_000u64),
+        U256::from(2_000u64),
+        U256::from(8_000u64),
+        U256::from(4_000u64),
+        U256::from(2_000u64),
+    ];
+    let mut want = got.clone();
+
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got, &legs, total_current, min_leg),
+        Ok(()),
+        "edge cascade fast solver must succeed"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, min_leg),
+        Ok(()),
+        "edge cascade reference solver must succeed"
+    );
+    assert_eq!(
+        got, want,
+        "w==0 / w==10_000 / min_economic_leg cascade must match reference"
+    );
+    assert_eq!(
+        got.first().copied(),
+        Some(U256::ZERO),
+        "w==0 leg must be zeroed"
+    );
+}
+
+#[test]
+fn knaster_tarski_deterministic_300_case_differential_vs_reference() {
+    // Deterministic SplitMix64 PRNG so every CI run checks the exact same 300 adversarial cases
+    // spanning slope-1 traps, interior breakpoints, cascades, w==0/10_000, and U256 > u128::MAX.
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    for case in 0..300usize {
+        let n = 1 + usize::try_from(next_u64() % 14).unwrap_or(1);
+        let force_slope1 = case.is_multiple_of(5) && n >= 2;
+        let force_huge = case.is_multiple_of(17);
+        let scale_shift: usize = if force_huge {
+            135
+        } else if case.is_multiple_of(7) {
+            0
+        } else {
+            usize::try_from(next_u64() % 24).unwrap_or(0)
+        };
+
+        let mut legs = Vec::with_capacity(n);
+        let mut init_allocs = Vec::with_capacity(n);
+        let mut total_current = U256::ZERO;
+
+        let mut rem_bps = COMPOUND_BPS_SCALE;
+        for i in 0..n {
+            let cur_raw = next_u64() % 50_000;
+            let cur = U256::from(cur_raw) << scale_shift;
+            total_current = total_current.saturating_add(cur);
+
+            let cap = if force_slope1 && i < 2 {
+                if i == 0 {
+                    let c = 1 + (next_u64() % 9_999);
+                    rem_bps = COMPOUND_BPS_SCALE.saturating_sub(c);
+                    c
+                } else {
+                    rem_bps
+                }
+            } else {
+                match next_u64() % 12 {
+                    0 => 0,
+                    1 => COMPOUND_BPS_SCALE,
+                    _ => 1 + (next_u64() % COMPOUND_BPS_SCALE),
+                }
+            };
+
+            let u_raw = if next_u64().is_multiple_of(6) {
+                0
+            } else {
+                1 + (next_u64() % 25_000)
+            };
+            let u_val = U256::from(u_raw) << scale_shift;
+            legs.push(make_cap_test_leg(
+                i,
+                cur,
+                1000,
+                cap,
+                500 + u64::try_from(i).unwrap_or(0),
+            ));
+            init_allocs.push(u_val);
+        }
+
+        let min_leg = if next_u64().is_multiple_of(3) {
+            U256::ZERO
+        } else {
+            U256::from(1 + (next_u64() % 5_000)) << scale_shift
+        };
+
+        let mut got = init_allocs.clone();
+        let mut want = init_allocs;
+        let r_got = enforce_exact_post_sweep_caps(&mut got, &legs, total_current, min_leg);
+        let r_want = enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, min_leg);
+        assert_eq!(r_got, r_want, "case {case}: error mismatch");
+        assert_eq!(got, want, "case {case}: alloc mismatch");
+
+        if !force_huge && case < 40 {
+            let mode = [
+                CompoundSweepMode::UnderweightRebalance,
+                CompoundSweepMode::Proportional,
+                CompoundSweepMode::HighestApy,
+                CompoundSweepMode::PerPosition,
+            ]
+            .get(case % 4)
+            .copied()
+            .unwrap_or(CompoundSweepMode::HighestApy);
+            let reward = U256::from(1 + (next_u64() % 50_000));
+            let gas = U256::from(next_u64() % 50);
+            let plan_res = plan_compound_sweep(reward, gas, U256::from(100u64), n, mode, &legs);
+            assert!(plan_res.is_ok(), "case {case}: sweep must succeed");
+            if let Ok(plan) = plan_res {
+                assert_eq!(
+                    plan.total_allocated + plan.unallocated_dust,
+                    reward,
+                    "case {case}: conservation violated"
+                );
+            }
         }
     }
 }
@@ -4277,7 +5301,500 @@ fn top_up_selected_legs(
     }
 }
 
-fn waterfill_proportional_subset(
+/// Overflow-proof 576-bit unsigned accumulator (`hi * 2^512 + lo`) for exact integer waterfill
+/// pruning bounds without floating-point arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct U576 {
+    hi: u64,
+    lo: U512,
+}
+
+impl U576 {
+    const ZERO: Self = Self {
+        hi: 0,
+        lo: U512::ZERO,
+    };
+
+    const fn from_u512(lo: U512) -> Self {
+        Self { hi: 0, lo }
+    }
+
+    const fn add_u512(&mut self, rhs: U512) {
+        let (sum, carry) = self.lo.overflowing_add(rhs);
+        self.lo = sum;
+        if carry {
+            self.hi = self.hi.saturating_add(1);
+        }
+    }
+}
+
+/// Exact `floor(a * b / d)` with a zero-overhead `u128` fast path when all operands fit in `u64`.
+#[inline]
+fn mul_div_down_exact(a: U256, b: U256, d: U256) -> Result<U256, CompoundSweepError> {
+    let [a0, a1, a2, a3] = *a.as_limbs();
+    let [b0, b1, b2, b3] = *b.as_limbs();
+    let [d0, d1, d2, d3] = *d.as_limbs();
+    if (a1 | a2 | a3 | b1 | b2 | b3 | d1 | d2 | d3) == 0 && d0 != 0 {
+        let q = (u128::from(a0) * u128::from(b0)) / u128::from(d0);
+        if let Ok(q64) = u64::try_from(q) {
+            return Ok(U256::from(q64));
+        }
+    }
+    checked_mul_div_u256(
+        [a0, a1, a2, a3],
+        [b0, b1, b2, b3],
+        [d0, d1, d2, d3],
+        Rounding::Down,
+    )
+    .map(U256::from_limbs)
+    .map_err(|_| CompoundSweepError::Overflow)
+}
+
+/// Reusable scratch buffers for zero-allocation-per-round proportional waterfill.
+struct WaterfillScratch {
+    alloc_buf: Vec<U256>,
+    uncapped: Vec<usize>,
+}
+
+impl WaterfillScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            alloc_buf: Vec::with_capacity(cap),
+            uncapped: Vec::with_capacity(cap),
+        }
+    }
+}
+
+/// Unconditional upper bound on the number of waterfill rounds `R_+` in which the tail leg
+/// `active[k - 1]` receives `floor(B_r * w_{k-1} / W_r) >= 1` up to and including the first round
+/// reaching `min_leg`.
+///
+/// In every such round before the final round, `W_{r+1} * B_{r+1} < (9 / 16) * W_r * B_r`, while
+/// at the final round `W_{r*} * B_{r*} >= w_{k-1}`. Since `log2(16 / 9) > 83 / 100`,
+/// `R_+ <= 1 + floor(net_bits * 100 / 83)` and trivially `R_+ <= min(k, min_leg)`.
+fn waterfill_positive_rounds_upper_bound(
+    weight_sum: U256,
+    reward_pool: U256,
+    w_last: U256,
+    min_leg: U256,
+    k: usize,
+) -> u64 {
+    let sum_weight_bits = u64::try_from(weight_sum.bit_len()).unwrap_or(256);
+    let pool_bits = u64::try_from(reward_pool.bit_len()).unwrap_or(256);
+    let tail_weight_bits = u64::try_from(w_last.bit_len()).unwrap_or(1);
+    let net_bits = sum_weight_bits
+        .saturating_add(pool_bits)
+        .saturating_sub(tail_weight_bits)
+        .saturating_add(1);
+    let pot_bound = 1u64.saturating_add(net_bits.saturating_mul(100) / 83);
+    let k_u64 = u64::try_from(k).unwrap_or(u64::MAX);
+    let m_u64 = u64::try_from(min_leg).unwrap_or(u64::MAX);
+    pot_bound.min(k_u64).min(m_u64)
+}
+
+/// Precomputed prefix metadata over `active` sorted in exact canonical reverse-drop / dust order
+/// `(weight DESC, id ASC)` with unique `(weight, id)` pairs.
+struct SweepPrefixCtx<'a> {
+    reward_pool: U256,
+    min_leg: U256,
+    active: &'a [usize],
+    weights: &'a [U256],
+    headrooms: &'a [U256],
+    prefix_w: &'a [U256],
+    min_ratio_pos: &'a [usize],
+    prefix_h_ok_len: usize,
+}
+
+impl SweepPrefixCtx<'_> {
+    #[inline]
+    fn weight_at(&self, pos: usize) -> U256 {
+        self.active
+            .get(pos)
+            .and_then(|&idx| self.weights.get(idx))
+            .copied()
+            .unwrap_or(U256::ZERO)
+    }
+
+    #[inline]
+    fn headroom_at(&self, pos: usize) -> U256 {
+        self.active
+            .get(pos)
+            .and_then(|&idx| self.headrooms.get(idx))
+            .copied()
+            .unwrap_or(U256::ZERO)
+    }
+
+    #[inline]
+    fn prefix_weight(&self, k: usize) -> U256 {
+        self.prefix_w.get(k).copied().unwrap_or(U256::ZERO)
+    }
+
+    /// Exact `O(1)` test for whether zero legs in `active[..k]` hit their headroom cap in Round 1.
+    #[inline]
+    fn no_cap_round1(&self, k: usize) -> bool {
+        let Some(pos) = k
+            .checked_sub(1)
+            .and_then(|i| self.min_ratio_pos.get(i).copied())
+        else {
+            return true;
+        };
+        let w_min = self.weight_at(pos);
+        let h_min = self.headroom_at(pos);
+        let w_sum = self.prefix_weight(k);
+        U512::from(self.reward_pool) * U512::from(w_min) < U512::from(h_min) * U512::from(w_sum)
+    }
+
+    /// Exact `O(1)` decision of whether `active[..k]` has zero sub-dust legs when `no_cap_round1(k)`
+    /// holds (single-round waterfill plus deterministic tail dust saturation).
+    #[inline]
+    fn no_cap_prefix_passes(&self, k: usize) -> bool {
+        if k <= self.prefix_h_ok_len {
+            return true;
+        }
+        let Some(last_pos) = k.checked_sub(1) else {
+            return false;
+        };
+        let w_last = self.weight_at(last_pos);
+        let w_sum = self.prefix_weight(k);
+        U512::from(self.reward_pool) * U512::from(w_last)
+            >= U512::from(self.min_leg) * U512::from(w_sum)
+    }
+
+    /// Monotone exact necessary condition for prefix `active[..k]` to satisfy `amt(last) >= min_leg`
+    /// under a uniform per-leg rounding-loss upper bound `c_loss < min_leg`:
+    /// `sum_{i=0..k} min(h_i * w_{k-1}, min_leg * w_i) <= (reward_pool + (k - 1) * c_loss) * w_{k-1}`.
+    fn loose_g_feasible(&self, k: usize, c_loss: u64) -> bool {
+        let Some(last_pos) = k.checked_sub(1) else {
+            return true;
+        };
+        let w_last = self.weight_at(last_pos);
+        let w_first = self.weight_at(0);
+        let k_minus_1 = u64::try_from(last_pos).unwrap_or(u64::MAX);
+
+        if let (Ok(b64), Ok(m64), Ok(wl64), Ok(_w0_64)) = (
+            u64::try_from(self.reward_pool),
+            u64::try_from(self.min_leg),
+            u64::try_from(w_last),
+            u64::try_from(w_first),
+        ) {
+            let rhs_opt = u128::from(k_minus_1)
+                .checked_mul(u128::from(c_loss))
+                .and_then(|extra| u128::from(b64).checked_add(extra))
+                .and_then(|budget| budget.checked_mul(u128::from(wl64)));
+            if let Some(rhs_u128) = rhs_opt {
+                let wl128 = u128::from(wl64);
+                let m128 = u128::from(m64);
+                let mut lhs_u128 = 0u128;
+                for pos in 0..k {
+                    let wi = u64::try_from(self.weight_at(pos)).unwrap_or(u64::MAX);
+                    let mw = m128 * u128::from(wi);
+                    let hi = self.headroom_at(pos);
+                    let term = u128::try_from(hi)
+                        .ok()
+                        .and_then(|h128| h128.checked_mul(wl128))
+                        .map_or(mw, |hw| hw.min(mw));
+                    let Some(next) = lhs_u128.checked_add(term) else {
+                        return false;
+                    };
+                    if next > rhs_u128 {
+                        return false;
+                    }
+                    lhs_u128 = next;
+                }
+                return true;
+            }
+        }
+
+        let tail_w_512 = U512::from(w_last);
+        let min_leg_512 = U512::from(self.min_leg);
+        let mut rhs = U576::from_u512(U512::from(self.reward_pool) * tail_w_512);
+        let loss_scale = U512::from(u128::from(k_minus_1) * u128::from(c_loss));
+        rhs.add_u512(loss_scale * tail_w_512);
+        let mut lhs = U576::ZERO;
+        for pos in 0..k {
+            let weight_512 = U512::from(self.weight_at(pos));
+            let cap_512 = U512::from(self.headroom_at(pos));
+            let term = (cap_512 * tail_w_512).min(min_leg_512 * weight_512);
+            lhs.add_u512(term);
+            if lhs > rhs {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Tight exact per-`k` necessary condition (using exact Round-1 share `q1 < min_leg` and
+    /// `w_i % w_{k-1}` residue bounds) ruling out infeasible prefixes without running waterfill.
+    fn tight_feasible(&self, k: usize, q1: U256) -> bool {
+        let Some(last_pos) = k.checked_sub(1) else {
+            return true;
+        };
+        let w_last = self.weight_at(last_pos);
+        let w_first = self.weight_at(0);
+        let w_sum = self.prefix_weight(k);
+        let rem_q = self
+            .min_leg
+            .saturating_sub(q1)
+            .saturating_sub(U256::from(1u64));
+        let rmax =
+            waterfill_positive_rounds_upper_bound(w_sum, self.reward_pool, w_last, self.min_leg, k);
+        let rmax_before_rstar = rmax.saturating_sub(1);
+        let rem_rounds_cap = if q1.is_zero() {
+            rmax_before_rstar
+        } else {
+            rmax_before_rstar.saturating_sub(1)
+        };
+        let rem_rounds = rem_rounds_cap.min(u64::try_from(rem_q).unwrap_or(u64::MAX));
+
+        if let (Ok(b64), Ok(m64), Ok(wl64), Ok(_w0_64), Ok(q1_64), Ok(rem_q64)) = (
+            u64::try_from(self.reward_pool),
+            u64::try_from(self.min_leg),
+            u64::try_from(w_last),
+            u64::try_from(w_first),
+            u64::try_from(q1),
+            u64::try_from(rem_q),
+        ) && wl64 != 0
+        {
+            let wl128 = u128::from(wl64);
+            let m128 = u128::from(m64);
+            let q1_128 = u128::from(q1_64);
+            let rem_q128 = u128::from(rem_q64);
+            let rem_rounds_w = u128::from(rem_rounds) * wl128;
+            let mut lhs_u128 = 0u128;
+            let mut rhs_u128 = u128::from(b64) * wl128;
+            let mut u128_valid = true;
+
+            for pos in 0..k {
+                let wi64 = u64::try_from(self.weight_at(pos)).unwrap_or(u64::MAX);
+                let mw = m128 * u128::from(wi64);
+                let hi = self.headroom_at(pos);
+                let term = u128::try_from(hi)
+                    .ok()
+                    .and_then(|h128| h128.checked_mul(wl128))
+                    .map_or(mw, |hw| hw.min(mw));
+                let Some(next_lhs) = lhs_u128.checked_add(term) else {
+                    u128_valid = false;
+                    break;
+                };
+                lhs_u128 = next_lhs;
+                if pos < last_pos {
+                    let mod_w = wi64 % wl64;
+                    if mod_w != 0 {
+                        let mod_w128 = u128::from(mod_w);
+                        let l1 = if q1_64 == 0 {
+                            0u128
+                        } else {
+                            (q1_128 * mod_w128) % wl128
+                        };
+                        let l_rest = rem_rounds_w.min(rem_q128 * mod_w128);
+                        let Some(next_rhs) = rhs_u128.checked_add(l1 + l_rest) else {
+                            u128_valid = false;
+                            break;
+                        };
+                        rhs_u128 = next_rhs;
+                    }
+                }
+            }
+            if u128_valid {
+                return lhs_u128 <= rhs_u128;
+            }
+        }
+
+        let tail_w_512 = U512::from(w_last);
+        let min_leg_512 = U512::from(self.min_leg);
+        let q1_512 = U512::from(q1);
+        let rem_q_512 = U512::from(rem_q);
+        let rem_rounds_w = U512::from(rem_rounds) * tail_w_512;
+        let mut lhs = U576::ZERO;
+        let mut rhs = U576::from_u512(U512::from(self.reward_pool) * tail_w_512);
+
+        for pos in 0..k {
+            let wi = self.weight_at(pos);
+            let weight_512 = U512::from(wi);
+            let cap_512 = U512::from(self.headroom_at(pos));
+            lhs.add_u512((cap_512 * tail_w_512).min(min_leg_512 * weight_512));
+            if pos < last_pos && !w_last.is_zero() {
+                let mod_w = wi % w_last;
+                if !mod_w.is_zero() {
+                    let mod_w_512 = U512::from(mod_w);
+                    if !q1.is_zero() {
+                        rhs.add_u512((q1_512 * mod_w_512) % tail_w_512);
+                    }
+                    rhs.add_u512(rem_rounds_w.min(rem_q_512 * mod_w_512));
+                }
+            }
+        }
+        lhs <= rhs
+    }
+
+    /// Contracts upper bound `k_hi` using exact fixed-point `q_min` tightening and monotone
+    /// exponential-backoff binary search on [`Self::loose_g_feasible`].
+    fn contract_upper_bound(&self, mut k_hi: usize) -> Result<usize, CompoundSweepError> {
+        for _ in 0..8usize {
+            let Some(last_pos) = k_hi.checked_sub(1) else {
+                return Ok(0);
+            };
+            let w_last = self.weight_at(last_pos);
+            let w_sum = self.prefix_weight(k_hi);
+            let q_min = mul_div_down_exact(self.reward_pool, w_last, w_sum)?;
+            if q_min >= self.min_leg {
+                return Ok(k_hi);
+            }
+            let rmax = waterfill_positive_rounds_upper_bound(
+                w_sum,
+                self.reward_pool,
+                w_last,
+                self.min_leg,
+                k_hi,
+            );
+            let m_cap = if q_min.is_zero() {
+                self.min_leg.saturating_sub(U256::from(1u64))
+            } else {
+                self.min_leg.saturating_sub(q_min)
+            };
+            let c_loss = rmax
+                .saturating_sub(1)
+                .min(u64::try_from(m_cap).unwrap_or(u64::MAX));
+            if self.loose_g_feasible(k_hi, c_loss) {
+                break;
+            }
+
+            let mut step = 1usize;
+            let mut hi = last_pos;
+            let mut lo = last_pos;
+            while lo > 0 && !self.loose_g_feasible(lo, c_loss) {
+                hi = lo.saturating_sub(1);
+                lo = lo.saturating_sub(step);
+                step = step.saturating_mul(2);
+            }
+            while lo < hi {
+                let mid = lo.saturating_add((hi.saturating_sub(lo)).div_ceil(2));
+                if self.loose_g_feasible(mid, c_loss) {
+                    lo = mid;
+                } else {
+                    hi = mid.saturating_sub(1);
+                }
+            }
+            if lo == k_hi {
+                break;
+            }
+            k_hi = lo;
+        }
+        Ok(k_hi)
+    }
+
+    /// Runs exact multi-round waterfill on `active[..k]` reusing `scratch` with zero per-round
+    /// heap allocations and zero sorting (`active` is already sorted in exact dust order).
+    fn waterfill_prefix(
+        &self,
+        k: usize,
+        scratch: &mut WaterfillScratch,
+    ) -> Result<(), CompoundSweepError> {
+        scratch.alloc_buf.clear();
+        scratch.alloc_buf.resize(k, U256::ZERO);
+        scratch.uncapped.clear();
+        scratch.uncapped.extend(0..k);
+
+        let mut remaining = self.reward_pool;
+        let mut weight_sum = self.prefix_weight(k);
+
+        while !remaining.is_zero() && !scratch.uncapped.is_empty() {
+            if weight_sum.is_zero() {
+                break;
+            }
+            let round_budget = remaining;
+            let mut distributed = U256::ZERO;
+            let mut capped_weight_sum = U256::ZERO;
+            let mut any_capped = false;
+            let mut write_idx = 0usize;
+            let uncapped_len = scratch.uncapped.len();
+
+            for read_idx in 0..uncapped_len {
+                let Some(&pos) = scratch.uncapped.get(read_idx) else {
+                    break;
+                };
+                let w = self.weight_at(pos);
+                let Some(cur_alloc) = scratch.alloc_buf.get_mut(pos) else {
+                    continue;
+                };
+                let room = self.headroom_at(pos).saturating_sub(*cur_alloc);
+                let share = mul_div_down_exact(round_budget, w, weight_sum)?;
+
+                if share.is_zero() && !room.is_zero() {
+                    // Weights are non-increasing and every uncapped leg has positive remaining
+                    // headroom (`room >= 1`), so all subsequent uncapped legs also receive `0`.
+                    if write_idx == read_idx {
+                        write_idx = uncapped_len;
+                    } else {
+                        for tail_idx in read_idx..uncapped_len {
+                            let Some(&tail_pos) = scratch.uncapped.get(tail_idx) else {
+                                break;
+                            };
+                            if let Some(slot) = scratch.uncapped.get_mut(write_idx) {
+                                *slot = tail_pos;
+                            }
+                            write_idx = write_idx.saturating_add(1);
+                        }
+                    }
+                    break;
+                }
+
+                if share >= room {
+                    *cur_alloc = cur_alloc.saturating_add(room);
+                    distributed = distributed.saturating_add(room);
+                    capped_weight_sum = capped_weight_sum.saturating_add(w);
+                    any_capped = true;
+                } else {
+                    *cur_alloc = cur_alloc.saturating_add(share);
+                    distributed = distributed.saturating_add(share);
+                    if write_idx != read_idx
+                        && let Some(slot) = scratch.uncapped.get_mut(write_idx)
+                    {
+                        *slot = pos;
+                    }
+                    write_idx = write_idx.saturating_add(1);
+                }
+            }
+
+            scratch.uncapped.truncate(write_idx);
+            remaining = remaining.saturating_sub(distributed);
+            weight_sum = weight_sum.saturating_sub(capped_weight_sum);
+
+            if !any_capped {
+                // `scratch.uncapped` preserves `active[..k]` order `(weight DESC, id ASC)`,
+                // which is already the exact deterministic rounding-dust priority order.
+                for &pos in &scratch.uncapped {
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Some(cur_alloc) = scratch.alloc_buf.get_mut(pos) else {
+                        continue;
+                    };
+                    let room = self.headroom_at(pos).saturating_sub(*cur_alloc);
+                    let add = remaining.min(room);
+                    *cur_alloc = cur_alloc.saturating_add(add);
+                    remaining = remaining.saturating_sub(add);
+                }
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn write_scratch_allocs(&self, k: usize, scratch: &WaterfillScratch, allocs: &mut [U256]) {
+        for pos in 0..k {
+            if let (Some(&leg_idx), Some(&amt)) = (self.active.get(pos), scratch.alloc_buf.get(pos))
+                && let Some(slot) = allocs.get_mut(leg_idx)
+            {
+                *slot = amt;
+            }
+        }
+    }
+}
+
+/// Exact fallback waterfill used only when direct Rust callers pass duplicate `(weight, id)` pairs.
+fn waterfill_proportional_subset_fallback(
     reward_pool: U256,
     active: &[usize],
     weights: &[U256],
@@ -4318,14 +5835,7 @@ fn waterfill_proportional_subset(
                 .copied()
                 .unwrap_or(U256::ZERO)
                 .saturating_sub(*cur_alloc);
-            let share = checked_mul_div_u256(
-                *round_budget.as_limbs(),
-                *w.as_limbs(),
-                *weight_sum.as_limbs(),
-                Rounding::Down,
-            )
-            .map(U256::from_limbs)
-            .map_err(|_| CompoundSweepError::Overflow)?;
+            let share = mul_div_down_exact(round_budget, w, weight_sum)?;
 
             if share >= room {
                 *cur_alloc = cur_alloc.saturating_add(room);
@@ -4340,8 +5850,6 @@ fn waterfill_proportional_subset(
 
         remaining = remaining.saturating_sub(distributed);
         if !any_capped {
-            // Distribute rounding dust (at most `uncapped.len()` smallest units) deterministically
-            // to the highest-weight uncapped leg(s) with spare headroom so zero dust is lost.
             next_uncapped.sort_unstable_by(|&a, &b| {
                 let la = alloc_map.get(a).map_or(0, |&(i, _)| i);
                 let lb = alloc_map.get(b).map_or(0, |&(i, _)| i);
@@ -4373,6 +5881,284 @@ fn waterfill_proportional_subset(
     }
 
     Ok(alloc_map)
+}
+
+fn sort_active_by_weight_headroom_id(
+    active: &mut [usize],
+    weights: &[U256],
+    headrooms: &[U256],
+    legs: &[CompoundSweepLeg],
+) {
+    active.sort_unstable_by(|&a, &b| {
+        let wa = weights.get(a).copied().unwrap_or(U256::ZERO);
+        let wb = weights.get(b).copied().unwrap_or(U256::ZERO);
+        let ha = headrooms.get(a).copied().unwrap_or(U256::ZERO);
+        let hb = headrooms.get(b).copied().unwrap_or(U256::ZERO);
+        let ida = legs.get(a).map_or("", |l| l.id.as_str());
+        let idb = legs.get(b).map_or("", |l| l.id.as_str());
+        wb.cmp(&wa)
+            .then_with(|| hb.cmp(&ha))
+            .then_with(|| ida.cmp(idb))
+    });
+}
+
+/// Fallback one-by-one sub-dust drop loop used strictly when direct Rust callers pass duplicate
+/// `(weight, id)` pairs.
+fn solve_proportional_duplicate_id_fallback(
+    reward_pool: U256,
+    min_economic_leg: U256,
+    active: &mut Vec<usize>,
+    weights: &[U256],
+    headrooms: &[U256],
+    legs: &[CompoundSweepLeg],
+    allocs: &mut [U256],
+) -> Result<(), CompoundSweepError> {
+    sort_active_by_weight_headroom_id(active, weights, headrooms, legs);
+    while !active.is_empty() {
+        let tentative =
+            waterfill_proportional_subset_fallback(reward_pool, active, weights, headrooms, legs)?;
+        let smallest_sub_dust = tentative
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, amt))| amt.is_zero() || amt < min_economic_leg)
+            .min_by(|&(_, &(ia, aa)), &(_, &(ib, ab))| {
+                let wa = weights.get(ia).copied().unwrap_or(U256::ZERO);
+                let wb = weights.get(ib).copied().unwrap_or(U256::ZERO);
+                let ida = legs.get(ia).map_or("", |l| l.id.as_str());
+                let idb = legs.get(ib).map_or("", |l| l.id.as_str());
+                aa.cmp(&ab)
+                    .then_with(|| wa.cmp(&wb))
+                    .then_with(|| idb.cmp(ida))
+            })
+            .map(|(pos, _)| pos);
+        if let Some(drop_pos) = smallest_sub_dust {
+            let _ = active.remove(drop_pos);
+        } else {
+            for (leg_idx, amt) in tentative {
+                if let Some(slot) = allocs.get_mut(leg_idx) {
+                    *slot = amt;
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Finds the largest prefix `active[..k]` with zero sub-dust legs and writes its exact allocations.
+fn solve_ordered_prefix_search(
+    ctx: &SweepPrefixCtx<'_>,
+    allocs: &mut [U256],
+) -> Result<(), CompoundSweepError> {
+    let m = ctx.active.len();
+    let mut scratch = WaterfillScratch::with_capacity(m);
+
+    let max_by_budget = usize::try_from(ctx.reward_pool / ctx.min_leg).unwrap_or(m);
+    let mut k_hi = m.min(max_by_budget);
+    if k_hi == 0 {
+        return Ok(());
+    }
+
+    // Fast path for the common no-drop case (`k_hi == m`): check full set first in one pass.
+    if k_hi == m {
+        if ctx.no_cap_round1(m) {
+            if ctx.no_cap_prefix_passes(m) {
+                ctx.waterfill_prefix(m, &mut scratch)?;
+                ctx.write_scratch_allocs(m, &scratch, allocs);
+                return Ok(());
+            }
+        } else {
+            ctx.waterfill_prefix(m, &mut scratch)?;
+            if scratch
+                .alloc_buf
+                .get(m.saturating_sub(1))
+                .copied()
+                .unwrap_or(U256::ZERO)
+                >= ctx.min_leg
+            {
+                ctx.write_scratch_allocs(m, &scratch, allocs);
+                return Ok(());
+            }
+        }
+        k_hi = m.saturating_sub(1);
+    }
+
+    // Stage 1: O(1)-per-step exact no-cap scan (resolves pure proportional sub-dust drops in O(m)).
+    while k_hi > 0 && ctx.no_cap_round1(k_hi) {
+        if ctx.no_cap_prefix_passes(k_hi) {
+            ctx.waterfill_prefix(k_hi, &mut scratch)?;
+            ctx.write_scratch_allocs(k_hi, &scratch, allocs);
+            return Ok(());
+        }
+        k_hi = k_hi.saturating_sub(1);
+    }
+    if k_hi == 0 {
+        return Ok(());
+    }
+
+    // Stage 2: Exact monotone upper-bound contraction via fixed-point `q_min` tightening.
+    k_hi = ctx.contract_upper_bound(k_hi)?;
+    if k_hi == 0 {
+        return Ok(());
+    }
+
+    // Stage 3: Exact downward scan from `k_hi` to the largest feasible prefix `k_true`.
+    for k in (1..=k_hi).rev() {
+        if ctx.no_cap_round1(k) {
+            if ctx.no_cap_prefix_passes(k) {
+                ctx.waterfill_prefix(k, &mut scratch)?;
+                ctx.write_scratch_allocs(k, &scratch, allocs);
+                return Ok(());
+            }
+            continue;
+        }
+        let w_last = ctx.weight_at(k.saturating_sub(1));
+        let w_sum = ctx.prefix_weight(k);
+        let q1 = mul_div_down_exact(ctx.reward_pool, w_last, w_sum)?;
+        if q1 >= ctx.min_leg {
+            ctx.waterfill_prefix(k, &mut scratch)?;
+            ctx.write_scratch_allocs(k, &scratch, allocs);
+            return Ok(());
+        }
+        if !ctx.tight_feasible(k, q1) {
+            continue;
+        }
+        ctx.waterfill_prefix(k, &mut scratch)?;
+        if scratch
+            .alloc_buf
+            .get(k.saturating_sub(1))
+            .copied()
+            .unwrap_or(U256::ZERO)
+            >= ctx.min_leg
+        {
+            ctx.write_scratch_allocs(k, &scratch, allocs);
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
+
+/// Exact bit-identical `Proportional` / `PerPosition` dust-pruned waterfill solver.
+fn solve_proportional_dust_waterfill(
+    reward_pool: U256,
+    min_economic_leg: U256,
+    effective_max_recipients: usize,
+    mode: CompoundSweepMode,
+    headrooms: &[U256],
+    legs: &[CompoundSweepLeg],
+    allocs: &mut [U256],
+) -> Result<(), CompoundSweepError> {
+    let weights: Vec<U256> = legs
+        .iter()
+        .map(|l| match mode {
+            CompoundSweepMode::Proportional => l.target_weight_bps,
+            CompoundSweepMode::PerPosition => l.current_value,
+            CompoundSweepMode::UnderweightRebalance | CompoundSweepMode::HighestApy => U256::ZERO,
+        })
+        .collect();
+
+    let mut active: Vec<usize> = (0..legs.len())
+        .filter(|&i| {
+            let w = weights.get(i).copied().unwrap_or(U256::ZERO);
+            let h = headrooms.get(i).copied().unwrap_or(U256::ZERO);
+            !w.is_zero() && !h.is_zero() && h >= min_economic_leg
+        })
+        .collect();
+
+    sort_active_by_weight_headroom_id(&mut active, &weights, headrooms, legs);
+    active.truncate(effective_max_recipients);
+    if active.is_empty() {
+        return Ok(());
+    }
+
+    // Re-sort truncated candidates into canonical reverse-drop / dust order `(weight DESC, id ASC)`.
+    active.sort_unstable_by(|&a, &b| {
+        let wa = weights.get(a).copied().unwrap_or(U256::ZERO);
+        let wb = weights.get(b).copied().unwrap_or(U256::ZERO);
+        let ida = legs.get(a).map_or("", |l| l.id.as_str());
+        let idb = legs.get(b).map_or("", |l| l.id.as_str());
+        wb.cmp(&wa).then_with(|| ida.cmp(idb))
+    });
+
+    let has_dup_w_id = active.windows(2).any(|pair| {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            return false;
+        };
+        let wa = weights.get(a).copied().unwrap_or(U256::ZERO);
+        let wb = weights.get(b).copied().unwrap_or(U256::ZERO);
+        let ida = legs.get(a).map_or("", |l| l.id.as_str());
+        let idb = legs.get(b).map_or("", |l| l.id.as_str());
+        wa == wb && ida == idb
+    });
+
+    if has_dup_w_id {
+        return solve_proportional_duplicate_id_fallback(
+            reward_pool,
+            min_economic_leg,
+            &mut active,
+            &weights,
+            headrooms,
+            legs,
+            allocs,
+        );
+    }
+
+    let m = active.len();
+    let min_leg = min_economic_leg.max(U256::from(1u64));
+    let dust_h_limit = reward_pool.saturating_sub(min_leg);
+
+    let mut prefix_w: Vec<U256> = Vec::with_capacity(m.saturating_add(1));
+    prefix_w.push(U256::ZERO);
+    let mut min_ratio_pos: Vec<usize> = Vec::with_capacity(m);
+    let mut running_w = U256::ZERO;
+    let mut running_h = U256::ZERO;
+    let mut running_h_overflow = false;
+    let mut prefix_h_ok_len = 1usize;
+    let mut best_ratio_pos = 0usize;
+    let mut best_ratio_h = U256::ZERO;
+    let mut best_ratio_w = U256::ZERO;
+
+    for (pos, &leg_idx) in active.iter().enumerate() {
+        let w = weights.get(leg_idx).copied().unwrap_or(U256::ZERO);
+        let h = headrooms.get(leg_idx).copied().unwrap_or(U256::ZERO);
+        running_w = running_w
+            .checked_add(w)
+            .ok_or(CompoundSweepError::Overflow)?;
+        prefix_w.push(running_w);
+
+        if pos == 0
+            || U512::from(h) * U512::from(best_ratio_w) < U512::from(best_ratio_h) * U512::from(w)
+        {
+            best_ratio_pos = pos;
+            best_ratio_h = h;
+            best_ratio_w = w;
+        }
+        min_ratio_pos.push(best_ratio_pos);
+
+        if !running_h_overflow {
+            if let Some(next_h) = running_h.checked_add(h) {
+                running_h = next_h;
+                if running_h <= dust_h_limit {
+                    prefix_h_ok_len = pos.saturating_add(2).min(m);
+                }
+            } else {
+                running_h_overflow = true;
+            }
+        }
+    }
+
+    let ctx = SweepPrefixCtx {
+        reward_pool,
+        min_leg,
+        active: &active,
+        weights: &weights,
+        headrooms,
+        prefix_w: &prefix_w,
+        min_ratio_pos: &min_ratio_pos,
+        prefix_h_ok_len,
+    };
+    solve_ordered_prefix_search(&ctx, allocs)
 }
 
 /// Computes a deterministic, dust-free, gas-gated cross-protocol harvest allocation plan (`#451`).
@@ -4462,7 +6248,12 @@ pub fn plan_compound_sweep(
         .ok_or(CompoundSweepError::Overflow)?;
 
     let mut headrooms: Vec<U256> = Vec::with_capacity(legs.len());
-    let mut deficits: Vec<U256> = Vec::with_capacity(legs.len());
+    let need_deficits = matches!(mode, CompoundSweepMode::UnderweightRebalance);
+    let mut deficits: Vec<U256> = if need_deficits {
+        Vec::with_capacity(legs.len())
+    } else {
+        Vec::new()
+    };
     for leg in legs {
         let max_allowed = checked_mul_div_u256(
             *total_after.as_limbs(),
@@ -4474,15 +6265,17 @@ pub fn plan_compound_sweep(
         .map_err(|_| CompoundSweepError::Overflow)?;
         headrooms.push(max_allowed.saturating_sub(leg.current_value));
 
-        let target_after = checked_mul_div_u256(
-            *total_after.as_limbs(),
-            *leg.target_weight_bps.as_limbs(),
-            *bps_scale.as_limbs(),
-            Rounding::Down,
-        )
-        .map(U256::from_limbs)
-        .map_err(|_| CompoundSweepError::Overflow)?;
-        deficits.push(target_after.saturating_sub(leg.current_value));
+        if need_deficits {
+            let target_after = checked_mul_div_u256(
+                *total_after.as_limbs(),
+                *leg.target_weight_bps.as_limbs(),
+                *bps_scale.as_limbs(),
+                Rounding::Down,
+            )
+            .map(U256::from_limbs)
+            .map_err(|_| CompoundSweepError::Overflow)?;
+            deficits.push(target_after.saturating_sub(leg.current_value));
+        }
     }
 
     let mut allocs = vec![U256::ZERO; legs.len()];
@@ -4601,71 +6394,15 @@ pub fn plan_compound_sweep(
             top_up_selected_legs(&mut allocs, &headrooms, &ranked, &mut remaining);
         }
         CompoundSweepMode::Proportional | CompoundSweepMode::PerPosition => {
-            let weights: Vec<U256> = legs
-                .iter()
-                .map(|l| match mode {
-                    CompoundSweepMode::Proportional => l.target_weight_bps,
-                    CompoundSweepMode::PerPosition => l.current_value,
-                    CompoundSweepMode::UnderweightRebalance | CompoundSweepMode::HighestApy => {
-                        U256::ZERO
-                    }
-                })
-                .collect();
-
-            let mut active: Vec<usize> = (0..legs.len())
-                .filter(|&i| {
-                    let w = weights.get(i).copied().unwrap_or(U256::ZERO);
-                    let h = headrooms.get(i).copied().unwrap_or(U256::ZERO);
-                    !w.is_zero() && !h.is_zero() && h >= min_economic_leg
-                })
-                .collect();
-
-            active.sort_unstable_by(|&a, &b| {
-                let wa = weights.get(a).copied().unwrap_or(U256::ZERO);
-                let wb = weights.get(b).copied().unwrap_or(U256::ZERO);
-                let ha = headrooms.get(a).copied().unwrap_or(U256::ZERO);
-                let hb = headrooms.get(b).copied().unwrap_or(U256::ZERO);
-                let ida = legs.get(a).map_or("", |l| l.id.as_str());
-                let idb = legs.get(b).map_or("", |l| l.id.as_str());
-                wb.cmp(&wa)
-                    .then_with(|| hb.cmp(&ha))
-                    .then_with(|| ida.cmp(idb))
-            });
-            active.truncate(effective_max_recipients);
-
-            while !active.is_empty() {
-                let tentative = waterfill_proportional_subset(
-                    reward_pool,
-                    &active,
-                    &weights,
-                    &headrooms,
-                    legs,
-                )?;
-                let smallest_sub_dust = tentative
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &(_, amt))| amt.is_zero() || amt < min_economic_leg)
-                    .min_by(|&(_, &(ia, aa)), &(_, &(ib, ab))| {
-                        let wa = weights.get(ia).copied().unwrap_or(U256::ZERO);
-                        let wb = weights.get(ib).copied().unwrap_or(U256::ZERO);
-                        let ida = legs.get(ia).map_or("", |l| l.id.as_str());
-                        let idb = legs.get(ib).map_or("", |l| l.id.as_str());
-                        aa.cmp(&ab)
-                            .then_with(|| wa.cmp(&wb))
-                            .then_with(|| idb.cmp(ida))
-                    })
-                    .map(|(pos, _)| pos);
-                if let Some(drop_pos) = smallest_sub_dust {
-                    let _ = active.remove(drop_pos);
-                } else {
-                    for (leg_idx, amt) in tentative {
-                        if let Some(slot) = allocs.get_mut(leg_idx) {
-                            *slot = amt;
-                        }
-                    }
-                    break;
-                }
-            }
+            solve_proportional_dust_waterfill(
+                reward_pool,
+                min_economic_leg,
+                effective_max_recipients,
+                mode,
+                &headrooms,
+                legs,
+                &mut allocs,
+            )?;
         }
     }
 
@@ -6003,6 +7740,639 @@ fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
                     }
                 }
                 write_len_prefixed_const(v, out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compound_sweep_differential_tests {
+    use proptest::collection::vec as prop_vec;
+    use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert_eq, prop_oneof, proptest};
+
+    use super::{
+        COMPOUND_BPS_SCALE, CompoundSweepError, CompoundSweepLeg, CompoundSweepMode,
+        CompoundSweepPlan, Rounding, U256, checked_mul_div_u256, compute_max_drift_bps,
+        enforce_exact_post_sweep_caps, plan_compound_sweep,
+    };
+
+    /// Verbatim pre-optimization reference implementation of `waterfill_proportional_subset`
+    /// (`e892d2d`) used strictly for wei-for-wei differential verification.
+    fn waterfill_proportional_subset_reference(
+        reward_pool: U256,
+        active: &[usize],
+        weights: &[U256],
+        headrooms: &[U256],
+        legs: &[CompoundSweepLeg],
+    ) -> Result<Vec<(usize, U256)>, CompoundSweepError> {
+        let mut alloc_map: Vec<(usize, U256)> =
+            active.iter().map(|&idx| (idx, U256::ZERO)).collect();
+        let mut remaining = reward_pool;
+        let mut uncapped: Vec<usize> = (0..alloc_map.len()).collect();
+
+        while !remaining.is_zero() && !uncapped.is_empty() {
+            let mut weight_sum = U256::ZERO;
+            for &pos in &uncapped {
+                let Some(&(leg_idx, _)) = alloc_map.get(pos) else {
+                    continue;
+                };
+                let w = weights.get(leg_idx).copied().unwrap_or(U256::ZERO);
+                weight_sum = weight_sum
+                    .checked_add(w)
+                    .ok_or(CompoundSweepError::Overflow)?;
+            }
+            if weight_sum.is_zero() {
+                break;
+            }
+
+            let round_budget = remaining;
+            let mut distributed = U256::ZERO;
+            let mut next_uncapped: Vec<usize> = Vec::with_capacity(uncapped.len());
+            let mut any_capped = false;
+
+            for &pos in &uncapped {
+                let Some(&mut (leg_idx, ref mut cur_alloc)) = alloc_map.get_mut(pos) else {
+                    continue;
+                };
+                let w = weights.get(leg_idx).copied().unwrap_or(U256::ZERO);
+                let room = headrooms
+                    .get(leg_idx)
+                    .copied()
+                    .unwrap_or(U256::ZERO)
+                    .saturating_sub(*cur_alloc);
+                let share = checked_mul_div_u256(
+                    *round_budget.as_limbs(),
+                    *w.as_limbs(),
+                    *weight_sum.as_limbs(),
+                    Rounding::Down,
+                )
+                .map(U256::from_limbs)
+                .map_err(|_| CompoundSweepError::Overflow)?;
+
+                if share >= room {
+                    *cur_alloc = cur_alloc.saturating_add(room);
+                    distributed = distributed.saturating_add(room);
+                    any_capped = true;
+                } else {
+                    *cur_alloc = cur_alloc.saturating_add(share);
+                    distributed = distributed.saturating_add(share);
+                    next_uncapped.push(pos);
+                }
+            }
+
+            remaining = remaining.saturating_sub(distributed);
+            if !any_capped {
+                next_uncapped.sort_unstable_by(|&a, &b| {
+                    let la = alloc_map.get(a).map_or(0, |&(i, _)| i);
+                    let lb = alloc_map.get(b).map_or(0, |&(i, _)| i);
+                    let wa = weights.get(la).copied().unwrap_or(U256::ZERO);
+                    let wb = weights.get(lb).copied().unwrap_or(U256::ZERO);
+                    let ida = legs.get(la).map_or("", |l| l.id.as_str());
+                    let idb = legs.get(lb).map_or("", |l| l.id.as_str());
+                    wb.cmp(&wa).then_with(|| ida.cmp(idb))
+                });
+                for pos in next_uncapped {
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Some(&mut (leg_idx, ref mut cur_alloc)) = alloc_map.get_mut(pos) else {
+                        continue;
+                    };
+                    let room = headrooms
+                        .get(leg_idx)
+                        .copied()
+                        .unwrap_or(U256::ZERO)
+                        .saturating_sub(*cur_alloc);
+                    let add = remaining.min(room);
+                    *cur_alloc = cur_alloc.saturating_add(add);
+                    remaining = remaining.saturating_sub(add);
+                }
+                break;
+            }
+            uncapped = next_uncapped;
+        }
+
+        Ok(alloc_map)
+    }
+
+    /// Verbatim pre-optimization reference implementation of `plan_compound_sweep` for
+    /// `Proportional` and `PerPosition` modes (`e892d2d`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verbatim pre-optimization reference solver kept intact for wei-for-wei differential testing"
+    )]
+    fn plan_compound_sweep_reference(
+        reward_pool: U256,
+        marginal_deposit_gas: U256,
+        max_fee_drag_bps: U256,
+        max_recipients: usize,
+        mode: CompoundSweepMode,
+        legs: &[CompoundSweepLeg],
+    ) -> Result<CompoundSweepPlan, CompoundSweepError> {
+        let bps_scale = U256::from(COMPOUND_BPS_SCALE);
+        if max_fee_drag_bps.is_zero() || max_fee_drag_bps > bps_scale {
+            return Err(CompoundSweepError::InvalidMaxFeeDragBps(max_fee_drag_bps));
+        }
+        for leg in legs {
+            if leg.target_weight_bps > bps_scale {
+                return Err(CompoundSweepError::WeightExceedsBpsCap(
+                    String::from(leg.id.as_str()),
+                    leg.target_weight_bps,
+                ));
+            }
+            if leg.max_weight_bps > bps_scale {
+                return Err(CompoundSweepError::WeightExceedsBpsCap(
+                    String::from(leg.id.as_str()),
+                    leg.max_weight_bps,
+                ));
+            }
+        }
+
+        let min_economic_leg = if marginal_deposit_gas.is_zero() {
+            U256::ZERO
+        } else {
+            checked_mul_div_u256(
+                *marginal_deposit_gas.as_limbs(),
+                *bps_scale.as_limbs(),
+                *max_fee_drag_bps.as_limbs(),
+                Rounding::Up,
+            )
+            .map(U256::from_limbs)
+            .map_err(|_| CompoundSweepError::Overflow)?
+        };
+
+        let before_values: Vec<U256> = legs.iter().map(|l| l.current_value).collect();
+        let max_drift_before_bps = compute_max_drift_bps(&before_values, legs)?;
+
+        let effective_max_recipients = max_recipients.min(legs.len());
+        if reward_pool.is_zero()
+            || legs.is_empty()
+            || effective_max_recipients == 0
+            || reward_pool < min_economic_leg
+        {
+            let allocations = legs
+                .iter()
+                .map(|l| (String::from(l.id.as_str()), U256::ZERO))
+                .collect();
+            return Ok(CompoundSweepPlan {
+                execute: false,
+                total_allocated: U256::ZERO,
+                unallocated_dust: reward_pool,
+                min_economic_leg,
+                selected_count: U256::ZERO,
+                skipped_dust_count: U256::from(u64::try_from(legs.len()).unwrap_or(u64::MAX)),
+                max_drift_before_bps,
+                max_drift_after_bps: max_drift_before_bps,
+                allocations,
+            });
+        }
+
+        let mut total_current = U256::ZERO;
+        for leg in legs {
+            total_current = total_current
+                .checked_add(leg.current_value)
+                .ok_or(CompoundSweepError::Overflow)?;
+        }
+        let total_after = total_current
+            .checked_add(reward_pool)
+            .ok_or(CompoundSweepError::Overflow)?;
+
+        let mut headrooms: Vec<U256> = Vec::with_capacity(legs.len());
+        for leg in legs {
+            let max_allowed = checked_mul_div_u256(
+                *total_after.as_limbs(),
+                *leg.max_weight_bps.as_limbs(),
+                *bps_scale.as_limbs(),
+                Rounding::Down,
+            )
+            .map(U256::from_limbs)
+            .map_err(|_| CompoundSweepError::Overflow)?;
+            headrooms.push(max_allowed.saturating_sub(leg.current_value));
+        }
+
+        let mut allocs = vec![U256::ZERO; legs.len()];
+        let weights: Vec<U256> = legs
+            .iter()
+            .map(|l| match mode {
+                CompoundSweepMode::Proportional => l.target_weight_bps,
+                CompoundSweepMode::PerPosition => l.current_value,
+                CompoundSweepMode::UnderweightRebalance | CompoundSweepMode::HighestApy => {
+                    U256::ZERO
+                }
+            })
+            .collect();
+
+        let mut active: Vec<usize> = (0..legs.len())
+            .filter(|&i| {
+                let w = weights.get(i).copied().unwrap_or(U256::ZERO);
+                let h = headrooms.get(i).copied().unwrap_or(U256::ZERO);
+                !w.is_zero() && !h.is_zero() && h >= min_economic_leg
+            })
+            .collect();
+
+        active.sort_unstable_by(|&a, &b| {
+            let wa = weights.get(a).copied().unwrap_or(U256::ZERO);
+            let wb = weights.get(b).copied().unwrap_or(U256::ZERO);
+            let ha = headrooms.get(a).copied().unwrap_or(U256::ZERO);
+            let hb = headrooms.get(b).copied().unwrap_or(U256::ZERO);
+            let ida = legs.get(a).map_or("", |l| l.id.as_str());
+            let idb = legs.get(b).map_or("", |l| l.id.as_str());
+            wb.cmp(&wa)
+                .then_with(|| hb.cmp(&ha))
+                .then_with(|| ida.cmp(idb))
+        });
+        active.truncate(effective_max_recipients);
+
+        while !active.is_empty() {
+            let tentative = waterfill_proportional_subset_reference(
+                reward_pool,
+                &active,
+                &weights,
+                &headrooms,
+                legs,
+            )?;
+            let smallest_sub_dust = tentative
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(_, amt))| amt.is_zero() || amt < min_economic_leg)
+                .min_by(|&(_, &(ia, aa)), &(_, &(ib, ab))| {
+                    let wa = weights.get(ia).copied().unwrap_or(U256::ZERO);
+                    let wb = weights.get(ib).copied().unwrap_or(U256::ZERO);
+                    let ida = legs.get(ia).map_or("", |l| l.id.as_str());
+                    let idb = legs.get(ib).map_or("", |l| l.id.as_str());
+                    aa.cmp(&ab)
+                        .then_with(|| wa.cmp(&wb))
+                        .then_with(|| idb.cmp(ida))
+                })
+                .map(|(pos, _)| pos);
+            if let Some(drop_pos) = smallest_sub_dust {
+                let _ = active.remove(drop_pos);
+            } else {
+                for (leg_idx, amt) in tentative {
+                    if let Some(slot) = allocs.get_mut(leg_idx) {
+                        *slot = amt;
+                    }
+                }
+                break;
+            }
+        }
+
+        enforce_exact_post_sweep_caps(&mut allocs, legs, total_current, min_economic_leg)?;
+
+        let mut total_allocated = U256::ZERO;
+        let mut selected_count = 0usize;
+        let mut after_values: Vec<U256> = Vec::with_capacity(legs.len());
+        let mut allocations: Vec<(String, U256)> = Vec::with_capacity(legs.len());
+
+        for (leg, &amt) in legs.iter().zip(allocs.iter()) {
+            if !amt.is_zero() {
+                selected_count = selected_count.saturating_add(1);
+                total_allocated = total_allocated
+                    .checked_add(amt)
+                    .ok_or(CompoundSweepError::Overflow)?;
+            }
+            let post_val = leg
+                .current_value
+                .checked_add(amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+            after_values.push(post_val);
+            allocations.push((String::from(leg.id.as_str()), amt));
+        }
+
+        let unallocated_dust = reward_pool.saturating_sub(total_allocated);
+        let skipped_dust_count = legs.len().saturating_sub(selected_count);
+        let max_drift_after_bps = compute_max_drift_bps(&after_values, legs)?;
+        let execute = selected_count > 0 && !total_allocated.is_zero();
+
+        Ok(CompoundSweepPlan {
+            execute,
+            total_allocated,
+            unallocated_dust,
+            min_economic_leg,
+            selected_count: U256::from(u64::try_from(selected_count).unwrap_or(u64::MAX)),
+            skipped_dust_count: U256::from(u64::try_from(skipped_dust_count).unwrap_or(u64::MAX)),
+            max_drift_before_bps,
+            max_drift_after_bps,
+            allocations,
+        })
+    }
+
+    fn u(val: u64) -> U256 {
+        U256::from(val)
+    }
+
+    fn leg(
+        id: &str,
+        current: U256,
+        target_bps: u64,
+        max_bps: u64,
+        apy_bps: u64,
+    ) -> CompoundSweepLeg {
+        CompoundSweepLeg {
+            id: String::from(id),
+            current_value: current,
+            target_weight_bps: u(target_bps),
+            max_weight_bps: u(max_bps),
+            net_apy_bps: u(apy_bps),
+        }
+    }
+
+    fn assert_matches_reference(
+        reward_pool: U256,
+        gas: U256,
+        max_fee_drag_bps: U256,
+        max_recipients: usize,
+        legs: &[CompoundSweepLeg],
+    ) {
+        for mode in [
+            CompoundSweepMode::Proportional,
+            CompoundSweepMode::PerPosition,
+        ] {
+            let expected = plan_compound_sweep_reference(
+                reward_pool,
+                gas,
+                max_fee_drag_bps,
+                max_recipients,
+                mode,
+                legs,
+            );
+            let actual = plan_compound_sweep(
+                reward_pool,
+                gas,
+                max_fee_drag_bps,
+                max_recipients,
+                mode,
+                legs,
+            );
+            assert_eq!(
+                actual, expected,
+                "wei-for-wei parity mismatch in mode={mode:?} pool={reward_pool} gas={gas} drag={max_fee_drag_bps} max_rec={max_recipients}"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_multi_round_floor_divergence_7leg_counterexample() {
+        // Multi-round waterfill produces `[1, 4, 0, 0, 0, 0, 10]` on B=15, w=[2(h=1), 4, 1, 1, 1, 1, 6]
+        // whereas naive single-pass continuous waterfill would produce `[1, 4, 1, 1, 1, 1, 6]`.
+        // Construct exact headrooms via total_after = 10_000 (current_value = 9_985 - ...):
+        // Use current_value = 0 on leg 0 with max_weight_bps = 1 (floor(10_000 * 1 / 10_000) = 1),
+        // and carry total_current = 9_985 on leg 6 with max_weight_bps = 10_000.
+        let legs = vec![
+            leg("l0", u(0), 2, 1, 500),
+            leg("l1", u(0), 4, 10_000, 500),
+            leg("l2", u(0), 1, 10_000, 500),
+            leg("l3", u(0), 1, 10_000, 500),
+            leg("l4", u(0), 1, 10_000, 500),
+            leg("l5", u(0), 1, 10_000, 500),
+            leg("l6", u(9_985), 6, 10_000, 500),
+        ];
+        for gas in [0u64, 1] {
+            for drag in [10_000u64, 5_000] {
+                assert_matches_reference(u(15), u(gas), u(drag), 7, &legs);
+            }
+        }
+    }
+
+    #[test]
+    fn differential_non_monotone_prefix_8_and_9_leg_counterexample() {
+        // P(8) = true (`[2, 10, 10, 10, 10, 10, 2, 2]`), P(7) = false (`[2, 13, 10, 10, 10, 10, 1]`)
+        // at B = 56, M = 2, weights = [20, 5, 5, 5, 5, 5, 1, 1], h0 = 2.
+        // Adding a 9th leg (`w = 1`) forces dropping from k = 9 to k = 8, catching any naive
+        // binary search over `P(k)`.
+        // Set total_after = 10_000 -> current_value on leg 1 = 9_944, B = 56, leg 0 max_weight_bps = 2 -> h0 = 2!
+        let mut legs = vec![
+            leg("l0", u(0), 20, 2, 500),
+            leg("l1", u(9_944), 5, 10_000, 500),
+            leg("l2", u(0), 5, 10_000, 500),
+            leg("l3", u(0), 5, 10_000, 500),
+            leg("l4", u(0), 5, 10_000, 500),
+            leg("l5", u(0), 5, 10_000, 500),
+            leg("l6", u(0), 1, 10_000, 500),
+            leg("l7", u(0), 1, 10_000, 500),
+            leg("l8", u(0), 1, 10_000, 500),
+        ];
+        // min_economic_leg = ceil(1 * 10_000 / 5_000) = 2
+        assert_matches_reference(u(56), u(1), u(5_000), 9, &legs);
+        assert_matches_reference(u(56), u(1), u(5_000), 8, &legs);
+        assert_matches_reference(u(56), u(1), u(5_000), 7, &legs);
+        let _ = legs.pop();
+        assert_matches_reference(u(56), u(1), u(5_000), 8, &legs);
+    }
+
+    #[test]
+    fn differential_overshoot_above_continuous_waterfill_65_legs() {
+        // Adversarial case where `k_true` exceeds the continuous waterfill threshold `k_star` by
+        // +10 legs (`n_cap = 5, n_mid = 50, n_tail = 10, w_mid = 7, w_tail = 5, M = 2, B = 160`).
+        // Set total_after = 10_000 (current_value = 9_840 on an uncapped leg, B = 160) so
+        // `max_weight_bps = 2..=6` gives exact integer headrooms `2..=6`.
+        let mut legs = Vec::with_capacity(70);
+        for i in 0..5u64 {
+            legs.push(leg(&format!("cap_{i:02}"), u(0), 35, 2 + i, 500));
+        }
+        for i in 0..50u64 {
+            let cur = if i == 0 { u(9_840) } else { u(0) };
+            legs.push(leg(&format!("mid_{i:02}"), cur, 7, 10_000, 500));
+        }
+        for i in 0..15u64 {
+            legs.push(leg(&format!("tail_{i:02}"), u(0), 5, 10_000, 500));
+        }
+        // min_economic_leg = ceil(1 * 10_000 / 5_000) = 2
+        for pool in [158u64, 159, 160, 161, 162, 170, 180] {
+            assert_matches_reference(u(pool), u(1), u(5_000), 70, &legs);
+        }
+    }
+
+    #[test]
+    fn differential_ties_zero_weights_duplicate_ids_and_one_wei_boundaries() {
+        // Equal weights, differing headrooms, lexicographic ID tie-breaks, zero weights,
+        // zero headrooms, and 1-wei dust boundaries.
+        let legs = vec![
+            leg("z_zero_w", u(500), 0, 10_000, 900),
+            leg("y_zero_cap", u(500), 2_000, 0, 900),
+            leg("c_tie", u(100), 1_000, 2_000, 500),
+            leg("a_tie", u(100), 1_000, 1_500, 500),
+            leg("b_tie", u(100), 1_000, 3_000, 500),
+            leg("d_small", u(100), 333, 10_000, 400),
+            leg("e_tiny", u(100), 1, 10_000, 300),
+        ];
+        for pool in [0u64, 1, 2, 99, 100, 101, 299, 300, 301, 999, 1_000, 10_000] {
+            for gas in [0u64, 1, 10, 50] {
+                for max_rec in [0usize, 1, 2, 3, 5, 7] {
+                    assert_matches_reference(u(pool), u(gas), u(100), max_rec, &legs);
+                }
+            }
+        }
+
+        // Direct Rust API duplicate `(weight, id)` fallback verification.
+        let dup_legs = vec![
+            leg("dup", u(100), 1_000, 1_500, 500),
+            leg("dup", u(100), 1_000, 4_000, 600),
+            leg("other", u(100), 500, 10_000, 400),
+        ];
+        for pool in [50u64, 150, 500, 2_000] {
+            for gas in [0u64, 1, 5] {
+                assert_matches_reference(u(pool), u(gas), u(100), 3, &dup_legs);
+            }
+        }
+    }
+
+    #[test]
+    fn differential_huge_u256_near_overflow_and_u576_paths() {
+        let base = U256::MAX >> 6usize;
+        let legs = vec![
+            leg("h0", base, 9_000, 1_500, 1_200),
+            leg("h1", base >> 1usize, 7_000, 2_000, 1_100),
+            leg("h2", base >> 2usize, 5_000, 3_000, 1_000),
+            leg("h3", base >> 3usize, 2_000, 10_000, 900),
+            leg("h4", base >> 4usize, 500, 10_000, 800),
+            leg("h5", base >> 5usize, 100, 10_000, 700),
+        ];
+        let pool = U256::MAX >> 5usize;
+        for shift in [6usize, 8, 10, 12] {
+            let gas = U256::MAX >> shift;
+            assert_matches_reference(pool, gas, u(500), 6, &legs);
+            assert_matches_reference(pool, gas, u(500), 4, &legs);
+        }
+        assert_matches_reference(pool, U256::ZERO, u(100), 6, &legs);
+
+        // Overflow error parity (`total_current + reward_pool` overflows `U256`).
+        let overflow_legs = vec![
+            leg("o0", U256::MAX - u(10), 5_000, 10_000, 500),
+            leg("o1", u(5), 5_000, 10_000, 500),
+        ];
+        assert_matches_reference(u(20), u(0), u(100), 2, &overflow_legs);
+    }
+
+    fn arb_general_case() -> impl Strategy<Value = (U256, U256, U256, usize, Vec<CompoundSweepLeg>)>
+    {
+        prop_vec(
+            (
+                0u64..=100_000,
+                prop_oneof![0u64..=10, 1u64..=10_000],
+                prop_oneof![0u64..=200, 1u64..=10_000],
+                0u64..=5_000,
+            ),
+            1..=24,
+        )
+        .prop_flat_map(|raw_legs| {
+            let n = raw_legs.len();
+            let legs: Vec<CompoundSweepLeg> = raw_legs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (cur, tw, mw, apy))| leg(&format!("leg_{i:02}"), u(cur), tw, mw, apy))
+                .collect();
+            (
+                prop_oneof![0u64..=200, 1u64..=500_000],
+                prop_oneof![0u64..=5, 1u64..=5_000],
+                1u64..=10_000,
+                0usize..=n.saturating_add(2),
+            )
+                .prop_map(move |(pool, gas, drag, max_rec)| {
+                    (u(pool), u(gas), u(drag), max_rec, legs.clone())
+                })
+        })
+    }
+
+    fn arb_small_boundary_case()
+    -> impl Strategy<Value = (U256, U256, U256, usize, Vec<CompoundSweepLeg>)> {
+        prop_vec(
+            (
+                0u64..=60,
+                prop_oneof![0u64..=1, 1u64..=25],
+                prop_oneof![0u64..=50, 50u64..=10_000],
+                0u64..=1_000,
+            ),
+            1..=18,
+        )
+        .prop_flat_map(|raw_legs| {
+            let n = raw_legs.len();
+            let legs: Vec<CompoundSweepLeg> = raw_legs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (cur, tw, mw, apy))| leg(&format!("sm_{i:02}"), u(cur), tw, mw, apy))
+                .collect();
+            (
+                0u64..=250,
+                0u64..=3,
+                prop_oneof![1_000u64..=10_000, 100u64..=1_000],
+                0usize..=n,
+            )
+                .prop_map(move |(pool, gas, drag, max_rec)| {
+                    (u(pool), u(gas), u(drag), max_rec, legs.clone())
+                })
+        })
+    }
+
+    fn arb_huge_u256_case()
+    -> impl Strategy<Value = (U256, U256, U256, usize, Vec<CompoundSweepLeg>)> {
+        prop_vec(
+            (any::<u128>(), 0u64..=10_000, 0u64..=10_000, 0usize..=96),
+            1..=12,
+        )
+        .prop_flat_map(|raw_legs| {
+            let n = raw_legs.len();
+            let legs: Vec<CompoundSweepLeg> = raw_legs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (cur_lo, tw, mw, shift))| {
+                    let cur = U256::from(cur_lo) << shift;
+                    leg(&format!("big_{i:02}"), cur, tw, mw, 500)
+                })
+                .collect();
+            (
+                any::<u128>(),
+                0usize..=100,
+                any::<u128>(),
+                0usize..=90,
+                1u64..=10_000,
+                0usize..=n,
+            )
+                .prop_map(move |(pool_lo, pool_sh, gas_lo, gas_sh, drag, max_rec)| {
+                    let pool = U256::from(pool_lo) << pool_sh;
+                    let gas = U256::from(gas_lo) << gas_sh;
+                    (pool, gas, u(drag), max_rec, legs.clone())
+                })
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn proptest_proportional_and_per_position_bit_exact(
+            (pool, gas, drag, max_rec, legs) in arb_general_case()
+        ) {
+            for mode in [CompoundSweepMode::Proportional, CompoundSweepMode::PerPosition] {
+                let expected = plan_compound_sweep_reference(pool, gas, drag, max_rec, mode, &legs);
+                let actual = plan_compound_sweep(pool, gas, drag, max_rec, mode, &legs);
+                prop_assert_eq!(actual, expected, "mismatch for mode={:?}", mode);
+            }
+        }
+
+        #[test]
+        fn proptest_small_integer_near_dust_boundary_stress(
+            (pool, gas, drag, max_rec, legs) in arb_small_boundary_case()
+        ) {
+            for mode in [CompoundSweepMode::Proportional, CompoundSweepMode::PerPosition] {
+                let expected = plan_compound_sweep_reference(pool, gas, drag, max_rec, mode, &legs);
+                let actual = plan_compound_sweep(pool, gas, drag, max_rec, mode, &legs);
+                prop_assert_eq!(actual, expected, "small boundary mismatch for mode={:?}", mode);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_huge_u256_bit_exact(
+            (pool, gas, drag, max_rec, legs) in arb_huge_u256_case()
+        ) {
+            for mode in [CompoundSweepMode::Proportional, CompoundSweepMode::PerPosition] {
+                let expected = plan_compound_sweep_reference(pool, gas, drag, max_rec, mode, &legs);
+                let actual = plan_compound_sweep(pool, gas, drag, max_rec, mode, &legs);
+                prop_assert_eq!(actual, expected, "huge u256 mismatch for mode={:?}", mode);
             }
         }
     }

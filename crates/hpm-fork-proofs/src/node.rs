@@ -29,6 +29,7 @@ use alloy_primitives::B256;
 use hpm_domain::Chain;
 use hpm_sim::{BASE_BERYL_TIMESTAMP, MAINNET_BPO2_TIMESTAMP};
 use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::Notify;
 
 use crate::error::ForkProofError;
 use crate::pins::{
@@ -37,6 +38,50 @@ use crate::pins::{
 
 /// How long a stopping node gets between `SIGTERM` and `SIGKILL`.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Maximum polling interval when waiting for a stopping node to exit after `SIGTERM`.
+const EXIT_POLL_CAP_MS: u64 = 20;
+
+/// Capped exponential backoff for polling loops, always clamped to the remaining deadline so
+/// callers wake promptly when a local node responds in ~1 ms without busy-spinning or
+/// overshooting a timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollBackoff {
+    current_ms: u64,
+    cap_ms: u64,
+}
+
+impl PollBackoff {
+    /// Starts a backoff sequence at `initial_ms` (at least `1 ms`), doubling up to `cap_ms`.
+    #[must_use]
+    pub(crate) const fn new(initial_ms: u64, cap_ms: u64) -> Self {
+        let cap = if cap_ms == 0 { 1 } else { cap_ms };
+        let init = if initial_ms == 0 {
+            1
+        } else if initial_ms > cap {
+            cap
+        } else {
+            initial_ms
+        };
+        Self {
+            current_ms: init,
+            cap_ms: cap,
+        }
+    }
+
+    /// Returns the next sleep duration clamped to `remaining` and advances the schedule
+    /// (`1 -> 2 -> 4 -> 8 -> 16 -> cap_ms`).
+    pub(crate) fn next_delay(&mut self, remaining: Duration) -> Duration {
+        let delay = Duration::from_millis(self.current_ms).min(remaining);
+        let doubled = self.current_ms.saturating_mul(2);
+        self.current_ms = if doubled > self.cap_ms {
+            self.cap_ms
+        } else {
+            doubled
+        };
+        delay
+    }
+}
 
 /// Startup timeout of a node without a remote upstream.
 const LOCAL_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -53,7 +98,7 @@ const FORK_RPC_RETRIES: u32 = 10;
 /// Initial upstream retry backoff of a pinned fork, in milliseconds (DD-23).
 const FORK_RETRY_BACKOFF_MS: u64 = 1_000;
 
-/// Compute units per second a pinned fork assumes of its upstream (DD-23).
+/// Default compute units per second a pinned fork assumes of a public archive upstream (DD-23).
 const FORK_COMPUTE_UNITS_PER_SECOND: u64 = 300;
 
 /// The node executable, inside a build directory or on `PATH`.
@@ -249,6 +294,11 @@ pub enum LaunchRefusal {
     NoCacheDir,
     /// `HPM_BASE_FORK_URL` is not valid UTF-8.
     ForkUrlNotUtf8,
+    /// `fork_compute_units_per_second` is zero or exceeds
+    /// [`AnvilLaunchConfig::MAX_FORK_COMPUTE_UNITS_PER_SECOND`].
+    InvalidComputeUnitsPerSecond,
+    /// Elevated compute units (`> 300`) require a loopback or cluster-internal `erpc` upstream.
+    ElevatedComputeUnitsOnPublicUpstream,
 }
 
 impl fmt::Display for LaunchRefusal {
@@ -263,6 +313,12 @@ impl fmt::Display for LaunchRefusal {
                 "neither HPM_FORK_CACHE_DIR nor HOME is set, so the fork cache directory is unknown"
             }
             Self::ForkUrlNotUtf8 => "HPM_BASE_FORK_URL is not valid UTF-8",
+            Self::InvalidComputeUnitsPerSecond => {
+                "fork_compute_units_per_second must be between 1 and 10000"
+            }
+            Self::ElevatedComputeUnitsOnPublicUpstream => {
+                "fork_compute_units_per_second above 300 is permitted only for loopback or cluster-internal eRPC upstreams"
+            }
         })
     }
 }
@@ -279,9 +335,25 @@ pub struct AnvilLaunchConfig {
     pub source: ForkSource,
     /// How long the harness waits for the node's JSON-RPC to answer.
     pub startup_timeout: Duration,
+    /// Compute-units-per-second passed to `--compute-units-per-second` for [`ForkSource::Remote`].
+    /// Defaults to `300` for public archives; up to `3,000` (max `10,000`) is permitted when
+    /// validated against a loopback or cluster-internal local `erpc` upstream.
+    pub fork_compute_units_per_second: u64,
+    /// When `true`, binds Foundry's RPC cache (`FOUNDRY_DIR` / `HOME`) under `cache_dir` for
+    /// [`ForkSource::Remote`] so upstream fork caches never write to `~/.foundry` on rootfs.
+    pub bind_foundry_rpc_cache: bool,
 }
 
 impl AnvilLaunchConfig {
+    /// Default compute units per second a pinned fork assumes of a public archive upstream (DD-23).
+    pub const DEFAULT_FORK_COMPUTE_UNITS_PER_SECOND: u64 = FORK_COMPUTE_UNITS_PER_SECOND;
+
+    /// Validated compute-unit budget recommended for local `erpc` / local Reth fork upstreams.
+    pub const LOCAL_ERPC_FORK_COMPUTE_UNITS_PER_SECOND: u64 = 3_000;
+
+    /// Hard upper bound for `--compute-units-per-second` on local upstreams.
+    pub const MAX_FORK_COMPUTE_UNITS_PER_SECOND: u64 = 10_000;
+
     /// A launch of `node` from `source` on `chain`, with the startup timeout that pair needs.
     #[must_use]
     pub const fn new(chain: Chain, node: AnvilNode, source: ForkSource) -> Self {
@@ -291,6 +363,8 @@ impl AnvilLaunchConfig {
             node,
             source,
             startup_timeout,
+            fork_compute_units_per_second: Self::DEFAULT_FORK_COMPUTE_UNITS_PER_SECOND,
+            bind_foundry_rpc_cache: false,
         }
     }
 
@@ -359,13 +433,48 @@ impl AnvilLaunchConfig {
         )
     }
 
+    /// A pinned stock Anvil fork of `url` at `block` (number and hash), writing `--cache-path`
+    /// under `cache_dir`.
+    #[must_use]
+    pub fn pinned_stock_fork(
+        chain: Chain,
+        url: String,
+        block: PinnedForkBlock,
+        cache_dir: PathBuf,
+    ) -> Self {
+        Self::new(
+            chain,
+            AnvilNode::stock_on_path(),
+            ForkSource::Remote {
+                url,
+                block,
+                cache_dir,
+            },
+        )
+    }
+
+    /// Sets a validated `--compute-units-per-second` budget for [`ForkSource::Remote`].
+    #[must_use]
+    pub const fn with_fork_compute_units_per_second(mut self, cu_per_sec: u64) -> Self {
+        self.fork_compute_units_per_second = cu_per_sec;
+        self
+    }
+
+    /// Routes Foundry's fork RPC cache (`FOUNDRY_DIR` and `HOME`) into the configured `cache_dir`
+    /// so cached RPC responses stay off the root filesystem.
+    #[must_use]
+    pub const fn with_bound_foundry_rpc_cache(mut self) -> Self {
+        self.bind_foundry_rpc_cache = true;
+        self
+    }
+
     /// Checks that the node can serve the chain and the source: a Base-aware node runs only a
-    /// pinned fork of Base (design §11.1); a stock node runs anything.
+    /// pinned fork of Base (design §11.1); a stock node runs anything; elevated compute-unit
+    /// budgets above `300` are permitted only for loopback or cluster-internal `erpc` upstreams.
     ///
     /// # Errors
     ///
-    /// Returns [`ForkProofError::LaunchConfig`] with [`LaunchRefusal::BaseAwareOffBase`] or
-    /// [`LaunchRefusal::BaseAwareUnpinned`].
+    /// Returns [`ForkProofError::LaunchConfig`] with the specific [`LaunchRefusal`].
     pub fn validate(&self) -> Result<(), ForkProofError> {
         let refusal = match (&self.node, &self.source) {
             (AnvilNode::BaseAware { .. }, _) if self.chain != Chain::Base => {
@@ -378,10 +487,42 @@ impl AnvilLaunchConfig {
             (AnvilNode::Stock { .. }, _)
             | (AnvilNode::BaseAware { .. }, ForkSource::Remote { .. }) => None,
         };
-        refusal.map_or(Ok(()), |reason| {
-            Err(ForkProofError::LaunchConfig { reason })
-        })
+        if let Some(reason) = refusal {
+            return Err(ForkProofError::LaunchConfig { reason });
+        }
+        if self.fork_compute_units_per_second == 0
+            || self.fork_compute_units_per_second > Self::MAX_FORK_COMPUTE_UNITS_PER_SECOND
+        {
+            return Err(ForkProofError::LaunchConfig {
+                reason: LaunchRefusal::InvalidComputeUnitsPerSecond,
+            });
+        }
+        if self.fork_compute_units_per_second > Self::DEFAULT_FORK_COMPUTE_UNITS_PER_SECOND
+            && let ForkSource::Remote { url, .. } = &self.source
+            && !is_local_or_cluster_upstream(url)
+        {
+            return Err(ForkProofError::LaunchConfig {
+                reason: LaunchRefusal::ElevatedComputeUnitsOnPublicUpstream,
+            });
+        }
+        Ok(())
     }
+}
+
+/// Whether `raw_url` targets a loopback or cluster-internal `erpc` upstream eligible for an
+/// elevated `--compute-units-per-second` budget (`> 300`).
+fn is_local_or_cluster_upstream(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    matches!(
+        host_lower.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "erpc"
+    ) || host_lower.ends_with(".svc.cluster.local")
 }
 
 /// Builds the exact `anvil` argument vector for `cfg` listening on `127.0.0.1:port`.
@@ -428,7 +569,7 @@ pub fn launch_args(cfg: &AnvilLaunchConfig, port: u16) -> Vec<OsString> {
             push_flag(
                 &mut args,
                 "--compute-units-per-second",
-                FORK_COMPUTE_UNITS_PER_SECOND.to_string(),
+                cfg.fork_compute_units_per_second.to_string(),
             );
         }
         ForkSource::Unpinned { url } => push_flag(&mut args, "--fork-url", url),
@@ -489,11 +630,16 @@ fn stop_signalling(
 /// Waits up to `grace` for `child` to exit; `None` if it is still running.
 fn wait_for_exit(child: &mut Child, grace: Duration) -> io::Result<Option<ExitStatus>> {
     let start = Instant::now();
+    let mut backoff = PollBackoff::new(1, EXIT_POLL_CAP_MS);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) if start.elapsed() < grace => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                let Some(remaining) = grace.checked_sub(start.elapsed()) else {
+                    return Ok(None);
+                };
+                std::thread::sleep(backoff.next_delay(remaining));
+            }
             Err(e) => {
                 tracing::warn!(pid = child.id(), error = %e, "cannot poll anvil; killing it");
                 return Err(e);
@@ -723,6 +869,7 @@ pub(crate) struct NodeProcess {
     stopped: bool,
     stderr: File,
     listening: Arc<OnceLock<String>>,
+    listening_notify: Arc<Notify>,
     _executable: Arc<NodeExecutable>,
 }
 
@@ -756,6 +903,14 @@ impl NodeProcess {
             .args(launch_args(cfg, port))
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
+        if cfg.bind_foundry_rpc_cache
+            && let ForkSource::Remote { cache_dir, .. } = &cfg.source
+        {
+            let foundry_dir = cache_dir.join(".foundry");
+            let _ = std::fs::create_dir_all(&foundry_dir);
+            command.env("HOME", cache_dir);
+            command.env("FOUNDRY_DIR", &foundry_dir);
+        }
         let mut child = run_retrying_busy(|| {
             command.stderr(Stdio::from(child_stderr.try_clone()?));
             command.spawn()
@@ -764,6 +919,8 @@ impl NodeProcess {
         let stdout = child.stdout.take();
         let listening = Arc::new(OnceLock::new());
         let announce = Arc::clone(&listening);
+        let listening_notify = Arc::new(Notify::new());
+        let announce_notify = Arc::clone(&listening_notify);
         // From here on, dropping the process stops the child.
         let process = Self {
             child: Arc::new(NodeChild {
@@ -775,6 +932,7 @@ impl NodeProcess {
             stopped: false,
             stderr,
             listening,
+            listening_notify,
             _executable: Arc::clone(executable),
         };
         let stdout = stdout.ok_or_else(|| ForkProofError::AnvilProcess {
@@ -782,7 +940,7 @@ impl NodeProcess {
         })?;
         std::thread::Builder::new()
             .name(String::from("anvil-stdout"))
-            .spawn(move || drain_stdout(stdout, &announce))
+            .spawn(move || drain_stdout(stdout, &announce, &announce_notify))
             .map_err(|e| ForkProofError::AnvilProcess {
                 detail: format!("failed starting the node's output reader: {e}"),
             })?;
@@ -794,6 +952,11 @@ impl NodeProcess {
     /// listener, so it proves the child itself holds those addresses.
     pub(crate) fn listening_on(&self) -> Option<&str> {
         self.listening.get().map(String::as_str)
+    }
+
+    /// Signalled as soon as `drain_stdout` observes the child's `Listening on` line or stdout EOF.
+    pub(crate) fn listening_notify(&self) -> &Notify {
+        &self.listening_notify
     }
 
     /// The process id, for diagnostics.
@@ -898,19 +1061,23 @@ impl Drop for NodeProcess {
 /// Reads the node's standard output to its end, so the node never blocks on a full pipe, and
 /// sends the addresses of its first `Listening on` line. Every other line, the dev keys of the
 /// banner included, is discarded.
-fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>) {
+fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>, notify: &Notify) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                notify.notify_waiters();
+                return;
+            }
             Ok(_) => {
                 if announce.get().is_none()
                     && let Some(addresses) = listening_addresses(&line)
                 {
                     // Only the first line counts; a later one cannot replace it.
                     let _first = announce.set(addresses);
+                    notify.notify_waiters();
                 }
             }
         }
@@ -1598,5 +1765,187 @@ mod tests {
             "0123456789ab",
             "appends stay in order"
         );
+    }
+
+    #[test]
+    fn compute_unit_budget_validates_local_vs_public_upstreams() {
+        let local_cfg = AnvilLaunchConfig::pinned_stock_fork(
+            Chain::EthereumMainnet,
+            String::from("http://127.0.0.1:14000/main/evm/1"),
+            pin(),
+            PathBuf::from("/vol/md1/hpm/fork-cache"),
+        )
+        .with_fork_compute_units_per_second(
+            AnvilLaunchConfig::LOCAL_ERPC_FORK_COMPUTE_UNITS_PER_SECOND,
+        )
+        .with_bound_foundry_rpc_cache();
+        assert!(local_cfg.validate().is_ok());
+        assert!(local_cfg.bind_foundry_rpc_cache);
+        let args = strings(&launch_args(&local_cfg, 18_547));
+        assert_eq!(
+            flag_value(&args, "--compute-units-per-second"),
+            Some("3000"),
+            "local eRPC upstream uses 3,000 CU/s"
+        );
+
+        let cluster_cfg = AnvilLaunchConfig::pinned_stock_fork(
+            Chain::Base,
+            String::from("http://erpc:4000/main/evm/8453"),
+            pin(),
+            PathBuf::from("/vol/md1/hpm/fork-cache"),
+        )
+        .with_fork_compute_units_per_second(
+            AnvilLaunchConfig::LOCAL_ERPC_FORK_COMPUTE_UNITS_PER_SECOND,
+        );
+        assert!(cluster_cfg.validate().is_ok());
+
+        let public_default = AnvilLaunchConfig::pinned_stock_fork(
+            Chain::EthereumMainnet,
+            String::from(URL),
+            pin(),
+            PathBuf::from("/vol/md1/hpm/fork-cache"),
+        );
+        assert!(public_default.validate().is_ok());
+        assert_eq!(
+            flag_value(
+                &strings(&launch_args(&public_default, 18_547)),
+                "--compute-units-per-second"
+            ),
+            Some("300"),
+            "public archive upstream keeps 300 CU/s default"
+        );
+
+        let public_elevated = public_default.with_fork_compute_units_per_second(
+            AnvilLaunchConfig::LOCAL_ERPC_FORK_COMPUTE_UNITS_PER_SECOND,
+        );
+        assert!(matches!(
+            public_elevated.validate(),
+            Err(ForkProofError::LaunchConfig {
+                reason: LaunchRefusal::ElevatedComputeUnitsOnPublicUpstream
+            })
+        ));
+
+        let zero_cu = AnvilLaunchConfig::local_mainnet().with_fork_compute_units_per_second(0);
+        assert!(matches!(
+            zero_cu.validate(),
+            Err(ForkProofError::LaunchConfig {
+                reason: LaunchRefusal::InvalidComputeUnitsPerSecond
+            })
+        ));
+
+        let excessive_cu = AnvilLaunchConfig::local_mainnet().with_fork_compute_units_per_second(
+            AnvilLaunchConfig::MAX_FORK_COMPUTE_UNITS_PER_SECOND + 1,
+        );
+        assert!(matches!(
+            excessive_cu.validate(),
+            Err(ForkProofError::LaunchConfig {
+                reason: LaunchRefusal::InvalidComputeUnitsPerSecond
+            })
+        ));
+    }
+
+    #[test]
+    fn poll_backoff_progresses_caps_and_clamps_to_remaining() {
+        let mut receipt = PollBackoff::new(1, 25);
+        let seq_25: Vec<u128> = (0..7)
+            .map(|_| receipt.next_delay(Duration::from_secs(1)).as_millis())
+            .collect();
+        assert_eq!(seq_25, [1, 2, 4, 8, 16, 25, 25]);
+
+        let mut exit = PollBackoff::new(1, EXIT_POLL_CAP_MS);
+        let seq_20: Vec<u128> = (0..7)
+            .map(|_| exit.next_delay(Duration::from_secs(1)).as_millis())
+            .collect();
+        assert_eq!(seq_20, [1, 2, 4, 8, 16, 20, 20]);
+
+        // Clamping to remaining deadline never overshoots, even when remaining is 0.
+        let mut clamped = PollBackoff::new(1, 25);
+        assert_eq!(
+            clamped.next_delay(Duration::from_millis(5)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            clamped.next_delay(Duration::from_millis(5)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            clamped.next_delay(Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(clamped.next_delay(Duration::ZERO), Duration::ZERO);
+
+        // Degenerate zero or initial > cap bounds are normalized safely.
+        let mut normalized = PollBackoff::new(0, 0);
+        assert_eq!(
+            normalized.next_delay(Duration::from_secs(1)),
+            Duration::from_millis(1)
+        );
+        let mut capped_init = PollBackoff::new(50, 20);
+        assert_eq!(
+            capped_init.next_delay(Duration::from_secs(1)),
+            Duration::from_millis(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_stdout_notifies_immediately_on_listening_and_eof() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let make_script = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("anvil");
+            std::fs::write(&bin, body).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut cfg = AnvilLaunchConfig::local_mainnet();
+            cfg.node = AnvilNode::Stock { bin };
+            (dir, cfg)
+        };
+
+        // 1. Wakes promptly on `Listening on ...` line.
+        let (_dir1, cfg1) =
+            make_script("#!/bin/sh\necho 'Listening on 127.0.0.1:41234'\nexec sleep 5\n");
+        let exe1 = Arc::new(cfg1.node.qualify().unwrap());
+        let mut proc1 = NodeProcess::start(&cfg1, &exe1, 41_234).unwrap();
+        let started = Instant::now();
+        loop {
+            let notified = proc1.listening_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if proc1.listening_on() == Some("127.0.0.1:41234") {
+                break;
+            }
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("drain_stdout must wake waiter on Listening on line");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt Notify wakeup, took {:?}",
+            started.elapsed()
+        );
+        let _ = proc1.shut_down();
+
+        // 2. Wakes promptly on stdout EOF when child exits early without listening.
+        let (_dir2, cfg2) = make_script("#!/bin/sh\nexit 1\n");
+        let exe2 = Arc::new(cfg2.node.qualify().unwrap());
+        let proc2 = NodeProcess::start(&cfg2, &exe2, 41_235).unwrap();
+        let eof_start = Instant::now();
+        loop {
+            let notified = proc2.listening_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if proc2.exit_status().unwrap().is_some() {
+                break;
+            }
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            assert!(
+                eof_start.elapsed() < Duration::from_secs(2),
+                "early-exiting child did not wake waiter promptly"
+            );
+        }
+        assert_eq!(proc2.listening_on(), None);
     }
 }

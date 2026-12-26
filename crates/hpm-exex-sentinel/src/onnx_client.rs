@@ -27,14 +27,15 @@ use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::{CanonicalWriter, Chain};
 use hpm_exex_core::{
-    DEFAULT_ONNX_SOCKET_PATH, ExExCoreError, HPMX_FLAG_ERROR, HPMX_FLAG_REQUEST, HpmxAlignedBuf,
-    HpmxHeader, MAX_ONNX_FRAME_BYTES, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A, ONNX_LANE_TIER_B,
-    OnnxVerdict, PeerUidAllowlist, SidecarHealthRequest, SidecarHealthResponse,
-    TIER_A_CALLDATA_HEAD, TIER_A_CALLDATA_TAIL, TIER_A_CODE_HEAD, TIER_A_CODE_LEN,
-    TIER_A_CODE_TAIL, TIER_B_FRAME_CALLDATA_HEAD, TIER_B_FRAME_CALLDATA_TAIL, TIER_B_MAX_FRAMES,
-    TierAInferenceRequest, TierBInferenceRequest, decode_onnx_verdict,
-    decode_sidecar_error_response, decode_sidecar_health_response, encode_head_tail_into,
-    read_hpmx_frame_into, rkyv_to_aligned_bytes, verify_peer_cred, write_hpmx_frame_vectored,
+    DEFAULT_ONNX_SOCKET_PATH, ExExCoreError, HPMX_FLAG_ERROR, HPMX_FLAG_REQUEST, HpmxFrameReader,
+    HpmxHeader, MAX_ONNX_FRAME_BYTES, MAX_TIER_A_BATCH_SIZE, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A,
+    ONNX_LANE_TIER_A_BATCH, ONNX_LANE_TIER_B, OnnxVerdict, PeerUidAllowlist, SidecarHealthRequest,
+    SidecarHealthResponse, TIER_A_CALLDATA_HEAD, TIER_A_CALLDATA_TAIL, TIER_A_CODE_HEAD,
+    TIER_A_CODE_LEN, TIER_A_CODE_TAIL, TIER_B_FRAME_CALLDATA_HEAD, TIER_B_FRAME_CALLDATA_TAIL,
+    TIER_B_MAX_FRAMES, TierABatchInferenceRequest, TierAInferenceRequest, TierBInferenceRequest,
+    decode_onnx_tier_a_batch_verdicts_slice, decode_onnx_verdict_slice,
+    decode_sidecar_error_response_slice, decode_sidecar_health_response_slice,
+    encode_head_tail_into, rkyv_to_aligned_bytes, verify_peer_cred, write_hpmx_frame_with_buf,
 };
 use hpm_sim::{CallFrame, CallFrameKind};
 use tokio::net::UnixStream;
@@ -54,6 +55,23 @@ pub const DEFAULT_TIER_B_TIMEOUT: Duration = Duration::from_micros(3_000);
 
 /// Default hard wall-clock deadline for sidecar health/manifest verification probes (`50 ms`).
 pub const DEFAULT_ONNX_HEALTH_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Default bounded LIFO idle UDS connection pool capacity on [`OnnxSidecarClient`].
+///
+/// Sized safely below `hpm-onnx-sidecar`'s `DEFAULT_MAX_CONCURRENT_CONNS = 64` so concurrent
+/// callers reuse warm sockets without triggering connect/close storms or peer drops while
+/// leaving dedicated headroom for `/health` probes and graceful peer drains.
+pub const DEFAULT_ONNX_POOL_CAPACITY: usize = 48;
+
+/// Default maximum concurrent in-flight inference requests permitted by [`OnnxSidecarClient`].
+///
+/// Enforces client-side backpressure under 64+ caller spikes so slow waiters degrade cleanly at
+/// their per-request deadline instead of saturating the sidecar's 64-connection ceiling.
+pub const DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS: usize = 48;
+
+/// Dedicated concurrency ceiling for sidecar `/health` probes so liveness checks never queue
+/// behind saturated inference permits while keeping total open sockets strictly below `64`.
+const DEFAULT_ONNX_MAX_CONCURRENT_HEALTH: usize = 4;
 
 /// Pinned SHA-256 digest of `models/fixtures/tier_a_sentinel_v1.onnx` from `models/manifest.toml`.
 pub const PINNED_TIER_A_MODEL_SHA256: [u8; 32] = [
@@ -784,6 +802,15 @@ pub struct TierBFeatureInput<'a> {
     pub emitted_logs_by_address: &'a HashMap<Address, u32>,
 }
 
+/// Maximum retained bucket capacity of the thread-local Tier-B address stats table
+/// (`(target_hits, reverted_child_hits)`) so anomalous trace bursts never retain unbounded memory.
+const MAX_RETAINED_ADDR_STATS_CAP: usize = 4_096;
+
+thread_local! {
+    static TIER_B_ADDR_STATS: core::cell::RefCell<HashMap<Address, (u32, u32)>> =
+        core::cell::RefCell::new(HashMap::new());
+}
+
 /// Deterministically encodes a heap-boxed [`TierBInferenceRequest`] (`18,688` B archived)
 /// matching `SPEC-14 §4.2` and `integrations/hpm-onnx-sidecar` verbatim.
 ///
@@ -794,34 +821,48 @@ pub struct TierBFeatureInput<'a> {
 pub fn encode_tier_b_request(input: &TierBFeatureInput<'_>) -> Box<TierBInferenceRequest> {
     let mut req = TierBInferenceRequest::boxed_empty();
 
-    let mut target_counts: HashMap<Address, u32> = HashMap::new();
-    let mut reverted_child_counts: HashMap<Address, u32> = HashMap::new();
+    if !input.call_frames.is_empty() {
+        TIER_B_ADDR_STATS.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                encode_tier_b_frames(input, &mut guard, &mut req);
+                guard.clear();
+                if guard.capacity() > MAX_RETAINED_ADDR_STATS_CAP {
+                    *guard = HashMap::new();
+                }
+            } else {
+                let mut fallback = HashMap::with_capacity(
+                    input.call_frames.len().min(MAX_RETAINED_ADDR_STATS_CAP),
+                );
+                encode_tier_b_frames(input, &mut fallback, &mut req);
+            }
+        });
+    }
+
+    encode_state_diff_features(input, &mut req.state_diff_features);
+    req
+}
+
+fn encode_tier_b_frames(
+    input: &TierBFeatureInput<'_>,
+    addr_stats: &mut HashMap<Address, (u32, u32)>,
+    req: &mut TierBInferenceRequest,
+) {
+    addr_stats.clear();
     for frame in input.call_frames {
-        let entry = target_counts.entry(frame.target).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let target_entry = addr_stats.entry(frame.target).or_insert((0, 0));
+        target_entry.0 = target_entry.0.saturating_add(1);
         if !frame.succeeded {
-            let rev = reverted_child_counts.entry(frame.caller).or_insert(0);
-            *rev = rev.saturating_add(1);
+            if frame.caller == frame.target {
+                target_entry.1 = target_entry.1.saturating_add(1);
+            } else {
+                let caller_entry = addr_stats.entry(frame.caller).or_insert((0, 0));
+                caller_entry.1 = caller_entry.1.saturating_add(1);
+            }
         }
     }
 
-    let mut scored: Vec<(u32, usize)> = input
-        .call_frames
-        .iter()
-        .enumerate()
-        .map(|(idx, frame)| {
-            let score = frame_priority_score(
-                frame,
-                input.watched_addresses,
-                input.pinned_codehashes,
-                &target_counts,
-            );
-            (score, idx)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (slot_idx, &(_, frame_idx)) in scored.iter().take(TIER_B_MAX_FRAMES).enumerate() {
+    let (top, top_len) = select_top_tier_b_frames(input, addr_stats);
+    for (slot_idx, &(_, frame_idx)) in top.iter().take(top_len).enumerate() {
         let Some(frame) = input.call_frames.get(frame_idx) else {
             continue;
         };
@@ -834,25 +875,126 @@ pub fn encode_tier_b_request(input: &TierBFeatureInput<'_>) -> Box<TierBInferenc
             );
         }
         if let Some(meta_dst) = req.frame_meta.get_mut(slot_idx) {
-            encode_frame_meta_row(
-                frame,
-                input,
-                &target_counts,
-                &reverted_child_counts,
-                meta_dst,
-            );
+            encode_frame_meta_row(frame, input, addr_stats, meta_dst);
+        }
+    }
+}
+
+fn select_top_tier_b_frames(
+    input: &TierBFeatureInput<'_>,
+    addr_stats: &HashMap<Address, (u32, u32)>,
+) -> ([(u32, usize); TIER_B_MAX_FRAMES], usize) {
+    let mut top = [(0_u32, 0_usize); TIER_B_MAX_FRAMES];
+    let mut top_len = 0_usize;
+
+    let has_watched = !input.watched_addresses.is_empty();
+    let has_pinned = !input.pinned_codehashes.is_empty();
+    let watched_upper: u32 = if has_watched { 1_000 } else { 0 };
+    let reentrant_upper: u32 = if input.call_frames.len() >= 2 { 250 } else { 0 };
+
+    for (idx, frame) in input.call_frames.iter().enumerate() {
+        let is_delegate = matches!(
+            frame.kind,
+            CallFrameKind::DelegateCall | CallFrameKind::CallCode
+        );
+        let mut base: u32 = 0;
+        if matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2) {
+            base = base.saturating_add(300);
+        }
+        if is_delegate && !has_pinned {
+            base = base.saturating_add(500);
+        }
+        if !frame.input.is_empty() {
+            base = base.saturating_add(100);
+        }
+        if !frame.value.is_zero() {
+            base = base.saturating_add(50);
+        }
+        base = base.saturating_add(frame.depth.min(64));
+
+        let delegate_upper: u32 = if is_delegate && has_pinned { 500 } else { 0 };
+        let full = top_len == TIER_B_MAX_FRAMES;
+        let min_score = if full {
+            top.get(TIER_B_MAX_FRAMES - 1).map_or(0, |&(s, _)| s)
+        } else {
+            0
+        };
+
+        // Exact branch-and-bound upper bound: true score is strictly <= base + watched_upper +
+        // delegate_upper + reentrant_upper (max 2_264 << u32::MAX, so saturating_add is exact).
+        // Because `idx` is strictly increasing, a candidate can replace `top[31]` under
+        // `b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))` iff `score > min_score`.
+        if full
+            && base
+                .saturating_add(watched_upper)
+                .saturating_add(delegate_upper)
+                .saturating_add(reentrant_upper)
+                <= min_score
+        {
+            continue;
+        }
+
+        let mut score = base;
+        if has_watched && input.watched_addresses.contains(&frame.target) {
+            score = score.saturating_add(1_000);
+        }
+        if full
+            && score
+                .saturating_add(delegate_upper)
+                .saturating_add(reentrant_upper)
+                <= min_score
+        {
+            continue;
+        }
+
+        if delegate_upper > 0 && !input.pinned_codehashes.contains(&frame.codehash) {
+            score = score.saturating_add(500);
+        }
+        if full && score.saturating_add(reentrant_upper) <= min_score {
+            continue;
+        }
+
+        if reentrant_upper > 0
+            && addr_stats
+                .get(&frame.target)
+                .is_some_and(|&(hits, _)| hits >= 2)
+        {
+            score = score.saturating_add(250);
+        }
+        if full && score <= min_score {
+            continue;
+        }
+
+        let mut pos = if full {
+            TIER_B_MAX_FRAMES - 1
+        } else {
+            let p = top_len;
+            top_len = top_len.saturating_add(1);
+            p
+        };
+        while pos > 0 {
+            let prev_idx = pos.saturating_sub(1);
+            let prev = top.get(prev_idx).copied().unwrap_or((0, 0));
+            if prev.0 >= score {
+                break;
+            }
+            if let Some(dst) = top.get_mut(pos) {
+                *dst = prev;
+            }
+            pos = prev_idx;
+        }
+        if let Some(dst) = top.get_mut(pos) {
+            *dst = (score, idx);
         }
     }
 
-    encode_state_diff_features(input, &mut req.state_diff_features);
-    req
+    (top, top_len)
 }
 
 fn encode_frame_meta_row(
     frame: &CallFrame,
     input: &TierBFeatureInput<'_>,
-    target_counts: &HashMap<Address, u32>,
-    reverted_child_counts: &HashMap<Address, u32>,
+    addr_stats: &HashMap<Address, (u32, u32)>,
     meta_dst: &mut [i32; 16],
 ) {
     let kind_id = match frame.kind {
@@ -873,7 +1015,9 @@ fn encode_frame_meta_row(
             .min(10_000);
         i32::try_from(ratio).unwrap_or(10_000)
     };
-    let is_reentrant = target_counts.get(&frame.target).copied().unwrap_or(0) >= 2;
+    let (target_hits, reverted_child_hits) =
+        addr_stats.get(&frame.target).copied().unwrap_or((0, 0));
+    let is_reentrant = target_hits >= 2;
     let is_unpinned_delegatecall = matches!(
         frame.kind,
         CallFrameKind::DelegateCall | CallFrameKind::CallCode
@@ -903,13 +1047,7 @@ fn encode_frame_meta_row(
             .unwrap_or(0),
     )
     .unwrap_or(i32::MAX);
-    meta_dst[15] = i32::try_from(
-        reverted_child_counts
-            .get(&frame.target)
-            .copied()
-            .unwrap_or(0),
-    )
-    .unwrap_or(i32::MAX);
+    meta_dst[15] = i32::try_from(reverted_child_hits).unwrap_or(i32::MAX);
 }
 
 fn encode_state_diff_features(input: &TierBFeatureInput<'_>, dst: &mut [i32; 64]) {
@@ -943,36 +1081,462 @@ fn encode_state_diff_features(input: &TierBFeatureInput<'_>, dst: &mut [i32; 64]
     dst[25] = i32::try_from(e.watched_position_delta_loss_bps).unwrap_or(i32::MAX);
 }
 
-fn frame_priority_score(
-    frame: &CallFrame,
-    watched_addresses: &HashSet<Address>,
-    pinned_codehashes: &HashSet<B256>,
-    target_counts: &HashMap<Address, u32>,
-) -> u32 {
-    let mut score: u32 = 0;
-    if watched_addresses.contains(&frame.target) {
-        score = score.saturating_add(1_000);
+#[cfg(test)]
+mod tier_b_encoder_tests {
+    use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
+    use hashbrown::{HashMap, HashSet};
+    use hpm_exex_core::{
+        TIER_B_FRAME_CALLDATA_HEAD, TIER_B_FRAME_CALLDATA_TAIL, TIER_B_MAX_FRAMES,
+        TierBInferenceRequest, encode_head_tail_into,
+    };
+    use hpm_sim::{CallFrame, CallFrameKind};
+
+    use super::{
+        MAX_RETAINED_ADDR_STATS_CAP, TIER_B_ADDR_STATS, TierBEconomicSignals, TierBFeatureInput,
+        encode_state_diff_features, encode_tier_b_request, integer_log2_q8_u256, pack_selector_i32,
+    };
+    use crate::simulator::StructuralDiffSignals;
+
+    fn reference_priority_score(
+        frame: &CallFrame,
+        watched_addresses: &HashSet<Address>,
+        pinned_codehashes: &HashSet<B256>,
+        target_counts: &HashMap<Address, u32>,
+    ) -> u32 {
+        let mut score: u32 = 0;
+        if watched_addresses.contains(&frame.target) {
+            score = score.saturating_add(1_000);
+        }
+        let is_unpinned_delegate = matches!(
+            frame.kind,
+            CallFrameKind::DelegateCall | CallFrameKind::CallCode
+        ) && !pinned_codehashes.contains(&frame.codehash);
+        if is_unpinned_delegate {
+            score = score.saturating_add(500);
+        }
+        if matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2) {
+            score = score.saturating_add(300);
+        }
+        if target_counts.get(&frame.target).copied().unwrap_or(0) >= 2 {
+            score = score.saturating_add(250);
+        }
+        if !frame.input.is_empty() {
+            score = score.saturating_add(100);
+        }
+        if !frame.value.is_zero() {
+            score = score.saturating_add(50);
+        }
+        score.saturating_add(frame.depth.min(64))
     }
-    let is_unpinned_delegate = matches!(
-        frame.kind,
-        CallFrameKind::DelegateCall | CallFrameKind::CallCode
-    ) && !pinned_codehashes.contains(&frame.codehash);
-    if is_unpinned_delegate {
-        score = score.saturating_add(500);
+
+    fn reference_encode_tier_b_request(
+        input: &TierBFeatureInput<'_>,
+    ) -> Box<TierBInferenceRequest> {
+        let mut req = TierBInferenceRequest::boxed_empty();
+        let mut target_counts: HashMap<Address, u32> = HashMap::new();
+        let mut reverted_child_counts: HashMap<Address, u32> = HashMap::new();
+        for frame in input.call_frames {
+            let entry = target_counts.entry(frame.target).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if !frame.succeeded {
+                let rev = reverted_child_counts.entry(frame.caller).or_insert(0);
+                *rev = rev.saturating_add(1);
+            }
+        }
+        let mut scored: Vec<(u32, usize)> = input
+            .call_frames
+            .iter()
+            .enumerate()
+            .map(|(idx, frame)| {
+                let score = reference_priority_score(
+                    frame,
+                    input.watched_addresses,
+                    input.pinned_codehashes,
+                    &target_counts,
+                );
+                (score, idx)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (slot_idx, &(_, frame_idx)) in scored.iter().take(TIER_B_MAX_FRAMES).enumerate() {
+            let Some(frame) = input.call_frames.get(frame_idx) else {
+                continue;
+            };
+            if let Some(tok_dst) = req.frame_calldata_tokens.get_mut(slot_idx) {
+                encode_head_tail_into(
+                    frame.input.as_ref(),
+                    TIER_B_FRAME_CALLDATA_HEAD,
+                    TIER_B_FRAME_CALLDATA_TAIL,
+                    tok_dst,
+                );
+            }
+            if let Some(meta_dst) = req.frame_meta.get_mut(slot_idx) {
+                let kind_id = match frame.kind {
+                    CallFrameKind::Call => 0i32,
+                    CallFrameKind::StaticCall => 1i32,
+                    CallFrameKind::DelegateCall => 2i32,
+                    CallFrameKind::CallCode => 3i32,
+                    CallFrameKind::Create => 4i32,
+                    CallFrameKind::Create2 => 5i32,
+                };
+                let gas_ratio_bps = if frame.gas_limit == 0 {
+                    0
+                } else {
+                    let ratio = u128::from(frame.gas_used)
+                        .saturating_mul(10_000)
+                        .checked_div(u128::from(frame.gas_limit))
+                        .unwrap_or(0)
+                        .min(10_000);
+                    i32::try_from(ratio).unwrap_or(10_000)
+                };
+                let is_reentrant = target_counts.get(&frame.target).copied().unwrap_or(0) >= 2;
+                let is_unpinned_delegatecall = matches!(
+                    frame.kind,
+                    CallFrameKind::DelegateCall | CallFrameKind::CallCode
+                ) && frame.codehash != KECCAK256_EMPTY
+                    && !frame.codehash.is_zero()
+                    && !input.pinned_codehashes.contains(&frame.codehash);
+                meta_dst[0] = i32::try_from(frame.depth).unwrap_or(i32::MAX);
+                meta_dst[1] = kind_id;
+                meta_dst[2] = i32::try_from(frame.input.len()).unwrap_or(i32::MAX);
+                meta_dst[3] = i32::try_from(frame.output.len()).unwrap_or(i32::MAX);
+                meta_dst[4] = integer_log2_q8_u256(frame.value);
+                meta_dst[5] = gas_ratio_bps;
+                meta_dst[6] = i32::from(frame.succeeded);
+                meta_dst[7] = i32::from(frame.committed);
+                meta_dst[8] = i32::from(is_reentrant);
+                meta_dst[9] = i32::from(is_unpinned_delegatecall);
+                meta_dst[10] = i32::from(input.watched_addresses.contains(&frame.target));
+                meta_dst[11] = pack_selector_i32(frame.input.as_ref());
+                meta_dst[12] = i32::from(input.fresh_contracts.contains(&frame.caller));
+                meta_dst[13] = i32::from(input.proxy_addresses.contains(&frame.target));
+                meta_dst[14] = i32::try_from(
+                    input
+                        .emitted_logs_by_address
+                        .get(&frame.target)
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(i32::MAX);
+                meta_dst[15] = i32::try_from(
+                    reverted_child_counts
+                        .get(&frame.target)
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(i32::MAX);
+            }
+        }
+        encode_state_diff_features(input, &mut req.state_diff_features);
+        req
     }
-    if matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2) {
-        score = score.saturating_add(300);
+
+    fn addr_from_u32(n: u32) -> Address {
+        let mut raw = [0_u8; 20];
+        let bytes = n.to_be_bytes();
+        if let Some(tail) = raw.get_mut(16..20) {
+            tail.copy_from_slice(&bytes);
+        }
+        Address::from(raw)
     }
-    if target_counts.get(&frame.target).copied().unwrap_or(0) >= 2 {
-        score = score.saturating_add(250);
+
+    fn make_frame(
+        idx: usize,
+        kind: CallFrameKind,
+        depth: u32,
+        caller: Address,
+        target: Address,
+    ) -> CallFrame {
+        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+        let input_bytes = if idx.is_multiple_of(5) {
+            Bytes::new()
+        } else {
+            Bytes::from(vec![
+                u8::try_from((idx_u32 >> 8) & 0xFF).unwrap_or(0),
+                u8::try_from(idx_u32 & 0xFF).unwrap_or(0),
+                0xCA,
+                0xFE,
+                u8::try_from((idx_u32.wrapping_mul(17)) & 0xFF).unwrap_or(0),
+            ])
+        };
+        CallFrame {
+            depth,
+            kind,
+            caller,
+            target,
+            bytecode_address: target,
+            codehash: B256::repeat_byte(u8::try_from(idx % 7).unwrap_or(0)),
+            value: if idx.is_multiple_of(3) {
+                U256::from(1_000_000_u64.saturating_add(u64::from(idx_u32)))
+            } else {
+                U256::ZERO
+            },
+            gas_limit: 500_000,
+            gas_used: 100_000_u64.saturating_add(u64::from(idx_u32 % 50_000)),
+            input: input_bytes,
+            output: Bytes::from_static(&[0x01, 0x02]),
+            succeeded: !idx.is_multiple_of(4),
+            committed: !idx.is_multiple_of(4),
+        }
     }
-    if !frame.input.is_empty() {
-        score = score.saturating_add(100);
+
+    fn assert_tier_b_parity(input: &TierBFeatureInput<'_>, label: &str) {
+        let fast = encode_tier_b_request(input);
+        let reference = reference_encode_tier_b_request(input);
+        assert_eq!(
+            fast.frame_calldata_tokens, reference.frame_calldata_tokens,
+            "calldata tokens mismatch on {label}"
+        );
+        assert_eq!(
+            fast.frame_meta, reference.frame_meta,
+            "frame_meta mismatch on {label}"
+        );
+        assert_eq!(
+            fast.state_diff_features, reference.state_diff_features,
+            "state_diff_features mismatch on {label}"
+        );
     }
-    if !frame.value.is_zero() {
-        score = score.saturating_add(50);
+
+    #[test]
+    fn differential_parity_empty_and_small_1_to_64_traces() {
+        let structural = StructuralDiffSignals::default();
+        let economic = TierBEconomicSignals::default();
+        let mut watched = HashSet::new();
+        watched.insert(addr_from_u32(7));
+        watched.insert(addr_from_u32(42));
+        let mut pinned = HashSet::new();
+        pinned.insert(B256::repeat_byte(2));
+        pinned.insert(B256::repeat_byte(5));
+        let mut fresh = HashSet::new();
+        fresh.insert(addr_from_u32(3));
+        let mut proxies = HashSet::new();
+        proxies.insert(addr_from_u32(42));
+        let mut logs = HashMap::new();
+        logs.insert(addr_from_u32(7), 19_u32);
+        logs.insert(addr_from_u32(42), 3_u32);
+
+        let kinds = [
+            CallFrameKind::Call,
+            CallFrameKind::StaticCall,
+            CallFrameKind::DelegateCall,
+            CallFrameKind::CallCode,
+            CallFrameKind::Create,
+            CallFrameKind::Create2,
+        ];
+
+        for count in 0_usize..=64 {
+            let frames: Vec<CallFrame> = (0..count)
+                .map(|i| {
+                    let kind = kinds
+                        .get(i % kinds.len())
+                        .copied()
+                        .unwrap_or(CallFrameKind::Call);
+                    let caller = addr_from_u32(u32::try_from(i % 13).unwrap_or(0));
+                    let target =
+                        addr_from_u32(u32::try_from((i.wrapping_mul(5)) % 50).unwrap_or(0));
+                    let depth = u32::try_from(i.saturating_mul(3) % 90).unwrap_or(0);
+                    make_frame(i, kind, depth, caller, target)
+                })
+                .collect();
+            let input = TierBFeatureInput {
+                call_frames: &frames,
+                structural: &structural,
+                economic,
+                watched_addresses: &watched,
+                pinned_codehashes: &pinned,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: count > 40,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, &format!("mixed count={count}"));
+        }
     }
-    score.saturating_add(frame.depth.min(64))
+
+    #[test]
+    fn differential_parity_equal_and_monotonic_score_traces() {
+        let structural = StructuralDiffSignals::default();
+        let economic = TierBEconomicSignals::default();
+        let watched = HashSet::new();
+        let pinned = HashSet::new();
+        let fresh = HashSet::new();
+        let proxies = HashSet::new();
+        let logs = HashMap::new();
+
+        // All-equal scores (exact ascending index tie-break across 128 frames).
+        let equal_frames: Vec<CallFrame> = (0_usize..128)
+            .map(|i| {
+                let mut f = make_frame(
+                    i,
+                    CallFrameKind::Call,
+                    5,
+                    addr_from_u32(100),
+                    addr_from_u32(200),
+                );
+                f.value = U256::ZERO;
+                f.input = Bytes::from(vec![0xAA, 0xBB, 0xCC, u8::try_from(i).unwrap_or(0)]);
+                f.succeeded = true;
+                f
+            })
+            .collect();
+        let equal_input = TierBFeatureInput {
+            call_frames: &equal_frames,
+            structural: &structural,
+            economic,
+            watched_addresses: &watched,
+            pinned_codehashes: &pinned,
+            fresh_contracts: &fresh,
+            proxy_addresses: &proxies,
+            budget_exceeded: false,
+            emitted_logs_by_address: &logs,
+        };
+        assert_tier_b_parity(&equal_input, "all-equal-scores-128");
+
+        // Strictly-increasing and strictly-decreasing depths (0..128, including depth > 64).
+        let inc_frames: Vec<CallFrame> = (0_usize..128)
+            .map(|i| {
+                let mut f = make_frame(
+                    i,
+                    CallFrameKind::StaticCall,
+                    u32::try_from(i).unwrap_or(u32::MAX),
+                    addr_from_u32(1),
+                    addr_from_u32(u32::try_from(1_000_usize.saturating_add(i)).unwrap_or(0)),
+                );
+                f.value = U256::ZERO;
+                f.input = Bytes::from_static(&[0x11, 0x22, 0x33, 0x44]);
+                f
+            })
+            .collect();
+        let dec_frames: Vec<CallFrame> = inc_frames.iter().rev().cloned().collect();
+        for (label, frames) in [
+            ("increasing-128", &inc_frames),
+            ("decreasing-128", &dec_frames),
+        ] {
+            let input = TierBFeatureInput {
+                call_frames: frames,
+                structural: &structural,
+                economic,
+                watched_addresses: &watched,
+                pinned_codehashes: &pinned,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: false,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, label);
+        }
+    }
+
+    #[test]
+    fn differential_parity_1024_and_4096_adversarial_reentrancy_and_cap() {
+        let structural = StructuralDiffSignals::default();
+        let economic = TierBEconomicSignals::default();
+        let mut watched = HashSet::new();
+        watched.insert(addr_from_u32(99_001));
+        let empty_watched = HashSet::new();
+        let mut pinned = HashSet::new();
+        pinned.insert(B256::repeat_byte(1));
+        let empty_pinned = HashSet::new();
+        let fresh = HashSet::new();
+        let proxies = HashSet::new();
+        let logs = HashMap::new();
+
+        // 1,024-frame stress trace with self-call reverts, repeated hits, empty/non-empty sets,
+        // and high-priority late frames defeating middle-padding.
+        let mut stress_frames: Vec<CallFrame> = (0_usize..1_024)
+            .map(|i| {
+                let target = if i >= 990 {
+                    addr_from_u32(99_001)
+                } else {
+                    addr_from_u32(u32::try_from(i % 250).unwrap_or(0))
+                };
+                let caller = if i.is_multiple_of(9) {
+                    target
+                } else {
+                    addr_from_u32(u32::try_from(i.saturating_add(1) % 250).unwrap_or(0))
+                };
+                let kind = match i % 6 {
+                    0 => CallFrameKind::Call,
+                    1 => CallFrameKind::DelegateCall,
+                    2 => CallFrameKind::CallCode,
+                    3 => CallFrameKind::Create,
+                    4 => CallFrameKind::Create2,
+                    _ => CallFrameKind::StaticCall,
+                };
+                let depth = if i == 1_023 {
+                    u32::MAX
+                } else {
+                    u32::try_from(i % 80).unwrap_or(0)
+                };
+                make_frame(i, kind, depth, caller, target)
+            })
+            .collect();
+
+        for (label, w, p) in [
+            ("stress-1024-full", &watched, &pinned),
+            ("stress-1024-empty-watched", &empty_watched, &pinned),
+            ("stress-1024-empty-pinned", &watched, &empty_pinned),
+            ("stress-1024-both-empty", &empty_watched, &empty_pinned),
+        ] {
+            let input = TierBFeatureInput {
+                call_frames: &stress_frames,
+                structural: &structural,
+                economic,
+                watched_addresses: w,
+                pinned_codehashes: p,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: true,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, label);
+        }
+
+        // Exercise re-entrancy fallback by holding the thread-local borrow simultaneously.
+        TIER_B_ADDR_STATS.with(|cell| {
+            let _guard = cell.borrow_mut();
+            let input = TierBFeatureInput {
+                call_frames: &stress_frames,
+                structural: &structural,
+                economic,
+                watched_addresses: &watched,
+                pinned_codehashes: &pinned,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: true,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, "reentrancy-fallback");
+        });
+
+        // 5,000 unique targets exceed MAX_RETAINED_ADDR_STATS_CAP (4,096): verifies both parity
+        // and that the oversized TLS map is dropped rather than retained forever.
+        stress_frames.clear();
+        for i in 0_usize..5_000 {
+            let addr = addr_from_u32(u32::try_from(100_000_usize.saturating_add(i)).unwrap_or(0));
+            stress_frames.push(make_frame(i, CallFrameKind::Call, 4, addr, addr));
+        }
+        let burst_input = TierBFeatureInput {
+            call_frames: &stress_frames,
+            structural: &structural,
+            economic,
+            watched_addresses: &watched,
+            pinned_codehashes: &pinned,
+            fresh_contracts: &fresh,
+            proxy_addresses: &proxies,
+            budget_exceeded: true,
+            emitted_logs_by_address: &logs,
+        };
+        assert_tier_b_parity(&burst_input, "burst-5000-unique-targets");
+        TIER_B_ADDR_STATS.with(|cell| {
+            let cap = cell.borrow().capacity();
+            assert!(
+                cap <= MAX_RETAINED_ADDR_STATS_CAP,
+                "retained TLS addr_stats capacity {cap} exceeded cap {MAX_RETAINED_ADDR_STATS_CAP}"
+            );
+        });
+    }
 }
 
 /// Configuration for [`OnnxSidecarClient`] over `/run/hpm/onnx-sidecar.sock`.
@@ -1110,37 +1674,82 @@ pub enum OnnxCallOutcome {
     Degraded(SentinelWarning),
 }
 
+/// Non-blocking outcome of a batched Tier-A ONNX sidecar inference call (`ONNX_LANE_TIER_A_BATCH`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-outcome fail-safe batched ONNX call result (Verdicts vs Degraded W9151)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnnxBatchCallOutcome {
+    /// Ordered validated (`sum == 10_000`) ONNX verdicts matching request indices 1:1.
+    Verdicts(Vec<OnnxVerdict>),
+    /// Sidecar timed out, refused connection, or closed pipe; degraded cleanly via `W9151`.
+    Degraded(SentinelWarning),
+}
+
 struct PooledOnnxConn {
     stream: UnixStream,
-    read_buf: HpmxAlignedBuf,
+    reader: HpmxFrameReader,
+    write_buf: Vec<u8>,
 }
 
 impl std::fmt::Debug for PooledOnnxConn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PooledOnnxConn")
-            .field("read_buf_cap", &self.read_buf.capacity())
+            .field("read_buf_cap", &self.reader.capacity())
+            .field("write_buf_cap", &self.write_buf.capacity())
             .finish_non_exhaustive()
     }
 }
 
-/// Safe-Rust fail-safe UDS client streaming `HPMX` Tier-A / Tier-B / Health requests to
-/// `integrations/hpm-onnx-sidecar` (`SPEC-14 §4.1`).
+/// Safe-Rust fail-safe UDS client streaming `HPMX` Tier-A / Tier-A Batch / Tier-B / Health
+/// requests to `integrations/hpm-onnx-sidecar` (`SPEC-14 §4.1`).
 ///
-/// Maintains a persistent `SO_PEERCRED`-verified [`UnixStream`] + reusable 16-byte-aligned read
-/// buffer with transparent single-retry reconnect when a peer closes an idle socket.
+/// Maintains a bounded LIFO pool of `SO_PEERCRED`-verified [`UnixStream`] connections paired
+/// with reusable 16-byte-aligned read buffers, reusable coalesced write buffers, and a bounded
+/// concurrency semaphore so concurrent callers avoid connect/close storms and server peer drops
+/// while preserving hard per-request deadlines and single transparent reconnect on stale sockets.
 #[derive(Clone, Debug)]
 pub struct OnnxSidecarClient {
     config: OnnxClientConfig,
-    pool: Arc<tokio::sync::Mutex<Option<PooledOnnxConn>>>,
+    pool: Arc<tokio::sync::Mutex<Vec<PooledOnnxConn>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    health_permits: Arc<tokio::sync::Semaphore>,
+    max_pool_size: usize,
+    max_concurrent_requests: usize,
 }
 
 impl OnnxSidecarClient {
-    /// Creates an [`OnnxSidecarClient`] with `config`.
+    /// Creates an [`OnnxSidecarClient`] with `config` and default bounded pool & concurrency
+    /// limits ([`DEFAULT_ONNX_POOL_CAPACITY`], [`DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS`]).
     #[must_use]
     pub fn new(config: OnnxClientConfig) -> Self {
+        Self::with_pool_limits(
+            config,
+            DEFAULT_ONNX_POOL_CAPACITY,
+            DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS,
+        )
+    }
+
+    /// Creates an [`OnnxSidecarClient`] with explicit LIFO idle pool capacity and maximum
+    /// concurrent in-flight inference permits (both clamped to `>= 1`).
+    #[must_use]
+    pub fn with_pool_limits(
+        config: OnnxClientConfig,
+        max_pool_size: usize,
+        max_concurrent_requests: usize,
+    ) -> Self {
+        let clamped_pool = max_pool_size.max(1);
+        let clamped_concurrency = max_concurrent_requests.max(1);
         Self {
             config,
-            pool: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(clamped_pool))),
+            permits: Arc::new(tokio::sync::Semaphore::new(clamped_concurrency)),
+            health_permits: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_ONNX_MAX_CONCURRENT_HEALTH,
+            )),
+            max_pool_size: clamped_pool,
+            max_concurrent_requests: clamped_concurrency,
         }
     }
 
@@ -1148,6 +1757,23 @@ impl OnnxSidecarClient {
     #[must_use]
     pub const fn config(&self) -> &OnnxClientConfig {
         &self.config
+    }
+
+    /// Returns the bounded LIFO idle connection pool capacity.
+    #[must_use]
+    pub const fn max_pool_size(&self) -> usize {
+        self.max_pool_size
+    }
+
+    /// Returns the maximum concurrent in-flight inference requests allowed by this client.
+    #[must_use]
+    pub const fn max_concurrent_requests(&self) -> usize {
+        self.max_concurrent_requests
+    }
+
+    /// Returns the current number of idle warm UDS connections retained in the LIFO pool.
+    pub async fn idle_connection_count(&self) -> usize {
+        self.pool.lock().await.len()
     }
 
     /// Executes a Tier-A pre-execution inference call with hard `tier_a_timeout` (`1.0 ms` default).
@@ -1192,6 +1818,120 @@ impl OnnxSidecarClient {
             self.config.expected_tier_a_sha256,
         )
         .await
+    }
+
+    /// Executes a batched Tier-A pre-execution inference call (`1..=32` requests in one `HPMX`
+    /// UDS frame on `ONNX_LANE_TIER_A_BATCH`) with hard `tier_a_timeout`.
+    ///
+    /// Validates batch bounds and token vocabulary (`0..=257`) before transmitting. Timeouts and
+    /// transport disconnects degrade cleanly to `Ok(OnnxBatchCallOutcome::Degraded(W9151))`.
+    /// Malformed verdicts (`E9122`), manifest digest mismatches (`E9121`), or protocol errors
+    /// (`E9120`) fail closed as `Err(SentinelError)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxInvalidVerdict`] (`E9122`),
+    /// [`SentinelError::OnnxManifestMismatch`] (`E9121`), or
+    /// [`SentinelError::OnnxSidecarProtocol`] (`E9120`).
+    pub async fn infer_tier_a_batch(
+        &self,
+        request: &TierABatchInferenceRequest,
+    ) -> Result<OnnxBatchCallOutcome, SentinelError> {
+        request.validate_vocab().map_err(map_core_onnx_error)?;
+        self.infer_tier_a_batch_encoded(request).await
+    }
+
+    /// Fast path for internally encoded [`TierABatchInferenceRequest`]s where token vocabulary
+    /// (`0..=257`) is guaranteed by construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxInvalidVerdict`] (`E9122`),
+    /// [`SentinelError::OnnxManifestMismatch`] (`E9121`), or
+    /// [`SentinelError::OnnxSidecarProtocol`] (`E9120`).
+    pub async fn infer_tier_a_batch_encoded(
+        &self,
+        request: &TierABatchInferenceRequest,
+    ) -> Result<OnnxBatchCallOutcome, SentinelError> {
+        let batch_len = request.requests.len();
+        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+            return Err(SentinelError::OnnxSidecarProtocol(format!(
+                "ONNX tier_a batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+            )));
+        }
+        let expected = match self.config.expected_tier_a_sha256 {
+            Some(digest) if !is_zero_sha256(digest) => digest,
+            _ => {
+                return Err(SentinelError::OnnxManifestMismatch(
+                    "ONNX tier_a active batch inference requires non-zero pinned model_sha256"
+                        .to_owned(),
+                ));
+            }
+        };
+        if self.config.allowed_peer_uids.is_none() {
+            return Err(SentinelError::OnnxSidecarProtocol(
+                "ONNX client requires SO_PEERCRED allowed_peer_uids".to_owned(),
+            ));
+        }
+
+        let payload = request.to_rkyv_bytes()?;
+        let deadline = self.config.tier_a_timeout;
+        let outcome = self
+            .exchange_inference_with_deadline(
+                OnnxTierLabel::TierA,
+                ONNX_LANE_TIER_A_BATCH,
+                payload.as_slice(),
+                deadline,
+            )
+            .await?;
+        let (permit, conn, header) = match outcome {
+            Ok(triple) => triple,
+            Err(warning) => return Ok(OnnxBatchCallOutcome::Degraded(warning)),
+        };
+
+        if (header.flags & HPMX_FLAG_ERROR) != 0 {
+            let err_resp = decode_sidecar_error_response_slice(conn.reader.current_payload())?;
+            drop(conn);
+            drop(permit);
+            return Err(map_core_onnx_error(err_resp.into_error()));
+        }
+        if header.lane_id != ONNX_LANE_TIER_A_BATCH {
+            drop(conn);
+            drop(permit);
+            return Err(SentinelError::OnnxSidecarProtocol(format!(
+                "sidecar response lane {} != requested batch lane {ONNX_LANE_TIER_A_BATCH}",
+                header.lane_id
+            )));
+        }
+
+        let batch = match decode_onnx_tier_a_batch_verdicts_slice(conn.reader.current_payload()) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                drop(conn);
+                drop(permit);
+                return Err(map_core_onnx_error(err));
+            }
+        };
+        // Return warm connection to the LIFO pool BEFORE releasing the concurrency permit so
+        // waiting callers immediately reuse it instead of dialing duplicate sockets.
+        self.return_to_pool(conn).await;
+        drop(permit);
+
+        if batch.verdicts.len() != batch_len {
+            return Err(SentinelError::OnnxSidecarProtocol(format!(
+                "ONNX tier_a batch returned {} verdicts for {batch_len} requests",
+                batch.verdicts.len()
+            )));
+        }
+        for verdict in &batch.verdicts {
+            if verdict.model_sha256 != expected {
+                return Err(SentinelError::OnnxManifestMismatch(
+                    "ONNX tier_a batch verdict model_sha256 mismatch".to_owned(),
+                ));
+            }
+        }
+
+        Ok(OnnxBatchCallOutcome::Verdicts(batch.verdicts))
     }
 
     /// Executes a Tier-B post-`evm2` inference call with hard `tier_b_timeout` (`3.0 ms` default).
@@ -1248,15 +1988,54 @@ impl OnnxSidecarClient {
         lane_id: u8,
         payload: &[u8],
     ) -> Result<HpmxHeader, ExExCoreError> {
-        write_hpmx_frame_vectored(
+        write_hpmx_frame_with_buf(
             &mut conn.stream,
+            &mut conn.write_buf,
             lane_id,
             HPMX_FLAG_REQUEST,
             payload,
             MAX_ONNX_FRAME_BYTES,
         )
         .await?;
-        read_hpmx_frame_into(&mut conn.stream, &mut conn.read_buf, MAX_ONNX_FRAME_BYTES).await
+        conn.reader
+            .read_next(&mut conn.stream, MAX_ONNX_FRAME_BYTES)
+            .await
+    }
+
+    async fn return_to_pool(&self, mut conn: PooledOnnxConn) {
+        conn.reader.reset();
+        conn.write_buf.clear();
+        let evicted = {
+            let mut guard = self.pool.lock().await;
+            if guard.len() < self.max_pool_size {
+                guard.push(conn);
+                None
+            } else {
+                Some(conn)
+            }
+        };
+        drop(evicted);
+    }
+
+    async fn acquire_and_exchange_pooled(
+        &self,
+        semaphore: &Arc<tokio::sync::Semaphore>,
+        lane_id: u8,
+        payload: &[u8],
+    ) -> Result<
+        (
+            tokio::sync::OwnedSemaphorePermit,
+            PooledOnnxConn,
+            HpmxHeader,
+        ),
+        ExExCoreError,
+    > {
+        let permit = Arc::clone(semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ExExCoreError::OnnxProtocol("ONNX client semaphore closed".to_owned()))?;
+        let (conn, header) = self.exchange_pooled(lane_id, payload).await?;
+        Ok((permit, conn, header))
     }
 
     async fn exchange_pooled(
@@ -1264,15 +2043,25 @@ impl OnnxSidecarClient {
         lane_id: u8,
         payload: &[u8],
     ) -> Result<(PooledOnnxConn, HpmxHeader), ExExCoreError> {
-        let mut pooled = self.pool.lock().await.take();
-        if let Some(mut existing) = pooled.take() {
+        let pooled = self.pool.lock().await.pop();
+        if let Some(mut existing) = pooled {
             match Self::exchange_once(&mut existing, lane_id, payload).await {
                 Ok(hdr) => Ok((existing, hdr)),
                 Err(err) if is_retryable_stale_onnx_conn(&err) => {
+                    // Close the dead peer stream before dialing a replacement so we never
+                    // temporarily hold two fds against the server's max_concurrent_conns limit.
+                    let PooledOnnxConn {
+                        stream: dead_stream,
+                        mut reader,
+                        write_buf,
+                    } = existing;
+                    drop(dead_stream);
+                    reader.reset();
                     let stream = self.connect_verified_stream().await?;
                     let mut fresh = PooledOnnxConn {
                         stream,
-                        read_buf: existing.read_buf,
+                        reader,
+                        write_buf,
                     };
                     let hdr = Self::exchange_once(&mut fresh, lane_id, payload).await?;
                     Ok((fresh, hdr))
@@ -1283,7 +2072,8 @@ impl OnnxSidecarClient {
             let stream = self.connect_verified_stream().await?;
             let mut fresh = PooledOnnxConn {
                 stream,
-                read_buf: HpmxAlignedBuf::with_capacity(256),
+                reader: HpmxFrameReader::with_read_window(2_048),
+                write_buf: Vec::with_capacity(256),
             };
             let hdr = Self::exchange_once(&mut fresh, lane_id, payload).await?;
             Ok((fresh, hdr))
@@ -1291,6 +2081,9 @@ impl OnnxSidecarClient {
     }
 
     /// Queries sidecar health and pinned Tier-A/Tier-B SHA-256 digests (`ONNX_LANE_HEALTH`).
+    ///
+    /// Uses a dedicated lightweight permit pool so liveness probes stay responsive even when
+    /// inference permits are saturated, while still reusing warm LIFO pool sockets when idle.
     ///
     /// # Errors
     ///
@@ -1307,23 +2100,38 @@ impl OnnxSidecarClient {
         let req = SidecarHealthRequest { nonce };
         let payload = rkyv_to_aligned_bytes(&req)?;
         let fut = async {
-            let (mut conn, header) = self
-                .exchange_pooled(ONNX_LANE_HEALTH, payload.as_slice())
+            let (permit, conn, header) = self
+                .acquire_and_exchange_pooled(
+                    &self.health_permits,
+                    ONNX_LANE_HEALTH,
+                    payload.as_slice(),
+                )
                 .await
                 .map_err(map_core_onnx_error)?;
             if (header.flags & HPMX_FLAG_ERROR) != 0 {
-                let err_resp = decode_sidecar_error_response(&conn.read_buf)?;
+                let err_resp = decode_sidecar_error_response_slice(conn.reader.current_payload())?;
+                drop(conn);
+                drop(permit);
                 return Err(map_core_onnx_error(err_resp.into_error()));
             }
             if header.lane_id != ONNX_LANE_HEALTH {
+                drop(conn);
+                drop(permit);
                 return Err(SentinelError::OnnxSidecarProtocol(format!(
                     "expected health lane {ONNX_LANE_HEALTH}, got {}",
                     header.lane_id
                 )));
             }
-            let resp = decode_sidecar_health_response(&conn.read_buf)?;
-            conn.read_buf.clear();
-            *self.pool.lock().await = Some(conn);
+            let resp = match decode_sidecar_health_response_slice(conn.reader.current_payload()) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    drop(conn);
+                    drop(permit);
+                    return Err(map_core_onnx_error(err));
+                }
+            };
+            self.return_to_pool(conn).await;
+            drop(permit);
             if resp.nonce != nonce {
                 return Err(SentinelError::OnnxSidecarProtocol(format!(
                     "sidecar health nonce mismatch: expected {nonce}, got {}",
@@ -1350,6 +2158,49 @@ impl OnnxSidecarClient {
             })?
     }
 
+    async fn exchange_inference_with_deadline(
+        &self,
+        tier: OnnxTierLabel,
+        lane_id: u8,
+        payload: &[u8],
+        deadline: Duration,
+    ) -> Result<
+        Result<
+            (
+                tokio::sync::OwnedSemaphorePermit,
+                PooledOnnxConn,
+                HpmxHeader,
+            ),
+            SentinelWarning,
+        >,
+        SentinelError,
+    > {
+        match tokio::time::timeout(
+            deadline,
+            self.acquire_and_exchange_pooled(&self.permits, lane_id, payload),
+        )
+        .await
+        {
+            Err(_) => Ok(Err(SentinelWarning::OnnxSidecarDegraded {
+                tier,
+                reason: format!(
+                    "inference exceeded hard {} us deadline",
+                    deadline.as_micros()
+                ),
+            })),
+            Ok(Err(ExExCoreError::Io(err))) => Ok(Err(SentinelWarning::OnnxSidecarDegraded {
+                tier,
+                reason: format!("sidecar UDS transport unavailable: {err}"),
+            })),
+            Ok(Err(ExExCoreError::PeerClosed)) => Ok(Err(SentinelWarning::OnnxSidecarDegraded {
+                tier,
+                reason: "sidecar closed connection before returning verdict".to_owned(),
+            })),
+            Ok(Err(other)) => Err(map_core_onnx_error(other)),
+            Ok(Ok(triple)) => Ok(Ok(triple)),
+        }
+    }
+
     async fn infer_raw_verdict(
         &self,
         tier: OnnxTierLabel,
@@ -1373,53 +2224,41 @@ impl OnnxSidecarClient {
             ));
         }
 
-        let (mut conn, header) =
-            match tokio::time::timeout(deadline, self.exchange_pooled(lane_id, payload)).await {
-                Err(_) => {
-                    return Ok(OnnxCallOutcome::Degraded(
-                        SentinelWarning::OnnxSidecarDegraded {
-                            tier,
-                            reason: format!(
-                                "inference exceeded hard {} us deadline",
-                                deadline.as_micros()
-                            ),
-                        },
-                    ));
-                }
-                Ok(Err(ExExCoreError::Io(err))) => {
-                    return Ok(OnnxCallOutcome::Degraded(
-                        SentinelWarning::OnnxSidecarDegraded {
-                            tier,
-                            reason: format!("sidecar UDS transport unavailable: {err}"),
-                        },
-                    ));
-                }
-                Ok(Err(ExExCoreError::PeerClosed)) => {
-                    return Ok(OnnxCallOutcome::Degraded(
-                        SentinelWarning::OnnxSidecarDegraded {
-                            tier,
-                            reason: "sidecar closed connection before returning verdict".to_owned(),
-                        },
-                    ));
-                }
-                Ok(Err(other)) => return Err(map_core_onnx_error(other)),
-                Ok(Ok(pair)) => pair,
-            };
+        let outcome = self
+            .exchange_inference_with_deadline(tier, lane_id, payload, deadline)
+            .await?;
+        let (permit, conn, header) = match outcome {
+            Ok(triple) => triple,
+            Err(warning) => return Ok(OnnxCallOutcome::Degraded(warning)),
+        };
 
         if (header.flags & HPMX_FLAG_ERROR) != 0 {
-            let err_resp = decode_sidecar_error_response(&conn.read_buf)?;
+            let err_resp = decode_sidecar_error_response_slice(conn.reader.current_payload())?;
+            drop(conn);
+            drop(permit);
             return Err(map_core_onnx_error(err_resp.into_error()));
         }
         if header.lane_id != lane_id {
+            drop(conn);
+            drop(permit);
             return Err(SentinelError::OnnxSidecarProtocol(format!(
                 "sidecar response lane {} != requested lane {lane_id}",
                 header.lane_id
             )));
         }
 
-        let verdict = decode_onnx_verdict(&conn.read_buf).map_err(map_core_onnx_error)?;
-        conn.read_buf.clear();
-        *self.pool.lock().await = Some(conn);
+        let verdict = match decode_onnx_verdict_slice(conn.reader.current_payload()) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                drop(conn);
+                drop(permit);
+                return Err(map_core_onnx_error(err));
+            }
+        };
+        // Return warm connection to the LIFO pool BEFORE releasing the concurrency permit so
+        // waiting callers immediately reuse it instead of dialing duplicate sockets.
+        self.return_to_pool(conn).await;
+        drop(permit);
 
         if verdict.model_sha256 != expected {
             return Err(SentinelError::OnnxManifestMismatch(format!(
@@ -2092,5 +2931,416 @@ mod tests {
             ),
             OnnxAssistMode::Shadow
         );
+    }
+
+    fn spawn_capped_verdict_mock_server(
+        listener: SecureUdsListener,
+        max_conns: usize,
+        sha: [u8; 32],
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let acc_srv = Arc::clone(&accepted);
+        let rej_srv = Arc::clone(&rejected);
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept_verified().await else {
+                    break;
+                };
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    rej_srv.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                acc_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut reader = HpmxFrameReader::with_read_window(8_192);
+                    let mut write_buf = Vec::with_capacity(256);
+                    let verdict = OnnxVerdict {
+                        class_probs_bps: [2_000, 8_000, 0, 0, 0, 0, 0, 0],
+                        uncertainty_bps: 120,
+                        top_frame_indices: [0; 4],
+                        model_sha256: sha,
+                        inference_us: 25,
+                    };
+                    let payload = verdict.to_rkyv_bytes().expect("verdict rkyv");
+                    while let Ok(header) = reader.read_next(&mut stream, MAX_ONNX_FRAME_BYTES).await
+                    {
+                        if write_hpmx_frame_with_buf(
+                            &mut stream,
+                            &mut write_buf,
+                            header.lane_id,
+                            HPMX_FLAG_RESPONSE,
+                            payload.as_slice(),
+                            MAX_ONNX_FRAME_BYTES,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (accepted, rejected, handle)
+    }
+
+    #[tokio::test]
+    async fn lifo_pool_reuses_connections_across_32_concurrent_waves_and_64_callers_zero_drops() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("onnx-lifo-pool.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener =
+            SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind lifo mock");
+        let (accepted_count, rejected_over_64, server) =
+            spawn_capped_verdict_mock_server(listener, 64, [0x55; 32]);
+
+        let client = Arc::new(OnnxSidecarClient::new(OnnxClientConfig {
+            socket_path: sock_path,
+            tier_a_timeout: Duration::from_millis(200),
+            tier_b_timeout: Duration::from_millis(200),
+            health_timeout: Duration::from_millis(200),
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some([0x55; 32]),
+            expected_tier_b_sha256: Some([0x55; 32]),
+        }));
+
+        // Phase 1: 32 concurrent callers x 8 synchronized waves = 256 requests -> at most 32 connects!
+        let req_a = Arc::new(TierAInferenceRequest::boxed_empty());
+        let barrier = Arc::new(tokio::sync::Barrier::new(32));
+        let mut wave_handles = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let c = Arc::clone(&client);
+            let r = Arc::clone(&req_a);
+            let bar = Arc::clone(&barrier);
+            wave_handles.push(tokio::spawn(async move {
+                for _ in 0..8 {
+                    bar.wait().await;
+                    let out = c.infer_tier_a_encoded(&r).await.expect("wave call ok");
+                    assert!(
+                        matches!(out, OnnxCallOutcome::Verdict(v) if v.malicious_prob_bps() == 8_000),
+                        "expected valid verdict on wave call"
+                    );
+                }
+            }));
+        }
+        for h in wave_handles {
+            h.await.expect("wave join");
+        }
+        let connects_after_waves = accepted_count.load(Ordering::Relaxed);
+        assert!(
+            connects_after_waves <= 32,
+            "LIFO pool must retain warm sockets across 32-wide waves: observed {connects_after_waves} connects"
+        );
+        assert!(
+            client.idle_connection_count().await <= client.max_pool_size(),
+            "idle pool must stay within bounded capacity"
+        );
+
+        // Phase 2: 64 concurrent callers x 4 requests = 256 requests against a 64-conn server cap.
+        let mut burst_handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let c = Arc::clone(&client);
+            let r = Arc::clone(&req_a);
+            burst_handles.push(tokio::spawn(async move {
+                for _ in 0..4 {
+                    let out = c.infer_tier_a_encoded(&r).await.expect("64-conc call ok");
+                    assert!(
+                        matches!(out, OnnxCallOutcome::Verdict(_)),
+                        "64 concurrent callers must experience ZERO peer drops or degradations"
+                    );
+                }
+            }));
+        }
+        for h in burst_handles {
+            h.await.expect("64-conc join");
+        }
+        assert_eq!(
+            rejected_over_64.load(Ordering::Relaxed),
+            0,
+            "client semaphore backpressure must never exceed server 64-conn ceiling"
+        );
+        assert!(
+            accepted_count.load(Ordering::Relaxed) <= client.max_concurrent_requests(),
+            "total connects must stay bounded by max_concurrent_requests"
+        );
+
+        server.abort();
+    }
+
+    fn spawn_broken_pipe_and_slow_mock(
+        listener: SecureUdsListener,
+        conn_seq: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        use std::sync::atomic::Ordering;
+        tokio::spawn(async move {
+            let ok_verdict = OnnxVerdict {
+                class_probs_bps: [1_000, 9_000, 0, 0, 0, 0, 0, 0],
+                uncertainty_bps: 100,
+                top_frame_indices: [0; 4],
+                model_sha256: [0x66; 32],
+                inference_us: 10,
+            };
+            // Conn 1: serves 1 response then closes so next pooled checkout hits EOF/broken pipe.
+            let (mut s1, _) = listener.accept_verified().await.expect("accept 1");
+            conn_seq.fetch_add(1, Ordering::Relaxed);
+            let _ = read_hpmx_frame(&mut s1, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read 1");
+            write_hpmx_rkyv(
+                &mut s1,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                &ok_verdict,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write 1");
+            drop(s1);
+
+            // Conn 2: serves 1st call cleanly, then stalls 90ms on 2nd call to test waiter deadline.
+            let (mut s2, _) = listener.accept_verified().await.expect("accept 2");
+            conn_seq.fetch_add(1, Ordering::Relaxed);
+            let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read 2a");
+            write_hpmx_rkyv(
+                &mut s2,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                &ok_verdict,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write 2a");
+            let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read 2b");
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let _ = write_hpmx_rkyv(
+                &mut s2,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                &ok_verdict,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await;
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrency_backpressure_waiters_respect_deadline_and_broken_pipe_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("onnx-backpressure-broken.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener = SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind mock");
+        let conn_seq = Arc::new(AtomicUsize::new(0));
+        let server = spawn_broken_pipe_and_slow_mock(listener, Arc::clone(&conn_seq));
+
+        let client = Arc::new(OnnxSidecarClient::with_pool_limits(
+            OnnxClientConfig {
+                socket_path: sock_path,
+                tier_a_timeout: Duration::from_millis(120),
+                tier_b_timeout: Duration::from_millis(120),
+                health_timeout: Duration::from_millis(100),
+                allowed_peer_uids: Some(allowlist),
+                expected_tier_a_sha256: Some([0x66; 32]),
+                expected_tier_b_sha256: Some([0x66; 32]),
+            },
+            1,
+            1,
+        ));
+        let req = Arc::new(TierAInferenceRequest::boxed_empty());
+
+        let out1 = client.infer_tier_a_encoded(&req).await.expect("call 1 ok");
+        assert!(
+            matches!(out1, OnnxCallOutcome::Verdict(_)),
+            "call 1 verdict"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Call 2 transparently recovers from closed Conn 1 by reconnecting on Conn 2.
+        let out2 = client.infer_tier_a_encoded(&req).await.expect("call 2 ok");
+        assert!(
+            matches!(out2, OnnxCallOutcome::Verdict(_)),
+            "call 2 must transparently recover from stale/closed pooled socket"
+        );
+        assert_eq!(conn_seq.load(Ordering::Relaxed), 2);
+
+        // Occupy the single permit with a 90ms call; a 20ms-deadline waiter degrades cleanly.
+        let c_slow = Arc::clone(&client);
+        let r_slow = Arc::clone(&req);
+        let slow_holder = tokio::spawn(async move { c_slow.infer_tier_a_encoded(&r_slow).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let waiter_client = OnnxSidecarClient {
+            config: OnnxClientConfig {
+                tier_a_timeout: Duration::from_millis(20),
+                ..client.config().clone()
+            },
+            ..(*client).clone()
+        };
+        let t0 = std::time::Instant::now();
+        let waiter_out = waiter_client
+            .infer_tier_a_encoded(&req)
+            .await
+            .expect("waiter degrades cleanly");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(waiter_out, OnnxCallOutcome::Degraded(w) if w.diag_code() == DiagCode::W9151),
+            "slow permit waiter must degrade via W9151"
+        );
+        assert!(
+            elapsed < Duration::from_millis(75),
+            "permit waiter must respect 20ms deadline instead of waiting 90ms (elapsed={elapsed:?})"
+        );
+
+        let slow_out = slow_holder.await.expect("slow join").expect("slow ok");
+        assert!(
+            matches!(slow_out, OnnxCallOutcome::Verdict(_)),
+            "in-flight holder completes cleanly"
+        );
+        server.await.expect("mock server exit");
+    }
+
+    fn spawn_batch_mock_server(listener: SecureUdsListener) -> tokio::task::JoinHandle<()> {
+        use hpm_exex_core::{
+            ONNX_LANE_TIER_A_BATCH, TierABatchVerdictResponse, access_tier_a_batch_request,
+        };
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept_verified().await.expect("accept batch");
+            let f1 = read_hpmx_frame(&mut stream, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read batch 1");
+            assert_eq!(f1.header.lane_id, ONNX_LANE_TIER_A_BATCH);
+            let archived = access_tier_a_batch_request(&f1.payload).expect("valid batch req");
+            assert_eq!(archived.requests.len(), 3);
+            let verdicts: Vec<OnnxVerdict> = (0u16..3)
+                .map(|idx| OnnxVerdict {
+                    class_probs_bps: [
+                        9_000u16.saturating_sub(idx.saturating_mul(1_000)),
+                        1_000u16.saturating_add(idx.saturating_mul(1_000)),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    uncertainty_bps: 100,
+                    top_frame_indices: [0; 4],
+                    model_sha256: [0x88; 32],
+                    inference_us: 55,
+                })
+                .collect();
+            write_hpmx_rkyv(
+                &mut stream,
+                ONNX_LANE_TIER_A_BATCH,
+                HPMX_FLAG_RESPONSE,
+                &TierABatchVerdictResponse { verdicts },
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write batch 1");
+
+            let _ = read_hpmx_frame(&mut stream, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read batch 2");
+            let bad_sha = TierABatchVerdictResponse {
+                verdicts: vec![OnnxVerdict {
+                    class_probs_bps: [10_000, 0, 0, 0, 0, 0, 0, 0],
+                    uncertainty_bps: 0,
+                    top_frame_indices: [0; 4],
+                    model_sha256: [0x99; 32],
+                    inference_us: 10,
+                }],
+            };
+            write_hpmx_rkyv(
+                &mut stream,
+                ONNX_LANE_TIER_A_BATCH,
+                HPMX_FLAG_RESPONSE,
+                &bad_sha,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write batch 2");
+        })
+    }
+
+    #[tokio::test]
+    async fn uds_onnx_client_batched_tier_a_roundtrip_and_fail_closed_checks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("onnx-batch.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener =
+            SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind batch mock");
+        let server = spawn_batch_mock_server(listener);
+
+        let client = OnnxSidecarClient::new(OnnxClientConfig {
+            socket_path: sock_path,
+            tier_a_timeout: Duration::from_millis(100),
+            tier_b_timeout: Duration::from_millis(100),
+            health_timeout: Duration::from_millis(100),
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some([0x88; 32]),
+            expected_tier_b_sha256: Some([0x88; 32]),
+        });
+
+        let req3 = TierABatchInferenceRequest {
+            requests: vec![
+                *TierAInferenceRequest::boxed_empty(),
+                *TierAInferenceRequest::boxed_empty(),
+                *TierAInferenceRequest::boxed_empty(),
+            ],
+        };
+        let out = client.infer_tier_a_batch(&req3).await.expect("batch 3 ok");
+        assert!(
+            matches!(out, OnnxBatchCallOutcome::Verdicts(_)),
+            "expected batch verdicts outcome"
+        );
+        if let OnnxBatchCallOutcome::Verdicts(verdicts) = out {
+            assert_eq!(verdicts.len(), 3);
+            assert_eq!(
+                verdicts.first().map(OnnxVerdict::malicious_prob_bps),
+                Some(1_000)
+            );
+            assert_eq!(
+                verdicts.get(2).map(OnnxVerdict::malicious_prob_bps),
+                Some(3_000)
+            );
+        }
+
+        // Wrong SHA-256 fails closed with E9121.
+        let req1 = TierABatchInferenceRequest {
+            requests: vec![*TierAInferenceRequest::boxed_empty()],
+        };
+        let err_sha = client
+            .infer_tier_a_batch(&req1)
+            .await
+            .expect_err("wrong sha must fail closed");
+        assert_eq!(err_sha.diag_code(), DiagCode::E9121);
+
+        // Empty batch fails closed locally with E9120.
+        let err_empty = client
+            .infer_tier_a_batch(&TierABatchInferenceRequest {
+                requests: Vec::new(),
+            })
+            .await
+            .expect_err("empty batch must fail closed");
+        assert_eq!(err_empty.diag_code(), DiagCode::E9120);
+
+        server.await.expect("batch mock exit");
     }
 }

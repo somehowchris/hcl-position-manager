@@ -1,0 +1,151 @@
+.ex .ex-tools { position: relative; }
+.ex .ex-tools[data-tools=B] .ex-viewport {
+  width: fit-content; margin: .75rem 0 0 auto;
+  padding: .5rem; background: var(--raised); border: var(--rule-ex);
+  box-shadow: var(--studio-e1); border-radius: var(--studio-radius-well);
+}
+.ex .ex-tools[data-tools=C] .ex-strip { align-items: baseline; }
+.ex .ex-tools[data-tools=C] .ex-group { gap: .375rem; }
+.ex kbd { display: inline-block; background: var(--surface); border: var(--edge); padding: .125rem .375rem; border-radius: .2rem; }
+.ex .ex-viewport button[aria-label] { padding: .25rem; }
+.ex .ex-viewport .ex-mono { min-width: 4ch; text-align: center; }
+.ex .ex-schedule { padding-top: .875rem; gap: .5rem; }
+.ex .ex-guidance { margin-top: .5rem; padding-bottom: .75rem; border-bottom: var(--rule-ex); gap: .375rem; }
+.ex .ex-finality { display: flex; align-items: center; gap: .375rem; }
+.ex .ex-bridge-state { margin-top: .875rem; }
+.ex .ex-call { margin-top: 1rem; }
+.ex .ex-call .ex-ledger > div { display: grid; grid-template-columns: min(38%, 12rem) 1fr; gap: .75rem; padding: .5rem 0; }
+.ex .ex-call dt { margin: 0; }
+.ex .ex-call bdi { font-weight: 550; }
+.ex .ex-sheet [aria-disabled=true] { color: var(--ink-2); background: var(--well); cursor: default; }
+.ex .ex-sheet > .ex-line .ex-group button { font-size: .8125rem; }
+.ex .ex-sheet .ex-evidence { margin-top: 0; }
+.ex .ex-sheet .ex-evidence .ex-pad { padding-top: .5rem; }
+.ex .ex-pan { scroll-padding: .5rem; overflow: auto; }
+.ex .ex-pan[data-zoomed=true] { max-height: 72vh; }
+.ex .ex-map { position: relative; margin: auto; }
+.ex .ex-lane {
+  position: absolute; width: 100%; border-bottom: var(--rule-ex);
+  padding: .375rem 0; font-weight: 550; color: var(--brand);
+}
+.ex .ex-wires { position: absolute; inset: 0; overflow: visible; pointer-events: none; z-index: 1; }
+.ex .ex-node {
+  position: absolute; transform: translate(-50%,-50%); height: 48px; gap: .375rem; padding: .125rem .25rem;
+  font-size: .8125rem; line-height: 1rem; border-radius: var(--studio-radius-pill);
+  scroll-margin: 1rem;
+}
+.ex .ex-node span { font: 450 .75rem/1rem var(--font-mono); }
+.ex .ex-node[data-glow=true] { box-shadow: var(--glow-shadow); }
+.ex .ex-node[aria-pressed=true] { border-color: var(--field); }
+.ex .ex-map[data-shape=B] .ex-node span { font-weight: 600; }
+.ex .ex-map .ex-node[data-muted=true] { background: var(--canvas); color: var(--ink-2); border-style: dashed; }
+.ex .ex-brackets { position: absolute; pointer-events: none; }
+.ex .ex-brackets::before, .ex .ex-brackets::after {
+  content: ""; position: absolute; width: 1.125rem; height: 1.125rem; border: var(--studio-border-width) solid var(--brand);
+}
+.ex .ex-brackets::before { left: 0; top: 0; border-right: 0; border-bottom: 0; }
+.ex .ex-brackets::after { right: 0; bottom: 0; border-top: 0; border-left: 0; }
+.ex .ex-bundle-name {
+  position: absolute; left: 0; bottom: calc(100% + .375rem); color: var(--ink-2);
+  font: 450 .875rem/1.125rem var(--font-mono); text-transform: capitalize; white-space: nowrap;
+}
+.ex .ex-bundle-name strong { color: var(--brand); }
+.ex .ex-brackets:not([data-bundle="1"]) .ex-bundle-name { bottom: auto; top: calc(100% + .375rem); }
+.ex .ex-steps { margin-top: .75rem; }
+.ex .ex-steps button {
+  width: 100%; display: grid; grid-template-columns: 3ch 1fr 1fr; text-align: left;
+  font-weight: 400; padding: .75rem; border: 0; border-bottom: var(--rule-ex); border-radius: 0;
+}
+.ex .ex-steps button:focus-visible { position:relative; z-index: 1; }
+.ex .ex-evidence { margin-top: 1.25rem; }
+.ex .ex-evidence[data-inspector=A] { border-radius: var(--studio-radius-sheet); box-shadow: var(--studio-e1); }
+.ex .ex-evidence[data-inspector=A] .ex-field { border-radius: var(--studio-radius-sheet) var(--studio-radius-sheet) 0 0; }
+.ex .ex-evidence:not([data-inspector=A]) .ex-route-context { display:grid; grid-template-columns: repeat(3,minmax(0,1fr)); column-gap: 1.5rem; }
+.ex .ex-index { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem,1fr)); gap: .5rem; }
+.ex .ex-index button { font-size: .8125rem; justify-content: start; align-items: start; text-align: left; flex-direction: column; padding: .75rem; }
+.ex .ex-sheet { max-width: 62rem; margin: auto; }
+.ex .ex-live { background: var(--signal-wash); color: var(--signal-ink); padding: .75rem; }
+@media (width < 54rem) {
+  .ex .ex-evidence:not([data-inspector=A]) .ex-route-context { grid-template-columns: 1fr; }
+  .ex .ex-steps button { grid-template-columns: 3ch 1fr; row-gap: .125rem; }
+  .ex .ex-steps button span:last-child { grid-column: 2; font-size: .8125rem; }
+}
+.ex .ex-steps[data-design=A] button > .ex-mono { border: 1px solid; padding: .25rem; border-radius: 100%; min-width: 1.875rem; text-align: center; }
+.ex .ex-steps[data-design=A] button { column-gap: 1rem; }
+.ex .ex-steps[data-design=B] button { border-left: .25rem solid var(--line-control); }
+.ex .ex-steps[data-design=B] button[aria-pressed=true] { border-left-color: var(--field-stroke); }
+.ex .ex-steps[data-design=B] li:has(.ex-finality) { margin-top: .75rem; }
+@media (width < 40rem) {
+  .ex .ex-sheet > .ex-line .ex-group { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .ex .ex-sheet > .ex-line .ex-group button { padding-inline: .375rem; }
+  .ex .ex-sheet .ex-field { padding: .875rem; }
+  .ex .ex-sheet .ex-route-context > div { display: flex; gap: 1rem; justify-content: space-between; padding: .5rem 0; }
+  .ex .ex-sheet .ex-route-context dt { flex-shrink: 0; }
+  .ex .ex-tools .ex-strip { padding-block: .75rem; gap: .5rem; }
+  .ex .ex-tools .ex-group { gap: .375rem; }
+  .ex .ex-tools :is(button, select) { padding-inline: .5rem; }
+  .ex .ex-schedule strong { font-size: .8125rem; }
+}
+.ex .ex-steps[data-design=C] button[aria-pressed=false] { background: var(--canvas); }
+
+.ex .ex-step-lane { color: var(--brand); padding: .5rem 0; }
+.ex .ex-steps[data-design=B] li:has(.ex-step-lane) { margin-top: .75rem; }
+@media (width >= 60rem) {
+  .ex .ex-tools[data-tools=B] .ex-viewport { position: absolute; right: 0; top: 100%; z-index: 2; }
+}
+@media (width < 54rem) and (height >= 34rem) {
+  .ex .ex-tools[data-steps=true] { display: contents; }
+  .ex .ex-tools[data-steps=true] .ex-schedule {
+    position: sticky; top: 0; z-index: 2; padding-block: .625rem;
+    background: var(--canvas); border-bottom: var(--rule-ex);
+  }
+  .ex .ex-steps button { scroll-margin-top: 9rem; }
+}
+
+.ex .ex-inspector {
+  .ex-evidence { scroll-margin-top: 4.5rem; }
+  .ex-step-facts > div, .ex-route-context > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: .5rem;
+    padding-block: .5rem;
+    dd { text-align: end; }
+    dt { margin: 0; flex-shrink: 0; }
+  }
+  .ex-step-facts dd { font-weight: 550; }
+  .ex-call { margin-bottom: 1rem; }
+  @media (width >= 64rem) {
+    .ex-split { grid-template-columns: minmax(0, 1fr) clamp(24rem, 32vw, 27.5rem); }
+  }
+  @media (width < 48rem) {
+    .ex-steps {
+      display: flex;
+      gap: .25rem;
+      li { flex: 1; min-width: 0; }
+      button {
+        display: flex;
+        justify-content: center;
+        min-width: 0;
+        min-height: 2.75rem;
+        padding: 0;
+        border: var(--edge);
+        border-radius: var(--studio-radius-pill);
+        scroll-margin-top: .75rem;
+      }
+      button > .ex-mono { padding: 0; min-width: 0; border: none; font-weight: 550; }
+      button > span:not(.ex-mono) { display: none; }
+    }
+    .ex-steps + .ex-strip, .ex-tools[data-steps=true] .ex-note { display: none; }
+    .ex-tools .ex-schedule { position: static; gap: .25rem; padding-block: .5rem; }
+    .ex-guidance { font-size: .8125rem; }
+    .ex-evidence { margin-top: .75rem; }
+    .ex-field, .ex-pad { padding: .875rem; }
+    .ex-field h2 { font-size: 1.0625rem; line-height: 1.375rem; }
+    .ex-bridge-state { margin-top: .5rem; gap: .25rem; }
+    .ex-step-facts, .ex-route-context { font-size: .8125rem; }
+    .ex-step-facts > div, .ex-call .ex-ledger > div { padding-block: .375rem; }
+    .ex-call .ex-ledger > div { grid-template-columns: minmax(0, 1fr); gap: .125rem; }
+    .ex-call .ex-ledger > div:has(bdi) { grid-template-columns: 1fr auto; align-items: baseline; }
+  }
+}

@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_dyn_abi::DynSolType;
 use alloy_json_abi::StateMutability;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use hpm_domain::{
-    BlockRef, Bps, Chain, ContractId, DiagCode, Diagnostic, MetamorphicPolicy, SourceSpan,
-    UnavailableReason,
+    BlockRef, Bps, CanonicalWriter, Chain, ContractId, DiagCode, Diagnostic, MetamorphicPolicy,
+    SourceSpan, UnavailableReason,
 };
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, ArgPath, AttrValue, CodeIdentity, CommandBatchSpec,
@@ -33,7 +33,7 @@ use crate::observe::{
 };
 use crate::recipe::{
     self, BinaryOp, BuiltinId, Literal, Namespace, Node, PoolValues, RecipeExpr, RecipeValue,
-    Scope, Site, TypedExpr, eval,
+    Scope, Site, Slot, TypedExpr, eval,
 };
 
 /// Allow-revert bit on command-batch venue command bytes (`0x80`): must be forbidden so a
@@ -1463,42 +1463,96 @@ pub(super) fn build_venue_reads(
     window_secs: u32,
 ) -> ReadBatch {
     let chain = block.chain;
+    if pools.is_empty() {
+        return ReadBatch {
+            chain,
+            block,
+            calls: Vec::new(),
+        };
+    }
+
+    let prepared = PreparedVenueIndex::for_reads(venues, chain, window_secs);
+    if prepared.by_pool_kind.is_empty() {
+        return ReadBatch {
+            chain,
+            block,
+            calls: Vec::new(),
+        };
+    }
+
     let mut by_id: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
-    let mut push = |kind: ReadKind| {
-        let call = ReadCall::new(chain, kind);
-        by_id.entry(call.id).or_insert(call);
-    };
+    let mut emitted_manifest_pins: BTreeSet<(usize, &str)> = BTreeSet::new();
 
     for (pool_addr, pool_kind) in pools {
-        let Some((venue, provider)) = venues
-            .iter()
-            .find(|(v, _)| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
-            .copied()
-        else {
+        let Some((venue_idx, pv)) = prepared.get(pool_kind) else {
             continue;
         };
 
-        if let Some(elig) = &venue.eligibility
-            && let Some((target, calldata)) =
-                eval_venue_call(&elig.read, *pool_addr, pool_kind, &block)
+        if let Some(elig) = &pv.venue.eligibility
+            && let Some(target) = push_venue_call_read(
+                chain,
+                &elig.read,
+                &pv.elig_call,
+                *pool_addr,
+                pool_kind,
+                &block,
+                &mut by_id,
+            )
         {
-            push(ReadKind::EthCall { target, calldata });
-            emit_pin_code_reads(&elig.read.pin, provider, chain, target, &mut push);
+            emit_pin_code_reads_cached(
+                venue_idx,
+                &elig.read.pin,
+                pv.provider,
+                chain,
+                target,
+                &mut emitted_manifest_pins,
+                &mut by_id,
+            );
         }
 
-        if let Some(twap) = &venue.twap {
+        if let Some(twap) = &pv.venue.twap
+            && let Some(twap_calldata) = &pv.twap_calldata
+        {
             let target = twap.static_target.unwrap_or(*pool_addr);
-            let calldata = encode_twap_observe(twap.selector, window_secs);
-            push(ReadKind::EthCall { target, calldata });
-            emit_pin_code_reads(&twap.pin, provider, chain, target, &mut push);
+            let id = eth_call_read_id(chain, target, twap_calldata.as_ref());
+            by_id.entry(id).or_insert_with(|| ReadCall {
+                id,
+                kind: ReadKind::EthCall {
+                    target,
+                    calldata: Bytes::clone(twap_calldata),
+                },
+            });
+            emit_pin_code_reads_cached(
+                venue_idx,
+                &twap.pin,
+                pv.provider,
+                chain,
+                target,
+                &mut emitted_manifest_pins,
+                &mut by_id,
+            );
         }
 
-        if let Some(fee_cap) = &venue.fee_cap
-            && let Some((target, calldata)) =
-                eval_venue_call(&fee_cap.read, *pool_addr, pool_kind, &block)
+        if let Some(fee_cap) = &pv.venue.fee_cap
+            && let Some(target) = push_venue_call_read(
+                chain,
+                &fee_cap.read,
+                &pv.fee_cap_call,
+                *pool_addr,
+                pool_kind,
+                &block,
+                &mut by_id,
+            )
         {
-            push(ReadKind::EthCall { target, calldata });
-            emit_pin_code_reads(&fee_cap.read.pin, provider, chain, target, &mut push);
+            emit_pin_code_reads_cached(
+                venue_idx,
+                &fee_cap.read.pin,
+                pv.provider,
+                chain,
+                target,
+                &mut emitted_manifest_pins,
+                &mut by_id,
+            );
         }
     }
 
@@ -1519,39 +1573,71 @@ pub(super) fn build_venue_reads_followup(
     _window_secs: u32,
     prior_results: &[ReadResult],
 ) -> Option<ReadBatch> {
+    if pools.is_empty() {
+        return None;
+    }
     let chain = block.chain;
+    let prepared = PreparedVenueIndex::for_followup(venues, chain);
+    if prepared.by_pool_kind.is_empty() {
+        return None;
+    }
+
     let answered: BTreeMap<ReadCallId, &ReadOutcome> =
         prior_results.iter().map(|r| (r.id, &r.outcome)).collect();
     let lookup = OutcomeLookup::Borrowed(&answered);
     let mut by_id: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+    let mut checked_manifest_pins: BTreeSet<(usize, &str, Address)> = BTreeSet::new();
 
     for (pool_addr, pool_kind) in pools {
-        let Some((venue, provider)) = venues
-            .iter()
-            .find(|(v, _)| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
-            .copied()
-        else {
+        let Some((venue_idx, pv)) = prepared.get(pool_kind) else {
             continue;
         };
 
-        if let Some(elig) = &venue.eligibility
-            && let Some((target, _)) = eval_venue_call(&elig.read, *pool_addr, pool_kind, &block)
+        if let Some(elig) = &pv.venue.eligibility
+            && let Some(target) =
+                eval_venue_target_fast(&elig.read, &pv.elig_call, *pool_addr, pool_kind, &block)
         {
-            collect_pin_followup_reads(&elig.read.pin, provider, chain, target, lookup, &mut by_id);
-        }
-        if let Some(twap) = &venue.twap {
-            let target = twap.static_target.unwrap_or(*pool_addr);
-            collect_pin_followup_reads(&twap.pin, provider, chain, target, lookup, &mut by_id);
-        }
-        if let Some(fee_cap) = &venue.fee_cap
-            && let Some((target, _)) = eval_venue_call(&fee_cap.read, *pool_addr, pool_kind, &block)
-        {
-            collect_pin_followup_reads(
-                &fee_cap.read.pin,
-                provider,
+            collect_pin_followup_reads_cached(
+                venue_idx,
+                &elig.read.pin,
+                pv.provider,
                 chain,
                 target,
                 lookup,
+                &mut checked_manifest_pins,
+                &mut by_id,
+            );
+        }
+        if let Some(twap) = &pv.venue.twap {
+            let target = twap.static_target.unwrap_or(*pool_addr);
+            collect_pin_followup_reads_cached(
+                venue_idx,
+                &twap.pin,
+                pv.provider,
+                chain,
+                target,
+                lookup,
+                &mut checked_manifest_pins,
+                &mut by_id,
+            );
+        }
+        if let Some(fee_cap) = &pv.venue.fee_cap
+            && let Some(target) = eval_venue_target_fast(
+                &fee_cap.read,
+                &pv.fee_cap_call,
+                *pool_addr,
+                pool_kind,
+                &block,
+            )
+        {
+            collect_pin_followup_reads_cached(
+                venue_idx,
+                &fee_cap.read.pin,
+                pv.provider,
+                chain,
+                target,
+                lookup,
+                &mut checked_manifest_pins,
                 &mut by_id,
             );
         }
@@ -1582,6 +1668,16 @@ pub(super) fn decode_venue_read_results(
     window_secs: u32,
     results: &[ReadResult],
 ) -> VenueFacts {
+    let mut facts = VenueFacts::default();
+    if pools.is_empty() {
+        return facts;
+    }
+
+    let prepared = PreparedVenueIndex::for_decode(venues, chain, window_secs);
+    if prepared.by_pool_kind.is_empty() {
+        return facts;
+    }
+
     let answered: BTreeMap<ReadCallId, &ReadOutcome> =
         results.iter().map(|r| (r.id, &r.outcome)).collect();
     let lookup = OutcomeLookup::Borrowed(&answered);
@@ -1593,116 +1689,559 @@ pub(super) fn decode_venue_read_results(
         state_root: B256::ZERO,
         timestamp: 0,
     };
-
-    let mut facts = VenueFacts::default();
+    let mut verified_manifest_pins: BTreeMap<(usize, &str, Address), bool> = BTreeMap::new();
 
     for (pool_addr, pool_kind) in pools {
-        let Some((venue, provider)) = venues
-            .iter()
-            .find(|(v, _)| v.spec.chain == chain && v.spec.pool_kinds.contains(pool_kind))
-            .copied()
-        else {
+        let Some((venue_idx, pv)) = prepared.get(pool_kind) else {
             continue;
         };
-
-        if let Some(elig) = &venue.eligibility {
-            let verdict = match eval_venue_call(&elig.read, *pool_addr, pool_kind, &dummy_block) {
-                None => Observed::Unavailable(UnavailableReason::MissingWitness),
-                Some((target, calldata)) => {
-                    if verify_venue_pin(&elig.read.pin, provider, target, chain, lookup) {
-                        let id = ReadCallId::of(chain, &ReadKind::EthCall { target, calldata });
-                        decode_eligibility_outcome(
-                            answered.get(&id).copied(),
-                            &elig.read.output,
-                            elig.predicate,
-                            elig.expected_address,
-                        )
-                    } else {
-                        Observed::Unavailable(UnavailableReason::CodePin)
-                    }
-                }
-            };
-            facts.eligible.insert(*pool_addr, verdict);
-        }
-
-        if let Some(twap) = &venue.twap {
-            let target = twap.static_target.unwrap_or(*pool_addr);
-            let tick = if verify_venue_pin(&twap.pin, provider, target, chain, lookup) {
-                let calldata = encode_twap_observe(twap.selector, window_secs);
-                let id = ReadCallId::of(chain, &ReadKind::EthCall { target, calldata });
-                decode_twap_outcome(answered.get(&id).copied(), &twap.output, window_secs)
-            } else {
-                Observed::Unavailable(UnavailableReason::CodePin)
-            };
-            facts.mean_tick.insert(*pool_addr, tick);
-        }
-
-        if let Some(fee_cap) = &venue.fee_cap {
-            let cap = match eval_venue_call(&fee_cap.read, *pool_addr, pool_kind, &dummy_block) {
-                None => Observed::Unavailable(UnavailableReason::MissingWitness),
-                Some((target, calldata)) => {
-                    if verify_venue_pin(&fee_cap.read.pin, provider, target, chain, lookup) {
-                        let id = ReadCallId::of(chain, &ReadKind::EthCall { target, calldata });
-                        decode_fee_cap_outcome(
-                            answered.get(&id).copied(),
-                            &fee_cap.read.output,
-                            fee_cap.field_name.as_deref(),
-                        )
-                    } else {
-                        Observed::Unavailable(UnavailableReason::CodePin)
-                    }
-                }
-            };
-            facts.fee_cap_ppm.insert(*pool_addr, cap);
-        }
+        decode_pool_venue_facts(
+            chain,
+            venue_idx,
+            pv,
+            *pool_addr,
+            pool_kind,
+            window_secs,
+            &dummy_block,
+            &answered,
+            lookup,
+            &mut verified_manifest_pins,
+            &mut facts,
+        );
     }
 
     facts
 }
 
-fn emit_pin_code_reads(
-    pin: &VenueReadPin,
-    provider: &CompiledProvider,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-pool venue fact decoder borrows batch-level maps and caches without wrapper allocations"
+)]
+fn decode_pool_venue_facts<'a>(
     chain: Chain,
-    target: Address,
-    push: &mut impl FnMut(ReadKind),
+    venue_idx: usize,
+    pv: &PreparedVenue<'a>,
+    pool_addr: Address,
+    pool_kind: &PoolKindSlug,
+    window_secs: u32,
+    dummy_block: &BlockRef,
+    answered: &BTreeMap<ReadCallId, &ReadOutcome>,
+    lookup: OutcomeLookup<'_>,
+    verified_manifest_pins: &mut BTreeMap<(usize, &'a str, Address), bool>,
+    facts: &mut VenueFacts,
 ) {
-    match pin {
-        VenueReadPin::Manifest { contract_id, .. } => {
-            if let Some(contract) = provider
-                .namespaces
-                .contract_by_id_str(contract_id.as_str(), chain)
-            {
-                for rc in manifest_prefetched_pin_reads(contract, chain) {
-                    push(rc.kind);
-                }
+    if let Some(elig) = &pv.venue.eligibility {
+        let verdict = match eval_venue_decode_call(
+            chain,
+            &elig.read,
+            &pv.elig_call,
+            pool_addr,
+            pool_kind,
+            dummy_block,
+            |target| {
+                verify_venue_pin_cached(
+                    venue_idx,
+                    &elig.read.pin,
+                    pv.provider,
+                    target,
+                    chain,
+                    lookup,
+                    verified_manifest_pins,
+                )
+            },
+        ) {
+            DecodeCallLookup::MissingWitness => {
+                Observed::Unavailable(UnavailableReason::MissingWitness)
             }
-        }
-        VenueReadPin::CloneOf {
-            impl_contract_id, ..
-        } => {
-            // Rev 5.1 (P2-2): read BOTH the pool clone bytecode AND full manifest pin reads for
-            // the pinned implementation contract at the same block.
-            push(ReadKind::Code { address: target });
-            if let Some(impl_contract) = provider
-                .namespaces
-                .contract_by_id_str(impl_contract_id.as_str(), chain)
-            {
-                for rc in manifest_prefetched_pin_reads(impl_contract, chain) {
-                    push(rc.kind);
-                }
+            DecodeCallLookup::CodePinFailed => Observed::Unavailable(UnavailableReason::CodePin),
+            DecodeCallLookup::Ready(id) => decode_eligibility_outcome_fast(
+                answered.get(&id).copied(),
+                &pv.elig_decoder,
+                elig.predicate,
+                elig.expected_address,
+            ),
+        };
+        facts.eligible.insert(pool_addr, verdict);
+    }
+
+    if let Some(twap) = &pv.venue.twap {
+        let target = twap.static_target.unwrap_or(pool_addr);
+        let tick = if verify_venue_pin_cached(
+            venue_idx,
+            &twap.pin,
+            pv.provider,
+            target,
+            chain,
+            lookup,
+            verified_manifest_pins,
+        ) {
+            let id = eth_call_read_id(chain, target, &pv.twap_calldata_buf);
+            decode_twap_outcome_fast(answered.get(&id).copied(), &pv.twap_decoder, window_secs)
+        } else {
+            Observed::Unavailable(UnavailableReason::CodePin)
+        };
+        facts.mean_tick.insert(pool_addr, tick);
+    }
+
+    if let Some(fee_cap) = &pv.venue.fee_cap {
+        let cap = match eval_venue_decode_call(
+            chain,
+            &fee_cap.read,
+            &pv.fee_cap_call,
+            pool_addr,
+            pool_kind,
+            dummy_block,
+            |target| {
+                verify_venue_pin_cached(
+                    venue_idx,
+                    &fee_cap.read.pin,
+                    pv.provider,
+                    target,
+                    chain,
+                    lookup,
+                    verified_manifest_pins,
+                )
+            },
+        ) {
+            DecodeCallLookup::MissingWitness => {
+                Observed::Unavailable(UnavailableReason::MissingWitness)
             }
-        }
-        VenueReadPin::Observed => {}
+            DecodeCallLookup::CodePinFailed => Observed::Unavailable(UnavailableReason::CodePin),
+            DecodeCallLookup::Ready(id) => decode_fee_cap_outcome_fast(
+                answered.get(&id).copied(),
+                &pv.fee_cap_decoder,
+                fee_cap.field_name.as_deref(),
+            ),
+        };
+        facts.fee_cap_ppm.insert(pool_addr, cap);
     }
 }
 
-fn collect_pin_followup_reads(
-    pin: &VenueReadPin,
+// ============================================================================
+// Batch-prepared venue index, fast call encoders, pin memoization & decoders
+// ============================================================================
+
+/// Fast-path classification of a compiled per-pool venue read call.
+enum VenueCallFast {
+    /// Zero-argument call with pre-encoded 4-byte selector (optional shared `Bytes` for `reads`).
+    ZeroArg {
+        selector: [u8; 4],
+        cached_bytes: Option<Bytes>,
+    },
+    /// Single `address` parameter equal to `pool.address` (36-byte stack calldata).
+    SinglePoolAddr([u8; 4]),
+    /// Arbitrary recipe call expression (falls back to `recipe::eval`).
+    General,
+}
+
+#[derive(Clone, Copy)]
+enum PrepareMode {
+    Reads(u32),
+    Followup,
+    Decode(u32),
+}
+
+impl VenueCallFast {
+    fn classify(read: &CompiledVenueRead, mode: PrepareMode) -> Self {
+        let Node::Call { function, args } = &read.call.node else {
+            return Self::General;
+        };
+        let AbiShape::Tuple(params) = &function.inputs else {
+            return Self::General;
+        };
+        if args.is_empty() && params.is_empty() {
+            let cached_bytes = matches!(mode, PrepareMode::Reads(_))
+                .then(|| Bytes::copy_from_slice(&function.selector));
+            return Self::ZeroArg {
+                selector: function.selector,
+                cached_bytes,
+            };
+        }
+        if let [arg] = args.as_slice()
+            && matches!(arg.node, Node::Slot(Slot::PoolAddress))
+            && matches!(
+                params.as_slice(),
+                [(_, AbiShape::Scalar(AbiScalar::Address))]
+            )
+        {
+            return Self::SinglePoolAddr(function.selector);
+        }
+        Self::General
+    }
+}
+
+/// Pre-validated static ABI scalar descriptor (padding precomputed once per venue).
+#[derive(Clone, Copy)]
+enum FastStaticScalar {
+    Bool,
+    Address,
+    Uint { pad_bytes: u8 },
+    Int { bits: u16, pad_bytes: u8 },
+    FixedBytes { len: u8 },
+}
+
+enum EligibilityDecoder {
+    None,
+    Bool,
+    Address { expected_address: Option<Address> },
+    Fallback(Box<AbiShape>),
+}
+
+enum TwapDecoder {
+    None,
+    /// Canonical `(int<A>[], uint<B>[])` return (Uniswap v3 / Aero CL `observe(uint32[])`).
+    IntAndUintArrayPair {
+        int_bits: u16,
+        int_pad_bytes: u8,
+        uint_pad_bytes: u8,
+    },
+    Fallback(Box<AbiShape>),
+}
+
+enum FeeCapDecoder {
+    None,
+    /// Single scalar `uint<bits>` return (e.g. Uniswap v3 `fee() -> uint24`).
+    ScalarUint {
+        pad_bytes: u8,
+    },
+    /// Multi-field flat tuple of static scalars (e.g. Aero `dynamicFeeConfig`).
+    FlatStaticTuple {
+        fields: Vec<FastStaticScalar>,
+        target_idx: usize,
+        target_pad_bytes: u8,
+    },
+    Fallback(Box<AbiShape>),
+}
+
+struct PreparedVenue<'a> {
+    venue: &'a CompiledVenue,
+    provider: &'a CompiledProvider,
+    elig_call: VenueCallFast,
+    fee_cap_call: VenueCallFast,
+    twap_calldata: Option<Bytes>,
+    twap_calldata_buf: [u8; 132],
+    elig_decoder: EligibilityDecoder,
+    twap_decoder: TwapDecoder,
+    fee_cap_decoder: FeeCapDecoder,
+}
+
+struct PreparedVenueIndex<'a> {
+    venues: Vec<PreparedVenue<'a>>,
+    by_pool_kind: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> PreparedVenueIndex<'a> {
+    fn for_reads(
+        venues: &[(&'a CompiledVenue, &'a CompiledProvider)],
+        chain: Chain,
+        window_secs: u32,
+    ) -> Self {
+        Self::build(venues, chain, PrepareMode::Reads(window_secs))
+    }
+
+    fn for_followup(venues: &[(&'a CompiledVenue, &'a CompiledProvider)], chain: Chain) -> Self {
+        Self::build(venues, chain, PrepareMode::Followup)
+    }
+
+    fn for_decode(
+        venues: &[(&'a CompiledVenue, &'a CompiledProvider)],
+        chain: Chain,
+        window_secs: u32,
+    ) -> Self {
+        Self::build(venues, chain, PrepareMode::Decode(window_secs))
+    }
+
+    fn build(
+        venues: &[(&'a CompiledVenue, &'a CompiledProvider)],
+        chain: Chain,
+        mode: PrepareMode,
+    ) -> Self {
+        let mut prepared = Vec::new();
+        let mut by_pool_kind: BTreeMap<&'a str, usize> = BTreeMap::new();
+
+        for &(venue, provider) in venues {
+            if venue.spec.chain != chain || venue.spec.pool_kinds.is_empty() {
+                continue;
+            }
+            let idx = prepared.len();
+            let mut any_bound = false;
+            for pk in &venue.spec.pool_kinds {
+                let entry = by_pool_kind.entry(pk.as_str());
+                if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                    entry.or_insert(idx);
+                    any_bound = true;
+                }
+            }
+            if !any_bound {
+                continue;
+            }
+
+            let elig_call = venue
+                .eligibility
+                .as_ref()
+                .map_or(VenueCallFast::General, |e| {
+                    VenueCallFast::classify(&e.read, mode)
+                });
+            let fee_cap_call = venue.fee_cap.as_ref().map_or(VenueCallFast::General, |f| {
+                VenueCallFast::classify(&f.read, mode)
+            });
+            let (twap_calldata, twap_calldata_buf) = match (&venue.twap, mode) {
+                (Some(twap), PrepareMode::Reads(w)) => {
+                    let buf = encode_twap_observe_array(twap.selector, w);
+                    (Some(Bytes::copy_from_slice(&buf)), buf)
+                }
+                (Some(twap), PrepareMode::Decode(w)) => {
+                    (None, encode_twap_observe_array(twap.selector, w))
+                }
+                _ => (None, [0_u8; 132]),
+            };
+            let (elig_decoder, twap_decoder, fee_cap_decoder) = match mode {
+                PrepareMode::Decode(_) => (
+                    venue
+                        .eligibility
+                        .as_ref()
+                        .map_or(EligibilityDecoder::None, build_eligibility_decoder),
+                    venue
+                        .twap
+                        .as_ref()
+                        .map_or(TwapDecoder::None, build_twap_decoder),
+                    venue
+                        .fee_cap
+                        .as_ref()
+                        .map_or(FeeCapDecoder::None, build_fee_cap_decoder),
+                ),
+                PrepareMode::Reads(_) | PrepareMode::Followup => (
+                    EligibilityDecoder::None,
+                    TwapDecoder::None,
+                    FeeCapDecoder::None,
+                ),
+            };
+
+            prepared.push(PreparedVenue {
+                venue,
+                provider,
+                elig_call,
+                fee_cap_call,
+                twap_calldata,
+                twap_calldata_buf,
+                elig_decoder,
+                twap_decoder,
+                fee_cap_decoder,
+            });
+        }
+
+        Self {
+            venues: prepared,
+            by_pool_kind,
+        }
+    }
+
+    fn get(&self, pool_kind: &PoolKindSlug) -> Option<(usize, &PreparedVenue<'a>)> {
+        let idx = *self.by_pool_kind.get(pool_kind.as_str())?;
+        self.venues.get(idx).map(|pv| (idx, pv))
+    }
+}
+
+enum DecodeCallLookup {
+    MissingWitness,
+    CodePinFailed,
+    Ready(ReadCallId),
+}
+
+fn eval_venue_decode_call(
+    chain: Chain,
+    read: &CompiledVenueRead,
+    fast: &VenueCallFast,
+    pool_addr: Address,
+    pool_kind: &PoolKindSlug,
+    block: &BlockRef,
+    verify_pin: impl FnOnce(Address) -> bool,
+) -> DecodeCallLookup {
+    let target = read.static_target.unwrap_or(pool_addr);
+    match fast {
+        VenueCallFast::ZeroArg { selector, .. } => {
+            if !verify_pin(target) {
+                return DecodeCallLookup::CodePinFailed;
+            }
+            DecodeCallLookup::Ready(eth_call_read_id(chain, target, selector))
+        }
+        VenueCallFast::SinglePoolAddr(selector) => {
+            if !verify_pin(target) {
+                return DecodeCallLookup::CodePinFailed;
+            }
+            let buf = encode_single_addr_call_array(*selector, pool_addr);
+            DecodeCallLookup::Ready(eth_call_read_id(chain, target, &buf))
+        }
+        VenueCallFast::General => {
+            let Some((eval_target, calldata)) = eval_venue_call(read, pool_addr, pool_kind, block)
+            else {
+                return DecodeCallLookup::MissingWitness;
+            };
+            if !verify_pin(eval_target) {
+                return DecodeCallLookup::CodePinFailed;
+            }
+            DecodeCallLookup::Ready(ReadCallId::of(
+                chain,
+                &ReadKind::EthCall {
+                    target: eval_target,
+                    calldata,
+                },
+            ))
+        }
+    }
+}
+
+fn push_venue_call_read(
+    chain: Chain,
+    read: &CompiledVenueRead,
+    fast: &VenueCallFast,
+    pool_addr: Address,
+    pool_kind: &PoolKindSlug,
+    block: &BlockRef,
+    by_id: &mut BTreeMap<ReadCallId, ReadCall>,
+) -> Option<Address> {
+    let target = read.static_target.unwrap_or(pool_addr);
+    match fast {
+        VenueCallFast::ZeroArg {
+            selector,
+            cached_bytes,
+        } => {
+            let id = eth_call_read_id(chain, target, selector);
+            by_id.entry(id).or_insert_with(|| ReadCall {
+                id,
+                kind: ReadKind::EthCall {
+                    target,
+                    calldata: cached_bytes
+                        .as_ref()
+                        .map_or_else(|| Bytes::copy_from_slice(selector), Bytes::clone),
+                },
+            });
+            Some(target)
+        }
+        VenueCallFast::SinglePoolAddr(selector) => {
+            let buf = encode_single_addr_call_array(*selector, pool_addr);
+            let id = eth_call_read_id(chain, target, &buf);
+            by_id.entry(id).or_insert_with(|| ReadCall {
+                id,
+                kind: ReadKind::EthCall {
+                    target,
+                    calldata: Bytes::copy_from_slice(&buf),
+                },
+            });
+            Some(target)
+        }
+        VenueCallFast::General => {
+            let (eval_target, calldata) = eval_venue_call(read, pool_addr, pool_kind, block)?;
+            let call = ReadCall::new(
+                chain,
+                ReadKind::EthCall {
+                    target: eval_target,
+                    calldata,
+                },
+            );
+            by_id.entry(call.id).or_insert(call);
+            Some(eval_target)
+        }
+    }
+}
+
+fn eval_venue_target_fast(
+    read: &CompiledVenueRead,
+    fast: &VenueCallFast,
+    pool_addr: Address,
+    pool_kind: &PoolKindSlug,
+    block: &BlockRef,
+) -> Option<Address> {
+    match fast {
+        VenueCallFast::ZeroArg { .. } | VenueCallFast::SinglePoolAddr(_) => {
+            Some(read.static_target.unwrap_or(pool_addr))
+        }
+        VenueCallFast::General => {
+            eval_venue_call(read, pool_addr, pool_kind, block).map(|(target, _)| target)
+        }
+    }
+}
+
+/// Computes `ReadCallId::of(chain, &ReadKind::EthCall { target, calldata })` without allocating
+/// a [`Bytes`] buffer.
+fn eth_call_read_id(chain: Chain, target: Address, calldata: &[u8]) -> ReadCallId {
+    let mut w = CanonicalWriter::new("hpm.dev/v2/read-call");
+    w.write_u64(chain.chain_id().0);
+    w.write_u8(0).write_address(target).write_bytes(calldata);
+    ReadCallId(w.finalize())
+}
+
+fn encode_single_addr_call_array(selector: [u8; 4], addr: Address) -> [u8; 36] {
+    let mut out = [0_u8; 36];
+    if let Some(dst) = out.get_mut(..4) {
+        dst.copy_from_slice(&selector);
+    }
+    if let Some(dst) = out.get_mut(16..36) {
+        dst.copy_from_slice(addr.as_slice());
+    }
+    out
+}
+
+fn encode_twap_observe_array(selector: [u8; 4], window_secs: u32) -> [u8; 132] {
+    let mut out = [0_u8; 132];
+    if let Some(dst) = out.get_mut(..4) {
+        dst.copy_from_slice(&selector);
+    }
+    if let Some(byte) = out.get_mut(35) {
+        *byte = 0x20;
+    }
+    if let Some(byte) = out.get_mut(67) {
+        *byte = 2;
+    }
+    if let Some(dst) = out.get_mut(96..100) {
+        dst.copy_from_slice(&window_secs.to_be_bytes());
+    }
+    out
+}
+
+fn emit_pin_code_reads_cached<'a>(
+    venue_idx: usize,
+    pin: &'a VenueReadPin,
+    provider: &CompiledProvider,
+    chain: Chain,
+    target: Address,
+    emitted_manifest_pins: &mut BTreeSet<(usize, &'a str)>,
+    by_id: &mut BTreeMap<ReadCallId, ReadCall>,
+) {
+    let contract_id = match pin {
+        VenueReadPin::Manifest { contract_id, .. } => contract_id.as_str(),
+        VenueReadPin::CloneOf {
+            impl_contract_id, ..
+        } => {
+            // Rev 5.1 (P2-2): ALWAYS read the per-pool clone bytecode at the same block.
+            let pool_code = ReadCall::new(chain, ReadKind::Code { address: target });
+            by_id.entry(pool_code.id).or_insert(pool_code);
+            impl_contract_id.as_str()
+        }
+        VenueReadPin::Observed => return,
+    };
+    if !emitted_manifest_pins.insert((venue_idx, contract_id)) {
+        return;
+    }
+    if let Some(contract) = provider.namespaces.contract_by_id_str(contract_id, chain) {
+        for rc in manifest_prefetched_pin_reads(contract, chain) {
+            by_id.entry(rc.id).or_insert(rc);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "memoized pin follow-up collector threads batch cache and deduplicated read map without extra allocations"
+)]
+fn collect_pin_followup_reads_cached<'a>(
+    venue_idx: usize,
+    pin: &'a VenueReadPin,
     provider: &CompiledProvider,
     chain: Chain,
     target: Address,
     lookup: OutcomeLookup<'_>,
+    checked_manifest_pins: &mut BTreeSet<(usize, &'a str, Address)>,
     by_id: &mut BTreeMap<ReadCallId, ReadCall>,
 ) {
     let metamorphic = MetamorphicPolicy::RejectSelfDestruct;
@@ -1721,6 +2260,9 @@ fn collect_pin_followup_reads(
         }
         VenueReadPin::Observed => return,
     };
+    if !checked_manifest_pins.insert((venue_idx, contract_id, verify_target)) {
+        return;
+    }
     let Some(contract) = provider.namespaces.contract_by_id_str(contract_id, chain) else {
         return;
     };
@@ -1735,14 +2277,47 @@ fn collect_pin_followup_reads(
     }
 }
 
-fn verify_venue_pin(
-    pin: &VenueReadPin,
+fn verify_manifest_contract_cached<'a>(
+    venue_idx: usize,
+    contract_id: &'a str,
+    verify_target: Address,
+    provider: &CompiledProvider,
+    chain: Chain,
+    lookup: OutcomeLookup<'_>,
+    cache: &mut BTreeMap<(usize, &'a str, Address), bool>,
+) -> bool {
+    let key = (venue_idx, contract_id, verify_target);
+    if let Some(&ok) = cache.get(&key) {
+        return ok;
+    }
+    let ok = provider
+        .namespaces
+        .contract_by_id_str(contract_id, chain)
+        .is_some_and(|contract| {
+            matches!(
+                verify_manifest_contract_step(
+                    contract,
+                    verify_target,
+                    chain,
+                    lookup,
+                    MetamorphicPolicy::RejectSelfDestruct,
+                ),
+                PinStepOutcome::Verified(_)
+            )
+        });
+    cache.insert(key, ok);
+    ok
+}
+
+fn verify_venue_pin_cached<'a>(
+    venue_idx: usize,
+    pin: &'a VenueReadPin,
     provider: &CompiledProvider,
     target: Address,
     chain: Chain,
     lookup: OutcomeLookup<'_>,
+    cache: &mut BTreeMap<(usize, &'a str, Address), bool>,
 ) -> bool {
-    let metamorphic = MetamorphicPolicy::RejectSelfDestruct;
     match pin {
         VenueReadPin::Manifest {
             contract_id,
@@ -1752,15 +2327,14 @@ fn verify_venue_pin(
             if *address != target {
                 return false;
             }
-            let Some(contract) = provider
-                .namespaces
-                .contract_by_id_str(contract_id.as_str(), chain)
-            else {
-                return false;
-            };
-            matches!(
-                verify_manifest_contract_step(contract, target, chain, lookup, metamorphic),
-                PinStepOutcome::Verified(_)
+            verify_manifest_contract_cached(
+                venue_idx,
+                contract_id.as_str(),
+                target,
+                provider,
+                chain,
+                lookup,
+                cache,
             )
         }
         VenueReadPin::CloneOf {
@@ -1768,6 +2342,7 @@ fn verify_venue_pin(
             impl_address,
             ..
         } => {
+            // Per-pool EIP-1167 bytecode check always runs independently for each pool address.
             let pool_code_id = ReadCallId::of(chain, &ReadKind::Code { address: target });
             let Some(ReadOutcome::Returned(pool_code)) = lookup.get(&pool_code_id) else {
                 return false;
@@ -1775,21 +2350,14 @@ fn verify_venue_pin(
             if extract_eip1167_clone_target(pool_code.as_ref()) != Some(*impl_address) {
                 return false;
             }
-            let Some(impl_contract) = provider
-                .namespaces
-                .contract_by_id_str(impl_contract_id.as_str(), chain)
-            else {
-                return false;
-            };
-            matches!(
-                verify_manifest_contract_step(
-                    impl_contract,
-                    *impl_address,
-                    chain,
-                    lookup,
-                    metamorphic
-                ),
-                PinStepOutcome::Verified(_)
+            verify_manifest_contract_cached(
+                venue_idx,
+                impl_contract_id.as_str(),
+                *impl_address,
+                provider,
+                chain,
+                lookup,
+                cache,
             )
         }
         VenueReadPin::Observed => true,
@@ -1815,21 +2383,269 @@ fn eval_venue_call(
     Some((target, calldata))
 }
 
-fn encode_twap_observe(selector: [u8; 4], window_secs: u32) -> Bytes {
-    let arg = DynSolValue::Array(vec![
-        DynSolValue::Uint(U256::from(window_secs), 32),
-        DynSolValue::Uint(U256::ZERO, 32),
-    ]);
-    let encoded = DynSolValue::Tuple(vec![arg]).abi_encode_params();
-    let mut out = Vec::with_capacity(4_usize.saturating_add(encoded.len()));
-    out.extend_from_slice(&selector);
-    out.extend_from_slice(&encoded);
-    Bytes::from(out)
+const WORD_64: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x40,
+];
+const WORD_160: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0xa0,
+];
+const WORD_2: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x02,
+];
+
+const fn is_valid_int_bits(bits: u16) -> bool {
+    bits >= 8 && bits <= 256 && bits.is_multiple_of(8)
 }
 
-fn decode_eligibility_outcome(
+const fn is_valid_fixed_bytes_len(len: u8) -> bool {
+    len >= 1 && len <= 32
+}
+
+fn wrap_return_shape(shape: &AbiShape) -> AbiShape {
+    match shape {
+        AbiShape::Tuple(_) => copy_abi_shape(shape),
+        other => AbiShape::Tuple(vec![(None, copy_abi_shape(other))]),
+    }
+}
+
+fn to_fast_static_scalar(shape: &AbiShape) -> Option<FastStaticScalar> {
+    let AbiShape::Scalar(scalar) = shape else {
+        return None;
+    };
+    match *scalar {
+        AbiScalar::Bool => Some(FastStaticScalar::Bool),
+        AbiScalar::Address => Some(FastStaticScalar::Address),
+        AbiScalar::Uint(bits) if is_valid_int_bits(bits) => {
+            let byte_width = u8::try_from(bits.checked_div(8)?).ok()?;
+            Some(FastStaticScalar::Uint {
+                pad_bytes: 32_u8.saturating_sub(byte_width),
+            })
+        }
+        AbiScalar::Int(bits) if is_valid_int_bits(bits) => {
+            let byte_width = u8::try_from(bits.checked_div(8)?).ok()?;
+            Some(FastStaticScalar::Int {
+                bits,
+                pad_bytes: 32_u8.saturating_sub(byte_width),
+            })
+        }
+        AbiScalar::FixedBytes(len) if is_valid_fixed_bytes_len(len) => {
+            Some(FastStaticScalar::FixedBytes { len })
+        }
+        _ => None,
+    }
+}
+
+fn build_eligibility_decoder(elig: &CompiledEligibility) -> EligibilityDecoder {
+    match (elig.predicate, &elig.read.output) {
+        (EligibilityPredicate::True, AbiShape::Scalar(AbiScalar::Bool)) => EligibilityDecoder::Bool,
+        (EligibilityPredicate::NonZeroAddress, AbiShape::Scalar(AbiScalar::Address)) => {
+            EligibilityDecoder::Address {
+                expected_address: elig.expected_address,
+            }
+        }
+        _ => EligibilityDecoder::Fallback(Box::new(wrap_return_shape(&elig.read.output))),
+    }
+}
+
+fn build_twap_decoder(twap: &CompiledTwap) -> TwapDecoder {
+    if let AbiShape::Tuple(fields) = &twap.output
+        && let [(_, first), (_, second)] = fields.as_slice()
+        && let AbiShape::Array(first_el) = first
+        && let AbiShape::Array(second_el) = second
+        && let Some(FastStaticScalar::Int {
+            bits: int_bits,
+            pad_bytes: int_pad_bytes,
+        }) = to_fast_static_scalar(first_el)
+        && let Some(FastStaticScalar::Uint {
+            pad_bytes: uint_pad_bytes,
+        }) = to_fast_static_scalar(second_el)
+    {
+        return TwapDecoder::IntAndUintArrayPair {
+            int_bits,
+            int_pad_bytes,
+            uint_pad_bytes,
+        };
+    }
+    TwapDecoder::Fallback(Box::new(wrap_return_shape(&twap.output)))
+}
+
+fn build_fee_cap_decoder(fee_cap: &CompiledFeeCap) -> FeeCapDecoder {
+    match (fee_cap.field_name.as_deref(), &fee_cap.read.output) {
+        (None, shape) => {
+            if let Some(FastStaticScalar::Uint { pad_bytes }) = to_fast_static_scalar(shape) {
+                return FeeCapDecoder::ScalarUint { pad_bytes };
+            }
+        }
+        (Some(fname), AbiShape::Tuple(fields)) if fields.len() >= 2 => {
+            let mut fast_fields = Vec::with_capacity(fields.len());
+            let mut first_match: Option<(usize, FastStaticScalar)> = None;
+            let mut all_static = true;
+            for (idx, (name, field_shape)) in fields.iter().enumerate() {
+                let Some(fast_scalar) = to_fast_static_scalar(field_shape) else {
+                    all_static = false;
+                    break;
+                };
+                if first_match.is_none() && name.as_deref() == Some(fname) {
+                    first_match = Some((idx, fast_scalar));
+                }
+                fast_fields.push(fast_scalar);
+            }
+            if all_static
+                && let Some((target_idx, FastStaticScalar::Uint { pad_bytes })) = first_match
+            {
+                return FeeCapDecoder::FlatStaticTuple {
+                    fields: fast_fields,
+                    target_idx,
+                    target_pad_bytes: pad_bytes,
+                };
+            }
+        }
+        _ => {}
+    }
+    FeeCapDecoder::Fallback(Box::new(wrap_return_shape(&fee_cap.read.output)))
+}
+
+fn validate_bool_word(word: &[u8; 32]) -> Option<bool> {
+    let (prefix, last) = word.split_at_checked(31)?;
+    if !prefix.iter().all(|&b| b == 0) {
+        return None;
+    }
+    match last {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
+    }
+}
+
+fn validate_address_word(word: &[u8; 32]) -> Option<Address> {
+    let (prefix, addr_bytes) = word.split_at_checked(12)?;
+    if !prefix.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(Address::from_slice(addr_bytes))
+}
+
+fn validate_int_word_pad(word: &[u8; 32], bits: u16, pad_bytes: usize) -> bool {
+    if bits == 256 {
+        return true;
+    }
+    let Some(&sign_byte) = word.get(pad_bytes) else {
+        return false;
+    };
+    let expected_pad = if sign_byte & 0x80 != 0 { 0xff } else { 0x00 };
+    word.get(..pad_bytes)
+        .is_some_and(|pad| pad.iter().all(|&b| b == expected_pad))
+}
+
+fn validate_fast_static_scalar(word: &[u8; 32], scalar: FastStaticScalar) -> bool {
+    match scalar {
+        FastStaticScalar::Bool => validate_bool_word(word).is_some(),
+        FastStaticScalar::Address => validate_address_word(word).is_some(),
+        FastStaticScalar::Uint { pad_bytes } => word
+            .get(..usize::from(pad_bytes))
+            .is_some_and(|pad| pad.iter().all(|&b| b == 0)),
+        FastStaticScalar::Int { bits, pad_bytes } => {
+            validate_int_word_pad(word, bits, usize::from(pad_bytes))
+        }
+        FastStaticScalar::FixedBytes { len } => word
+            .get(usize::from(len)..)
+            .is_some_and(|tail| tail.iter().all(|&b| b == 0)),
+    }
+}
+
+fn decode_uint_u32_word(word: &[u8; 32], pad_bytes: usize) -> Option<u32> {
+    // Checking `0..pad_bytes.max(28)` validates both declared `uint<bits>` canonical zero padding
+    // (when bits < 32, pad_bytes > 28) and exact `u32` range fit (bytes 0..28 must be zero).
+    let zero_prefix_len = pad_bytes.max(28);
+    if !word
+        .get(..zero_prefix_len)
+        .is_some_and(|prefix| prefix.iter().all(|&b| b == 0))
+    {
+        return None;
+    }
+    let tail: [u8; 4] = word.get(28..32)?.try_into().ok()?;
+    Some(u32::from_be_bytes(tail))
+}
+
+fn decode_int_i128_word(word: &[u8; 32], bits: u16, pad_bytes: usize) -> Option<i128> {
+    if !validate_int_word_pad(word, bits, pad_bytes) {
+        return None;
+    }
+    if bits > 128 {
+        let sign_byte = *word.get(16)?;
+        let expected = if sign_byte & 0x80 != 0 { 0xff } else { 0x00 };
+        if !word.get(..16)?.iter().all(|&b| b == expected) {
+            return None;
+        }
+    }
+    let tail: [u8; 16] = word.get(16..32)?.try_into().ok()?;
+    Some(i128::from_be_bytes(tail))
+}
+
+fn word_as_usize(word: &[u8; 32]) -> Option<usize> {
+    let (prefix, tail) = word.split_at_checked(24)?;
+    if !prefix.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let low: [u8; 8] = tail.try_into().ok()?;
+    usize::try_from(u64::from_be_bytes(low)).ok()
+}
+
+fn fast_decode_twap_pair(
+    bytes: &[u8],
+    int_bits: u16,
+    int_pad_bytes: u8,
+    uint_pad_bytes: u8,
+    window_secs: u32,
+) -> Option<i32> {
+    let (header, tail) = bytes.split_at_checked(192)?;
+    let (w0, rest) = header.split_at_checked(32)?;
+    let (w1, rest) = rest.split_at_checked(32)?;
+    let (w2, rest) = rest.split_at_checked(32)?;
+    let (w3, rest) = rest.split_at_checked(32)?;
+    let (w4, w5) = rest.split_at_checked(32)?;
+
+    if w0 != WORD_64 || w1 != WORD_160 || w2 != WORD_2 {
+        return None;
+    }
+
+    let len2_word: &[u8; 32] = w5.try_into().ok()?;
+    let len2 = word_as_usize(len2_word)?;
+    let expected_tail_len = len2.checked_mul(32)?;
+    if tail.len() != expected_tail_len {
+        return None;
+    }
+
+    if uint_pad_bytes > 0 {
+        let uint_scalar = FastStaticScalar::Uint {
+            pad_bytes: uint_pad_bytes,
+        };
+        let (words, rem) = tail.as_chunks::<32>();
+        if !rem.is_empty() {
+            return None;
+        }
+        for word in words {
+            if !validate_fast_static_scalar(word, uint_scalar) {
+                return None;
+            }
+        }
+    }
+
+    let then_word: &[u8; 32] = w3.try_into().ok()?;
+    let now_word: &[u8; 32] = w4.try_into().ok()?;
+    let then_i128 = decode_int_i128_word(then_word, int_bits, usize::from(int_pad_bytes))?;
+    let now_i128 = decode_int_i128_word(now_word, int_bits, usize::from(int_pad_bytes))?;
+    let delta = now_i128.checked_sub(then_i128)?;
+    let mean = delta.div_euclid(i128::from(window_secs));
+    i32::try_from(mean).ok()
+}
+
+fn decode_eligibility_outcome_fast(
     outcome: Option<&ReadOutcome>,
-    shape: &AbiShape,
+    decoder: &EligibilityDecoder,
     predicate: EligibilityPredicate,
     expected_address: Option<Address>,
 ) -> Observed<bool> {
@@ -1840,25 +2656,54 @@ fn decode_eligibility_outcome(
         ReadOutcome::Reverted(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
         ReadOutcome::Unavailable(reason) => Observed::Unavailable(copy_unavailable_reason(reason)),
         ReadOutcome::Returned(bytes) => {
-            let Ok(val) = decode_return_single(shape, bytes.as_ref()) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            match (predicate, val) {
-                (EligibilityPredicate::True, AbiValue::Bool(b)) => Observed::Known(b),
-                (EligibilityPredicate::NonZeroAddress, AbiValue::Address(addr)) => {
-                    let ok =
-                        addr != Address::ZERO && expected_address.is_none_or(|exp| addr == exp);
+            let raw = bytes.as_ref();
+            match decoder {
+                EligibilityDecoder::Bool => {
+                    let Ok(word): Result<&[u8; 32], _> = raw.try_into() else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    validate_bool_word(word).map_or(
+                        Observed::Unavailable(UnavailableReason::MissingWitness),
+                        Observed::Known,
+                    )
+                }
+                EligibilityDecoder::Address {
+                    expected_address: exp,
+                } => {
+                    let Ok(word): Result<&[u8; 32], _> = raw.try_into() else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let Some(addr) = validate_address_word(word) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let ok = addr != Address::ZERO && exp.is_none_or(|e| addr == e);
                     Observed::Known(ok)
                 }
-                _ => Observed::Unavailable(UnavailableReason::MissingWitness),
+                EligibilityDecoder::Fallback(wrapped) => {
+                    let Ok(val) = decode_outputs(raw, wrapped) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    match (predicate, val) {
+                        (EligibilityPredicate::True, AbiValue::Bool(b)) => Observed::Known(b),
+                        (EligibilityPredicate::NonZeroAddress, AbiValue::Address(addr)) => {
+                            let ok = addr != Address::ZERO
+                                && expected_address.is_none_or(|exp| addr == exp);
+                            Observed::Known(ok)
+                        }
+                        _ => Observed::Unavailable(UnavailableReason::MissingWitness),
+                    }
+                }
+                EligibilityDecoder::None => {
+                    Observed::Unavailable(UnavailableReason::MissingWitness)
+                }
             }
         }
     }
 }
 
-fn decode_twap_outcome(
+fn decode_twap_outcome_fast(
     outcome: Option<&ReadOutcome>,
-    shape: &AbiShape,
+    decoder: &TwapDecoder,
     window_secs: u32,
 ) -> Observed<i32> {
     if window_secs == 0 {
@@ -1871,43 +2716,71 @@ fn decode_twap_outcome(
         ReadOutcome::Reverted(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
         ReadOutcome::Unavailable(reason) => Observed::Unavailable(copy_unavailable_reason(reason)),
         ReadOutcome::Returned(bytes) => {
-            let Ok(val) = decode_return_single(shape, bytes.as_ref()) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            let tick_cums = match val {
-                AbiValue::Tuple(fields) => match fields.into_iter().next().map(|(_, v)| v) {
-                    Some(AbiValue::Array(items)) => items,
-                    _ => return Observed::Unavailable(UnavailableReason::MissingWitness),
-                },
-                AbiValue::Array(items) => items,
-                _ => return Observed::Unavailable(UnavailableReason::MissingWitness),
-            };
-            let [AbiValue::Int(cum_then, _), AbiValue::Int(cum_now, _)] = tick_cums.as_slice()
-            else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            let Ok(then_i128) = i128::try_from(*cum_then) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            let Ok(now_i128) = i128::try_from(*cum_now) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            let Some(delta) = now_i128.checked_sub(then_i128) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            let window = i128::from(window_secs);
-            let mean = delta.div_euclid(window);
-            let Ok(tick) = i32::try_from(mean) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            Observed::Known(tick)
+            let raw = bytes.as_ref();
+            match decoder {
+                TwapDecoder::IntAndUintArrayPair {
+                    int_bits,
+                    int_pad_bytes,
+                    uint_pad_bytes,
+                } => fast_decode_twap_pair(
+                    raw,
+                    *int_bits,
+                    *int_pad_bytes,
+                    *uint_pad_bytes,
+                    window_secs,
+                )
+                .map_or(
+                    Observed::Unavailable(UnavailableReason::MissingWitness),
+                    Observed::Known,
+                ),
+                TwapDecoder::Fallback(wrapped) => {
+                    let Ok(val) = decode_outputs(raw, wrapped) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let tick_cums = match val {
+                        AbiValue::Tuple(fields) => {
+                            match fields.into_iter().next().map(|(_, v)| v) {
+                                Some(AbiValue::Array(items)) => items,
+                                _ => {
+                                    return Observed::Unavailable(
+                                        UnavailableReason::MissingWitness,
+                                    );
+                                }
+                            }
+                        }
+                        AbiValue::Array(items) => items,
+                        _ => return Observed::Unavailable(UnavailableReason::MissingWitness),
+                    };
+                    let [AbiValue::Int(cum_then, _), AbiValue::Int(cum_now, _)] =
+                        tick_cums.as_slice()
+                    else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let Ok(then_i128) = i128::try_from(*cum_then) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let Ok(now_i128) = i128::try_from(*cum_now) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let Some(delta) = now_i128.checked_sub(then_i128) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let window = i128::from(window_secs);
+                    let mean = delta.div_euclid(window);
+                    let Ok(tick) = i32::try_from(mean) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    Observed::Known(tick)
+                }
+                TwapDecoder::None => Observed::Unavailable(UnavailableReason::MissingWitness),
+            }
         }
     }
 }
 
-fn decode_fee_cap_outcome(
+fn decode_fee_cap_outcome_fast(
     outcome: Option<&ReadOutcome>,
-    shape: &AbiShape,
+    decoder: &FeeCapDecoder,
     field_name: Option<&str>,
 ) -> Observed<u32> {
     let Some(outcome) = outcome else {
@@ -1917,36 +2790,70 @@ fn decode_fee_cap_outcome(
         ReadOutcome::Reverted(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
         ReadOutcome::Unavailable(reason) => Observed::Unavailable(copy_unavailable_reason(reason)),
         ReadOutcome::Returned(bytes) => {
-            let Ok(val) = decode_return_single(shape, bytes.as_ref()) else {
-                return Observed::Unavailable(UnavailableReason::MissingWitness);
-            };
-            let raw_uint = match (field_name, val) {
-                (None, AbiValue::Uint(v, _)) => v,
-                (Some(fname), AbiValue::Tuple(fields)) => {
-                    let Some((_, AbiValue::Uint(v, _))) = fields
-                        .into_iter()
-                        .find(|(n, _)| n.as_deref() == Some(fname))
-                    else {
+            let raw = bytes.as_ref();
+            match decoder {
+                FeeCapDecoder::ScalarUint { pad_bytes } => {
+                    let Ok(word): Result<&[u8; 32], _> = raw.try_into() else {
                         return Observed::Unavailable(UnavailableReason::MissingWitness);
                     };
-                    v
+                    decode_uint_u32_word(word, usize::from(*pad_bytes)).map_or(
+                        Observed::Unavailable(UnavailableReason::MissingWitness),
+                        Observed::Known,
+                    )
                 }
-                _ => return Observed::Unavailable(UnavailableReason::MissingWitness),
-            };
-            u32::try_from(raw_uint).map_or(
-                Observed::Unavailable(UnavailableReason::MissingWitness),
-                Observed::Known,
-            )
+                FeeCapDecoder::FlatStaticTuple {
+                    fields,
+                    target_idx,
+                    target_pad_bytes,
+                } => {
+                    let (words, rem) = raw.as_chunks::<32>();
+                    if !rem.is_empty() || words.len() != fields.len() {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    }
+                    let mut result: Option<u32> = None;
+                    for (idx, (&scalar, word)) in fields.iter().zip(words).enumerate() {
+                        if idx == *target_idx {
+                            let Some(v) =
+                                decode_uint_u32_word(word, usize::from(*target_pad_bytes))
+                            else {
+                                return Observed::Unavailable(UnavailableReason::MissingWitness);
+                            };
+                            result = Some(v);
+                        } else if !validate_fast_static_scalar(word, scalar) {
+                            return Observed::Unavailable(UnavailableReason::MissingWitness);
+                        }
+                    }
+                    result.map_or(
+                        Observed::Unavailable(UnavailableReason::MissingWitness),
+                        Observed::Known,
+                    )
+                }
+                FeeCapDecoder::Fallback(wrapped) => {
+                    let Ok(val) = decode_outputs(raw, wrapped) else {
+                        return Observed::Unavailable(UnavailableReason::MissingWitness);
+                    };
+                    let raw_uint = match (field_name, val) {
+                        (None, AbiValue::Uint(v, _)) => v,
+                        (Some(fname), AbiValue::Tuple(fields)) => {
+                            let Some((_, AbiValue::Uint(v, _))) = fields
+                                .into_iter()
+                                .find(|(n, _)| n.as_deref() == Some(fname))
+                            else {
+                                return Observed::Unavailable(UnavailableReason::MissingWitness);
+                            };
+                            v
+                        }
+                        _ => return Observed::Unavailable(UnavailableReason::MissingWitness),
+                    };
+                    u32::try_from(raw_uint).map_or(
+                        Observed::Unavailable(UnavailableReason::MissingWitness),
+                        Observed::Known,
+                    )
+                }
+                FeeCapDecoder::None => Observed::Unavailable(UnavailableReason::MissingWitness),
+            }
         }
     }
-}
-
-fn decode_return_single(shape: &AbiShape, data: &[u8]) -> Result<AbiValue, ()> {
-    let wrapped = match shape {
-        AbiShape::Tuple(_) => copy_abi_shape(shape),
-        other => AbiShape::Tuple(vec![(None, copy_abi_shape(other))]),
-    };
-    decode_outputs(data, &wrapped).map_err(|_| ())
 }
 
 // ============================================================================
@@ -2369,8 +3276,21 @@ fn copy_read_template(r: &ReadTemplate) -> ReadTemplate {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "unit and differential parity tests assert exact agreement with reference encoders/decoders"
+)]
 mod tests {
+    use std::path::PathBuf;
+
+    use alloy_dyn_abi::DynSolValue;
+    use alloy_primitives::{I256, address};
+    use hpm_domain::{FileId, SourceFile};
+    use hpm_registry::ContractRegistry;
+
     use super::*;
+    use crate::provider::{ProviderLibrary, compile_provider};
 
     #[test]
     fn deadline_multicall_selector_matches_keccak256() {
@@ -2379,6 +3299,757 @@ mod tests {
             digest.as_slice().get(..4),
             Some(DEADLINE_MULTICALL_SELECTOR.as_slice()),
             "DEADLINE_MULTICALL_SELECTOR must match keccak256(\"multicall(uint256,bytes[])\")[..4]"
+        );
+    }
+
+    #[test]
+    fn fast_call_encoders_and_read_id_match_canonical_reference() {
+        let sel_addr = [0xaa, 0xbb, 0xcc, 0xdd];
+        let sel_obs = [0x88, 0x3b, 0xdb, 0xf1];
+        for target in [
+            Address::ZERO,
+            address!("0x1111111111111111111111111111111111111111"),
+            address!("0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434"),
+        ] {
+            let fast_addr = encode_single_addr_call_array(sel_addr, target);
+            let mut ref_addr = sel_addr.to_vec();
+            ref_addr.extend_from_slice(
+                &DynSolValue::Tuple(vec![DynSolValue::Address(target)]).abi_encode_params(),
+            );
+            assert_eq!(
+                fast_addr.as_slice(),
+                ref_addr.as_slice(),
+                "SinglePoolAddr encoding mismatch for {target}"
+            );
+
+            for chain in [Chain::EthereumMainnet, Chain::Base, Chain::ArbitrumOne] {
+                let ref_id = ReadCallId::of(
+                    chain,
+                    &ReadKind::EthCall {
+                        target,
+                        calldata: Bytes::copy_from_slice(&fast_addr),
+                    },
+                );
+                assert_eq!(
+                    eth_call_read_id(chain, target, &fast_addr),
+                    ref_id,
+                    "eth_call_read_id mismatch on {chain:?}"
+                );
+            }
+        }
+
+        for window_secs in [0_u32, 1, 60, 300, 1_800, 86_400, u32::MAX] {
+            let fast_obs = encode_twap_observe_array(sel_obs, window_secs);
+            let arg = DynSolValue::Array(vec![
+                DynSolValue::Uint(U256::from(window_secs), 32),
+                DynSolValue::Uint(U256::ZERO, 32),
+            ]);
+            let mut ref_obs = sel_obs.to_vec();
+            ref_obs.extend_from_slice(&DynSolValue::Tuple(vec![arg]).abi_encode_params());
+            assert_eq!(
+                fast_obs.as_slice(),
+                ref_obs.as_slice(),
+                "encode_twap_observe_array mismatch for window={window_secs}"
+            );
+        }
+    }
+
+    fn ref_decode_eligibility(
+        outcome: Option<&ReadOutcome>,
+        shape: &AbiShape,
+        predicate: EligibilityPredicate,
+        expected_address: Option<Address>,
+    ) -> Observed<bool> {
+        let wrapped = wrap_return_shape(shape);
+        let fallback = EligibilityDecoder::Fallback(Box::new(wrapped));
+        decode_eligibility_outcome_fast(outcome, &fallback, predicate, expected_address)
+    }
+
+    fn ref_decode_twap(
+        outcome: Option<&ReadOutcome>,
+        shape: &AbiShape,
+        window_secs: u32,
+    ) -> Observed<i32> {
+        let wrapped = wrap_return_shape(shape);
+        let fallback = TwapDecoder::Fallback(Box::new(wrapped));
+        decode_twap_outcome_fast(outcome, &fallback, window_secs)
+    }
+
+    fn ref_decode_fee_cap(
+        outcome: Option<&ReadOutcome>,
+        shape: &AbiShape,
+        field_name: Option<&str>,
+    ) -> Observed<u32> {
+        let wrapped = wrap_return_shape(shape);
+        let fallback = FeeCapDecoder::Fallback(Box::new(wrapped));
+        decode_fee_cap_outcome_fast(outcome, &fallback, field_name)
+    }
+
+    #[test]
+    fn fast_eligibility_decoders_exact_parity_valid_and_dirty() {
+        let bool_shape = AbiShape::Scalar(AbiScalar::Bool);
+        let bool_dec = EligibilityDecoder::Bool;
+
+        let mut dirty_bool_hi = [0_u8; 32];
+        dirty_bool_hi[0] = 0x01;
+        dirty_bool_hi[31] = 0x01;
+        let mut dirty_bool_two = [0_u8; 32];
+        dirty_bool_two[31] = 0x02;
+        let mut trailing_bool = [0_u8; 33];
+        trailing_bool[31] = 0x01;
+
+        let bool_payloads: Vec<Option<ReadOutcome>> = vec![
+            None,
+            Some(ReadOutcome::Reverted(Bytes::new())),
+            Some(ReadOutcome::Unavailable(UnavailableReason::MissingWitness)),
+            Some(ReadOutcome::Returned(Bytes::from(
+                DynSolValue::Bool(false).abi_encode(),
+            ))),
+            Some(ReadOutcome::Returned(Bytes::from(
+                DynSolValue::Bool(true).abi_encode(),
+            ))),
+            Some(ReadOutcome::Returned(Bytes::copy_from_slice(
+                &dirty_bool_hi,
+            ))),
+            Some(ReadOutcome::Returned(Bytes::copy_from_slice(
+                &dirty_bool_two,
+            ))),
+            Some(ReadOutcome::Returned(Bytes::copy_from_slice(
+                &trailing_bool,
+            ))),
+            Some(ReadOutcome::Returned(Bytes::from_static(&[0_u8; 31]))),
+            Some(ReadOutcome::Returned(Bytes::new())),
+        ];
+        for outcome in &bool_payloads {
+            let fast = decode_eligibility_outcome_fast(
+                outcome.as_ref(),
+                &bool_dec,
+                EligibilityPredicate::True,
+                None,
+            );
+            let reference = ref_decode_eligibility(
+                outcome.as_ref(),
+                &bool_shape,
+                EligibilityPredicate::True,
+                None,
+            );
+            assert_eq!(fast, reference, "bool decoder parity failed on {outcome:?}");
+        }
+
+        let addr_shape = AbiShape::Scalar(AbiScalar::Address);
+        let target_addr = address!("0x33128a8fC17869897dcE68Ed026d694621f6FDfD");
+        let other_addr = address!("0x1111111111111111111111111111111111111111");
+        let mut dirty_addr_0 = DynSolValue::Address(target_addr).abi_encode();
+        dirty_addr_0[0] = 0x80;
+        let mut dirty_addr_11 = DynSolValue::Address(target_addr).abi_encode();
+        dirty_addr_11[11] = 0x01;
+        let mut trailing_addr = DynSolValue::Address(target_addr).abi_encode();
+        trailing_addr.push(0x00);
+
+        let addr_payloads: Vec<Option<ReadOutcome>> = vec![
+            None,
+            Some(ReadOutcome::Reverted(Bytes::new())),
+            Some(ReadOutcome::Returned(Bytes::from(
+                DynSolValue::Address(Address::ZERO).abi_encode(),
+            ))),
+            Some(ReadOutcome::Returned(Bytes::from(
+                DynSolValue::Address(target_addr).abi_encode(),
+            ))),
+            Some(ReadOutcome::Returned(Bytes::from(
+                DynSolValue::Address(other_addr).abi_encode(),
+            ))),
+            Some(ReadOutcome::Returned(Bytes::from(dirty_addr_0))),
+            Some(ReadOutcome::Returned(Bytes::from(dirty_addr_11))),
+            Some(ReadOutcome::Returned(Bytes::from(trailing_addr))),
+            Some(ReadOutcome::Returned(Bytes::from_static(&[0_u8; 20]))),
+        ];
+        for expected in [None, Some(target_addr), Some(Address::ZERO)] {
+            let dec = EligibilityDecoder::Address {
+                expected_address: expected,
+            };
+            for outcome in &addr_payloads {
+                let fast = decode_eligibility_outcome_fast(
+                    outcome.as_ref(),
+                    &dec,
+                    EligibilityPredicate::NonZeroAddress,
+                    expected,
+                );
+                let reference = ref_decode_eligibility(
+                    outcome.as_ref(),
+                    &addr_shape,
+                    EligibilityPredicate::NonZeroAddress,
+                    expected,
+                );
+                assert_eq!(
+                    fast, reference,
+                    "address decoder parity failed (expected={expected:?}) on {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_fee_cap_decoders_exact_parity_valid_and_dirty() {
+        // 1. Scalar uint24 / uint64 / uint256
+        for bits in [8_u16, 16, 24, 32, 64, 256] {
+            let shape = AbiShape::Scalar(AbiScalar::Uint(bits));
+            let pad_bytes = match to_fast_static_scalar(&shape) {
+                Some(FastStaticScalar::Uint { pad_bytes }) => Some(pad_bytes),
+                _ => None,
+            }
+            .expect("valid uint produces FastStaticScalar::Uint");
+            let dec = FeeCapDecoder::ScalarUint { pad_bytes };
+
+            let mut dirty_hi = [0_u8; 32];
+            dirty_hi[0] = 0x01;
+            let mut over_u32 = [0_u8; 32];
+            over_u32[27] = 0x01; // 2^32
+            let mut max_u32 = [0_u8; 32];
+            max_u32[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+            let mut over_u24 = [0_u8; 32];
+            over_u24[28] = 0x01; // 2^24
+            let mut valid_small = [0_u8; 32];
+            valid_small[31] = 200;
+
+            let payloads = vec![
+                Bytes::from_static(&[0_u8; 32]),
+                Bytes::copy_from_slice(&valid_small),
+                Bytes::copy_from_slice(&over_u24),
+                Bytes::copy_from_slice(&max_u32),
+                Bytes::copy_from_slice(&over_u32),
+                Bytes::copy_from_slice(&dirty_hi),
+                Bytes::from_static(&[0_u8; 31]),
+                Bytes::from_static(&[0_u8; 33]),
+            ];
+            for raw in payloads {
+                let outcome = ReadOutcome::Returned(raw);
+                let fast = decode_fee_cap_outcome_fast(Some(&outcome), &dec, None);
+                let reference = ref_decode_fee_cap(Some(&outcome), &shape, None);
+                assert_eq!(
+                    fast, reference,
+                    "scalar uint{bits} fee_cap parity failed on {outcome:?}"
+                );
+            }
+        }
+
+        // 2. Aero-style flat static tuple: (_baseFee: uint24, _feeCap: uint24, _scalingFactor: uint64,
+        //    _initialFeeEnabled: bool, _initialFee: uint24, _extraInt: int24, _tag: bytes4, _hook: address)
+        let tuple_shape = AbiShape::Tuple(vec![
+            (
+                Some(String::from("_baseFee")),
+                AbiShape::Scalar(AbiScalar::Uint(24)),
+            ),
+            (
+                Some(String::from("_feeCap")),
+                AbiShape::Scalar(AbiScalar::Uint(24)),
+            ),
+            (
+                Some(String::from("_scalingFactor")),
+                AbiShape::Scalar(AbiScalar::Uint(64)),
+            ),
+            (
+                Some(String::from("_initialFeeEnabled")),
+                AbiShape::Scalar(AbiScalar::Bool),
+            ),
+            (
+                Some(String::from("_initialFee")),
+                AbiShape::Scalar(AbiScalar::Uint(24)),
+            ),
+            (
+                Some(String::from("_extraInt")),
+                AbiShape::Scalar(AbiScalar::Int(24)),
+            ),
+            (
+                Some(String::from("_tag")),
+                AbiShape::Scalar(AbiScalar::FixedBytes(4)),
+            ),
+            (
+                Some(String::from("_hook")),
+                AbiShape::Scalar(AbiScalar::Address),
+            ),
+        ]);
+        let mut tag_word = [0_u8; 32];
+        tag_word[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let hook_addr = address!("0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434");
+
+        let valid_encoded = DynSolValue::Tuple(vec![
+            DynSolValue::Uint(U256::from(100_u32), 24),
+            DynSolValue::Uint(U256::from(3_000_u32), 24),
+            DynSolValue::Uint(U256::from(1_000_u64), 64),
+            DynSolValue::Bool(true),
+            DynSolValue::Uint(U256::from(500_u32), 24),
+            DynSolValue::Int(I256::try_from(-12_345_i32).expect("i24"), 24),
+            DynSolValue::FixedBytes(B256::from(tag_word), 4),
+            DynSolValue::Address(hook_addr),
+        ])
+        .abi_encode_params();
+
+        let AbiShape::Tuple(fs) = &tuple_shape else {
+            return;
+        };
+        let fast_fields: Vec<FastStaticScalar> = fs
+            .iter()
+            .map(|(_, s)| to_fast_static_scalar(s).expect("static"))
+            .collect();
+        let dec = FeeCapDecoder::FlatStaticTuple {
+            fields: fast_fields,
+            target_idx: 1,
+            target_pad_bytes: 29,
+        };
+
+        let mut cases: Vec<Vec<u8>> = vec![valid_encoded.clone()];
+        // Dirty byte in each field's padding area must be rejected identically!
+        for (label_idx, byte_pos, xor_val) in [
+            (0_usize, 28_usize, 0x01_u8), // field 0 uint24 dirty pad
+            (1, 32 + 28, 0x01),           // field 1 target _feeCap uint24 dirty pad
+            (2, 64 + 23, 0x01),           // field 2 uint64 dirty pad
+            (3, 96 + 31, 0x03),           // field 3 bool = 2
+            (4, 128 + 28, 0x01),          // field 4 uint24 dirty pad
+            (5, 160 + 28, 0x01),          // field 5 int24 dirty sign-extension
+            (6, 192 + 4, 0x01),           // field 6 bytes4 dirty trailing byte
+            (7, 224 + 11, 0x01),          // field 7 address dirty high byte
+        ] {
+            let mut mutated = valid_encoded.clone();
+            mutated[byte_pos] ^= xor_val;
+            cases.push(mutated);
+            let _ = label_idx;
+        }
+        // Truncated and trailing byte payloads
+        let mut truncated = valid_encoded.clone();
+        truncated.pop();
+        cases.push(truncated);
+        let mut trailing = valid_encoded;
+        trailing.push(0x00);
+        cases.push(trailing);
+
+        for raw in cases {
+            let outcome = ReadOutcome::Returned(Bytes::from(raw));
+            let fast = decode_fee_cap_outcome_fast(Some(&outcome), &dec, Some("_feeCap"));
+            let reference = ref_decode_fee_cap(Some(&outcome), &tuple_shape, Some("_feeCap"));
+            assert_eq!(fast, reference, "flat tuple fee_cap parity failed");
+        }
+    }
+
+    #[test]
+    fn fast_twap_decoder_exact_parity_valid_and_malformed() {
+        let shape = AbiShape::Tuple(vec![
+            (
+                Some(String::from("tickCumulatives")),
+                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::Int(56)))),
+            ),
+            (
+                Some(String::from("secondsPerLiquidityCumulativeX128s")),
+                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::Uint(160)))),
+            ),
+        ]);
+        let dec = TwapDecoder::IntAndUintArrayPair {
+            int_bits: 56,
+            int_pad_bytes: 25,
+            uint_pad_bytes: 12,
+        };
+
+        let encode_pair = |ticks: &[i64], spl: &[U256]| -> Vec<u8> {
+            DynSolValue::Tuple(vec![
+                DynSolValue::Array(
+                    ticks
+                        .iter()
+                        .map(|&t| DynSolValue::Int(I256::try_from(t).expect("i56"), 56))
+                        .collect(),
+                ),
+                DynSolValue::Array(spl.iter().map(|&v| DynSolValue::Uint(v, 160)).collect()),
+            ])
+            .abi_encode_params()
+        };
+
+        let valid = encode_pair(&[-1_000, -1_001], &[U256::from(10_u64), U256::from(20_u64)]);
+        let mut cases: Vec<(Vec<u8>, u32)> = vec![
+            (valid.clone(), 300),
+            (valid.clone(), 0),                 // zero window
+            (encode_pair(&[0, 600], &[]), 300), // empty second array (len2 == 0)
+            (
+                encode_pair(
+                    &[-(1_i64 << 54), -(1_i64 << 54) + 300 * 500],
+                    &[U256::ZERO, U256::from(1_u64), U256::from(2_u64)],
+                ),
+                300,
+            ),
+            (encode_pair(&[0], &[U256::ZERO]), 300), // len1 == 1
+            (encode_pair(&[0, 1, 2], &[U256::ZERO]), 300), // len1 == 3
+        ];
+
+        // Dirty padding, bad offsets, truncation, trailing bytes
+        let mut bad_off0 = valid.clone();
+        bad_off0[31] = 0x20;
+        cases.push((bad_off0, 300));
+
+        let mut alias_off1 = valid.clone();
+        alias_off1[63] = 0x40;
+        cases.push((alias_off1, 300));
+
+        let mut dirty_then_sign = valid.clone();
+        dirty_then_sign[96] = 0xfe; // negative int56 must have 0xff in bytes 0..25
+        cases.push((dirty_then_sign, 300));
+
+        let mut dirty_now_pos = encode_pair(&[100, 400], &[U256::ZERO, U256::ZERO]);
+        dirty_now_pos[128 + 24] = 0x01; // positive int56 dirty high byte
+        cases.push((dirty_now_pos, 300));
+
+        let mut dirty_u160_elem0 = valid.clone();
+        dirty_u160_elem0[192 + 11] = 0x01; // uint160[0] dirty high byte
+        cases.push((dirty_u160_elem0, 300));
+
+        let mut dirty_u160_elem1 = valid.clone();
+        dirty_u160_elem1[224] = 0x80; // uint160[1] dirty high byte
+        cases.push((dirty_u160_elem1, 300));
+
+        let mut overflow_len2 = valid.clone();
+        overflow_len2[160..192].fill(0xff);
+        cases.push((overflow_len2, 300));
+
+        let mut truncated = valid.clone();
+        truncated.pop();
+        cases.push((truncated, 300));
+
+        let mut trailing = valid;
+        trailing.push(0x00);
+        cases.push((trailing, 300));
+
+        for (raw, window) in cases {
+            let outcome = ReadOutcome::Returned(Bytes::from(raw));
+            let fast = decode_twap_outcome_fast(Some(&outcome), &dec, window);
+            let reference = ref_decode_twap(Some(&outcome), &shape, window);
+            assert_eq!(
+                fast, reference,
+                "TWAP pair parity failed for window={window}"
+            );
+        }
+    }
+
+    #[test]
+    fn aero_and_uniswap_v3_batch_memoization_clone_of_and_unique_targets() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let canonical =
+            ContractRegistry::load_from_dir(&root.join("contracts")).expect("load registry");
+        let runtime_code: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+        let synthetic_hash = format!("{:#x}", keccak256(runtime_code));
+
+        let contract_ids = [
+            "aero_token_base",
+            "aero_staking_escrow_base",
+            "aero_voter_base",
+            "aero_leaf_voter_base",
+            "aero_factory_registry_base",
+            "aero_metarouter_base",
+            "aero_metaquoter_base",
+            "aero_cl_factory_base",
+            "aero_cl_nfpm_base",
+            "aero_cl_pool_impl_base",
+            "aero_cl_gauge_impl_base",
+            "aero_cl_dynamic_swap_fee_hook_base",
+            "uniswap_v3_factory_base",
+            "uniswap_v3_factory_eth",
+            "uniswap_v3_swap_router02_base",
+            "uniswap_v3_swap_router02_eth",
+        ];
+
+        let mut manifest_text =
+            std::fs::read_to_string(root.join("contracts/manifest.toml")).expect("read manifest");
+        let mut aero_hcl = std::fs::read_to_string(root.join("protocols/aero/provider.hcl"))
+            .expect("read aero provider");
+        let mut uni_hcl = std::fs::read_to_string(root.join("protocols/uniswap_v3/provider.hcl"))
+            .expect("read uniswap_v3 provider");
+        for id in contract_ids {
+            let entry = canonical
+                .get_by_id(&ContractId::new(id).expect("id"))
+                .expect("entry");
+            let real_hash = format!("{:#x}", entry.codehash);
+            manifest_text = manifest_text.replace(&real_hash, &synthetic_hash);
+            aero_hcl = aero_hcl.replace(&real_hash, &synthetic_hash);
+            uni_hcl = uni_hcl.replace(&real_hash, &synthetic_hash);
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("manifest.toml"), manifest_text).expect("write manifest");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("contracts/abis"), tmp.path().join("abis"))
+            .expect("symlink abis");
+        let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load tmp registry");
+
+        let aero = compile_provider(
+            &SourceFile::new(FileId(1), "aero.hcl", aero_hcl).expect("sf"),
+            &reg,
+        )
+        .expect("aero compiles");
+        let uni = compile_provider(
+            &SourceFile::new(FileId(2), "uni.hcl", uni_hcl).expect("sf"),
+            &reg,
+        )
+        .expect("uni compiles");
+        let lib = ProviderLibrary::from_modules(vec![
+            (String::from("aero"), aero),
+            (String::from("uniswap_v3"), uni),
+        ]);
+
+        let aero_slug = PoolKindSlug::new("aero_cl").expect("aero_cl");
+        let uni_slug = PoolKindSlug::new("uni_v3").expect("uni_v3");
+        let aero_good_1 = address!("0xaa00000000000000000000000000000000000001");
+        let aero_bad_clone = address!("0xaa00000000000000000000000000000000000002");
+        let aero_good_2 = address!("0xaa00000000000000000000000000000000000003");
+        let uni_good = address!("0xbb00000000000000000000000000000000000001");
+        let uni_dirty = address!("0xbb00000000000000000000000000000000000002");
+
+        let pools = vec![
+            (aero_good_1, aero_slug.clone()),
+            (aero_bad_clone, aero_slug.clone()),
+            (aero_good_2, aero_slug),
+            (uni_good, uni_slug.clone()),
+            (uni_dirty, uni_slug),
+        ];
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_750_000_000,
+        };
+
+        let batch = lib.venue_reads(block, &pools, 300);
+
+        let aero_impl = address!("0x1642634C8CB1C9f1B84c9a1a08534F8c3F4E89f8");
+        let attacker_impl = address!("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        let aero_factory_reg = address!("0x7b2A2c12dC5Ea2a31455952a05031C3E4BB28F3E");
+        let aero_cl_factory = address!("0x9CB220581b91b0C83223012FE69688b92aD07a76");
+        let aero_fee_hook = address!("0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434");
+        let uni_factory = address!("0x33128a8fC17869897dcE68Ed026d694621f6FDfD");
+
+        let clone_code = |implementation: Address| -> Bytes {
+            let mut code = Vec::with_capacity(45);
+            code.extend_from_slice(&[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]);
+            code.extend_from_slice(implementation.as_slice());
+            code.extend_from_slice(&[
+                0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+                0xf3,
+            ]);
+            Bytes::from(code)
+        };
+        let sel = |sig: &str| -> [u8; 4] {
+            let h = keccak256(sig.as_bytes());
+            [h[0], h[1], h[2], h[3]]
+        };
+        let sel_target_to_factory = sel("targetToFactory(address)");
+        let sel_dynamic_fee = sel("dynamicFeeConfig(address)");
+        let sel_observe = sel("observe(uint32[])");
+        let sel_fee = sel("fee()");
+        let sel_factory = sel("factory()");
+
+        let twap_ok = Bytes::from(
+            DynSolValue::Tuple(vec![
+                DynSolValue::Array(vec![
+                    DynSolValue::Int(I256::try_from(0_i64).expect("0"), 56),
+                    DynSolValue::Int(I256::try_from(-600_i64).expect("-600"), 56),
+                ]),
+                DynSolValue::Array(vec![
+                    DynSolValue::Uint(U256::from(10_u64), 160),
+                    DynSolValue::Uint(U256::from(20_u64), 160),
+                ]),
+            ])
+            .abi_encode_params(),
+        );
+
+        let results: Vec<ReadResult> = batch
+            .calls
+            .iter()
+            .map(|c| ReadResult {
+                id: c.id,
+                outcome: match &c.kind {
+                    ReadKind::Code { address }
+                        if *address == aero_good_1 || *address == aero_good_2 =>
+                    {
+                        ReadOutcome::Returned(clone_code(aero_impl))
+                    }
+                    ReadKind::Code { address } if *address == aero_bad_clone => {
+                        ReadOutcome::Returned(clone_code(attacker_impl))
+                    }
+                    ReadKind::Code { .. } => {
+                        ReadOutcome::Returned(Bytes::from_static(runtime_code))
+                    }
+                    ReadKind::EthCall { target, calldata }
+                        if *target == aero_factory_reg
+                            && calldata.starts_with(&sel_target_to_factory) =>
+                    {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(aero_cl_factory).abi_encode(),
+                        ))
+                    }
+                    ReadKind::EthCall { target, calldata }
+                        if *target == aero_fee_hook && calldata.starts_with(&sel_dynamic_fee) =>
+                    {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Tuple(vec![
+                                DynSolValue::Uint(U256::from(100_u32), 24),
+                                DynSolValue::Uint(U256::from(3_000_u32), 24),
+                                DynSolValue::Uint(U256::from(1_000_u64), 64),
+                                DynSolValue::Bool(false),
+                                DynSolValue::Uint(U256::ZERO, 24),
+                            ])
+                            .abi_encode_params(),
+                        ))
+                    }
+                    ReadKind::EthCall { target, calldata }
+                        if *target == uni_dirty && calldata.starts_with(&sel_fee) =>
+                    {
+                        // Dirty high byte in uint24 must be rejected as MissingWitness!
+                        let mut dirty = [0_u8; 32];
+                        dirty[28] = 0x01;
+                        dirty[31] = 0xf4;
+                        ReadOutcome::Returned(Bytes::copy_from_slice(&dirty))
+                    }
+                    ReadKind::EthCall { target, calldata }
+                        if *target == uni_dirty && calldata.starts_with(&sel_observe) =>
+                    {
+                        // Dirty high byte in uint160[] must be rejected as MissingWitness!
+                        let mut dirty = twap_ok.to_vec();
+                        dirty[192] = 0x01;
+                        ReadOutcome::Returned(Bytes::from(dirty))
+                    }
+                    ReadKind::EthCall { calldata, .. } if calldata.starts_with(&sel_observe) => {
+                        ReadOutcome::Returned(Bytes::clone(&twap_ok))
+                    }
+                    ReadKind::EthCall { calldata, .. } if calldata.starts_with(&sel_fee) => {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Uint(U256::from(500_u32), 24).abi_encode(),
+                        ))
+                    }
+                    ReadKind::EthCall { calldata, .. } if calldata.starts_with(&sel_factory) => {
+                        ReadOutcome::Returned(Bytes::from(
+                            DynSolValue::Address(uni_factory).abi_encode(),
+                        ))
+                    }
+                    _ => ReadOutcome::Unavailable(UnavailableReason::MissingWitness),
+                },
+            })
+            .collect();
+
+        // Full results satisfy all pins: no followup required.
+        assert!(
+            lib.venue_reads_followup(block, &pools, 300, &results)
+                .is_none(),
+            "complete pin results must not request followup reads"
+        );
+
+        // Removing shared `aero_impl` + per-pool `aero_good_2` code triggers deduplicated followup
+        // containing BOTH `aero_impl` (once) AND `aero_good_2`!
+        let partial: Vec<ReadResult> = results
+            .iter()
+            .filter(|r| {
+                let impl_id = ReadCallId::of(Chain::Base, &ReadKind::Code { address: aero_impl });
+                let p2_id = ReadCallId::of(
+                    Chain::Base,
+                    &ReadKind::Code {
+                        address: aero_good_2,
+                    },
+                );
+                r.id != impl_id && r.id != p2_id
+            })
+            .cloned()
+            .collect();
+        let fup = lib
+            .venue_reads_followup(block, &pools, 300, &partial)
+            .expect("missing impl + clone code must trigger followup");
+        assert!(
+            fup.calls
+                .iter()
+                .any(|c| matches!(c.kind, ReadKind::Code { address } if address == aero_impl)),
+            "followup must re-request missing shared impl code"
+        );
+        assert!(
+            fup.calls
+                .iter()
+                .any(|c| matches!(c.kind, ReadKind::Code { address } if address == aero_good_2)),
+            "followup must re-request missing per-pool clone code"
+        );
+
+        let facts = lib.decode_venue_reads(Chain::Base, &pools, 300, &results);
+        assert_eq!(
+            facts.mean_tick.get(&aero_good_1),
+            Some(&Observed::Known(-2))
+        );
+        assert_eq!(
+            facts.mean_tick.get(&aero_bad_clone),
+            Some(&Observed::Unavailable(UnavailableReason::CodePin)),
+            "tampered EIP-1167 clone MUST fail closed with CodePin even when sibling clones share memoized impl"
+        );
+        assert_eq!(
+            facts.mean_tick.get(&aero_good_2),
+            Some(&Observed::Known(-2))
+        );
+        assert_eq!(
+            facts.eligible.get(&aero_good_1),
+            Some(&Observed::Known(true))
+        );
+        assert_eq!(
+            facts.fee_cap_ppm.get(&aero_good_1),
+            Some(&Observed::Known(3_000))
+        );
+        assert_eq!(facts.eligible.get(&uni_good), Some(&Observed::Known(true)));
+        assert_eq!(
+            facts.fee_cap_ppm.get(&uni_good),
+            Some(&Observed::Known(500))
+        );
+        assert_eq!(facts.mean_tick.get(&uni_good), Some(&Observed::Known(-2)));
+        assert_eq!(
+            facts.fee_cap_ppm.get(&uni_dirty),
+            Some(&Observed::Unavailable(UnavailableReason::MissingWitness)),
+            "dirty uint24 padding must be rejected"
+        );
+        assert_eq!(
+            facts.mean_tick.get(&uni_dirty),
+            Some(&Observed::Unavailable(UnavailableReason::MissingWitness)),
+            "dirty uint160[] padding in TWAP must be rejected"
+        );
+
+        // Verify memoization cache distinguishes shared vs unique verify_target addresses.
+        let aero_provider = lib.provider_for_alias("aero").expect("aero provider");
+        let answered_map: BTreeMap<ReadCallId, &ReadOutcome> =
+            results.iter().map(|r| (r.id, &r.outcome)).collect();
+        let lookup = OutcomeLookup::Borrowed(&answered_map);
+        let mut cache: BTreeMap<(usize, &str, Address), bool> = BTreeMap::new();
+        assert!(
+            verify_manifest_contract_cached(
+                0,
+                "aero_cl_pool_impl_base",
+                aero_impl,
+                aero_provider,
+                Chain::Base,
+                lookup,
+                &mut cache,
+            ),
+            "honest verify_target must succeed"
+        );
+        assert!(
+            !verify_manifest_contract_cached(
+                0,
+                "aero_cl_pool_impl_base",
+                attacker_impl,
+                aero_provider,
+                Chain::Base,
+                lookup,
+                &mut cache,
+            ),
+            "distinct mismatched verify_target must fail independently without hitting honest cache entry"
+        );
+        assert!(
+            verify_manifest_contract_cached(
+                0,
+                "aero_cl_pool_impl_base",
+                aero_impl,
+                aero_provider,
+                Chain::Base,
+                lookup,
+                &mut cache,
+            ),
+            "failed target must not poison honest target cache entry"
         );
     }
 }

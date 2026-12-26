@@ -150,7 +150,7 @@ const PROTOCOL_STACK = [
 ] as const
 
 /**
- * Precision plum-framed 2x2 documentation directory with full-card hit targets.
+ * Documentation directory with full-card hit targets.
  */
 export function DocsDirectory() {
   return (
@@ -198,15 +198,14 @@ export function DocsDirectory() {
 }
 
 /**
- * Full-bleed Velvet Dusk-Plum panorama hero with twin rectangular CTAs kissing the curved
- * stipple horizon (Light sunlit parchment & Dark obsidian night variants) and protocol stack strip.
+ * Cobalt masthead with a single editorial accent and a decorative contour horizon.
  */
 export function LandingHero() {
   return (
     <section className="hpm-hero">
       <div className="hpm-hero-chamber">
         <div className="hpm-hero-body">
-          <h1 className="hpm-hero-title">HCL Position Manager</h1>
+          <h1 className="hpm-hero-title">HCL <em>Position Manager</em></h1>
           <p className="hpm-hero-desc">
             hpm is a local-first DeFi position manager in Rust. Write strategies as
             Terraform-style HCL files, rehearse them on a local fork (REVM), and export unsigned

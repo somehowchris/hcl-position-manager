@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256};
+use hashbrown::HashSet;
 use hpm_domain::{CanonicalWriter, Chain};
 use hpm_exex_core::{
     BundleConditioningMode, DEFAULT_GUARDIAN_SOCKET_PATH, ExExCheckpoint, ExExCoreError,
@@ -284,6 +285,57 @@ impl SentinelStateStore {
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit intent_seq: {err}")))?;
         Ok(next)
+    }
+
+    /// Atomically reserves a contiguous range of `count` strictly monotonic 1-based `intent_seq`
+    /// values (`[first, first + count - 1]`) for `chain_id` in ONE `Durability::Immediate` `redb`
+    /// commit (`SPEC-14 §3.6`, anti-replay).
+    ///
+    /// Returns the first reserved sequence number (`first`), or `Ok(0)` with zero write
+    /// transactions when `count == 0`. Fails closed on `u64::MAX` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on overflow or storage commit error.
+    pub fn reserve_intent_seq_range(
+        &self,
+        chain_id: u64,
+        count: u64,
+    ) -> Result<u64, SentinelError> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut write_txn = self.db.begin_write().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin intent_seq range write: {err}"))
+        })?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
+        let first = {
+            let mut table = write_txn.open_table(INTENT_SEQ_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open intent_seq table: {err}"))
+            })?;
+            let current = table
+                .get(chain_id)
+                .map_err(|err| SentinelError::WalOrCheckpoint(format!("read intent_seq: {err}")))?
+                .map_or(0, |g| g.value());
+            let new_tip = current.checked_add(count).ok_or_else(|| {
+                SentinelError::WalOrCheckpoint("guardian intent_seq overflowed u64::MAX".to_owned())
+            })?;
+            let first_val = current.checked_add(1).ok_or_else(|| {
+                SentinelError::WalOrCheckpoint("guardian intent_seq overflowed u64::MAX".to_owned())
+            })?;
+            table.insert(chain_id, new_tip).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("write intent_seq range: {err}"))
+            })?;
+            first_val
+        };
+        write_txn.commit().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("commit intent_seq range: {err}"))
+        })?;
+        Ok(first)
     }
 
     /// Reads the last durably persisted `intent_seq` for `chain_id` (`0` if none yet).
@@ -820,6 +872,194 @@ impl SentinelStateStore {
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit uuid ack: {err}")))?;
         Ok(removed)
+    }
+
+    /// Non-destructively peeks pending L1 builder `replacementUuid` values for every block in
+    /// `orphaned_block_hashes` inside ONE single `redb` read transaction.
+    ///
+    /// Preserves first-occurrence input ordering, deduplicates repeated block hashes cleanly,
+    /// omits blocks with zero pending UUIDs, and performs zero transactions when
+    /// `orphaned_block_hashes` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on storage failure.
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns ordered (block_hash, replacement_uuids) pairs directly"
+    )]
+    pub fn peek_pending_replacement_uuids_batch(
+        &self,
+        orphaned_block_hashes: &[B256],
+    ) -> Result<Vec<(B256, Vec<[u8; 16]>)>, SentinelError> {
+        if orphaned_block_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_txn = self.db.begin_read().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin batch uuid peek: {err}"))
+        })?;
+        let table = read_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+        })?;
+        let mut seen: HashSet<B256> = HashSet::with_capacity(orphaned_block_hashes.len());
+        let mut results: Vec<(B256, Vec<[u8; 16]>)> = Vec::new();
+        for &block_hash in orphaned_block_hashes {
+            if !seen.insert(block_hash) {
+                continue;
+            }
+            let (range_start, range_end) = pending_uuid_block_range(block_hash);
+            let mut uuids: Vec<[u8; 16]> = Vec::new();
+            for entry in table
+                .range(range_start.as_slice()..=range_end.as_slice())
+                .map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!("range batch peek uuids: {err}"))
+                })?
+            {
+                let (k_guard, _) = entry.map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!("read batch uuid row: {err}"))
+                })?;
+                let k = k_guard.value();
+                if let Some(u_slice) = k.get(32..48)
+                    && let Ok(uuid) = <[u8; 16]>::try_from(u_slice)
+                {
+                    uuids.push(uuid);
+                }
+            }
+            if !uuids.is_empty() {
+                results.push((block_hash, uuids));
+            }
+        }
+        Ok(results)
+    }
+
+    /// Durably removes all acknowledged `(block_hash, replacementUuid)` entries across multiple
+    /// orphaned blocks in ONE single `Durability::Immediate` `redb` commit.
+    ///
+    /// Performs zero write transactions and returns `Ok(0)` when `acks` contains no UUIDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on storage failure.
+    pub fn ack_pending_replacement_uuids_batch(
+        &self,
+        acks: &[(B256, &[[u8; 16]])],
+    ) -> Result<usize, SentinelError> {
+        if acks.is_empty() || acks.iter().all(|(_, uuids)| uuids.is_empty()) {
+            return Ok(0);
+        }
+        let mut write_txn = self.db.begin_write().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin batch uuid ack: {err}"))
+        })?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
+        let mut removed: usize = 0;
+        {
+            let mut table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+            })?;
+            for &(block_hash, uuids) in acks {
+                for &uuid in uuids {
+                    let key = encode_pending_uuid_key(block_hash, uuid);
+                    if table
+                        .remove(key.as_slice())
+                        .map_err(|err| {
+                            SentinelError::WalOrCheckpoint(format!("remove batch ack uuid: {err}"))
+                        })?
+                        .is_some()
+                    {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        write_txn.commit().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("commit batch uuid ack: {err}"))
+        })?;
+        Ok(removed)
+    }
+
+    /// Atomically reserves `count` strictly monotonic 1-based `intent_seq` values for `chain_id`
+    /// AND removes all acknowledged `(block_hash, replacementUuid)` entries in ONE single
+    /// `Durability::Immediate` `redb` commit (`1` `fsync`).
+    ///
+    /// **Security (`D2-08`):** Callers MUST use this combined transaction ONLY for local non-IPC
+    /// modes (e.g., [`GuardianDispatchTransport::Tier0UnsignedOnly`]) where no external guardian
+    /// IPC round-trip can fail. Authenticated UDS IPC paths MUST use the two-phase
+    /// [`Self::reserve_intent_seq_range`] followed by [`Self::ack_pending_replacement_uuids_batch`]
+    /// strictly after `GuardianIntentStatus::Cancelled` acknowledgement!
+    ///
+    /// Performs zero write transactions and returns `Ok((0, 0))` when `count == 0` and `acks`
+    /// contains no UUIDs. Fails closed on `u64::MAX` sequence overflow without deleting any UUIDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on overflow or storage failure.
+    pub fn reserve_seq_and_ack_pending_uuids_atomic(
+        &self,
+        chain_id: u64,
+        count: u64,
+        acks: &[(B256, &[[u8; 16]])],
+    ) -> Result<(u64, usize), SentinelError> {
+        let has_acks = acks.iter().any(|(_, uuids)| !uuids.is_empty());
+        if count == 0 && !has_acks {
+            return Ok((0, 0));
+        }
+        let mut write_txn = self.db.begin_write().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin atomic seq+ack write: {err}"))
+        })?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
+        let first_seq = if count > 0 {
+            let mut seq_table = write_txn.open_table(INTENT_SEQ_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open intent_seq table: {err}"))
+            })?;
+            let current = seq_table
+                .get(chain_id)
+                .map_err(|err| SentinelError::WalOrCheckpoint(format!("read intent_seq: {err}")))?
+                .map_or(0, |g| g.value());
+            let new_tip = current.checked_add(count).ok_or_else(|| {
+                SentinelError::WalOrCheckpoint("guardian intent_seq overflowed u64::MAX".to_owned())
+            })?;
+            let first = current.checked_add(1).ok_or_else(|| {
+                SentinelError::WalOrCheckpoint("guardian intent_seq overflowed u64::MAX".to_owned())
+            })?;
+            seq_table.insert(chain_id, new_tip).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("write intent_seq range: {err}"))
+            })?;
+            first
+        } else {
+            0
+        };
+        let mut removed: usize = 0;
+        if has_acks {
+            let mut uuid_table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+            })?;
+            for &(block_hash, uuids) in acks {
+                for &uuid in uuids {
+                    let key = encode_pending_uuid_key(block_hash, uuid);
+                    if uuid_table
+                        .remove(key.as_slice())
+                        .map_err(|err| {
+                            SentinelError::WalOrCheckpoint(format!("remove atomic ack uuid: {err}"))
+                        })?
+                        .is_some()
+                    {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        write_txn.commit().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("commit atomic seq+ack: {err}"))
+        })?;
+        Ok((first_seq, removed))
     }
 
     /// Drains all pending L1 builder `replacementUuid` values tied to `orphaned_block_hash` using
@@ -1850,5 +2090,151 @@ mod tests {
             err,
             DispatchFailureDisposition::DefinitelyNotDelivered(_)
         ));
+    }
+
+    #[test]
+    fn batch_peek_reserve_ack_and_atomic_match_single_apis_and_dedup_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SentinelStateStore::open(dir.path().join("batch_api.redb")).expect("open");
+        let chain_id = Chain::Base.chain_id().0;
+
+        // Empty / zero-count fast paths perform zero mutations.
+        assert_eq!(
+            store
+                .peek_pending_replacement_uuids_batch(&[])
+                .expect("empty peek")
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .reserve_intent_seq_range(chain_id, 0)
+                .expect("zero reserve"),
+            0
+        );
+        assert_eq!(store.current_intent_seq(chain_id).expect("seq 0"), 0);
+        assert_eq!(
+            store
+                .ack_pending_replacement_uuids_batch(&[])
+                .expect("empty ack"),
+            0
+        );
+        assert_eq!(
+            store
+                .reserve_seq_and_ack_pending_uuids_atomic(chain_id, 0, &[])
+                .expect("empty atomic"),
+            (0, 0)
+        );
+
+        let b1 = B256::repeat_byte(0x11);
+        let b2 = B256::repeat_byte(0x22);
+        let b3 = B256::repeat_byte(0x33);
+        let b_empty = B256::repeat_byte(0x44);
+        let u1a = [0x01u8; 16];
+        let u1b = [0x02u8; 16];
+        let u2a = [0x03u8; 16];
+        let u3a = [0x04u8; 16];
+        for (b, u) in [(b1, u1a), (b1, u1b), (b2, u2a), (b3, u3a)] {
+            store
+                .record_pending_replacement_uuid(chain_id, b, u)
+                .expect("record");
+        }
+
+        // Batch peek preserves first-occurrence input order, skips empty blocks, deduplicates duplicates.
+        let batch = store
+            .peek_pending_replacement_uuids_batch(&[b3, b_empty, b1, b3, b2, b1])
+            .expect("batch peek");
+        assert_eq!(
+            batch,
+            vec![
+                (b3, store.peek_pending_replacement_uuids(b3).expect("p3")),
+                (b1, store.peek_pending_replacement_uuids(b1).expect("p1")),
+                (b2, store.peek_pending_replacement_uuids(b2).expect("p2")),
+            ]
+        );
+
+        // Contiguous sequence reservation matches sequential next_intent_seq.
+        let first = store
+            .reserve_intent_seq_range(chain_id, 3)
+            .expect("reserve 3");
+        assert_eq!(first, 1);
+        assert_eq!(store.current_intent_seq(chain_id).expect("seq 3"), 3);
+        assert_eq!(store.next_intent_seq(chain_id).expect("next 4"), 4);
+
+        // Partial batch ack removes only targeted blocks/UUIDs.
+        let removed = store
+            .ack_pending_replacement_uuids_batch(&[(b1, &[u1a]), (b2, &[u2a])])
+            .expect("batch ack");
+        assert_eq!(removed, 2);
+        assert_eq!(
+            store.peek_pending_replacement_uuids(b1).expect("rem b1"),
+            vec![u1b]
+        );
+        assert_eq!(
+            store
+                .peek_pending_replacement_uuids(b2)
+                .expect("rem b2")
+                .len(),
+            0
+        );
+
+        // Atomic reserve + ack clears remaining blocks in one commit.
+        let (atomic_first, atomic_removed) = store
+            .reserve_seq_and_ack_pending_uuids_atomic(chain_id, 2, &[(b1, &[u1b]), (b3, &[u3a])])
+            .expect("atomic");
+        assert_eq!(atomic_first, 5);
+        assert_eq!(atomic_removed, 2);
+        assert_eq!(store.current_intent_seq(chain_id).expect("seq 6"), 6);
+        assert_eq!(
+            store
+                .peek_pending_replacement_uuids_batch(&[b1, b2, b3])
+                .expect("all cleared")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn batch_seq_reservation_overflow_fails_closed_without_deleting_uuids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SentinelStateStore::open(dir.path().join("overflow.redb")).expect("open");
+        let chain_id = Chain::Base.chain_id().0;
+        let b1 = B256::repeat_byte(0x91);
+        let u1 = [0x99u8; 16];
+        store
+            .record_pending_replacement_uuid(chain_id, b1, u1)
+            .expect("record uuid");
+
+        // Seed INTENT_SEQ_TABLE to u64::MAX - 1 so reserving 2 overflows.
+        {
+            let wtxn = store.db.begin_write().expect("wtxn");
+            {
+                let mut tbl = wtxn.open_table(INTENT_SEQ_TABLE).expect("tbl");
+                let _ = tbl.insert(chain_id, u64::MAX - 1).expect("seed near max");
+            }
+            wtxn.commit().expect("commit seed");
+        }
+
+        assert!(
+            store.reserve_intent_seq_range(chain_id, 2).is_err(),
+            "range reservation overflowing u64::MAX must fail closed"
+        );
+        assert!(
+            store
+                .reserve_seq_and_ack_pending_uuids_atomic(chain_id, 2, &[(b1, &[u1])])
+                .is_err(),
+            "atomic seq+ack overflowing u64::MAX must fail closed"
+        );
+        assert_eq!(
+            store
+                .peek_pending_replacement_uuids(b1)
+                .expect("uuid intact"),
+            vec![u1],
+            "failed atomic overflow must roll back and leave pending UUID durable"
+        );
+        assert_eq!(
+            store.current_intent_seq(chain_id).expect("seq unchanged"),
+            u64::MAX - 1
+        );
     }
 }

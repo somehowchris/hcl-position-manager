@@ -8,22 +8,103 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use tokio::sync::Mutex as TokioMutex;
+
 use tract_onnx::prelude::{
     Datum, Framework, InferenceFact, InferenceModelExt, IntoRunnable, RunnableModel, TVec, Tensor,
     TypedFact, TypedOp, tvec,
 };
+use tract_onnx::tract_core::plan::SimpleState;
 
 use crate::error::SidecarError;
 use crate::manifest::VerifiedManifestBundle;
 use crate::postprocess::{logits_to_bps_and_uncertainty, max_abs_bps_drift, top_4_frame_indices};
 use crate::wire::{
-    ArchivedTierAInferenceRequest, ArchivedTierBInferenceRequest, NUM_CLASSES, OnnxVerdict,
+    ArchivedTierABatchInferenceRequest, ArchivedTierAInferenceRequest,
+    ArchivedTierBInferenceRequest, MAX_TIER_A_BATCH_SIZE, NUM_CLASSES, OnnxVerdict,
     TIER_A_CALLDATA_LEN, TIER_A_CODE_LEN, TIER_A_META_LEN, TIER_B_FRAME_CALLDATA_LEN,
-    TIER_B_FRAME_META_LEN, TIER_B_MAX_FRAMES, TIER_B_STATE_DIFF_LEN, TierAInferenceRequest,
-    TierBInferenceRequest,
+    TIER_B_FRAME_META_LEN, TIER_B_MAX_FRAMES, TIER_B_STATE_DIFF_LEN, TierABatchInferenceRequest,
+    TierABatchVerdictResponse, TierAInferenceRequest, TierBInferenceRequest,
 };
 
 type TractRunnable = Arc<RunnableModel<TypedFact, Box<dyn TypedOp>>>;
+type TractSimpleState = SimpleState<TypedFact, Box<dyn TypedOp>>;
+
+/// Maximum pooled `tract` [`SimpleState`] instances retained per plan (matches default max
+/// concurrent UDS connections without ever holding states in TLS destructors).
+const MAX_POOLED_TRACT_STATES: usize = 64;
+
+/// Bounded spin attempts for non-blocking `try_lock` checkout/checkin on [`TractStatePool`].
+/// Critical section is a single `Vec::pop` / `Vec::push` (~10 ns), so bounded spinning avoids
+/// blocking Tokio workers if called synchronously while still achieving near-100% pool reuse.
+const TRACT_STATE_POOL_TRY_SPINS: usize = 64;
+
+/// Bounded LIFO pool of reusable `tract` [`SimpleState`] instances owned by [`TractEngine`].
+///
+/// Storing states on the engine rather than in `thread_local!` guarantees clean deterministic
+/// destruction when [`TractEngine`] drops (never racing with `tract`'s internal `KEPT_PACKS`
+/// TLS destructor on thread exit), while eliminating per-call `SimpleState::new` and global
+/// `LIVE_SESSIONS` mutex contention on every forward pass.
+struct TractStatePool {
+    plan: TractRunnable,
+    idle: TokioMutex<Vec<TractSimpleState>>,
+}
+
+impl TractStatePool {
+    fn new(plan: TractRunnable) -> Self {
+        Self {
+            plan,
+            idle: TokioMutex::new(Vec::with_capacity(8)),
+        }
+    }
+
+    fn try_pop(&self) -> Option<TractSimpleState> {
+        for _ in 0..TRACT_STATE_POOL_TRY_SPINS {
+            if let Ok(mut guard) = self.idle.try_lock() {
+                return guard.pop();
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    fn try_push(&self, state: TractSimpleState) {
+        let mut pending = Some(state);
+        for _ in 0..TRACT_STATE_POOL_TRY_SPINS {
+            if let Ok(mut guard) = self.idle.try_lock() {
+                if guard.len() < MAX_POOLED_TRACT_STATES
+                    && let Some(s) = pending.take()
+                {
+                    guard.push(s);
+                }
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        drop(pending);
+    }
+
+    fn run(
+        &self,
+        inputs: TVec<tract_onnx::prelude::TValue>,
+        label: &str,
+    ) -> Result<TVec<tract_onnx::prelude::TValue>, SidecarError> {
+        let mut active = match self.try_pop() {
+            Some(existing) => existing,
+            None => self
+                .plan
+                .spawn()
+                .map_err(|err| SidecarError::Engine(format!("{label} spawn failed: {err}")))?,
+        };
+        let res = active
+            .run(inputs)
+            .map_err(|err| SidecarError::Engine(format!("{label} run failed: {err}")));
+        if res.is_ok() {
+            self.try_push(active);
+        }
+        res
+    }
+}
 
 /// Active primary inference backend serving live UDS traffic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,10 +134,34 @@ pub struct StartupVerificationReport {
     pub tier_b_sha256: [u8; 32],
 }
 
-/// Pure-Rust `tract-onnx` session pair (always compiled & verified).
+/// Concrete static-shape Tier-A batch bucket sizes compiled into specialized `tract` plans
+/// so batched MatMul/Gather/Pool kernels get full static-shape fusion instead of symbolic-dim
+/// fallbacks (`1` handled by `pre_exec`, `2..=32` padded to the smallest bucket >= `batch_len`).
+const TIER_A_BATCH_BUCKETS: [usize; 4] = [4, 8, 16, 32];
+
+/// Selects the smallest static batch bucket `>= batch_len` (`2..=32`).
+const fn tier_a_batch_bucket_index(batch_len: usize) -> usize {
+    if batch_len <= 4 {
+        0
+    } else if batch_len <= 8 {
+        1
+    } else if batch_len <= 16 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Pure-Rust `tract-onnx` session bundle (always compiled & verified).
+///
+/// Uses engine-owned bounded LIFO [`TractStatePool`] instances with static-shape specialized
+/// batch buckets (`1, 4, 8, 16, 32`) to eliminate per-request `SimpleState::new` allocations,
+/// global `LIVE_SESSIONS` mutex contention, and symbolic-dim kernel overhead while preserving
+/// bit-exact `f32` inference parity.
 struct TractEngine {
-    tier_a_plan: TractRunnable,
-    tier_b_plan: TractRunnable,
+    pre_exec: TractStatePool,
+    pre_exec_buckets: [TractStatePool; 4],
+    deep_trace: TractStatePool,
 }
 
 impl fmt::Debug for TractEngine {
@@ -66,30 +171,65 @@ impl fmt::Debug for TractEngine {
 }
 
 impl TractEngine {
-    fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
+    fn load_tier_a_static_plan(
+        pre_exec_bytes: &[u8],
+        batch_size: usize,
+    ) -> Result<TractRunnable, SidecarError> {
         let mut cursor_pre = Cursor::new(pre_exec_bytes);
-        let pre_exec_plan = tract_onnx::onnx()
+        tract_onnx::onnx()
             .model_for_read(&mut cursor_pre)
-            .map_err(|err| SidecarError::Engine(format!("tract load Tier A failed: {err}")))?
+            .map_err(|err| {
+                SidecarError::Engine(format!(
+                    "tract load Tier A (batch={batch_size}) failed: {err}"
+                ))
+            })?
             .with_input_fact(
                 0,
-                InferenceFact::dt_shape(u16::datum_type(), tvec!(1, TIER_A_CALLDATA_LEN)),
+                InferenceFact::dt_shape(u16::datum_type(), tvec!(batch_size, TIER_A_CALLDATA_LEN)),
             )
-            .map_err(|err| SidecarError::Engine(format!("tract Tier A input 0 fact: {err}")))?
+            .map_err(|err| {
+                SidecarError::Engine(format!(
+                    "tract Tier A (batch={batch_size}) input 0 fact: {err}"
+                ))
+            })?
             .with_input_fact(
                 1,
-                InferenceFact::dt_shape(u16::datum_type(), tvec!(1, TIER_A_CODE_LEN)),
+                InferenceFact::dt_shape(u16::datum_type(), tvec!(batch_size, TIER_A_CODE_LEN)),
             )
-            .map_err(|err| SidecarError::Engine(format!("tract Tier A input 1 fact: {err}")))?
+            .map_err(|err| {
+                SidecarError::Engine(format!(
+                    "tract Tier A (batch={batch_size}) input 1 fact: {err}"
+                ))
+            })?
             .with_input_fact(
                 2,
-                InferenceFact::dt_shape(i32::datum_type(), tvec!(1, TIER_A_META_LEN)),
+                InferenceFact::dt_shape(i32::datum_type(), tvec!(batch_size, TIER_A_META_LEN)),
             )
-            .map_err(|err| SidecarError::Engine(format!("tract Tier A input 2 fact: {err}")))?
+            .map_err(|err| {
+                SidecarError::Engine(format!(
+                    "tract Tier A (batch={batch_size}) input 2 fact: {err}"
+                ))
+            })?
             .into_optimized()
-            .map_err(|err| SidecarError::Engine(format!("tract optimize Tier A failed: {err}")))?
+            .map_err(|err| {
+                SidecarError::Engine(format!(
+                    "tract optimize Tier A (batch={batch_size}) failed: {err}"
+                ))
+            })?
             .into_runnable()
-            .map_err(|err| SidecarError::Engine(format!("tract runnable Tier A failed: {err}")))?;
+            .map_err(|err| {
+                SidecarError::Engine(format!(
+                    "tract runnable Tier A (batch={batch_size}) failed: {err}"
+                ))
+            })
+    }
+
+    fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
+        let pre_exec_plan = Self::load_tier_a_static_plan(pre_exec_bytes, 1)?;
+        let pre_exec_b4 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[0])?;
+        let pre_exec_b8 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[1])?;
+        let pre_exec_b16 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[2])?;
+        let pre_exec_b32 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[3])?;
 
         let mut cursor_deep = Cursor::new(deep_trace_bytes);
         let deep_trace_plan = tract_onnx::onnx()
@@ -122,9 +262,38 @@ impl TractEngine {
             .map_err(|err| SidecarError::Engine(format!("tract runnable Tier B failed: {err}")))?;
 
         Ok(Self {
-            tier_a_plan: pre_exec_plan,
-            tier_b_plan: deep_trace_plan,
+            pre_exec: TractStatePool::new(pre_exec_plan),
+            pre_exec_buckets: [
+                TractStatePool::new(pre_exec_b4),
+                TractStatePool::new(pre_exec_b8),
+                TractStatePool::new(pre_exec_b16),
+                TractStatePool::new(pre_exec_b32),
+            ],
+            deep_trace: TractStatePool::new(deep_trace_plan),
         })
+    }
+
+    fn run_tier_a_tensors(
+        &self,
+        t_cd: Tensor,
+        t_tc: Tensor,
+        t_meta: Tensor,
+    ) -> Result<[f32; NUM_CLASSES], SidecarError> {
+        let outputs = self.pre_exec.run(
+            tvec!(t_cd.into(), t_tc.into(), t_meta.into()),
+            "tract Tier A",
+        )?;
+
+        let out_tensor = outputs.first().ok_or_else(|| {
+            SidecarError::InvalidVerdict("tract Tier A produced zero outputs".to_owned())
+        })?;
+        let out_plain = out_tensor.try_as_plain_ram().map_err(|err| {
+            SidecarError::InvalidVerdict(format!("tract Tier A output plain view error: {err}"))
+        })?;
+        let slice = out_plain.as_slice::<f32>().map_err(|err| {
+            SidecarError::InvalidVerdict(format!("tract Tier A output dtype error: {err}"))
+        })?;
+        extract_logits(slice, "tract Tier A")
     }
 
     fn run_tier_a_slices(
@@ -139,47 +308,50 @@ impl TractEngine {
             .map_err(|err| SidecarError::Engine(format!("tract Tier A code tensor: {err}")))?;
         let t_meta = Tensor::from_shape(&[1, TIER_A_META_LEN], meta)
             .map_err(|err| SidecarError::Engine(format!("tract Tier A meta tensor: {err}")))?;
-
-        let outputs: TVec<_> = self
-            .tier_a_plan
-            .run(tvec!(t_cd.into(), t_tc.into(), t_meta.into()))
-            .map_err(|err| SidecarError::Engine(format!("tract Tier A run failed: {err}")))?;
-
-        let out_tensor = outputs.first().ok_or_else(|| {
-            SidecarError::InvalidVerdict("tract Tier A produced zero outputs".to_owned())
-        })?;
-        let out_plain = out_tensor.try_as_plain_ram().map_err(|err| {
-            SidecarError::InvalidVerdict(format!("tract Tier A output plain view error: {err}"))
-        })?;
-        let slice = out_plain.as_slice::<f32>().map_err(|err| {
-            SidecarError::InvalidVerdict(format!("tract Tier A output dtype error: {err}"))
-        })?;
-        extract_logits(slice, "tract Tier A")
+        self.run_tier_a_tensors(t_cd, t_tc, t_meta)
     }
 
-    fn run_tier_b_slices(
+    fn run_tier_a_batch_tensors(
         &self,
-        frame_calldata: &[u16],
-        frame_meta: &[i32],
-        state_diff: &[i32; TIER_B_STATE_DIFF_LEN],
-    ) -> Result<([f32; NUM_CLASSES], [f32; TIER_B_MAX_FRAMES]), SidecarError> {
-        let t_fcd = Tensor::from_shape(
-            &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
-            frame_calldata,
-        )
-        .map_err(|err| SidecarError::Engine(format!("tract Tier B calldata tensor: {err}")))?;
-        let t_fm = Tensor::from_shape(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN], frame_meta)
-            .map_err(|err| {
-            SidecarError::Engine(format!("tract Tier B frame_meta tensor: {err}"))
+        bucket_idx: usize,
+        bucket_size: usize,
+        batch_len: usize,
+        t_cd: Tensor,
+        t_tc: Tensor,
+        t_meta: Tensor,
+    ) -> Result<Vec<[f32; NUM_CLASSES]>, SidecarError> {
+        let pool = self.pre_exec_buckets.get(bucket_idx).ok_or_else(|| {
+            SidecarError::Engine(format!("invalid Tier A batch bucket index {bucket_idx}"))
         })?;
-        let t_sd = Tensor::from_shape(&[1, TIER_B_STATE_DIFF_LEN], state_diff).map_err(|err| {
-            SidecarError::Engine(format!("tract Tier B state_diff tensor: {err}"))
-        })?;
+        let outputs = pool.run(
+            tvec!(t_cd.into(), t_tc.into(), t_meta.into()),
+            "tract Tier A batch",
+        )?;
 
-        let outputs: TVec<_> = self
-            .tier_b_plan
-            .run(tvec!(t_fcd.into(), t_fm.into(), t_sd.into()))
-            .map_err(|err| SidecarError::Engine(format!("tract Tier B run failed: {err}")))?;
+        let out_tensor = outputs.first().ok_or_else(|| {
+            SidecarError::InvalidVerdict("tract Tier A batch produced zero outputs".to_owned())
+        })?;
+        let out_plain = out_tensor.try_as_plain_ram().map_err(|err| {
+            SidecarError::InvalidVerdict(format!(
+                "tract Tier A batch output plain view error: {err}"
+            ))
+        })?;
+        let slice = out_plain.as_slice::<f32>().map_err(|err| {
+            SidecarError::InvalidVerdict(format!("tract Tier A batch output dtype error: {err}"))
+        })?;
+        extract_batch_logits(slice, bucket_size, batch_len, "tract Tier A batch")
+    }
+
+    fn run_tier_b_tensors(
+        &self,
+        t_fcd: Tensor,
+        t_fm: Tensor,
+        t_sd: Tensor,
+    ) -> Result<([f32; NUM_CLASSES], [f32; TIER_B_MAX_FRAMES]), SidecarError> {
+        let outputs = self.deep_trace.run(
+            tvec!(t_fcd.into(), t_fm.into(), t_sd.into()),
+            "tract Tier B",
+        )?;
 
         let logits_tensor = outputs.first().ok_or_else(|| {
             SidecarError::InvalidVerdict("tract Tier B missing class_logits output".to_owned())
@@ -207,6 +379,27 @@ impl TractEngine {
             extract_logits(logits_slice, "tract Tier B")?,
             extract_frame_scores(scores_slice, "tract Tier B")?,
         ))
+    }
+
+    fn run_tier_b_slices(
+        &self,
+        frame_calldata: &[u16],
+        frame_meta: &[i32],
+        state_diff: &[i32; TIER_B_STATE_DIFF_LEN],
+    ) -> Result<([f32; NUM_CLASSES], [f32; TIER_B_MAX_FRAMES]), SidecarError> {
+        let t_fcd = Tensor::from_shape(
+            &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
+            frame_calldata,
+        )
+        .map_err(|err| SidecarError::Engine(format!("tract Tier B calldata tensor: {err}")))?;
+        let t_fm = Tensor::from_shape(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN], frame_meta)
+            .map_err(|err| {
+            SidecarError::Engine(format!("tract Tier B frame_meta tensor: {err}"))
+        })?;
+        let t_sd = Tensor::from_shape(&[1, TIER_B_STATE_DIFF_LEN], state_diff).map_err(|err| {
+            SidecarError::Engine(format!("tract Tier B state_diff tensor: {err}"))
+        })?;
+        self.run_tier_b_tensors(t_fcd, t_fm, t_sd)
     }
 }
 
@@ -413,6 +606,27 @@ fn extract_logits(slice: &[f32], label: &str) -> Result<[f32; NUM_CLASSES], Side
     Ok(out)
 }
 
+fn extract_batch_logits(
+    slice: &[f32],
+    bucket_size: usize,
+    batch_len: usize,
+    label: &str,
+) -> Result<Vec<[f32; NUM_CLASSES]>, SidecarError> {
+    let expected = bucket_size.saturating_mul(NUM_CLASSES);
+    if slice.len() != expected {
+        return Err(SidecarError::InvalidVerdict(format!(
+            "{label}: expected {expected} logits for bucket={bucket_size}, got {}",
+            slice.len()
+        )));
+    }
+    let (chunks, _rem) = slice.as_chunks::<NUM_CLASSES>();
+    let mut out = Vec::with_capacity(batch_len);
+    for &row in chunks.iter().take(batch_len) {
+        out.push(row);
+    }
+    Ok(out)
+}
+
 fn extract_frame_scores(
     slice: &[f32],
     label: &str,
@@ -584,19 +798,361 @@ impl InferenceRuntime {
         &self,
         req: &ArchivedTierAInferenceRequest,
     ) -> Result<OnnxVerdict, SidecarError> {
-        let mut calldata = [0u16; TIER_A_CALLDATA_LEN];
-        for (dst, src) in calldata.iter_mut().zip(req.calldata_tokens.iter()) {
-            *dst = src.to_native();
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        {
+            let mut calldata = [0u16; TIER_A_CALLDATA_LEN];
+            for (dst, src) in calldata.iter_mut().zip(req.calldata_tokens.iter()) {
+                *dst = src.to_native();
+            }
+            let mut target_code = [0u16; TIER_A_CODE_LEN];
+            for (dst, src) in target_code.iter_mut().zip(req.target_code_tokens.iter()) {
+                *dst = src.to_native();
+            }
+            let mut meta = [0i32; TIER_A_META_LEN];
+            for (dst, src) in meta.iter_mut().zip(req.tier_a_meta.iter()) {
+                *dst = src.to_native();
+            }
+            self.infer_tier_a_native(&calldata, &target_code, &meta)
         }
-        let mut target_code = [0u16; TIER_A_CODE_LEN];
-        for (dst, src) in target_code.iter_mut().zip(req.target_code_tokens.iter()) {
-            *dst = src.to_native();
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        {
+            let t0 = Instant::now();
+            let mut t_cd = Tensor::zero::<u16>(&[1, TIER_A_CALLDATA_LEN]).map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A calldata tensor: {err}"))
+            })?;
+            {
+                let mut plain = t_cd.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A calldata view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A calldata slice: {err}"))
+                })?;
+                for (out, src) in dst.iter_mut().zip(req.calldata_tokens.iter()) {
+                    *out = src.to_native();
+                }
+            }
+            let mut t_tc = Tensor::zero::<u16>(&[1, TIER_A_CODE_LEN])
+                .map_err(|err| SidecarError::Engine(format!("tract Tier A code tensor: {err}")))?;
+            {
+                let mut plain = t_tc.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A code view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A code slice: {err}"))
+                })?;
+                for (out, src) in dst.iter_mut().zip(req.target_code_tokens.iter()) {
+                    *out = src.to_native();
+                }
+            }
+            let mut t_meta = Tensor::zero::<i32>(&[1, TIER_A_META_LEN])
+                .map_err(|err| SidecarError::Engine(format!("tract Tier A meta tensor: {err}")))?;
+            {
+                let mut plain = t_meta.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A meta view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A meta slice: {err}"))
+                })?;
+                for (out, src) in dst.iter_mut().zip(req.tier_a_meta.iter()) {
+                    *out = src.to_native();
+                }
+            }
+            let logits = self.tract.run_tier_a_tensors(t_cd, t_tc, t_meta)?;
+            self.finalize_tier_a_verdict(&logits, t0)
         }
-        let mut meta = [0i32; TIER_A_META_LEN];
-        for (dst, src) in meta.iter_mut().zip(req.tier_a_meta.iter()) {
-            *dst = src.to_native();
+    }
+
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    fn pack_tier_a_batch_archived_tensors(
+        req: &ArchivedTierABatchInferenceRequest,
+        bucket_size: usize,
+    ) -> Result<(Tensor, Tensor, Tensor), SidecarError> {
+        let mut t_cd = Tensor::zero::<u16>(&[bucket_size, TIER_A_CALLDATA_LEN]).map_err(|err| {
+            SidecarError::Engine(format!("tract Tier A batch calldata tensor: {err}"))
+        })?;
+        {
+            let mut plain = t_cd.try_as_plain_ram_mut().map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch calldata view: {err}"))
+            })?;
+            let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch calldata slice: {err}"))
+            })?;
+            for (row, item) in dst
+                .as_chunks_mut::<TIER_A_CALLDATA_LEN>()
+                .0
+                .iter_mut()
+                .zip(req.requests.iter())
+            {
+                for (out, src) in row.iter_mut().zip(item.calldata_tokens.iter()) {
+                    *out = src.to_native();
+                }
+            }
         }
-        self.infer_tier_a_native(&calldata, &target_code, &meta)
+
+        let mut t_tc = Tensor::zero::<u16>(&[bucket_size, TIER_A_CODE_LEN]).map_err(|err| {
+            SidecarError::Engine(format!("tract Tier A batch code tensor: {err}"))
+        })?;
+        {
+            let mut plain = t_tc.try_as_plain_ram_mut().map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch code view: {err}"))
+            })?;
+            let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch code slice: {err}"))
+            })?;
+            for (row, item) in dst
+                .as_chunks_mut::<TIER_A_CODE_LEN>()
+                .0
+                .iter_mut()
+                .zip(req.requests.iter())
+            {
+                for (out, src) in row.iter_mut().zip(item.target_code_tokens.iter()) {
+                    *out = src.to_native();
+                }
+            }
+        }
+
+        let mut t_meta = Tensor::zero::<i32>(&[bucket_size, TIER_A_META_LEN]).map_err(|err| {
+            SidecarError::Engine(format!("tract Tier A batch meta tensor: {err}"))
+        })?;
+        {
+            let mut plain = t_meta.try_as_plain_ram_mut().map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch meta view: {err}"))
+            })?;
+            let dst = plain.as_slice_mut::<i32>().map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch meta slice: {err}"))
+            })?;
+            for (row, item) in dst
+                .as_chunks_mut::<TIER_A_META_LEN>()
+                .0
+                .iter_mut()
+                .zip(req.requests.iter())
+            {
+                for (out, src) in row.iter_mut().zip(item.tier_a_meta.iter()) {
+                    *out = src.to_native();
+                }
+            }
+        }
+
+        Ok((t_cd, t_tc, t_meta))
+    }
+
+    /// Runs batched Tier A inference (`1..=32` requests in one ONNX forward pass) directly from a
+    /// zero-copy `rkyv`-archived [`TierABatchInferenceRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Protocol`] (`E9120`), [`SidecarError::Engine`], or
+    /// [`SidecarError::InvalidVerdict`] (`E9122`).
+    pub fn infer_tier_a_batch_archived(
+        &self,
+        req: &ArchivedTierABatchInferenceRequest,
+    ) -> Result<TierABatchVerdictResponse, SidecarError> {
+        let batch_len = req.requests.len();
+        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+            return Err(SidecarError::Protocol(format!(
+                "TierA batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+            )));
+        }
+        if batch_len == 1 {
+            let Some(single) = req.requests.first() else {
+                return Err(SidecarError::Protocol("empty TierA batch".to_owned()));
+            };
+            let verdict = self.infer_tier_a_archived(single)?;
+            return Ok(TierABatchVerdictResponse {
+                verdicts: vec![verdict],
+            });
+        }
+
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        {
+            let mut verdicts = Vec::with_capacity(batch_len);
+            for item in req.requests.iter() {
+                verdicts.push(self.infer_tier_a_archived(item)?);
+            }
+            Ok(TierABatchVerdictResponse { verdicts })
+        }
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        {
+            let t0 = Instant::now();
+            let bucket_idx = tier_a_batch_bucket_index(batch_len);
+            let bucket_size = TIER_A_BATCH_BUCKETS
+                .get(bucket_idx)
+                .copied()
+                .unwrap_or(MAX_TIER_A_BATCH_SIZE);
+            let (t_cd, t_tc, t_meta) = Self::pack_tier_a_batch_archived_tensors(req, bucket_size)?;
+            let batch_logits = self.tract.run_tier_a_batch_tensors(
+                bucket_idx,
+                bucket_size,
+                batch_len,
+                t_cd,
+                t_tc,
+                t_meta,
+            )?;
+            self.finalize_tier_a_batch_verdicts(&batch_logits, t0)
+        }
+    }
+
+    /// Runs batched Tier A inference from an owned [`TierABatchInferenceRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Protocol`] (`E9120`), [`SidecarError::Engine`], or
+    /// [`SidecarError::InvalidVerdict`] (`E9122`).
+    pub fn infer_tier_a_batch(
+        &self,
+        req: &TierABatchInferenceRequest,
+    ) -> Result<TierABatchVerdictResponse, SidecarError> {
+        let batch_len = req.requests.len();
+        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+            return Err(SidecarError::Protocol(format!(
+                "TierA batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+            )));
+        }
+        if batch_len == 1 {
+            let Some(single) = req.requests.first() else {
+                return Err(SidecarError::Protocol("empty TierA batch".to_owned()));
+            };
+            let verdict = self.infer_tier_a(single)?;
+            return Ok(TierABatchVerdictResponse {
+                verdicts: vec![verdict],
+            });
+        }
+
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        {
+            let mut verdicts = Vec::with_capacity(batch_len);
+            for item in &req.requests {
+                verdicts.push(self.infer_tier_a(item)?);
+            }
+            Ok(TierABatchVerdictResponse { verdicts })
+        }
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        {
+            let t0 = Instant::now();
+            let bucket_idx = tier_a_batch_bucket_index(batch_len);
+            let bucket_size = TIER_A_BATCH_BUCKETS
+                .get(bucket_idx)
+                .copied()
+                .unwrap_or(MAX_TIER_A_BATCH_SIZE);
+            let mut t_cd =
+                Tensor::zero::<u16>(&[bucket_size, TIER_A_CALLDATA_LEN]).map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch calldata tensor: {err}"))
+                })?;
+            {
+                let mut plain = t_cd.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch calldata view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch calldata slice: {err}"))
+                })?;
+                for (row, item) in dst
+                    .as_chunks_mut::<TIER_A_CALLDATA_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.requests.iter())
+                {
+                    row.copy_from_slice(&item.calldata_tokens);
+                }
+            }
+
+            let mut t_tc = Tensor::zero::<u16>(&[bucket_size, TIER_A_CODE_LEN]).map_err(|err| {
+                SidecarError::Engine(format!("tract Tier A batch code tensor: {err}"))
+            })?;
+            {
+                let mut plain = t_tc.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch code view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch code slice: {err}"))
+                })?;
+                for (row, item) in dst
+                    .as_chunks_mut::<TIER_A_CODE_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.requests.iter())
+                {
+                    row.copy_from_slice(&item.target_code_tokens);
+                }
+            }
+
+            let mut t_meta =
+                Tensor::zero::<i32>(&[bucket_size, TIER_A_META_LEN]).map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch meta tensor: {err}"))
+                })?;
+            {
+                let mut plain = t_meta.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch meta view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier A batch meta slice: {err}"))
+                })?;
+                for (row, item) in dst
+                    .as_chunks_mut::<TIER_A_META_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.requests.iter())
+                {
+                    row.copy_from_slice(&item.tier_a_meta);
+                }
+            }
+
+            let batch_logits = self.tract.run_tier_a_batch_tensors(
+                bucket_idx,
+                bucket_size,
+                batch_len,
+                t_cd,
+                t_tc,
+                t_meta,
+            )?;
+            self.finalize_tier_a_batch_verdicts(&batch_logits, t0)
+        }
+    }
+
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    fn finalize_tier_a_verdict(
+        &self,
+        logits: &[f32; NUM_CLASSES],
+        t0: Instant,
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let (class_probs_bps, uncertainty_bps) =
+            logits_to_bps_and_uncertainty(logits, self.tier_a_temperature_q16)?;
+        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let verdict = OnnxVerdict {
+            class_probs_bps,
+            uncertainty_bps,
+            top_frame_indices: [0, 0, 0, 0],
+            model_sha256: self.tier_a_sha256,
+            inference_us,
+        };
+        verdict.validate()?;
+        self.tier_a_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(verdict)
+    }
+
+    #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+    fn finalize_tier_a_batch_verdicts(
+        &self,
+        batch_logits: &[[f32; NUM_CLASSES]],
+        t0: Instant,
+    ) -> Result<TierABatchVerdictResponse, SidecarError> {
+        let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let mut verdicts = Vec::with_capacity(batch_logits.len());
+        for logits in batch_logits {
+            let (class_probs_bps, uncertainty_bps) =
+                logits_to_bps_and_uncertainty(logits, self.tier_a_temperature_q16)?;
+            let verdict = OnnxVerdict {
+                class_probs_bps,
+                uncertainty_bps,
+                top_frame_indices: [0, 0, 0, 0],
+                model_sha256: self.tier_a_sha256,
+                inference_us,
+            };
+            verdict.validate()?;
+            verdicts.push(verdict);
+        }
+        let served = u64::try_from(verdicts.len()).unwrap_or(0);
+        self.tier_a_requests.fetch_add(served, Ordering::Relaxed);
+        Ok(TierABatchVerdictResponse { verdicts })
     }
 
     /// Runs Tier A inference explicitly on the pure-Rust `tract-onnx` verifier backend.
@@ -708,23 +1264,107 @@ impl InferenceRuntime {
         &self,
         req: &ArchivedTierBInferenceRequest,
     ) -> Result<OnnxVerdict, SidecarError> {
-        let mut fcd_flat = Vec::with_capacity(TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA_LEN);
-        for frame in &req.frame_calldata_tokens {
-            for tok in frame {
-                fcd_flat.push(tok.to_native());
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        {
+            let mut fcd_flat = Vec::with_capacity(TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA_LEN);
+            for frame in &req.frame_calldata_tokens {
+                for tok in frame {
+                    fcd_flat.push(tok.to_native());
+                }
             }
-        }
-        let mut fm_flat = Vec::with_capacity(TIER_B_MAX_FRAMES * TIER_B_FRAME_META_LEN);
-        for frame in &req.frame_meta {
-            for feat in frame {
-                fm_flat.push(feat.to_native());
+            let mut fm_flat = Vec::with_capacity(TIER_B_MAX_FRAMES * TIER_B_FRAME_META_LEN);
+            for frame in &req.frame_meta {
+                for feat in frame {
+                    fm_flat.push(feat.to_native());
+                }
             }
+            let mut state_diff = [0i32; TIER_B_STATE_DIFF_LEN];
+            for (dst, src) in state_diff.iter_mut().zip(req.state_diff_features.iter()) {
+                *dst = src.to_native();
+            }
+            self.infer_tier_b_native(&fcd_flat, &fm_flat, &state_diff)
         }
-        let mut state_diff = [0i32; TIER_B_STATE_DIFF_LEN];
-        for (dst, src) in state_diff.iter_mut().zip(req.state_diff_features.iter()) {
-            *dst = src.to_native();
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        {
+            let t0 = Instant::now();
+            let mut t_fcd = Tensor::zero::<u16>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN])
+                .map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B calldata tensor: {err}"))
+                })?;
+            {
+                let mut plain = t_fcd.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B calldata view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B calldata slice: {err}"))
+                })?;
+                for (frame_dst, frame_src) in dst
+                    .as_chunks_mut::<TIER_B_FRAME_CALLDATA_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.frame_calldata_tokens.iter())
+                {
+                    for (out, tok) in frame_dst.iter_mut().zip(frame_src.iter()) {
+                        *out = tok.to_native();
+                    }
+                }
+            }
+
+            let mut t_fm = Tensor::zero::<i32>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN])
+                .map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B frame_meta tensor: {err}"))
+                })?;
+            {
+                let mut plain = t_fm.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B frame_meta view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B frame_meta slice: {err}"))
+                })?;
+                for (frame_dst, frame_src) in dst
+                    .as_chunks_mut::<TIER_B_FRAME_META_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.frame_meta.iter())
+                {
+                    for (out, feat) in frame_dst.iter_mut().zip(frame_src.iter()) {
+                        *out = feat.to_native();
+                    }
+                }
+            }
+
+            let mut t_sd = Tensor::zero::<i32>(&[1, TIER_B_STATE_DIFF_LEN]).map_err(|err| {
+                SidecarError::Engine(format!("tract Tier B state_diff tensor: {err}"))
+            })?;
+            {
+                let mut plain = t_sd.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B state_diff view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B state_diff slice: {err}"))
+                })?;
+                for (out, src) in dst.iter_mut().zip(req.state_diff_features.iter()) {
+                    *out = src.to_native();
+                }
+            }
+
+            let (logits, frame_scores) = self.tract.run_tier_b_tensors(t_fcd, t_fm, t_sd)?;
+            let (class_probs_bps, uncertainty_bps) =
+                logits_to_bps_and_uncertainty(&logits, self.tier_b_temperature_q16)?;
+            let top_frame_indices = top_4_frame_indices(&frame_scores)?;
+            let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+
+            let verdict = OnnxVerdict {
+                class_probs_bps,
+                uncertainty_bps,
+                top_frame_indices,
+                model_sha256: self.tier_b_sha256,
+                inference_us,
+            };
+            verdict.validate()?;
+            self.tier_b_requests.fetch_add(1, Ordering::Relaxed);
+            Ok(verdict)
         }
-        self.infer_tier_b_native(&fcd_flat, &fm_flat, &state_diff)
     }
 
     /// Runs Tier B inference from an owned [`TierBInferenceRequest`].
@@ -733,10 +1373,81 @@ impl InferenceRuntime {
     ///
     /// Returns [`SidecarError::Engine`] or [`SidecarError::InvalidVerdict`] (`E9122`).
     pub fn infer_tier_b(&self, req: &TierBInferenceRequest) -> Result<OnnxVerdict, SidecarError> {
-        let (fcd_flat, fm_flat) = flatten_tier_b_request(req);
-        self.infer_tier_b_native(&fcd_flat, &fm_flat, &req.state_diff_features)
+        #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
+        {
+            let (fcd_flat, fm_flat) = flatten_tier_b_request(req);
+            self.infer_tier_b_native(&fcd_flat, &fm_flat, &req.state_diff_features)
+        }
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        {
+            let t0 = Instant::now();
+            let mut t_fcd = Tensor::zero::<u16>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN])
+                .map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B calldata tensor: {err}"))
+                })?;
+            {
+                let mut plain = t_fcd.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B calldata view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<u16>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B calldata slice: {err}"))
+                })?;
+                for (frame_dst, frame_src) in dst
+                    .as_chunks_mut::<TIER_B_FRAME_CALLDATA_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.frame_calldata_tokens.iter())
+                {
+                    frame_dst.copy_from_slice(frame_src);
+                }
+            }
+
+            let mut t_fm = Tensor::zero::<i32>(&[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN])
+                .map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B frame_meta tensor: {err}"))
+                })?;
+            {
+                let mut plain = t_fm.try_as_plain_ram_mut().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B frame_meta view: {err}"))
+                })?;
+                let dst = plain.as_slice_mut::<i32>().map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B frame_meta slice: {err}"))
+                })?;
+                for (frame_dst, frame_src) in dst
+                    .as_chunks_mut::<TIER_B_FRAME_META_LEN>()
+                    .0
+                    .iter_mut()
+                    .zip(req.frame_meta.iter())
+                {
+                    frame_dst.copy_from_slice(frame_src);
+                }
+            }
+
+            let t_sd = Tensor::from_shape(&[1, TIER_B_STATE_DIFF_LEN], &req.state_diff_features)
+                .map_err(|err| {
+                    SidecarError::Engine(format!("tract Tier B state_diff tensor: {err}"))
+                })?;
+
+            let (logits, frame_scores) = self.tract.run_tier_b_tensors(t_fcd, t_fm, t_sd)?;
+            let (class_probs_bps, uncertainty_bps) =
+                logits_to_bps_and_uncertainty(&logits, self.tier_b_temperature_q16)?;
+            let top_frame_indices = top_4_frame_indices(&frame_scores)?;
+            let inference_us = u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+
+            let verdict = OnnxVerdict {
+                class_probs_bps,
+                uncertainty_bps,
+                top_frame_indices,
+                model_sha256: self.tier_b_sha256,
+                inference_us,
+            };
+            verdict.validate()?;
+            self.tier_b_requests.fetch_add(1, Ordering::Relaxed);
+            Ok(verdict)
+        }
     }
 
+    #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
     fn infer_tier_b_native(
         &self,
         fcd_flat: &[u16],

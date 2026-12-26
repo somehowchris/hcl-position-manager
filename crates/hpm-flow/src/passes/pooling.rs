@@ -184,19 +184,14 @@ pub(crate) fn run_pass1_pooling_tracked(
     acc: &mut OptimizationAccumulator,
 ) -> Result<TopologyChange, FlowGraphError> {
     let mut state = ContractionState::from_arena(arena);
-    let r1 = pool_offchain_reads(arena, &mut state, acc);
-    let r2 = coalesce_erc20_approvals(arena, config, &mut state, acc)?;
-    let r3 = pool_gauge_claims(arena, &mut state, acc);
-    if matches!(
-        (r1, r2, r3),
-        (
-            TopologyChange::Unchanged,
-            TopologyChange::Unchanged,
-            TopologyChange::Unchanged
-        )
-    ) {
+    let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
+    pool_offchain_reads(arena, &mut state, &mut replacements, acc);
+    coalesce_erc20_approvals(arena, config, &mut state, &mut replacements, acc)?;
+    pool_gauge_claims(arena, &mut state, &mut replacements, acc);
+    if replacements.is_empty() {
         Ok(TopologyChange::Unchanged)
     } else {
+        arena.redirect_edges_batch(&replacements);
         Ok(TopologyChange::Mutated)
     }
 }
@@ -206,8 +201,9 @@ pub(crate) fn run_pass1_pooling_tracked(
 fn pool_offchain_reads(
     arena: &mut FlowDagArena,
     state: &mut ContractionState,
+    replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
     acc: &mut OptimizationAccumulator,
-) -> TopologyChange {
+) {
     let grouped: Vec<Vec<GraphIdx>> = {
         type ReadKey<'a> = (Chain, B256, Address, [u8; 4], &'a [u8]);
         let mut groups: BTreeMap<ReadKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
@@ -238,8 +234,6 @@ fn pool_offchain_reads(
         groups.into_values().filter(|v| v.len() >= 2).collect()
     };
 
-    let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
-
     for mut indices in grouped {
         indices.sort_unstable();
         let mut kept: Vec<GraphIdx> = Vec::with_capacity(indices.len());
@@ -262,12 +256,6 @@ fn pool_offchain_reads(
                 kept.push(cand);
             }
         }
-    }
-    if replacements.is_empty() {
-        TopologyChange::Unchanged
-    } else {
-        arena.redirect_edges_batch(&replacements);
-        TopologyChange::Mutated
     }
 }
 
@@ -314,11 +302,10 @@ fn coalesce_erc20_approvals(
     arena: &mut FlowDagArena,
     config: &FlowPlannerConfig,
     state: &mut ContractionState,
+    replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
     acc: &mut OptimizationAccumulator,
-) -> Result<TopologyChange, FlowGraphError> {
+) -> Result<(), FlowGraphError> {
     let grouped = collect_approval_groups(arena);
-
-    let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
 
     for ((chain, token, spender), mut indices) in grouped {
         indices.sort_unstable();
@@ -413,12 +400,7 @@ fn coalesce_erc20_approvals(
         }
     }
 
-    if replacements.is_empty() {
-        Ok(TopologyChange::Unchanged)
-    } else {
-        arena.redirect_edges_batch(&replacements);
-        Ok(TopologyChange::Mutated)
-    }
+    Ok(())
 }
 
 /// 1C. Pools identical shared gauge claim actions targeting the same
@@ -426,8 +408,9 @@ fn coalesce_erc20_approvals(
 fn pool_gauge_claims(
     arena: &mut FlowDagArena,
     state: &mut ContractionState,
+    replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
     acc: &mut OptimizationAccumulator,
-) -> TopologyChange {
+) {
     let grouped: Vec<Vec<GraphIdx>> = {
         type ClaimKey<'a> = (
             Chain,
@@ -458,8 +441,6 @@ fn pool_gauge_claims(
         groups.into_values().filter(|v| v.len() >= 2).collect()
     };
 
-    let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
-
     for mut indices in grouped {
         indices.sort_unstable();
         let Some(&rep) = indices.first() else {
@@ -479,11 +460,5 @@ fn pool_gauge_claims(
                 .estimated_gas_saved_units
                 .saturating_add(GAS_SAVED_PER_CLAIM);
         }
-    }
-    if replacements.is_empty() {
-        TopologyChange::Unchanged
-    } else {
-        arena.redirect_edges_batch(&replacements);
-        TopologyChange::Mutated
     }
 }

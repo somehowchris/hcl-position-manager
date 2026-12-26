@@ -13,6 +13,8 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { AlpineHorizonVignette } from "./AlpineHorizonVignette";
+export { AlpineHorizonVignette };
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { formatUtcTimeOnly } from "@/lib/format/amount";
@@ -64,94 +66,6 @@ export function AlpineBrandMark({
         strokeWidth="1.5"
         strokeLinecap="round"
       />
-    </svg>
-  );
-}
-
-export function AlpineHorizonVignette({
-  variant = "paper",
-  className = "",
-}: {
-  readonly variant?: "paper" | "on-glacier";
-  readonly className?: string;
-}) {
-  const isGlacier = variant === "on-glacier";
-  const ridgeFill = isGlacier ? "var(--on-glacier)" : "var(--glacier)";
-  const ridgeOpacity = isGlacier ? 0.14 : 0.12;
-  const lineStroke = isGlacier ? "var(--on-glacier)" : "var(--ink-2)";
-  const lineOpacity = isGlacier ? 0.35 : 0.25;
-  const dotFill = isGlacier ? "var(--on-glacier)" : "var(--glacier)";
-  const dotOpacity = isGlacier ? 0.42 : 0.32;
-
-  return (
-    <svg
-      viewBox="0 0 320 112"
-      fill="none"
-      aria-hidden="true"
-      className={`select-none pointer-events-none ${className}`.trim()}
-    >
-      <defs>
-        <pattern
-          id={`firn-horizon-dots-${variant}`}
-          width="8"
-          height="8"
-          patternUnits="userSpaceOnUse"
-        >
-          <circle cx="2" cy="2" r="1.05" fill={dotFill} fillOpacity={dotOpacity} />
-        </pattern>
-      </defs>
-
-      {/* Distant stippled firn snowfield ridge */}
-      <path
-        d="M16 92 L78 44 L126 68 L194 20 L256 64 L304 46 L304 92 Z"
-        fill={`url(#firn-horizon-dots-${variant})`}
-      />
-
-      {/* Foreground crystalline ice ridge */}
-      <path
-        d="M42 92 L112 52 L160 72 L226 32 L288 92 Z"
-        fill={ridgeFill}
-        fillOpacity={ridgeOpacity}
-      />
-
-      {/* Precision contour wireframes */}
-      <path
-        d="M16 92 L78 44 L126 68 L194 20 L256 64 L304 46"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity}
-        strokeWidth="1.25"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M42 92 L112 52 L160 72 L226 32 L288 92"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity * 1.2}
-        strokeWidth="1.25"
-        strokeLinejoin="round"
-      />
-
-      {/* Stratified glacier datum hairlines */}
-      <line
-        x1="12"
-        y1="92"
-        x2="308"
-        y2="92"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity}
-        strokeWidth="1"
-      />
-      <line
-        x1="56"
-        y1="100"
-        x2="264"
-        y2="100"
-        stroke={lineStroke}
-        strokeOpacity={lineOpacity * 0.65}
-        strokeWidth="1"
-        strokeDasharray="3 4"
-      />
-      <circle cx="194" cy="20" r="2.5" fill={dotFill} fillOpacity={dotOpacity * 1.5} />
-      <circle cx="226" cy="32" r="2" fill={dotFill} fillOpacity={dotOpacity * 1.2} />
     </svg>
   );
 }

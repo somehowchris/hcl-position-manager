@@ -2182,6 +2182,10 @@ fn batched_rpc_futures_are_send_for_axum_and_tokio_spawn_callers() {
     ) {
         assert_send(client.get_codes_pinned_batch(header, addrs, 8));
         assert_send(client.get_code_pinned_assumed_canonical(header, Address::ZERO));
+        assert_send(client.get_account_state_pinned(header, Address::ZERO));
+        assert_send(client.get_receipts_canonical_batch(Chain::Base, &[]));
+        assert_send(client.fetch_headers_by_number_batch(Chain::Base, &[]));
+        assert_send(client.get_transaction_counts_pinned_batch(header, addrs));
         assert_send(client.multicall3_pinned(header, calls));
         assert_send(client.multicall3_pinned_concurrent(header, calls, 4));
         assert_send(client.multicall3_pinned_checked_concurrent(header, calls, 4));
@@ -3050,4 +3054,633 @@ async fn op_stack_gas_quote_dispatches_multicall_and_priority_fee_concurrently()
         2,
         "OP Stack gas quote must dispatch multicall3_pinned and fetch_priority_fee concurrently"
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mock server verifying batched POST, automatic fallback, and cached non-batch path"
+)]
+async fn get_account_state_pinned_batches_into_one_http_post_and_falls_back_cleanly() {
+    let chain = Chain::Base;
+    let http_posts = Arc::new(AtomicUsize::new(0));
+    let batch_enabled = Arc::new(AtomicBool::new(true));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let posts_clone = Arc::clone(&http_posts);
+    let batch_clone = Arc::clone(&batch_enabled);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let posts = Arc::clone(&posts_clone);
+            let allow_batch = Arc::clone(&batch_clone);
+            tokio::spawn(async move {
+                let mut read = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let mut content_length = None;
+                while let Ok(size) = read.read_line(&mut line).await {
+                    if size == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse::<usize>().ok();
+                    }
+                    line.clear();
+                }
+                let Some(length) = content_length else {
+                    return;
+                };
+                let mut body = vec![0; length];
+                if read.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                    return;
+                };
+                posts.fetch_add(1, Ordering::SeqCst);
+
+                let reply_single = |item: &Value| {
+                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "eth_getBalance" => rpc_result(&id, json!("0x1234")),
+                        "eth_getCode" => rpc_result(&id, json!("0x60016000")),
+                        "eth_getTransactionCount" => rpc_result(&id, json!("0x7")),
+                        _ => rpc_error(&id, -32601, method),
+                    }
+                };
+
+                let response_json = req.as_array().map_or_else(
+                    || reply_single(&req),
+                    |arr| {
+                        if allow_batch.load(Ordering::SeqCst) {
+                            Value::Array(arr.iter().map(reply_single).collect())
+                        } else {
+                            rpc_error(&Value::Null, -32600, "batch requests are not supported")
+                        }
+                    },
+                );
+
+                let response = response_json.to_string();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                let _ = stream.write_all(http_response.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        chain.chain_id().0
+    ))
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+
+    // 1. Batch-capable server resolves balance + code + nonce in strictly 1 HTTP POST.
+    let (bal, code, nonce) = client
+        .get_account_state_pinned(&header, Address::repeat_byte(0x42))
+        .await
+        .unwrap();
+    assert_eq!(bal, U256::from(0x1234_u64));
+    assert_eq!(code, Bytes::from_static(&[0x60, 0x01, 0x60, 0x00]));
+    assert_eq!(nonce, 7);
+    assert_eq!(http_posts.load(Ordering::SeqCst), 1);
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    // 2. When server rejects batching, client falls back automatically and caches batch=false.
+    batch_enabled.store(false, Ordering::SeqCst);
+    http_posts.store(0, Ordering::SeqCst);
+    let (bal2, code2, nonce2) = client
+        .get_account_state_pinned(&header, Address::repeat_byte(0x43))
+        .await
+        .unwrap();
+    assert_eq!(bal2, U256::from(0x1234_u64));
+    assert_eq!(code2, Bytes::from_static(&[0x60, 0x01, 0x60, 0x00]));
+    assert_eq!(nonce2, 7);
+    assert!(!client.is_json_rpc_batch_supported(chain));
+    assert_eq!(
+        http_posts.load(Ordering::SeqCst),
+        4,
+        "1 rejected batch probe + 3 concurrent fallback reads"
+    );
+
+    // 3. Subsequent calls skip batching directly (strictly 3 HTTP POSTs).
+    http_posts.store(0, Ordering::SeqCst);
+    let _ = client
+        .get_account_state_pinned(&header, Address::repeat_byte(0x44))
+        .await
+        .unwrap();
+    assert_eq!(http_posts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn multicall3_concurrent_unordered_preserves_order_when_earlier_chunk_lags() {
+    let chain = Chain::Base;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        move |id, method, params| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            async move {
+                assert_eq!(method, "eth_call");
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                let data_hex = params
+                    .first()
+                    .and_then(|obj| obj.get("input").or_else(|| obj.get("data")))
+                    .and_then(Value::as_str)
+                    .unwrap();
+                let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap();
+                let decoded = aggregate3Call::abi_decode(&raw).unwrap();
+                let first_tag = decoded
+                    .calls
+                    .first()
+                    .and_then(|c| c.callData.first().copied())
+                    .unwrap_or(0);
+                // Delay chunk 0 so later chunks finish first, proving unordered completion reassembles in order.
+                if first_tag == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                let results: Vec<Result3> = decoded
+                    .calls
+                    .iter()
+                    .map(|c| Result3 {
+                        success: true,
+                        returnData: c.callData.clone(),
+                    })
+                    .collect();
+                rpc_result(
+                    &id,
+                    json!(format!(
+                        "0x{}",
+                        hex::encode(aggregate3Call::abi_encode_returns(&results))
+                    )),
+                )
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+    // 320 calls (> MAX_MULTICALL_CALLS = 100) splits into 4 chunks.
+    let calls: Vec<MulticallRequest> = (0_u16..320)
+        .map(|i| {
+            let hi = u8::try_from(i / 100).unwrap();
+            let lo = u8::try_from(i % 100).unwrap();
+            MulticallRequest {
+                target: Address::repeat_byte(0x11),
+                call_data: Bytes::from(vec![hi, lo, 0xaa, 0xbb]),
+                failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+            }
+        })
+        .collect();
+
+    let out = client
+        .multicall3_pinned_concurrent(&header, &calls, 4)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), calls.len());
+    for (idx, (call, res)) in calls.iter().zip(out.iter()).enumerate() {
+        assert!(res.succeeded, "call {idx} failed");
+        assert_eq!(res.return_data, call.call_data, "order mismatch at {idx}");
+    }
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 2,
+        "expected concurrent multicall chunks in flight"
+    );
+}
+
+#[tokio::test]
+async fn wide_range_adaptive_logs_fanned_out_concurrently_preserves_block_order() {
+    let chain = Chain::Base;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        move |id, method, params| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            async move {
+                assert_eq!(method, "eth_getLogs");
+                let filter = params.first().unwrap();
+                let from = parse_hex_u64(filter.get("fromBlock").and_then(Value::as_str).unwrap())
+                    .unwrap();
+                let to =
+                    parse_hex_u64(filter.get("toBlock").and_then(Value::as_str).unwrap()).unwrap();
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                // Invert latency on early post-probe windows so out-of-order completion is exercised.
+                let delay_ms = if from == 1005 { 40 } else { 8 };
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let entries: Vec<Value> = (from..=to)
+                    .map(|blk| {
+                        json!({
+                            "address": Address::repeat_byte(0xaa),
+                            "topics": [B256::repeat_byte(0x01)],
+                            "data": "0x",
+                            "blockHash": hash_for_block(blk),
+                            "blockNumber": format!("0x{blk:x}"),
+                            "transactionHash": B256::repeat_byte(0x02),
+                            "transactionIndex": "0x0",
+                            "blockTimestamp": "0x67000000",
+                            "logIndex": "0x0",
+                            "removed": false
+                        })
+                    })
+                    .collect();
+                rpc_result(&id, Value::Array(entries))
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let mut req = LogScanRequest::new(chain, 1000, 1059);
+    req.initial_chunk_size = 5;
+    let logs = client.get_logs_adaptive(&req).await.unwrap();
+    let block_nums: Vec<u64> = logs.iter().filter_map(|l| l.block_number).collect();
+    let expected: Vec<u64> = (1000..=1059).collect();
+    assert_eq!(block_nums, expected);
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 2,
+        "wide log range must fan out multiple windows concurrently"
+    );
+}
+
+#[tokio::test]
+async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
+    let chain = Chain::Optimism;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed_spans = Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let attempts = Arc::clone(&attempts);
+        let observed_spans = Arc::clone(&observed_spans);
+        move |id, method, params| {
+            let attempts = Arc::clone(&attempts);
+            let observed_spans = Arc::clone(&observed_spans);
+            async move {
+                assert_eq!(method, "eth_getLogs");
+                let filter = params.first().unwrap();
+                let from = parse_hex_u64(filter.get("fromBlock").and_then(Value::as_str).unwrap())
+                    .unwrap();
+                let to =
+                    parse_hex_u64(filter.get("toBlock").and_then(Value::as_str).unwrap()).unwrap();
+                observed_spans.lock().await.push(to - from + 1);
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32005,
+                            "message": "rate-limit exceeded",
+                            "data": {"code": "ErrUpstreamRateLimitRuleExceeded"}
+                        }
+                    });
+                }
+                rpc_result(&id, Value::Array(Vec::new()))
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let mut req = LogScanRequest::new(chain, 1000, 1099);
+    req.initial_chunk_size = 100;
+    let logs = client.get_logs_adaptive(&req).await.unwrap();
+    assert_eq!(logs.len(), 0);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(*observed_spans.lock().await, vec![100, 100]);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive end-to-end test covering confirmed, reverted, pending, invalid, reorged, and batch-rejection fallback receipts"
+)]
+async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_rejection_fallback() {
+    let chain = Chain::Base;
+    let tx_ok = B256::repeat_byte(0x11);
+    let tx_rev = B256::repeat_byte(0x22);
+    let tx_pending = B256::repeat_byte(0x33);
+    let tx_bad_hash = B256::repeat_byte(0x44);
+    let tx_bad_height = B256::repeat_byte(0x55);
+    let first_blk_num = 21_000_000_u64;
+    let second_blk_num = 21_000_001_u64;
+    let first_blk_hash = hash_for_block(first_blk_num);
+    let second_blk_hash = hash_for_block(second_blk_num);
+
+    let http_posts = Arc::new(AtomicUsize::new(0));
+    let batch_enabled = Arc::new(AtomicBool::new(true));
+    let reorg_blk_b = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let posts_c = Arc::clone(&http_posts);
+    let batch_c = Arc::clone(&batch_enabled);
+    let reorg_c = Arc::clone(&reorg_blk_b);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let posts = Arc::clone(&posts_c);
+            let allow_batch = Arc::clone(&batch_c);
+            let reorg_b = Arc::clone(&reorg_c);
+            tokio::spawn(async move {
+                let mut read = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let mut content_length = None;
+                while let Ok(size) = read.read_line(&mut line).await {
+                    if size == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse::<usize>().ok();
+                    }
+                    line.clear();
+                }
+                let Some(length) = content_length else {
+                    return;
+                };
+                let mut body = vec![0; length];
+                if read.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                    return;
+                };
+                posts.fetch_add(1, Ordering::SeqCst);
+
+                let mk_receipt = |h: B256, blk_h: B256, blk_n: u64, status: &str| {
+                    json!({
+                        "transactionHash": h,
+                        "transactionIndex": "0x0",
+                        "blockHash": blk_h,
+                        "blockNumber": format!("0x{blk_n:x}"),
+                        "from": Address::repeat_byte(1),
+                        "to": Address::repeat_byte(2),
+                        "cumulativeGasUsed": "0x5208",
+                        "gasUsed": "0x5208",
+                        "effectiveGasPrice": "0x1",
+                        "contractAddress": null,
+                        "logs": [],
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "status": status,
+                        "type": "0x2"
+                    })
+                };
+
+                let reply_single = |item: &Value| {
+                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = item
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    match method {
+                        "eth_getTransactionReceipt" => {
+                            let req_hash = params
+                                .first()
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse::<B256>().ok());
+                            match req_hash {
+                                Some(h) if h == tx_ok => rpc_result(
+                                    &id,
+                                    mk_receipt(tx_ok, first_blk_hash, first_blk_num, "0x1"),
+                                ),
+                                Some(h) if h == tx_rev => rpc_result(
+                                    &id,
+                                    mk_receipt(tx_rev, second_blk_hash, second_blk_num, "0x0"),
+                                ),
+                                Some(h) if h == tx_bad_hash => rpc_result(
+                                    &id,
+                                    mk_receipt(
+                                        B256::repeat_byte(0x99),
+                                        first_blk_hash,
+                                        first_blk_num,
+                                        "0x1",
+                                    ),
+                                ),
+                                Some(h) if h == tx_bad_height => rpc_result(
+                                    &id,
+                                    mk_receipt(
+                                        tx_bad_height,
+                                        first_blk_hash,
+                                        second_blk_num,
+                                        "0x1",
+                                    ),
+                                ),
+                                _ => rpc_result(&id, Value::Null),
+                            }
+                        }
+                        "eth_getBlockByHash" => {
+                            let req_hash = params
+                                .first()
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse::<B256>().ok());
+                            if req_hash == Some(second_blk_hash) {
+                                let mut resp = indexed_block(&id, second_blk_num, 1_700_000_012);
+                                set_block_field(&mut resp, "hash", json!(second_blk_hash));
+                                resp
+                            } else {
+                                let mut resp = indexed_block(&id, first_blk_num, 1_700_000_000);
+                                set_block_field(&mut resp, "hash", json!(first_blk_hash));
+                                resp
+                            }
+                        }
+                        "eth_getBlockByNumber" => {
+                            let num = params
+                                .first()
+                                .and_then(Value::as_str)
+                                .and_then(|s| parse_hex_u64(s).ok())
+                                .unwrap_or(first_blk_num);
+                            let mut resp =
+                                indexed_block(&id, num, 1_700_000_000 + (num - first_blk_num) * 12);
+                            let canonical_hash =
+                                if num == second_blk_num && reorg_b.load(Ordering::SeqCst) {
+                                    B256::repeat_byte(0xee)
+                                } else {
+                                    hash_for_block(num)
+                                };
+                            set_block_field(&mut resp, "hash", json!(canonical_hash));
+                            resp
+                        }
+                        "eth_getTransactionCount" => rpc_result(&id, json!("0x9")),
+                        "eth_getCode" => rpc_result(&id, json!("0x60016000")),
+                        _ => rpc_error(&id, -32601, method),
+                    }
+                };
+
+                let response_json = req.as_array().map_or_else(
+                    || reply_single(&req),
+                    |arr| {
+                        if allow_batch.load(Ordering::SeqCst) {
+                            Value::Array(arr.iter().map(reply_single).collect())
+                        } else {
+                            rpc_error(&Value::Null, -32600, "batch requests are not supported")
+                        }
+                    },
+                );
+                let response = response_json.to_string();
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                let _ = stream.write_all(http_response.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        chain.chain_id().0
+    ))
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    // 1. Empty slice and zero hash fail/return with zero HTTP traffic.
+    assert!(
+        client
+            .get_receipts_canonical_batch(chain, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        client
+            .get_receipts_canonical_batch(chain, &[B256::ZERO])
+            .await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
+    assert_eq!(http_posts.load(Ordering::SeqCst), 0);
+
+    // 2. All-pending batch completes in strictly 1 HTTP POST (no RTT 2 header checks).
+    let pending_only = client
+        .get_receipts_canonical_batch(chain, &[tx_pending, B256::repeat_byte(0x34)])
+        .await
+        .unwrap();
+    assert_eq!(pending_only.len(), 2);
+    assert!(pending_only.values().all(Option::is_none));
+    assert_eq!(http_posts.load(Ordering::SeqCst), 1);
+
+    // 3. Mixed confirmed (succeeded + reverted), missing/pending, and duplicate hash in strictly 2 HTTP POSTs.
+    http_posts.store(0, Ordering::SeqCst);
+    let batch = client
+        .get_receipts_canonical_batch(chain, &[tx_ok, tx_rev, tx_pending, tx_ok])
+        .await
+        .unwrap();
+    assert_eq!(http_posts.load(Ordering::SeqCst), 2);
+    let ok_rec = batch.get(&tx_ok).unwrap().as_ref().unwrap();
+    assert!(ok_rec.receipt.status());
+    assert_eq!(ok_rec.header.block_number, first_blk_num);
+    let rev_rec = batch.get(&tx_rev).unwrap().as_ref().unwrap();
+    assert!(!rev_rec.receipt.status());
+    assert_eq!(rev_rec.header.block_number, second_blk_num);
+    assert!(batch.get(&tx_pending).unwrap().is_none());
+
+    // 4. Mismatched transaction_hash and mismatched block_number fail closed with InvalidReceipt.
+    assert!(matches!(
+        client
+            .get_receipts_canonical_batch(chain, &[tx_ok, tx_bad_hash])
+            .await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
+    assert!(matches!(
+        client
+            .get_receipts_canonical_batch(chain, &[tx_ok, tx_bad_height])
+            .await,
+        Err(RpcError::InvalidReceipt { .. })
+    ));
+
+    // 5. Non-canonical / reorged receipt fails closed with ReorgDetected.
+    reorg_blk_b.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_receipts_canonical_batch(chain, &[tx_ok, tx_rev])
+            .await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    reorg_blk_b.store(false, Ordering::SeqCst);
+
+    // 6. Batch helpers for headers and nonces batch into 1 HTTP POST each when supported.
+    http_posts.store(0, Ordering::SeqCst);
+    let hdrs = client
+        .fetch_headers_by_number_batch(chain, &[first_blk_num, second_blk_num, first_blk_num])
+        .await
+        .unwrap();
+    assert_eq!(hdrs.len(), 2);
+    assert_eq!(http_posts.load(Ordering::SeqCst), 1);
+
+    let first_blk_hdr = *hdrs.get(&first_blk_num).unwrap();
+    http_posts.store(0, Ordering::SeqCst);
+    let counts = client
+        .get_transaction_counts_pinned_batch(
+            &first_blk_hdr,
+            &[Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.get(&Address::repeat_byte(0x01)), Some(&9));
+    assert_eq!(counts.get(&Address::repeat_byte(0x02)), Some(&9));
+    assert_eq!(http_posts.load(Ordering::SeqCst), 1);
+
+    // 7. When upstream rejects array batching, client auto-disables batching and falls back cleanly.
+    batch_enabled.store(false, Ordering::SeqCst);
+    let fallback_res = client
+        .get_receipts_canonical_batch(chain, &[tx_ok, tx_rev, tx_pending])
+        .await
+        .unwrap();
+    assert!(!client.is_json_rpc_batch_supported(chain));
+    assert!(
+        fallback_res
+            .get(&tx_ok)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .receipt
+            .status()
+    );
+    assert!(
+        !fallback_res
+            .get(&tx_rev)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .receipt
+            .status()
+    );
+    assert!(fallback_res.get(&tx_pending).unwrap().is_none());
+
+    let fallback_counts = client
+        .get_transaction_counts_pinned_batch(
+            &first_blk_hdr,
+            &[Address::repeat_byte(0x03), Address::repeat_byte(0x04)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_counts.len(), 2);
 }

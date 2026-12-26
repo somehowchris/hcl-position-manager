@@ -34,6 +34,14 @@ pub const ONNX_LANE_TIER_B: u8 = 1;
 /// `HPMX` lane for sidecar liveness & manifest digest inspection (`SidecarHealthRequest` -> `SidecarHealthResponse`).
 pub const ONNX_LANE_HEALTH: u8 = 2;
 
+/// `HPMX` lane for batched Tier A pre-execution triage requests
+/// (`TierABatchInferenceRequest` -> `TierABatchVerdictResponse`).
+pub const ONNX_LANE_TIER_A_BATCH: u8 = 3;
+
+/// Maximum requests permitted in a single [`TierABatchInferenceRequest`]
+/// (`32 * 6,272 B = 200,704 B`, comfortably under [`MAX_ONNX_FRAME_BYTES`]).
+pub const MAX_TIER_A_BATCH_SIZE: usize = 32;
+
 /// No frame flags set (accepted on incoming requests for zero-boilerplate clients).
 pub const HPMX_FLAG_NONE: u8 = 0x00;
 
@@ -118,48 +126,119 @@ pub const TIER_B_ARCHIVED_LEN: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA
 /// Exact archived byte size of [`OnnxVerdict`] (`60` bytes).
 pub const ONNX_VERDICT_ARCHIVED_LEN: usize = 60;
 
-/// Compile-time Castagnoli CRC32C lookup table (zero external crates, zero `unsafe`).
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i: usize = 0;
-    while i < 256 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "loop invariant guarantees i < 256 fits in u32"
-        )]
-        let mut crc = i as u32;
-        let mut bit = 0;
+const fn u8_to_usize_const(b: u8) -> usize {
+    let mut out: usize = 0;
+    if (b & 0x01) != 0 {
+        out |= 0x01;
+    }
+    if (b & 0x02) != 0 {
+        out |= 0x02;
+    }
+    if (b & 0x04) != 0 {
+        out |= 0x04;
+    }
+    if (b & 0x08) != 0 {
+        out |= 0x08;
+    }
+    if (b & 0x10) != 0 {
+        out |= 0x10;
+    }
+    if (b & 0x20) != 0 {
+        out |= 0x20;
+    }
+    if (b & 0x40) != 0 {
+        out |= 0x40;
+    }
+    if (b & 0x80) != 0 {
+        out |= 0x80;
+    }
+    out
+}
+
+/// Compile-time slice-by-8 Castagnoli CRC32C lookup tables (zero external crates, zero `unsafe`,
+/// zero `as`).
+const CRC32C_SLICE8_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i: u32 = 0;
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let mut crc = i;
+        let mut bit: u8 = 0;
         while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ CRC32C_CASTAGNOLI_POLY;
             } else {
                 crc >>= 1;
             }
-            bit += 1;
+            bit = bit.wrapping_add(1);
         }
         #[expect(
             clippy::indexing_slicing,
-            reason = "const loop invariant guarantees i < 256 within [u32; 256]"
+            reason = "const loop invariant guarantees idx < 256 within [u32; 256]"
         )]
         {
-            table[i] = crc;
+            tables[0][idx] = crc;
         }
-        i += 1;
+        i = i.wrapping_add(1);
+        idx = idx.wrapping_add(1);
     }
-    table
+
+    let mut t: usize = 1;
+    while t < 8 {
+        let prev_t = t.wrapping_sub(1);
+        let mut j: usize = 0;
+        while j < 256 {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "const loop invariants guarantee t in 1..8, prev_t < 8, j < 256, and u8 index < 256"
+            )]
+            {
+                let prev = tables[prev_t][j];
+                let low_idx = u8_to_usize_const(prev.to_le_bytes()[0]);
+                tables[t][j] = (prev >> 8) ^ tables[0][low_idx];
+            }
+            j = j.wrapping_add(1);
+        }
+        t = t.wrapping_add(1);
+    }
+    tables
 };
 
-/// Computes the standard Castagnoli CRC32C checksum (RFC 3720 / iSCSI) over `bytes`.
+#[inline]
+fn crc32c_table_lookup(table: &[u32; 256], byte: u8) -> u32 {
+    table.get(usize::from(byte)).copied().unwrap_or(0)
+}
+
+/// Computes the standard Castagnoli CRC32C checksum (RFC 3720 / iSCSI) over `bytes` using a
+/// 100% safe pure-Rust slice-by-8 lookup table (zero `unsafe`, zero `as` casts).
 ///
 /// Verified against canonical test vector `crc32c(b"123456789") == 0xE306_9283`.
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    let t0 = &CRC32C_SLICE8_TABLES[0];
+    let t1 = &CRC32C_SLICE8_TABLES[1];
+    let t2 = &CRC32C_SLICE8_TABLES[2];
+    let t3 = &CRC32C_SLICE8_TABLES[3];
+    let t4 = &CRC32C_SLICE8_TABLES[4];
+    let t5 = &CRC32C_SLICE8_TABLES[5];
+    let t6 = &CRC32C_SLICE8_TABLES[6];
+    let t7 = &CRC32C_SLICE8_TABLES[7];
+
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+        let lo = (u32::from_le_bytes([b0, b1, b2, b3]) ^ crc).to_le_bytes();
+        crc = crc32c_table_lookup(t7, lo[0])
+            ^ crc32c_table_lookup(t6, lo[1])
+            ^ crc32c_table_lookup(t5, lo[2])
+            ^ crc32c_table_lookup(t4, lo[3])
+            ^ crc32c_table_lookup(t3, b4)
+            ^ crc32c_table_lookup(t2, b5)
+            ^ crc32c_table_lookup(t1, b6)
+            ^ crc32c_table_lookup(t0, b7);
+    }
+    for &b in remainder {
         let low = crc.to_le_bytes()[0];
-        let idx = usize::from(low ^ b);
-        if let Some(&entry) = CRC32C_TABLE.get(idx) {
-            crc = (crc >> 8) ^ entry;
-        }
+        crc = (crc >> 8) ^ crc32c_table_lookup(t0, low ^ b);
     }
     !crc
 }
@@ -297,6 +376,236 @@ pub struct HpmxFrame {
     pub payload: AlignedVec<16>,
 }
 
+/// Reusable buffered `HPMX` frame reader that receives the 16-byte header and payload in a
+/// single `read()` syscall on the fast path while guaranteeing 16-byte alignment of the payload
+/// slice for zero-copy `rkyv::access`.
+///
+/// Because [`HPMX_HEADER_LEN`] (`16`) is itself a multiple of 16 bytes, storing the raw frame at
+/// offset `0` of an [`AlignedVec<16>`] keeps `payload = &buf[16..16 + payload_len]` strictly
+/// 16-byte aligned without extra copies or per-frame allocations.
+#[derive(Debug)]
+pub struct HpmxFrameReader {
+    buf: AlignedVec<16>,
+    filled: usize,
+    consumed: usize,
+}
+
+impl HpmxFrameReader {
+    /// Creates an empty [`HpmxFrameReader`] with zero heap allocation (useful as a swap placeholder).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            buf: AlignedVec::new(),
+            filled: 0,
+            consumed: 0,
+        }
+    }
+
+    /// Creates an [`HpmxFrameReader`] with an initial pre-sized read window of at least
+    /// `initial_bytes.max(HPMX_HEADER_LEN)` bytes so typical frames arrive in one `read()` syscall.
+    #[must_use]
+    pub fn with_read_window(initial_bytes: usize) -> Self {
+        let cap = initial_bytes.max(HPMX_HEADER_LEN);
+        let mut buf = AlignedVec::<16>::with_capacity(cap);
+        buf.resize(cap, 0u8);
+        Self {
+            buf,
+            filled: 0,
+            consumed: 0,
+        }
+    }
+
+    /// Returns the 16-byte-aligned payload slice of the most recently validated frame.
+    #[must_use]
+    pub fn current_payload(&self) -> &[u8] {
+        self.buf
+            .as_slice()
+            .get(HPMX_HEADER_LEN..self.consumed)
+            .unwrap_or_default()
+    }
+
+    /// Reads one complete `HPMX` frame (validated header + exact payload bytes) from `reader`
+    /// without yet computing payload CRC32C. Callers MUST invoke [`Self::verify_current_crc`]
+    /// before inspecting [`Self::current_payload`].
+    ///
+    /// Splitting I/O from CRC verification allows async UDS servers to offload large-frame
+    /// CRC32C verification alongside inference on blocking workers, keeping async I/O workers
+    /// completely free for `/health` probes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::PeerClosed`] on clean EOF before any header byte arrives,
+    /// [`SidecarError::Framing`] on truncated frames or invalid header fields, or
+    /// [`SidecarError::Io`] on transport errors.
+    pub async fn read_next_unverified<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<HpmxHeader, SidecarError> {
+        if self.consumed > 0 {
+            if self.consumed >= self.filled {
+                self.filled = 0;
+                self.consumed = 0;
+            } else {
+                let remaining = self.filled.saturating_sub(self.consumed);
+                self.buf
+                    .as_mut_slice()
+                    .copy_within(self.consumed..self.filled, 0);
+                self.filled = remaining;
+                self.consumed = 0;
+            }
+        }
+
+        if self.buf.len() < HPMX_HEADER_LEN {
+            self.buf.resize(4_096, 0u8);
+        }
+
+        while self.filled < HPMX_HEADER_LEN {
+            let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
+                return Err(SidecarError::Framing("read window exhausted".to_owned()));
+            };
+            let n = reader.read(dst).await?;
+            if n == 0 {
+                if self.filled == 0 {
+                    return Err(SidecarError::PeerClosed);
+                }
+                return Err(SidecarError::Framing(
+                    "truncated HPMX header: unexpected EOF".to_owned(),
+                ));
+            }
+            self.filled = self.filled.saturating_add(n);
+        }
+
+        let header_slice = self
+            .buf
+            .as_slice()
+            .get(..HPMX_HEADER_LEN)
+            .ok_or_else(|| SidecarError::Framing("header slice invalid".to_owned()))?;
+        let header_buf: [u8; HPMX_HEADER_LEN] = header_slice
+            .try_into()
+            .map_err(|_| SidecarError::Framing("header array conversion failed".to_owned()))?;
+        let header = HpmxHeader::decode(&header_buf)?;
+
+        let payload_len = usize::try_from(header.payload_len)
+            .map_err(|_| SidecarError::Framing("payload_len overflows usize".to_owned()))?;
+        let frame_end = HPMX_HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or_else(|| SidecarError::Framing("frame_end overflows usize".to_owned()))?;
+
+        if self.buf.len() < frame_end {
+            self.buf.resize(frame_end, 0u8);
+        }
+
+        while self.filled < frame_end {
+            let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
+                return Err(SidecarError::Framing(
+                    "payload read window exhausted".to_owned(),
+                ));
+            };
+            let n = reader.read(dst).await?;
+            if n == 0 {
+                return Err(SidecarError::Framing(
+                    "truncated HPMX payload: unexpected EOF".to_owned(),
+                ));
+            }
+            self.filled = self.filled.saturating_add(n);
+        }
+
+        self.consumed = frame_end;
+        Ok(header)
+    }
+
+    /// Verifies the Castagnoli CRC32C checksum of [`Self::current_payload`] against `header`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Framing`] (`E9007`) on checksum mismatch.
+    pub fn verify_current_crc(&mut self, header: HpmxHeader) -> Result<(), SidecarError> {
+        let actual_crc = crc32c(self.current_payload());
+        if actual_crc != header.crc32c {
+            self.filled = 0;
+            self.consumed = 0;
+            return Err(SidecarError::Framing(format!(
+                "CRC32C mismatch: header=0x{:08x}, computed=0x{:08x}",
+                header.crc32c, actual_crc
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reads and validates the next complete `HPMX` frame (including Castagnoli CRC32C) from
+    /// `reader`.
+    ///
+    /// Returns [`SidecarError::PeerClosed`] on a clean EOF before any header byte arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Framing`] on truncated frames, invalid header fields, or CRC32C
+    /// mismatch, or [`SidecarError::Io`] on transport errors.
+    pub async fn read_next<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<HpmxHeader, SidecarError> {
+        let header = self.read_next_unverified(reader).await?;
+        self.verify_current_crc(header)?;
+        Ok(header)
+    }
+}
+
+/// Reads and validates one complete `HPMX` frame (header + CRC32C) from `reader` into a
+/// caller-provided reusable 16-byte-aligned `scratch` buffer.
+///
+/// Reads the full 16-byte header in a single `read()` syscall on the fast path and reuses
+/// `scratch`'s heap allocation across frames. Returns [`SidecarError::PeerClosed`] on a clean
+/// EOF before any header byte arrives.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Framing`] on truncated frames, invalid header fields, or CRC32C
+/// mismatch, or [`SidecarError::Io`] on underlying transport errors.
+pub async fn read_hpmx_frame_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    scratch: &mut AlignedVec<16>,
+) -> Result<HpmxHeader, SidecarError> {
+    let mut header_buf = [0u8; HPMX_HEADER_LEN];
+    let mut header_read: usize = 0;
+    while header_read < HPMX_HEADER_LEN {
+        let Some(dst) = header_buf.get_mut(header_read..) else {
+            return Err(SidecarError::Framing("header slice invalid".to_owned()));
+        };
+        let n = reader.read(dst).await?;
+        if n == 0 {
+            if header_read == 0 {
+                return Err(SidecarError::PeerClosed);
+            }
+            return Err(SidecarError::Framing(
+                "truncated HPMX header: unexpected EOF".to_owned(),
+            ));
+        }
+        header_read = header_read.saturating_add(n);
+    }
+
+    let header = HpmxHeader::decode(&header_buf)?;
+    let len = usize::try_from(header.payload_len)
+        .map_err(|_| SidecarError::Framing("payload_len overflows usize".to_owned()))?;
+
+    scratch.clear();
+    scratch.resize(len, 0u8);
+    reader
+        .read_exact(scratch.as_mut_slice())
+        .await
+        .map_err(|err| SidecarError::Framing(format!("truncated HPMX payload: {err}")))?;
+
+    let actual_crc = crc32c(scratch.as_slice());
+    if actual_crc != header.crc32c {
+        return Err(SidecarError::Framing(format!(
+            "CRC32C mismatch: header=0x{:08x}, computed=0x{:08x}",
+            header.crc32c, actual_crc
+        )));
+    }
+
+    Ok(header)
+}
+
 /// Reads and validates one complete `HPMX` frame (header + CRC32C) from `reader`.
 ///
 /// Returns [`SidecarError::PeerClosed`] on a clean EOF before any header byte arrives.
@@ -308,46 +617,21 @@ pub struct HpmxFrame {
 pub async fn read_hpmx_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<HpmxFrame, SidecarError> {
-    let mut header_buf = [0u8; HPMX_HEADER_LEN];
-    let first = reader.read(&mut header_buf[..1]).await?;
-    if first == 0 {
-        return Err(SidecarError::PeerClosed);
-    }
-    reader
-        .read_exact(&mut header_buf[1..])
-        .await
-        .map_err(|err| SidecarError::Framing(format!("truncated HPMX header: {err}")))?;
-
-    let header = HpmxHeader::decode(&header_buf)?;
-    let len = usize::try_from(header.payload_len)
-        .map_err(|_| SidecarError::Framing("payload_len overflows usize".to_owned()))?;
-
-    let mut payload = AlignedVec::<16>::with_capacity(len);
-    payload.resize(len, 0u8);
-    reader
-        .read_exact(payload.as_mut_slice())
-        .await
-        .map_err(|err| SidecarError::Framing(format!("truncated HPMX payload: {err}")))?;
-
-    let actual_crc = crc32c(payload.as_slice());
-    if actual_crc != header.crc32c {
-        return Err(SidecarError::Framing(format!(
-            "CRC32C mismatch: header=0x{:08x}, computed=0x{:08x}",
-            header.crc32c, actual_crc
-        )));
-    }
-
+    let mut payload = AlignedVec::<16>::new();
+    let header = read_hpmx_frame_into(reader, &mut payload).await?;
     Ok(HpmxFrame { header, payload })
 }
 
-/// Encodes and writes one complete `HPMX` frame (`header || payload`) to `writer` and flushes.
+/// Coalesces an `HPMX` header and `payload` into a reusable `write_buf` and emits the entire
+/// frame in a single `write_all` syscall, then flushes `writer`.
 ///
 /// # Errors
 ///
 /// Returns [`SidecarError::Framing`] if `payload` is empty or exceeds [`MAX_ONNX_FRAME_BYTES`],
 /// or [`SidecarError::Io`] on write failures.
-pub async fn write_hpmx_frame<W: AsyncWrite + Unpin>(
+pub async fn write_hpmx_frame_with_buf<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    write_buf: &mut Vec<u8>,
     lane_id: u8,
     flags: u8,
     payload: &[u8],
@@ -368,8 +652,69 @@ pub async fn write_hpmx_frame<W: AsyncWrite + Unpin>(
         crc32c: crc32c(payload),
     };
     let header_bytes = header.encode();
-    writer.write_all(&header_bytes).await?;
-    writer.write_all(payload).await?;
+    let total_len = HPMX_HEADER_LEN.saturating_add(payload.len());
+    write_buf.clear();
+    if write_buf.capacity() < total_len {
+        write_buf.reserve(total_len.saturating_sub(write_buf.len()));
+    }
+    write_buf.extend_from_slice(&header_bytes);
+    write_buf.extend_from_slice(payload);
+    writer.write_all(write_buf.as_slice()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Encodes and writes one complete `HPMX` frame (`header || payload`) in a single coalesced
+/// `write_all` syscall and flushes `writer`.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Framing`] if `payload` is empty or exceeds [`MAX_ONNX_FRAME_BYTES`],
+/// or [`SidecarError::Io`] on write failures.
+pub async fn write_hpmx_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    lane_id: u8,
+    flags: u8,
+    payload: &[u8],
+) -> Result<(), SidecarError> {
+    const INLINE_STACK_LIMIT: usize = 256;
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| SidecarError::Framing("payload exceeds u32::MAX".to_owned()))?;
+    if payload_len == 0 || payload_len > MAX_ONNX_FRAME_BYTES {
+        return Err(SidecarError::Framing(format!(
+            "invalid outbound payload_len {payload_len}"
+        )));
+    }
+
+    let header_bytes = HpmxHeader {
+        wire_ver: HPMX_WIRE_VERSION,
+        lane_id,
+        flags,
+        payload_len,
+        crc32c: crc32c(payload),
+    }
+    .encode();
+
+    let total_len = HPMX_HEADER_LEN.saturating_add(payload.len());
+    if total_len <= INLINE_STACK_LIMIT {
+        let mut stack_buf = [0u8; INLINE_STACK_LIMIT];
+        if let Some(hdr_dst) = stack_buf.get_mut(..HPMX_HEADER_LEN) {
+            hdr_dst.copy_from_slice(&header_bytes);
+        }
+        if let Some(pay_dst) = stack_buf.get_mut(HPMX_HEADER_LEN..total_len) {
+            pay_dst.copy_from_slice(payload);
+        }
+        if let Some(frame_slice) = stack_buf.get(..total_len) {
+            writer.write_all(frame_slice).await?;
+            writer.flush().await?;
+            return Ok(());
+        }
+    }
+
+    let mut coalesced = Vec::with_capacity(total_len);
+    coalesced.extend_from_slice(&header_bytes);
+    coalesced.extend_from_slice(payload);
+    writer.write_all(coalesced.as_slice()).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -541,16 +886,17 @@ impl SidecarErrorResponse {
     }
 }
 
-/// Validates and accesses an archived [`TierAInferenceRequest`] zero-copy (`bytecheck`).
+/// Validates and accesses an archived [`TierAInferenceRequest`] zero-copy (`bytecheck`) from a
+/// 16-byte-aligned payload slice.
 ///
 /// # Errors
 ///
 /// Returns [`SidecarError::Bytecheck`] if `payload` fails `rkyv` validation, or
 /// [`SidecarError::Protocol`] if any byte token exceeds [`BYTE_VOCAB_SIZE`] - 1.
-pub fn access_tier_a_request(
-    payload: &AlignedVec<16>,
+pub fn access_tier_a_request_slice(
+    payload: &[u8],
 ) -> Result<&ArchivedTierAInferenceRequest, SidecarError> {
-    let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(payload.as_slice())
+    let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("TierA bytecheck failed: {err}")))?;
 
     for &tok in &archived.calldata_tokens {
@@ -572,16 +918,29 @@ pub fn access_tier_a_request(
     Ok(archived)
 }
 
-/// Validates and accesses an archived [`TierBInferenceRequest`] zero-copy (`bytecheck`).
+/// Validates and accesses an archived [`TierAInferenceRequest`] zero-copy (`bytecheck`).
 ///
 /// # Errors
 ///
 /// Returns [`SidecarError::Bytecheck`] if `payload` fails `rkyv` validation, or
 /// [`SidecarError::Protocol`] if any byte token exceeds [`BYTE_VOCAB_SIZE`] - 1.
-pub fn access_tier_b_request(
+pub fn access_tier_a_request(
     payload: &AlignedVec<16>,
+) -> Result<&ArchivedTierAInferenceRequest, SidecarError> {
+    access_tier_a_request_slice(payload.as_slice())
+}
+
+/// Validates and accesses an archived [`TierBInferenceRequest`] zero-copy (`bytecheck`) from a
+/// 16-byte-aligned payload slice.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] if `payload` fails `rkyv` validation, or
+/// [`SidecarError::Protocol`] if any byte token exceeds [`BYTE_VOCAB_SIZE`] - 1.
+pub fn access_tier_b_request_slice(
+    payload: &[u8],
 ) -> Result<&ArchivedTierBInferenceRequest, SidecarError> {
-    let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(payload.as_slice())
+    let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("TierB bytecheck failed: {err}")))?;
 
     for frame in &archived.frame_calldata_tokens {
@@ -597,14 +956,166 @@ pub fn access_tier_b_request(
     Ok(archived)
 }
 
-/// Validates and deserializes an [`OnnxVerdict`] from an `HPMX` response payload.
+/// Validates and accesses an archived [`TierBInferenceRequest`] zero-copy (`bytecheck`).
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] if `payload` fails `rkyv` validation, or
+/// [`SidecarError::Protocol`] if any byte token exceeds [`BYTE_VOCAB_SIZE`] - 1.
+pub fn access_tier_b_request(
+    payload: &AlignedVec<16>,
+) -> Result<&ArchivedTierBInferenceRequest, SidecarError> {
+    access_tier_b_request_slice(payload.as_slice())
+}
+
+/// Additive batched Tier A pre-execution triage request (`1..=32` requests in one UDS frame).
+///
+/// Sent on [`ONNX_LANE_TIER_A_BATCH`] (`lane_id = 3`). Byte-for-byte identical to
+/// `hpm-exex-core::onnx_wire::TierABatchInferenceRequest`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TierABatchInferenceRequest {
+    /// Ordered batch of `1..=MAX_TIER_A_BATCH_SIZE` Tier-A requests.
+    pub requests: Vec<TierAInferenceRequest>,
+}
+
+impl TierABatchInferenceRequest {
+    /// Serializes this batched request with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierABatch: {err}")))
+    }
+}
+
+/// Additive batched Tier A response returned on [`ONNX_LANE_TIER_A_BATCH`] (`lane_id = 3`).
+///
+/// Byte-for-byte identical to `hpm-exex-core::onnx_wire::TierABatchVerdictResponse`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TierABatchVerdictResponse {
+    /// Ordered verdicts matching [`TierABatchInferenceRequest::requests`] 1:1 by index.
+    pub verdicts: Vec<OnnxVerdict>,
+}
+
+impl TierABatchVerdictResponse {
+    /// Serializes this batched verdict response with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Bytecheck`] if `rkyv` serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, SidecarError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize TierABatchVerdict: {err}")))
+    }
+}
+
+/// Validates and accesses an archived [`TierABatchInferenceRequest`] zero-copy (`bytecheck`)
+/// from a 16-byte-aligned payload slice.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] if `payload` fails `rkyv` validation, or
+/// [`SidecarError::Protocol`] if the batch is empty, exceeds [`MAX_TIER_A_BATCH_SIZE`], or
+/// contains any token `>= BYTE_VOCAB_SIZE`.
+pub fn access_tier_a_batch_request_slice(
+    payload: &[u8],
+) -> Result<&ArchivedTierABatchInferenceRequest, SidecarError> {
+    let archived = rkyv::access::<ArchivedTierABatchInferenceRequest, RkyvError>(payload)
+        .map_err(|err| SidecarError::Bytecheck(format!("TierABatch bytecheck failed: {err}")))?;
+
+    let batch_len = archived.requests.len();
+    if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+        return Err(SidecarError::Protocol(format!(
+            "TierABatch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+        )));
+    }
+    for (item_idx, item) in archived.requests.iter().enumerate() {
+        for &tok in &item.calldata_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return Err(SidecarError::Protocol(format!(
+                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+        for &tok in &item.target_code_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return Err(SidecarError::Protocol(format!(
+                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+    }
+    Ok(archived)
+}
+
+/// Validates and accesses an archived [`TierABatchInferenceRequest`] zero-copy (`bytecheck`).
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] if `payload` fails `rkyv` validation, or
+/// [`SidecarError::Protocol`] if the batch is empty, exceeds [`MAX_TIER_A_BATCH_SIZE`], or
+/// contains any token `>= BYTE_VOCAB_SIZE`.
+pub fn access_tier_a_batch_request(
+    payload: &AlignedVec<16>,
+) -> Result<&ArchivedTierABatchInferenceRequest, SidecarError> {
+    access_tier_a_batch_request_slice(payload.as_slice())
+}
+
+/// Validates and deserializes a [`TierABatchVerdictResponse`] from a 16-byte-aligned payload slice.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] on malformed `rkyv` bytes, [`SidecarError::Protocol`] if
+/// batch length is empty or exceeds [`MAX_TIER_A_BATCH_SIZE`], or
+/// [`SidecarError::InvalidVerdict`] (`E9122`) if any verdict fails [`OnnxVerdict::validate`].
+pub fn decode_tier_a_batch_verdicts_slice(
+    payload: &[u8],
+) -> Result<TierABatchVerdictResponse, SidecarError> {
+    let archived =
+        rkyv::access::<ArchivedTierABatchVerdictResponse, RkyvError>(payload).map_err(|err| {
+            SidecarError::Bytecheck(format!("TierABatchVerdict bytecheck failed: {err}"))
+        })?;
+    let batch: TierABatchVerdictResponse =
+        rkyv::deserialize::<TierABatchVerdictResponse, RkyvError>(archived).map_err(|err| {
+            SidecarError::Bytecheck(format!("TierABatchVerdict deserialize failed: {err}"))
+        })?;
+    if batch.verdicts.is_empty() || batch.verdicts.len() > MAX_TIER_A_BATCH_SIZE {
+        return Err(SidecarError::Protocol(format!(
+            "TierABatchVerdict length {} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}",
+            batch.verdicts.len()
+        )));
+    }
+    for verdict in &batch.verdicts {
+        verdict.validate()?;
+    }
+    Ok(batch)
+}
+
+/// Validates and deserializes a [`TierABatchVerdictResponse`] from an `HPMX` response payload.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] on malformed `rkyv` bytes, [`SidecarError::Protocol`] if
+/// batch length is empty or exceeds [`MAX_TIER_A_BATCH_SIZE`], or
+/// [`SidecarError::InvalidVerdict`] (`E9122`) if any verdict fails [`OnnxVerdict::validate`].
+pub fn decode_tier_a_batch_verdicts(
+    payload: &AlignedVec<16>,
+) -> Result<TierABatchVerdictResponse, SidecarError> {
+    decode_tier_a_batch_verdicts_slice(payload.as_slice())
+}
+
+/// Validates and deserializes an [`OnnxVerdict`] from a 16-byte-aligned payload slice.
 ///
 /// # Errors
 ///
 /// Returns [`SidecarError::Bytecheck`] on malformed `rkyv` bytes or
 /// [`SidecarError::InvalidVerdict`] (`E9122`) if `sum(class_probs_bps) != 10_000`.
-pub fn decode_verdict(payload: &AlignedVec<16>) -> Result<OnnxVerdict, SidecarError> {
-    let archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload.as_slice())
+pub fn decode_verdict_slice(payload: &[u8]) -> Result<OnnxVerdict, SidecarError> {
+    let archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("OnnxVerdict bytecheck failed: {err}")))?;
     let verdict: OnnxVerdict = rkyv::deserialize::<OnnxVerdict, RkyvError>(archived)
         .map_err(|err| SidecarError::Bytecheck(format!("OnnxVerdict deserialize failed: {err}")))?;
@@ -612,14 +1123,129 @@ pub fn decode_verdict(payload: &AlignedVec<16>) -> Result<OnnxVerdict, SidecarEr
     Ok(verdict)
 }
 
+/// Validates and deserializes an [`OnnxVerdict`] from an `HPMX` response payload.
+///
+/// # Errors
+///
+/// Returns [`SidecarError::Bytecheck`] on malformed `rkyv` bytes or
+/// [`SidecarError::InvalidVerdict`] (`E9122`) if `sum(class_probs_bps) != 10_000`.
+pub fn decode_verdict(payload: &AlignedVec<16>) -> Result<OnnxVerdict, SidecarError> {
+    decode_verdict_slice(payload.as_slice())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crc32c_reference_byte_at_a_time(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ CRC32C_CASTAGNOLI_POLY;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
 
     #[test]
     fn crc32c_matches_canonical_iscsi_vector() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn crc32c_slice_by_8_exact_parity_across_unaligned_and_tier_sizes() {
+        let mut buf = Vec::with_capacity(256);
+        for len in 0usize..=129 {
+            buf.clear();
+            for i in 0usize..len {
+                let byte = u8::try_from(
+                    i.wrapping_mul(37)
+                        .wrapping_add(len.wrapping_mul(13))
+                        .wrapping_add(7)
+                        & 0xFF,
+                )
+                .unwrap_or(0);
+                buf.push(byte);
+            }
+            assert_eq!(
+                crc32c(&buf),
+                crc32c_reference_byte_at_a_time(&buf),
+                "slice-by-8 CRC32C mismatch at length {len}"
+            );
+        }
+
+        for size in [
+            TIER_A_ARCHIVED_LEN,
+            TIER_B_ARCHIVED_LEN,
+            TIER_A_ARCHIVED_LEN.saturating_mul(MAX_TIER_A_BATCH_SIZE),
+        ] {
+            let payload: Vec<u8> = (0usize..size)
+                .map(|i| u8::try_from(i.wrapping_mul(131).wrapping_add(17) & 0xFF).unwrap_or(0))
+                .collect();
+            assert_eq!(
+                crc32c(&payload),
+                crc32c_reference_byte_at_a_time(&payload),
+                "slice-by-8 CRC32C mismatch at payload size {size}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_reader_handles_single_read_pipelined_and_bad_crc() -> Result<(), SidecarError> {
+        let mut wire = Vec::new();
+        let mut write_buf = Vec::new();
+        let p1 = b"first-frame-payload";
+        let p2 = vec![0x5Au8; 1024];
+        write_hpmx_frame_with_buf(
+            &mut wire,
+            &mut write_buf,
+            ONNX_LANE_TIER_A,
+            HPMX_FLAG_REQUEST,
+            p1,
+        )
+        .await?;
+        write_hpmx_frame_with_buf(
+            &mut wire,
+            &mut write_buf,
+            ONNX_LANE_TIER_B,
+            HPMX_FLAG_RESPONSE,
+            &p2,
+        )
+        .await?;
+
+        let mut cursor = wire.as_slice();
+        let mut reader = HpmxFrameReader::with_read_window(4_096);
+
+        let h1 = reader.read_next(&mut cursor).await?;
+        assert_eq!(h1.lane_id, ONNX_LANE_TIER_A);
+        assert_eq!(reader.current_payload(), p1);
+
+        let h2 = reader.read_next(&mut cursor).await?;
+        assert_eq!(h2.lane_id, ONNX_LANE_TIER_B);
+        assert_eq!(reader.current_payload(), p2.as_slice());
+
+        assert!(matches!(
+            reader.read_next(&mut cursor).await,
+            Err(SidecarError::PeerClosed)
+        ));
+
+        // Flip a payload bit and confirm CRC32C rejection (E9007).
+        let mut corrupted = wire;
+        if let Some(byte) = corrupted.get_mut(HPMX_HEADER_LEN) {
+            *byte ^= 0x01;
+        }
+        let mut bad_cursor = corrupted.as_slice();
+        assert!(matches!(
+            reader.read_next(&mut bad_cursor).await,
+            Err(SidecarError::Framing(_))
+        ));
+        Ok(())
     }
 
     #[test]

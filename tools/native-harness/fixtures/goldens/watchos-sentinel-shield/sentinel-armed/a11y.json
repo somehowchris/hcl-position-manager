@@ -1,0 +1,58 @@
+{
+  "snapshot_id": "s0000000b",
+  "platform": "watchos",
+  "viewport_width": 240.0,
+  "viewport_height": 276.0,
+  "nodes": [
+    {
+      "element_token": "s0000000b:1",
+      "identifier": "hpm.watch.health-gauge",
+      "role": "static_text",
+      "label": "Position Health Factor",
+      "value": "1.84x",
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 78.0,
+        "y": 70.0,
+        "width": 84.0,
+        "height": 84.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": false,
+        "interactive": false
+      },
+      "contrast": {
+        "foreground_hex": "#F6F1EA",
+        "background_hex": "#000000",
+        "is_large_or_non_text": false
+      }
+    },
+    {
+      "element_token": "s0000000b:2",
+      "identifier": "hpm.watch.triage-btn",
+      "role": "button",
+      "label": "Acknowledge Alert",
+      "value": null,
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 16.0,
+        "y": 214.0,
+        "width": 208.0,
+        "height": 46.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": true,
+        "interactive": true
+      },
+      "contrast": {
+        "foreground_hex": "#0E060C",
+        "background_hex": "#FA9073",
+        "is_large_or_non_text": false
+      }
+    }
+  ]
+}

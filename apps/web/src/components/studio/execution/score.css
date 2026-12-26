@@ -1,0 +1,137 @@
+.ex .ex-score { margin-top: 1.25rem; }
+.ex .ex-library { display: grid; grid-template-columns: 15rem minmax(0,1fr); gap: 1.25rem; align-items: start; }
+.ex .ex-code { border: var(--rule-ex); }
+@media (forced-colors:none) {
+.ex .ex-code[data-night=true] {
+  --surface: var(--raised);
+  --signal-ink: var(--tone-signal-solid);
+}
+}
+.ex .ex-code .ex-file { background: var(--surface); color: var(--ink-2); font-size: .8125rem; padding: .375rem .875rem; gap: .375rem; }
+.ex .ex-code .glacier-cm-host {
+  position: relative; height: 30.75rem; border: 0; border-radius: 0; background: var(--canvas);
+  --hcl-keyword: var(--brand); --lagoon-ink: var(--ink); --ink-2: var(--ink);
+  --viz-selection: var(--signal-wash); --ink-3: var(--ink-2);
+}
+.ex .ex-code .cm-editor { height: 100%; font: 400 .8125rem/1.25rem var(--font-mono); background: var(--canvas); outline: none; }
+.ex .ex-code .cm-editor .cm-scroller { font: inherit; }
+.ex .ex-code .cm-content { padding-block: .75rem; caret-color: var(--signal-ink); color: var(--ink); }
+.ex .ex-code .cm-content::selection, .ex .ex-code .cm-content ::selection { background: var(--signal-wash); color: var(--ink); }
+.ex .ex-code .cm-line { padding-inline: 1rem; overflow-wrap: anywhere; }
+.ex .ex-code .cm-gutters { min-width: 3.5rem; background: var(--well); border-color: var(--hairline); }
+.ex .ex-code .cm-lineNumbers { min-width: 2.25rem; }
+.ex .ex-code .cm-focus-target, .ex .ex-code .cm-activeLine { background: var(--signal-wash); }
+.ex .ex-code .cm-focus-target { border-left: 3px solid var(--brand); }
+.ex .ex-code:focus-within { outline: 2px solid var(--action); outline-offset: 3px; }
+/* Place the inner ring on the fixed viewport. The editable document can be
+   many screens taller and wider than the scrollport. */
+.ex .ex-code .glacier-cm-host:focus-within::after {
+  content: ""; position: absolute; inset: 0; z-index: 4; pointer-events: none;
+  border: 2px solid var(--ink);
+}
+.ex .ex-code :is(.cm-content,.cm-scroller):focus-visible { outline: none !important; }
+.ex .ex-code[data-wrap=false] .cm-content {
+  white-space: pre; overflow-wrap: normal; word-break: normal;
+}
+.ex .ex-code[data-wrap=false] .cm-line { overflow-wrap: normal; }
+.ex .ex-code .ex-file button { font-size: .8125rem; }
+.ex .ex-code .ex-file button[aria-pressed=true] { padding-inline: .5rem; }
+.ex .ex-source-status { padding-block: .5rem; gap: .5rem; }
+.ex .ex-score .ex-problems, .ex .ex-graph { scroll-margin-block: .75rem; }
+.ex .ex-example { margin-top: 1.5rem; border-top: var(--rule-ex); }
+@media (width >= 64rem) {
+  .ex .ex-score.ex-split:has(> :is(.ex-problems,.ex-graph)) { grid-template-columns: clamp(20rem,27vw,25rem) minmax(0,1fr); }
+}
+.ex .ex-score pre { padding: .75rem; background: var(--well); overflow-wrap: anywhere; }
+.ex .ex-catalog { padding: 1.25rem; }
+.ex .ex-catalog input[type=search] { flex: 1 0 10rem; }
+.ex .ex-catalog label { min-height: 2.75rem; }
+.ex .ex-catalog input[type=checkbox] { width: 1.5rem; height: 1.5rem; accent-color: var(--brand); }
+.ex .ex-catalog ul { max-height: 18rem; overflow: auto; padding: .375rem; margin: -.375rem; }
+.ex .ex-catalog ul button, .ex .ex-problems button:not(.ex-primary) { display: flex; flex-wrap: wrap; justify-content: start; width: 100%; text-align:left; border: 0; border-bottom: var(--rule-ex); padding: .625rem; border-radius: 0; }
+.ex .ex-catalog ul button:focus-visible { position: relative; }
+.ex .ex-choices { display: grid; gap: 1.25rem; align-items: start; grid-template-columns: minmax(0,1fr) minmax(16rem, 40%); }
+.ex .ex-library .ex-choices { grid-template-columns: 1fr; }
+.ex .ex-library .ex-snippet { gap: .625rem; }
+.ex .ex-library pre { font-size: .75rem; }
+.ex .ex-catalog[data-design=B] li button {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) 1fr minmax(0, 2fr);
+  overflow-wrap: anywhere;
+}
+.ex .ex-draft {
+  display: grid;
+  gap: .125rem;
+  padding: .625rem .75rem;
+  border-inline-start: .25rem solid var(--tone-saffron-border);
+  background: var(--tone-saffron-bg);
+  color: var(--tone-saffron-fg);
+  font-size: .8125rem;
+}
+.ex .ex-draft strong { font-size: .875rem; font-weight: 650; }
+.ex .ex-catalog[data-design=C] { max-width: 52rem; margin-inline: auto; width: 100%; border-top: 2px solid var(--brand); box-shadow: var(--studio-e1); }
+.ex .ex-problems:not([data-design=A]) { border-top: 2px solid var(--brand); }
+.ex .ex-problems[data-design=B] > .ex-stack { display: flex; flex-flow: row wrap; align-items: center; }
+.ex .ex-problems[data-design=B] > .ex-stack > p { flex: 1 0 15rem; }
+.ex .ex-problem-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit,minmax(min(15rem,100%),1fr)); }
+.ex .ex-graph { container-type: inline-size; }
+.ex .ex-links { position: relative; }
+.ex .ex-links[data-visual=true] { padding-left: 3.5rem; }
+.ex .ex-arcs { position: absolute; left: 0; top: 0; width: 3.5rem; height: 100%; }
+.ex .ex-links li { display: flex; align-items: center; min-height: 82px; padding: .25rem 0; }
+.ex .ex-links button { flex-direction: column; align-items: start; gap: 0; width: 100%; text-align: left; padding: .5rem; font-size: .8125rem; line-height: 1.125rem; }
+.ex .ex-links button span { font-size: .75rem; font-weight: 400; }
+.ex .ex-links[data-visual=false] li { min-height: auto; padding: 0; }
+.ex .ex-links[data-visual=false] button { border: 0; border-radius: 0; border-top: var(--rule-ex); padding: .75rem .5rem; }
+.ex .ex-requires { padding-left: .875rem; margin-top: .25rem; }
+.ex .ex-stale-list { color: var(--saffron-ink); background: var(--saffron-wash); padding: .5rem; }
+.ex .ex-links[data-visual=true] button { border-radius: var(--studio-radius-pill); padding-inline: 1.25rem; }
+.ex .ex-links[data-visual=true] .ex-arcs { overflow: visible; z-index: 1; pointer-events: none; }
+.ex .ex-links[data-horizontal=true] { padding: 3.5rem 0 0; }
+.ex .ex-links[data-horizontal=true] .ex-arcs { width: 100%; height: 3.5rem; }
+.ex .ex-links[data-horizontal=true] ol { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); gap: 1rem; }
+.ex .ex-links[data-horizontal=true] li { align-items: stretch; padding: 0; }
+@media (width < 48rem) {
+  .ex .ex-library, .ex .ex-choices { grid-template-columns: minmax(0,1fr); }
+  .ex .ex-catalog { padding: 1rem; }
+  .ex .ex-catalog[data-design=B] li button { grid-template-columns: minmax(0,1fr) auto; }
+  .ex .ex-catalog[data-design=B] li button > span:last-child { grid-column: 1/-1; }
+  .ex .ex-code .cm-line { padding-inline: .5rem; }
+}
+@media (forced-colors:active) {
+  .ex .ex-code:focus-within { outline: 3px solid CanvasText; }
+  .ex .ex-code .glacier-cm-host:focus-within::after { border: 3px solid CanvasText; }
+  .ex .ex-code .cm-activeLineGutter { border-inline-start: 3px solid Highlight; }
+  .ex .ex-code .cm-content::selection, .ex .ex-code .cm-content ::selection { background: Highlight; color: HighlightText; }
+}
+.ex .ex-library .ex-catalog ul { max-height: 12.5rem; }
+.ex .ex-catalog input::placeholder { color: var(--ink-3); }
+@media (width < 48rem) {
+  .ex .ex-code .glacier-cm-host { height: 20rem; }
+  .ex .ex-code .ex-file { padding-inline: .625rem; }
+  .ex .ex-score { margin-top: .75rem; }
+  .ex .ex-code .ex-file .ex-mono { font-size: .75rem; }
+  .ex .ex-catalog, .ex .ex-snippet { gap: .5rem; }
+  .ex .ex-catalog .ex-choices { gap: .875rem; }
+  .ex .ex-catalog .ex-choices ul { max-height: 9rem; }
+  .ex .ex-catalog[data-design=B] .ex-choices ul { max-height: 13rem; }
+  .ex:has(.ex-catalog[data-design=B]) {
+    padding-top: .625rem;
+    .ex-header { padding-bottom: .5rem; }
+    .ex-header .ex-line { gap: .375rem; }
+    .ex-header .ex-line:first-child { margin-bottom: .5rem; }
+    .ex-source-status { padding-block: 0; }
+    .ex-score { margin-top: .5rem; }
+    .ex-catalog { padding: .75rem; gap: .375rem; }
+    .ex-snippet { gap: .375rem; }
+    .ex-draft { padding: .375rem .5rem; gap: 0; }
+    .ex-catalog .ex-choices { gap: .625rem; }
+    .ex-catalog .ex-snippet summary { padding-block: .5rem; }
+  }
+  .ex .ex-catalog[data-design=B] li button { min-height: 4rem; }
+  .ex .ex-catalog .ex-choices button { row-gap: .125rem; }
+  .ex .ex-catalog .ex-group { gap: .375rem; }
+  .ex .ex-catalog input[type=search] { flex-basis: 8rem; }
+  .ex .ex-catalog .ex-snippet summary { padding-block: .5rem; }
+  .ex .ex-catalog label { min-height: 2.25rem; }
+}

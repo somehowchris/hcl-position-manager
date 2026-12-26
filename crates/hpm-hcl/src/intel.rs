@@ -515,6 +515,9 @@ pub struct LiveGraphDto {
 // UTF-8 <-> UTF-16 Offset & Line/Column Mapper (Zero Panics, Zero Clones)
 // ============================================================================
 
+/// Sparse byte-stride between intra-line UTF-8 -> UTF-16 checkpoints on non-ASCII documents.
+const UTF16_CHECKPOINT_STRIDE: usize = 256;
+
 /// Owned precomputed UTF-8 <-> UTF-16 line-boundary index table suitable for caching across
 /// repeated cursor queries (`hover` / `complete` / `definition`) without re-scanning the source.
 #[derive(Debug)]
@@ -523,6 +526,9 @@ pub struct Utf16LineIndex {
     line_byte_starts: Vec<usize>,
     /// Cumulative UTF-16 code unit offset of the start of each 0-based line.
     line_utf16_starts: Vec<usize>,
+    /// Sparse `(byte_offset, utf16_offset)` char-boundary checkpoints every `>= 256` bytes for
+    /// non-ASCII documents (strictly empty for pure-ASCII documents so ASCII incurs zero cost).
+    non_ascii_checkpoints: Vec<(usize, usize)>,
     /// Total UTF-16 code units in the indexed document.
     total_utf16: usize,
 }
@@ -538,6 +544,7 @@ impl Utf16LineIndex {
         line_byte_starts.push(0);
         line_utf16_starts.push(0);
 
+        let mut non_ascii_checkpoints = Vec::new();
         let total_utf16 = if text.is_ascii() {
             for (idx, &b) in text.as_bytes().iter().enumerate() {
                 if b == b'\n' {
@@ -548,12 +555,22 @@ impl Utf16LineIndex {
             }
             text.len()
         } else {
+            if text.len() >= UTF16_CHECKPOINT_STRIDE {
+                non_ascii_checkpoints.reserve(text.len() / UTF16_CHECKPOINT_STRIDE);
+            }
             let mut utf16_acc = 0usize;
+            let mut last_cp_byte = 0usize;
             for (byte_idx, ch) in text.char_indices() {
+                if byte_idx.saturating_sub(last_cp_byte) >= UTF16_CHECKPOINT_STRIDE {
+                    non_ascii_checkpoints.push((byte_idx, utf16_acc));
+                    last_cp_byte = byte_idx;
+                }
                 utf16_acc = utf16_acc.saturating_add(ch.len_utf16());
                 if ch == '\n' {
-                    line_byte_starts.push(byte_idx.saturating_add(1));
+                    let next_byte = byte_idx.saturating_add(1);
+                    line_byte_starts.push(next_byte);
                     line_utf16_starts.push(utf16_acc);
+                    last_cp_byte = next_byte;
                 }
             }
             utf16_acc
@@ -562,6 +579,7 @@ impl Utf16LineIndex {
         Self {
             line_byte_starts,
             line_utf16_starts,
+            non_ascii_checkpoints,
             total_utf16,
         }
     }
@@ -655,8 +673,26 @@ impl<'a> Utf16Mapper<'a> {
         {
             safe.saturating_sub(line_byte_start)
         } else {
-            let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
-            prefix.chars().map(char::len_utf16).sum()
+            let (scan_start, base_col) = if !index.non_ascii_checkpoints.is_empty()
+                && safe.saturating_sub(line_byte_start) >= UTF16_CHECKPOINT_STRIDE
+            {
+                let pos = index
+                    .non_ascii_checkpoints
+                    .partition_point(|&(b, _)| b <= safe);
+                if let Some(&(cp_byte, cp_utf16)) = pos
+                    .checked_sub(1)
+                    .and_then(|i| index.non_ascii_checkpoints.get(i))
+                    && cp_byte >= line_byte_start
+                {
+                    (cp_byte, cp_utf16.saturating_sub(line_utf16_start))
+                } else {
+                    (line_byte_start, 0)
+                }
+            } else {
+                (line_byte_start, 0)
+            };
+            let tail = self.text.get(scan_start..safe).unwrap_or("");
+            base_col.saturating_add(tail.chars().map(char::len_utf16).sum::<usize>())
         };
 
         let utf16_offset = line_utf16_start.saturating_add(col_utf16);
@@ -709,11 +745,29 @@ impl<'a> Utf16Mapper<'a> {
                 .min(line_byte_end);
         }
 
-        let line_slice = self.text.get(line_byte_start..line_byte_end).unwrap_or("");
-        let mut acc = 0usize;
+        let (scan_byte, mut acc) =
+            if !index.non_ascii_checkpoints.is_empty() && target_col >= UTF16_CHECKPOINT_STRIDE {
+                let pos = index
+                    .non_ascii_checkpoints
+                    .partition_point(|&(_, u)| u <= utf16_offset);
+                if let Some(&(cp_byte, cp_utf16)) = pos
+                    .checked_sub(1)
+                    .and_then(|i| index.non_ascii_checkpoints.get(i))
+                    && cp_byte >= line_byte_start
+                    && cp_utf16 >= line_utf16_start
+                {
+                    (cp_byte, cp_utf16.saturating_sub(line_utf16_start))
+                } else {
+                    (line_byte_start, 0)
+                }
+            } else {
+                (line_byte_start, 0)
+            };
+
+        let line_slice = self.text.get(scan_byte..line_byte_end).unwrap_or("");
         for (rel_byte, ch) in line_slice.char_indices() {
             if acc >= target_col {
-                return line_byte_start.saturating_add(rel_byte);
+                return scan_byte.saturating_add(rel_byte);
             }
             acc = acc.saturating_add(ch.len_utf16());
         }
@@ -1504,61 +1558,95 @@ pub fn parse_best_effort(source: &str, cursor_byte: Option<usize>) -> AstArena {
         return raw.arena;
     }
 
+    recover_parsed_arena(source, cursor_byte, &raw.arena).unwrap_or(raw.arena)
+}
+
+/// Attempts offset-preserving patched recovery from an already-parsed [`AstArena`].
+///
+/// Skips the redundant raw re-parse performed by [`parse_best_effort`]; callers should invoke
+/// this only when the initial parse reported syntax errors. Returns `Some(recovered)` when the
+/// patched parse recovers at least as many top-level blocks as `raw_arena`.
+#[must_use]
+pub fn recover_parsed_arena(
+    source: &str,
+    cursor_byte: Option<usize>,
+    raw_arena: &AstArena,
+) -> Option<AstArena> {
     let patched = patch_incomplete_hcl(source, cursor_byte);
     let Ok(sf_patched) = SourceFile::new(FileId(0), "strategy.hcl", patched.as_str()) else {
-        return raw.arena;
+        return None;
     };
     let recovered = parse_source(&sf_patched);
-    if recovered.arena.top_blocks.len() >= raw.arena.top_blocks.len() {
-        recovered.arena
+    if recovered.arena.top_blocks.len() >= raw_arena.top_blocks.len() {
+        Some(recovered.arena)
     } else {
-        raw.arena
+        None
     }
+}
+
+/// Returns the byte range `(line_start, line_end)` that patched recovery blanks for `cursor_byte`.
+///
+/// Returns `None` when the cursor line is complete (meaning cursor-aware patching produces the
+/// exact same buffer as cursor-less patching).
+#[must_use]
+pub fn cursor_recovery_patch_key(source: &str, cursor_byte: usize) -> Option<(usize, usize)> {
+    let safe_cursor = source.floor_char_boundary(cursor_byte.min(source.len()));
+    let line_start = source
+        .get(..safe_cursor)
+        .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
+        .unwrap_or(0);
+    let line_end = source
+        .get(safe_cursor..)
+        .and_then(|s| s.find('\n').map(|rel| safe_cursor.saturating_add(rel)))
+        .unwrap_or(source.len());
+
+    let line_str = source.get(line_start..line_end).unwrap_or("");
+    let trimmed = line_str.trim();
+    let looks_incomplete = trimmed.ends_with('.')
+        || trimmed.ends_with("::")
+        || trimmed.ends_with('=')
+        || trimmed.ends_with('(')
+        || count_unescaped_quotes(line_str) % 2 == 1;
+    looks_incomplete.then_some((line_start, line_end))
 }
 
 /// Replaces an incomplete cursor line with equal-byte spaces/comment and balances trailing braces
 /// so earlier and later declarations retain their exact UTF-8 byte offsets.
 fn patch_incomplete_hcl(source: &str, cursor_byte: Option<usize>) -> String {
-    let mut bytes: Vec<u8> = source.as_bytes().to_vec();
-
-    if let Some(cursor) = cursor_byte {
-        let safe_cursor = source.floor_char_boundary(cursor.min(source.len()));
-        let line_start = source
-            .get(..safe_cursor)
-            .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
-            .unwrap_or(0);
-        let line_end = source
-            .get(safe_cursor..)
-            .and_then(|s| s.find('\n').map(|rel| safe_cursor.saturating_add(rel)))
-            .unwrap_or(source.len());
-
-        let line_str = source.get(line_start..line_end).unwrap_or("");
-        let trimmed = line_str.trim();
-        let looks_incomplete = trimmed.ends_with('.')
-            || trimmed.ends_with("::")
-            || trimmed.ends_with('=')
-            || trimmed.ends_with('(')
-            || count_unescaped_quotes(line_str) % 2 == 1;
-
-        if looks_incomplete {
-            for b in bytes.iter_mut().take(line_end).skip(line_start) {
-                if *b != b'\r' && *b != b'\n' {
-                    *b = b' ';
+    let mut out = String::with_capacity(source.len().saturating_add(16));
+    if let Some((line_start, line_end)) =
+        cursor_byte.and_then(|cursor| cursor_recovery_patch_key(source, cursor))
+    {
+        if let Some(prefix) = source.get(..line_start) {
+            out.push_str(prefix);
+        }
+        if let Some(line_bytes) = source.as_bytes().get(line_start..line_end) {
+            for &b in line_bytes {
+                if b == b'\r' {
+                    out.push('\r');
+                } else if b == b'\n' {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
                 }
             }
         }
+        if let Some(suffix) = source.get(line_end..) {
+            out.push_str(suffix);
+        }
+    } else {
+        out.push_str(source);
     }
 
-    let mut out = String::from_utf8(bytes).unwrap_or_else(|_| String::from(source));
-
-    // Balance any unclosed `{` braces at EOF.
+    // Balance any unclosed `{` braces at EOF. All syntax delimiters are ASCII (< 0x80) and never
+    // appear inside multi-byte UTF-8 continuation sequences, so a raw byte scan is exact.
     let mut brace_depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut in_comment = false;
-    for ch in out.chars() {
+    for &b in out.as_bytes() {
         if in_comment {
-            if ch == '\n' {
+            if b == b'\n' {
                 in_comment = false;
             }
             continue;
@@ -1566,18 +1654,18 @@ fn patch_incomplete_hcl(source: &str, cursor_byte: Option<usize>) -> String {
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
             continue;
         }
-        match ch {
-            '#' => in_comment = true,
-            '"' => in_string = true,
-            '{' => brace_depth = brace_depth.saturating_add(1),
-            '}' => brace_depth = brace_depth.saturating_sub(1),
+        match b {
+            b'#' => in_comment = true,
+            b'"' => in_string = true,
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
             _ => {}
         }
     }
@@ -1931,9 +2019,10 @@ fn append_smart_quick_fixes(
                 }
             } else if diag.message.contains("asset") {
                 let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
-                let refs: Vec<&str> = syms.assets.keys().map(String::as_str).collect();
                 let leaf = bad_unquoted.strip_prefix("asset.").unwrap_or(bad_unquoted);
-                if let Some((best, _)) = closest_match(leaf, &refs, 3) {
+                if let Some((best, _)) =
+                    closest_match_iter(leaf, syms.assets.keys().map(String::as_str), 3)
+                {
                     let replacement = if bad_unquoted.starts_with("asset.") {
                         format!("asset.{best}")
                     } else {
@@ -1950,11 +2039,12 @@ fn append_smart_quick_fixes(
                 }
             } else if diag.message.contains("position") {
                 let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
-                let refs: Vec<&str> = syms.positions.keys().map(String::as_str).collect();
                 let leaf = bad_unquoted
                     .strip_prefix("position.")
                     .unwrap_or(bad_unquoted);
-                if let Some((best, _)) = closest_match(leaf, &refs, 3) {
+                if let Some((best, _)) =
+                    closest_match_iter(leaf, syms.positions.keys().map(String::as_str), 3)
+                {
                     let replacement = if bad_unquoted.starts_with("position.") {
                         format!("position.{best}")
                     } else {
@@ -1971,18 +2061,17 @@ fn append_smart_quick_fixes(
                 }
             } else if diag.message.contains("registry")
                 && let Some(reg) = registry
+                && let Some((best, _)) =
+                    closest_match_iter(bad_unquoted, reg.iter_contracts().map(|c| c.id.as_str()), 3)
             {
-                let ids: Vec<&str> = reg.iter_contracts().map(|c| c.id.as_str()).collect();
-                if let Some((best, _)) = closest_match(bad_unquoted, &ids, 3) {
-                    out.push(QuickFixDto {
-                        title: format!("Replace with `{best}`"),
-                        applicability: QuickFixApplicability::MaybeIncorrect,
-                        edits: vec![QuickFixEditDto {
-                            span: mapper.span_to_dto(span),
-                            replacement: format!("\"{best}\""),
-                        }],
-                    });
-                }
+                out.push(QuickFixDto {
+                    title: format!("Replace with `{best}`"),
+                    applicability: QuickFixApplicability::MaybeIncorrect,
+                    edits: vec![QuickFixEditDto {
+                        span: mapper.span_to_dto(span),
+                        replacement: format!("\"{best}\""),
+                    }],
+                });
             }
         }
         _ => {}
@@ -2214,6 +2303,125 @@ pub fn complete_at_cursor_with_arena(
     }
 }
 
+const INTEL_EIP55_CACHE_SLOTS: usize = 512;
+
+type IntelEip55Slot = Option<(alloy_primitives::Address, [u8; 42])>;
+
+std::thread_local! {
+    static INTEL_EIP55_CACHE: std::cell::RefCell<Box<[IntelEip55Slot]>> =
+        std::cell::RefCell::new(vec![None; INTEL_EIP55_CACHE_SLOTS].into_boxed_slice());
+}
+
+#[inline]
+fn starts_with_ascii_ci(candidate: &str, prefix: &str) -> bool {
+    candidate
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    let Some((&first, rest)) = n.split_first() else {
+        return true;
+    };
+    let h = haystack.as_bytes();
+    let Some(max_start) = h.len().checked_sub(n.len()) else {
+        return false;
+    };
+    let first_lo = first.to_ascii_lowercase();
+    let first_hi = first.to_ascii_uppercase();
+    for (idx, &b) in h.iter().enumerate() {
+        if idx > max_start {
+            break;
+        }
+        if (b == first_lo || b == first_hi)
+            && h.get(idx.saturating_add(1)..idx.saturating_add(n.len()))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(rest))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn starts_with_dotted_ascii_ci(ns: &str, name: &str, prefix: &str) -> bool {
+    let p = prefix.as_bytes();
+    let ns_b = ns.as_bytes();
+    if let Some(head) = ns_b.get(..p.len()) {
+        return head.eq_ignore_ascii_case(p);
+    }
+    let Some((p_ns, p_rest)) = p.split_at_checked(ns_b.len()) else {
+        return false;
+    };
+    if !ns_b.eq_ignore_ascii_case(p_ns) {
+        return false;
+    }
+    let Some((&dot, p_name)) = p_rest.split_first() else {
+        return false;
+    };
+    dot == b'.'
+        && name
+            .as_bytes()
+            .get(..p_name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p_name))
+}
+
+#[inline]
+fn intel_eip55_slot(addr: alloy_primitives::Address) -> usize {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let w2 = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
+    let mixed = (w0 ^ w1.rotate_left(17) ^ w2.rotate_left(35)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    usize::try_from(mixed >> 55).unwrap_or(0)
+}
+
+#[inline]
+fn format_intel_eip55_cached(addr: alloy_primitives::Address) -> [u8; 42] {
+    let slot = intel_eip55_slot(addr);
+    INTEL_EIP55_CACHE.with(|cell| {
+        if let Ok(mut table) = cell.try_borrow_mut()
+            && let Some(entry) = table.get_mut(slot)
+        {
+            if let Some((cached_addr, cached_buf)) = *entry
+                && cached_addr == addr
+            {
+                return cached_buf;
+            }
+            let checksum = addr.to_checksum(None);
+            let buf = <[u8; 42]>::try_from(checksum.as_bytes()).unwrap_or([b'0'; 42]);
+            *entry = Some((addr, buf));
+            return buf;
+        }
+        let checksum = addr.to_checksum(None);
+        <[u8; 42]>::try_from(checksum.as_bytes()).unwrap_or([b'0'; 42])
+    })
+}
+
 fn complete_contract_methods(
     contract_alias: &str,
     prefix: &str,
@@ -2228,16 +2436,10 @@ fn complete_contract_methods(
         return Vec::new();
     };
 
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     for funcs in abi.functions.values() {
         for func in funcs {
-            if !prefix.is_empty()
-                && !func
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-            {
+            if !prefix.is_empty() && !starts_with_ascii_ci(func.name.as_str(), prefix) {
                 continue;
             }
             let sig = format_abi_signature(func);
@@ -2287,7 +2489,6 @@ fn complete_string_attr_value(
     registry: Option<&ContractRegistry>,
 ) -> Vec<CompletionItemDto> {
     let mut items = Vec::new();
-    let prefix_lower = prefix.to_ascii_lowercase();
 
     match attr_name {
         "chain" | "source_chain" | "dest_chain" => {
@@ -2297,7 +2498,7 @@ fn complete_string_attr_value(
                 ("arbitrum", "Arbitrum One (chain_id 42161)"),
                 ("optimism", "OP Mainnet (chain_id 10)"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2312,7 +2513,7 @@ fn complete_string_attr_value(
                     "Sequential EIP-1559 EOA calldata transactions",
                 ),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2328,7 +2529,7 @@ fn complete_string_attr_value(
                     "Run source chain first; defer all destination waves",
                 ),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2347,7 +2548,7 @@ fn complete_string_attr_value(
                 ("debt", "Protocol debt liability token"),
                 ("bridge_intent", "Cross-chain bridge settlement receipt"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 45));
                 }
             }
@@ -2362,7 +2563,7 @@ fn complete_string_attr_value(
                 ("lending_supply", "Lending market collateral supply"),
                 ("yield_tokenization", "Principal/yield token split layer"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 40));
                 }
             }
@@ -2372,7 +2573,7 @@ fn complete_string_attr_value(
                 ("1.0.0", "Imperative Stage-1 HCL strategy schema"),
                 ("2.0.0", "Declarative desired-state strategy schema"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2388,7 +2589,7 @@ fn complete_string_attr_value(
                     "Allow all supported chains & verified protocols",
                 ),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 40));
                 }
             }
@@ -2396,12 +2597,7 @@ fn complete_string_attr_value(
         "source" => {
             if let Some(cat) = catalog {
                 for info in cat.iter_modules() {
-                    if !prefix.is_empty()
-                        && !info
-                            .path
-                            .to_ascii_lowercase()
-                            .contains(prefix_lower.as_str())
-                    {
+                    if !prefix.is_empty() && !contains_ascii_ci(info.path.as_str(), prefix) {
                         continue;
                     }
                     let protos = if info.protocols.is_empty() {
@@ -2428,7 +2624,7 @@ fn complete_string_attr_value(
         "template" => {
             // Local templates + imported module templates
             for (name, tpl) in &syms.templates {
-                if name.to_ascii_lowercase().contains(prefix_lower.as_str()) {
+                if contains_ascii_ci(name.as_str(), prefix) {
                     let params_doc = format_param_list(&tpl.params);
                     items.push(CompletionItemDto {
                         label: String::from(name.as_str()),
@@ -2447,11 +2643,7 @@ fn complete_string_attr_value(
                         continue;
                     };
                     for (full_name, tpl) in cat.exported_templates_for_alias(&m.alias, src) {
-                        if !prefix.is_empty()
-                            && !full_name
-                                .to_ascii_lowercase()
-                                .contains(prefix_lower.as_str())
-                        {
+                        if !prefix.is_empty() && !contains_ascii_ci(full_name.as_str(), prefix) {
                             continue;
                         }
                         let params_doc = format_param_list(&tpl.params);
@@ -2487,25 +2679,40 @@ fn complete_string_attr_value(
                     {
                         continue;
                     }
-                    if !prefix.is_empty()
-                        && !contract
-                            .id
-                            .as_str()
-                            .to_ascii_lowercase()
-                            .contains(prefix_lower.as_str())
-                    {
+                    if !prefix.is_empty() && !contains_ascii_ci(contract.id.as_str(), prefix) {
                         continue;
                     }
+                    let checksum_buf = format_intel_eip55_cached(contract.address);
+                    let checksum = std::str::from_utf8(&checksum_buf).unwrap_or("");
+                    let proto = contract.protocol.as_str();
+                    let mut detail = String::with_capacity(
+                        proto
+                            .len()
+                            .saturating_add(chain_slug.len())
+                            .saturating_add(4),
+                    );
+                    detail.push_str(proto);
+                    detail.push_str(" · ");
+                    detail.push_str(chain_slug);
+                    let mut doc = String::with_capacity(
+                        proto
+                            .len()
+                            .saturating_add(chain_slug.len())
+                            .saturating_add(checksum.len())
+                            .saturating_add(9),
+                    );
+                    doc.push_str(proto);
+                    doc.push_str(" on ");
+                    doc.push_str(chain_slug);
+                    doc.push_str(" (`");
+                    doc.push_str(checksum);
+                    doc.push_str("`)");
                     items.push(CompletionItemDto {
                         label: String::from(contract.id.as_str()),
                         insert_text: String::from(contract.id.as_str()),
                         kind: CompletionKindDto::Contract,
-                        detail: format!("{} · {chain_slug}", contract.protocol),
-                        documentation: Some(format!(
-                            "{} on {chain_slug} (`{}`)",
-                            contract.protocol,
-                            contract.address.to_checksum(None)
-                        )),
+                        detail,
+                        documentation: Some(doc),
                         replace_span: None,
                         boost: 45,
                     });
@@ -2513,12 +2720,11 @@ fn complete_string_attr_value(
             }
         }
         "protocol" => {
-            let mut seen = BTreeSet::new();
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
             if let Some(cat) = catalog {
                 for info in cat.iter_modules() {
                     for proto in &info.protocols {
-                        if seen.insert(String::from(proto.as_str()))
-                            && proto.to_ascii_lowercase().contains(prefix_lower.as_str())
+                        if contains_ascii_ci(proto.as_str(), prefix) && seen.insert(proto.as_str())
                         {
                             items.push(value_item(proto.as_str(), info.path.as_str(), 40));
                         }
@@ -2535,9 +2741,7 @@ fn complete_string_attr_value(
                 "uniswap_v3",
                 "across_v3",
             ] {
-                if seen.insert(String::from(fallback_proto))
-                    && fallback_proto.starts_with(prefix_lower.as_str())
-                {
+                if starts_with_ascii_ci(fallback_proto, prefix) && seen.insert(fallback_proto) {
                     items.push(value_item(fallback_proto, "Built-in protocol", 35));
                 }
             }
@@ -2558,17 +2762,12 @@ fn complete_member_access(
     syms: &DocumentSymbols,
     catalog: Option<&ProtocolCatalogIndex>,
 ) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
 
     match root {
         "asset" => {
             for asset in syms.assets.values() {
-                if !asset
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(asset.name.as_str(), prefix) {
                     continue;
                 }
                 let chain = asset.chain.as_deref().unwrap_or("unknown");
@@ -2596,11 +2795,7 @@ fn complete_member_access(
         }
         "position" => {
             for pos in syms.positions.values() {
-                if !pos
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(pos.name.as_str(), prefix) {
                     continue;
                 }
                 let chain = pos.chain.as_deref().unwrap_or("unknown");
@@ -2622,11 +2817,7 @@ fn complete_member_access(
         }
         "module" => {
             for m in syms.modules.values() {
-                if !m
-                    .alias
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(m.alias.as_str(), prefix) {
                     continue;
                 }
                 let src = m.source.as_deref().unwrap_or("");
@@ -2646,11 +2837,7 @@ fn complete_member_access(
         }
         "var" | "input" | "variable" => {
             for inp in syms.inputs.values() {
-                if !inp
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(inp.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2669,11 +2856,7 @@ fn complete_member_access(
         }
         "locals" | "local" => {
             for loc in syms.locals.values() {
-                if !loc
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(loc.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2689,11 +2872,7 @@ fn complete_member_access(
         }
         "read" => {
             for r in syms.reads.values() {
-                if !r
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(r.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2709,11 +2888,7 @@ fn complete_member_access(
         }
         "action" => {
             for act in syms.actions.values() {
-                if !act
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(act.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2733,11 +2908,7 @@ fn complete_member_access(
         }
         "use" => {
             for u in syms.uses.values() {
-                if !u
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(u.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2762,12 +2933,10 @@ fn complete_member_access(
             {
                 for (full_name, tpl) in cat.exported_templates_for_alias(&m.alias, src) {
                     let suffix = full_name
-                        .strip_prefix(&format!("{other}."))
+                        .strip_prefix(other)
+                        .and_then(|rest| rest.strip_prefix('.'))
                         .unwrap_or(full_name.as_str());
-                    if suffix
-                        .to_ascii_lowercase()
-                        .starts_with(prefix_lower.as_str())
-                    {
+                    if starts_with_ascii_ci(suffix, prefix) {
                         items.push(CompletionItemDto {
                             label: String::from(suffix),
                             insert_text: String::from(suffix),
@@ -2809,7 +2978,7 @@ fn complete_use_param_keys(
     }
 
     // Collect already-specified keys in `params = { ... }` or `params { ... }`.
-    let mut existing = BTreeSet::new();
+    let mut existing: BTreeSet<&str> = BTreeSet::new();
     if let Some(params_attr) = arena.find_attr(use_block, "params")
         && let Some(expr) = arena.get_expr(params_attr.value)
         && let ExprKind::Object(entries) = expr.kind
@@ -2818,7 +2987,7 @@ fn complete_use_param_keys(
             if let ObjectKeyKind::Ident(sym) = entry.key
                 && let Some(k) = arena.resolve(sym)
             {
-                existing.insert(String::from(k));
+                existing.insert(k);
             }
         }
     }
@@ -2828,19 +2997,18 @@ fn complete_use_param_keys(
                 if let Some(a) = arena.get_attr(aid)
                     && let Some(k) = arena.resolve(a.key)
                 {
-                    existing.insert(String::from(k));
+                    existing.insert(k);
                 }
             }
         }
     }
 
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     for key in expected {
         if existing.contains(key.as_str()) {
             continue;
         }
-        if !prefix.is_empty() && !key.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(key.as_str(), prefix) {
             continue;
         }
         items.push(CompletionItemDto {
@@ -2868,7 +3036,6 @@ fn complete_expr_values(
     syms: &DocumentSymbols,
     catalog: Option<&ProtocolCatalogIndex>,
 ) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
 
     // Prioritize contextually relevant namespaces based on attribute key!
@@ -2906,20 +3073,17 @@ fn complete_expr_values(
 
     if wants_bool {
         for b in ["true", "false"] {
-            if b.starts_with(prefix_lower.as_str()) {
+            if starts_with_ascii_ci(b, prefix) {
                 items.push(value_item(b, "Boolean literal", 75));
             }
         }
     }
 
     for asset in syms.assets.values() {
-        let full = format!("asset.{}", asset.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str())
-            || asset
-                .name
-                .to_ascii_lowercase()
-                .starts_with(prefix_lower.as_str())
+        if starts_with_dotted_ascii_ci("asset", asset.name.as_str(), prefix)
+            || starts_with_ascii_ci(asset.name.as_str(), prefix)
         {
+            let full = format!("asset.{}", asset.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -2937,13 +3101,10 @@ fn complete_expr_values(
     }
 
     for pos in syms.positions.values() {
-        let full = format!("position.{}", pos.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str())
-            || pos
-                .name
-                .to_ascii_lowercase()
-                .starts_with(prefix_lower.as_str())
+        if starts_with_dotted_ascii_ci("position", pos.name.as_str(), prefix)
+            || starts_with_ascii_ci(pos.name.as_str(), prefix)
         {
+            let full = format!("position.{}", pos.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -2957,8 +3118,8 @@ fn complete_expr_values(
     }
 
     for inp in syms.inputs.values() {
-        let full = format!("var.{}", inp.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+        if starts_with_dotted_ascii_ci("var", inp.name.as_str(), prefix) {
+            let full = format!("var.{}", inp.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -2972,8 +3133,8 @@ fn complete_expr_values(
     }
 
     for loc in syms.locals.values() {
-        let full = format!("locals.{}", loc.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+        if starts_with_dotted_ascii_ci("locals", loc.name.as_str(), prefix) {
+            let full = format!("locals.{}", loc.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -2988,11 +3149,7 @@ fn complete_expr_values(
 
     // All 19 Stage-0 pure builtins.
     for spec in BUILTIN_SPECS {
-        if spec
-            .name
-            .to_ascii_lowercase()
-            .starts_with(prefix_lower.as_str())
-        {
+        if starts_with_ascii_ci(spec.name, prefix) {
             items.push(CompletionItemDto {
                 label: String::from(spec.name),
                 insert_text: format!("{}()", spec.name),
@@ -3007,13 +3164,9 @@ fn complete_expr_values(
 
     // Contract namespaces for `call = ...`
     if attr_key == Some("call") {
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for c in syms.contracts.values() {
-            if seen.insert(String::from(c.alias.as_str()))
-                && c.alias
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-            {
+            if starts_with_ascii_ci(c.alias.as_str(), prefix) && seen.insert(c.alias.as_str()) {
                 items.push(CompletionItemDto {
                     label: format!("{}::", c.alias),
                     insert_text: format!("{}::", c.alias),
@@ -3031,10 +3184,8 @@ fn complete_expr_values(
                     && let Some(info) = cat.get_module(src)
                 {
                     for c in &info.contracts {
-                        if seen.insert(String::from(c.alias.as_str()))
-                            && c.alias
-                                .to_ascii_lowercase()
-                                .starts_with(prefix_lower.as_str())
+                        if starts_with_ascii_ci(c.alias.as_str(), prefix)
+                            && seen.insert(c.alias.as_str())
                         {
                             items.push(CompletionItemDto {
                                 label: format!("{}::", c.alias),
@@ -3064,7 +3215,6 @@ fn complete_block_body(
     prefix: &str,
     existing_attrs: &BTreeSet<String>,
 ) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
 
     let allowed = if kind == BlockKind::Use {
@@ -3077,7 +3227,7 @@ fn complete_block_body(
         if existing_attrs.contains(attr) {
             continue;
         }
-        if !prefix.is_empty() && !attr.starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(attr, prefix) {
             continue;
         }
         let insert_text = if attr == "params" {
@@ -3100,7 +3250,7 @@ fn complete_block_body(
         let Some(kw) = nested.keyword() else {
             continue;
         };
-        if !prefix.is_empty() && !kw.starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(kw, prefix) {
             continue;
         }
         let summary = block_schema_summary(kw);
@@ -3119,13 +3269,12 @@ fn complete_block_body(
 }
 
 fn complete_top_level_blocks(prefix: &str) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     for spec in BLOCK_SCHEMAS {
         if !matches!(spec.category, "top_level" | "action") {
             continue;
         }
-        if !prefix.is_empty() && !spec.kind.starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(spec.kind, prefix) {
             continue;
         }
         let insert_text = if spec.kind == "locals" {
@@ -4079,6 +4228,99 @@ pub fn extract_ast_fallback_graph(
     extract_ast_fallback_graph_from_arena(&arena, mapper, diagnostics)
 }
 
+/// Extracts [`LiveGraphSummaryDto`] metrics directly from an already-parsed [`AstArena`].
+///
+/// Matches [`extract_ast_fallback_graph_from_arena`]'s `.summary` without allocating per-block
+/// [`LiveGraphNodeDto`], [`LiveGraphEdgeDto`], or UTF-16 spans.
+#[must_use]
+pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSummaryDto {
+    let mut chains_set: BTreeSet<&str> = BTreeSet::new();
+    let mut position_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(name) = first_block_label(arena, block)
+        {
+            position_ids.insert(name);
+        }
+    }
+
+    let mut node_count = 0usize;
+    let mut edge_count = 0usize;
+    let mut position_count = 0usize;
+    let mut action_count = 0usize;
+
+    for block in arena.blocks(&arena.top_blocks) {
+        if first_block_label(arena, block).is_none() {
+            continue;
+        }
+        match block.kind {
+            BlockKind::Position => {
+                node_count = node_count.saturating_add(1);
+                position_count = position_count.saturating_add(1);
+                let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
+                chains_set.insert(chain);
+                if let Some(parent_name) = find_traversal_leaf_attr_str(arena, block, "parent")
+                    && position_ids.contains(parent_name)
+                {
+                    edge_count = edge_count.saturating_add(1);
+                }
+            }
+            BlockKind::Use => {
+                node_count = node_count.saturating_add(1);
+                action_count = action_count.saturating_add(1);
+                let (chain_opt, parent_opt) = extract_use_params_hints_str(arena, block);
+                chains_set.insert(chain_opt.unwrap_or("unknown"));
+                if let Some(parent_name) = parent_opt
+                    && position_ids.contains(parent_name)
+                {
+                    edge_count = edge_count.saturating_add(1);
+                }
+            }
+            BlockKind::Read => {
+                node_count = node_count.saturating_add(1);
+                action_count = action_count.saturating_add(1);
+                let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
+                chains_set.insert(chain);
+            }
+            BlockKind::Action(_) => {
+                node_count = node_count.saturating_add(1);
+                action_count = action_count.saturating_add(1);
+                let chain = find_string_attr(arena, block, "chain")
+                    .or_else(|| find_string_attr(arena, block, "source_chain"))
+                    .unwrap_or("unknown");
+                chains_set.insert(chain);
+                if let Some(dest) = find_string_attr(arena, block, "dest_chain") {
+                    chains_set.insert(dest);
+                }
+                if let Some(p) = find_traversal_leaf_attr_str(arena, block, "position")
+                    && position_ids.contains(p)
+                {
+                    edge_count = edge_count.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let chains: Vec<String> = chains_set.into_iter().map(String::from).collect();
+    LiveGraphSummaryDto {
+        node_count,
+        edge_count,
+        position_count,
+        action_count,
+        wave_count: usize::from(node_count > 0),
+        bundle_count: 0,
+        async_boundary_count: 0,
+        chains,
+        pooled_reads: 0,
+        coalesced_approvals: 0,
+        netted_flows: 0,
+        merged_swaps: 0,
+        eliminated_bridges: 0,
+    }
+}
+
 /// Extracts a structural [`LiveGraphDto`] from an already-parsed [`AstArena`] without re-parsing.
 #[must_use]
 #[expect(
@@ -4415,9 +4657,17 @@ fn find_u8_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<u8> {
     }
 }
 
-fn find_traversal_leaf_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
+fn find_traversal_leaf_attr_str<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+    key: &str,
+) -> Option<&'a str> {
     let attr = arena.find_attr(block, key)?;
-    traversal_leaf(arena, attr.value)
+    traversal_leaf_str(arena, attr.value)
+}
+
+fn find_traversal_leaf_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
+    find_traversal_leaf_attr_str(arena, block, key).map(String::from)
 }
 
 fn find_traversal_full_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
@@ -4425,18 +4675,18 @@ fn find_traversal_full_attr(arena: &AstArena, block: &BlockNode, key: &str) -> O
     traversal_full(arena, attr.value)
 }
 
-fn traversal_leaf(arena: &AstArena, expr_id: ExprId) -> Option<String> {
+fn traversal_leaf_str(arena: &AstArena, expr_id: ExprId) -> Option<&str> {
     let expr = arena.get_expr(expr_id)?;
     match expr.kind {
         ExprKind::Traversal { ops, .. } => {
             let last = arena.traversal_ops(ops).last()?;
             if let TraversalOpKind::GetAttr(sym) = last.kind {
-                arena.resolve(sym).map(String::from)
+                arena.resolve(sym)
             } else {
                 None
             }
         }
-        ExprKind::String(sym) | ExprKind::Var(sym) => arena.resolve(sym).map(String::from),
+        ExprKind::String(sym) | ExprKind::Var(sym) => arena.resolve(sym),
         _ => None,
     }
 }
@@ -4465,12 +4715,12 @@ fn traversal_full(arena: &AstArena, expr_id: ExprId) -> Option<String> {
     }
 }
 
-fn extract_use_params_hints(
-    arena: &AstArena,
+fn extract_use_params_hints_str<'a>(
+    arena: &'a AstArena,
     use_block: &BlockNode,
-) -> (Option<String>, Option<String>) {
-    let mut chain: Option<String> = None;
-    let mut parent: Option<String> = None;
+) -> (Option<&'a str>, Option<&'a str>) {
+    let mut chain: Option<&'a str> = None;
+    let mut parent: Option<&'a str> = None;
 
     if let Some(params_attr) = arena.find_attr(use_block, "params")
         && let Some(expr) = arena.get_expr(params_attr.value)
@@ -4484,9 +4734,9 @@ fn extract_use_params_hints(
                     && let Some(v) = arena.get_expr(entry.value)
                     && let ExprKind::String(s) = v.kind
                 {
-                    chain = arena.resolve(s).map(String::from);
+                    chain = arena.resolve(s);
                 } else if k == "parent" {
-                    parent = traversal_leaf(arena, entry.value);
+                    parent = traversal_leaf_str(arena, entry.value);
                 }
             }
         }
@@ -4496,17 +4746,25 @@ fn extract_use_params_hints(
         && let Some(tpl) = find_string_attr(arena, use_block, "template")
     {
         if tpl.contains("_base") {
-            chain = Some(String::from("base"));
+            chain = Some("base");
         } else if tpl.contains("_mainnet") {
-            chain = Some(String::from("mainnet"));
+            chain = Some("mainnet");
         } else if tpl.contains("_arbitrum") {
-            chain = Some(String::from("arbitrum"));
+            chain = Some("arbitrum");
         } else if tpl.contains("_optimism") {
-            chain = Some(String::from("optimism"));
+            chain = Some("optimism");
         }
     }
 
     (chain, parent)
+}
+
+fn extract_use_params_hints(
+    arena: &AstArena,
+    use_block: &BlockNode,
+) -> (Option<String>, Option<String>) {
+    let (chain, parent) = extract_use_params_hints_str(arena, use_block);
+    (chain.map(String::from), parent.map(String::from))
 }
 
 fn find_enclosing_block(arena: &AstArena, byte_offset: usize) -> Option<&BlockNode> {
@@ -5057,9 +5315,91 @@ fn closest_match<'a>(
     candidates: &[&'a str],
     max_dist: usize,
 ) -> Option<(&'a str, usize)> {
-    if needle.is_empty() || needle.len() > 64 {
+    closest_match_iter(needle, candidates.iter().copied(), max_dist)
+}
+
+fn closest_match_iter<'a, I>(
+    needle: &str,
+    candidates: I,
+    max_dist: usize,
+) -> Option<(&'a str, usize)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if needle.is_empty() || needle.len() > 64 || max_dist == 0 {
         return None;
     }
+    if needle.is_ascii() {
+        closest_match_ascii_iter(needle, candidates, max_dist)
+    } else {
+        closest_match_unicode_iter(needle, candidates, max_dist)
+    }
+}
+
+/// Fast ASCII candidate matcher using an `O(L)` edit-distance-1 check when `current_limit == 1`
+/// and Myers' 1999 64-bit bit-parallel Levenshtein algorithm for `1 <= len <= 64`.
+fn closest_match_ascii_iter<'a, I>(
+    needle: &str,
+    candidates: I,
+    max_dist: usize,
+) -> Option<(&'a str, usize)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let needle_bytes = needle.as_bytes();
+    let m = needle_bytes.len();
+    let mut peq = [0u64; 128];
+    if max_dist > 1 {
+        for (i, &b) in needle_bytes.iter().enumerate() {
+            if let Some(slot) = peq.get_mut(usize::from(b)) {
+                *slot |= 1u64 << i;
+            }
+        }
+    }
+
+    let mut best: Option<(&'a str, usize)> = None;
+    let mut current_limit = max_dist;
+
+    for cand in candidates {
+        if cand == needle || cand.len() > 64 {
+            continue;
+        }
+        let dist = if cand.is_ascii() {
+            let cand_bytes = cand.as_bytes();
+            let n = cand_bytes.len();
+            if m.abs_diff(n) > current_limit {
+                continue;
+            }
+            if current_limit == 1 {
+                is_edit_dist_one_bytes(needle_bytes, cand_bytes).then_some(1)
+            } else {
+                myers_64_ascii(&peq, m, cand_bytes, current_limit)
+            }
+        } else {
+            levenshtein_utf8_str_bounded(needle, cand, current_limit)
+        };
+
+        if let Some(d) = dist {
+            best = Some((cand, d));
+            if d <= 1 {
+                // `cand != needle` implies `d >= 1`, so distance 1 is optimal and preserves
+                // first-candidate tie-breaking.
+                break;
+            }
+            current_limit = d.saturating_sub(1);
+        }
+    }
+    best
+}
+
+fn closest_match_unicode_iter<'a, I>(
+    needle: &str,
+    candidates: I,
+    max_dist: usize,
+) -> Option<(&'a str, usize)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     let mut a_buf = ['\0'; 64];
     let mut m = 0usize;
     for ch in needle.chars() {
@@ -5075,7 +5415,7 @@ fn closest_match<'a>(
     let mut best: Option<(&'a str, usize)> = None;
     let mut current_limit = max_dist;
 
-    for &cand in candidates {
+    for cand in candidates {
         if cand == needle || cand.len() > 64 {
             continue;
         }
@@ -5100,14 +5440,93 @@ fn closest_match<'a>(
         {
             best = Some((cand, d));
             if d <= 1 {
-                // `cand != needle` implies `d >= 1`, so distance 1 is optimal and preserves
-                // first-candidate tie-breaking.
                 break;
             }
             current_limit = d.saturating_sub(1);
         }
     }
     best
+}
+
+/// Cold fallback for comparing an ASCII needle (`len <= 64`) against a non-ASCII UTF-8 candidate.
+#[cold]
+fn levenshtein_utf8_str_bounded(needle: &str, cand: &str, limit: usize) -> Option<usize> {
+    let mut a_buf = ['\0'; 64];
+    let mut m = 0usize;
+    for ch in needle.chars() {
+        let slot = a_buf.get_mut(m)?;
+        *slot = ch;
+        m = m.saturating_add(1);
+    }
+    let mut b_buf = ['\0'; 64];
+    let mut n = 0usize;
+    for ch in cand.chars() {
+        let slot = b_buf.get_mut(n)?;
+        *slot = ch;
+        n = n.saturating_add(1);
+    }
+    if m.abs_diff(n) > limit {
+        return None;
+    }
+    let mut prev = [0usize; 65];
+    let mut curr = [0usize; 65];
+    levenshtein_bounded(
+        a_buf.get(..m)?,
+        b_buf.get(..n)?,
+        limit,
+        &mut prev,
+        &mut curr,
+    )
+}
+
+/// Returns `true` iff the exact Levenshtein edit distance between ASCII slices `a` and `b` is `1`.
+#[inline]
+fn is_edit_dist_one_bytes(a: &[u8], b: &[u8]) -> bool {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > 1 {
+        return false;
+    }
+    let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    if common == m && common == n {
+        return false;
+    }
+    match m.cmp(&n) {
+        core::cmp::Ordering::Equal => {
+            let next = common.saturating_add(1);
+            a.get(next..) == b.get(next..)
+        }
+        core::cmp::Ordering::Less => a.get(common..) == b.get(common.saturating_add(1)..),
+        core::cmp::Ordering::Greater => a.get(common.saturating_add(1)..) == b.get(common..),
+    }
+}
+
+/// Branchless Myers 64-bit bit-parallel Levenshtein distance for ASCII strings (`1 <= m <= 64`).
+///
+/// Returns `Some(d)` iff `d <= limit`.
+#[inline]
+fn myers_64_ascii(peq: &[u64; 128], m: usize, cand: &[u8], limit: usize) -> Option<usize> {
+    let high_bit = 1u64 << m.saturating_sub(1);
+    let mut pv = u64::MAX;
+    let mut mv = 0u64;
+    let mut score = m;
+
+    for &b in cand {
+        let eq = peq.get(usize::from(b)).copied().unwrap_or(0);
+        let xv = eq | mv;
+        let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
+        let mut ph = mv | !(xh | pv);
+        let mut mh = pv & xh;
+        score = score
+            .saturating_add(usize::from((ph & high_bit) != 0))
+            .saturating_sub(usize::from((mh & high_bit) != 0));
+        ph = (ph << 1) | 1;
+        mh <<= 1;
+        pv = mh | !(xv | ph);
+        mv = ph & xv;
+    }
+
+    (score <= limit).then_some(score)
 }
 
 /// Stack-allocated banded Levenshtein edit distance returning `Some(d)` iff `d <= limit`.
@@ -5130,7 +5549,9 @@ fn levenshtein_bounded(
         return (m <= limit).then_some(m);
     }
     let inf = limit.saturating_add(1);
-    for (j, slot) in prev.iter_mut().take(n.saturating_add(1)).enumerate() {
+    let mut prev_row: &mut [usize; 65] = prev;
+    let mut curr_row: &mut [usize; 65] = curr;
+    for (j, slot) in prev_row.iter_mut().take(n.saturating_add(1)).enumerate() {
         *slot = j;
     }
 
@@ -5140,14 +5561,14 @@ fn levenshtein_bounded(
         let j_hi = i.saturating_add(limit).saturating_add(1).min(n);
 
         if j_lo == 0 {
-            if let Some(c0) = curr.first_mut() {
+            if let Some(c0) = curr_row.first_mut() {
                 *c0 = row;
             }
-        } else if let Some(slot) = curr.get_mut(j_lo) {
+        } else if let Some(slot) = curr_row.get_mut(j_lo) {
             *slot = inf;
         }
         if j_hi < n
-            && let Some(slot) = curr.get_mut(j_hi.saturating_add(1))
+            && let Some(slot) = curr_row.get_mut(j_hi.saturating_add(1))
         {
             *slot = inf;
         }
@@ -5157,11 +5578,15 @@ fn levenshtein_bounded(
             let j = j_lo.saturating_add(offset);
             let j_next = j.saturating_add(1);
             let cost = usize::from(ac != bc);
-            let del = prev.get(j_next).copied().unwrap_or(inf).saturating_add(1);
-            let ins = curr.get(j).copied().unwrap_or(inf).saturating_add(1);
-            let sub = prev.get(j).copied().unwrap_or(inf).saturating_add(cost);
+            let del = prev_row
+                .get(j_next)
+                .copied()
+                .unwrap_or(inf)
+                .saturating_add(1);
+            let ins = curr_row.get(j).copied().unwrap_or(inf).saturating_add(1);
+            let sub = prev_row.get(j).copied().unwrap_or(inf).saturating_add(cost);
             let cell = del.min(ins).min(sub);
-            if let Some(slot) = curr.get_mut(j_next) {
+            if let Some(slot) = curr_row.get_mut(j_next) {
                 *slot = cell;
             }
             if cell < row_min {
@@ -5171,10 +5596,10 @@ fn levenshtein_bounded(
         if row_min > limit {
             return None;
         }
-        core::mem::swap(prev, curr);
+        (prev_row, curr_row) = (curr_row, prev_row);
     }
 
-    let dist = prev.get(n).copied().unwrap_or(inf);
+    let dist = prev_row.get(n).copied().unwrap_or(inf);
     (dist <= limit).then_some(dist)
 }
 
@@ -5188,6 +5613,285 @@ mod tests {
 
     use super::*;
     use crate::{CompileMode, CompileOptions, ModuleResolutionPolicy, compile_str};
+
+    #[test]
+    fn ascii_ci_matchers_match_naive_to_ascii_lowercase_across_boundaries() {
+        let candidates = [
+            "",
+            "a",
+            "A",
+            "asset",
+            "Asset_USDC",
+            "AAVE_v3_Pool",
+            "héllo",
+            "HÉLLO",
+            "🚀usdc",
+            "a.b",
+            "position.long_name_123",
+        ];
+        let prefixes = [
+            "",
+            "a",
+            "A",
+            "ass",
+            "ASS",
+            "asset",
+            "ASSET.",
+            "asset.",
+            "asset_",
+            "asset.usdc",
+            "ASSET.USDC",
+            "aave",
+            "V3",
+            "pool",
+            "h",
+            "H",
+            "hé",
+            "HÉ",
+            "hÉ",
+            "🚀",
+            "🚀US",
+            "too_long_prefix_exceeding_everything_here",
+        ];
+
+        for &cand in &candidates {
+            let cand_lower = cand.to_ascii_lowercase();
+            for &pref in &prefixes {
+                let pref_lower = pref.to_ascii_lowercase();
+                assert_eq!(
+                    starts_with_ascii_ci(cand, pref),
+                    cand_lower.starts_with(pref_lower.as_str()),
+                    "starts_with_ascii_ci mismatch for cand={cand:?}, pref={pref:?}"
+                );
+                assert_eq!(
+                    contains_ascii_ci(cand, pref),
+                    cand_lower.contains(pref_lower.as_str()),
+                    "contains_ascii_ci mismatch for cand={cand:?}, pref={pref:?}"
+                );
+            }
+        }
+
+        let namespaces = ["", "asset", "position", "var", "locals", "Éx"];
+        let names = ["", "usdc", "WETH_Base", "é_tok", "🚀x", "a.b"];
+        let dotted_prefixes = [
+            "",
+            "a",
+            "AS",
+            "asset",
+            "ASSET",
+            "asset.",
+            "ASSET.",
+            "asset_",
+            "asset.u",
+            "ASSET.USDC",
+            "asset.usdc_extra",
+            "position.weth",
+            "POSITION.WETH_BASE",
+            "var.",
+            "locals.é",
+            "ÉX.🚀X",
+            "éx.🚀x",
+            ".",
+            ".usdc",
+            ".a.b",
+        ];
+        for &ns in &namespaces {
+            for &name in &names {
+                let full_lower = format!("{ns}.{name}").to_ascii_lowercase();
+                for &pref in &dotted_prefixes {
+                    let pref_lower = pref.to_ascii_lowercase();
+                    assert_eq!(
+                        starts_with_dotted_ascii_ci(ns, name, pref),
+                        full_lower.starts_with(pref_lower.as_str()),
+                        "starts_with_dotted_ascii_ci mismatch for ns={ns:?}, name={name:?}, pref={pref:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intel_eip55_cache_matches_to_checksum_across_hits_evictions_and_collisions() {
+        // Exercise > 2x cache capacity (1,200 distinct addresses) to force hits, slot collisions,
+        // and evictions across every byte of the 20-byte address.
+        let mut addrs = Vec::with_capacity(1_200);
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for i in 0u32..1_200 {
+            let mut raw = [0u8; 20];
+            if i == 0 {
+                // Zero address
+            } else if i == 1 {
+                raw = [0xff; 20];
+            } else if i < 600 {
+                // Sequential addresses differing only in trailing bytes
+                let bytes = i.to_be_bytes();
+                if let Some(tail) = raw.get_mut(16..20) {
+                    tail.copy_from_slice(&bytes);
+                }
+            } else {
+                let a = next_u64().to_le_bytes();
+                let b = next_u64().to_le_bytes();
+                let c = next_u64().to_le_bytes();
+                if let Some(p0) = raw.get_mut(0..8) {
+                    p0.copy_from_slice(&a);
+                }
+                if let Some(p1) = raw.get_mut(8..16) {
+                    p1.copy_from_slice(&b);
+                }
+                if let Some(p2) = raw.get_mut(16..20)
+                    && let Some(c4) = c.get(0..4)
+                {
+                    p2.copy_from_slice(c4);
+                }
+            }
+            addrs.push(alloy_primitives::Address::from(raw));
+        }
+
+        // First pass: cold misses + evictions.
+        for &addr in &addrs {
+            let cached = format_intel_eip55_cached(addr);
+            let expected = addr.to_checksum(None);
+            assert_eq!(
+                std::str::from_utf8(&cached).unwrap(),
+                expected,
+                "EIP-55 cache cold/eviction mismatch for {addr:?}"
+            );
+        }
+        // Second pass in reverse + immediate re-reads to test warm hits and re-evictions.
+        for &addr in addrs.iter().rev() {
+            let first = format_intel_eip55_cached(addr);
+            let second = format_intel_eip55_cached(addr);
+            let expected = addr.to_checksum(None);
+            assert_eq!(first, second, "repeated EIP-55 cache hit must be identical");
+            assert_eq!(
+                std::str::from_utf8(&second).unwrap(),
+                expected,
+                "EIP-55 cache warm-hit mismatch for {addr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_blake3_parity_on_registry_workload() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let reg = ContractRegistry::load_from_dir(&dir).unwrap();
+
+        let reg_src = "contract \"c\" {\n  registry_ref = \"AAVE\"\n}\n";
+        let reg_mapper = Utf16Mapper::new(reg_src);
+        let reg_pos = reg_src.find("AAVE").unwrap() + 4;
+        let reg_u16 = reg_mapper.byte_to_utf16(reg_pos);
+        let reg_arena = parse_best_effort(reg_src, Some(reg_pos));
+        let reg_syms = DocumentSymbols::from_arena(&reg_arena);
+        let cold = complete_at_cursor_with_arena(
+            reg_src,
+            reg_u16,
+            &reg_mapper,
+            &reg_arena,
+            &reg_syms,
+            None,
+            Some(&reg),
+        );
+        let warm = complete_at_cursor_with_arena(
+            reg_src,
+            reg_u16,
+            &reg_mapper,
+            &reg_arena,
+            &reg_syms,
+            None,
+            Some(&reg),
+        );
+        assert!(!cold.items.is_empty(), "expected AAVE registry matches");
+        assert_eq!(
+            blake3::hash(&serde_json::to_vec(&cold).unwrap()),
+            blake3::hash(&serde_json::to_vec(&warm).unwrap()),
+            "cold and warm registry completion responses must have identical BLAKE3 digests"
+        );
+        for item in &warm.items {
+            assert!(
+                item.label.to_ascii_lowercase().contains("aave"),
+                "unexpected non-matching registry label {}",
+                item.label
+            );
+        }
+    }
+
+    #[test]
+    fn completion_parity_on_large_symbol_workload() {
+        let mut big = String::new();
+        for i in 0..250 {
+            let _ = writeln!(big, "asset \"Tok_{i:03}\" {{\n  chain = \"base\"\n}}");
+        }
+        for i in 0..250 {
+            let _ = writeln!(big, "position \"Pos_{i:03}\" {{\n  chain = \"base\"\n}}");
+        }
+        for i in 0..100 {
+            let _ = writeln!(big, "input \"Inp_{i:03}\" {{\n  type = \"amount\"\n}}");
+        }
+        big.push_str("locals {\n");
+        for i in 0..100 {
+            let _ = writeln!(big, "  Loc_{i:03} = 1");
+        }
+        big.push_str("}\nportfolio \"p\" {\n  base_currency = asset.TOK_04\n}\n");
+        let big_mapper = Utf16Mapper::new(&big);
+        let big_pos = big.find("asset.TOK_04").unwrap() + "asset.TOK_04".len();
+        let big_u16 = big_mapper.byte_to_utf16(big_pos);
+        let big_arena = parse_best_effort(&big, Some(big_pos));
+        let big_syms = DocumentSymbols::from_arena(&big_arena);
+        let resp = complete_at_cursor_with_arena(
+            &big,
+            big_u16,
+            &big_mapper,
+            &big_arena,
+            &big_syms,
+            None,
+            None,
+        );
+        assert_eq!(
+            resp.items.len(),
+            10,
+            "expected exactly Tok_040..=Tok_049 via case-insensitive member prefix, got {}",
+            resp.items.len()
+        );
+        assert_eq!(
+            resp.items.first().map(|i| i.label.as_str()),
+            Some("Tok_040"),
+            "member access completion should preserve original symbol casing"
+        );
+
+        let big_expr = big.replace("asset.TOK_04", "TOK_04");
+        let expr_mapper = Utf16Mapper::new(&big_expr);
+        let expr_pos = big_expr.find("TOK_04").unwrap() + "TOK_04".len();
+        let expr_u16 = expr_mapper.byte_to_utf16(expr_pos);
+        let expr_arena = parse_best_effort(&big_expr, Some(expr_pos));
+        let expr_syms = DocumentSymbols::from_arena(&expr_arena);
+        let expr_resp = complete_at_cursor_with_arena(
+            &big_expr,
+            expr_u16,
+            &expr_mapper,
+            &expr_arena,
+            &expr_syms,
+            None,
+            None,
+        );
+        assert_eq!(
+            expr_resp.items.len(),
+            10,
+            "expected exactly asset.Tok_040..=asset.Tok_049 in expr completion, got {}",
+            expr_resp.items.len()
+        );
+        assert_eq!(
+            expr_resp.items.first().map(|i| i.label.as_str()),
+            Some("asset.Tok_040"),
+            "expr completion should preserve dotted label"
+        );
+    }
 
     #[test]
     fn utf16_mapper_handles_ellipsis_emoji_and_crlf() {
@@ -5645,6 +6349,191 @@ call "wrap" {
         );
     }
 
+    fn naive_levenshtein_ref(a: &str, b: &str) -> usize {
+        let ac: Vec<char> = a.chars().collect();
+        let bc: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=bc.len()).collect();
+        let mut curr = vec![0usize; bc.len().saturating_add(1)];
+        for (i, &ca) in ac.iter().enumerate() {
+            if let Some(c0) = curr.first_mut() {
+                *c0 = i.saturating_add(1);
+            }
+            for (j, &cb) in bc.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                let del = prev.get(j.saturating_add(1)).copied().unwrap_or(usize::MAX);
+                let ins = curr.get(j).copied().unwrap_or(usize::MAX);
+                let sub = prev.get(j).copied().unwrap_or(usize::MAX);
+                if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
+                    *slot = del
+                        .saturating_add(1)
+                        .min(ins.saturating_add(1))
+                        .min(sub.saturating_add(cost));
+                }
+            }
+            core::mem::swap(&mut prev, &mut curr);
+        }
+        prev.get(bc.len()).copied().unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    fn myers_64_and_edit_dist_one_match_naive_across_lengths_and_utf8() {
+        let s63 = "a".repeat(63);
+        let s64 = "a".repeat(64);
+        let s64_end_diff = format!("{}b", "a".repeat(63));
+        let s64_mid_diff = format!("{}x{}", "a".repeat(31), "a".repeat(32));
+        let s64_two_diff = format!("b{}b", "a".repeat(62));
+        let s65 = "a".repeat(65);
+        let pool: Vec<&str> = vec![
+            "",
+            "a",
+            "A",
+            "b",
+            "ab",
+            "ba",
+            "abc",
+            "abcd",
+            "Position",
+            "position",
+            "positiom",
+            "positio",
+            "pozition",
+            "caf",
+            "café",
+            "cafe",
+            "café…",
+            "😀a",
+            "😀b",
+            &s63,
+            &s64,
+            &s64_end_diff,
+            &s64_mid_diff,
+            &s64_two_diff,
+            &s65,
+        ];
+
+        let mut prev = [0usize; 65];
+        let mut curr = [0usize; 65];
+        for &a in &pool {
+            let ac: Vec<char> = a.chars().collect();
+            let mut peq = [0u64; 128];
+            if a.is_ascii() && !a.is_empty() && a.len() <= 64 {
+                for (i, &byte) in a.as_bytes().iter().enumerate() {
+                    if let Some(slot) = peq.get_mut(usize::from(byte)) {
+                        *slot |= 1u64 << i;
+                    }
+                }
+            }
+            for &b in &pool {
+                let bc: Vec<char> = b.chars().collect();
+                let exact = naive_levenshtein_ref(a, b);
+                if a.is_ascii() && b.is_ascii() {
+                    assert_eq!(
+                        is_edit_dist_one_bytes(a.as_bytes(), b.as_bytes()),
+                        exact == 1,
+                        "is_edit_dist_one_bytes mismatch for ({a:?}, {b:?})"
+                    );
+                }
+                for limit in 0..=4 {
+                    let expected = (exact <= limit).then_some(exact);
+                    if a.len() <= 64 && b.len() <= 64 {
+                        assert_eq!(
+                            levenshtein_bounded(&ac, &bc, limit, &mut prev, &mut curr),
+                            expected,
+                            "levenshtein_bounded mismatch for ({a:?}, {b:?}, limit={limit})"
+                        );
+                    }
+                    if a.is_ascii() && b.is_ascii() && !a.is_empty() && a.len() <= 64 {
+                        assert_eq!(
+                            myers_64_ascii(&peq, a.len(), b.as_bytes(), limit),
+                            expected,
+                            "myers_64_ascii mismatch for ({a:?}, {b:?}, limit={limit})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closest_match_iter_matches_naive_and_preserves_tie_breaking() {
+        let s63 = "a".repeat(63);
+        let s64 = "a".repeat(64);
+        let s64_end_diff = format!("{}b", "a".repeat(63));
+        let s64_mid_diff = format!("{}x{}", "a".repeat(31), "a".repeat(32));
+        let s64_two_diff = format!("b{}b", "a".repeat(62));
+        let s65 = "a".repeat(65);
+        let pool: Vec<&str> = vec![
+            "",
+            "a",
+            "A",
+            "b",
+            "ab",
+            "ba",
+            "abc",
+            "abcd",
+            "Position",
+            "position",
+            "positiom",
+            "positio",
+            "pozition",
+            "caf",
+            "café",
+            "cafe",
+            "café…",
+            "😀a",
+            "😀b",
+            &s63,
+            &s64,
+            &s64_end_diff,
+            &s64_mid_diff,
+            &s64_two_diff,
+            &s65,
+        ];
+
+        for &needle in &pool {
+            for max_dist in 0..=4 {
+                let expected = if needle.is_empty() || needle.len() > 64 {
+                    None
+                } else {
+                    let mut best: Option<(&str, usize)> = None;
+                    for &cand in &pool {
+                        if cand == needle || cand.len() > 64 {
+                            continue;
+                        }
+                        let d = naive_levenshtein_ref(needle, cand);
+                        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((cand, d));
+                        }
+                    }
+                    best
+                };
+                assert_eq!(
+                    closest_match(needle, &pool, max_dist),
+                    expected,
+                    "closest_match mismatch for needle={needle:?} max_dist={max_dist}"
+                );
+                assert_eq!(
+                    closest_match_iter(needle, pool.iter().copied(), max_dist),
+                    expected,
+                    "closest_match_iter mismatch for needle={needle:?} max_dist={max_dist}"
+                );
+            }
+        }
+
+        let tie_cands = ["abxx", "xbyy", "axby", "abx", "aby", "abz"];
+        assert_eq!(
+            closest_match_iter("abc", tie_cands.iter().copied(), 3),
+            Some(("abx", 1)),
+            "first d=1 winner must beat later d=1 and earlier d=2"
+        );
+        let tie_d2 = ["abxx", "axbx", "xxbc"];
+        assert_eq!(
+            closest_match_iter("abcd", tie_d2.iter().copied(), 3),
+            Some(("abxx", 2)),
+            "equal-distance d=2 must preserve first-winner tie-breaking"
+        );
+    }
+
     #[test]
     fn utf16_line_index_and_diagnostics_for_span_preserve_exact_semantics() {
         let src = "line0\n# 0x…\n# 😀ok\nplain_ascii_line\n";
@@ -5725,5 +6614,88 @@ call "wrap" {
                 .is_none(),
             "bare keyword definition must return None via fast path"
         );
+    }
+
+    #[test]
+    fn utf16_checkpoints_match_linear_scan_across_multibyte_and_surrogate_pairs() {
+        let mut long_line = String::from("# ");
+        for idx in 0..40 {
+            long_line.push_str("héllo…−’🚀🦀");
+            if idx % 3 == 0 {
+                long_line.push_str("abcdefghijklmnop");
+            }
+        }
+        let doc = format!("{long_line}\nsecond_line_ascii\n# tail🚀é…end");
+        let mapper = Utf16Mapper::new(&doc);
+
+        // Build naive per-char reference table for every byte boundary and UTF-16 offset.
+        let mut expected_line = 1u32;
+        let mut expected_col = 1u32;
+        let mut expected_utf16 = 0usize;
+        for (byte_idx, ch) in doc.char_indices() {
+            assert_eq!(
+                mapper.byte_to_pos(byte_idx),
+                (expected_utf16, expected_line, expected_col),
+                "byte_to_pos mismatch at byte {byte_idx}"
+            );
+            assert_eq!(
+                mapper.utf16_to_byte(expected_utf16),
+                byte_idx,
+                "utf16_to_byte mismatch at utf16 {expected_utf16}"
+            );
+            if ch.len_utf16() == 2 {
+                // Mid-surrogate offset must snap forward to the next char boundary.
+                let next_byte = byte_idx + ch.len_utf8();
+                assert_eq!(
+                    mapper.utf16_to_byte(expected_utf16 + 1),
+                    next_byte,
+                    "mid-surrogate utf16_to_byte mismatch at utf16 {}",
+                    expected_utf16 + 1
+                );
+            }
+            expected_utf16 += ch.len_utf16();
+            if ch == '\n' {
+                expected_line += 1;
+                expected_col = 1;
+            } else {
+                expected_col += u32::try_from(ch.len_utf16()).expect("len_utf16 fits u32");
+            }
+        }
+        assert_eq!(mapper.total_utf16(), expected_utf16);
+        assert_eq!(mapper.utf16_to_byte(expected_utf16), doc.len());
+    }
+
+    #[test]
+    fn ast_fallback_summary_matches_full_fallback_graph_summary() {
+        let src = r#"
+position "root_eth" {
+  chain = "mainnet"
+  protocol = "weth"
+}
+position "child_wst" {
+  parent = position.root_eth
+  chain = "mainnet"
+  protocol = "lido"
+}
+use "wrap_base" {
+  template = "weth.wrap_base"
+  params = {
+    parent = position.child_wst
+  }
+}
+read "spot" {
+  chain = "base"
+}
+bridge "to_arb" {
+  source_chain = "base"
+  dest_chain = "arbitrum"
+  position = position.child_wst
+}
+"#;
+        let arena = parse_best_effort(src, None);
+        let mapper = Utf16Mapper::new(src);
+        let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary, full.summary);
     }
 }

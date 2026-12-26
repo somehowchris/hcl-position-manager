@@ -126,11 +126,77 @@ impl AssetBasePrice {
     /// # Errors
     ///
     /// Returns [`SimError::Math`] on zero denominator or 256-bit overflow.
+    #[inline]
     pub fn convert(&self, amount: U256, rounding: Rounding) -> Result<U256, SimError> {
+        if self.den.is_zero() {
+            return Err(SimError::Math(hpm_kernel::KernelMathError::DivisionByZero));
+        }
+        if self.num == self.den {
+            return Ok(amount);
+        }
+        if amount.is_zero() || self.num.is_zero() {
+            return Ok(U256::ZERO);
+        }
+        let [a0, a1, a2, a3] = *amount.as_limbs();
+        let [n0, n1, n2, n3] = *self.num.as_limbs();
+        let [d0, d1, d2, d3] = *self.den.as_limbs();
+        if d0 == 1 && (d1 | d2 | d3) == 0 {
+            return amount
+                .checked_mul(self.num)
+                .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow));
+        }
+        if (a2 | a3 | n2 | n3 | d2 | d3) == 0 {
+            let a = u128::from(a0) | u128::from(a1).wrapping_shl(64);
+            let n = u128::from(n0) | u128::from(n1).wrapping_shl(64);
+            let d = u128::from(d0) | u128::from(d1).wrapping_shl(64);
+            if let Some(prod) = a.checked_mul(n) {
+                if let (Ok(p64), Ok(d64)) = (u64::try_from(prod), u64::try_from(d))
+                    && let Some(q) = p64.checked_div(d64)
+                {
+                    let rounded = match rounding {
+                        Rounding::Down => q,
+                        Rounding::Up => {
+                            if p64.checked_rem(d64) == Some(0) {
+                                q
+                            } else {
+                                q.checked_add(1)
+                                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?
+                            }
+                        }
+                    };
+                    return Ok(U256::from(rounded));
+                }
+                if let Some(q) = prod.checked_div(d) {
+                    let rounded = match rounding {
+                        Rounding::Down => q,
+                        Rounding::Up => {
+                            if prod.checked_rem(d) == Some(0) {
+                                q
+                            } else {
+                                q.checked_add(1)
+                                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?
+                            }
+                        }
+                    };
+                    return Ok(U256::from(rounded));
+                }
+            }
+        }
+        Self::convert_wide(amount, self.num, self.den, rounding)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn convert_wide(
+        amount: U256,
+        num: U256,
+        den: U256,
+        rounding: Rounding,
+    ) -> Result<U256, SimError> {
         let limbs = checked_mul_div_u256(
             *amount.as_limbs(),
-            *self.num.as_limbs(),
-            *self.den.as_limbs(),
+            *num.as_limbs(),
+            *den.as_limbs(),
             rounding,
         )?;
         Ok(U256::from_limbs(limbs))
@@ -262,4 +328,110 @@ pub struct SimulationRequest<'a> {
     pub expected_outputs: Vec<ExpectedOutputCheck>,
     /// Maximum call frames permitted before tripping [`SimError::ResourceBudgetExceeded`].
     pub max_call_frames: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+    use hpm_kernel::{KernelMathError, Rounding, checked_mul_div_u256};
+
+    use super::AssetBasePrice;
+    use crate::error::SimError;
+
+    fn ref_convert(
+        price: AssetBasePrice,
+        amount: U256,
+        rounding: Rounding,
+    ) -> Result<U256, SimError> {
+        let limbs = checked_mul_div_u256(
+            *amount.as_limbs(),
+            *price.num.as_limbs(),
+            *price.den.as_limbs(),
+            rounding,
+        )?;
+        Ok(U256::from_limbs(limbs))
+    }
+
+    #[test]
+    fn asset_base_price_convert_zero_denominator_always_fails_closed() {
+        let cases = [
+            (
+                AssetBasePrice {
+                    num: U256::ZERO,
+                    den: U256::ZERO,
+                },
+                U256::ZERO,
+            ),
+            (
+                AssetBasePrice {
+                    num: U256::ZERO,
+                    den: U256::ZERO,
+                },
+                U256::from(42u64),
+            ),
+            (
+                AssetBasePrice {
+                    num: U256::from(1u64),
+                    den: U256::ZERO,
+                },
+                U256::ZERO,
+            ),
+            (
+                AssetBasePrice {
+                    num: U256::MAX,
+                    den: U256::ZERO,
+                },
+                U256::MAX,
+            ),
+        ];
+        for (price, amount) in cases {
+            for rounding in [Rounding::Down, Rounding::Up] {
+                let actual = price.convert(amount, rounding);
+                let expected = ref_convert(price, amount, rounding);
+                assert!(
+                    matches!(actual, Err(SimError::Math(KernelMathError::DivisionByZero))),
+                    "den == 0 must return DivisionByZero for price={price:?}, amount={amount}"
+                );
+                assert_eq!(actual.is_err(), expected.is_err(), "reference parity");
+            }
+        }
+    }
+
+    #[test]
+    fn asset_base_price_convert_differential_parity_across_all_fast_and_wide_paths() {
+        let vals = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(3u64),
+            U256::from(7u64),
+            U256::from(10_000u64),
+            U256::from(3_245_123_456u64),
+            U256::from(u64::MAX),
+            U256::from(1_000_000_000_000_000_000u128),
+            U256::from(u128::from(u64::MAX).saturating_add(1)),
+            U256::from(100_000_000_000_000_000_000_000_000u128),
+            U256::from(u128::MAX),
+            U256::from_limbs([0, 0, 1, 0]),
+            U256::from_limbs([17, 99, 1_000_000_007, 0]),
+            U256::from_limbs([u64::MAX, u64::MAX, u64::MAX, 1]),
+            U256::MAX,
+        ];
+        for &amount in &vals {
+            for &num in &vals {
+                for &den in &vals {
+                    let price = AssetBasePrice { num, den };
+                    for rounding in [Rounding::Down, Rounding::Up] {
+                        let actual = price.convert(amount, rounding).map_err(|e| e.to_string());
+                        let expected =
+                            ref_convert(price, amount, rounding).map_err(|e| e.to_string());
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for amount={amount}, num={num}, den={den}, rounding={rounding:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

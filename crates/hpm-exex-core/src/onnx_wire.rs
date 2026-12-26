@@ -31,6 +31,14 @@ pub const ONNX_LANE_TIER_B: u8 = 1;
 /// `SidecarHealthResponse`).
 pub const ONNX_LANE_HEALTH: u8 = 2;
 
+/// `HPMX` lane for batched Tier A pre-execution triage requests (`TierABatchInferenceRequest` ->
+/// `TierABatchVerdictResponse`).
+pub const ONNX_LANE_TIER_A_BATCH: u8 = 3;
+
+/// Maximum requests permitted in a single [`TierABatchInferenceRequest`] (`32 * 6,272 = 200,704 B`,
+/// fitting cleanly inside [`MAX_ONNX_FRAME_BYTES`]).
+pub const MAX_TIER_A_BATCH_SIZE: usize = 32;
+
 /// Discrete byte-vocabulary cardinality (`0..=255` raw bytes, `256` PAD, `257` `TRUNC_SEP`).
 pub const BYTE_VOCAB_SIZE: u16 = 258;
 
@@ -580,6 +588,171 @@ pub fn access_tier_b_request(
     Ok(archived)
 }
 
+/// Additive batched Tier A pre-execution triage request (`1..=32` requests in one UDS frame).
+///
+/// Sent on [`ONNX_LANE_TIER_A_BATCH`] (`lane_id = 3`). Byte-for-byte identical to
+/// `integrations/hpm-onnx-sidecar::wire::TierABatchInferenceRequest`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TierABatchInferenceRequest {
+    /// Ordered batch of `1..=MAX_TIER_A_BATCH_SIZE` Tier-A requests.
+    pub requests: Vec<TierAInferenceRequest>,
+}
+
+impl TierABatchInferenceRequest {
+    /// Validates that the batch contains `1..=MAX_TIER_A_BATCH_SIZE` items and that every token
+    /// lies strictly within `0..BYTE_VOCAB_SIZE` (`0..258`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::OnnxProtocol`] (`E9120`) if the batch size or any token is
+    /// invalid.
+    pub fn validate_vocab(&self) -> Result<(), ExExCoreError> {
+        let len = self.requests.len();
+        if len == 0 || len > MAX_TIER_A_BATCH_SIZE {
+            return Err(ExExCoreError::OnnxProtocol(format!(
+                "TierABatch length {len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+            )));
+        }
+        for req in &self.requests {
+            req.validate_vocab()?;
+        }
+        Ok(())
+    }
+
+    /// Serializes this batched request with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierABatch: {err}")))
+    }
+}
+
+/// Additive batched Tier A verdict response returned on [`ONNX_LANE_TIER_A_BATCH`] (`lane_id = 3`).
+///
+/// Byte-for-byte identical to `integrations/hpm-onnx-sidecar::wire::TierABatchVerdictResponse`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TierABatchVerdictResponse {
+    /// Ordered verdicts matching [`TierABatchInferenceRequest::requests`] 1:1 by index.
+    pub verdicts: Vec<OnnxVerdict>,
+}
+
+impl TierABatchVerdictResponse {
+    /// Serializes this batched verdict response with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierABatchVerdict: {err}")))
+    }
+}
+
+/// Validates (`bytecheck`) and accesses an archived [`TierABatchInferenceRequest`] zero-copy,
+/// rejecting empty/oversized batches and any token `>= BYTE_VOCAB_SIZE` with `E9120`.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) or [`ExExCoreError::OnnxProtocol`] (`E9120`).
+pub fn access_tier_a_batch_request(
+    payload: &AlignedVec<16>,
+) -> Result<&ArchivedTierABatchInferenceRequest, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedTierABatchInferenceRequest, RkyvError>(
+        payload.as_slice(),
+    )
+    .map_err(|err| ExExCoreError::Bytecheck(format!("TierABatch bytecheck failed: {err}")))?;
+    let len = archived.requests.len();
+    if len == 0 || len > MAX_TIER_A_BATCH_SIZE {
+        return Err(ExExCoreError::OnnxProtocol(format!(
+            "TierABatch length {len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+        )));
+    }
+    for (item_idx, item) in archived.requests.iter().enumerate() {
+        for &tok in &item.calldata_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return Err(ExExCoreError::OnnxProtocol(format!(
+                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+        for &tok in &item.target_code_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return Err(ExExCoreError::OnnxProtocol(format!(
+                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+    }
+    Ok(archived)
+}
+
+/// Validates (`bytecheck`), deserializes, and enforces [`OnnxVerdict::validate_sum_10000`]
+/// (`E9122`) on every verdict in a 16-byte-aligned batched Tier A response slice.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`), [`ExExCoreError::OnnxProtocol`] (`E9120`), or
+/// [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`).
+pub fn decode_onnx_tier_a_batch_verdicts_slice(
+    payload: &[u8],
+) -> Result<TierABatchVerdictResponse, ExExCoreError> {
+    let archived =
+        rkyv::access::<ArchivedTierABatchVerdictResponse, RkyvError>(payload).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("TierABatchVerdict bytecheck failed: {err}"))
+        })?;
+    let batch: TierABatchVerdictResponse =
+        rkyv::deserialize::<TierABatchVerdictResponse, RkyvError>(archived).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("TierABatchVerdict deserialize failed: {err}"))
+        })?;
+    if batch.verdicts.is_empty() || batch.verdicts.len() > MAX_TIER_A_BATCH_SIZE {
+        return Err(ExExCoreError::OnnxProtocol(format!(
+            "TierABatchVerdict length {} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}",
+            batch.verdicts.len()
+        )));
+    }
+    for verdict in &batch.verdicts {
+        verdict.validate_sum_10000()?;
+    }
+    Ok(batch)
+}
+
+/// Validates (`bytecheck`), deserializes, and enforces [`OnnxVerdict::validate_sum_10000`]
+/// (`E9122`) on every verdict in a batched Tier A response payload.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`), [`ExExCoreError::OnnxProtocol`] (`E9120`), or
+/// [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`).
+pub fn decode_onnx_tier_a_batch_verdicts(
+    payload: &AlignedVec<16>,
+) -> Result<TierABatchVerdictResponse, ExExCoreError> {
+    decode_onnx_tier_a_batch_verdicts_slice(payload.as_slice())
+}
+
+/// Validates (`bytecheck`), deserializes, and enforces [`OnnxVerdict::validate_sum_10000`]
+/// (`E9122`) on a 16-byte-aligned response payload slice.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) on malformed `rkyv` bytes or
+/// [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`) if `sum(class_probs_bps) != 10_000` or
+/// `uncertainty_bps > 10_000`.
+pub fn decode_onnx_verdict_slice(payload: &[u8]) -> Result<OnnxVerdict, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload)
+        .map_err(|err| ExExCoreError::Bytecheck(format!("OnnxVerdict bytecheck failed: {err}")))?;
+    let verdict: OnnxVerdict =
+        rkyv::deserialize::<OnnxVerdict, RkyvError>(archived).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("OnnxVerdict deserialize failed: {err}"))
+        })?;
+    verdict.validate_sum_10000()?;
+    Ok(verdict)
+}
+
 /// Validates (`bytecheck`), deserializes, and enforces [`OnnxVerdict::validate_sum_10000`]
 /// (`E9122`) on a response payload.
 ///
@@ -589,14 +762,25 @@ pub fn access_tier_b_request(
 /// [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`) if `sum(class_probs_bps) != 10_000` or
 /// `uncertainty_bps > 10_000`.
 pub fn decode_onnx_verdict(payload: &AlignedVec<16>) -> Result<OnnxVerdict, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload.as_slice())
-        .map_err(|err| ExExCoreError::Bytecheck(format!("OnnxVerdict bytecheck failed: {err}")))?;
-    let verdict: OnnxVerdict =
-        rkyv::deserialize::<OnnxVerdict, RkyvError>(archived).map_err(|err| {
-            ExExCoreError::Bytecheck(format!("OnnxVerdict deserialize failed: {err}"))
+    decode_onnx_verdict_slice(payload.as_slice())
+}
+
+/// Validates (`bytecheck`) and deserializes a [`SidecarHealthResponse`] from a 16-byte-aligned
+/// payload slice.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) on malformed bytes.
+pub fn decode_sidecar_health_response_slice(
+    payload: &[u8],
+) -> Result<SidecarHealthResponse, ExExCoreError> {
+    let archived =
+        rkyv::access::<ArchivedSidecarHealthResponse, RkyvError>(payload).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("SidecarHealthResponse bytecheck failed: {err}"))
         })?;
-    verdict.validate_sum_10000()?;
-    Ok(verdict)
+    rkyv::deserialize::<SidecarHealthResponse, RkyvError>(archived).map_err(|err| {
+        ExExCoreError::Bytecheck(format!("SidecarHealthResponse deserialize failed: {err}"))
+    })
 }
 
 /// Validates (`bytecheck`) and deserializes a [`SidecarHealthResponse`].
@@ -607,12 +791,24 @@ pub fn decode_onnx_verdict(payload: &AlignedVec<16>) -> Result<OnnxVerdict, ExEx
 pub fn decode_sidecar_health_response(
     payload: &AlignedVec<16>,
 ) -> Result<SidecarHealthResponse, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedSidecarHealthResponse, RkyvError>(payload.as_slice())
-        .map_err(|err| {
-            ExExCoreError::Bytecheck(format!("SidecarHealthResponse bytecheck failed: {err}"))
+    decode_sidecar_health_response_slice(payload.as_slice())
+}
+
+/// Validates (`bytecheck`) and deserializes a [`SidecarErrorResponse`] from a 16-byte-aligned
+/// payload slice.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) on malformed bytes.
+pub fn decode_sidecar_error_response_slice(
+    payload: &[u8],
+) -> Result<SidecarErrorResponse, ExExCoreError> {
+    let archived =
+        rkyv::access::<ArchivedSidecarErrorResponse, RkyvError>(payload).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("SidecarErrorResponse bytecheck failed: {err}"))
         })?;
-    rkyv::deserialize::<SidecarHealthResponse, RkyvError>(archived).map_err(|err| {
-        ExExCoreError::Bytecheck(format!("SidecarHealthResponse deserialize failed: {err}"))
+    rkyv::deserialize::<SidecarErrorResponse, RkyvError>(archived).map_err(|err| {
+        ExExCoreError::Bytecheck(format!("SidecarErrorResponse deserialize failed: {err}"))
     })
 }
 
@@ -624,13 +820,7 @@ pub fn decode_sidecar_health_response(
 pub fn decode_sidecar_error_response(
     payload: &AlignedVec<16>,
 ) -> Result<SidecarErrorResponse, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedSidecarErrorResponse, RkyvError>(payload.as_slice())
-        .map_err(|err| {
-            ExExCoreError::Bytecheck(format!("SidecarErrorResponse bytecheck failed: {err}"))
-        })?;
-    rkyv::deserialize::<SidecarErrorResponse, RkyvError>(archived).map_err(|err| {
-        ExExCoreError::Bytecheck(format!("SidecarErrorResponse deserialize failed: {err}"))
-    })
+    decode_sidecar_error_response_slice(payload.as_slice())
 }
 
 #[cfg(test)]
@@ -700,6 +890,48 @@ mod tests {
         let err_bytes = rkyv_to_aligned_bytes(&err_resp).expect("serialize err resp");
         let decoded_err = decode_sidecar_error_response(&err_bytes).expect("decode err resp");
         assert_eq!(decoded_err.into_error().diag_code(), DiagCode::E9121);
+
+        // Max-size Tier-A batch (N=32) fits cleanly within MAX_ONNX_FRAME_BYTES (256 KiB).
+        let mut batch_items = Vec::with_capacity(MAX_TIER_A_BATCH_SIZE);
+        for _ in 0..MAX_TIER_A_BATCH_SIZE {
+            batch_items.push(*TierAInferenceRequest::boxed_empty());
+        }
+        let batch_req = TierABatchInferenceRequest {
+            requests: batch_items,
+        };
+        batch_req.validate_vocab().expect("batch 32 valid");
+        let batch_bytes = batch_req.to_rkyv_bytes().expect("serialize batch 32");
+        let max_frame_usize = usize::try_from(MAX_ONNX_FRAME_BYTES).unwrap_or(0);
+        assert!(
+            batch_bytes.len() <= max_frame_usize,
+            "TierABatch(32) payload {} exceeds MAX_ONNX_FRAME_BYTES {}",
+            batch_bytes.len(),
+            max_frame_usize
+        );
+        let archived_batch = access_tier_a_batch_request(&batch_bytes).expect("bytecheck batch 32");
+        assert_eq!(archived_batch.requests.len(), MAX_TIER_A_BATCH_SIZE);
+
+        let batch_resp = TierABatchVerdictResponse {
+            verdicts: vec![verdict; 4],
+        };
+        let batch_resp_bytes = batch_resp.to_rkyv_bytes().expect("serialize batch resp");
+        let decoded_batch_resp =
+            decode_onnx_tier_a_batch_verdicts(&batch_resp_bytes).expect("decode batch resp");
+        assert_eq!(decoded_batch_resp, batch_resp);
+
+        // Empty and oversized Tier-A batches fail closed with E9120.
+        let empty_batch = TierABatchInferenceRequest {
+            requests: Vec::new(),
+        };
+        assert_eq!(
+            empty_batch.validate_vocab().unwrap_err().diag_code(),
+            DiagCode::E9120
+        );
+        let empty_bytes = empty_batch.to_rkyv_bytes().expect("serialize empty");
+        assert!(matches!(
+            access_tier_a_batch_request(&empty_bytes),
+            Err(ref err) if err.diag_code() == DiagCode::E9120
+        ));
     }
 
     #[test]

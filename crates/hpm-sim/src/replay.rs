@@ -21,8 +21,8 @@
 //!   engine.
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alloy_consensus::transaction::{Recovered, SignerRecoverable, Transaction};
 use alloy_consensus::{EthereumTxEnvelope, TxEip1559, TxEip4844};
@@ -36,9 +36,10 @@ use evm2::bytecode::Bytecode as Evm2Bytecode;
 use evm2::ethereum::{TxEnvelope as Evm2TxEnvelope, ethereum_tx_registry};
 use evm2::evm::{
     AccountInfo as Evm2AccountInfo, BEACON_ROOTS_ADDRESS, CacheDB, DatabaseRef as Evm2DatabaseRef,
-    DbRef, ExecutedTx, HISTORY_STORAGE_ADDRESS, SystemTx, TxResultExt,
+    DbRef, ExecutedTx, HISTORY_STORAGE_ADDRESS, SystemTx, TxResult, TxResultExt,
 };
 use evm2::interpreter::{InstrStop, Interpreter, Message, MessageResult};
+use evm2::registry::TxRegistry;
 use evm2::{
     BaseEvmTypes, Evm, EvmFeatures, EvmTypesHost, ExecutionConfig, Inspector, InspectorConfig,
     Precompiles, SpecId, Version,
@@ -552,26 +553,92 @@ impl AtomicDbCounters {
     }
 }
 
-/// Lifetime-clean `evm2::evm::DatabaseRef` adapter backed by [`LayeredOverlayDb<'a, B>`],
+const ETH_TX_REGISTRY_CACHE_LEN: usize = 5;
+
+const fn eth_tx_registry_bucket(spec: SpecId) -> usize {
+    if spec.enables(SpecId::PRAGUE) {
+        4
+    } else if spec.enables(SpecId::CANCUN) {
+        3
+    } else if spec.enables(SpecId::LONDON) {
+        2
+    } else if spec.enables(SpecId::BERLIN) {
+        1
+    } else {
+        0
+    }
+}
+
+fn cached_ethereum_tx_registry(
+    spec_id: SpecId,
+) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
+    static CACHE: [OnceLock<TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>>>;
+        ETH_TX_REGISTRY_CACHE_LEN] = [const { OnceLock::new() }; ETH_TX_REGISTRY_CACHE_LEN];
+    let bucket = eth_tx_registry_bucket(spec_id);
+    if let Some(slot) = CACHE.get(bucket) {
+        return slot
+            .get_or_init(|| ethereum_tx_registry::<BaseEvmTypes>(spec_id))
+            .clone();
+    }
+    ethereum_tx_registry::<BaseEvmTypes>(spec_id)
+}
+
+/// Lock-free happy-path container for the first fatal/typed [`SimError`] observed by [`SessionDb`].
+///
+/// Common-case `clear()` and `take()` check an atomic flag and avoid acquiring the mutex completely
+/// when no database error has been recorded.
+#[derive(Default)]
+struct LastDbErrorSlot {
+    has_error: AtomicBool,
+    error: Mutex<Option<SimError>>,
+}
+
+impl LastDbErrorSlot {
+    #[inline]
+    fn record(&self, err: SimError) -> SimError {
+        let mut guard = self.error.lock();
+        if guard.is_none() {
+            *guard = Some(err.clone());
+            self.has_error.store(true, Ordering::Release);
+        }
+        err
+    }
+
+    #[inline]
+    fn clear(&self) {
+        if self.has_error.load(Ordering::Acquire) {
+            *self.error.lock() = None;
+            self.has_error.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn take(&self) -> Option<SimError> {
+        if self.has_error.load(Ordering::Acquire) {
+            self.has_error.store(false, Ordering::Release);
+            self.error.lock().take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Lifetime-clean `evm2::evm::DatabaseRef` adapter backed by any [`SimStateRead`],
 /// capturing typed [`SimError`]s and atomic [`ReplayDbStats`] with zero `dyn` / `downcast_ref`.
-struct SessionDb<'a, B: SimStateRead> {
-    layered: LayeredOverlayDb<'a, B>,
-    last_error: Arc<Mutex<Option<SimError>>>,
+struct SessionDb<S: SimStateRead> {
+    layered: S,
+    last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     ephemeral_view_caller: Option<(Address, U256)>,
 }
 
-impl<B: SimStateRead> SessionDb<'_, B> {
+impl<S: SimStateRead> SessionDb<S> {
     fn record_error(&self, err: SimError) -> SimError {
-        let mut guard = self.last_error.lock();
-        if guard.is_none() {
-            *guard = Some(err.clone());
-        }
-        err
+        self.last_error.record(err)
     }
 }
 
-impl<B: SimStateRead> Evm2DatabaseRef for SessionDb<'_, B> {
+impl<S: SimStateRead> Evm2DatabaseRef for SessionDb<S> {
     type Error = SimError;
 
     #[inline]
@@ -643,14 +710,8 @@ struct PreparedArbitrumTx {
 }
 
 enum ReplayEngine<'a> {
-    Ethereum {
-        tx_evm: Box<Evm<'a, BaseEvmTypes>>,
-        view_evm: Option<Box<Evm<'a, BaseEvmTypes>>>,
-    },
-    OpBase {
-        tx_evm: Box<Evm<'a, OpBaseEvmTypes>>,
-        view_evm: Option<Box<Evm<'a, OpBaseEvmTypes>>>,
-    },
+    Ethereum(Box<Evm<'a, BaseEvmTypes>>),
+    OpBase(Box<Evm<'a, OpBaseEvmTypes>>),
 }
 
 enum ViewOnlyEngine<'a> {
@@ -667,14 +728,14 @@ pub(crate) struct ViewOnlyEvmSession<'a, B: SimStateRead> {
     chain_sim: ChainSimulator,
     base: &'a B,
     engine: ViewOnlyEngine<'a>,
-    last_db_error: Arc<Mutex<Option<SimError>>>,
+    last_db_error: Arc<LastDbErrorSlot>,
     db_stats: Arc<AtomicDbCounters>,
 }
 
 impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
     #[must_use]
     pub(crate) fn new(chain_sim: ChainSimulator, base: &'a B) -> Self {
-        let last_db_error = Arc::new(Mutex::new(None));
+        let last_db_error = Arc::new(LastDbErrorSlot::default());
         let db_stats = Arc::new(AtomicDbCounters::default());
         let layered = LayeredOverlayDb::new(base);
         let engine = build_view_only_engine(
@@ -772,7 +833,7 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
         }
 
         let chain_id = self.chain_sim.chain().chain_id().0;
-        *self.last_db_error.lock() = None;
+        self.last_db_error.clear();
         let mut mem_insp = MemoryLimitOogInspector::default();
 
         let call_outcome: Result<(ViewCallOutput, bool), SimError> = match &mut self.engine {
@@ -802,7 +863,7 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                         } else {
                             Err(SimError::from_evm2_handler_error(
                                 err,
-                                self.last_db_error.lock().take(),
+                                self.last_db_error.take(),
                             ))
                         }
                     }
@@ -845,7 +906,7 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                         } else {
                             Err(SimError::from_evm2_handler_error(
                                 err,
-                                self.last_db_error.lock().take(),
+                                self.last_db_error.take(),
                             ))
                         }
                     }
@@ -871,6 +932,45 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
     }
 }
 
+enum SessionBase<'a, B> {
+    Borrowed(&'a B),
+    Owned(Arc<B>),
+}
+
+impl<B> SessionBase<'_, B> {
+    #[inline]
+    fn as_ref(&self) -> &B {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
+struct ArcStateRead<B>(Arc<B>);
+
+impl<B: SimStateRead> SimStateRead for ArcStateRead<B> {
+    #[inline]
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        self.0.basic_account(address)
+    }
+
+    #[inline]
+    fn code_by_hash(&self, code_hash: B256) -> Result<crate::SimBytecode, SimError> {
+        self.0.code_by_hash(code_hash)
+    }
+
+    #[inline]
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        self.0.storage_at(address, slot)
+    }
+
+    #[inline]
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        self.0.block_hash(number)
+    }
+}
+
 /// Reusable, warm `evm2 1.0.0` replay and static-view session over a layered [`SimStateRead`]
 /// state stack (`L0 -> L1 -> L2 -> active`).
 ///
@@ -880,19 +980,18 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
 /// transparently routes Base Beryl/Cobalt/Denim B20 calls to the quarantined fallback engine.
 pub struct Evm2ReplaySession<'a, B: SimStateRead> {
     chain_sim: ChainSimulator,
-    base: &'a B,
+    base: SessionBase<'a, B>,
     l1: Option<&'a CoWStateDelta>,
     l2: Option<&'a CoWStateDelta>,
     committed_delta: CoWStateDelta,
     engine: ReplayEngine<'a>,
     hpm_inspector: HpmInspector,
     al_inspector: HpmAccessListInspector,
-    last_db_error: Arc<Mutex<Option<SimError>>>,
+    last_db_error: Arc<LastDbErrorSlot>,
     db_stats: Arc<AtomicDbCounters>,
     tx_memory_limit: u64,
     tx_logs_mode: ReplayLogsMode,
     overlay_epoch: u64,
-    view_synced_epoch: u64,
 }
 
 impl<B: SimStateRead> fmt::Debug for Evm2ReplaySession<'_, B> {
@@ -905,6 +1004,43 @@ impl<B: SimStateRead> fmt::Debug for Evm2ReplaySession<'_, B> {
             .field("overlay_epoch", &self.overlay_epoch)
             .field("db_stats", &self.db_stats.snapshot())
             .finish_non_exhaustive()
+    }
+}
+
+impl<B: SimStateRead + 'static> Evm2ReplaySession<'static, B> {
+    /// Creates an owned `'static` warm [`Evm2ReplaySession`] over an `Arc`-shared `L0` state
+    /// backend so long-lived worker threads (e.g., Phase-7 `ExEx` mempool simulation workers) can
+    /// retain warm interpreter/storage pools and `cache.contracts` across candidates without
+    /// borrowing stack lifetimes.
+    #[must_use]
+    pub fn new_owned(chain_sim: ChainSimulator, base: Arc<B>) -> Self {
+        let last_db_error = Arc::new(LastDbErrorSlot::default());
+        let db_stats = Arc::new(AtomicDbCounters::default());
+        let tx_memory_limit = chain_sim.memory_limit_bytes();
+        let tx_logs_mode = ReplayLogsMode::Collect;
+        let engine = build_replay_engine(
+            &chain_sim,
+            ArcStateRead(Arc::clone(&base)),
+            Arc::clone(&last_db_error),
+            Arc::clone(&db_stats),
+            tx_memory_limit,
+            tx_logs_mode,
+        );
+        Self {
+            chain_sim,
+            base: SessionBase::Owned(base),
+            l1: None,
+            l2: None,
+            committed_delta: CoWStateDelta::new(),
+            engine,
+            hpm_inspector: HpmInspector::new(4_096).with_log_capture(InspectorLogCapture::Disabled),
+            al_inspector: HpmAccessListInspector::disabled(),
+            last_db_error,
+            db_stats,
+            tx_memory_limit,
+            tx_logs_mode,
+            overlay_epoch: 0,
+        }
     }
 }
 
@@ -924,7 +1060,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         l1: Option<&'a CoWStateDelta>,
         l2: Option<&'a CoWStateDelta>,
     ) -> Self {
-        let last_db_error = Arc::new(Mutex::new(None));
+        let last_db_error = Arc::new(LastDbErrorSlot::default());
         let db_stats = Arc::new(AtomicDbCounters::default());
         let tx_memory_limit = chain_sim.memory_limit_bytes();
         let tx_logs_mode = ReplayLogsMode::Collect;
@@ -939,7 +1075,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         );
         Self {
             chain_sim,
-            base,
+            base: SessionBase::Borrowed(base),
             l1,
             l2,
             committed_delta: CoWStateDelta::new(),
@@ -951,7 +1087,6 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             tx_memory_limit,
             tx_logs_mode,
             overlay_epoch: 0,
-            view_synced_epoch: 0,
         }
     }
 
@@ -973,8 +1108,13 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
 
     /// Returns a zero-clone [`LayeredOverlayDb`] view over `base -> l1 -> l2 -> committed_delta`.
     #[must_use]
-    pub const fn state_view(&self) -> LayeredOverlayDb<'_, B> {
-        LayeredOverlayDb::with_layers(self.base, self.l1, self.l2, Some(&self.committed_delta))
+    pub fn state_view(&self) -> LayeredOverlayDb<'_, B> {
+        LayeredOverlayDb::with_layers(
+            self.base.as_ref(),
+            self.l1,
+            self.l2,
+            Some(&self.committed_delta),
+        )
     }
 
     /// Returns a reference to the accumulated committed [`CoWStateDelta`] of this session.
@@ -990,50 +1130,38 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
     }
 
     /// Applies an external [`CoWStateDelta`] on top of the session's active overlay and
-    /// incrementally synchronizes both the warm transaction EVM and (if initialized) the view EVM
-    /// without clearing `cache.contracts` or untouched L0 reads (`TMPO19-24`).
+    /// incrementally synchronizes the warm unified EVM without clearing `cache.contracts` or
+    /// untouched L0 reads (`TMPO19-24`).
     pub fn apply_overlay_delta(&mut self, delta: &CoWStateDelta) {
         if delta.is_empty() {
             return;
         }
         self.committed_delta.merge(delta);
-        self.apply_delta_to_tx_and_view_evm(delta);
+        self.apply_delta_to_evm(delta);
         self.bump_overlay_epoch();
-        self.view_synced_epoch = self.overlay_epoch;
     }
 
-    /// Flushes mutable cached reads (`accounts`, `storage`, `block_hashes`) in BOTH the
-    /// transaction EVM and (if initialized) view EVM while keeping immutable content-addressed
-    /// `cache.contracts` (bytecode + jump tables) and [`Self::committed_delta`] intact
-    /// (`TMPO19-24`).
+    /// Flushes mutable cached reads (`accounts`, `storage`, `block_hashes`) in the unified EVM
+    /// while keeping immutable content-addressed `cache.contracts` (bytecode + jump tables) and
+    /// [`Self::committed_delta`] intact (`TMPO19-24`).
     pub fn invalidate_cached_reads(&mut self) {
         match &mut self.engine {
-            ReplayEngine::Ethereum { tx_evm, view_evm } => {
+            ReplayEngine::Ethereum(tx_evm) => {
                 clear_mutable_cache_keep_contracts(tx_evm.overlay_db_mut());
                 apply_cow_delta_to_cache_db(tx_evm.overlay_db_mut(), &self.committed_delta);
-                if let Some(view) = view_evm.as_mut() {
-                    clear_mutable_cache_keep_contracts(view.overlay_db_mut());
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), &self.committed_delta);
-                }
             }
-            ReplayEngine::OpBase { tx_evm, view_evm } => {
+            ReplayEngine::OpBase(tx_evm) => {
                 clear_mutable_cache_keep_contracts(tx_evm.overlay_db_mut());
                 apply_cow_delta_to_cache_db(tx_evm.overlay_db_mut(), &self.committed_delta);
                 clear_op_base_l1_cache(tx_evm);
-                if let Some(view) = view_evm.as_mut() {
-                    clear_mutable_cache_keep_contracts(view.overlay_db_mut());
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), &self.committed_delta);
-                    clear_op_base_l1_cache(view);
-                }
             }
         }
-        self.view_synced_epoch = self.overlay_epoch;
     }
 
     /// Clears [`Self::committed_delta`] and selectively evicts ONLY the account, storage, and
-    /// block-hash keys dirtied by the prior candidate overlay from `tx_evm` and `view_evm`, while
-    /// keeping `InterpreterPool`, `StoragePool`, `TxRegistry`, `Precompiles`, `cache.contracts`
-    /// (bytecode + SIMD jump tables), and all untouched L0 reads warm across candidates!
+    /// block-hash keys dirtied by the prior candidate overlay from the unified EVM, while keeping
+    /// `InterpreterPool`, `StoragePool`, `TxRegistry`, `Precompiles`, `cache.contracts` (bytecode
+    /// + SIMD jump tables), and all untouched L0 reads warm across candidates!
     pub fn reset_candidate_overlay(&mut self) {
         if self.committed_delta.is_empty() {
             return;
@@ -1043,28 +1171,18 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             .storage
             .contains_key(&BASE_L1_BLOCK_PREDEPLOY);
         match &mut self.engine {
-            ReplayEngine::Ethereum { tx_evm, view_evm } => {
+            ReplayEngine::Ethereum(tx_evm) => {
                 evict_delta_keys_from_cache_db(tx_evm.overlay_db_mut(), &self.committed_delta);
-                if let Some(view) = view_evm.as_mut() {
-                    evict_delta_keys_from_cache_db(view.overlay_db_mut(), &self.committed_delta);
-                }
             }
-            ReplayEngine::OpBase { tx_evm, view_evm } => {
+            ReplayEngine::OpBase(tx_evm) => {
                 evict_delta_keys_from_cache_db(tx_evm.overlay_db_mut(), &self.committed_delta);
                 if l1_block_touched {
                     clear_op_base_l1_cache(tx_evm);
-                }
-                if let Some(view) = view_evm.as_mut() {
-                    evict_delta_keys_from_cache_db(view.overlay_db_mut(), &self.committed_delta);
-                    if l1_block_touched {
-                        clear_op_base_l1_cache(view);
-                    }
                 }
             }
         }
         self.committed_delta.clear();
         self.bump_overlay_epoch();
-        self.view_synced_epoch = self.overlay_epoch;
     }
 
     /// Alias for [`Self::reset_candidate_overlay`]: clears the active overlay and evicts only
@@ -1077,7 +1195,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
     /// Seeds pre-resolved block-level OP Stack / Base [`L1FeeParams`] into `tx_evm` so parallel
     /// finalists sharing an immutable pinned `L0` block avoid redundant `L1Block` slot reads.
     pub(crate) fn seed_op_base_l1_params(&mut self, params: &L1FeeParams) {
-        if let ReplayEngine::OpBase { tx_evm, .. } = &mut self.engine {
+        if let ReplayEngine::OpBase(tx_evm) = &mut self.engine {
             let block_number = tx_evm.block().number;
             let ext = tx_evm.ext_mut();
             if ext.cached_l1_block != Some(block_number) || ext.cached_l1_params.is_none() {
@@ -1094,7 +1212,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
     /// - When only block env / memory limit changed within the same `(chain, spec)`, clears
     ///   mutable caches while retaining warm `InterpreterPool`, `StoragePool`, `TxRegistry`,
     ///   `Precompiles`, and `cache.contracts`.
-    /// - Only rebuilds the underlying `evm2` engines when the chain family or spec/upgrade changes.
+    /// - Only rebuilds the underlying `evm2` engine when the chain family or spec/upgrade changes.
     pub fn reset_for_chain_sim(&mut self, chain_sim: ChainSimulator) {
         if self.chain_sim.same_execution_env(&chain_sim) {
             self.reset_candidate_overlay();
@@ -1111,7 +1229,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                         l2: ctx,
                         ..
                     }),
-                    ReplayEngine::Ethereum { tx_evm, view_evm },
+                    ReplayEngine::Ethereum(tx_evm),
                 ) => {
                     clear_mutable_cache_keep_contracts(tx_evm.overlay_db_mut());
                     let tx_cfg =
@@ -1120,22 +1238,10 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                         ctx.build_evm2_block_env(false),
                         tx_cfg,
                     );
-                    if let Some(view) = view_evm.as_mut() {
-                        clear_mutable_cache_keep_contracts(view.overlay_db_mut());
-                        let view_cfg = build_eth_execution_config(
-                            ctx,
-                            self.tx_memory_limit,
-                            ReplayLogsMode::Skip,
-                        );
-                        view.set_block_and_execution_config_within_spec(
-                            ctx.build_evm2_block_env(true),
-                            view_cfg,
-                        );
-                    }
                 }
                 (
                     ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx),
-                    ReplayEngine::OpBase { tx_evm, view_evm },
+                    ReplayEngine::OpBase(tx_evm),
                 ) => {
                     clear_mutable_cache_keep_contracts(tx_evm.overlay_db_mut());
                     clear_op_base_l1_cache(tx_evm);
@@ -1148,40 +1254,34 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                         ctx.build_op_base_block_env(false),
                         tx_cfg,
                     );
-                    if let Some(view) = view_evm.as_mut() {
-                        clear_mutable_cache_keep_contracts(view.overlay_db_mut());
-                        clear_op_base_l1_cache(view);
-                        let view_cfg = build_op_base_execution_config(
-                            ctx,
-                            self.tx_memory_limit,
-                            ReplayLogsMode::Skip,
-                        );
-                        view.set_block_and_execution_config_within_spec(
-                            ctx.build_op_base_block_env(true),
-                            view_cfg,
-                        );
-                    }
                 }
                 _ => {}
             }
             self.chain_sim = chain_sim;
             self.bump_overlay_epoch();
-            self.view_synced_epoch = self.overlay_epoch;
             return;
         }
 
-        let layered = LayeredOverlayDb::with_layers(self.base, self.l1, self.l2, None);
-        self.engine = build_replay_engine(
-            &chain_sim,
-            layered,
-            Arc::clone(&self.last_db_error),
-            Arc::clone(&self.db_stats),
-            self.tx_memory_limit,
-            self.tx_logs_mode,
-        );
+        self.engine = match &self.base {
+            SessionBase::Borrowed(base) => build_replay_engine(
+                &chain_sim,
+                LayeredOverlayDb::with_layers(*base, self.l1, self.l2, None),
+                Arc::clone(&self.last_db_error),
+                Arc::clone(&self.db_stats),
+                self.tx_memory_limit,
+                self.tx_logs_mode,
+            ),
+            SessionBase::Owned(base) => build_replay_engine(
+                &chain_sim,
+                ArcStateRead(Arc::clone(base)),
+                Arc::clone(&self.last_db_error),
+                Arc::clone(&self.db_stats),
+                self.tx_memory_limit,
+                self.tx_logs_mode,
+            ),
+        };
         self.chain_sim = chain_sim;
         self.bump_overlay_epoch();
-        self.view_synced_epoch = self.overlay_epoch;
     }
 
     /// Extracts the accumulated committed [`CoWStateDelta`] from this session, clearing the
@@ -1193,27 +1293,17 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         if !delta.is_empty() {
             let l1_block_touched = delta.storage.contains_key(&BASE_L1_BLOCK_PREDEPLOY);
             match &mut self.engine {
-                ReplayEngine::Ethereum { tx_evm, view_evm } => {
+                ReplayEngine::Ethereum(tx_evm) => {
                     evict_delta_keys_from_cache_db(tx_evm.overlay_db_mut(), &delta);
-                    if let Some(view) = view_evm.as_mut() {
-                        evict_delta_keys_from_cache_db(view.overlay_db_mut(), &delta);
-                    }
                 }
-                ReplayEngine::OpBase { tx_evm, view_evm } => {
+                ReplayEngine::OpBase(tx_evm) => {
                     evict_delta_keys_from_cache_db(tx_evm.overlay_db_mut(), &delta);
                     if l1_block_touched {
                         clear_op_base_l1_cache(tx_evm);
                     }
-                    if let Some(view) = view_evm.as_mut() {
-                        evict_delta_keys_from_cache_db(view.overlay_db_mut(), &delta);
-                        if l1_block_touched {
-                            clear_op_base_l1_cache(view);
-                        }
-                    }
                 }
             }
             self.bump_overlay_epoch();
-            self.view_synced_epoch = self.overlay_epoch;
         }
         delta
     }
@@ -1325,8 +1415,171 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         };
         let evm2_tx = Evm2TxEnvelope::from(envelope);
         let recovered = Recovered::new_unchecked(evm2_tx, sender);
-        let raw_bytes = Bytes::copy_from_slice(raw_tx);
-        self.execute_recovered_evm2_tx(recovered, Some(&raw_bytes), opts)
+        if matches!(self.chain_sim, ChainSimulator::EthereumMainnet(_)) {
+            self.execute_recovered_evm2_tx(recovered, None, opts)
+        } else {
+            let raw_bytes = Bytes::copy_from_slice(raw_tx);
+            self.execute_recovered_evm2_tx(recovered, Some(&raw_bytes), opts)
+        }
+    }
+
+    /// Fast-path uninspected raw EIP-2718 execution streaming committed mutations directly into
+    /// [`Self::committed_delta`] without constructing a per-tx [`ReplayTxOutcome`],
+    /// `diff_summary`, or intermediate [`CoWStateDelta`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fast-path direct commit across Ethereum, Arbitrum Nitro, OP/Base, and Base B20 fallback"
+    )]
+    fn execute_raw_eip2718_fast_commit(
+        &mut self,
+        raw_tx: &Bytes,
+        opts: ReplayOptions,
+    ) -> Result<(), SimError> {
+        let raw_slice = raw_tx.as_ref();
+        if raw_slice.first() == Some(&DEPOSIT_TX_TYPE_ID) {
+            let _ = self.execute_op_deposit_tx(raw_slice, None, opts)?;
+            return Ok(());
+        }
+        let envelope = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw_slice)
+            .map_err(|err| SimError::InvalidTxEnv(format!("malformed EIP-2718 tx: {err}")))?;
+        let sender = envelope.recover_signer().map_err(|err| {
+            SimError::InvalidTxEnv(format!("failed to recover EIP-2718 tx signer: {err}"))
+        })?;
+        let evm2_tx = Evm2TxEnvelope::from(envelope);
+        let recovered = Recovered::new_unchecked(evm2_tx, sender);
+
+        if matches!(
+            self.chain_sim,
+            ChainSimulator::BaseMainnet(_) | ChainSimulator::Optimism(_)
+        ) && recovered.inner().as_eip4844().is_some()
+        {
+            return Err(SimError::InvalidTxEnv(format!(
+                "EIP-4844 blob transactions (type 3) are unsupported on {}",
+                self.chain_sim.chain()
+            )));
+        }
+
+        self.ensure_tx_evm_config_for_opts(opts);
+
+        if let ChainSimulator::BaseMainnet(ref base_ctx) = self.chain_sim
+            && let TxKind::Call(to) = recovered.inner().kind()
+            && is_base_native_precompile_address(base_ctx.upgrade, to)
+        {
+            let _ =
+                self.run_base_b20_fallback(recovered, Some(Bytes::clone(raw_tx)), None, opts)?;
+            return Ok(());
+        }
+
+        let PreparedArbitrumTx {
+            tx: active_tx,
+            posting_fee: _,
+            saved_sender: nitro_saved_sender,
+        } = self.prepare_arbitrum_tx(recovered, Some(raw_tx))?;
+
+        self.clear_last_db_error();
+        let mut mem_insp = MemoryLimitOogInspector::default();
+
+        let outcome = match &mut self.engine {
+            ReplayEngine::Ethereum(tx_evm) => {
+                match tx_evm.transact_with_inspector(&active_tx, &mut mem_insp) {
+                    Ok(executed) => {
+                        if mem_insp.memory_limit_exceeded
+                            || executed.result().stop == InstrStop::MemoryLimitOOG
+                        {
+                            drop(executed);
+                            FastCommitOutcome::BudgetExceeded
+                        } else {
+                            let Ok(_res) = executed.commit_with(&mut self.committed_delta);
+                            FastCommitOutcome::Committed {
+                                l1_block_touched: false,
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if mem_insp.memory_limit_exceeded {
+                            FastCommitOutcome::BudgetExceeded
+                        } else {
+                            FastCommitOutcome::HandlerErr(err)
+                        }
+                    }
+                }
+            }
+            ReplayEngine::OpBase(tx_evm) => {
+                tx_evm.ext_mut().clear_current_tx();
+                let (inner_env, signer) = active_tx.into_parts();
+                let op_tx = Recovered::new_unchecked(
+                    OpBaseTx::new(inner_env, Bytes::clone(raw_tx)),
+                    signer,
+                );
+                let raw_outcome = match tx_evm.transact_with_inspector(&op_tx, &mut mem_insp) {
+                    Ok(executed) => {
+                        if mem_insp.memory_limit_exceeded
+                            || executed.result().stop == InstrStop::MemoryLimitOOG
+                        {
+                            drop(executed);
+                            FastCommitOutcome::BudgetExceeded
+                        } else {
+                            let Ok(_res) = executed.commit_with(&mut self.committed_delta);
+                            let l1_block_touched = self
+                                .committed_delta
+                                .storage
+                                .contains_key(&BASE_L1_BLOCK_PREDEPLOY);
+                            FastCommitOutcome::Committed { l1_block_touched }
+                        }
+                    }
+                    Err(err) => FastCommitOutcome::HandlerErr(err),
+                };
+                let cached_flz = tx_evm.ext().active_fastlz_size;
+                let b20_triggered = tx_evm.ext().b20_fallback_triggered;
+                tx_evm.ext_mut().clear_current_tx();
+                match raw_outcome {
+                    FastCommitOutcome::HandlerErr(err) => {
+                        if b20_triggered || SimError::is_b20_fallback_handler_error(&err) {
+                            let (op_inner, op_signer) = op_tx.into_parts();
+                            let recovered_back =
+                                Recovered::new_unchecked(op_inner.envelope, op_signer);
+                            FastCommitOutcome::B20Fallback(Box::new(recovered_back), cached_flz)
+                        } else if mem_insp.memory_limit_exceeded {
+                            FastCommitOutcome::BudgetExceeded
+                        } else {
+                            FastCommitOutcome::HandlerErr(err)
+                        }
+                    }
+                    other => other,
+                }
+            }
+        };
+
+        if !matches!(outcome, FastCommitOutcome::Committed { .. })
+            && let Some((caller, saved)) = nitro_saved_sender
+            && let ReplayEngine::Ethereum(tx_evm) = &mut self.engine
+        {
+            restore_cached_account(tx_evm.overlay_db_mut(), caller, saved);
+        }
+
+        match outcome {
+            FastCommitOutcome::Committed { l1_block_touched } => {
+                if l1_block_touched && let ReplayEngine::OpBase(tx_evm) = &mut self.engine {
+                    clear_op_base_l1_cache(tx_evm);
+                }
+                self.bump_overlay_epoch();
+                Ok(())
+            }
+            FastCommitOutcome::B20Fallback(fallback_tx, fastlz_size) => {
+                let _ = self.run_base_b20_fallback(
+                    *fallback_tx,
+                    Some(Bytes::clone(raw_tx)),
+                    fastlz_size,
+                    opts,
+                )?;
+                Ok(())
+            }
+            FastCommitOutcome::BudgetExceeded => Err(SimError::ResourceBudgetExceeded),
+            FastCommitOutcome::HandlerErr(err) => Err(SimError::from_evm2_handler_error(
+                err,
+                self.take_last_db_error(),
+            )),
+        }
     }
 
     /// Executes a fast, zero-fee read-only static view call against `to` using
@@ -1383,11 +1636,28 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         let caller_nonce = if caller == DEFAULT_VIEW_CALLER {
             0
         } else {
-            self.state_view()
-                .basic_account(caller)?
-                .map_or(0, |acc| acc.nonce)
+            let cached_nonce = match &self.engine {
+                ReplayEngine::Ethereum(tx_evm) => tx_evm
+                    .overlay_db()
+                    .cache
+                    .accounts
+                    .get(&caller)
+                    .map(|entry| entry.as_ref().map_or(0, |acc| acc.nonce)),
+                ReplayEngine::OpBase(tx_evm) => tx_evm
+                    .overlay_db()
+                    .cache
+                    .accounts
+                    .get(&caller)
+                    .map(|entry| entry.as_ref().map_or(0, |acc| acc.nonce)),
+            };
+            match cached_nonce {
+                Some(nonce) => nonce,
+                None => self
+                    .state_view()
+                    .basic_account(caller)?
+                    .map_or(0, |acc| acc.nonce),
+            }
         };
-        self.ensure_view_evm_ready();
         let chain_id = self.chain_sim.chain().chain_id().0;
         self.clear_last_db_error();
 
@@ -1427,6 +1697,10 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs read-only view directly on unified tx_evm with zero-basefee and ephemeral caller save/restore"
+    )]
     fn dispatch_view_call(
         &mut self,
         caller: Address,
@@ -1437,11 +1711,19 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         caller_nonce: u64,
     ) -> Result<(ViewCallOutput, bool), SimError> {
         let mut mem_insp = MemoryLimitOogInspector::default();
+        let is_default_caller = caller == DEFAULT_VIEW_CALLER;
         match &mut self.engine {
-            ReplayEngine::Ethereum {
-                view_evm: Some(view_evm),
-                ..
-            } => {
+            ReplayEngine::Ethereum(tx_evm) => {
+                let prev_block = *tx_evm.block();
+                let mut view_block = prev_block;
+                view_block.basefee = U256::ZERO;
+                tx_evm.set_block(view_block);
+                let saved_caller = if is_default_caller {
+                    Some(install_default_view_caller(tx_evm.overlay_db_mut()))
+                } else {
+                    None
+                };
+
                 let tx = build_view_tx_with_nonce(
                     caller,
                     to,
@@ -1450,10 +1732,20 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     gas_limit,
                     caller_nonce,
                 );
-                match view_evm
+                let exec_res = tx_evm
                     .transact_with_inspector(&tx, &mut mem_insp)
-                    .map(ExecutedTx::discard)
-                {
+                    .map(ExecutedTx::discard);
+
+                if let Some(prev_entry) = saved_caller {
+                    restore_raw_cache_account_entry(
+                        tx_evm.overlay_db_mut(),
+                        DEFAULT_VIEW_CALLER,
+                        prev_entry,
+                    );
+                }
+                tx_evm.set_block(prev_block);
+
+                match exec_res {
                     Ok(res) => {
                         if mem_insp.memory_limit_exceeded {
                             Err(SimError::ResourceBudgetExceeded)
@@ -1473,10 +1765,17 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     }
                 }
             }
-            ReplayEngine::OpBase {
-                view_evm: Some(view_evm),
-                ..
-            } => {
+            ReplayEngine::OpBase(tx_evm) => {
+                let prev_block = *tx_evm.block();
+                let mut view_block = prev_block;
+                view_block.basefee = U256::ZERO;
+                tx_evm.set_block(view_block);
+                let saved_caller = if is_default_caller {
+                    Some(install_default_view_caller(tx_evm.overlay_db_mut()))
+                } else {
+                    None
+                };
+
                 let tx = build_op_base_view_tx_with_nonce(
                     caller,
                     to,
@@ -1485,12 +1784,22 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     gas_limit,
                     caller_nonce,
                 );
-                view_evm.ext_mut().clear_current_tx();
-                let res = view_evm
+                tx_evm.ext_mut().clear_current_tx();
+                let res = tx_evm
                     .transact_with_inspector(&tx, &mut mem_insp)
                     .map(ExecutedTx::discard);
-                let b20_triggered = view_evm.ext().b20_fallback_triggered;
-                view_evm.ext_mut().clear_current_tx();
+                let b20_triggered = tx_evm.ext().b20_fallback_triggered;
+                tx_evm.ext_mut().clear_current_tx();
+
+                if let Some(prev_entry) = saved_caller {
+                    restore_raw_cache_account_entry(
+                        tx_evm.overlay_db_mut(),
+                        DEFAULT_VIEW_CALLER,
+                        prev_entry,
+                    );
+                }
+                tx_evm.set_block(prev_block);
+
                 match res {
                     Ok(res) => {
                         if mem_insp.memory_limit_exceeded {
@@ -1519,9 +1828,6 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     }
                 }
             }
-            _ => Err(SimError::EvmExecutionError(
-                "internal view engine uninitialized".to_owned(),
-            )),
         }
     }
 
@@ -1582,7 +1888,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         self.clear_last_db_error();
 
         let (run_result, fallback_tx_raw_and_flz) = match &mut self.engine {
-            ReplayEngine::Ethereum { tx_evm, .. } => {
+            ReplayEngine::Ethereum(tx_evm) => {
                 let res = run_single_tx_on_evm(
                     tx_evm,
                     &active_tx,
@@ -1596,7 +1902,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                 );
                 (res, (active_tx, None, None))
             }
-            ReplayEngine::OpBase { tx_evm, .. } => {
+            ReplayEngine::OpBase(tx_evm) => {
                 // Clear per-tx fallback and FastLZ bookkeeping BEFORE pre-execution validation
                 // runs so an early validation error on tx N+1 can never inherit tx N's trigger.
                 tx_evm.ext_mut().clear_current_tx();
@@ -1637,7 +1943,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             || !matches!(run_result, Ok(NativeRunOutcome::Executed(_)));
         if restore_nitro_sender
             && let Some((caller, saved)) = nitro_saved_sender
-            && let ReplayEngine::Ethereum { tx_evm, .. } = &mut self.engine
+            && let ReplayEngine::Ethereum(tx_evm) = &mut self.engine
         {
             restore_cached_account(tx_evm.overlay_db_mut(), caller, saved);
         }
@@ -1704,7 +2010,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             ArbitrumTipPolicy::ZeroTips
         };
         let base_fee = u128::from(nitro.l2.base_fee);
-        if let ReplayEngine::Ethereum { tx_evm, .. } = &mut self.engine {
+        if let ReplayEngine::Ethereum(tx_evm) = &mut self.engine {
             tx_evm
                 .overlay_db_mut()
                 .insert_account_info(&caller, debited.to_evm2_no_code());
@@ -1753,9 +2059,8 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         let outcome = convert_b20_outcome(b20_outcome, opts);
         if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
             self.committed_delta.merge(&outcome.state_delta);
-            self.apply_delta_to_tx_and_view_evm(&outcome.state_delta);
+            self.apply_delta_to_evm(&outcome.state_delta);
             self.bump_overlay_epoch();
-            self.view_synced_epoch = self.overlay_epoch;
         }
         Ok(outcome)
     }
@@ -1839,36 +2144,41 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         self.clear_last_db_error();
         let sys_tx = SystemTx::new(contract, data);
         let outcome = match &mut self.engine {
-            ReplayEngine::Ethereum { tx_evm, .. } => match tx_evm.system_call(sys_tx) {
+            ReplayEngine::Ethereum(tx_evm) => match tx_evm.system_call(sys_tx) {
                 Ok(executed) => {
-                    let mut delta = CoWStateDelta::new();
-                    let Ok(res) = executed.commit_with(&mut delta);
-                    Ok((res.status, res.stop, delta))
+                    let Ok(res) = executed.commit_with(&mut self.committed_delta);
+                    Ok((res.status, res.stop))
                 }
                 Err(err) => Err(err),
             },
-            ReplayEngine::OpBase { tx_evm, .. } => {
+            ReplayEngine::OpBase(tx_evm) => {
                 tx_evm.ext_mut().clear_current_tx();
-                match tx_evm.system_call(sys_tx) {
+                let sys_res = match tx_evm.system_call(sys_tx) {
                     Ok(executed) => {
-                        let mut delta = CoWStateDelta::new();
-                        let Ok(res) = executed.commit_with(&mut delta);
-                        Ok((res.status, res.stop, delta))
+                        let Ok(res) = executed.commit_with(&mut self.committed_delta);
+                        Ok((res.status, res.stop))
                     }
                     Err(err) => Err(err),
+                };
+                if sys_res.is_ok()
+                    && self
+                        .committed_delta
+                        .storage
+                        .contains_key(&BASE_L1_BLOCK_PREDEPLOY)
+                {
+                    clear_op_base_l1_cache(tx_evm);
                 }
+                sys_res
             }
         };
         match outcome {
-            Ok((status, stop, delta)) => {
+            Ok((status, stop)) => {
                 if !status {
                     return Err(SimError::EvmExecutionError(format!(
                         "block-start system call to {contract} failed: {stop:?}"
                     )));
                 }
-                if !delta.is_empty() {
-                    self.commit_tx_delta(&delta);
-                }
+                self.bump_overlay_epoch();
                 Ok(())
             }
             Err(err) => Err(SimError::from_evm2_handler_error(
@@ -1916,26 +2226,10 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
     fn commit_tx_delta(&mut self, delta: &CoWStateDelta) {
         let l1_block_touched = delta.storage.contains_key(&BASE_L1_BLOCK_PREDEPLOY);
         self.committed_delta.merge(delta);
-        match &mut self.engine {
-            ReplayEngine::Ethereum { view_evm, .. } => {
-                if let Some(view) = view_evm.as_mut() {
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), delta);
-                }
-            }
-            ReplayEngine::OpBase { tx_evm, view_evm } => {
-                if l1_block_touched {
-                    clear_op_base_l1_cache(tx_evm);
-                }
-                if let Some(view) = view_evm.as_mut() {
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), delta);
-                    if l1_block_touched {
-                        clear_op_base_l1_cache(view);
-                    }
-                }
-            }
+        if l1_block_touched && let ReplayEngine::OpBase(tx_evm) = &mut self.engine {
+            clear_op_base_l1_cache(tx_evm);
         }
         self.bump_overlay_epoch();
-        self.view_synced_epoch = self.overlay_epoch;
     }
 
     fn run_base_b20_fallback(
@@ -1965,9 +2259,8 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         let outcome = convert_b20_outcome(b20_outcome, opts);
         if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
             self.committed_delta.merge(&outcome.state_delta);
-            self.apply_delta_to_tx_and_view_evm(&outcome.state_delta);
+            self.apply_delta_to_evm(&outcome.state_delta);
             self.bump_overlay_epoch();
-            self.view_synced_epoch = self.overlay_epoch;
         }
         Ok(outcome)
     }
@@ -1977,12 +2270,12 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             return;
         }
         match (&self.chain_sim, &mut self.engine) {
-            (ChainSimulator::EthereumMainnet(ctx), ReplayEngine::Ethereum { tx_evm, .. })
-            | (
-                ChainSimulator::ArbitrumOne(crate::chain_rules::ArbitrumSimContext {
+            (
+                ChainSimulator::EthereumMainnet(ctx)
+                | ChainSimulator::ArbitrumOne(crate::chain_rules::ArbitrumSimContext {
                     l2: ctx, ..
                 }),
-                ReplayEngine::Ethereum { tx_evm, .. },
+                ReplayEngine::Ethereum(tx_evm),
             ) => {
                 let exec_cfg = build_eth_execution_config(ctx, memory_limit_bytes, logs_mode);
                 tx_evm.set_block_and_execution_config_within_spec(
@@ -1992,7 +2285,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             }
             (
                 ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx),
-                ReplayEngine::OpBase { tx_evm, .. },
+                ReplayEngine::OpBase(tx_evm),
             ) => {
                 let exec_cfg = build_op_base_execution_config(ctx, memory_limit_bytes, logs_mode);
                 tx_evm.set_block_and_execution_config_within_spec(
@@ -2006,73 +2299,18 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         self.tx_logs_mode = logs_mode;
     }
 
-    fn apply_delta_to_tx_and_view_evm(&mut self, delta: &CoWStateDelta) {
+    fn apply_delta_to_evm(&mut self, delta: &CoWStateDelta) {
         let l1_block_touched = delta.storage.contains_key(&BASE_L1_BLOCK_PREDEPLOY);
         match &mut self.engine {
-            ReplayEngine::Ethereum { tx_evm, view_evm } => {
+            ReplayEngine::Ethereum(tx_evm) => {
                 apply_cow_delta_to_cache_db(tx_evm.overlay_db_mut(), delta);
-                if let Some(view) = view_evm.as_mut() {
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), delta);
-                }
             }
-            ReplayEngine::OpBase { tx_evm, view_evm } => {
+            ReplayEngine::OpBase(tx_evm) => {
                 apply_cow_delta_to_cache_db(tx_evm.overlay_db_mut(), delta);
                 if l1_block_touched {
                     clear_op_base_l1_cache(tx_evm);
                 }
-                if let Some(view) = view_evm.as_mut() {
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), delta);
-                    if l1_block_touched {
-                        clear_op_base_l1_cache(view);
-                    }
-                }
             }
-        }
-    }
-
-    /// Lazily constructs `view_evm` on first `static_view_call` and seeds it with
-    /// [`Self::committed_delta`]; subsequent calls reuse the incrementally-synced `view_evm`.
-    fn ensure_view_evm_ready(&mut self) {
-        let layered = LayeredOverlayDb::with_layers(self.base, self.l1, self.l2, None);
-        match (&self.chain_sim, &mut self.engine) {
-            (
-                ChainSimulator::EthereumMainnet(ctx)
-                | ChainSimulator::ArbitrumOne(crate::chain_rules::ArbitrumSimContext {
-                    l2: ctx, ..
-                }),
-                ReplayEngine::Ethereum { view_evm, .. },
-            ) if view_evm.is_none() => {
-                let mut view = build_eth_view_evm(
-                    ctx,
-                    layered,
-                    Arc::clone(&self.last_db_error),
-                    Arc::clone(&self.db_stats),
-                    self.tx_memory_limit,
-                );
-                if !self.committed_delta.is_empty() {
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), &self.committed_delta);
-                }
-                *view_evm = Some(view);
-                self.view_synced_epoch = self.overlay_epoch;
-            }
-            (
-                ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx),
-                ReplayEngine::OpBase { view_evm, .. },
-            ) if view_evm.is_none() => {
-                let mut view = build_op_base_view_evm(
-                    ctx,
-                    layered,
-                    Arc::clone(&self.last_db_error),
-                    Arc::clone(&self.db_stats),
-                    self.tx_memory_limit,
-                );
-                if !self.committed_delta.is_empty() {
-                    apply_cow_delta_to_cache_db(view.overlay_db_mut(), &self.committed_delta);
-                }
-                *view_evm = Some(view);
-                self.view_synced_epoch = self.overlay_epoch;
-            }
-            _ => {}
         }
     }
 
@@ -2080,12 +2318,14 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
     }
 
+    #[inline]
     fn clear_last_db_error(&self) {
-        *self.last_db_error.lock() = None;
+        self.last_db_error.clear();
     }
 
+    #[inline]
     fn take_last_db_error(&self) -> Option<SimError> {
-        self.last_db_error.lock().take()
+        self.last_db_error.take()
     }
 }
 
@@ -2151,7 +2391,7 @@ pub fn derive_subblock_overlay_with_system_context<B: SimStateRead>(
     session.apply_block_start_system_transitions(sys_ctx)?;
     let opts = ReplayOptions::fast_uninspected(effective_limit);
     for raw_tx in raw_txs {
-        let _ = session.execute_raw_eip2718_tx(raw_tx.as_ref(), None, opts)?;
+        session.execute_raw_eip2718_fast_commit(raw_tx, opts)?;
     }
     Ok(session.into_delta())
 }
@@ -2212,7 +2452,7 @@ fn run_single_tx_on_evm<T, F>(
     b20_detection: BaseB20Detection,
     hpm_inspector: &mut HpmInspector,
     al_inspector: &mut HpmAccessListInspector,
-    precompile_exclusions: &[Address],
+    precompile_exclusions: &'static [Address],
     auth_exclusions: &[Address],
     extract_fees: F,
 ) -> Result<NativeRunOutcome, evm2::registry::HandlerError>
@@ -2239,14 +2479,17 @@ where
     }
 
     let mut mem_inspector = MemoryLimitOogInspector::default();
-    let exec_result = if use_hpm {
-        let mut pair = (&mut *hpm_inspector, use_al.then_some(&mut *al_inspector));
-        evm.transact_with_inspector(tx, &mut pair)
-    } else if use_al {
-        let mut pair = (&mut mem_inspector, &mut *al_inspector);
-        evm.transact_with_inspector(tx, &mut pair)
-    } else {
-        evm.transact_with_inspector(tx, &mut mem_inspector)
+    let exec_result = match (use_hpm, use_al) {
+        (true, true) => {
+            let mut pair = (&mut *hpm_inspector, &mut *al_inspector);
+            evm.transact_with_inspector(tx, &mut pair)
+        }
+        (true, false) => evm.transact_with_inspector(tx, &mut *hpm_inspector),
+        (false, true) => {
+            let mut pair = (&mut mem_inspector, &mut *al_inspector);
+            evm.transact_with_inspector(tx, &mut pair)
+        }
+        (false, false) => evm.transact_with_inspector(tx, &mut mem_inspector),
     };
 
     let b20_triggered = use_hpm && hpm_inspector.b20_fallback_required();
@@ -2401,10 +2644,10 @@ fn build_b20_fallback_request(
     })
 }
 
-fn build_replay_engine<'a, B: SimStateRead>(
+fn build_replay_engine<'a, S: SimStateRead + 'a>(
     chain_sim: &ChainSimulator,
-    layered: LayeredOverlayDb<'a, B>,
-    last_error: Arc<Mutex<Option<SimError>>>,
+    layered: S,
+    last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,
     tx_logs_mode: ReplayLogsMode,
@@ -2425,14 +2668,11 @@ fn build_replay_engine<'a, B: SimStateRead>(
                 tx_cfg,
                 spec_id,
                 ctx.build_evm2_block_env(false),
-                ethereum_tx_registry(spec_id),
+                cached_ethereum_tx_registry(spec_id),
                 DbRef::new(tx_db),
                 Precompiles::base(spec_id),
             );
-            ReplayEngine::Ethereum {
-                tx_evm: Box::new(tx_evm),
-                view_evm: None,
-            }
+            ReplayEngine::Ethereum(Box::new(tx_evm))
         }
         ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => {
             let spec_id = ctx.op_base_spec_id();
@@ -2445,10 +2685,7 @@ fn build_replay_engine<'a, B: SimStateRead>(
                 DbRef::new(tx_db),
                 OpBasePrecompileProvider::new(spec_id, ctx.is_base_mainnet()),
             );
-            ReplayEngine::OpBase {
-                tx_evm: Box::new(tx_evm),
-                view_evm: None,
-            }
+            ReplayEngine::OpBase(Box::new(tx_evm))
         }
     }
 }
@@ -2456,7 +2693,7 @@ fn build_replay_engine<'a, B: SimStateRead>(
 fn build_view_only_engine<'a, B: SimStateRead>(
     chain_sim: &ChainSimulator,
     layered: LayeredOverlayDb<'a, B>,
-    last_error: Arc<Mutex<Option<SimError>>>,
+    last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,
 ) -> ViewOnlyEngine<'a> {
@@ -2480,7 +2717,7 @@ fn build_view_only_engine<'a, B: SimStateRead>(
 fn build_eth_view_evm<'a, B: SimStateRead>(
     ctx: &MainnetSimContext,
     layered: LayeredOverlayDb<'a, B>,
-    last_error: Arc<Mutex<Option<SimError>>>,
+    last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,
 ) -> Box<Evm<'a, BaseEvmTypes>> {
@@ -2496,7 +2733,7 @@ fn build_eth_view_evm<'a, B: SimStateRead>(
         view_cfg,
         spec_id,
         ctx.build_evm2_block_env(true),
-        ethereum_tx_registry(spec_id),
+        cached_ethereum_tx_registry(spec_id),
         DbRef::new(view_db),
         Precompiles::base(spec_id),
     ))
@@ -2505,7 +2742,7 @@ fn build_eth_view_evm<'a, B: SimStateRead>(
 fn build_op_base_view_evm<'a, B: SimStateRead>(
     ctx: &BaseSimContext,
     layered: LayeredOverlayDb<'a, B>,
-    last_error: Arc<Mutex<Option<SimError>>>,
+    last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,
 ) -> Box<Evm<'a, OpBaseEvmTypes>> {
@@ -2851,6 +3088,53 @@ fn restore_cached_account<ExtDB>(
         }
         None => {
             cache_db.cache.accounts.insert(address, None);
+        }
+    }
+}
+
+enum FastCommitOutcome {
+    Committed { l1_block_touched: bool },
+    B20Fallback(Box<Recovered<Evm2TxEnvelope>>, Option<u32>),
+    BudgetExceeded,
+    HandlerErr(evm2::registry::HandlerError),
+}
+
+enum SavedCacheAccountEntry {
+    Absent,
+    Empty,
+    Present(Evm2AccountInfo),
+}
+
+fn install_default_view_caller<ExtDB>(cache_db: &mut CacheDB<ExtDB>) -> SavedCacheAccountEntry {
+    match cache_db.cache.accounts.insert(
+        DEFAULT_VIEW_CALLER,
+        Some(Evm2AccountInfo::new(
+            DEFAULT_VIEW_CALLER_BALANCE_WEI,
+            0,
+            KECCAK256_EMPTY,
+            None,
+        )),
+    ) {
+        None => SavedCacheAccountEntry::Absent,
+        Some(None) => SavedCacheAccountEntry::Empty,
+        Some(Some(info)) => SavedCacheAccountEntry::Present(info),
+    }
+}
+
+fn restore_raw_cache_account_entry<ExtDB>(
+    cache_db: &mut CacheDB<ExtDB>,
+    address: Address,
+    prev_entry: SavedCacheAccountEntry,
+) {
+    match prev_entry {
+        SavedCacheAccountEntry::Absent => {
+            cache_db.cache.accounts.remove(&address);
+        }
+        SavedCacheAccountEntry::Empty => {
+            cache_db.cache.accounts.insert(address, None);
+        }
+        SavedCacheAccountEntry::Present(info) => {
+            cache_db.cache.accounts.insert(address, Some(info));
         }
     }
 }

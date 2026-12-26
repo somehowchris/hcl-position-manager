@@ -148,6 +148,9 @@ impl SignedU256 {
     /// Formats the exact signed base-10 integer string (e.g. `"-125000"` or `"420000"`).
     #[must_use]
     pub fn to_raw_signed_string(self) -> String {
+        if self.magnitude.is_zero() {
+            return String::from("0");
+        }
         let mut buf = [0u8; 78];
         let start = format_u256_digits_stack(self.magnitude, &mut buf);
         let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");
@@ -164,6 +167,21 @@ impl SignedU256 {
     /// floating-point rounding).
     #[must_use]
     pub fn to_dto(self, denom: AssetId, decimals: u8, symbol: &str) -> SignedBaseAmountDto {
+        if self.magnitude.is_zero() {
+            let display = if symbol.is_empty() {
+                String::from("0")
+            } else {
+                let mut out = String::with_capacity(2usize.saturating_add(symbol.len()));
+                out.push_str("0 ");
+                out.push_str(symbol);
+                out
+            };
+            return SignedBaseAmountDto {
+                denom,
+                raw_signed: String::from("0"),
+                display,
+            };
+        }
         let mut buf = [0u8; 78];
         let start = format_u256_digits_stack(self.magnitude, &mut buf);
         let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");

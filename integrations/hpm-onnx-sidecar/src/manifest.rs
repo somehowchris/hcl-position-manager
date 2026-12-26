@@ -350,11 +350,114 @@ fn read_and_verify_pinned_file(
     Ok((bytes, actual_sha))
 }
 
-/// Validates schema constraints and SHA-256 pins for one manifest entry and returns verified bytes.
+/// Canonical static input tensor shapes for Tier A ONNX models.
+const TIER_A_EXPECTED_SHAPES: [(&str, &[usize]); 3] = [
+    ("calldata_tokens", &[1, TIER_A_CALLDATA_LEN]),
+    ("target_code_tokens", &[1, TIER_A_CODE_LEN]),
+    ("tier_a_meta", &[1, TIER_A_META_LEN]),
+];
+
+/// Canonical static input tensor shapes for Tier B ONNX models.
+const TIER_B_EXPECTED_SHAPES: [(&str, &[usize]); 3] = [
+    (
+        "frame_calldata_tokens",
+        &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
+    ),
+    ("frame_meta", &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN]),
+    ("state_diff_features", &[1, TIER_B_STATE_DIFF_LEN]),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheRetention {
+    DigestOnly,
+    RetainBytes,
+}
+
+/// Deduplicates disk reads and SHA-256 hashing across manifest entries that share the same
+/// pinned artifact file (such as `calibration_corpus.json` and `golden_vectors.json`), while
+/// still verifying every entry's expected SHA-256 digest fail-closed.
+#[derive(Default)]
+struct SharedArtifactCache {
+    entries: Vec<(PathBuf, [u8; 32], Vec<u8>)>,
+    #[cfg(test)]
+    disk_reads: usize,
+}
+
+impl SharedArtifactCache {
+    fn normalized_key(path: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut out = PathBuf::with_capacity(path.as_os_str().len());
+        for comp in path.components() {
+            if comp != Component::CurDir {
+                out.push(comp.as_os_str());
+            }
+        }
+        out
+    }
+
+    fn verify_cached(
+        &mut self,
+        model_id: &str,
+        label: &str,
+        path: &Path,
+        expected_sha: [u8; 32],
+        retention: CacheRetention,
+    ) -> Result<usize, SidecarError> {
+        let key = Self::normalized_key(path);
+        let retain_bytes = retention == CacheRetention::RetainBytes;
+        if let Some((idx, (_, cached_sha, cached_bytes))) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, (p, _, _))| p == &key)
+        {
+            if *cached_sha != expected_sha {
+                return Err(SidecarError::ManifestMismatch(format!(
+                    "{model_id}: {label} SHA-256 mismatch for '{}' (expected {}, actual {})",
+                    path.display(),
+                    hex::encode(expected_sha),
+                    hex::encode(cached_sha)
+                )));
+            }
+            if !retain_bytes || !cached_bytes.is_empty() {
+                return Ok(idx);
+            }
+        }
+        let (bytes, actual_sha) = read_and_verify_pinned_file(model_id, label, path, expected_sha)?;
+        #[cfg(test)]
+        {
+            self.disk_reads = self.disk_reads.saturating_add(1);
+        }
+        let stored_bytes = if retain_bytes { bytes } else { Vec::new() };
+        if let Some((idx, (_, cached_sha, cached_bytes))) = self
+            .entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, (p, _, _))| p == &key)
+        {
+            *cached_sha = actual_sha;
+            if retain_bytes {
+                *cached_bytes = stored_bytes;
+            }
+            return Ok(idx);
+        }
+        let idx = self.entries.len();
+        self.entries.push((key, actual_sha, stored_bytes));
+        Ok(idx)
+    }
+
+    fn bytes_at(&self, idx: usize) -> Option<&[u8]> {
+        self.entries.get(idx).map(|(_, _, b)| b.as_slice())
+    }
+}
+
+/// Validates schema constraints and SHA-256 pins for one manifest entry and returns the verified
+/// model artifact together with the cache slot index of its verified golden vectors.
 fn verify_entry(
     base_dir: &Path,
     entry: ModelManifestEntry,
-) -> Result<(VerifiedModelArtifact, Vec<u8>), SidecarError> {
+    shared_cache: &mut SharedArtifactCache,
+) -> Result<(VerifiedModelArtifact, usize), SidecarError> {
     if !(MIN_ONNX_OPSET..=MAX_ONNX_OPSET).contains(&entry.opset) {
         return Err(SidecarError::ManifestMismatch(format!(
             "{}: opset {} outside permitted range {MIN_ONNX_OPSET}..={MAX_ONNX_OPSET}",
@@ -380,12 +483,16 @@ fn verify_entry(
         )));
     }
 
-    let expected_labels: Vec<&str> = CLASS_LABELS.to_vec();
-    let actual_labels: Vec<&str> = entry.class_labels.iter().map(String::as_str).collect();
-    if actual_labels != expected_labels {
+    let labels_match = entry.class_labels.len() == CLASS_LABELS.len()
+        && entry
+            .class_labels
+            .iter()
+            .zip(CLASS_LABELS.iter())
+            .all(|(actual, expected)| actual.as_str() == *expected);
+    if !labels_match {
         return Err(SidecarError::ManifestMismatch(format!(
-            "{}: class_labels mismatch (expected {expected_labels:?}, got {actual_labels:?})",
-            entry.model_id
+            "{}: class_labels mismatch (expected {CLASS_LABELS:?}, got {:?})",
+            entry.model_id, entry.class_labels
         )));
     }
 
@@ -406,11 +513,12 @@ fn verify_entry(
     )?;
     if let Some(calib_path_str) = &entry.calibration_corpus_path {
         let calib_path = resolve_artifact_path(base_dir, calib_path_str);
-        let _ = read_and_verify_pinned_file(
+        let _ = shared_cache.verify_cached(
             &entry.model_id,
             "calibration corpus",
             &calib_path,
             expected_calib_sha,
+            CacheRetention::DigestOnly,
         )?;
     }
 
@@ -421,11 +529,12 @@ fn verify_entry(
         .as_deref()
         .unwrap_or("models/fixtures/golden_vectors.json");
     let golden_path = resolve_artifact_path(base_dir, golden_path_str);
-    let (golden_bytes, _) = read_and_verify_pinned_file(
+    let golden_idx = shared_cache.verify_cached(
         &entry.model_id,
         "golden vectors",
         &golden_path,
         expected_golden_sha,
+        CacheRetention::RetainBytes,
     )?;
 
     Ok((
@@ -435,28 +544,14 @@ fn verify_entry(
             onnx_bytes,
             onnx_sha256: actual_onnx_sha,
         },
-        golden_bytes,
+        golden_idx,
     ))
 }
 
 fn verify_input_shapes(entry: &ModelManifestEntry) -> Result<(), SidecarError> {
-    let expected: BTreeMap<&str, Vec<usize>> = match entry.tier {
-        ModelTier::TierA => BTreeMap::from([
-            ("calldata_tokens", vec![1, TIER_A_CALLDATA_LEN]),
-            ("target_code_tokens", vec![1, TIER_A_CODE_LEN]),
-            ("tier_a_meta", vec![1, TIER_A_META_LEN]),
-        ]),
-        ModelTier::TierB => BTreeMap::from([
-            (
-                "frame_calldata_tokens",
-                vec![1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
-            ),
-            (
-                "frame_meta",
-                vec![1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN],
-            ),
-            ("state_diff_features", vec![1, TIER_B_STATE_DIFF_LEN]),
-        ]),
+    let expected: &[(&str, &[usize])] = match entry.tier {
+        ModelTier::TierA => &TIER_A_EXPECTED_SHAPES,
+        ModelTier::TierB => &TIER_B_EXPECTED_SHAPES,
     };
 
     if entry.input_shapes.len() != expected.len() {
@@ -467,9 +562,9 @@ fn verify_input_shapes(entry: &ModelManifestEntry) -> Result<(), SidecarError> {
             entry.input_shapes.len()
         )));
     }
-    for (name, exp_shape) in expected {
+    for &(name, exp_shape) in expected {
         match entry.input_shapes.get(name) {
-            Some(actual_shape) if actual_shape == &exp_shape => {}
+            Some(actual_shape) if actual_shape.as_slice() == exp_shape => {}
             other => {
                 return Err(SidecarError::ManifestMismatch(format!(
                     "{}: input '{name}' shape mismatch (expected {exp_shape:?}, got {other:?})",
@@ -495,6 +590,18 @@ pub fn load_and_verify_manifest(
     manifest_path: &Path,
     base_dir: &Path,
 ) -> Result<VerifiedManifestBundle, SidecarError> {
+    load_and_verify_manifest_with_cache(
+        manifest_path,
+        base_dir,
+        &mut SharedArtifactCache::default(),
+    )
+}
+
+fn load_and_verify_manifest_with_cache(
+    manifest_path: &Path,
+    base_dir: &Path,
+    shared_cache: &mut SharedArtifactCache,
+) -> Result<VerifiedManifestBundle, SidecarError> {
     let raw_toml = fs::read_to_string(manifest_path).map_err(|err| {
         SidecarError::ManifestMismatch(format!(
             "failed to read manifest '{}': {err}",
@@ -517,20 +624,22 @@ pub fn load_and_verify_manifest(
 
     let mut tier_a: Option<VerifiedModelArtifact> = None;
     let mut tier_b: Option<VerifiedModelArtifact> = None;
-    let mut verified_golden_bytes: Option<Vec<u8>> = None;
+    let mut verified_golden_idx: Option<usize> = None;
 
     for entry in manifest.models {
         let tier = entry.tier;
-        let (verified, golden_bytes) = verify_entry(base_dir, entry)?;
-        if let Some(prev_bytes) = &verified_golden_bytes {
-            if prev_bytes != &golden_bytes {
+        let (verified, golden_idx) = verify_entry(base_dir, entry, shared_cache)?;
+        if let Some(prev_idx) = verified_golden_idx {
+            if prev_idx != golden_idx
+                && shared_cache.bytes_at(prev_idx) != shared_cache.bytes_at(golden_idx)
+            {
                 return Err(SidecarError::ManifestMismatch(
                     "Tier A and Tier B manifest entries reference divergent golden_vectors files"
                         .to_owned(),
                 ));
             }
         } else {
-            verified_golden_bytes = Some(golden_bytes);
+            verified_golden_idx = Some(golden_idx);
         }
 
         match tier {
@@ -559,11 +668,13 @@ pub fn load_and_verify_manifest(
     let tier_b = tier_b.ok_or_else(|| {
         SidecarError::ManifestMismatch("manifest missing required tier_b model entry".to_owned())
     })?;
-    let golden_bytes = verified_golden_bytes.ok_or_else(|| {
-        SidecarError::ManifestMismatch("manifest missing golden vectors".to_owned())
-    })?;
+    let golden_bytes = verified_golden_idx
+        .and_then(|idx| shared_cache.bytes_at(idx))
+        .ok_or_else(|| {
+            SidecarError::ManifestMismatch("manifest missing golden vectors".to_owned())
+        })?;
 
-    let golden_vectors = parse_and_validate_golden_suite(&golden_bytes)?;
+    let golden_vectors = parse_and_validate_golden_suite(golden_bytes)?;
 
     Ok(VerifiedManifestBundle {
         tier_a,
@@ -612,4 +723,99 @@ fn parse_and_validate_golden_suite(golden_bytes: &[u8]) -> Result<GoldenVectorSu
     }
 
     Ok(golden_vectors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn shared_artifact_cache_dedups_shared_calibration_and_golden_reads() -> Result<(), SidecarError>
+    {
+        let root = repo_root();
+        let manifest_path = root.join("models/manifest.toml");
+        let mut cache = SharedArtifactCache::default();
+        let bundle = load_and_verify_manifest_with_cache(&manifest_path, &root, &mut cache)?;
+        // Both tier_a and tier_b reference the same calibration_corpus.json + golden_vectors.json:
+        // SharedArtifactCache must read & hash each shared file strictly ONCE (2 reads, not 4!).
+        assert_eq!(cache.disk_reads, 2);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Public API produces identical verified artifacts & golden counts.
+        let bundle2 = load_and_verify_manifest(&manifest_path, &root)?;
+        assert_eq!(bundle.tier_a.onnx_sha256, bundle2.tier_a.onnx_sha256);
+        assert_eq!(bundle.tier_b.onnx_sha256, bundle2.tier_b.onnx_sha256);
+        assert_eq!(bundle.tier_a.onnx_bytes, bundle2.tier_a.onnx_bytes);
+        assert_eq!(bundle.tier_b.onnx_bytes, bundle2.tier_b.onnx_bytes);
+        assert_eq!(
+            bundle.golden_vectors.tier_a.len(),
+            bundle2.golden_vectors.tier_a.len()
+        );
+        assert_eq!(
+            bundle.golden_vectors.tier_b.len(),
+            bundle2.golden_vectors.tier_b.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_artifact_cache_rejects_mismatched_digest_on_cached_path_fail_closed()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("golden_vectors.json");
+        fs::write(&file, b"{\"hello\":\"world\"}").map_err(|e| e.to_string())?;
+        let good_sha = sha256_bytes(b"{\"hello\":\"world\"}");
+        let mut bad_sha = good_sha;
+        if let Some(first) = bad_sha.first_mut() {
+            *first ^= 0xff;
+        }
+
+        let mut cache = SharedArtifactCache::default();
+        let idx = cache
+            .verify_cached(
+                "tier_a",
+                "golden vectors",
+                &file,
+                good_sha,
+                CacheRetention::RetainBytes,
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(cache.disk_reads, 1);
+        assert_eq!(
+            cache.bytes_at(idx),
+            Some(b"{\"hello\":\"world\"}".as_slice())
+        );
+
+        // Same path with matching digest hits cache with 0 additional disk reads.
+        let idx2 = cache
+            .verify_cached(
+                "tier_b",
+                "golden vectors",
+                &file,
+                good_sha,
+                CacheRetention::RetainBytes,
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(idx2, idx);
+        assert_eq!(cache.disk_reads, 1);
+
+        // Same path with wrong expected digest MUST fail closed immediately!
+        let err = cache.verify_cached(
+            "tier_b",
+            "golden vectors",
+            &file,
+            bad_sha,
+            CacheRetention::RetainBytes,
+        );
+        assert!(matches!(
+            err,
+            Err(SidecarError::ManifestMismatch(msg)) if msg.contains("SHA-256 mismatch")
+        ));
+        assert_eq!(cache.disk_reads, 1);
+        Ok(())
+    }
 }

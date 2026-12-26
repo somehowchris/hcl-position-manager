@@ -5,6 +5,9 @@
 //! anti-bait defense, `HotExitCache`, zero-float `hpm-kernel::protection_math` cost optimization,
 //! and zero-custody guardian dispatch.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::{BlockRef, CanonicalWriter, Chain};
@@ -48,9 +51,12 @@ use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, Protect
 use crate::prefilter::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
 use crate::simulator::{
     CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
-    PositionStateProbe, PreProbeCache, SimCandidate, SimCandidateQueue, SimPriority,
-    evaluate_risk_signal, simulate_counterfactual_tx_with_pre_cache,
+    MultiPositionTxCache, PositionStateProbe, PreProbeCache, SimCandidate, SimCandidateQueue,
+    SimPriority, clear_warm_tls_session_for_engine, evaluate_risk_signal,
+    simulate_counterfactual_tx_warm_tls,
 };
+
+static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical BLAKE3 domain separator for `ProtectionTriggerIntent::trigger_evidence_blake3`.
 const TRIGGER_EVIDENCE_DIGEST_DOMAIN: &str = "hpm.dev/v2.1/sentinel-trigger-evidence";
@@ -292,8 +298,10 @@ struct PreparedExitMeta {
 /// zero custody).
 #[derive(Debug)]
 pub struct SentinelEngine {
+    engine_id: u64,
     chain: Chain,
     overlay: StateOverlayStack,
+    warm_canonical_arc: Arc<CanonicalStateReader>,
     state_store: SentinelStateStore,
     policy: ProtectPolicySpec,
     policy_id: B256,
@@ -307,16 +315,24 @@ pub struct SentinelEngine {
     guardian_transport: GuardianDispatchTransport,
     tier0_sink: Tier0IntentSink,
     pinned_codehashes: HashSet<B256>,
+    watch_snapshot: Option<(u64, usize, Arc<crate::simulator::SentinelWatchSnapshot>)>,
     fresh_contracts: HashSet<Address>,
     proxy_addresses: HashSet<Address>,
     sim_config: CounterfactualSimConfig,
     pre_probe_cache: PreProbeCache,
+    multi_pos_tx_cache: MultiPositionTxCache,
     tier_a_code_cache: TierACodeCache,
     suspended_until_snapshot_sync: bool,
     last_finished_height: u64,
     wal_generation: u64,
     last_snapshot_file: String,
     warnings: Vec<SentinelWarning>,
+}
+
+impl Drop for SentinelEngine {
+    fn drop(&mut self) {
+        clear_warm_tls_session_for_engine(self.engine_id);
+    }
 }
 
 impl SentinelEngine {
@@ -353,9 +369,14 @@ impl SentinelEngine {
             wal_generation,
         );
 
+        let warm_canonical_arc = Arc::new(overlay.canonical.share());
+        let engine_id = NEXT_SENTINEL_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+
         Ok(Self {
+            engine_id,
             chain,
             overlay,
+            warm_canonical_arc,
             state_store,
             policy,
             policy_id,
@@ -369,10 +390,12 @@ impl SentinelEngine {
             guardian_transport,
             tier0_sink: Tier0IntentSink::new(),
             pinned_codehashes: HashSet::new(),
+            watch_snapshot: None,
             fresh_contracts: HashSet::new(),
             proxy_addresses: HashSet::new(),
             sim_config: CounterfactualSimConfig::default(),
             pre_probe_cache: PreProbeCache::default(),
+            multi_pos_tx_cache: MultiPositionTxCache::default(),
             tier_a_code_cache: TierACodeCache::new(),
             suspended_until_snapshot_sync: false,
             last_finished_height,
@@ -386,6 +409,51 @@ impl SentinelEngine {
     #[must_use]
     pub const fn overlay_pin(&self) -> OverlayPin {
         self.overlay.pin()
+    }
+
+    /// Returns a shared `Arc<CanonicalStateReader>` for the active canonical pin when no L1/L2
+    /// subblock or mempool overlay is layered on top, enabling off-reactor worker threads to run
+    /// [`crate::simulator::OwnedCounterfactualSimSession`] without borrowing `self`.
+    #[must_use]
+    pub fn shared_canonical_reader(&self) -> Option<Arc<CanonicalStateReader>> {
+        if self.overlay.preconf.is_none() && self.overlay.mempool.is_none() {
+            Some(Arc::clone(&self.warm_canonical_arc))
+        } else {
+            None
+        }
+    }
+
+    /// Returns a cheaply shared `Arc<SentinelWatchSnapshot>` capturing active manifest-pinned
+    /// codehashes and watched addresses, rebuilt only when watchlist revision or pinned codehash
+    /// count changes.
+    #[must_use]
+    pub fn watch_snapshot(&mut self) -> Arc<crate::simulator::SentinelWatchSnapshot> {
+        let rev = self.watchlist.revision();
+        let pinned_len = self.pinned_codehashes.len();
+        if let Some((cached_rev, cached_len, snap)) = self.watch_snapshot.as_ref()
+            && *cached_rev == rev
+            && *cached_len == pinned_len
+        {
+            return Arc::clone(snap);
+        }
+        let snap = Arc::new(crate::simulator::SentinelWatchSnapshot::from_iters(
+            self.pinned_codehashes.iter().copied(),
+            self.watchlist.all_watched_addresses().iter().copied(),
+        ));
+        self.watch_snapshot = Some((rev, pinned_len, Arc::clone(&snap)));
+        snap
+    }
+
+    /// Returns the active set of manifest-pinned runtime codehashes.
+    #[must_use]
+    pub const fn pinned_codehashes(&self) -> &HashSet<B256> {
+        &self.pinned_codehashes
+    }
+
+    /// Returns the active Stage-2 counterfactual simulation resource configuration.
+    #[must_use]
+    pub const fn sim_config(&self) -> CounterfactualSimConfig {
+        self.sim_config
     }
 
     /// Returns a reference to the active [`ProtectPolicySpec`].
@@ -421,6 +489,7 @@ impl SentinelEngine {
     /// Registers a manifest-pinned runtime codehash used by Stage-2 & Tier-B unpinned-delegatecall detection.
     pub fn register_pinned_codehash(&mut self, codehash: B256) {
         self.pinned_codehashes.insert(codehash);
+        self.watch_snapshot = None;
     }
 
     /// Marks an address as a monitored proxy contract for Tier-B frame metadata.
@@ -713,7 +782,9 @@ impl SentinelEngine {
             pin = self.overlay.commit_canonical_block(blk, blk_reader)?;
         }
 
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         self.sim_queue.clear();
         self.last_finished_height = pin.canonical_block_number;
         self.persist_checkpoint(pin)?;
@@ -782,7 +853,9 @@ impl SentinelEngine {
         let pin = self
             .overlay
             .handle_reorg(new_ref, base_fee, prevrandao, reader)?;
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -835,7 +908,9 @@ impl SentinelEngine {
             old_pin.prevrandao,
             reader,
         )?;
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -869,6 +944,7 @@ impl SentinelEngine {
             self.sim_config.memory_limit_bytes,
         )?;
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         let warning = match &outcome {
             PreconfApplyOutcome::Applied { .. } => None,
             PreconfApplyOutcome::Discontinuity { reason, .. } => {
@@ -1020,6 +1096,54 @@ impl SentinelEngine {
         }
     }
 
+    /// Runs Stage-1 Bloom/`RoaringBitmap` prefiltering and optional Tier-A ONNX screening,
+    /// returning `Ok(Some(outcome))` if the candidate terminates early (suspended, skipped by
+    /// prefilter, or skipped by Tier A) or `Ok(None)` when Stage-2 simulation should proceed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError`] if Tier-A ONNX screening encounters a fatal configuration error.
+    pub async fn screen_candidate_stage1(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+    ) -> Result<Option<CandidateEvalOutcome>, SentinelError> {
+        if self.suspended_until_snapshot_sync {
+            return Ok(Some(CandidateEvalOutcome::SuspendedForReorgResync));
+        }
+        let mut local_warnings = Vec::new();
+        match self
+            .run_prefilter_and_tier_a(eval, &mut local_warnings)
+            .await?
+        {
+            Stage1GateOutcome::ProceedToStage2 => Ok(None),
+            Stage1GateOutcome::EarlyReturn(early) => Ok(Some(early)),
+        }
+    }
+
+    /// Executes Tier-B ONNX policy, `HotExitCache`, anti-bait verification, exact integer cost
+    /// optimization, and zero-custody dispatch using a precomputed Stage-2
+    /// [`CounterfactualSimResult`] (e.g., from an off-reactor
+    /// [`crate::simulator::OwnedCounterfactualSimSession`] batch evaluation).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`SentinelError`] codes on policy, math, WAL, or transport failure.
+    pub async fn evaluate_candidate_tx_with_precomputed_sim(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+        sim_result: CounterfactualSimResult,
+    ) -> Result<CandidateEvalOutcome, SentinelError> {
+        if self.suspended_until_snapshot_sync {
+            return Ok(CandidateEvalOutcome::SuspendedForReorgResync);
+        }
+        let mut local_warnings: Vec<SentinelWarning> = Vec::new();
+        if let Some(w) = self.watchlist.check_sync_warning() {
+            local_warnings.push(w);
+        }
+        self.finish_candidate_eval_after_stage2(eval, sim_result, local_warnings)
+            .await
+    }
+
     /// Executes the complete Stage-1 -> Tier-A -> Stage-2 `evm2` -> Tier-B (`INV-SENT-07`) ->
     /// `HotExitCache` + `GuardV2` -> Anti-Bait -> `hpm-kernel::protection_math` -> Zero-Custody
     /// Dispatch pipeline for a candidate transaction (`SPEC-14 §2–§4`).
@@ -1048,17 +1172,32 @@ impl SentinelEngine {
             return Ok(early);
         }
 
-        let sim_result = simulate_counterfactual_tx_with_pre_cache(
+        let sim_result = simulate_counterfactual_tx_warm_tls(
+            self.engine_id,
             &self.overlay,
-            eval.chain_sim.clone(),
+            &self.warm_canonical_arc,
+            eval.chain_sim.share(),
+            eval.position_key,
             &eval.tx_input,
             eval.probes,
             &self.policy.triggers,
             &self.pinned_codehashes,
             self.watchlist.all_watched_addresses(),
+            self.watchlist.revision(),
             self.sim_config,
             &mut self.pre_probe_cache,
+            &mut self.multi_pos_tx_cache,
         )?;
+        self.finish_candidate_eval_after_stage2(eval, sim_result, local_warnings)
+            .await
+    }
+
+    async fn finish_candidate_eval_after_stage2(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+        sim_result: CounterfactualSimResult,
+        mut local_warnings: Vec<SentinelWarning>,
+    ) -> Result<CandidateEvalOutcome, SentinelError> {
         if sim_result.fired_triggers.is_empty() {
             return Ok(CandidateEvalOutcome::NoTriggerFired {
                 sim_result: Box::new(sim_result),
@@ -1643,56 +1782,109 @@ impl SentinelEngine {
         reorg_epoch: u64,
         now_unix_secs: u64,
     ) -> Result<(Vec<ProtectionIntentCancel>, Vec<ProtectionIntentAck>), SentinelError> {
-        let mut cancels = Vec::new();
+        if reverted_blocks.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // D2-08: Peek all pending UUIDs durably in ONE read txn FIRST; delete ONLY after guardian
+        // returns `GuardianIntentStatus::Cancelled` (or atomically for local Tier-0 webhooks)!
+        let hashes: Vec<B256> = reverted_blocks.iter().map(|b| b.hash).collect();
+        let pending = self
+            .state_store
+            .peek_pending_replacement_uuids_batch(&hashes)?;
+        if pending.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let chain_id = self.chain.chain_id().0;
+        let count = u64::try_from(pending.len()).map_err(|_| {
+            SentinelError::WalOrCheckpoint("reorg cancellation count exceeds u64".to_owned())
+        })?;
+        let mut cancels = Vec::with_capacity(pending.len());
         let mut acks = Vec::new();
 
-        for block in reverted_blocks {
-            // D2-08: Peek pending UUIDs durably FIRST; delete ONLY after guardian returns Cancelled!
-            let uuids = self
-                .state_store
-                .peek_pending_replacement_uuids(block.hash)?;
-            if uuids.is_empty() {
-                continue;
-            }
-            let seq = self.state_store.next_intent_seq(self.chain.chain_id().0)?;
-            match &self.guardian_transport {
-                GuardianDispatchTransport::Tier0UnsignedOnly => {
-                    let _ = self
-                        .state_store
-                        .ack_pending_replacement_uuids(block.hash, &uuids)?;
+        match &self.guardian_transport {
+            GuardianDispatchTransport::Tier0UnsignedOnly => {
+                let ack_refs: Vec<(B256, &[[u8; 16]])> = pending
+                    .iter()
+                    .map(|(h, uuids)| (*h, uuids.as_slice()))
+                    .collect();
+                let (first_seq, _) = self
+                    .state_store
+                    .reserve_seq_and_ack_pending_uuids_atomic(chain_id, count, &ack_refs)?;
+                for (idx, (block_hash, uuids)) in pending.into_iter().enumerate() {
+                    let offset = u64::try_from(idx).map_err(|_| {
+                        SentinelError::WalOrCheckpoint("reorg cancel index overflow".to_owned())
+                    })?;
+                    let seq = first_seq.checked_add(offset).ok_or_else(|| {
+                        SentinelError::WalOrCheckpoint(
+                            "guardian intent_seq overflowed u64::MAX".to_owned(),
+                        )
+                    })?;
                     cancels.push(ProtectionIntentCancel {
                         intent_seq: seq,
-                        chain_id: self.chain.chain_id().0,
+                        chain_id,
                         reorg_epoch,
-                        orphaned_block_hash: B256Bytes(block.hash.0),
+                        orphaned_block_hash: B256Bytes(block_hash.0),
                         replacement_uuids: uuids,
                         expires_at_unix_secs: now_unix_secs
                             .saturating_add(DEFAULT_GUARDIAN_INTENT_TTL_SECS),
                         ipc_auth_hmac: [0u8; 32],
                     });
                 }
-                GuardianDispatchTransport::AuthenticatedUds(dispatcher) => {
-                    let cancel = dispatcher.build_signed_cancel_intent(
+            }
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher) => {
+                // D2-08 two-phase IPC split:
+                // Phase 1: Durably reserve `[first_seq .. first_seq + count)` in ONE fsync BEFORE
+                // any outbound UDS frame is transmitted (zero UUID deletions yet!).
+                let first_seq = self.state_store.reserve_intent_seq_range(chain_id, count)?;
+                acks.reserve(pending.len());
+
+                // Phase 2: Dispatch signed cancellations in order. If any block fails or returns
+                // a non-Cancelled status, durably ack ONLY the previously-Cancelled prefix so
+                // failed and remaining blocks stay persisted in redb for retry!
+                for (idx, (block_hash, uuids)) in pending.into_iter().enumerate() {
+                    let offset = u64::try_from(idx).map_err(|_| {
+                        SentinelError::WalOrCheckpoint("reorg cancel index overflow".to_owned())
+                    })?;
+                    let seq = first_seq.checked_add(offset).ok_or_else(|| {
+                        SentinelError::WalOrCheckpoint(
+                            "guardian intent_seq overflowed u64::MAX".to_owned(),
+                        )
+                    })?;
+                    let cancel = match dispatcher.build_signed_cancel_intent(
                         seq,
                         self.chain,
                         reorg_epoch,
-                        block.hash,
+                        block_hash,
                         uuids,
                         now_unix_secs,
-                    )?;
-                    let ack = dispatcher.dispatch_cancel_intent(&cancel).await?;
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            ack_confirmed_reorg_cancels(&self.state_store, &cancels)?;
+                            return Err(err);
+                        }
+                    };
+                    let ack = match dispatcher.dispatch_cancel_intent(&cancel).await {
+                        Ok(a) => a,
+                        Err(err) => {
+                            ack_confirmed_reorg_cancels(&self.state_store, &cancels)?;
+                            return Err(err);
+                        }
+                    };
                     if ack.status != GuardianIntentStatus::Cancelled {
+                        ack_confirmed_reorg_cancels(&self.state_store, &cancels)?;
                         return Err(SentinelError::GuardianIpcAuthFailed(format!(
-                            "guardian did not acknowledge reorg cancellation for block {}: status={:?} detail={}",
-                            block.hash, ack.status, ack.detail
+                            "guardian did not acknowledge reorg cancellation for block {block_hash}: status={:?} detail={}",
+                            ack.status, ack.detail
                         )));
                     }
-                    let _ = self
-                        .state_store
-                        .ack_pending_replacement_uuids(block.hash, &cancel.replacement_uuids)?;
                     cancels.push(cancel);
                     acks.push(ack);
                 }
+
+                // Phase 3: Batch-ack all guardian-confirmed Cancelled UUIDs in ONE single fsync.
+                ack_confirmed_reorg_cancels(&self.state_store, &cancels)?;
             }
         }
 
@@ -1715,6 +1907,26 @@ impl SentinelEngine {
         };
         self.state_store.save_checkpoint(&ckpt)
     }
+}
+
+fn ack_confirmed_reorg_cancels(
+    state_store: &SentinelStateStore,
+    confirmed: &[ProtectionIntentCancel],
+) -> Result<(), SentinelError> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let ack_refs: Vec<(B256, &[[u8; 16]])> = confirmed
+        .iter()
+        .map(|cancel| {
+            (
+                B256::from(cancel.orphaned_block_hash.0),
+                cancel.replacement_uuids.as_slice(),
+            )
+        })
+        .collect();
+    let _ = state_store.ack_pending_replacement_uuids_batch(&ack_refs)?;
+    Ok(())
 }
 
 fn intermediate_block_state_reader(blk: &CanonicalBlockFrame) -> CanonicalStateReader {
@@ -3115,7 +3327,7 @@ policy "protect" "onnx_e2e_shield" {{
                 ChainFeedEvent::CanonicalCommitted {
                     chain: Chain::Base,
                     blocks: vec![frame(h101), frame(h103)],
-                    diff: std::sync::Arc::new(hpm_exex_core::BundleDiffView::default()),
+                    diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
                 },
                 Some(bad_reader),
                 None,
@@ -3132,7 +3344,7 @@ policy "protect" "onnx_e2e_shield" {{
                 ChainFeedEvent::CanonicalCommitted {
                     chain: Chain::Base,
                     blocks: vec![frame(h101), frame(h102), frame(h103)],
-                    diff: std::sync::Arc::new(hpm_exex_core::BundleDiffView::default()),
+                    diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
                 },
                 Some(reader103),
                 None,
@@ -3833,5 +4045,472 @@ policy "protect" "onnx_e2e_shield" {{
         assert_eq!(req_7702.tier_a_meta[6], 5_000); // 2g/4g = 5000 bps
         assert!(req_7702.tier_a_meta[7] > req_1559.tier_a_meta[7]); // nonce 9 > nonce 7
         assert_eq!(req_7702.tier_a_meta[11], 1); // is_eip7702_delegated flag!
+    }
+
+    #[tokio::test]
+    async fn multi_position_warm_tls_and_owned_batch_match_cold_single_execution() {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        let mut position_keys = Vec::with_capacity(10);
+        for i in 1u8..=10 {
+            let key = B256::repeat_byte(i);
+            position_keys.push(key);
+            let mut plan = sample_hot_exit_plan(
+                key,
+                harness.holder,
+                harness.pool,
+                harness.token,
+                harness.header,
+            );
+            plan.custody_tier = engine.policy().custody_tier;
+            engine
+                .upsert_hot_exit_plan(plan)
+                .expect("upsert hot exit plan");
+        }
+        for (idx, &key) in position_keys.iter().enumerate() {
+            let mut eval =
+                build_drain_eval_ctx(&harness, ConfirmationTier::Tier0UnconfirmedMempool);
+            eval.position_key = key;
+            let outcome = engine
+                .evaluate_candidate_tx(&eval)
+                .await
+                .expect("eval position");
+            assert!(
+                matches!(
+                    outcome,
+                    CandidateEvalOutcome::DispatchedTier0Webhook { ref payload, .. }
+                        if payload.unwind_pct_bps == 10_000
+                ),
+                "position {idx} must dispatch Tier0 webhook, got {outcome:?}"
+            );
+        }
+
+        // Re-evaluating position #1 after cooldown MUST re-execute the EVM cleanly and dispatch.
+        let mut repeat_eval =
+            build_drain_eval_ctx(&harness, ConfirmationTier::Tier0UnconfirmedMempool);
+        repeat_eval.position_key = position_keys.first().copied().expect("first key");
+        repeat_eval.now_unix_secs = now_secs.saturating_add(601);
+        let repeat_outcome = engine
+            .evaluate_candidate_tx(&repeat_eval)
+            .await
+            .expect("repeat eval position 1");
+        assert!(
+            matches!(
+                repeat_outcome,
+                CandidateEvalOutcome::DispatchedTier0Webhook { ref payload, .. }
+                    if payload.unwind_pct_bps == 10_000
+            ),
+            "repeat eval must re-execute EVM cleanly, got {repeat_outcome:?}"
+        );
+        assert_eq!(engine.tier0_sink().emitted().len(), 11);
+
+        // Verify OwnedCounterfactualSimSession batch matches exact per-position results.
+        let canonical = engine
+            .shared_canonical_reader()
+            .expect("canonical reader when no L1/L2 overlays");
+        let watch_snapshot = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let mut owned = crate::simulator::OwnedCounterfactualSimSession::new(
+            engine.overlay_pin(),
+            canonical,
+            repeat_eval.chain_sim.share(),
+        );
+        let items: Vec<crate::simulator::PositionProbeBatchItem<'_>> = position_keys
+            .iter()
+            .map(|&key| crate::simulator::PositionProbeBatchItem {
+                position_key: key,
+                probes: &harness.probes,
+                triggers: &triggers,
+            })
+            .collect();
+        let batch = owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &repeat_eval.tx_input,
+                &items,
+                &watch_snapshot,
+                engine.sim_config(),
+            )
+            .expect("owned multi-position batch");
+        assert_eq!(batch.positions.len(), 10);
+        for (pos_eval, &expected_key) in batch.positions.iter().zip(&position_keys) {
+            assert_eq!(pos_eval.position_key, expected_key);
+            assert!(pos_eval.delta_loss_base > U256::ZERO);
+            assert_ne!(pos_eval.fired_triggers.len(), 0);
+        }
+    }
+
+    fn make_reorg_block_ref(block_number: u64, salt: u8, now_secs: u64) -> BlockRef {
+        let mut h = [0u8; 32];
+        h[0] = salt;
+        h[24..32].copy_from_slice(&block_number.to_be_bytes());
+        let mut p = [0u8; 32];
+        p[0] = salt;
+        p[24..32].copy_from_slice(&block_number.saturating_sub(1).to_be_bytes());
+        BlockRef {
+            chain: Chain::Base,
+            number: block_number,
+            hash: B256::from(h),
+            parent_hash: B256::from(p),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: now_secs.saturating_add(block_number.saturating_mul(2)),
+        }
+    }
+
+    fn seed_reorg_blocks_with_uuids(
+        store: &SentinelStateStore,
+        base_blk: u64,
+        count: u64,
+        salt: u8,
+        now_secs: u64,
+    ) -> Vec<BlockRef> {
+        let chain_id = Chain::Base.chain_id().0;
+        let mut blocks = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for i in 0..count {
+            let blk = make_reorg_block_ref(base_blk.saturating_add(i), salt, now_secs);
+            for slot in 0u8..2 {
+                let mut uuid = [0u8; 16];
+                uuid[..8].copy_from_slice(&blk.number.to_be_bytes());
+                uuid[8] = salt;
+                uuid[9] = slot;
+                store
+                    .record_pending_replacement_uuid(chain_id, blk.hash, uuid)
+                    .expect("record uuid");
+            }
+            blocks.push(blk);
+        }
+        blocks
+    }
+
+    fn build_reorg_test_engine(
+        store: SentinelStateStore,
+        tip: BlockRef,
+        policy_tier: &str,
+        transport: GuardianDispatchTransport,
+    ) -> SentinelEngine {
+        let pin = OverlayPin::from_block_ref(tip, 1_000_000_000, B256::repeat_byte(0x33), 0);
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        SentinelEngine::new(
+            StateOverlayStack::new(pin, reader),
+            store,
+            sample_policy(policy_tier),
+            WatchlistRegistry::new(Chain::Base),
+            OnnxInferenceBackend::Disabled,
+            transport,
+        )
+        .expect("engine")
+    }
+
+    #[tokio::test]
+    async fn reorg_cancel_batch_tier0_zero_orphan_r8_and_r64_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_secs = 1_793_902_000u64;
+        let store = SentinelStateStore::open(dir.path().join("tier0_batch.redb")).expect("store");
+        let tip = make_reorg_block_ref(1_000, 0x10, now_secs);
+        let engine = build_reorg_test_engine(
+            store,
+            tip,
+            "tier0_unsigned_webhook",
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        // 1. Empty slice and non-seeded blocks execute zero write txns (seq stays 0).
+        let (empty_c, empty_a) = engine
+            .retry_pending_reorg_cancellations(&[], now_secs)
+            .await
+            .expect("empty slice");
+        assert!(empty_c.is_empty() && empty_a.is_empty());
+        let unseeded: Vec<BlockRef> = (0..8)
+            .map(|i| make_reorg_block_ref(2_000u64.saturating_add(i), 0x11, now_secs))
+            .collect();
+        let (none_c, none_a) = engine
+            .retry_pending_reorg_cancellations(&unseeded, now_secs)
+            .await
+            .expect("zero pending uuids");
+        assert!(none_c.is_empty() && none_a.is_empty());
+        assert_eq!(
+            engine
+                .state_store
+                .current_intent_seq(Chain::Base.chain_id().0)
+                .expect("seq stays 0"),
+            0,
+            "zero-orphan fast path must not allocate intent_seq"
+        );
+
+        // 2. R=8 (with a duplicate block entry) -> exact 8 cancels, seq 1..=8, all cleared.
+        let mut r8 = seed_reorg_blocks_with_uuids(&engine.state_store, 5_000, 8, 0x12, now_secs);
+        if let Some(&first) = r8.first() {
+            r8.push(first);
+        }
+        let (c8, a8) = engine
+            .retry_pending_reorg_cancellations(&r8, now_secs)
+            .await
+            .expect("r8 tier0");
+        assert_eq!(c8.len(), 8);
+        assert_eq!(a8.len(), 0);
+        for (idx, cancel) in c8.iter().enumerate() {
+            let expected_seq = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            assert_eq!(cancel.intent_seq, expected_seq);
+            assert_eq!(cancel.replacement_uuids.len(), 2);
+            let h = B256::from(cancel.orphaned_block_hash.0);
+            assert_eq!(
+                engine
+                    .pending_reorg_cancellation_uuids(h)
+                    .expect("cleared")
+                    .len(),
+                0
+            );
+        }
+
+        // 3. R=64 deep reorg -> exact 64 cancels, seq 9..=72, all cleared.
+        let r64 = seed_reorg_blocks_with_uuids(&engine.state_store, 6_000, 64, 0x13, now_secs);
+        let (c64, a64) = engine
+            .retry_pending_reorg_cancellations(&r64, now_secs)
+            .await
+            .expect("r64 tier0");
+        assert_eq!(c64.len(), 64);
+        assert_eq!(a64.len(), 0);
+        assert_eq!(c64.first().map(|c| c.intent_seq), Some(9));
+        assert_eq!(c64.last().map(|c| c.intent_seq), Some(72));
+        for blk in &r64 {
+            assert_eq!(
+                engine
+                    .pending_reorg_cancellation_uuids(blk.hash)
+                    .expect("r64 cleared")
+                    .len(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reorg_cancel_batch_uds_ipc_r8_and_r64_preserve_order_and_clear_store() {
+        for count in [8u64, 64u64] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock_path = dir.path().join(format!("batch-cancel-{count}.sock"));
+            let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+            let secret = vec![0x51u8; 32];
+            let now_secs = 1_793_902_100u64;
+
+            let store = SentinelStateStore::open(dir.path().join("ipc_batch.redb")).expect("store");
+            let blocks = seed_reorg_blocks_with_uuids(&store, 10_000, count, 0x21, now_secs);
+            let tip = blocks.last().copied().expect("non-empty");
+            let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+                socket_path: sock_path.clone(),
+                hmac_secret: Zeroizing::new(secret),
+                allowed_peer_uids: Some(allowlist.clone()),
+                request_timeout: Duration::from_secs(2),
+                intent_ttl_secs: 10,
+            })
+            .expect("dispatcher");
+            let engine = build_reorg_test_engine(
+                store,
+                tip,
+                "tier2_safe_presigned",
+                GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+            );
+
+            let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind");
+            let server = tokio::spawn(async move {
+                for expected_seq in 1..=count {
+                    let (mut stream, _) = listener.accept_verified().await.expect("accept");
+                    let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
+                        .await
+                        .expect("read cancel");
+                    let cancel: ProtectionIntentCancel =
+                        frame.deserialize_payload().expect("decode");
+                    assert_eq!(cancel.intent_seq, expected_seq);
+                    assert_eq!(cancel.replacement_uuids.len(), 2);
+                    let ack = ProtectionIntentAck {
+                        intent_seq: cancel.intent_seq,
+                        chain_id: cancel.chain_id,
+                        status: GuardianIntentStatus::Cancelled,
+                        diag_code: None,
+                        tx_hash: None,
+                        detail: "cancelled".to_owned(),
+                    };
+                    write_hpmx_rkyv(
+                        &mut stream,
+                        GUARDIAN_LANE_INTENT_ACK,
+                        HPMX_FLAG_RESPONSE,
+                        &ack,
+                        MAX_GUARDIAN_FRAME_BYTES,
+                    )
+                    .await
+                    .expect("write ack");
+                }
+            });
+
+            let (cancels, acks) = engine
+                .retry_pending_reorg_cancellations(&blocks, now_secs)
+                .await
+                .expect("ipc batch cancel");
+            assert_eq!(cancels.len(), usize::try_from(count).unwrap_or(0));
+            assert_eq!(acks.len(), usize::try_from(count).unwrap_or(0));
+            for blk in &blocks {
+                assert_eq!(
+                    engine
+                        .pending_reorg_cancellation_uuids(blk.hash)
+                        .expect("ipc cleared")
+                        .len(),
+                    0
+                );
+            }
+            server.await.expect("server clean");
+        }
+    }
+
+    async fn serve_cancel_statuses(
+        listener: SecureUdsListener,
+        statuses: Vec<GuardianIntentStatus>,
+    ) {
+        for status in statuses {
+            let (mut stream, _) = listener.accept_verified().await.expect("accept");
+            let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
+                .await
+                .expect("read cancel");
+            let cancel: ProtectionIntentCancel = frame.deserialize_payload().expect("decode");
+            let ack = ProtectionIntentAck {
+                intent_seq: cancel.intent_seq,
+                chain_id: cancel.chain_id,
+                status,
+                diag_code: None,
+                tx_hash: None,
+                detail: format!("status={status:?}"),
+            };
+            write_hpmx_rkyv(
+                &mut stream,
+                GUARDIAN_LANE_INTENT_ACK,
+                HPMX_FLAG_RESPONSE,
+                &ack,
+                MAX_GUARDIAN_FRAME_BYTES,
+            )
+            .await
+            .expect("write ack");
+        }
+    }
+
+    #[tokio::test]
+    async fn reorg_cancel_batch_ipc_partial_failure_acks_cancelled_and_retains_unacked_uuids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("partial-cancel.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let secret = vec![0x62u8; 32];
+        let now_secs = 1_793_902_200u64;
+
+        let store = SentinelStateStore::open(dir.path().join("partial.redb")).expect("store");
+        let blocks = seed_reorg_blocks_with_uuids(&store, 20_000, 6, 0x31, now_secs);
+        let tip = blocks.last().copied().expect("tip");
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: sock_path.clone(),
+            hmac_secret: Zeroizing::new(secret),
+            allowed_peer_uids: Some(allowlist.clone()),
+            request_timeout: Duration::from_millis(300),
+            intent_ttl_secs: 10,
+        })
+        .expect("dispatcher");
+        let engine = build_reorg_test_engine(
+            store,
+            tip,
+            "tier2_safe_presigned",
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+        );
+
+        // Phase A: B0, B1 return Cancelled; B2 returns RejectedAuth (non-Cancelled!).
+        // D2-08: B0..B1 MUST be atomically acked; B2..B5 MUST stay persisted in redb!
+        let listener_a = SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind a");
+        let srv_a = tokio::spawn(serve_cancel_statuses(
+            listener_a,
+            vec![
+                GuardianIntentStatus::Cancelled,
+                GuardianIntentStatus::Cancelled,
+                GuardianIntentStatus::RejectedAuth,
+            ],
+        ));
+        let err_a = engine
+            .retry_pending_reorg_cancellations(&blocks, now_secs)
+            .await
+            .expect_err("non-Cancelled status must fail");
+        assert!(matches!(err_a, SentinelError::GuardianIpcAuthFailed(_)));
+        srv_a.await.expect("srv_a done");
+        for (idx, blk) in blocks.iter().enumerate() {
+            let rem = engine
+                .pending_reorg_cancellation_uuids(blk.hash)
+                .expect("peek phase A");
+            if idx < 2 {
+                assert!(rem.is_empty(), "Cancelled block {idx} must be acked");
+            } else {
+                assert_eq!(rem.len(), 2, "unacked block {idx} must remain durable");
+            }
+        }
+
+        // Phase B: B2, B3 return Cancelled; listener drops before B4 (transport IO failure!).
+        // D2-08: B2..B3 MUST be acked; B4..B5 MUST remain persisted in redb!
+        let _ = std::fs::remove_file(&sock_path);
+        let listener_b = SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind b");
+        let srv_b = tokio::spawn(serve_cancel_statuses(
+            listener_b,
+            vec![
+                GuardianIntentStatus::Cancelled,
+                GuardianIntentStatus::Cancelled,
+            ],
+        ));
+        let err_b = engine
+            .retry_pending_reorg_cancellations(&blocks, now_secs.saturating_add(1))
+            .await
+            .expect_err("listener drop mid-batch must fail");
+        assert!(matches!(err_b, SentinelError::Io(_)));
+        srv_b.await.expect("srv_b done");
+        for (idx, blk) in blocks.iter().enumerate() {
+            let rem = engine
+                .pending_reorg_cancellation_uuids(blk.hash)
+                .expect("peek phase B");
+            if idx < 4 {
+                assert!(rem.is_empty(), "Cancelled block {idx} must be acked");
+            } else {
+                assert_eq!(rem.len(), 2, "failed block {idx} must remain durable");
+            }
+        }
+
+        // Phase C: Final retry cancels remaining B4, B5 with strictly monotonic intent_seq.
+        let _ = std::fs::remove_file(&sock_path);
+        let listener_c = SecureUdsListener::bind(&sock_path, allowlist).expect("bind c");
+        let srv_c = tokio::spawn(serve_cancel_statuses(
+            listener_c,
+            vec![
+                GuardianIntentStatus::Cancelled,
+                GuardianIntentStatus::Cancelled,
+            ],
+        ));
+        let (final_c, final_a) = engine
+            .retry_pending_reorg_cancellations(&blocks, now_secs.saturating_add(2))
+            .await
+            .expect("final retry must clear remaining blocks");
+        srv_c.await.expect("srv_c done");
+        assert_eq!(final_c.len(), 2);
+        assert_eq!(final_a.len(), 2);
+        // Phase A reserved 6 (1..=6), Phase B reserved 4 (7..=10), Phase C reserved 2 (11..=12)!
+        assert_eq!(final_c.first().map(|c| c.intent_seq), Some(11));
+        assert_eq!(final_c.get(1).map(|c| c.intent_seq), Some(12));
+        for blk in &blocks {
+            assert_eq!(
+                engine
+                    .pending_reorg_cancellation_uuids(blk.hash)
+                    .expect("all cleared")
+                    .len(),
+                0
+            );
+        }
     }
 }

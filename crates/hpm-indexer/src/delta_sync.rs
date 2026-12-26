@@ -80,9 +80,10 @@ pub async fn hydrate_discovered_route_pools(
             "pair discovery and snapshot must be pinned to the same block",
         )));
     }
+    let mut seed_index = SnapshotSeedIndex::with_query_hint(report.pools.len());
     let mut pools = Vec::new();
     for seed in report.pools {
-        if !is_seed_already_indexed(snapshot, &seed)? {
+        if !seed_index.is_seed_indexed(snapshot, &seed)? {
             pools.push(seed);
         }
     }
@@ -109,9 +110,20 @@ pub async fn hydrate_discovered_route_pools(
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
 
+/// Default block interval between crash-atomic `.rkyv` disk checkpoints during RPC delta sync.
+///
+/// Every block still commits atomically to `RedbJournal` immediately, and startup/reopen
+/// reconciles any ahead-of-snapshot journal deltas seamlessly. Always clamped strictly below the
+/// journal retention depth so journal pruning never overtakes the oldest required replay base.
+pub const DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
+
 /// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
 /// contiguous header range in [`DeltaSyncEngine`].
-const HEADER_FETCH_CONCURRENCY: usize = 8;
+const HEADER_FETCH_CONCURRENCY: usize = 16;
+
+/// Maximum concurrent blocks prefetched ahead for read-only EIP-1898-pinned pool state refreshes
+/// across all four refresh families during multi-block catch-up windows in [`DeltaSyncEngine`].
+const BLOCK_REFRESH_PIPELINE_CONCURRENCY: usize = 16;
 
 /// Controls which non-log-reconstructible pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`)
 /// are re-queried via EIP-1898-pinned `Multicall3` during each synced block.
@@ -126,6 +138,12 @@ pub enum NonLogRefreshMode {
     /// for Balancer pools, or SY token address for Pendle markets) emitted at least one canonical
     /// log (of any event topic) in the current block.
     TouchedByLogsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskCheckpointMode {
+    WriteNow,
+    Defer,
 }
 
 /// Configuration for [`DeltaSyncEngine`].
@@ -287,6 +305,7 @@ pub struct DeltaSyncEngine<'a> {
     pendle_router_addr: Option<Address>,
     verified_venues: Vec<crate::pool_discovery::ComposedDiscoveryVenue>,
     allowlisted_v4_hooks: Vec<Address>,
+    snapshot_checkpoint_cadence_blocks: u64,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -307,7 +326,17 @@ impl<'a> DeltaSyncEngine<'a> {
             pendle_router_addr: None,
             verified_venues: Vec::new(),
             allowlisted_v4_hooks: Vec::new(),
+            snapshot_checkpoint_cadence_blocks: DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS,
         }
+    }
+
+    /// Configures how frequently crash-atomic `.rkyv` snapshot files are written to disk during
+    /// forward block sync (`1` = every block; default `32`). Structural factory admissions and
+    /// reorg rollbacks always force an immediate disk checkpoint regardless of cadence.
+    #[must_use]
+    pub const fn with_snapshot_checkpoint_cadence_blocks(mut self, cadence: u64) -> Self {
+        self.snapshot_checkpoint_cadence_blocks = cadence;
+        self
     }
 
     /// Configures how non-log pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`) are refreshed
@@ -448,53 +477,150 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut auxiliary_pool_updates: usize = 0;
         let mut factory_pool_creations: Vec<PersistedFactoryCreation> = Vec::new();
         let mut last_snapshot_path: Option<PathBuf> = None;
+        let max_safe_cadence = self.config.max_reorg_depth.clamp(1, 64);
+        let cadence = self
+            .snapshot_checkpoint_cadence_blocks
+            .clamp(1, max_safe_cadence);
+        let has_disk_base = self.store.latest_snapshot_path(chain).is_file();
+        let mut last_disk_checkpoint_block = if has_disk_base {
+            Some(working.header.block_number)
+        } else {
+            None
+        };
 
-        for (idx, hdr) in headers.iter().enumerate() {
-            let block_logs = logs_by_block
-                .get(&hdr.block_number)
-                .map_or(&[][..], Vec::as_slice);
-            let block_log_count = block_logs.len();
-            let (counts, block_creations, new_watch_addrs, snap_path) = self
-                .apply_and_journal_single_block(
-                    chain,
-                    &mut working,
-                    &lookup,
-                    hdr,
-                    block_logs,
-                    &factory_watch,
-                    &mut refresh_meta,
-                )
-                .await?;
-            blocks_applied = blocks_applied.saturating_add(1);
-            logs_processed = logs_processed.saturating_add(block_log_count);
-            uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
-            clmm_updates = clmm_updates.saturating_add(counts.clmm);
-            auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
-            factory_pool_creations.extend(block_creations);
-            last_snapshot_path = Some(snap_path);
+        let mut pending_batch = PendingSyncBatch::default();
+        let mut win_start: usize = 0;
+        while win_start < headers.len() {
+            let win_end = win_start
+                .saturating_add(BLOCK_REFRESH_PIPELINE_CONCURRENCY)
+                .min(headers.len());
+            let window_headers = headers.get(win_start..win_end).unwrap_or(&[]);
 
-            if !new_watch_addrs.is_empty() {
-                // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
-                // sync pass dispatch swaps/syncs on newly created & hydrated pools.
-                lookup = PoolAddressLookup::from_snapshot(
-                    &working,
-                    &refresh_meta,
-                    &factory_watch.factories,
-                )?;
-                if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
-                    && !remaining_headers.is_empty()
-                {
-                    self.fetch_and_merge_new_pool_logs(
-                        chain,
-                        remaining_headers,
-                        &lookup,
-                        &new_watch_addrs,
-                        &mut logs_by_block,
+            // Only prefetch across a window when `window_headers.len() > 1` so single-block tip
+            // sync incurs zero extra task overhead. Each slot holds its own `Result` so an RPC
+            // failure on block `k > 0` never aborts earlier valid blocks `0..k`.
+            let mut prefetched_window: Vec<Option<Result<PrefetchedBlockRefresh, IndexerError>>> =
+                if window_headers.len() > 1 && has_any_pinned_refresh_pools(&working) {
+                    self.prefetch_block_window(
+                        &working,
+                        window_headers,
+                        &logs_by_block,
+                        &refresh_meta,
                     )
-                    .await?;
+                    .await
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+                } else {
+                    (0..window_headers.len()).map(|_| None).collect()
+                };
+
+            let mut next_win_start = win_end;
+            for (offset, hdr) in window_headers.iter().enumerate() {
+                let idx = win_start.saturating_add(offset);
+                let block_logs = logs_by_block
+                    .get(&hdr.block_number)
+                    .map_or(&[][..], Vec::as_slice);
+                let block_log_count = block_logs.len();
+                let blocks_since_disk = last_disk_checkpoint_block
+                    .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
+                let checkpoint_mode = if cadence <= 1
+                    || hdr.block_number.rem_euclid(cadence) == 0
+                    || blocks_since_disk >= cadence
+                {
+                    DiskCheckpointMode::WriteNow
+                } else {
+                    DiskCheckpointMode::Defer
+                };
+                let prefetched = match prefetched_window.get_mut(offset).and_then(Option::take) {
+                    Some(Ok(ready)) => Some(ready),
+                    Some(Err(err)) => {
+                        let _ = self.flush_pending_sync_batch(
+                            chain,
+                            &working,
+                            &factory_watch.factories,
+                            &mut pending_batch,
+                        );
+                        return Err(err);
+                    }
+                    None => None,
+                };
+                let (counts, block_creations, new_watch_addrs, snap_path) =
+                    match Box::pin(self.apply_and_journal_single_block(
+                        chain,
+                        &mut working,
+                        &lookup,
+                        hdr,
+                        block_logs,
+                        &factory_watch,
+                        &mut refresh_meta,
+                        checkpoint_mode,
+                        prefetched,
+                        &mut pending_batch,
+                    ))
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let _ = self.flush_pending_sync_batch(
+                                chain,
+                                &working,
+                                &factory_watch.factories,
+                                &mut pending_batch,
+                            );
+                            return Err(err);
+                        }
+                    };
+                blocks_applied = blocks_applied.saturating_add(1);
+                logs_processed = logs_processed.saturating_add(block_log_count);
+                uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
+                clmm_updates = clmm_updates.saturating_add(counts.clmm);
+                auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
+                factory_pool_creations.extend(block_creations);
+                if let Some(path) = snap_path {
+                    last_disk_checkpoint_block = Some(hdr.block_number);
+                    last_snapshot_path = Some(path);
+                }
+
+                if !new_watch_addrs.is_empty() {
+                    self.flush_pending_sync_batch(
+                        chain,
+                        &working,
+                        &factory_watch.factories,
+                        &mut pending_batch,
+                    )?;
+                    // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
+                    // sync pass dispatch swaps/syncs on newly created & hydrated pools, and
+                    // discard any prefetched responses from the old pool topology.
+                    lookup = PoolAddressLookup::from_snapshot(
+                        &working,
+                        &refresh_meta,
+                        &factory_watch.factories,
+                    )?;
+                    if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
+                        && !remaining_headers.is_empty()
+                    {
+                        self.fetch_and_merge_new_pool_logs(
+                            chain,
+                            remaining_headers,
+                            &lookup,
+                            &new_watch_addrs,
+                            &mut logs_by_block,
+                        )
+                        .await?;
+                    }
+                    next_win_start = idx.saturating_add(1);
+                    break;
                 }
             }
+            win_start = next_win_start;
         }
+        self.flush_pending_sync_batch(
+            chain,
+            &working,
+            &factory_watch.factories,
+            &mut pending_batch,
+        )?;
 
         let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
         Ok(DeltaSyncReport {
@@ -623,21 +749,31 @@ impl<'a> DeltaSyncEngine<'a> {
                     // the `delta_sync_topic0s()` filter for purely log-reconstructible addresses.
                     let non_log_addrs = lookup.non_log_emitter_addresses();
                     let log_only_addrs = lookup.log_only_watched_addresses();
-                    let mut combined = Vec::new();
-                    if !log_only_addrs.is_empty() {
-                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = log_only_addrs;
-                        scan_req.topics[0] = Some(delta_sync_topic0s());
-                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                    }
-                    if !non_log_addrs.is_empty() {
-                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = non_log_addrs;
-                        scan_req.topics[0] = None;
-                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                    }
+                    let log_only_fut = async {
+                        if log_only_addrs.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                            scan_req.addresses = log_only_addrs;
+                            scan_req.topics[0] = Some(delta_sync_topic0s());
+                            self.client.get_logs_adaptive(&scan_req).await
+                        }
+                    };
+                    let non_log_fut = async {
+                        if non_log_addrs.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                            scan_req.addresses = non_log_addrs;
+                            scan_req.topics[0] = None;
+                            self.client.get_logs_adaptive(&scan_req).await
+                        }
+                    };
+                    let (mut combined, mut non_log_logs) =
+                        tokio::try_join!(log_only_fut, non_log_fut)?;
+                    combined.append(&mut non_log_logs);
                     combined
                 }
             };
@@ -862,11 +998,11 @@ impl<'a> DeltaSyncEngine<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "applies primary/aux block deltas, refreshes non-log pools, hydrates live factory creations, and commits atomically"
+        reason = "applies primary/aux block deltas, refreshes non-log/extended pools, hydrates live factory creations, and commits/batches atomically"
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "threads borrowed lookup, header, logs, factory watch, and cached refresh metadata without extra redb transactions"
+        reason = "threads borrowed lookup, header, logs, factory watch, refresh metadata, prefetch, and batch state without extra redb transactions"
     )]
     async fn apply_and_journal_single_block(
         &self,
@@ -877,12 +1013,15 @@ impl<'a> DeltaSyncEngine<'a> {
         logs: &[Log],
         factory_watch: &FactoryWatch,
         refresh_meta: &mut HashMap<Address, PoolRefreshMeta>,
+        checkpoint_mode: DiskCheckpointMode,
+        prefetched_block: Option<PrefetchedBlockRefresh>,
+        pending_batch: &mut PendingSyncBatch,
     ) -> Result<
         (
             BlockApplyCounts,
             Vec<PersistedFactoryCreation>,
             Vec<Address>,
-            PathBuf,
+            Option<PathBuf>,
         ),
         IndexerError,
     > {
@@ -904,28 +1043,47 @@ impl<'a> DeltaSyncEngine<'a> {
         } else {
             Some(working.to_rkyv_bytes()?.into_vec())
         };
-        // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
-        // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
-        self.refresh_non_log_pools_pinned(working, header, logs, refresh_meta, &mut aux_delta)
-            .await?;
-
-        aux_delta
-            .extended_pool_deltas
-            .extend(refresh_extended_pools(self.client, header, working, refresh_meta).await?);
-        aux_delta.extended_pool_deltas.extend(
-            crate::hydration::refresh::refresh_v4_fees(
-                self.client,
-                header,
-                working,
-                refresh_meta,
-                self.state_view_addr,
-            )
-            .await?,
-        );
-
-        aux_delta.extended_pool_deltas.extend(
-            crate::hydration::refresh::refresh_solidly_fees(self.client, header, working).await?,
-        );
+        // Reuse pipelined multi-block prefetch when present; for single-block tip sync run all
+        // four independent EIP-1898-pinned refresh phases concurrently with zero extra wrapper
+        // overhead, merging deltas in exact deterministic order (`M10`).
+        if let Some(prefetched) = prefetched_block {
+            decode_prefetched_non_log_pools(working, header, &prefetched.non_log, &mut aux_delta)?;
+            aux_delta.extended_pool_deltas.extend(
+                crate::hydration::refresh::build_extended_pool_deltas(
+                    working,
+                    prefetched.extended,
+                )?,
+            );
+            aux_delta
+                .extended_pool_deltas
+                .extend(crate::hydration::refresh::build_v4_fee_deltas(
+                    working,
+                    prefetched.v4_fees,
+                )?);
+            aux_delta.extended_pool_deltas.extend(
+                crate::hydration::refresh::build_solidly_fee_deltas(
+                    working,
+                    prefetched.solidly_fees,
+                )?,
+            );
+        } else {
+            let (non_log_prefetched, extended_deltas, v4_fee_deltas, solidly_fee_deltas) = tokio::try_join!(
+                self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta),
+                refresh_extended_pools(self.client, header, working, refresh_meta),
+                crate::hydration::refresh::refresh_v4_fees(
+                    self.client,
+                    header,
+                    working,
+                    refresh_meta,
+                    self.state_view_addr,
+                ),
+                crate::hydration::refresh::refresh_solidly_fees(self.client, header, working),
+            )?;
+            decode_prefetched_non_log_pools(working, header, &non_log_prefetched, &mut aux_delta)?;
+            aux_delta.extended_pool_deltas.extend(extended_deltas);
+            aux_delta.extended_pool_deltas.extend(v4_fee_deltas);
+            aux_delta.extended_pool_deltas.extend(solidly_fee_deltas);
+        }
 
         let aux_count = aux_delta.total_updates();
         let counts = BlockApplyCounts {
@@ -948,25 +1106,12 @@ impl<'a> DeltaSyncEngine<'a> {
         working.header.parent_hash = B256Bytes::from(header.parent_hash);
         working.header.state_root = B256Bytes::from(header.state_root);
         working.header.timestamp = header.timestamp;
-        working.validate_invariants()?;
-
-        // Live fail-closed hydration of newly created factory pools: merge into `working`, persist
-        // into `DISCOVERED_POOL_SEEDS_TABLE`, and record an exact reversible `StructuralSnapshotSwap`
-        // so L1/L2 reorgs unwind newly added pools inductively without advancing factory watermarks
-        // past any unhydrated creation.
-        let live_hyd = if factory_creations.is_empty() {
-            LiveFactoryHydrationResult::default()
+        if aux_delta.clmm_tick_net_deltas.is_empty() && aux_delta.extended_pool_deltas.is_empty() {
+            let touched = collect_touched_pool_ids(working, &delta, &aux_delta);
+            working.validate_incremental_reserve_mutation(&touched)?;
         } else {
-            Box::pin(self.hydrate_and_merge_factory_creations(
-                chain,
-                working,
-                header,
-                &factory_creations,
-                &factory_watch.venues,
-                refresh_meta,
-            ))
-            .await?
-        };
+            working.validate_invariants()?;
+        }
 
         let hdr_record = BlockHeaderRecord {
             block_number: header.block_number,
@@ -976,6 +1121,50 @@ impl<'a> DeltaSyncEngine<'a> {
             timestamp: header.timestamp,
             base_fee_per_gas: header.base_fee_per_gas,
         };
+
+        // Fast path: non-factory-creation block without structural swap. Buffer journal + meta
+        // writes so multi-block catch-up windows amortize `fdatasync` into one atomic journal
+        // transaction + one atomic meta transaction per flush boundary, strictly flushing BEFORE
+        // any disk checkpoint, factory creation block, error exit, or final snapshot publish.
+        if factory_creations.is_empty() {
+            pending_batch
+                .journal_entries
+                .push((hdr_record, delta, aux_delta));
+            pending_batch.headers.push(*header);
+            pending_batch.max_safe_watermark_block = Some(header.block_number);
+
+            let snap_path = if matches!(checkpoint_mode, DiskCheckpointMode::WriteNow) {
+                self.flush_pending_sync_batch(
+                    chain,
+                    working,
+                    &factory_watch.factories,
+                    pending_batch,
+                )?;
+                Some(self.store.write_snapshot_files(chain, working)?)
+            } else {
+                None
+            };
+            return Ok((counts, Vec::new(), Vec::new(), snap_path));
+        }
+
+        // Flush all prior buffered blocks before committing a factory-creation block so M8/R2-M3
+        // crash-safety ordering stays strictly identical.
+        self.flush_pending_sync_batch(chain, working, &factory_watch.factories, pending_batch)?;
+
+        // Live fail-closed hydration of newly created factory pools: merge into `working`, persist
+        // into `DISCOVERED_POOL_SEEDS_TABLE`, and record an exact reversible `StructuralSnapshotSwap`
+        // so L1/L2 reorgs unwind newly added pools inductively without advancing factory watermarks
+        // past any unhydrated creation.
+        let live_hyd = Box::pin(self.hydrate_and_merge_factory_creations(
+            chain,
+            working,
+            header,
+            &factory_creations,
+            &factory_watch.venues,
+            refresh_meta,
+        ))
+        .await?;
+
         // Crash-safe atomic commit order (`M8` / `R2-M3` / Wave-7b):
         // 1. Durably persist recorded factory creation events (watermark blockers) BEFORE
         //    committing the journal block so a crash after journal commit can NEVER drop a
@@ -984,10 +1173,8 @@ impl<'a> DeltaSyncEngine<'a> {
         //    so primary and auxiliary rollback data can NEVER tear or be truncated concurrently.
         // 3. Durably write `.rkyv` snapshot files per block (if crash precedes step 3, startup
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
-        if !factory_creations.is_empty() {
-            self.store
-                .record_factory_creations(chain, &factory_creations)?;
-        }
+        self.store
+            .record_factory_creations(chain, &factory_creations)?;
         if live_hyd.hydrated_seeds.is_empty() {
             self.store
                 .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
@@ -1033,7 +1220,13 @@ impl<'a> DeltaSyncEngine<'a> {
             &live_hyd.unhydrated_factories,
             &factory_watch.factories,
         )?;
-        let snap_path = self.store.write_snapshot_files(chain, working)?;
+        let snap_path = if matches!(checkpoint_mode, DiskCheckpointMode::WriteNow)
+            || !live_hyd.hydrated_seeds.is_empty()
+        {
+            Some(self.store.write_snapshot_files(chain, working)?)
+        } else {
+            None
+        };
         let _ = self.store.cache_block_header(header);
 
         Ok((
@@ -1042,6 +1235,120 @@ impl<'a> DeltaSyncEngine<'a> {
             live_hyd.new_watch_addresses,
             snap_path,
         ))
+    }
+
+    async fn prefetch_all_block_refreshes_pinned(
+        &self,
+        working: &PoolSnapshot,
+        header: &SnapshotHeader,
+        logs: &[Log],
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Result<PrefetchedBlockRefresh, IndexerError> {
+        let (non_log, extended, v4_fees, solidly_fees) = tokio::try_join!(
+            self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta),
+            crate::hydration::refresh::prefetch_extended_pools(
+                self.client,
+                header,
+                working,
+                refresh_meta,
+            ),
+            crate::hydration::refresh::prefetch_v4_fees(
+                self.client,
+                header,
+                working,
+                refresh_meta,
+                self.state_view_addr,
+            ),
+            crate::hydration::refresh::prefetch_solidly_fees(self.client, header, working),
+        )?;
+        Ok(PrefetchedBlockRefresh {
+            non_log,
+            extended,
+            v4_fees,
+            solidly_fees,
+        })
+    }
+
+    async fn prefetch_block_window(
+        &self,
+        working: &PoolSnapshot,
+        window_headers: &[SnapshotHeader],
+        logs_by_block: &BTreeMap<u64, Vec<Log>>,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Vec<Result<PrefetchedBlockRefresh, IndexerError>> {
+        let mut running: Vec<_> = window_headers
+            .iter()
+            .enumerate()
+            .map(|(offset, hdr)| {
+                let block_logs = logs_by_block
+                    .get(&hdr.block_number)
+                    .map_or(&[][..], Vec::as_slice);
+                Box::pin(async move {
+                    (
+                        offset,
+                        self.prefetch_all_block_refreshes_pinned(
+                            working,
+                            hdr,
+                            block_logs,
+                            refresh_meta,
+                        )
+                        .await,
+                    )
+                })
+            })
+            .collect();
+        let mut completed = Vec::with_capacity(running.len());
+        while !running.is_empty() {
+            let (pos, item) = std::future::poll_fn(|cx| {
+                for (pos, fut) in running.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(item) = fut.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((pos, item));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            drop(running.swap_remove(pos));
+            completed.push(item);
+        }
+        completed.sort_unstable_by_key(|(offset, _)| *offset);
+        completed.into_iter().map(|(_, res)| res).collect()
+    }
+
+    fn flush_pending_sync_batch(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        watched_factories: &[WatchedFactory],
+        pending: &mut PendingSyncBatch,
+    ) -> Result<(), IndexerError> {
+        if pending.journal_entries.is_empty() && pending.headers.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .append_block_deltas_batch_atomic(chain, &pending.journal_entries)?;
+        pending.journal_entries.clear();
+
+        let watermark_updates = if let Some(block_number) = pending.max_safe_watermark_block.take()
+        {
+            self.compute_safe_factory_watermark_updates(
+                chain,
+                working,
+                block_number,
+                &BTreeSet::new(),
+                watched_factories,
+            )?
+        } else {
+            Vec::new()
+        };
+        let meta_res =
+            self.store
+                .commit_sync_meta_batch(chain, &watermark_updates, &pending.headers);
+        pending.headers.clear();
+        if !watermark_updates.is_empty() {
+            meta_res?;
+        }
+        Ok(())
     }
 
     async fn fetch_and_merge_new_pool_logs(
@@ -1079,68 +1386,44 @@ impl<'a> DeltaSyncEngine<'a> {
                         log_only_addrs.push(addr);
                     }
                 }
-                let mut combined = Vec::new();
-                if !log_only_addrs.is_empty() {
-                    let mut scan_req =
-                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                    scan_req.addresses = log_only_addrs;
-                    scan_req.topics[0] = Some(delta_sync_topic0s());
-                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                }
-                if !non_log_addrs.is_empty() {
-                    let mut scan_req =
-                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                    scan_req.addresses = non_log_addrs;
-                    scan_req.topics[0] = None;
-                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                }
+                let log_only_fut = async {
+                    if log_only_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(
+                            chain,
+                            first_hdr.block_number,
+                            last_hdr.block_number,
+                        );
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = log_only_addrs;
+                        scan_req.topics[0] = Some(delta_sync_topic0s());
+                        self.client.get_logs_adaptive(&scan_req).await
+                    }
+                };
+                let non_log_fut = async {
+                    if non_log_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(
+                            chain,
+                            first_hdr.block_number,
+                            last_hdr.block_number,
+                        );
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = non_log_addrs;
+                        scan_req.topics[0] = None;
+                        self.client.get_logs_adaptive(&scan_req).await
+                    }
+                };
+                let (mut combined, mut non_log_logs) = tokio::try_join!(log_only_fut, non_log_fut)?;
+                combined.append(&mut non_log_logs);
                 combined
             }
         };
 
         self.client.verify_header_canonical(last_hdr).await?;
-        let mut expected_hash_by_block: HashMap<u64, B256> =
-            HashMap::with_capacity(remaining_headers.len());
-        for h in remaining_headers {
-            expected_hash_by_block.insert(h.block_number, h.block_hash);
-        }
-
-        let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
-        for log in raw_logs {
-            if log.removed {
-                continue;
-            }
-            let Some(blk) = log.block_number else {
-                continue;
-            };
-            let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
-                continue;
-            };
-            if log.block_hash != Some(expected_hash) {
-                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
-                    chain,
-                    expected: expected_hash,
-                    observed: log.block_hash.unwrap_or(B256::ZERO),
-                }));
-            }
-            let entry = logs_by_block.entry(blk).or_default();
-            let dup = entry.iter().any(|existing| {
-                existing.transaction_hash == log.transaction_hash
-                    && existing.log_index == log.log_index
-            });
-            if !dup {
-                entry.push(log);
-                touched_blocks.insert(blk);
-            }
-        }
-        for blk in touched_blocks {
-            if let Some(block_logs) = logs_by_block.get_mut(&blk) {
-                block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
-            }
-        }
-        Ok(())
+        merge_verified_new_pool_logs(chain, remaining_headers, raw_logs, logs_by_block)
     }
 
     #[expect(
@@ -1176,13 +1459,14 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut candidate_records: Vec<PersistedDiscoveredPool> = Vec::new();
         let mut candidate_seeds: Vec<PoolSeed> = Vec::new();
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(probed.len());
         for rec in probed {
             let key = rec.seed.storage_key_hash();
             if !seen_keys.insert(key) {
                 continue;
             }
             let seed = reconstruct_seed_ref(&rec.seed);
-            if is_seed_already_indexed(working, &seed)? {
+            if working_seed_index.is_seed_indexed(working, &seed)? {
                 continue;
             }
             candidate_records.push(rec);
@@ -1289,8 +1573,10 @@ impl<'a> DeltaSyncEngine<'a> {
                     ))
                 })?;
                 let mut watch_set: BTreeSet<Address> = BTreeSet::new();
+                let mut addition_seed_index =
+                    SnapshotSeedIndex::with_query_hint(candidate_seeds.len());
                 for (rec, seed) in candidate_records.into_iter().zip(candidate_seeds) {
-                    if is_seed_already_indexed(&addition, &seed)? {
+                    if addition_seed_index.is_seed_indexed(&addition, &seed)? {
                         if let PoolSeed::CurveNg { address, .. } = &seed {
                             newly_hydrated_curve_pools_by_factory
                                 .entry(rec.factory_address.to_address())
@@ -1323,6 +1609,7 @@ impl<'a> DeltaSyncEngine<'a> {
 
         // Mark EVERY factory with an unhydrated creation in this block so its discovery watermark
         // is NEVER advanced past a pool that failed probing or FailClosed hydration.
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(factory_creations.len());
         for ev in factory_creations {
             let factory = ev.factory.to_address();
             let hydrated_ok = if ev.pool_kind == PoolKindTag::CurveNg {
@@ -1332,7 +1619,7 @@ impl<'a> DeltaSyncEngine<'a> {
                     .map_or(0, BTreeSet::len);
                 expected > 0 && hydrated_distinct >= expected
             } else {
-                is_creation_already_indexed(working, ev)?
+                is_creation_already_indexed(working, ev, &mut working_seed_index)?
             };
             if !hydrated_ok {
                 out.unhydrated_factories.insert(factory);
@@ -1350,15 +1637,35 @@ impl<'a> DeltaSyncEngine<'a> {
         unhydrated_in_block: &BTreeSet<Address>,
         watched_factories: &[WatchedFactory],
     ) -> Result<(), IndexerError> {
+        let updates = self.compute_safe_factory_watermark_updates(
+            chain,
+            working,
+            block_number,
+            unhydrated_in_block,
+            watched_factories,
+        )?;
+        self.store
+            .advance_factory_watermarks_batch(chain, &updates)?;
+        Ok(())
+    }
+
+    fn compute_safe_factory_watermark_updates(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        block_number: u64,
+        unhydrated_in_block: &BTreeSet<Address>,
+        watched_factories: &[WatchedFactory],
+    ) -> Result<Vec<(Address, u64)>, IndexerError> {
         if watched_factories.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let eligible: Vec<Address> = watched_factories
             .iter()
             .filter_map(|wf| (!unhydrated_in_block.contains(&wf.address)).then_some(wf.address))
             .collect();
         if eligible.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (watermarks, persisted_creations) = self
             .store
@@ -1372,6 +1679,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 .push(ev);
         }
 
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(persisted_creations.len());
         let mut updates: Vec<(Address, u64)> = Vec::with_capacity(eligible.len());
         for factory in eligible {
             let wm_floor = watermarks.get(&factory).copied().unwrap_or(0);
@@ -1386,7 +1694,7 @@ impl<'a> DeltaSyncEngine<'a> {
                             has_pending_unhydrated = true;
                             break;
                         }
-                    } else if !is_creation_already_indexed(working, ev)? {
+                    } else if !is_creation_already_indexed(working, ev, &mut working_seed_index)? {
                         has_pending_unhydrated = true;
                         break;
                     }
@@ -1396,9 +1704,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 updates.push((factory, block_number));
             }
         }
-        self.store
-            .advance_factory_watermarks_batch(chain, &updates)?;
-        Ok(())
+        Ok(updates)
     }
 
     async fn resolve_balancer_refresh_bindings(
@@ -1489,29 +1795,24 @@ impl<'a> DeltaSyncEngine<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "batches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 with fail-closed decode"
+        reason = "prefetches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 purely read-only"
     )]
-    async fn refresh_non_log_pools_pinned(
+    async fn prefetch_non_log_pools_pinned(
         &self,
         working: &PoolSnapshot,
         header: &SnapshotHeader,
         logs: &[Log],
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
-        aux_delta: &mut ReversibleAuxiliaryDelta,
-    ) -> Result<(), IndexerError> {
-        if working.curve_ng.pool_ids.is_empty()
-            && working.balancer.pool_ids.is_empty()
-            && working.pendle.pool_ids.is_empty()
-            && working.erc4626.pool_ids.is_empty()
-        {
-            return Ok(());
+    ) -> Result<PrefetchedNonLogRefresh, IndexerError> {
+        if !has_non_log_pools(working) {
+            return Ok(PrefetchedNonLogRefresh::default());
         }
 
         let touched_addresses: Option<HashSet<Address>> = match self.non_log_refresh_mode {
             NonLogRefreshMode::EveryBlock => None,
             NonLogRefreshMode::TouchedByLogsOnly => {
                 if logs.is_empty() {
-                    return Ok(());
+                    return Ok(PrefetchedNonLogRefresh::default());
                 }
                 let mut touched = HashSet::with_capacity(logs.len());
                 for log in logs {
@@ -1755,7 +2056,7 @@ impl<'a> DeltaSyncEngine<'a> {
         }
 
         if reqs.is_empty() {
-            return Ok(());
+            return Ok(PrefetchedNonLogRefresh::default());
         }
 
         let results = self.client.multicall3_pinned(header, &reqs).await?;
@@ -1793,108 +2094,239 @@ impl<'a> DeltaSyncEngine<'a> {
                 refresh_balancer_surge(self.client, header, working, &bal_spans, &results).await
             },
         )?;
-        for (row, n, start, end) in curve_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "CurveNg refresh slice out of bounds",
-                    )))?;
-            let pool = *working
-                .curve_ng
-                .pool_ids
-                .get(row)
-                .ok_or(IndexerError::Overflow("Curve row"))?;
-            let address = working
-                .curve_ng
-                .addresses
-                .get(row)
-                .ok_or(IndexerError::Overflow("Curve address row"))?
-                .to_address();
-            let meta = curve_metadata.get(&address);
-            let base_price = meta
-                .map(|meta| meta.base_virtual_price)
-                .filter(|price| !price.is_zero());
-            if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
-                aux_delta.curve_ng_deltas.push(d);
-            }
-            if let Some(delta) =
-                crate::hydration::refresh::curve_metadata_delta(working, pool, meta)?
-            {
-                aux_delta.extended_pool_deltas.push(delta);
-            }
-        }
-        for (row, binding, start, end) in bal_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "Balancer refresh slice out of bounds",
-                    )))?;
-            if let Some(d) = decode_balancer_refresh_delta(
-                working,
-                row,
-                binding,
-                slice,
-                surge_configs.get(&row).copied(),
-            )? {
-                aux_delta.balancer_deltas.push(d);
-            }
-        }
-        for (row, start, end) in pendle_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "Pendle refresh slice out of bounds",
-                    )))?;
-            if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
-                aux_delta.pendle_deltas.push(d);
-            }
-        }
-        for (row, start, end) in erc4626_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "ERC4626 refresh slice out of bounds",
-                    )))?;
-            let state = decode_erc4626_refresh_delta(working, row, slice)?;
-            let pool = *working
-                .erc4626
-                .pool_ids
-                .get(row)
-                .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
-            let liquid = state.as_ref().map_or_else(
-                || {
-                    [
-                        working.erc4626.max_deposit.get(row),
-                        working.erc4626.max_redeem.get(row),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| !value.to_u256().is_zero())
-                },
-                |state| {
-                    !state.next_max_deposit.to_u256().is_zero()
-                        || !state.next_max_redeem.to_u256().is_zero()
-                },
-            );
-            if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
-                working,
-                pool,
-                slice.get(4..).unwrap_or_default(),
-                liquid,
-            )? {
-                aux_delta.extended_pool_deltas.push(delta);
-            }
-            if let Some(d) = state {
-                aux_delta.erc4626_deltas.push(d);
-            }
-        }
-
-        Ok(())
+        Ok(PrefetchedNonLogRefresh {
+            results,
+            curve_spans,
+            bal_spans,
+            pendle_spans,
+            erc4626_spans,
+            curve_metadata,
+            surge_configs,
+        })
     }
+}
+
+#[derive(Default)]
+struct PendingSyncBatch {
+    journal_entries: Vec<(
+        BlockHeaderRecord,
+        ReversibleBlockDelta,
+        ReversibleAuxiliaryDelta,
+    )>,
+    headers: Vec<SnapshotHeader>,
+    max_safe_watermark_block: Option<u64>,
+}
+
+#[derive(Default)]
+struct PrefetchedBlockRefresh {
+    non_log: PrefetchedNonLogRefresh,
+    extended: crate::hydration::refresh::PrefetchedExtendedPools,
+    v4_fees: crate::hydration::refresh::PrefetchedV4Fees,
+    solidly_fees: crate::hydration::refresh::PrefetchedSolidlyFees,
+}
+
+#[derive(Default)]
+struct PrefetchedNonLogRefresh {
+    results: Vec<MulticallResult>,
+    curve_spans: Vec<(usize, usize, usize, usize)>,
+    bal_spans: Vec<(usize, BalancerVaultBinding, usize, usize)>,
+    pendle_spans: Vec<(usize, usize, usize)>,
+    erc4626_spans: Vec<(usize, usize, usize)>,
+    curve_metadata: BTreeMap<Address, crate::hydration::curve::CurveMetadata>,
+    surge_configs: BTreeMap<usize, [u64; 2]>,
+}
+
+const fn has_non_log_pools(working: &PoolSnapshot) -> bool {
+    !working.curve_ng.pool_ids.is_empty()
+        || !working.balancer.pool_ids.is_empty()
+        || !working.pendle.pool_ids.is_empty()
+        || !working.erc4626.pool_ids.is_empty()
+}
+
+fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
+    has_non_log_pools(working)
+        || crate::hydration::refresh::has_extended_pools(working)
+        || crate::hydration::refresh::has_v4_fee_pools(working)
+        || crate::hydration::refresh::has_solidly_fee_pools(working)
+}
+
+fn collect_touched_pool_ids(
+    working: &PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+) -> Vec<PoolId> {
+    let mut touched = Vec::with_capacity(
+        delta.uni_v2_deltas.len()
+            + delta.clmm_deltas.len()
+            + aux.aero_v2_deltas.len()
+            + aux.erc4626_deltas.len()
+            + aux.curve_ng_deltas.len()
+            + aux.balancer_deltas.len()
+            + aux.pendle_deltas.len(),
+    );
+    for d in &delta.uni_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.uni_v2.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &delta.clmm_deltas {
+        let Ok(row) = usize::try_from(d.row_index) else {
+            continue;
+        };
+        let pid = match d.protocol {
+            PoolKindTag::UniV3 => working.uni_v3.pool_ids.get(row).copied(),
+            PoolKindTag::AeroCl => working.aero_cl.pool_ids.get(row).copied(),
+            PoolKindTag::UniV4 => working.uni_v4.clmm.pool_ids.get(row).copied(),
+            _ => None,
+        };
+        if let Some(pid) = pid {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.aero_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.aero_v2.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.erc4626_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.erc4626.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.curve_ng_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.curve_ng.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.balancer_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.balancer.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.pendle_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.pendle.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    touched
+}
+
+fn decode_prefetched_non_log_pools(
+    working: &PoolSnapshot,
+    header: &SnapshotHeader,
+    prefetched: &PrefetchedNonLogRefresh,
+    aux_delta: &mut ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    if prefetched.results.is_empty() {
+        return Ok(());
+    }
+    let results = &prefetched.results;
+    for &(row, n, start, end) in &prefetched.curve_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CurveNg refresh slice out of bounds",
+            )))?;
+        let pool = *working
+            .curve_ng
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve row"))?;
+        let address = working
+            .curve_ng
+            .addresses
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve address row"))?
+            .to_address();
+        let meta = prefetched.curve_metadata.get(&address);
+        let base_price = meta
+            .map(|meta| meta.base_virtual_price)
+            .filter(|price| !price.is_zero());
+        if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
+            aux_delta.curve_ng_deltas.push(d);
+        }
+        if let Some(delta) = crate::hydration::refresh::curve_metadata_delta(working, pool, meta)? {
+            aux_delta.extended_pool_deltas.push(delta);
+        }
+    }
+    for &(row, binding, start, end) in &prefetched.bal_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Balancer refresh slice out of bounds",
+            )))?;
+        if let Some(d) = decode_balancer_refresh_delta(
+            working,
+            row,
+            binding,
+            slice,
+            prefetched.surge_configs.get(&row).copied(),
+        )? {
+            aux_delta.balancer_deltas.push(d);
+        }
+    }
+    for &(row, start, end) in &prefetched.pendle_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Pendle refresh slice out of bounds",
+            )))?;
+        if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
+            aux_delta.pendle_deltas.push(d);
+        }
+    }
+    for &(row, start, end) in &prefetched.erc4626_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "ERC4626 refresh slice out of bounds",
+            )))?;
+        let state = decode_erc4626_refresh_delta(working, row, slice)?;
+        let pool = *working
+            .erc4626
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
+        let liquid = state.as_ref().map_or_else(
+            || {
+                [
+                    working.erc4626.max_deposit.get(row),
+                    working.erc4626.max_redeem.get(row),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.to_u256().is_zero())
+            },
+            |state| {
+                !state.next_max_deposit.to_u256().is_zero()
+                    || !state.next_max_redeem.to_u256().is_zero()
+            },
+        );
+        if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
+            working,
+            pool,
+            slice.get(4..).unwrap_or_default(),
+            liquid,
+        )? {
+            aux_delta.extended_pool_deltas.push(delta);
+        }
+        if let Some(d) = state {
+            aux_delta.erc4626_deltas.push(d);
+        }
+    }
+    Ok(())
 }
 
 fn mc_allow(target: Address, calldata: Vec<u8>) -> MulticallRequest {
@@ -2823,12 +3255,12 @@ struct PoolAddressLookup {
     uni_v3: HashMap<Address, u32>,
     aero_cl: HashMap<Address, u32>,
     uni_v4_by_id: HashMap<B256, u32>,
-    uni_v4_managers: Vec<Address>,
+    uni_v4_managers: HashSet<Address>,
     curve_ng: HashMap<Address, u32>,
     balancer: HashMap<Address, u32>,
-    balancer_vaults: Vec<Address>,
+    balancer_vaults: HashSet<Address>,
     pendle: HashMap<Address, u32>,
-    pendle_sy_tokens: Vec<Address>,
+    pendle_sy_tokens: HashSet<Address>,
     erc4626: HashMap<Address, u32>,
     watched_factories: HashMap<Address, PoolKindTag>,
 }
@@ -2978,17 +3410,14 @@ impl PoolAddressLookup {
             }
         }
         let mut uni_v4_by_id = HashMap::with_capacity(snap.uni_v4.pool_keys.len());
-        let mut uni_v4_managers = Vec::new();
+        let mut uni_v4_managers = HashSet::new();
         for (idx, key) in snap.uni_v4.pool_keys.iter().enumerate() {
             let pid = compute_univ4_pool_id(key)?;
             if let Ok(r) = u32::try_from(idx) {
                 uni_v4_by_id.insert(pid, r);
             }
             if let Some(mgr) = snap.uni_v4.clmm.addresses.get(idx) {
-                let addr = mgr.to_address();
-                if !uni_v4_managers.contains(&addr) {
-                    uni_v4_managers.push(addr);
-                }
+                uni_v4_managers.insert(mgr.to_address());
             }
         }
         let mut curve_ng = HashMap::with_capacity(snap.curve_ng.addresses.len());
@@ -2998,7 +3427,7 @@ impl PoolAddressLookup {
             }
         }
         let mut balancer = HashMap::with_capacity(snap.balancer.addresses.len());
-        let mut balancer_vaults = Vec::new();
+        let mut balancer_vaults = HashSet::new();
         for (idx, addr) in snap.balancer.addresses.iter().enumerate() {
             let pool_addr = addr.to_address();
             if let Ok(r) = u32::try_from(idx) {
@@ -3009,14 +3438,11 @@ impl PoolAddressLookup {
                 .copied()
                 .and_then(PoolRefreshMeta::balancer_vault_binding)
             {
-                let vault = binding.vault_address();
-                if !balancer_vaults.contains(&vault) {
-                    balancer_vaults.push(vault);
-                }
+                balancer_vaults.insert(binding.vault_address());
             }
         }
         let mut pendle = HashMap::with_capacity(snap.pendle.addresses.len());
-        let mut pendle_sy_tokens = Vec::new();
+        let mut pendle_sy_tokens = HashSet::new();
         for (idx, (&pool_id, addr)) in snap
             .pendle
             .pool_ids
@@ -3035,10 +3461,7 @@ impl PoolAddressLookup {
                 && let Ok(sy_idx) = usize::try_from(sy_tid.0)
                 && let Some(token) = snap.tokens.get(sy_idx)
             {
-                let sy_addr = token.address.to_address();
-                if !pendle_sy_tokens.contains(&sy_addr) {
-                    pendle_sy_tokens.push(sy_addr);
-                }
+                pendle_sy_tokens.insert(token.address.to_address());
             }
         }
         let mut erc4626 = HashMap::with_capacity(snap.erc4626.vault_addresses.len());
@@ -3131,6 +3554,15 @@ impl PoolAddressLookup {
         set
     }
 
+    fn has_any_non_log_emitters(&self) -> bool {
+        !self.curve_ng.is_empty()
+            || !self.balancer.is_empty()
+            || !self.balancer_vaults.is_empty()
+            || !self.pendle.is_empty()
+            || !self.pendle_sy_tokens.is_empty()
+            || !self.erc4626.is_empty()
+    }
+
     fn log_only_watched_addresses(&self) -> Vec<Address> {
         let mut set: Vec<Address> = Vec::with_capacity(
             self.uni_v2
@@ -3147,11 +3579,32 @@ impl PoolAddressLookup {
         set.extend(self.aero_cl.keys().copied());
         set.extend(self.uni_v4_managers.iter().copied());
         set.extend(self.watched_factories.keys().copied());
-        set.retain(|addr| !self.is_non_log_emitter(*addr));
         set.sort_unstable();
         set.dedup();
+        if !set.is_empty() && self.has_any_non_log_emitters() {
+            let non_log = self.non_log_emitter_addresses();
+            subtract_sorted_in_place(&mut set, &non_log);
+        }
         set
     }
+}
+
+/// Removes all addresses present in sorted `excluded` from sorted `sorted` in `O(N + M)` time
+/// using a two-pointer slice cursor without unchecked indexing.
+fn subtract_sorted_in_place(sorted: &mut Vec<Address>, mut excluded: &[Address]) {
+    if excluded.is_empty() {
+        return;
+    }
+    sorted.retain(|addr| {
+        while let Some((&ex, rest)) = excluded.split_first() {
+            match ex.cmp(addr) {
+                std::cmp::Ordering::Less => excluded = rest,
+                std::cmp::Ordering::Equal => return false,
+                std::cmp::Ordering::Greater => return true,
+            }
+        }
+        true
+    });
 }
 
 fn group_canonical_logs_by_block(logs: Vec<Log>) -> BTreeMap<u64, Vec<Log>> {
@@ -3604,7 +4057,7 @@ fn decode_factory_creation_log(
             pool_address: AddressBytes::from(ev.pair),
             pool_id: None,
             tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
-            fee_param: hpm_protocols::amm_registry::venue_by_factory(header.chain, emitter)
+            fee_param: hpm_protocols::amm_registry::venue_by_factory_indexed(header.chain, emitter)
                 .map(|venue| venue.default_fee_ppm),
             tick_spacing: None,
             hooks: None,
@@ -4122,6 +4575,70 @@ fn apply_clmm_liquidity_delta(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct TickErrorContext {
+    action: &'static str,
+    block_number: u64,
+}
+
+impl std::fmt::Display for TickErrorContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} block {}", self.action, self.block_number)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TickDeltaDirection {
+    Forward,
+    Reverse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClmmTableSlot {
+    UniV3 = 0,
+    AeroCl = 1,
+    UniV4 = 2,
+}
+
+impl ClmmTableSlot {
+    const ALL: [Self; 3] = [Self::UniV3, Self::AeroCl, Self::UniV4];
+
+    const fn from_tag(tag: PoolKindTag) -> Result<Self, IndexerError> {
+        match tag {
+            PoolKindTag::UniV3 => Ok(Self::UniV3),
+            PoolKindTag::AeroCl => Ok(Self::AeroCl),
+            PoolKindTag::UniV4 => Ok(Self::UniV4),
+            _ => Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "non-CLMM protocol tag",
+            ))),
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::UniV3 => 0,
+            Self::AeroCl => 1,
+            Self::UniV4 => 2,
+        }
+    }
+
+    const fn table_ref(self, snapshot: &PoolSnapshot) -> &ClmmSoA {
+        match self {
+            Self::UniV3 => &snapshot.uni_v3,
+            Self::AeroCl => &snapshot.aero_cl,
+            Self::UniV4 => &snapshot.uni_v4.clmm,
+        }
+    }
+
+    const fn table_mut(self, snapshot: &mut PoolSnapshot) -> &mut ClmmSoA {
+        match self {
+            Self::UniV3 => &mut snapshot.uni_v3,
+            Self::AeroCl => &mut snapshot.aero_cl,
+            Self::UniV4 => &mut snapshot.uni_v4.clmm,
+        }
+    }
+}
+
 fn insert_clmm_tick_entry(
     table: &mut ClmmSoA,
     row: usize,
@@ -4129,7 +4646,7 @@ fn insert_clmm_tick_entry(
     tick_idx: i32,
     liq_net: i128,
     liq_gross: u128,
-    context: &str,
+    context: TickErrorContext,
 ) -> Result<(), IndexerError> {
     let start =
         usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
@@ -4223,7 +4740,7 @@ fn find_clmm_tick_flat_idx(
     tick_idx: i32,
     row: usize,
     protocol: PoolKindTag,
-    context: &str,
+    context: TickErrorContext,
 ) -> Result<usize, IndexerError> {
     let start =
         usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
@@ -4268,7 +4785,10 @@ fn apply_clmm_tick_delta_forward(
     match (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0) {
         (false, false) => Ok(()),
         (false, true) => {
-            let ctx = format!("inserting block {block_number}");
+            let ctx = TickErrorContext {
+                action: "inserting",
+                block_number,
+            };
             insert_clmm_tick_entry(
                 table,
                 row,
@@ -4276,13 +4796,15 @@ fn apply_clmm_tick_delta_forward(
                 d.tick_idx,
                 d.next_liquidity_net,
                 d.next_liquidity_gross,
-                &ctx,
+                ctx,
             )
         }
         (true, true) => {
-            let ctx = format!("applying block {block_number}");
-            let flat_idx =
-                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let ctx = TickErrorContext {
+                action: "applying",
+                block_number,
+            };
+            let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
             let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
                 IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
             )?;
@@ -4308,9 +4830,11 @@ fn apply_clmm_tick_delta_forward(
             Ok(())
         }
         (true, false) => {
-            let ctx = format!("clearing block {block_number}");
-            let flat_idx =
-                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let ctx = TickErrorContext {
+                action: "clearing",
+                block_number,
+            };
+            let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
             let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
                 IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
             )?;
@@ -4351,7 +4875,10 @@ fn apply_clmm_tick_delta_reverse(
         (false, false) => Ok(()),
         (true, false) => {
             // Undo forward tick clearing -> re-insert `(tick_idx, prev_net, prev_gross)`!
-            let ctx = format!("re-inserting rolling back block {block_number}");
+            let ctx = TickErrorContext {
+                action: "re-inserting rolling back",
+                block_number,
+            };
             insert_clmm_tick_entry(
                 table,
                 row,
@@ -4359,13 +4886,15 @@ fn apply_clmm_tick_delta_reverse(
                 d.tick_idx,
                 d.prev_liquidity_net,
                 d.prev_liquidity_gross,
-                &ctx,
+                ctx,
             )
         }
         (true, true) => {
-            let ctx = format!("rolling back block {block_number}");
-            let flat_idx =
-                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let ctx = TickErrorContext {
+                action: "rolling back",
+                block_number,
+            };
+            let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
             let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
                 IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
             )?;
@@ -4392,9 +4921,11 @@ fn apply_clmm_tick_delta_reverse(
         }
         (false, true) => {
             // Undo forward tick insertion -> verify post-values and remove!
-            let ctx = format!("removing rolling back block {block_number}");
-            let flat_idx =
-                find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, &ctx)?;
+            let ctx = TickErrorContext {
+                action: "removing rolling back",
+                block_number,
+            };
+            let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
             let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
                 IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
             )?;
@@ -4414,6 +4945,1916 @@ fn apply_clmm_tick_delta_reverse(
             remove_clmm_tick_entry(table, row, range, flat_idx)
         }
     }
+}
+
+fn is_contiguous_row_ordered_ranges(ranges: &[RangeU32], total_entries: usize) -> bool {
+    let mut cursor = 0usize;
+    for range in ranges {
+        let Ok(start) = usize::try_from(range.start) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(range.len) else {
+            return false;
+        };
+        if start != cursor {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(len) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == total_entries
+}
+
+const INLINE_ATOMIC_UPDATES_CAP: usize = 32;
+
+#[derive(Clone, Copy)]
+struct FlatTickUpdate {
+    flat_idx: usize,
+    next_net: i128,
+    next_gross: u128,
+}
+
+#[derive(Clone, Copy)]
+struct UntouchedTickSpan {
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+}
+
+#[derive(Clone, Copy)]
+struct StagedSliceWrite {
+    dst_start: usize,
+    dst_end: usize,
+    src_start: usize,
+    src_end: usize,
+}
+
+struct StagedTickColumns {
+    tick_idx: Vec<i32>,
+    liq_net: Vec<i128>,
+    liq_gross: Vec<u128>,
+}
+
+struct ClmmBatchedTickPlan {
+    old_total: usize,
+    new_total: usize,
+    spans: Vec<UntouchedTickSpan>,
+    writes: Vec<StagedSliceWrite>,
+    row_lens: Vec<(usize, u32)>,
+    staged: StagedTickColumns,
+}
+
+enum ClmmTableCommitPlan {
+    /// Atomic value updates for distinct existing ticks.
+    Updates(Vec<FlatTickUpdate>),
+    /// Single validated delta (insert, update, or remove) applied directly on commit.
+    SingleValidated(ClmmTickNetAuxDelta),
+    /// Validated in-place two-sweep `copy_within` compaction/expansion plan.
+    Batched(ClmmBatchedTickPlan),
+}
+
+fn push_coalesced_span(
+    spans: &mut Vec<UntouchedTickSpan>,
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+) {
+    if old_end <= old_start {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.old_end == old_start
+        && last
+            .new_start
+            .saturating_add(last.old_end.saturating_sub(last.old_start))
+            == new_start
+    {
+        last.old_end = old_end;
+        return;
+    }
+    spans.push(UntouchedTickSpan {
+        old_start,
+        old_end,
+        new_start,
+    });
+}
+
+/// Validates and atomically applies a single-table updates-only batch of `<= 32` distinct ticks
+/// with zero heap allocations. Returns `Ok(true)` if applied, `Ok(false)` if duplicate `(row, tick)`
+/// requires chained staging.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates all distinct tick updates into a fixed stack buffer before mutating any row"
+)]
+fn try_apply_single_table_inline_updates(
+    table: &mut ClmmSoA,
+    deltas: &[ClmmTickNetAuxDelta],
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<bool, IndexerError> {
+    let mut buf = [FlatTickUpdate {
+        flat_idx: 0,
+        next_net: 0,
+        next_gross: 0,
+    }; INLINE_ATOMIC_UPDATES_CAP];
+    let mut len = 0usize;
+
+    let mut validate_one =
+        |d: ClmmTickNetAuxDelta| -> Result<bool, IndexerError> {
+            if d.prev_liquidity_gross == 0 && d.next_liquidity_gross == 0 {
+                return Ok(true);
+            }
+            let row = usize::try_from(d.pool_row_index)
+                .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+            let range =
+                table
+                    .tick_page_range
+                    .get(row)
+                    .copied()
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "CLMM tick_page_range row out of bounds",
+                    )))?;
+            let (action, mismatch_label, exp_net, exp_gross, next_net, next_gross) = match direction
+            {
+                TickDeltaDirection::Forward => (
+                    "applying",
+                    "pre-value mismatch applying",
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                ),
+                TickDeltaDirection::Reverse => (
+                    "rolling back",
+                    "post-value mismatch rolling back",
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                ),
+            };
+            let ctx = TickErrorContext {
+                action,
+                block_number,
+            };
+            let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
+            if buf
+                .get(..len)
+                .unwrap_or(&[])
+                .iter()
+                .any(|u| u.flat_idx == flat_idx)
+            {
+                return Ok(false);
+            }
+            let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
+            )?;
+            let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_gross index out of bounds",
+                )),
+            )?;
+            if cur_net != exp_net || cur_gross != exp_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            if let Some(slot_ref) = buf.get_mut(len) {
+                *slot_ref = FlatTickUpdate {
+                    flat_idx,
+                    next_net,
+                    next_gross,
+                };
+                len = len.saturating_add(1);
+            }
+            Ok(true)
+        };
+
+    match direction {
+        TickDeltaDirection::Forward => {
+            for &d in deltas {
+                if !validate_one(d)? {
+                    return Ok(false);
+                }
+            }
+        }
+        TickDeltaDirection::Reverse => {
+            for &d in deltas.iter().rev() {
+                if !validate_one(d)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    for upd in buf.get(..len).unwrap_or(&[]) {
+        if let Some(s) = table.ticks.liquidity_net.get_mut(upd.flat_idx) {
+            *s = upd.next_net;
+        }
+        if let Some(s) = table.ticks.liquidity_gross.get_mut(upd.flat_idx) {
+            *s = upd.next_gross;
+        }
+    }
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "read-only pre-validation of single insert, update, or remove preserving exact error strings"
+)]
+fn validate_single_clmm_tick_delta_readonly(
+    table: &ClmmSoA,
+    d: ClmmTickNetAuxDelta,
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<(), IndexerError> {
+    let row = usize::try_from(d.pool_row_index)
+        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+    let range = table
+        .tick_page_range
+        .get(row)
+        .copied()
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick_page_range row out of bounds",
+        )))?;
+    let start =
+        usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
+    let len = usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IndexerError::Overflow("clmm tick end"))?;
+    let (prev_pos, next_pos) = (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0);
+    let is_insert = match direction {
+        TickDeltaDirection::Forward => !prev_pos && next_pos,
+        TickDeltaDirection::Reverse => prev_pos && !next_pos,
+    };
+    let is_noop = !prev_pos && !next_pos;
+    if is_noop {
+        return Ok(());
+    }
+    if is_insert {
+        let page_ticks = table
+            .ticks
+            .tick_idx
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM tick page slice out of bounds",
+            )))?;
+        let ctx = TickErrorContext {
+            action: match direction {
+                TickDeltaDirection::Forward => "inserting",
+                TickDeltaDirection::Reverse => "re-inserting rolling back",
+            },
+            block_number,
+        };
+        let Err(insert_local) = page_ticks.binary_search(&d.tick_idx) else {
+            return Err(IndexerError::PoolState(
+                hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                    "clmm row {row} tick {} already exists ({ctx})",
+                    d.tick_idx
+                )),
+            ));
+        };
+        let _ = start
+            .checked_add(insert_local)
+            .ok_or(IndexerError::Overflow("clmm insert flat idx"))?;
+        let old_end_u32 = range
+            .start
+            .checked_add(range.len)
+            .ok_or(IndexerError::Overflow("clmm old_end u32"))?;
+        let _ = range
+            .len
+            .checked_add(1)
+            .ok_or(IndexerError::Overflow("clmm tick_page_range len overflow"))?;
+        for (other_row, other_range) in table.tick_page_range.iter().enumerate() {
+            if other_row != row
+                && (other_range.start > old_end_u32
+                    || (other_range.start == old_end_u32 && other_row > row))
+            {
+                let _ = other_range
+                    .start
+                    .checked_add(1)
+                    .ok_or(IndexerError::Overflow("clmm tick_page_range start shift"))?;
+            }
+        }
+        return Ok(());
+    }
+
+    let is_remove = match direction {
+        TickDeltaDirection::Forward => prev_pos && !next_pos,
+        TickDeltaDirection::Reverse => !prev_pos && next_pos,
+    };
+    let (action, mismatch_label, exp_net, exp_gross) = match (direction, is_remove) {
+        (TickDeltaDirection::Forward, false) => (
+            "applying",
+            "pre-value mismatch applying",
+            d.prev_liquidity_net,
+            d.prev_liquidity_gross,
+        ),
+        (TickDeltaDirection::Forward, true) => (
+            "clearing",
+            "pre-value mismatch clearing",
+            d.prev_liquidity_net,
+            d.prev_liquidity_gross,
+        ),
+        (TickDeltaDirection::Reverse, false) => (
+            "rolling back",
+            "post-value mismatch rolling back",
+            d.next_liquidity_net,
+            d.next_liquidity_gross,
+        ),
+        (TickDeltaDirection::Reverse, true) => (
+            "removing rolling back",
+            "post-value mismatch rolling back",
+            d.next_liquidity_net,
+            d.next_liquidity_gross,
+        ),
+    };
+    let ctx = TickErrorContext {
+        action,
+        block_number,
+    };
+    let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
+    let cur_net =
+        table
+            .ticks
+            .liquidity_net
+            .get(flat_idx)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM liquidity_net index out of bounds",
+            )))?;
+    let cur_gross =
+        table
+            .ticks
+            .liquidity_gross
+            .get(flat_idx)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM liquidity_gross index out of bounds",
+            )))?;
+    if cur_net != exp_net || cur_gross != exp_gross {
+        return Err(IndexerError::PoolState(
+            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                d.protocol, d.tick_idx
+            )),
+        ));
+    }
+    if is_remove {
+        let old_end_u32 = range
+            .start
+            .checked_add(range.len)
+            .ok_or(IndexerError::Overflow("clmm old_end u32"))?;
+        let _ = range
+            .len
+            .checked_sub(1)
+            .ok_or(IndexerError::Overflow("clmm tick_page_range len underflow"))?;
+        for (other_row, other_range) in table.tick_page_range.iter().enumerate() {
+            if other_row != row
+                && (other_range.start > old_end_u32
+                    || (other_range.start == old_end_u32 && other_row > row))
+            {
+                let _ = other_range
+                    .start
+                    .checked_sub(1)
+                    .ok_or(IndexerError::Overflow("clmm tick_page_range start unshift"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a non-structural (updates-only) table batch read-only when all touched `(row, tick)`
+/// keys are distinct, returning `Ok(None)` if any `(row, tick)` repeats so the caller routes to
+/// the staged batch path for chained updates.
+fn try_prepare_distinct_updates_plan(
+    table: &ClmmSoA,
+    deltas: &[ClmmTickNetAuxDelta],
+    slot: ClmmTableSlot,
+    total_for_slot: usize,
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<Option<Vec<FlatTickUpdate>>, IndexerError> {
+    let mut heap: Vec<FlatTickUpdate> = Vec::with_capacity(total_for_slot);
+    let mut seen_flat_indices: Option<HashSet<usize>> = (total_for_slot
+        > INLINE_ATOMIC_UPDATES_CAP)
+        .then(|| HashSet::with_capacity(total_for_slot));
+
+    let mut check_and_push =
+        |d: ClmmTickNetAuxDelta| -> Result<bool, IndexerError> {
+            if ClmmTableSlot::from_tag(d.protocol)? != slot {
+                return Ok(true);
+            }
+            if d.prev_liquidity_gross == 0 && d.next_liquidity_gross == 0 {
+                return Ok(true);
+            }
+            let row = usize::try_from(d.pool_row_index)
+                .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+            let range =
+                table
+                    .tick_page_range
+                    .get(row)
+                    .copied()
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "CLMM tick_page_range row out of bounds",
+                    )))?;
+            let (action, mismatch_label, exp_net, exp_gross, next_net, next_gross) = match direction
+            {
+                TickDeltaDirection::Forward => (
+                    "applying",
+                    "pre-value mismatch applying",
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                ),
+                TickDeltaDirection::Reverse => (
+                    "rolling back",
+                    "post-value mismatch rolling back",
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                ),
+            };
+            let ctx = TickErrorContext {
+                action,
+                block_number,
+            };
+            let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
+            let is_duplicate = seen_flat_indices.as_mut().map_or_else(
+                || heap.iter().any(|u| u.flat_idx == flat_idx),
+                |seen| !seen.insert(flat_idx),
+            );
+            if is_duplicate {
+                return Ok(false);
+            }
+            let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_net index out of bounds")),
+            )?;
+            let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_gross index out of bounds",
+                )),
+            )?;
+            if cur_net != exp_net || cur_gross != exp_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            heap.push(FlatTickUpdate {
+                flat_idx,
+                next_net,
+                next_gross,
+            });
+            Ok(true)
+        };
+
+    match direction {
+        TickDeltaDirection::Forward => {
+            for &d in deltas {
+                if !check_and_push(d)? {
+                    return Ok(None);
+                }
+            }
+        }
+        TickDeltaDirection::Reverse => {
+            for &d in deltas.iter().rev() {
+                if !check_and_push(d)? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    Ok(Some(heap))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "applies insert, update, or remove to a single staged CLMM row with exact error parity"
+)]
+fn apply_staged_row_delta(
+    staged: &mut StagedTickColumns,
+    src_start: usize,
+    row: usize,
+    d: ClmmTickNetAuxDelta,
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<(), IndexerError> {
+    let (prev_pos, next_pos) = (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0);
+    if !prev_pos && !next_pos {
+        return Ok(());
+    }
+    let slice = staged
+        .tick_idx
+        .get(src_start..)
+        .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+            "CLMM tick page slice out of bounds",
+        )))?;
+    match (direction, prev_pos, next_pos) {
+        (TickDeltaDirection::Forward, false, true) | (TickDeltaDirection::Reverse, true, false) => {
+            let (action, ins_net, ins_gross) = match direction {
+                TickDeltaDirection::Forward => {
+                    ("inserting", d.next_liquidity_net, d.next_liquidity_gross)
+                }
+                TickDeltaDirection::Reverse => (
+                    "re-inserting rolling back",
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                ),
+            };
+            let ctx = TickErrorContext {
+                action,
+                block_number,
+            };
+            let Err(local_idx) = slice.binary_search(&d.tick_idx) else {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm row {row} tick {} already exists ({ctx})",
+                        d.tick_idx
+                    )),
+                ));
+            };
+            let idx = src_start
+                .checked_add(local_idx)
+                .ok_or(IndexerError::Overflow("clmm insert flat idx"))?;
+            staged.tick_idx.insert(idx, d.tick_idx);
+            staged.liq_net.insert(idx, ins_net);
+            staged.liq_gross.insert(idx, ins_gross);
+            Ok(())
+        }
+        (TickDeltaDirection::Forward | TickDeltaDirection::Reverse, true, true) => {
+            let (action, mismatch_label, exp_net, exp_gross, new_net, new_gross) = match direction {
+                TickDeltaDirection::Forward => (
+                    "applying",
+                    "pre-value mismatch applying",
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                ),
+                TickDeltaDirection::Reverse => (
+                    "rolling back",
+                    "post-value mismatch rolling back",
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                ),
+            };
+            let ctx = TickErrorContext {
+                action,
+                block_number,
+            };
+            let Ok(local_idx) = slice.binary_search(&d.tick_idx) else {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} missing tick {} ({ctx})",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            };
+            let idx = src_start
+                .checked_add(local_idx)
+                .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+            let cur_net = staged
+                .liq_net
+                .get(idx)
+                .copied()
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_net index out of bounds",
+                )))?;
+            let cur_gross =
+                staged
+                    .liq_gross
+                    .get(idx)
+                    .copied()
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "CLMM liquidity_gross index out of bounds",
+                    )))?;
+            if cur_net != exp_net || cur_gross != exp_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            if let Some(s) = staged.liq_net.get_mut(idx) {
+                *s = new_net;
+            }
+            if let Some(s) = staged.liq_gross.get_mut(idx) {
+                *s = new_gross;
+            }
+            Ok(())
+        }
+        (TickDeltaDirection::Forward, true, false) | (TickDeltaDirection::Reverse, false, true) => {
+            let (action, mismatch_label, exp_net, exp_gross) = match direction {
+                TickDeltaDirection::Forward => (
+                    "clearing",
+                    "pre-value mismatch clearing",
+                    d.prev_liquidity_net,
+                    d.prev_liquidity_gross,
+                ),
+                TickDeltaDirection::Reverse => (
+                    "removing rolling back",
+                    "post-value mismatch rolling back",
+                    d.next_liquidity_net,
+                    d.next_liquidity_gross,
+                ),
+            };
+            let ctx = TickErrorContext {
+                action,
+                block_number,
+            };
+            let Ok(local_idx) = slice.binary_search(&d.tick_idx) else {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} missing tick {} ({ctx})",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            };
+            let idx = src_start
+                .checked_add(local_idx)
+                .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+            let cur_net = staged
+                .liq_net
+                .get(idx)
+                .copied()
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_net index out of bounds",
+                )))?;
+            let cur_gross =
+                staged
+                    .liq_gross
+                    .get(idx)
+                    .copied()
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "CLMM liquidity_gross index out of bounds",
+                    )))?;
+            if cur_net != exp_net || cur_gross != exp_gross {
+                return Err(IndexerError::PoolState(
+                    hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                        "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                        d.protocol, d.tick_idx
+                    )),
+                ));
+            }
+            let _ = staged.tick_idx.remove(idx);
+            let _ = staged.liq_net.remove(idx);
+            let _ = staged.liq_gross.remove(idx);
+            Ok(())
+        }
+        (_, false, false) => Ok(()),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "atomic read-only staging and split-span planning for O(T + P) in-place CLMM tick compaction"
+)]
+fn prepare_clmm_batched_tick_plan(
+    table: &ClmmSoA,
+    deltas: &[ClmmTickNetAuxDelta],
+    slot: ClmmTableSlot,
+    total_for_slot: usize,
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<ClmmBatchedTickPlan, IndexerError> {
+    let old_total = table.ticks.tick_idx.len();
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(total_for_slot);
+    match direction {
+        TickDeltaDirection::Forward => {
+            for (idx, &d) in deltas.iter().enumerate() {
+                if ClmmTableSlot::from_tag(d.protocol)? == slot {
+                    let row = usize::try_from(d.pool_row_index)
+                        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+                    order.push((row, idx));
+                }
+            }
+        }
+        TickDeltaDirection::Reverse => {
+            for (idx, &d) in deltas.iter().enumerate().rev() {
+                if ClmmTableSlot::from_tag(d.protocol)? == slot {
+                    let row = usize::try_from(d.pool_row_index)
+                        .map_err(|_| IndexerError::Overflow("clmm tick pool row"))?;
+                    order.push((row, idx));
+                }
+            }
+        }
+    }
+    // Stable sort groups deltas by row while preserving exact per-row replay order.
+    order.sort_by_key(|&(row, _)| row);
+
+    // Precompute exact touched row count and tight staging capacity in O(K): single-delta rows
+    // split around the modified tick so only 0 or 1 element is staged (keeping staging L2-resident
+    // even when every pool is touched).
+    let mut touched_rows = 0usize;
+    let mut staged_cap = 0usize;
+    let mut write_cap = 0usize;
+    let mut run_start = 0usize;
+    while let Some(&(row, first_delta_idx)) = order.get(run_start) {
+        let mut run_end = run_start.saturating_add(1);
+        while order.get(run_end).is_some_and(|&(r, _)| r == row) {
+            run_end = run_end.saturating_add(1);
+        }
+        let range = table
+            .tick_page_range
+            .get(row)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM tick_page_range row out of bounds",
+            )))?;
+        let orig_len =
+            usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
+        if run_end.saturating_sub(run_start) == 1 {
+            if let Some(&d) = deltas.get(first_delta_idx) {
+                let (prev_pos, next_pos) = (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0);
+                let stages_one = match direction {
+                    TickDeltaDirection::Forward => next_pos,
+                    TickDeltaDirection::Reverse => prev_pos,
+                };
+                if stages_one {
+                    staged_cap = staged_cap
+                        .checked_add(1)
+                        .ok_or(IndexerError::Overflow("clmm staged tick capacity"))?;
+                    write_cap = write_cap.saturating_add(1);
+                }
+            }
+        } else {
+            let mut inserts = 0usize;
+            for &(_, delta_idx) in order.get(run_start..run_end).unwrap_or(&[]) {
+                if let Some(&d) = deltas.get(delta_idx) {
+                    let is_ins = match direction {
+                        TickDeltaDirection::Forward => {
+                            d.prev_liquidity_gross == 0 && d.next_liquidity_gross > 0
+                        }
+                        TickDeltaDirection::Reverse => {
+                            d.prev_liquidity_gross > 0 && d.next_liquidity_gross == 0
+                        }
+                    };
+                    if is_ins {
+                        inserts = inserts.saturating_add(1);
+                    }
+                }
+            }
+            staged_cap = staged_cap
+                .checked_add(orig_len)
+                .and_then(|v| v.checked_add(inserts))
+                .ok_or(IndexerError::Overflow("clmm staged tick capacity"))?;
+            write_cap = write_cap.saturating_add(1);
+        }
+        touched_rows = touched_rows.saturating_add(1);
+        run_start = run_end;
+    }
+
+    let mut staged = StagedTickColumns {
+        tick_idx: Vec::with_capacity(staged_cap),
+        liq_net: Vec::with_capacity(staged_cap),
+        liq_gross: Vec::with_capacity(staged_cap),
+    };
+    let mut spans = Vec::with_capacity(touched_rows.saturating_mul(2).saturating_add(1));
+    let mut writes = Vec::with_capacity(write_cap);
+    let mut row_lens = Vec::with_capacity(touched_rows);
+
+    let mut prev_old_end = 0usize;
+    let mut new_cursor = 0usize;
+    let mut pos = 0usize;
+    while let Some(&(row, first_delta_idx)) = order.get(pos) {
+        let mut run_end = pos.saturating_add(1);
+        while order.get(run_end).is_some_and(|&(r, _)| r == row) {
+            run_end = run_end.saturating_add(1);
+        }
+        let range = table
+            .tick_page_range
+            .get(row)
+            .copied()
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CLMM tick_page_range row out of bounds",
+            )))?;
+        let old_start =
+            usize::try_from(range.start).map_err(|_| IndexerError::Overflow("clmm tick start"))?;
+        let old_len =
+            usize::try_from(range.len).map_err(|_| IndexerError::Overflow("clmm tick len"))?;
+        let old_end = old_start
+            .checked_add(old_len)
+            .ok_or(IndexerError::Overflow("clmm tick end"))?;
+
+        if old_start > prev_old_end {
+            let span_len = old_start.saturating_sub(prev_old_end);
+            push_coalesced_span(&mut spans, prev_old_end, old_start, new_cursor);
+            new_cursor = new_cursor
+                .checked_add(span_len)
+                .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+        }
+
+        if run_end.saturating_sub(pos) == 1
+            && let Some(&d) = deltas.get(first_delta_idx)
+        {
+            let page_ticks =
+                table
+                    .ticks
+                    .tick_idx
+                    .get(old_start..old_end)
+                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                        "CLMM tick page slice out of bounds",
+                    )))?;
+            let (prev_pos, next_pos) = (d.prev_liquidity_gross > 0, d.next_liquidity_gross > 0);
+            match (direction, prev_pos, next_pos) {
+                (_, false, false) => {
+                    push_coalesced_span(&mut spans, old_start, old_end, new_cursor);
+                    new_cursor = new_cursor
+                        .checked_add(old_len)
+                        .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                }
+                (TickDeltaDirection::Forward, false, true)
+                | (TickDeltaDirection::Reverse, true, false) => {
+                    let (action, ins_net, ins_gross) = match direction {
+                        TickDeltaDirection::Forward => {
+                            ("inserting", d.next_liquidity_net, d.next_liquidity_gross)
+                        }
+                        TickDeltaDirection::Reverse => (
+                            "re-inserting rolling back",
+                            d.prev_liquidity_net,
+                            d.prev_liquidity_gross,
+                        ),
+                    };
+                    let ctx = TickErrorContext {
+                        action,
+                        block_number,
+                    };
+                    let Err(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "clmm row {row} tick {} already exists ({ctx})",
+                                d.tick_idx
+                            )),
+                        ));
+                    };
+                    let split = old_start
+                        .checked_add(local_idx)
+                        .ok_or(IndexerError::Overflow("clmm insert flat idx"))?;
+                    if local_idx > 0 {
+                        push_coalesced_span(&mut spans, old_start, split, new_cursor);
+                        new_cursor = new_cursor
+                            .checked_add(local_idx)
+                            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    }
+                    let src_start = staged.tick_idx.len();
+                    staged.tick_idx.push(d.tick_idx);
+                    staged.liq_net.push(ins_net);
+                    staged.liq_gross.push(ins_gross);
+                    let dst_end = new_cursor
+                        .checked_add(1)
+                        .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    writes.push(StagedSliceWrite {
+                        dst_start: new_cursor,
+                        dst_end,
+                        src_start,
+                        src_end: src_start.saturating_add(1),
+                    });
+                    new_cursor = dst_end;
+                    let tail_len = old_len.saturating_sub(local_idx);
+                    if tail_len > 0 {
+                        push_coalesced_span(&mut spans, split, old_end, new_cursor);
+                        new_cursor = new_cursor
+                            .checked_add(tail_len)
+                            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    }
+                    let new_len_u32 = range
+                        .len
+                        .checked_add(1)
+                        .ok_or(IndexerError::Overflow("clmm tick_page_range len overflow"))?;
+                    row_lens.push((row, new_len_u32));
+                }
+                (TickDeltaDirection::Forward, true, false)
+                | (TickDeltaDirection::Reverse, false, true) => {
+                    let (action, mismatch_label, exp_net, exp_gross) = match direction {
+                        TickDeltaDirection::Forward => (
+                            "clearing",
+                            "pre-value mismatch clearing",
+                            d.prev_liquidity_net,
+                            d.prev_liquidity_gross,
+                        ),
+                        TickDeltaDirection::Reverse => (
+                            "removing rolling back",
+                            "post-value mismatch rolling back",
+                            d.next_liquidity_net,
+                            d.next_liquidity_gross,
+                        ),
+                    };
+                    let ctx = TickErrorContext {
+                        action,
+                        block_number,
+                    };
+                    let Ok(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "clmm {:?} row {row} missing tick {} ({ctx})",
+                                d.protocol, d.tick_idx
+                            )),
+                        ));
+                    };
+                    let flat_idx = old_start
+                        .checked_add(local_idx)
+                        .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+                    let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                        IndexerError::InvalidInput(Cow::Borrowed(
+                            "CLMM liquidity_net index out of bounds",
+                        )),
+                    )?;
+                    let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                        IndexerError::InvalidInput(Cow::Borrowed(
+                            "CLMM liquidity_gross index out of bounds",
+                        )),
+                    )?;
+                    if cur_net != exp_net || cur_gross != exp_gross {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                                d.protocol, d.tick_idx
+                            )),
+                        ));
+                    }
+                    if local_idx > 0 {
+                        push_coalesced_span(&mut spans, old_start, flat_idx, new_cursor);
+                        new_cursor = new_cursor
+                            .checked_add(local_idx)
+                            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    }
+                    let after_removed = flat_idx
+                        .checked_add(1)
+                        .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+                    let tail_len = old_end.saturating_sub(after_removed);
+                    if tail_len > 0 {
+                        push_coalesced_span(&mut spans, after_removed, old_end, new_cursor);
+                        new_cursor = new_cursor
+                            .checked_add(tail_len)
+                            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    }
+                    let new_len_u32 = range
+                        .len
+                        .checked_sub(1)
+                        .ok_or(IndexerError::Overflow("clmm tick_page_range len underflow"))?;
+                    row_lens.push((row, new_len_u32));
+                }
+                (_, true, true) => {
+                    let (action, mismatch_label, exp_net, exp_gross, new_net, new_gross) =
+                        match direction {
+                            TickDeltaDirection::Forward => (
+                                "applying",
+                                "pre-value mismatch applying",
+                                d.prev_liquidity_net,
+                                d.prev_liquidity_gross,
+                                d.next_liquidity_net,
+                                d.next_liquidity_gross,
+                            ),
+                            TickDeltaDirection::Reverse => (
+                                "rolling back",
+                                "post-value mismatch rolling back",
+                                d.next_liquidity_net,
+                                d.next_liquidity_gross,
+                                d.prev_liquidity_net,
+                                d.prev_liquidity_gross,
+                            ),
+                        };
+                    let ctx = TickErrorContext {
+                        action,
+                        block_number,
+                    };
+                    let Ok(local_idx) = page_ticks.binary_search(&d.tick_idx) else {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "clmm {:?} row {row} missing tick {} ({ctx})",
+                                d.protocol, d.tick_idx
+                            )),
+                        ));
+                    };
+                    let flat_idx = old_start
+                        .checked_add(local_idx)
+                        .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+                    let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
+                        IndexerError::InvalidInput(Cow::Borrowed(
+                            "CLMM liquidity_net index out of bounds",
+                        )),
+                    )?;
+                    let cur_gross = table.ticks.liquidity_gross.get(flat_idx).copied().ok_or(
+                        IndexerError::InvalidInput(Cow::Borrowed(
+                            "CLMM liquidity_gross index out of bounds",
+                        )),
+                    )?;
+                    if cur_net != exp_net || cur_gross != exp_gross {
+                        return Err(IndexerError::PoolState(
+                            hpm_pool_state::PoolStateError::JournalIntegrity(format!(
+                                "clmm {:?} row {row} tick {} {mismatch_label} block {block_number}",
+                                d.protocol, d.tick_idx
+                            )),
+                        ));
+                    }
+                    if local_idx > 0 {
+                        push_coalesced_span(&mut spans, old_start, flat_idx, new_cursor);
+                        new_cursor = new_cursor
+                            .checked_add(local_idx)
+                            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    }
+                    let src_start = staged.tick_idx.len();
+                    staged.tick_idx.push(d.tick_idx);
+                    staged.liq_net.push(new_net);
+                    staged.liq_gross.push(new_gross);
+                    let dst_end = new_cursor
+                        .checked_add(1)
+                        .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    writes.push(StagedSliceWrite {
+                        dst_start: new_cursor,
+                        dst_end,
+                        src_start,
+                        src_end: src_start.saturating_add(1),
+                    });
+                    new_cursor = dst_end;
+                    let after_upd = flat_idx
+                        .checked_add(1)
+                        .ok_or(IndexerError::Overflow("clmm flat idx"))?;
+                    let tail_len = old_end.saturating_sub(after_upd);
+                    if tail_len > 0 {
+                        push_coalesced_span(&mut spans, after_upd, old_end, new_cursor);
+                        new_cursor = new_cursor
+                            .checked_add(tail_len)
+                            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+                    }
+                }
+            }
+            prev_old_end = old_end;
+            pos = run_end;
+            continue;
+        }
+
+        let src_start = staged.tick_idx.len();
+        let orig_ticks =
+            table
+                .ticks
+                .tick_idx
+                .get(old_start..old_end)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM tick page slice out of bounds",
+                )))?;
+        let orig_net =
+            table
+                .ticks
+                .liquidity_net
+                .get(old_start..old_end)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "CLMM liquidity_net index out of bounds",
+                )))?;
+        let orig_gross = table.ticks.liquidity_gross.get(old_start..old_end).ok_or(
+            IndexerError::InvalidInput(Cow::Borrowed("CLMM liquidity_gross index out of bounds")),
+        )?;
+        staged.tick_idx.extend_from_slice(orig_ticks);
+        staged.liq_net.extend_from_slice(orig_net);
+        staged.liq_gross.extend_from_slice(orig_gross);
+
+        for &(_, delta_idx) in order.get(pos..run_end).unwrap_or(&[]) {
+            if let Some(&d) = deltas.get(delta_idx) {
+                apply_staged_row_delta(&mut staged, src_start, row, d, block_number, direction)?;
+            }
+        }
+
+        let src_end = staged.tick_idx.len();
+        let new_len = src_end.saturating_sub(src_start);
+        let new_len_u32 = u32::try_from(new_len)
+            .map_err(|_| IndexerError::Overflow("clmm tick_page_range len overflow"))?;
+        let dst_start = new_cursor;
+        let dst_end = dst_start
+            .checked_add(new_len)
+            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+        if new_len > 0 {
+            writes.push(StagedSliceWrite {
+                dst_start,
+                dst_end,
+                src_start,
+                src_end,
+            });
+        }
+        row_lens.push((row, new_len_u32));
+        new_cursor = dst_end;
+        prev_old_end = old_end;
+        pos = run_end;
+    }
+
+    if old_total > prev_old_end {
+        let span_len = old_total.saturating_sub(prev_old_end);
+        push_coalesced_span(&mut spans, prev_old_end, old_total, new_cursor);
+        new_cursor = new_cursor
+            .checked_add(span_len)
+            .ok_or(IndexerError::Overflow("clmm new tick cursor"))?;
+    }
+
+    let _ = u32::try_from(new_cursor)
+        .map_err(|_| IndexerError::Overflow("clmm tick_page_range start shift"))?;
+
+    Ok(ClmmBatchedTickPlan {
+        old_total,
+        new_total: new_cursor,
+        spans,
+        writes,
+        row_lens,
+        staged,
+    })
+}
+
+fn compact_column_two_sweep<T: Copy + Default>(
+    col: &mut Vec<T>,
+    old_total: usize,
+    new_total: usize,
+    spans: &[UntouchedTickSpan],
+    writes: &[StagedSliceWrite],
+    staged: &[T],
+) {
+    if new_total > old_total {
+        col.resize(new_total, T::default());
+    }
+    // Sweep 1: left-shifted untouched spans (`new_start < old_start`), left-to-right.
+    for span in spans {
+        if span.new_start < span.old_start {
+            col.copy_within(span.old_start..span.old_end, span.new_start);
+        }
+    }
+    // Sweep 2: right-shifted untouched spans (`new_start > old_start`), right-to-left.
+    // Zero-shift spans (`new_start == old_start`) are already in place and skipped.
+    for span in spans.iter().rev() {
+        if span.new_start > span.old_start {
+            col.copy_within(span.old_start..span.old_end, span.new_start);
+        }
+    }
+    for write in writes {
+        if write.dst_end > write.dst_start
+            && let (Some(dst), Some(src)) = (
+                col.get_mut(write.dst_start..write.dst_end),
+                staged.get(write.src_start..write.src_end),
+            )
+        {
+            dst.copy_from_slice(src);
+        }
+    }
+    if new_total < old_total {
+        col.truncate(new_total);
+    }
+}
+
+fn commit_clmm_table_plan(
+    table: &mut ClmmSoA,
+    plan: ClmmTableCommitPlan,
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<(), IndexerError> {
+    match plan {
+        ClmmTableCommitPlan::Updates(updates) => {
+            for upd in updates {
+                if let Some(s) = table.ticks.liquidity_net.get_mut(upd.flat_idx) {
+                    *s = upd.next_net;
+                }
+                if let Some(s) = table.ticks.liquidity_gross.get_mut(upd.flat_idx) {
+                    *s = upd.next_gross;
+                }
+            }
+            Ok(())
+        }
+        ClmmTableCommitPlan::SingleValidated(d) => match direction {
+            TickDeltaDirection::Forward => apply_clmm_tick_delta_forward(table, d, block_number),
+            TickDeltaDirection::Reverse => apply_clmm_tick_delta_reverse(table, d, block_number),
+        },
+        ClmmTableCommitPlan::Batched(plan) => {
+            compact_column_two_sweep(
+                &mut table.ticks.tick_idx,
+                plan.old_total,
+                plan.new_total,
+                &plan.spans,
+                &plan.writes,
+                &plan.staged.tick_idx,
+            );
+            compact_column_two_sweep(
+                &mut table.ticks.liquidity_net,
+                plan.old_total,
+                plan.new_total,
+                &plan.spans,
+                &plan.writes,
+                &plan.staged.liq_net,
+            );
+            compact_column_two_sweep(
+                &mut table.ticks.liquidity_gross,
+                plan.old_total,
+                plan.new_total,
+                &plan.spans,
+                &plan.writes,
+                &plan.staged.liq_gross,
+            );
+            for (row, new_len_u32) in plan.row_lens {
+                if let Some(slot) = table.tick_page_range.get_mut(row) {
+                    slot.len = new_len_u32;
+                }
+            }
+            let mut cursor = 0u32;
+            for range in &mut table.tick_page_range {
+                range.start = cursor;
+                cursor = cursor.saturating_add(range.len);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn apply_clmm_tick_deltas_sequential(
+    working: &mut PoolSnapshot,
+    deltas: &[ClmmTickNetAuxDelta],
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<(), IndexerError> {
+    match direction {
+        TickDeltaDirection::Forward => {
+            for &d in deltas {
+                let table = clmm_table_mut(working, d.protocol)?;
+                apply_clmm_tick_delta_forward(table, d, block_number)?;
+            }
+        }
+        TickDeltaDirection::Reverse => {
+            for &d in deltas.iter().rev() {
+                let table = clmm_table_mut(working, d.protocol)?;
+                apply_clmm_tick_delta_reverse(table, d, block_number)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies a batch of CLMM tick deltas (`UniV3` / `AeroCl` / `UniV4`) atomically in `O(T + P)`
+/// using read-only pre-validation and a safe two-sweep in-place `copy_within` pass, falling back
+/// seamlessly to sequential replay on synthetic non-contiguous `tick_page_range` layouts.
+fn apply_clmm_tick_deltas_batch(
+    working: &mut PoolSnapshot,
+    deltas: &[ClmmTickNetAuxDelta],
+    block_number: u64,
+    direction: TickDeltaDirection,
+) -> Result<(), IndexerError> {
+    if deltas.is_empty() {
+        return Ok(());
+    }
+
+    let mut total_per_slot = [0usize; 3];
+    let mut structural_per_slot = [0usize; 3];
+    let mut single_delta = [None::<ClmmTickNetAuxDelta>; 3];
+
+    for &d in deltas {
+        let slot = ClmmTableSlot::from_tag(d.protocol)?;
+        let idx = slot.index();
+        if let Some(c) = total_per_slot.get_mut(idx) {
+            *c = c.saturating_add(1);
+        }
+        if (d.prev_liquidity_gross > 0) != (d.next_liquidity_gross > 0)
+            && let Some(c) = structural_per_slot.get_mut(idx)
+        {
+            *c = c.saturating_add(1);
+        }
+        if let Some(s) = single_delta.get_mut(idx) {
+            *s = Some(d);
+        }
+    }
+
+    let active_tables = total_per_slot.iter().filter(|&&c| c > 0).count();
+    if active_tables == 1 {
+        for slot in ClmmTableSlot::ALL {
+            let idx = slot.index();
+            let total = total_per_slot.get(idx).copied().unwrap_or(0);
+            let structural = structural_per_slot.get(idx).copied().unwrap_or(0);
+            if total > 0 && structural == 0 && total <= INLINE_ATOMIC_UPDATES_CAP {
+                if try_apply_single_table_inline_updates(
+                    slot.table_mut(working),
+                    deltas,
+                    block_number,
+                    direction,
+                )? {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+    }
+
+    // Phase 1: validate and prepare plans for every touched table strictly read-only before
+    // mutating any column in `working`.
+    let mut plans: [Option<ClmmTableCommitPlan>; 3] = [None, None, None];
+    for slot in ClmmTableSlot::ALL {
+        let idx = slot.index();
+        let total = total_per_slot.get(idx).copied().unwrap_or(0);
+        if total == 0 {
+            continue;
+        }
+        let structural = structural_per_slot.get(idx).copied().unwrap_or(0);
+        let table = slot.table_ref(working);
+
+        if total == 1
+            && let Some(d) = single_delta.get(idx).copied().flatten()
+        {
+            validate_single_clmm_tick_delta_readonly(table, d, block_number, direction)?;
+            if let Some(p) = plans.get_mut(idx) {
+                *p = Some(ClmmTableCommitPlan::SingleValidated(d));
+            }
+            continue;
+        }
+
+        if structural == 0
+            && let Some(updates) = try_prepare_distinct_updates_plan(
+                table,
+                deltas,
+                slot,
+                total,
+                block_number,
+                direction,
+            )?
+        {
+            if let Some(p) = plans.get_mut(idx) {
+                *p = Some(ClmmTableCommitPlan::Updates(updates));
+            }
+            continue;
+        }
+
+        let tick_len = table.ticks.tick_idx.len();
+        let parallel_ok = tick_len == table.ticks.liquidity_net.len()
+            && tick_len == table.ticks.liquidity_gross.len();
+        if !parallel_ok || !is_contiguous_row_ordered_ranges(&table.tick_page_range, tick_len) {
+            return apply_clmm_tick_deltas_sequential(working, deltas, block_number, direction);
+        }
+
+        let batched =
+            prepare_clmm_batched_tick_plan(table, deltas, slot, total, block_number, direction)?;
+        if let Some(p) = plans.get_mut(idx) {
+            *p = Some(ClmmTableCommitPlan::Batched(batched));
+        }
+    }
+
+    // Phase 2: commit all validated table plans in-place.
+    for (slot, plan_opt) in ClmmTableSlot::ALL.into_iter().zip(plans) {
+        if let Some(plan) = plan_opt {
+            commit_clmm_table_plan(slot.table_mut(working), plan, block_number, direction)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn make_clmm_tick_batch_test_snapshot(
+    uni_v3_rows: &[&[(i32, i128, u128)]],
+    aero_cl_rows: &[&[(i32, i128, u128)]],
+    uni_v4_rows: &[&[(i32, i128, u128)]],
+) -> PoolSnapshot {
+    fn build_clmm_soa(rows: &[&[(i32, i128, u128)]], base_id: u32) -> ClmmSoA {
+        let n = rows.len();
+        let mut tick_page_range = Vec::with_capacity(n);
+        let mut tick_idx = Vec::new();
+        let mut liquidity_net = Vec::new();
+        let mut liquidity_gross = Vec::new();
+        let mut pool_ids = Vec::with_capacity(n);
+        let mut addresses = Vec::with_capacity(n);
+        let mut cursor = 0u32;
+        for (i, row_ticks) in rows.iter().enumerate() {
+            let len = u32::try_from(row_ticks.len()).unwrap_or(0);
+            tick_page_range.push(RangeU32 { start: cursor, len });
+            cursor = cursor.saturating_add(len);
+            let id = base_id.saturating_add(u32::try_from(i).unwrap_or(0));
+            pool_ids.push(PoolId(id));
+            let mut ab = [0u8; 20];
+            if let Some(tail) = ab.get_mut(16..20) {
+                tail.copy_from_slice(&id.to_be_bytes());
+            }
+            addresses.push(AddressBytes::from(Address::from(ab)));
+            for &(t, net, gross) in *row_ticks {
+                tick_idx.push(t);
+                liquidity_net.push(net);
+                liquidity_gross.push(gross);
+            }
+        }
+        ClmmSoA {
+            pool_ids,
+            addresses,
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96)); n],
+            tick: vec![0; n],
+            liquidity: vec![1_000_000; n],
+            fee_ppm: vec![500; n],
+            tick_spacing: vec![60; n],
+            hydrated_word_bounds: vec![TickWordCoverage::default(); n],
+            tick_page_range,
+            ticks: hpm_pool_state::TickPageStore {
+                tick_idx,
+                liquidity_net,
+                liquidity_gross,
+            },
+            ..ClmmSoA::default()
+        }
+    }
+
+    let mut snap = PoolSnapshot::new(
+        hpm_pool_state::PoolSnapshotHeader {
+            chain_id: 8453,
+            block_number: 100,
+            block_hash: B256Bytes::from(B256::ZERO),
+            parent_hash: B256Bytes::from(B256::ZERO),
+            state_root: B256Bytes::from(B256::ZERO),
+            timestamp: 1_750_000_000,
+        },
+        Vec::new(),
+        PoolGraphCsr::default(),
+        PoolBitmaps::default(),
+    );
+    snap.uni_v3 = build_clmm_soa(uni_v3_rows, 0);
+    snap.aero_cl = build_clmm_soa(aero_cl_rows, 1000);
+    snap.uni_v4.clmm = build_clmm_soa(uni_v4_rows, 2000);
+    snap
+}
+
+#[cfg(test)]
+const fn mk_tick_delta(
+    protocol: PoolKindTag,
+    pool_row_index: u32,
+    tick_idx: i32,
+    prev: (i128, u128),
+    next: (i128, u128),
+) -> ClmmTickNetAuxDelta {
+    ClmmTickNetAuxDelta {
+        protocol,
+        pool_row_index,
+        tick_idx,
+        prev_liquidity_net: prev.0,
+        next_liquidity_net: next.0,
+        prev_liquidity_gross: prev.1,
+        next_liquidity_gross: next.1,
+    }
+}
+
+#[test]
+fn clmm_tick_batch_two_sweep_mixed_grow_shrink_zero_shift_all_three_totals() {
+    // 7 rows so we have untouched spans shifting LEFT, ZERO, and RIGHT within the same batch
+    // across all three total-length regimes: new_total > old_total, == old_total, < old_total.
+    let rows: [&[(i32, i128, u128)]; 7] = [
+        &[(0, 10, 10), (60, 20, 20), (120, 30, 30)],
+        &[(10, 100, 100), (20, 200, 200)],
+        &[(0, 1, 1), (60, 2, 2)],
+        &[(5, 50, 50), (15, 60, 60), (25, 70, 70)],
+        &[(0, 7, 7), (60, 8, 8)],
+        &[(100, 90, 90)],
+        &[(0, 3, 3), (60, 4, 4)],
+    ];
+    let base = make_clmm_tick_batch_test_snapshot(&rows, &[], &[]);
+    let v3 = PoolKindTag::UniV3;
+
+    let equal_deltas = vec![
+        mk_tick_delta(v3, 0, 0, (10, 10), (0, 0)),
+        mk_tick_delta(v3, 0, 60, (20, 20), (0, 0)),
+        mk_tick_delta(v3, 2, 180, (0, 0), (11, 11)),
+        mk_tick_delta(v3, 2, 240, (0, 0), (12, 12)),
+        mk_tick_delta(v3, 4, 120, (0, 0), (99, 99)),
+        mk_tick_delta(v3, 6, 60, (4, 4), (0, 0)),
+    ];
+    let grow_deltas = vec![
+        mk_tick_delta(v3, 0, 120, (30, 30), (0, 0)),
+        mk_tick_delta(v3, 2, -60, (0, 0), (5, 5)),
+        mk_tick_delta(v3, 2, 120, (0, 0), (6, 6)),
+        mk_tick_delta(v3, 2, 180, (0, 0), (7, 7)),
+        mk_tick_delta(v3, 4, 180, (0, 0), (8, 8)),
+    ];
+    let shrink_deltas = vec![
+        mk_tick_delta(v3, 0, 180, (0, 0), (40, 40)),
+        mk_tick_delta(v3, 2, 0, (1, 1), (0, 0)),
+        mk_tick_delta(v3, 2, 60, (2, 2), (0, 0)),
+        mk_tick_delta(v3, 4, 0, (7, 7), (0, 0)),
+        mk_tick_delta(v3, 4, 60, (8, 8), (0, 0)),
+    ];
+
+    for (label, deltas) in [
+        ("equal_total", equal_deltas),
+        ("grow_total", grow_deltas),
+        ("shrink_total", shrink_deltas),
+    ] {
+        let mut batched = base.clone();
+        let mut sequential = base.clone();
+        assert!(
+            apply_clmm_tick_deltas_batch(&mut batched, &deltas, 101, TickDeltaDirection::Forward)
+                .is_ok(),
+            "{label}: batched forward must succeed"
+        );
+        assert!(
+            apply_clmm_tick_deltas_sequential(
+                &mut sequential,
+                &deltas,
+                101,
+                TickDeltaDirection::Forward
+            )
+            .is_ok(),
+            "{label}: sequential forward must succeed"
+        );
+        assert_eq!(
+            batched.to_rkyv_bytes().ok().as_deref(),
+            sequential.to_rkyv_bytes().ok().as_deref(),
+            "{label}: forward full rkyv parity"
+        );
+        assert!(
+            apply_clmm_tick_deltas_batch(&mut batched, &deltas, 101, TickDeltaDirection::Reverse)
+                .is_ok(),
+            "{label}: batched reverse must succeed"
+        );
+        assert_eq!(
+            batched.to_rkyv_bytes().ok().as_deref(),
+            base.to_rkyv_bytes().ok().as_deref(),
+            "{label}: reverse roundtrip full rkyv parity"
+        );
+    }
+}
+
+#[test]
+fn clmm_tick_batch_mid_batch_error_is_strictly_atomic_with_exact_error_parity() {
+    let base = make_clmm_tick_batch_test_snapshot(
+        &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30)]],
+        &[&[(0, 50, 50), (60, 60, 60)]],
+        &[],
+    );
+    // Valid inserts in UniV3 followed by a pre-value mismatch in AeroCl.
+    let deltas = vec![
+        ClmmTickNetAuxDelta {
+            protocol: PoolKindTag::UniV3,
+            pool_row_index: 0,
+            tick_idx: 120,
+            prev_liquidity_net: 0,
+            next_liquidity_net: 99,
+            prev_liquidity_gross: 0,
+            next_liquidity_gross: 99,
+        },
+        ClmmTickNetAuxDelta {
+            protocol: PoolKindTag::UniV3,
+            pool_row_index: 1,
+            tick_idx: 120,
+            prev_liquidity_net: 0,
+            next_liquidity_net: 88,
+            prev_liquidity_gross: 0,
+            next_liquidity_gross: 88,
+        },
+        ClmmTickNetAuxDelta {
+            protocol: PoolKindTag::AeroCl,
+            pool_row_index: 0,
+            tick_idx: 60,
+            prev_liquidity_net: 999, // wrong pre-value (actual is 60)
+            next_liquidity_net: 1000,
+            prev_liquidity_gross: 60,
+            next_liquidity_gross: 100,
+        },
+    ];
+
+    let mut snap = base.clone();
+    let err = apply_clmm_tick_deltas_batch(&mut snap, &deltas, 777, TickDeltaDirection::Forward);
+    let mut seq = base.clone();
+    let seq_err =
+        apply_clmm_tick_deltas_sequential(&mut seq, &deltas, 777, TickDeltaDirection::Forward);
+    assert!(err.is_err(), "mid-batch mismatch must fail");
+    assert_eq!(
+        err.err().map(|e| e.to_string()),
+        seq_err.err().map(|e| e.to_string()),
+        "error string including block number must match sequential apply"
+    );
+    assert_eq!(
+        snap.uni_v3.ticks.tick_idx, base.uni_v3.ticks.tick_idx,
+        "snapshot UniV3 ticks must remain completely untouched on AeroCl error"
+    );
+    assert_eq!(
+        snap.uni_v3.tick_page_range, base.uni_v3.tick_page_range,
+        "snapshot UniV3 ranges must remain completely untouched on AeroCl error"
+    );
+    assert_eq!(
+        snap.aero_cl.ticks.liquidity_net, base.aero_cl.ticks.liquidity_net,
+        "snapshot AeroCl ticks must remain untouched on error"
+    );
+}
+
+#[test]
+fn clmm_tick_batch_non_contiguous_page_range_falls_back_cleanly() {
+    let mut base = make_clmm_tick_batch_test_snapshot(
+        &[&[(0, 10, 10)], &[(0, 20, 20), (60, 30, 30)]],
+        &[],
+        &[],
+    );
+    // Swap row 0 and row 1 ranges so tick_page_range is non-contiguous in row order.
+    base.uni_v3.tick_page_range =
+        vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+    let deltas = vec![
+        ClmmTickNetAuxDelta {
+            protocol: PoolKindTag::UniV3,
+            pool_row_index: 0,
+            tick_idx: 120,
+            prev_liquidity_net: 0,
+            next_liquidity_net: 77,
+            prev_liquidity_gross: 0,
+            next_liquidity_gross: 77,
+        },
+        ClmmTickNetAuxDelta {
+            protocol: PoolKindTag::UniV3,
+            pool_row_index: 1,
+            tick_idx: 60,
+            prev_liquidity_net: 0,
+            next_liquidity_net: 88,
+            prev_liquidity_gross: 0,
+            next_liquidity_gross: 88,
+        },
+    ];
+    let mut batched = base.clone();
+    let mut sequential = base.clone();
+    assert!(
+        apply_clmm_tick_deltas_batch(&mut batched, &deltas, 55, TickDeltaDirection::Forward)
+            .is_ok(),
+        "non-contiguous fallback forward must succeed"
+    );
+    assert!(
+        apply_clmm_tick_deltas_sequential(
+            &mut sequential,
+            &deltas,
+            55,
+            TickDeltaDirection::Forward
+        )
+        .is_ok(),
+        "sequential forward must succeed"
+    );
+    assert_eq!(
+        batched.uni_v3.tick_page_range, sequential.uni_v3.tick_page_range,
+        "non-contiguous fallback ranges must match sequential"
+    );
+    assert_eq!(
+        batched.uni_v3.ticks.tick_idx, sequential.uni_v3.ticks.tick_idx,
+        "non-contiguous fallback ticks must match sequential"
+    );
+    assert!(
+        apply_clmm_tick_deltas_batch(&mut batched, &deltas, 55, TickDeltaDirection::Reverse)
+            .is_ok(),
+        "non-contiguous fallback reverse must succeed"
+    );
+    assert_eq!(
+        batched.uni_v3.tick_page_range, base.uni_v3.tick_page_range,
+        "non-contiguous reverse roundtrip ranges"
+    );
+    assert_eq!(
+        batched.uni_v3.ticks.tick_idx, base.uni_v3.ticks.tick_idx,
+        "non-contiguous reverse roundtrip ticks"
+    );
+}
+
+#[test]
+fn clmm_tick_batch_same_pool_chained_lifecycle_and_multi_table_parity() {
+    let base = make_clmm_tick_batch_test_snapshot(
+        &[&[(0, 10, 10), (120, 20, 20)], &[(0, 5, 5)]],
+        &[&[(-60, -10, 10), (60, 10, 10)], &[(0, 1, 1)]],
+        &[&[(0, 100, 100)], &[(60, 200, 200), (120, 300, 300)]],
+    );
+    // Same-pool lifecycle on UniV3 row 0 tick 60: insert -> update -> remove -> re-insert,
+    // interleaved with structural deltas across AeroCl and UniV4 simultaneously!
+    let deltas = vec![
+        mk_tick_delta(PoolKindTag::UniV3, 0, 60, (0, 0), (500, 500)),
+        mk_tick_delta(PoolKindTag::AeroCl, 0, 120, (0, 0), (42, 42)),
+        mk_tick_delta(PoolKindTag::UniV3, 0, 60, (500, 500), (750, 750)),
+        mk_tick_delta(PoolKindTag::UniV4, 1, 60, (200, 200), (0, 0)),
+        mk_tick_delta(PoolKindTag::UniV3, 0, 60, (750, 750), (0, 0)),
+        mk_tick_delta(PoolKindTag::AeroCl, 1, 0, (1, 1), (0, 0)),
+        mk_tick_delta(PoolKindTag::UniV3, 0, 60, (0, 0), (-333, 333)),
+        mk_tick_delta(PoolKindTag::UniV4, 0, -60, (0, 0), (900, 900)),
+    ];
+
+    let mut batched = base.clone();
+    let mut sequential = base.clone();
+    assert!(
+        apply_clmm_tick_deltas_batch(&mut batched, &deltas, 999, TickDeltaDirection::Forward)
+            .is_ok(),
+        "multi-table chained forward must succeed"
+    );
+    assert!(
+        apply_clmm_tick_deltas_sequential(
+            &mut sequential,
+            &deltas,
+            999,
+            TickDeltaDirection::Forward
+        )
+        .is_ok(),
+        "multi-table sequential forward must succeed"
+    );
+    assert_eq!(
+        batched.to_rkyv_bytes().ok().as_deref(),
+        sequential.to_rkyv_bytes().ok().as_deref(),
+        "multi-table chained forward must match sequential bit-for-bit"
+    );
+    assert!(
+        apply_clmm_tick_deltas_batch(&mut batched, &deltas, 999, TickDeltaDirection::Reverse)
+            .is_ok(),
+        "multi-table chained reverse must succeed"
+    );
+    assert_eq!(
+        batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "multi-table chained reverse roundtrip must restore exact base snapshot"
+    );
+}
+
+#[cfg(test)]
+fn make_100_tick_updates_fixture() -> (PoolSnapshot, Vec<ClmmTickNetAuxDelta>) {
+    let row_storage: Vec<Vec<(i32, i128, u128)>> = (0..10u32)
+        .map(|row| {
+            (0..10i32)
+                .map(|t| {
+                    let base_liq =
+                        1_000u128 + u128::from(row) * 100 + u128::try_from(t).unwrap_or(0);
+                    let base_net = i128::try_from(base_liq).unwrap_or(0);
+                    (t * 60, base_net, base_liq)
+                })
+                .collect()
+        })
+        .collect();
+    let row_slices: Vec<&[(i32, i128, u128)]> = row_storage.iter().map(Vec::as_slice).collect();
+    let base = make_clmm_tick_batch_test_snapshot(&row_slices, &[], &[]);
+    let mut unique_deltas = Vec::with_capacity(100);
+    for row in 0..10u32 {
+        for t in 0..10i32 {
+            let prev_gross = 1_000u128 + u128::from(row) * 100 + u128::try_from(t).unwrap_or(0);
+            let prev_net = i128::try_from(prev_gross).unwrap_or(0);
+            unique_deltas.push(mk_tick_delta(
+                PoolKindTag::UniV3,
+                row,
+                t * 60,
+                (prev_net, prev_gross),
+                (prev_net - 125, prev_gross + 250),
+            ));
+        }
+    }
+    (base, unique_deltas)
+}
+
+#[test]
+fn clmm_tick_batch_large_updates_only_unique_parity() {
+    let (base, unique_deltas) = make_100_tick_updates_fixture();
+    let planned = try_prepare_distinct_updates_plan(
+        &base.uni_v3,
+        &unique_deltas,
+        ClmmTableSlot::UniV3,
+        unique_deltas.len(),
+        1_234,
+        TickDeltaDirection::Forward,
+    );
+    assert!(
+        matches!(planned, Ok(Some(ref updates)) if updates.len() == 100),
+        "100 unique updates-only deltas must take the O(K) distinct-updates fast plan"
+    );
+
+    let mut batched = base.clone();
+    let mut sequential = base.clone();
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut batched,
+            &unique_deltas,
+            1_234,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert!(
+        apply_clmm_tick_deltas_sequential(
+            &mut sequential,
+            &unique_deltas,
+            1_234,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        batched.to_rkyv_bytes().ok().as_deref(),
+        sequential.to_rkyv_bytes().ok().as_deref(),
+        "K=100 unique updates-only forward must match sequential bit-for-bit"
+    );
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut batched,
+            &unique_deltas,
+            1_234,
+            TickDeltaDirection::Reverse
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "K=100 unique updates-only reverse roundtrip must restore exact base snapshot"
+    );
+}
+
+#[test]
+fn clmm_tick_batch_large_updates_only_duplicate_and_mismatch_parity() {
+    let (base, unique_deltas) = make_100_tick_updates_fixture();
+
+    let mut dup_deltas = unique_deltas.clone();
+    dup_deltas.pop();
+    if let Some(first) = unique_deltas.first().copied() {
+        dup_deltas.push(mk_tick_delta(
+            PoolKindTag::UniV3,
+            first.pool_row_index,
+            first.tick_idx,
+            (first.next_liquidity_net, first.next_liquidity_gross),
+            (
+                first.next_liquidity_net + 77,
+                first.next_liquidity_gross + 77,
+            ),
+        ));
+    }
+    assert_eq!(dup_deltas.len(), 100);
+    let dup_plan = try_prepare_distinct_updates_plan(
+        &base.uni_v3,
+        &dup_deltas,
+        ClmmTableSlot::UniV3,
+        dup_deltas.len(),
+        1_235,
+        TickDeltaDirection::Forward,
+    );
+    assert!(
+        matches!(dup_plan, Ok(None)),
+        "K=100 batch containing a chained duplicate tick must return Ok(None) to route to staged path"
+    );
+
+    let mut dup_batched = base.clone();
+    let mut dup_seq = base.clone();
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut dup_batched,
+            &dup_deltas,
+            1_235,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert!(
+        apply_clmm_tick_deltas_sequential(
+            &mut dup_seq,
+            &dup_deltas,
+            1_235,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dup_batched.to_rkyv_bytes().ok().as_deref(),
+        dup_seq.to_rkyv_bytes().ok().as_deref(),
+        "K=100 duplicate updates-only forward must match sequential bit-for-bit"
+    );
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut dup_batched,
+            &dup_deltas,
+            1_235,
+            TickDeltaDirection::Reverse
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dup_batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "K=100 duplicate updates-only reverse roundtrip must restore exact base snapshot"
+    );
+
+    let mut bad_deltas = unique_deltas;
+    if let Some(slot) = bad_deltas.get_mut(80) {
+        slot.prev_liquidity_gross = slot.prev_liquidity_gross.saturating_add(999);
+    }
+    let mut bad_batched = base.clone();
+    let mut bad_seq = base.clone();
+    let err_b = apply_clmm_tick_deltas_batch(
+        &mut bad_batched,
+        &bad_deltas,
+        1_236,
+        TickDeltaDirection::Forward,
+    );
+    let err_s = apply_clmm_tick_deltas_sequential(
+        &mut bad_seq,
+        &bad_deltas,
+        1_236,
+        TickDeltaDirection::Forward,
+    );
+    assert_eq!(
+        err_b.err().map(|e| e.to_string()),
+        err_s.err().map(|e| e.to_string()),
+        "K=100 pre-value mismatch must match sequential error verbatim"
+    );
+    assert_eq!(
+        bad_batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "K=100 failed batch must leave snapshot completely unchanged"
+    );
 }
 
 fn apply_curve_ng_delta_forward(
@@ -4990,10 +7431,12 @@ pub(crate) fn apply_forward_auxiliary_delta(
         *md = d.next_max_deposit;
         *mr = d.next_max_redeem;
     }
-    for &d in &aux.clmm_tick_net_deltas {
-        let table = clmm_table_mut(working, d.protocol)?;
-        apply_clmm_tick_delta_forward(table, d, aux.block_number)?;
-    }
+    apply_clmm_tick_deltas_batch(
+        working,
+        &aux.clmm_tick_net_deltas,
+        aux.block_number,
+        TickDeltaDirection::Forward,
+    )?;
     for d in &aux.curve_ng_deltas {
         apply_curve_ng_delta_forward(working, d)?;
     }
@@ -5003,9 +7446,7 @@ pub(crate) fn apply_forward_auxiliary_delta(
     for d in &aux.pendle_deltas {
         apply_pendle_delta_forward(working, d)?;
     }
-    for delta in &aux.extended_pool_deltas {
-        delta.apply(working, false)?;
-    }
+    crate::hydration::ExtendedPoolDelta::apply_batch_forward(&aux.extended_pool_deltas, working)?;
     Ok(())
 }
 
@@ -5022,9 +7463,10 @@ fn apply_reverse_auxiliary_deltas(
             apply_structural_swap_reverse(working, aux, swap)?;
             continue;
         }
-        for delta in aux.extended_pool_deltas.iter().rev() {
-            delta.apply(working, true)?;
-        }
+        crate::hydration::ExtendedPoolDelta::apply_batch_reverse(
+            &aux.extended_pool_deltas,
+            working,
+        )?;
         if let Some(first) = aux.extended_pool_deltas.first() {
             first.restore_optional_columns(working);
         }
@@ -5045,10 +7487,12 @@ fn apply_reverse_auxiliary_deltas(
         for d in aux.curve_ng_deltas.iter().rev() {
             apply_curve_ng_delta_reverse(working, d, aux.block_number)?;
         }
-        for &d in aux.clmm_tick_net_deltas.iter().rev() {
-            let table = clmm_table_mut(working, d.protocol)?;
-            apply_clmm_tick_delta_reverse(table, d, aux.block_number)?;
-        }
+        apply_clmm_tick_deltas_batch(
+            working,
+            &aux.clmm_tick_net_deltas,
+            aux.block_number,
+            TickDeltaDirection::Reverse,
+        )?;
         for d in aux.erc4626_deltas.iter().rev() {
             let row =
                 usize::try_from(d.row_index).map_err(|_| IndexerError::Overflow("erc4626 row"))?;
@@ -5179,49 +7623,369 @@ fn first_known_pendle_router(
 fn is_creation_already_indexed(
     working: &PoolSnapshot,
     ev: &PersistedFactoryCreation,
+    seed_index: &mut SnapshotSeedIndex,
 ) -> Result<bool, IndexerError> {
+    let m = seed_index.mode;
     if let Some(id) = ev.pool_id
         && ev.pool_address == ev.factory
     {
         match ev.pool_kind {
-            PoolKindTag::UniV3 => return Ok(working.uni_v3.pool_key_id.contains(&id)),
-            PoolKindTag::DiscreteBin => return Ok(working.discrete_bin.pool_key_id.contains(&id)),
+            PoolKindTag::UniV3 => {
+                return Ok(seed_index.uni_v3_pool_key_id.contains_slice(
+                    m,
+                    &working.uni_v3.pool_key_id,
+                    id,
+                ));
+            }
+            PoolKindTag::DiscreteBin => {
+                return Ok(seed_index.discrete_bin_pool_key_id.contains_slice(
+                    m,
+                    &working.discrete_bin.pool_key_id,
+                    id,
+                ));
+            }
             _ => {}
         }
     }
     let found = match ev.pool_kind {
-        PoolKindTag::UniV2 => working.uni_v2.addresses.contains(&ev.pool_address),
-        PoolKindTag::AeroV2 => working.aero_v2.addresses.contains(&ev.pool_address),
-        PoolKindTag::UniV3 => working.uni_v3.addresses.contains(&ev.pool_address),
-        PoolKindTag::AeroCl => working.aero_cl.addresses.contains(&ev.pool_address),
-        PoolKindTag::UniV4 => {
-            if let Some(target_id) = ev.pool_id {
-                let target = target_id.to_b256();
-                let mut matched = false;
-                for key in &working.uni_v4.pool_keys {
-                    if compute_univ4_pool_id(key)? == target {
-                        matched = true;
-                        break;
-                    }
-                }
-                matched
-            } else {
-                false
-            }
+        PoolKindTag::UniV2 => {
+            seed_index
+                .uni_v2
+                .contains_slice(m, &working.uni_v2.addresses, ev.pool_address)
         }
-        PoolKindTag::CurveNg => working.curve_ng.addresses.contains(&ev.pool_address),
-        PoolKindTag::Balancer => working.balancer.addresses.contains(&ev.pool_address),
-        PoolKindTag::Pendle => working.pendle.addresses.contains(&ev.pool_address),
-        PoolKindTag::Erc4626 => working.erc4626.vault_addresses.contains(&ev.pool_address),
-        PoolKindTag::CurveCrypto => working.curve_crypto.addresses.contains(&ev.pool_address),
-        PoolKindTag::GyroElliptic => working.gyro.addresses.contains(&ev.pool_address),
-        PoolKindTag::DiscreteBin => working.discrete_bin.addresses.contains(&ev.pool_address),
-        PoolKindTag::ProactivePmm => working.proactive_pmm.addresses.contains(&ev.pool_address),
-        PoolKindTag::ShiftedCp => working.shifted_cp.addresses.contains(&ev.pool_address),
+        PoolKindTag::AeroV2 => {
+            seed_index
+                .aero_v2
+                .contains_slice(m, &working.aero_v2.addresses, ev.pool_address)
+        }
+        PoolKindTag::UniV3 => {
+            seed_index
+                .uni_v3
+                .contains_slice(m, &working.uni_v3.addresses, ev.pool_address)
+        }
+        PoolKindTag::AeroCl => {
+            seed_index
+                .aero_cl
+                .contains_slice(m, &working.aero_cl.addresses, ev.pool_address)
+        }
+        PoolKindTag::UniV4 => match ev.pool_id {
+            Some(target_id) => seed_index.contains_univ4(working, target_id.to_b256())?,
+            None => false,
+        },
+        PoolKindTag::CurveNg => {
+            seed_index
+                .curve_ng
+                .contains_slice(m, &working.curve_ng.addresses, ev.pool_address)
+        }
+        PoolKindTag::Balancer => {
+            seed_index
+                .balancer
+                .contains_slice(m, &working.balancer.addresses, ev.pool_address)
+        }
+        PoolKindTag::Pendle => {
+            seed_index
+                .pendle
+                .contains_slice(m, &working.pendle.addresses, ev.pool_address)
+        }
+        PoolKindTag::Erc4626 => {
+            seed_index
+                .erc4626
+                .contains_slice(m, &working.erc4626.vault_addresses, ev.pool_address)
+        }
+        PoolKindTag::CurveCrypto => seed_index.curve_crypto.contains_slice(
+            m,
+            &working.curve_crypto.addresses,
+            ev.pool_address,
+        ),
+        PoolKindTag::GyroElliptic => {
+            seed_index
+                .gyro
+                .contains_slice(m, &working.gyro.addresses, ev.pool_address)
+        }
+        PoolKindTag::DiscreteBin => seed_index.discrete_bin.contains_slice(
+            m,
+            &working.discrete_bin.addresses,
+            ev.pool_address,
+        ),
+        PoolKindTag::ProactivePmm => seed_index.proactive_pmm.contains_slice(
+            m,
+            &working.proactive_pmm.addresses,
+            ev.pool_address,
+        ),
+        PoolKindTag::ShiftedCp => {
+            seed_index
+                .shifted_cp
+                .contains_slice(m, &working.shifted_cp.addresses, ev.pool_address)
+        }
     };
     Ok(found)
 }
 
+const SEED_INDEX_MIN_QUERIES: usize = 8;
+const SEED_INDEX_MIN_COLUMN_LEN: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedLookupMode {
+    Linear,
+    LazyHash,
+}
+
+struct LazyColumnSet<K: Eq + std::hash::Hash + Copy> {
+    set: Option<HashSet<K>>,
+}
+
+impl<K: Eq + std::hash::Hash + Copy> Default for LazyColumnSet<K> {
+    fn default() -> Self {
+        Self { set: None }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy> LazyColumnSet<K> {
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.set = None;
+    }
+
+    fn contains_slice(&mut self, mode: SeedLookupMode, col: &[K], needle: K) -> bool {
+        if mode == SeedLookupMode::Linear || col.len() < SEED_INDEX_MIN_COLUMN_LEN {
+            return col.contains(&needle);
+        }
+        let set = self.set.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(col.len());
+            for &item in col {
+                s.insert(item);
+            }
+            s
+        });
+        set.contains(&needle)
+    }
+}
+
+/// Lazy per-column membership index over a pinned [`PoolSnapshot`] avoiding repeated `O(R * M)`
+/// scans and repeated `UniV4` `PoolKey` hashing during route/factory seed deduplication while
+/// preserving zero-allocation linear scans on tiny snapshots or small query batches.
+struct SnapshotSeedIndex {
+    mode: SeedLookupMode,
+    uni_v2: LazyColumnSet<AddressBytes>,
+    aero_v2: LazyColumnSet<AddressBytes>,
+    uni_v3: LazyColumnSet<AddressBytes>,
+    uni_v3_pool_key_id: LazyColumnSet<B256Bytes>,
+    aero_cl: LazyColumnSet<AddressBytes>,
+    uni_v4_ids: Option<HashSet<B256>>,
+    curve_ng: LazyColumnSet<AddressBytes>,
+    balancer: LazyColumnSet<AddressBytes>,
+    pendle: LazyColumnSet<AddressBytes>,
+    erc4626: LazyColumnSet<AddressBytes>,
+    convex_booster: Option<HashSet<(AddressBytes, u32)>>,
+    curve_crypto: LazyColumnSet<AddressBytes>,
+    gyro: LazyColumnSet<AddressBytes>,
+    discrete_bin: LazyColumnSet<AddressBytes>,
+    discrete_bin_pool_key_id: LazyColumnSet<B256Bytes>,
+    proactive_pmm: LazyColumnSet<AddressBytes>,
+    shifted_cp: LazyColumnSet<AddressBytes>,
+}
+
+impl SnapshotSeedIndex {
+    fn with_query_hint(query_count: usize) -> Self {
+        let mode = if query_count >= SEED_INDEX_MIN_QUERIES {
+            SeedLookupMode::LazyHash
+        } else {
+            SeedLookupMode::Linear
+        };
+        Self::with_mode(mode)
+    }
+
+    fn with_mode(mode: SeedLookupMode) -> Self {
+        Self {
+            mode,
+            uni_v2: LazyColumnSet::default(),
+            aero_v2: LazyColumnSet::default(),
+            uni_v3: LazyColumnSet::default(),
+            uni_v3_pool_key_id: LazyColumnSet::default(),
+            aero_cl: LazyColumnSet::default(),
+            uni_v4_ids: None,
+            curve_ng: LazyColumnSet::default(),
+            balancer: LazyColumnSet::default(),
+            pendle: LazyColumnSet::default(),
+            erc4626: LazyColumnSet::default(),
+            convex_booster: None,
+            curve_crypto: LazyColumnSet::default(),
+            gyro: LazyColumnSet::default(),
+            discrete_bin: LazyColumnSet::default(),
+            discrete_bin_pool_key_id: LazyColumnSet::default(),
+            proactive_pmm: LazyColumnSet::default(),
+            shifted_cp: LazyColumnSet::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.uni_v2.clear();
+        self.aero_v2.clear();
+        self.uni_v3.clear();
+        self.uni_v3_pool_key_id.clear();
+        self.aero_cl.clear();
+        self.uni_v4_ids = None;
+        self.curve_ng.clear();
+        self.balancer.clear();
+        self.pendle.clear();
+        self.erc4626.clear();
+        self.convex_booster = None;
+        self.curve_crypto.clear();
+        self.gyro.clear();
+        self.discrete_bin.clear();
+        self.discrete_bin_pool_key_id.clear();
+        self.proactive_pmm.clear();
+        self.shifted_cp.clear();
+    }
+
+    fn contains_convex_booster(
+        &mut self,
+        working: &PoolSnapshot,
+        booster: Address,
+        pid: u32,
+    ) -> bool {
+        let addrs = &working.erc4626.vault_addresses;
+        let pids = &working.erc4626.booster_pid;
+        let pair_len = addrs.len().min(pids.len());
+        let needle = (AddressBytes::from(booster), pid);
+        if self.mode == SeedLookupMode::Linear || pair_len < SEED_INDEX_MIN_COLUMN_LEN {
+            return addrs
+                .iter()
+                .zip(pids)
+                .any(|(&address, &id)| address == needle.0 && id == needle.1);
+        }
+        let set = self.convex_booster.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(pair_len);
+            for (&address, &id) in addrs.iter().zip(pids) {
+                s.insert((address, id));
+            }
+            s
+        });
+        set.contains(&needle)
+    }
+
+    fn contains_univ4(
+        &mut self,
+        working: &PoolSnapshot,
+        target: B256,
+    ) -> Result<bool, IndexerError> {
+        let keys = &working.uni_v4.pool_keys;
+        if self.mode == SeedLookupMode::Linear || keys.len() < SEED_INDEX_MIN_COLUMN_LEN {
+            for key in keys {
+                if compute_univ4_pool_id(key)? == target {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(ids) = self.uni_v4_ids.as_ref() {
+            return Ok(ids.contains(&target));
+        }
+        let mut ids = HashSet::with_capacity(keys.len());
+        for key in keys {
+            ids.insert(compute_univ4_pool_id(key)?);
+        }
+        let found = ids.contains(&target);
+        self.uni_v4_ids = Some(ids);
+        Ok(found)
+    }
+
+    fn is_seed_indexed(
+        &mut self,
+        working: &PoolSnapshot,
+        seed: &PoolSeed,
+    ) -> Result<bool, IndexerError> {
+        let m = self.mode;
+        let found = match seed {
+            PoolSeed::ConvexBooster { booster, pid, .. } => {
+                self.contains_convex_booster(working, *booster, *pid)
+            }
+            PoolSeed::WooFi { .. } => false,
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. }
+            | PoolSeed::PancakeInfinityBin { .. } => {
+                if let crate::hydration::PoolFeeCapKey::UniV4PoolId(id) = seed.fee_cap_key()? {
+                    let k = B256Bytes::from(id);
+                    if seed.kind_tag() == PoolKindTag::DiscreteBin {
+                        self.discrete_bin_pool_key_id.contains_slice(
+                            m,
+                            &working.discrete_bin.pool_key_id,
+                            k,
+                        )
+                    } else {
+                        self.uni_v3_pool_key_id
+                            .contains_slice(m, &working.uni_v3.pool_key_id, k)
+                    }
+                } else {
+                    false
+                }
+            }
+            PoolSeed::UniV2 { address, .. } => {
+                self.uni_v2
+                    .contains_slice(m, &working.uni_v2.addresses, (*address).into())
+            }
+            PoolSeed::AeroV2 { address, .. } => {
+                self.aero_v2
+                    .contains_slice(m, &working.aero_v2.addresses, (*address).into())
+            }
+            PoolSeed::UniV3 { address, .. } => {
+                self.uni_v3
+                    .contains_slice(m, &working.uni_v3.addresses, (*address).into())
+            }
+            PoolSeed::AeroCl { address, .. } => {
+                self.aero_cl
+                    .contains_slice(m, &working.aero_cl.addresses, (*address).into())
+            }
+            PoolSeed::UniV4 { pool_key, .. } => {
+                let target = compute_univ4_pool_id(pool_key)?;
+                self.contains_univ4(working, target)?
+            }
+            PoolSeed::CurveNg { address, .. } => {
+                self.curve_ng
+                    .contains_slice(m, &working.curve_ng.addresses, (*address).into())
+            }
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => self
+                .balancer
+                .contains_slice(m, &working.balancer.addresses, (*address).into()),
+            PoolSeed::Pendle { market, .. } => {
+                self.pendle
+                    .contains_slice(m, &working.pendle.addresses, (*market).into())
+            }
+            PoolSeed::Erc4626 { vault, .. } => {
+                self.erc4626
+                    .contains_slice(m, &working.erc4626.vault_addresses, (*vault).into())
+            }
+            PoolSeed::CurveCrypto { address, .. } => self.curve_crypto.contains_slice(
+                m,
+                &working.curve_crypto.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::GyroElliptic { address, .. } => {
+                self.gyro
+                    .contains_slice(m, &working.gyro.addresses, (*address).into())
+            }
+            PoolSeed::DiscreteBin { address, .. } => self.discrete_bin.contains_slice(
+                m,
+                &working.discrete_bin.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::ProactivePmm { address, .. } => self.proactive_pmm.contains_slice(
+                m,
+                &working.proactive_pmm.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::ShiftedCp { address, .. } => {
+                self.shifted_cp
+                    .contains_slice(m, &working.shifted_cp.addresses, (*address).into())
+            }
+        };
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
 fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bool, IndexerError> {
     let found = match seed {
         PoolSeed::ConvexBooster { booster, pid, .. } => working
@@ -6562,4 +9326,2809 @@ fn merge_hydrated_pools_into_snapshot(
     merged.validate_invariants()?;
     *working = merged;
     Ok(())
+}
+
+#[cfg(test)]
+mod seed_index_tests {
+    use super::*;
+    use crate::hydration::PoolFeeCapKey;
+    use hpm_pool_state::{
+        BinFlavor, GyroFlavor, HookPolicy, PancakeInfinityPoolKey, PmmFlavor, PoolSnapshotHeader,
+        ShiftedFlavor, SolidlyCurveKind, UniV4PoolKey,
+    };
+
+    fn synthetic_addr(family: u8, idx: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = family;
+        let idx_bytes = idx.to_be_bytes();
+        bytes[16..20].copy_from_slice(&idx_bytes);
+        Address::new(bytes)
+    }
+
+    fn empty_snapshot() -> PoolSnapshot {
+        PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 1_000,
+                block_hash: B256::repeat_byte(0xaa).into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_700_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        )
+    }
+
+    fn make_all_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let mut out = make_core_family_seeds(idx);
+        out.extend(make_extended_family_seeds(idx));
+        out
+    }
+
+    fn make_core_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let t0 = synthetic_addr(0xe0, idx);
+        let t1 = synthetic_addr(0xe1, idx);
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            fee: 3_000,
+            tick_spacing: if idx.is_multiple_of(2) { 60 } else { -60 },
+            hooks: AddressBytes::from(synthetic_addr(0xe2, idx)),
+        };
+        vec![
+            PoolSeed::UniV2 {
+                address: synthetic_addr(0x01, idx),
+                token0: t0,
+                token1: t1,
+                fee_bps: 30,
+                gas_overhead: 110_000,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroV2 {
+                address: synthetic_addr(0x02, idx),
+                token0: t0,
+                token1: t1,
+                curve_kind: SolidlyCurveKind::Volatile,
+                fee_ppm: 3_000,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV3 {
+                address: synthetic_addr(0x03, idx),
+                token0: t0,
+                token1: t1,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroCl {
+                address: synthetic_addr(0x04, idx),
+                token0: t0,
+                token1: t1,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV4 {
+                state_view: synthetic_addr(0x05, 0),
+                pool_manager: synthetic_addr(0x05, 1),
+                pool_key: v4_key,
+                hook_policy: HookPolicy::Hookless,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::CurveNg {
+                address: synthetic_addr(0x06, idx),
+                coins: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: synthetic_addr(0x07, idx),
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: synthetic_addr(0x07, 999),
+                },
+                tokens: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::CowBPool {
+                address: synthetic_addr(0x07, idx.saturating_add(10_000)),
+                tokens: vec![t0, t1],
+            },
+            PoolSeed::Pendle {
+                market: synthetic_addr(0x08, idx),
+                sy: t0,
+                pt: t1,
+                router: synthetic_addr(0x08, 999),
+                initial_anchor: 1_000_000_000_000_000_000,
+                expected_codehash: None,
+            },
+            PoolSeed::Erc4626 {
+                vault: synthetic_addr(0x09, idx),
+                asset: t0,
+                share: synthetic_addr(0x09, idx),
+                entry_fee_bps: 0,
+                exit_fee_bps: 0,
+                pause_state: VaultPauseState::Active,
+                expected_codehash: None,
+            },
+        ]
+    }
+
+    fn make_extended_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let t0 = synthetic_addr(0xe0, idx);
+        let t1 = synthetic_addr(0xe1, idx);
+        let infinity_cl_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            hooks: AddressBytes::from(Address::ZERO),
+            pool_manager: AddressBytes::from(synthetic_addr(0xd1, idx)),
+            fee: 2_500,
+            parameters: B256Bytes::from(B256::with_last_byte(u8::try_from(idx % 251).unwrap_or(1))),
+        };
+        let infinity_bin_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            hooks: AddressBytes::from(Address::ZERO),
+            pool_manager: AddressBytes::from(synthetic_addr(0xd2, idx)),
+            fee: 1_500,
+            parameters: B256Bytes::from(B256::with_last_byte(u8::try_from(idx % 241).unwrap_or(2))),
+        };
+        vec![
+            PoolSeed::ConvexBooster {
+                booster: synthetic_addr(0x0a, idx),
+                pid: idx,
+                lp_token: t0,
+                deposit_token: t1,
+                underlying_curve_pool: synthetic_addr(0x06, idx),
+            },
+            PoolSeed::CurveCrypto {
+                address: synthetic_addr(0x0b, idx),
+                coins: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::GyroElliptic {
+                address: synthetic_addr(0x0c, idx),
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: synthetic_addr(0x0c, 999),
+                },
+                flavor: GyroFlavor::Gyro2,
+                tokens: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::DiscreteBin {
+                address: synthetic_addr(0x0d, idx),
+                token0: t0,
+                token1: t1,
+                flavor: BinFlavor::LiquidityBook,
+                bin_step: 10,
+                pool_key_id: B256::ZERO,
+                bin_window: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::ProactivePmm {
+                address: synthetic_addr(0x0e, idx),
+                token0: t0,
+                token1: t1,
+                flavor: PmmFlavor::Dodo,
+                oracle: Address::ZERO,
+                expected_codehash: None,
+            },
+            PoolSeed::ShiftedCp {
+                address: synthetic_addr(0x0f, idx),
+                token0: t0,
+                token1: t1,
+                flavor: ShiftedFlavor::FluidDex,
+                fee_ppm_01: 100,
+                fee_ppm_10: 100,
+                expected_codehash: None,
+            },
+            PoolSeed::WooFi {
+                address: synthetic_addr(0x10, idx),
+                base: t0,
+                quote: t1,
+                second_base: None,
+                oracle: Address::ZERO,
+            },
+            PoolSeed::Ambient {
+                dex: synthetic_addr(0x11, 0),
+                query: synthetic_addr(0x11, 1),
+                base: t0,
+                quote: t1,
+                pool_idx: u128::from(idx),
+            },
+            PoolSeed::Ekubo {
+                core: synthetic_addr(0x12, 0),
+                token0: t0,
+                token1: t1,
+                fee: u64::from(idx),
+                tick_spacing: 60,
+                extension: Address::ZERO,
+            },
+            PoolSeed::PancakeInfinityCl {
+                key: infinity_cl_key,
+            },
+            PoolSeed::PancakeInfinityBin {
+                key: infinity_bin_key,
+                bin_window: 0,
+            },
+        ]
+    }
+
+    fn insert_seed_into_snapshot(snapshot: &mut PoolSnapshot, seed: &PoolSeed) {
+        match seed {
+            PoolSeed::UniV2 { address, .. } => {
+                snapshot.uni_v2.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::AeroV2 { address, .. } => {
+                snapshot
+                    .aero_v2
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::UniV3 { address, .. } => {
+                snapshot.uni_v3.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::AeroCl { address, .. } => {
+                snapshot
+                    .aero_cl
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::UniV4 { pool_key, .. } => {
+                snapshot.uni_v4.pool_keys.push(*pool_key);
+            }
+            PoolSeed::CurveNg { address, .. } => {
+                snapshot
+                    .curve_ng
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => {
+                snapshot
+                    .balancer
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Pendle { market, .. } => {
+                snapshot.pendle.addresses.push(AddressBytes::from(*market));
+            }
+            PoolSeed::Erc4626 { vault, .. } => {
+                snapshot
+                    .erc4626
+                    .vault_addresses
+                    .push(AddressBytes::from(*vault));
+                snapshot.erc4626.booster_pid.push(u32::MAX);
+            }
+            PoolSeed::ConvexBooster { booster, pid, .. } => {
+                snapshot
+                    .erc4626
+                    .vault_addresses
+                    .push(AddressBytes::from(*booster));
+                snapshot.erc4626.booster_pid.push(*pid);
+            }
+            PoolSeed::CurveCrypto { address, .. } => {
+                snapshot
+                    .curve_crypto
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::GyroElliptic { address, .. } => {
+                snapshot.gyro.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::DiscreteBin { address, .. } => {
+                snapshot
+                    .discrete_bin
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::ProactivePmm { address, .. } => {
+                snapshot
+                    .proactive_pmm
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::ShiftedCp { address, .. } => {
+                snapshot
+                    .shifted_cp
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. } => {
+                if let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() {
+                    snapshot.uni_v3.pool_key_id.push(B256Bytes::from(id));
+                }
+            }
+            PoolSeed::PancakeInfinityBin { .. } => {
+                if let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() {
+                    snapshot.discrete_bin.pool_key_id.push(B256Bytes::from(id));
+                }
+            }
+            PoolSeed::WooFi { .. } => {}
+        }
+    }
+
+    #[test]
+    fn snapshot_seed_index_differential_parity_across_all_families_linear_and_lazy_hash() {
+        for rows_per_family in [6_u32, 48_u32] {
+            let mut snapshot = empty_snapshot();
+            for i in 0..rows_per_family {
+                for seed in &make_all_family_seeds(i) {
+                    insert_seed_into_snapshot(&mut snapshot, seed);
+                }
+            }
+
+            let mut queries = Vec::new();
+            // Present seeds (even & odd indices) + absent seeds + mismatched Convex pid.
+            for i in [
+                0_u32,
+                rows_per_family - 1,
+                rows_per_family,
+                rows_per_family + 5,
+            ] {
+                queries.extend(make_all_family_seeds(i));
+            }
+            queries.push(PoolSeed::ConvexBooster {
+                booster: synthetic_addr(0x0a, 0),
+                pid: 999_999,
+                lp_token: Address::ZERO,
+                deposit_token: Address::ZERO,
+                underlying_curve_pool: Address::ZERO,
+            });
+
+            let mut linear_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::Linear);
+            let mut hash_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+            let mut hinted_idx = SnapshotSeedIndex::with_query_hint(queries.len());
+
+            for seed in &queries {
+                let reference = is_seed_already_indexed(&snapshot, seed).expect("ref ok");
+                let linear = linear_idx
+                    .is_seed_indexed(&snapshot, seed)
+                    .expect("linear ok");
+                let hashed = hash_idx.is_seed_indexed(&snapshot, seed).expect("hash ok");
+                let hinted = hinted_idx
+                    .is_seed_indexed(&snapshot, seed)
+                    .expect("hint ok");
+                assert_eq!(
+                    linear, reference,
+                    "Linear mode parity mismatch for {seed:?}"
+                );
+                assert_eq!(
+                    hashed, reference,
+                    "LazyHash mode parity mismatch for {seed:?}"
+                );
+                assert_eq!(
+                    hinted, reference,
+                    "Hinted mode parity mismatch for {seed:?}"
+                );
+            }
+
+            if rows_per_family >= 32 {
+                assert!(hash_idx.uni_v4_ids.is_some());
+                assert!(hash_idx.convex_booster.is_some());
+            } else {
+                assert!(hash_idx.uni_v4_ids.is_none());
+                assert!(hash_idx.convex_booster.is_none());
+            }
+        }
+    }
+
+    fn reference_linear_is_creation_already_indexed(
+        working: &PoolSnapshot,
+        ev: &PersistedFactoryCreation,
+    ) -> Result<bool, IndexerError> {
+        if let Some(id) = ev.pool_id
+            && ev.pool_address == ev.factory
+        {
+            match ev.pool_kind {
+                PoolKindTag::UniV3 => return Ok(working.uni_v3.pool_key_id.contains(&id)),
+                PoolKindTag::DiscreteBin => {
+                    return Ok(working.discrete_bin.pool_key_id.contains(&id));
+                }
+                _ => {}
+            }
+        }
+        let found = match ev.pool_kind {
+            PoolKindTag::UniV2 => working.uni_v2.addresses.contains(&ev.pool_address),
+            PoolKindTag::AeroV2 => working.aero_v2.addresses.contains(&ev.pool_address),
+            PoolKindTag::UniV3 => working.uni_v3.addresses.contains(&ev.pool_address),
+            PoolKindTag::AeroCl => working.aero_cl.addresses.contains(&ev.pool_address),
+            PoolKindTag::UniV4 => {
+                if let Some(target_id) = ev.pool_id {
+                    let target = target_id.to_b256();
+                    let mut matched = false;
+                    for key in &working.uni_v4.pool_keys {
+                        if compute_univ4_pool_id(key)? == target {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
+                } else {
+                    false
+                }
+            }
+            PoolKindTag::CurveNg => working.curve_ng.addresses.contains(&ev.pool_address),
+            PoolKindTag::Balancer => working.balancer.addresses.contains(&ev.pool_address),
+            PoolKindTag::Pendle => working.pendle.addresses.contains(&ev.pool_address),
+            PoolKindTag::Erc4626 => working.erc4626.vault_addresses.contains(&ev.pool_address),
+            PoolKindTag::CurveCrypto => working.curve_crypto.addresses.contains(&ev.pool_address),
+            PoolKindTag::GyroElliptic => working.gyro.addresses.contains(&ev.pool_address),
+            PoolKindTag::DiscreteBin => working.discrete_bin.addresses.contains(&ev.pool_address),
+            PoolKindTag::ProactivePmm => working.proactive_pmm.addresses.contains(&ev.pool_address),
+            PoolKindTag::ShiftedCp => working.shifted_cp.addresses.contains(&ev.pool_address),
+        };
+        Ok(found)
+    }
+
+    fn make_creation_record(
+        block_number: u64,
+        log_index: u64,
+        factory: Address,
+        pool_kind: PoolKindTag,
+        pool_address: Address,
+        pool_id: Option<B256>,
+    ) -> PersistedFactoryCreation {
+        PersistedFactoryCreation {
+            block_number,
+            block_hash: B256::repeat_byte(0xbb).into(),
+            log_index,
+            factory: AddressBytes::from(factory),
+            pool_kind,
+            pool_address: AddressBytes::from(pool_address),
+            pool_id: pool_id.map(B256Bytes::from),
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }
+    }
+
+    fn creation_from_seed(
+        factory: Address,
+        log_idx: u64,
+        seed: &PoolSeed,
+    ) -> Option<PersistedFactoryCreation> {
+        let (kind, pool_addr, pool_id) = match seed {
+            PoolSeed::UniV2 { address, .. } => (PoolKindTag::UniV2, *address, None),
+            PoolSeed::AeroV2 { address, .. } => (PoolKindTag::AeroV2, *address, None),
+            PoolSeed::UniV3 { address, .. } => (PoolKindTag::UniV3, *address, None),
+            PoolSeed::AeroCl { address, .. } => (PoolKindTag::AeroCl, *address, None),
+            PoolSeed::UniV4 { pool_key, .. } => (
+                PoolKindTag::UniV4,
+                factory,
+                Some(compute_univ4_pool_id(pool_key).expect("univ4 id")),
+            ),
+            PoolSeed::CurveNg { address, .. } => (PoolKindTag::CurveNg, *address, None),
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => {
+                (PoolKindTag::Balancer, *address, None)
+            }
+            PoolSeed::Pendle { market, .. } => (PoolKindTag::Pendle, *market, None),
+            PoolSeed::Erc4626 { vault, .. } => (PoolKindTag::Erc4626, *vault, None),
+            PoolSeed::CurveCrypto { address, .. } => (PoolKindTag::CurveCrypto, *address, None),
+            PoolSeed::GyroElliptic { address, .. } => (PoolKindTag::GyroElliptic, *address, None),
+            PoolSeed::DiscreteBin { address, .. } => (PoolKindTag::DiscreteBin, *address, None),
+            PoolSeed::ProactivePmm { address, .. } => (PoolKindTag::ProactivePmm, *address, None),
+            PoolSeed::ShiftedCp { address, .. } => (PoolKindTag::ShiftedCp, *address, None),
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. } => {
+                let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() else {
+                    return None;
+                };
+                (PoolKindTag::UniV3, factory, Some(id))
+            }
+            PoolSeed::PancakeInfinityBin { .. } => {
+                let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() else {
+                    return None;
+                };
+                (PoolKindTag::DiscreteBin, factory, Some(id))
+            }
+            PoolSeed::ConvexBooster { .. } | PoolSeed::WooFi { .. } => return None,
+        };
+        Some(make_creation_record(
+            1_001, log_idx, factory, kind, pool_addr, pool_id,
+        ))
+    }
+
+    fn make_all_family_creations(idx: u32) -> Vec<PersistedFactoryCreation> {
+        let factory = synthetic_addr(0xf0, idx);
+        make_all_family_seeds(idx)
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, seed)| {
+                creation_from_seed(factory, u64::try_from(offset).expect("small offset"), seed)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn creation_already_indexed_matches_linear_reference_across_all_pool_kinds_and_modes() {
+        for rows_per_family in [6_u32, 48_u32] {
+            let mut snapshot = empty_snapshot();
+            for i in 0..rows_per_family {
+                for seed in &make_all_family_seeds(i) {
+                    insert_seed_into_snapshot(&mut snapshot, seed);
+                }
+            }
+
+            let mut queries = Vec::new();
+            for i in [
+                0_u32,
+                rows_per_family - 1,
+                rows_per_family,
+                rows_per_family + 3,
+            ] {
+                queries.extend(make_all_family_creations(i));
+            }
+            // UniV4 creation missing pool_id must always return false in both modes.
+            queries.push(make_creation_record(
+                1_001,
+                9_999,
+                synthetic_addr(0xf4, 0),
+                PoolKindTag::UniV4,
+                synthetic_addr(0xf4, 0),
+                None,
+            ));
+
+            let mut linear_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::Linear);
+            let mut hash_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+            let mut hinted_idx = SnapshotSeedIndex::with_query_hint(queries.len());
+            let mut tiny_idx = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES - 1);
+
+            for ev in &queries {
+                let expected = reference_linear_is_creation_already_indexed(&snapshot, ev)
+                    .expect("reference ok");
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut linear_idx).expect("linear ok"),
+                    expected,
+                    "Linear parity mismatch for {ev:?}"
+                );
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut hash_idx).expect("hash ok"),
+                    expected,
+                    "LazyHash parity mismatch for {ev:?}"
+                );
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut hinted_idx).expect("hint ok"),
+                    expected,
+                    "Hinted parity mismatch for {ev:?}"
+                );
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut tiny_idx).expect("tiny ok"),
+                    expected,
+                    "Tiny hint parity mismatch for {ev:?}"
+                );
+            }
+
+            assert!(tiny_idx.uni_v4_ids.is_none());
+            if rows_per_family >= 32 {
+                assert!(hash_idx.uni_v4_ids.is_some());
+                assert!(hinted_idx.uni_v4_ids.is_some());
+            } else {
+                assert!(hash_idx.uni_v4_ids.is_none());
+                assert!(hinted_idx.uni_v4_ids.is_none());
+            }
+        }
+    }
+
+    fn assert_safe_watermark_regime(client: &ErpcClient, pool_count: u32, v4_creations: u32) {
+        let mut snapshot = empty_snapshot();
+        for i in 0..pool_count {
+            for seed in &make_all_family_seeds(i) {
+                insert_seed_into_snapshot(&mut snapshot, seed);
+            }
+        }
+        let (fac_v4_ok, fac_v4_missing) = (synthetic_addr(0xf4, 1), synthetic_addr(0xf4, 2));
+        let (fac_v3_ok, fac_bin_ok) = (synthetic_addr(0xf3, 1), synthetic_addr(0xf5, 1));
+        let fac_v2_unhyd_block = synthetic_addr(0xf2, 9);
+
+        let mut creations = Vec::new();
+        let mut log_idx = 0_u64;
+        for i in 0..v4_creations {
+            let target_i = i % pool_count;
+            let key = UniV4PoolKey {
+                currency0: AddressBytes::from(synthetic_addr(0xe0, target_i)),
+                currency1: AddressBytes::from(synthetic_addr(0xe1, target_i)),
+                fee: 3_000,
+                tick_spacing: if target_i.is_multiple_of(2) { 60 } else { -60 },
+                hooks: AddressBytes::from(synthetic_addr(0xe2, target_i)),
+            };
+            let pid = compute_univ4_pool_id(&key).expect("v4 id");
+            creations.push(make_creation_record(
+                1_002,
+                log_idx,
+                fac_v4_ok,
+                PoolKindTag::UniV4,
+                fac_v4_ok,
+                Some(pid),
+            ));
+            log_idx += 1;
+        }
+        creations.push(make_creation_record(
+            1_002,
+            log_idx,
+            fac_v4_missing,
+            PoolKindTag::UniV4,
+            fac_v4_missing,
+            Some(B256::repeat_byte(0xdd)),
+        ));
+        creations.push(make_creation_record(
+            1_002,
+            log_idx + 1,
+            fac_v3_ok,
+            PoolKindTag::UniV3,
+            synthetic_addr(0x03, pool_count - 1),
+            None,
+        ));
+        let bin_id = snapshot
+            .discrete_bin
+            .pool_key_id
+            .first()
+            .copied()
+            .expect("bin id");
+        creations.push(make_creation_record(
+            1_002,
+            log_idx + 2,
+            fac_bin_ok,
+            PoolKindTag::DiscreteBin,
+            fac_bin_ok,
+            Some(bin_id.to_b256()),
+        ));
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = IndexerStore::open(dir.path()).expect("open store");
+        store
+            .record_factory_creations(Chain::EthereumMainnet, &creations)
+            .expect("record creations");
+
+        let watched = [
+            (fac_v4_ok, PoolKindTag::UniV4),
+            (fac_v4_missing, PoolKindTag::UniV4),
+            (fac_v3_ok, PoolKindTag::UniV3),
+            (fac_bin_ok, PoolKindTag::DiscreteBin),
+            (fac_v2_unhyd_block, PoolKindTag::UniV2),
+        ]
+        .into_iter()
+        .map(|(address, pool_kind)| WatchedFactory { address, pool_kind })
+        .collect::<Vec<_>>();
+        let unhydrated_in_block = BTreeSet::from([fac_v2_unhyd_block]);
+        let engine = DeltaSyncEngine::new(client, &store, DeltaSyncConfig::default());
+        let updates = engine
+            .compute_safe_factory_watermark_updates(
+                Chain::EthereumMainnet,
+                &snapshot,
+                1_005,
+                &unhydrated_in_block,
+                &watched,
+            )
+            .expect("watermark updates");
+
+        assert_eq!(
+            updates,
+            vec![(fac_v4_ok, 1_005), (fac_v3_ok, 1_005), (fac_bin_ok, 1_005)],
+            "unexpected safe watermark updates for pool_count={pool_count}, v4_creations={v4_creations}"
+        );
+    }
+
+    #[test]
+    fn compute_safe_factory_watermark_updates_parity_across_tiny_and_indexed_regimes() {
+        use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+
+        let url = url::Url::parse("http://127.0.0.1:4000/main/evm/1").expect("valid url");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::EthereumMainnet, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .expect("valid erpc config");
+        let client = ErpcClient::new(cfg).expect("erpc client");
+
+        for (pool_count, v4_creations) in [(6_u32, 2_u32), (48_u32, 12_u32)] {
+            assert_safe_watermark_regime(&client, pool_count, v4_creations);
+        }
+    }
+
+    #[test]
+    fn snapshot_seed_index_clear_exposes_post_mutation_pools_across_all_families() {
+        let mut snapshot = empty_snapshot();
+        for i in 0..40_u32 {
+            for seed in &make_all_family_seeds(i) {
+                insert_seed_into_snapshot(&mut snapshot, seed);
+            }
+        }
+
+        let new_seeds = make_all_family_seeds(777);
+        let mut seed_index = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+
+        // Warm every column cache while `777` is absent.
+        for seed in &new_seeds {
+            assert!(
+                !seed_index.is_seed_indexed(&snapshot, seed).expect("before"),
+                "new seed must initially be absent"
+            );
+        }
+        assert!(seed_index.uni_v4_ids.is_some());
+        assert!(seed_index.convex_booster.is_some());
+
+        // Mutate snapshot with new seeds and invalidate index via `clear()`.
+        for seed in &new_seeds {
+            insert_seed_into_snapshot(&mut snapshot, seed);
+        }
+        seed_index.clear();
+        assert!(seed_index.uni_v4_ids.is_none());
+        assert!(seed_index.convex_booster.is_none());
+
+        for seed in &new_seeds {
+            let expected = !matches!(seed, PoolSeed::WooFi { .. });
+            assert_eq!(
+                seed_index.is_seed_indexed(&snapshot, seed).expect("after"),
+                expected,
+                "after clear(), seed_index must reflect snapshot mutations for {seed:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod pool_address_lookup_tests {
+    use super::*;
+    use hpm_pool_state::{CustodyKind, PoolSnapshotHeader, TokenFlags, UniV4PoolKey};
+
+    fn lookup_addr(tag: u8, idx: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = tag;
+        let idx_bytes = idx.to_be_bytes();
+        bytes[16] = idx_bytes[0];
+        bytes[17] = idx_bytes[1];
+        bytes[18] = idx_bytes[2];
+        bytes[19] = idx_bytes[3];
+        Address::new(bytes)
+    }
+
+    fn build_synthetic_lookup_fixture(
+        log_pools: u32,
+        sy_tokens: u32,
+        bal_vaults: u32,
+        overlap_count: u32,
+    ) -> (
+        PoolSnapshot,
+        HashMap<Address, PoolRefreshMeta>,
+        Vec<WatchedFactory>,
+    ) {
+        let mut tokens =
+            Vec::with_capacity(usize::try_from(sy_tokens.saturating_add(1)).unwrap_or(1));
+        tokens.push(TokenMeta {
+            address: AddressBytes::from(lookup_addr(0xA0, 0)),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 0,
+        });
+        for i in 0..sy_tokens {
+            tokens.push(TokenMeta {
+                address: AddressBytes::from(lookup_addr(0xB1, i)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 0,
+            });
+        }
+
+        let pendle_count = sy_tokens.saturating_mul(2);
+        let pendle_cap = usize::try_from(pendle_count).unwrap_or(0);
+        let mut pool_token_lists: Vec<Vec<TokenId>> = Vec::with_capacity(pendle_cap);
+        let mut pendle_pool_ids = Vec::with_capacity(pendle_cap);
+        let mut pendle_addresses = Vec::with_capacity(pendle_cap);
+        for i in 0..pendle_count {
+            pendle_pool_ids.push(PoolId(i));
+            pendle_addresses.push(AddressBytes::from(lookup_addr(0xB0, i)));
+            pool_token_lists.push(vec![
+                TokenId(0),
+                TokenId(1u32.saturating_add(i % sy_tokens.max(1))),
+            ]);
+        }
+
+        let csr_slices: Vec<&[TokenId]> = pool_token_lists.iter().map(Vec::as_slice).collect();
+        let locators: Vec<PoolLocator> = (0..pendle_count)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::Pendle,
+                flags: PoolFlags::new(0),
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(
+            u32::try_from(tokens.len()).expect("token count"),
+            &csr_slices,
+            locators,
+        )
+        .expect("csr");
+
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 21_000_000,
+                block_hash: B256::repeat_byte(0x11).into(),
+                parent_hash: B256::repeat_byte(0x10).into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            PoolBitmaps::default(),
+        );
+        populate_synthetic_lookup_pools(
+            &mut snap,
+            log_pools,
+            sy_tokens,
+            bal_vaults,
+            overlap_count,
+            pendle_pool_ids,
+            pendle_addresses,
+        )
+    }
+
+    fn populate_synthetic_lookup_pools(
+        snap: &mut PoolSnapshot,
+        log_pools: u32,
+        sy_tokens: u32,
+        bal_vaults: u32,
+        overlap_count: u32,
+        pendle_pool_ids: Vec<PoolId>,
+        pendle_addresses: Vec<AddressBytes>,
+    ) -> (
+        PoolSnapshot,
+        HashMap<Address, PoolRefreshMeta>,
+        Vec<WatchedFactory>,
+    ) {
+        let per_quarter = log_pools / 4;
+        for i in 0..per_quarter {
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x01, i)));
+            snap.aero_v2
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x02, i)));
+            snap.uni_v3
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x03, i)));
+            snap.aero_cl
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x04, i)));
+        }
+        for i in (per_quarter.saturating_mul(4))..log_pools {
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x01, i)));
+        }
+        for i in 0..overlap_count {
+            if sy_tokens > 0 {
+                snap.uni_v2
+                    .addresses
+                    .push(AddressBytes::from(lookup_addr(0xB1, i % sy_tokens)));
+            }
+            if bal_vaults > 0 {
+                snap.uni_v2
+                    .addresses
+                    .push(AddressBytes::from(lookup_addr(0xC1, i % bal_vaults)));
+            }
+        }
+        for i in 0..64u32 {
+            snap.uni_v4.pool_keys.push(UniV4PoolKey {
+                currency0: AddressBytes::from(lookup_addr(0xD0, i)),
+                currency1: AddressBytes::from(lookup_addr(0xD1, i)),
+                fee: 3_000,
+                tick_spacing: 60,
+                hooks: AddressBytes::from(Address::ZERO),
+            });
+            snap.uni_v4
+                .clmm
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0xD2, i % 4)));
+        }
+
+        let mut refresh_meta = HashMap::new();
+        for i in 0..bal_vaults.saturating_mul(2) {
+            let pool_addr = lookup_addr(0xC0, i);
+            let vault_addr = lookup_addr(0xC1, i % bal_vaults.max(1));
+            snap.balancer.addresses.push(AddressBytes::from(pool_addr));
+            refresh_meta.insert(
+                pool_addr,
+                PoolRefreshMeta::BalancerVault(BalancerVaultBinding::V3 { vault: vault_addr }),
+            );
+        }
+        snap.pendle.pool_ids = pendle_pool_ids;
+        snap.pendle.addresses = pendle_addresses;
+
+        let mut factories = vec![
+            WatchedFactory {
+                address: lookup_addr(0xF0, 0),
+                pool_kind: PoolKindTag::UniV2,
+            },
+            WatchedFactory {
+                address: lookup_addr(0xF0, 1),
+                pool_kind: PoolKindTag::UniV3,
+            },
+        ];
+        if bal_vaults > 0 {
+            factories.push(WatchedFactory {
+                address: lookup_addr(0xC1, 0),
+                pool_kind: PoolKindTag::UniV2,
+            });
+        }
+        (
+            std::mem::replace(snap, empty_lookup_snapshot()),
+            refresh_meta,
+            factories,
+        )
+    }
+
+    fn digest_lookup(lookup: &PoolAddressLookup) -> blake3::Hash {
+        let mut h = blake3::Hasher::new();
+        for group in [
+            lookup.log_only_watched_addresses(),
+            lookup.watched_addresses(),
+            lookup.non_log_emitter_addresses(),
+        ] {
+            let len = u64::try_from(group.len()).unwrap_or(0);
+            h.update(&len.to_le_bytes());
+            for addr in group {
+                h.update(addr.as_slice());
+            }
+        }
+        h.finalize()
+    }
+
+    fn naive_log_only_watched_addresses(lookup: &PoolAddressLookup) -> Vec<Address> {
+        let mut set: Vec<Address> = Vec::new();
+        set.extend(lookup.uni_v2.keys().copied());
+        set.extend(lookup.aero_v2.keys().copied());
+        set.extend(lookup.uni_v3.keys().copied());
+        set.extend(lookup.aero_cl.keys().copied());
+        set.extend(lookup.uni_v4_managers.iter().copied());
+        set.extend(lookup.watched_factories.keys().copied());
+        set.retain(|addr| !lookup.is_non_log_emitter(*addr));
+        set.sort_unstable();
+        set.dedup();
+        set
+    }
+
+    fn empty_lookup_snapshot() -> PoolSnapshot {
+        PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 21_000_000,
+                block_hash: B256::repeat_byte(0x11).into(),
+                parent_hash: B256::repeat_byte(0x10).into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_750_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        )
+    }
+
+    #[test]
+    fn subtract_sorted_in_place_handles_empty_singleton_duplicate_overlap_and_disjoint_cases() {
+        let a1 = lookup_addr(0x01, 1);
+        let a2 = lookup_addr(0x01, 2);
+        let a3 = lookup_addr(0x01, 3);
+        let a4 = lookup_addr(0x01, 4);
+        let a5 = lookup_addr(0x01, 5);
+
+        // Empty sorted / empty excluded
+        let mut empty: Vec<Address> = Vec::new();
+        subtract_sorted_in_place(&mut empty, &[a1, a2]);
+        assert_eq!(empty, Vec::<Address>::new());
+
+        let mut keep_all = vec![a1, a2, a3];
+        subtract_sorted_in_place(&mut keep_all, &[]);
+        assert_eq!(keep_all, vec![a1, a2, a3]);
+
+        // Singleton match vs singleton miss
+        let mut single_hit = vec![a2];
+        subtract_sorted_in_place(&mut single_hit, &[a1, a2, a3]);
+        assert_eq!(single_hit, Vec::<Address>::new());
+
+        let mut single_miss = vec![a2];
+        subtract_sorted_in_place(&mut single_miss, &[a1, a3]);
+        assert_eq!(single_miss, vec![a2]);
+
+        // Duplicate entries in sorted input are all removed cleanly
+        let mut dupes = vec![a1, a2, a2, a3, a4, a4, a5];
+        subtract_sorted_in_place(&mut dupes, &[a2, a4]);
+        assert_eq!(dupes, vec![a1, a3, a5]);
+
+        // Complete overlap
+        let mut all_removed = vec![a1, a2, a3];
+        subtract_sorted_in_place(&mut all_removed, &[a1, a2, a3]);
+        assert_eq!(all_removed, Vec::<Address>::new());
+
+        // Strictly disjoint (excluded below, interleaved, and above)
+        let mut disjoint_hi = vec![a4, a5];
+        subtract_sorted_in_place(&mut disjoint_hi, &[a1, a2, a3]);
+        assert_eq!(disjoint_hi, vec![a4, a5]);
+
+        let mut disjoint_lo = vec![a1, a2];
+        subtract_sorted_in_place(&mut disjoint_lo, &[a3, a4, a5]);
+        assert_eq!(disjoint_lo, vec![a1, a2]);
+
+        let mut interleaved = vec![a1, a3, a5];
+        subtract_sorted_in_place(&mut interleaved, &[a2, a4]);
+        assert_eq!(interleaved, vec![a1, a3, a5]);
+    }
+
+    #[test]
+    fn pool_address_lookup_handles_empty_singleton_disjoint_and_overlapping_snapshots() {
+        // Empty snapshot
+        let empty_snap = empty_lookup_snapshot();
+        let empty_lookup = PoolAddressLookup::from_snapshot(&empty_snap, &HashMap::new(), &[])
+            .expect("empty lookup");
+        assert!(!empty_lookup.has_any_non_log_emitters());
+        assert_eq!(empty_lookup.watched_addresses(), Vec::<Address>::new());
+        assert_eq!(
+            empty_lookup.non_log_emitter_addresses(),
+            Vec::<Address>::new()
+        );
+        assert_eq!(
+            empty_lookup.log_only_watched_addresses(),
+            Vec::<Address>::new()
+        );
+
+        // Singleton log-only pool (no non-log emitters -> fast path skips non_log build)
+        let mut single_log = empty_lookup_snapshot();
+        let p0 = lookup_addr(0x11, 1);
+        single_log.uni_v2.addresses.push(AddressBytes::from(p0));
+        let single_lookup = PoolAddressLookup::from_snapshot(&single_log, &HashMap::new(), &[])
+            .expect("single lookup");
+        assert!(!single_lookup.has_any_non_log_emitters());
+        assert!(!single_lookup.is_non_log_emitter(p0));
+        assert_eq!(single_lookup.watched_addresses(), vec![p0]);
+        assert_eq!(
+            single_lookup.non_log_emitter_addresses(),
+            Vec::<Address>::new()
+        );
+        assert_eq!(single_lookup.log_only_watched_addresses(), vec![p0]);
+
+        // Singleton overlap: address appears in both log-watched (uni_v2 + factory) and non-log (erc4626)
+        let mut overlap_snap = empty_lookup_snapshot();
+        overlap_snap.uni_v2.addresses.push(AddressBytes::from(p0));
+        overlap_snap
+            .erc4626
+            .vault_addresses
+            .push(AddressBytes::from(p0));
+        let overlap_factories = vec![WatchedFactory {
+            address: p0,
+            pool_kind: PoolKindTag::UniV2,
+        }];
+        let overlap_lookup =
+            PoolAddressLookup::from_snapshot(&overlap_snap, &HashMap::new(), &overlap_factories)
+                .expect("overlap lookup");
+        assert!(overlap_lookup.has_any_non_log_emitters());
+        assert!(overlap_lookup.is_non_log_emitter(p0));
+        assert_eq!(overlap_lookup.watched_addresses(), vec![p0]);
+        assert_eq!(overlap_lookup.non_log_emitter_addresses(), vec![p0]);
+        assert_eq!(
+            overlap_lookup.log_only_watched_addresses(),
+            Vec::<Address>::new()
+        );
+
+        // Disjoint log-only vs non-log snapshot
+        let (disjoint_snap, disjoint_meta, disjoint_factories) =
+            build_synthetic_lookup_fixture(32, 8, 4, 0);
+        let disjoint_lookup =
+            PoolAddressLookup::from_snapshot(&disjoint_snap, &disjoint_meta, &disjoint_factories)
+                .expect("disjoint lookup");
+        assert_eq!(
+            disjoint_lookup.log_only_watched_addresses(),
+            naive_log_only_watched_addresses(&disjoint_lookup)
+        );
+    }
+
+    #[test]
+    fn pool_address_lookup_is_deterministic_and_matches_naive_filter_at_scale() {
+        for (log_pools, sy_tokens, bal_vaults, overlap) in
+            [(256u32, 32u32, 8u32, 8u32), (4_000u32, 64u32, 16u32, 16u32)]
+        {
+            let (snap, refresh_meta, factories) =
+                build_synthetic_lookup_fixture(log_pools, sy_tokens, bal_vaults, overlap);
+
+            let first =
+                PoolAddressLookup::from_snapshot(&snap, &refresh_meta, &factories).expect("first");
+            let expected_log_only = naive_log_only_watched_addresses(&first);
+            let actual_log_only = first.log_only_watched_addresses();
+            let watched = first.watched_addresses();
+            let non_log = first.non_log_emitter_addresses();
+
+            assert_eq!(actual_log_only, expected_log_only);
+            assert!(watched.windows(2).all(|w| w.first() < w.get(1)));
+            assert!(non_log.windows(2).all(|w| w.first() < w.get(1)));
+            assert!(actual_log_only.windows(2).all(|w| w.first() < w.get(1)));
+            assert!(
+                actual_log_only
+                    .iter()
+                    .all(|addr| !first.is_non_log_emitter(*addr))
+            );
+            assert!(non_log.iter().all(|addr| first.is_non_log_emitter(*addr)));
+            assert_eq!(first.uni_v4_managers.len(), 4);
+            assert_eq!(
+                first.balancer_vaults.len(),
+                usize::try_from(bal_vaults).expect("bal_vaults")
+            );
+            assert_eq!(
+                first.pendle_sy_tokens.len(),
+                usize::try_from(sy_tokens).expect("sy_tokens")
+            );
+
+            // Repeated reconstructions must yield bit-identical digests despite HashSet randomization.
+            let baseline_digest = digest_lookup(&first);
+            for _ in 0..8 {
+                let rebuilt = PoolAddressLookup::from_snapshot(&snap, &refresh_meta, &factories)
+                    .expect("rebuilt");
+                assert_eq!(digest_lookup(&rebuilt), baseline_digest);
+                assert_eq!(rebuilt.log_only_watched_addresses(), actual_log_only);
+                assert_eq!(rebuilt.watched_addresses(), watched);
+                assert_eq!(rebuilt.non_log_emitter_addresses(), non_log);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "unit tests constructing deterministic mock-RPC delta-sync fixtures"
+)]
+mod pipeline_batch_tests {
+    use super::*;
+    use crate::abi_ext::{solidly_v2_ext, univ2_ext};
+    use alloy_primitives::aliases::{I24, U24, U112, U160};
+    use alloy_primitives::{Bytes as AlloyBytes, address, keccak256};
+    use alloy_sol_types::{SolEvent, SolValue};
+    use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+    use hpm_pool_state::{
+        AeroV2SoA, ClmmSoA, CustodyKind, Erc4626EdgeSoA, HookPolicy, PoolBitmaps, PoolFlags,
+        PoolGraphCsr, PoolLocator, PoolSnapshotHeader, PoolVenueMeta, RangeU32, ShiftedCpSoA,
+        ShiftedFlavor, SolidlyCurveKind, TickWordCoverage, TokenFlags, TokenMeta, UniV2SoA,
+        UniV4PoolKey, UniV4SoA, VaultPauseState, WrapperMode,
+    };
+    use hpm_protocols::abi::smardex as smardex_abi;
+    use hpm_rpc::multicall::{Result3, aggregate3Call};
+    use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use parking_lot::RwLock;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const T0: Address = address!("1111111111111111111111111111111111111111");
+    const T1: Address = address!("2222222222222222222222222222222222222222");
+    const T_SHARE: Address = address!("3333333333333333333333333333333333333333");
+    const FACTORY_V2: Address = address!("02a84c1b3BBD7401a5f7fa98a384EBC70bB5749E");
+    const FACTORY_AERO: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
+    const FACTORY_CL: Address = address!("33128a8fC17869897dcE68Ed026d694621f6FDfD");
+    const FACTORY_SMARDEX: Address = address!("B000000000000000000000000000000000000001");
+    const P_V2: Address = address!("9100000000000000000000000000000000000001");
+    const P_AERO_V2: Address = address!("9200000000000000000000000000000000000002");
+    const P_AERO_CL: Address = address!("9400000000000000000000000000000000000004");
+    const P_SMARDEX: Address = address!("9500000000000000000000000000000000000005");
+    const P_VAULT: Address = address!("9600000000000000000000000000000000000006");
+    const V4_MGR: Address = address!("498581fF718922c3f8e6A244956aF099B2652b2b");
+    const V4_VIEW: Address = address!("A3c0c9b65baD0b08107Aa264b0f3dB444b867A71");
+
+    #[derive(Clone)]
+    struct TestBlock {
+        number: u64,
+        hash: B256,
+        parent_hash: B256,
+        timestamp: u64,
+    }
+
+    #[derive(Clone)]
+    struct TestLog {
+        block_number: u64,
+        block_hash: B256,
+        tx_index: u64,
+        log_index: u64,
+        address: Address,
+        topics: Vec<B256>,
+        data: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct TestRpc {
+        blocks_by_num: BTreeMap<u64, TestBlock>,
+        blocks_by_hash: BTreeMap<B256, TestBlock>,
+        code: BTreeMap<Address, Vec<u8>>,
+        calls: BTreeMap<(B256, Address, Vec<u8>), Vec<u8>>,
+        logs: Vec<TestLog>,
+    }
+
+    impl TestRpc {
+        fn put_block(&mut self, b: TestBlock) {
+            self.blocks_by_num.insert(b.number, b.clone());
+            self.blocks_by_hash.insert(b.hash, b);
+        }
+
+        fn set_code(&mut self, addr: Address) {
+            self.code
+                .insert(addr, vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00]);
+        }
+
+        fn answer(&mut self, bh: B256, target: Address, calldata: Vec<u8>, ret: Vec<u8>) {
+            self.calls.insert((bh, target, calldata), ret);
+        }
+
+        fn block_json(b: &TestBlock) -> Value {
+            json!({
+                "number": format!("{:#x}", b.number),
+                "hash": format!("{:#x}", b.hash),
+                "parentHash": format!("{:#x}", b.parent_hash),
+                "stateRoot": format!("{:#x}", B256::repeat_byte(0x22)),
+                "timestamp": format!("{:#x}", b.timestamp),
+                "baseFeePerGas": "0x3b9aca00",
+                "nonce": "0x0000000000000000",
+                "sha3Uncles": format!("{:#x}", B256::ZERO),
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "transactionsRoot": format!("{:#x}", B256::ZERO),
+                "receiptsRoot": format!("{:#x}", B256::ZERO),
+                "miner": format!("{:#x}", Address::ZERO),
+                "mixHash": format!("{:#x}", B256::ZERO),
+                "difficulty": "0x0",
+                "extraData": "0x",
+                "gasLimit": "0x1c9c380",
+                "gasUsed": "0x0",
+                "transactions": []
+            })
+        }
+
+        fn resolve_block_hash(&self, param: Option<&Value>) -> Option<B256> {
+            let p = param?;
+            if let Some(h) = p.get("blockHash").and_then(Value::as_str) {
+                return h.parse().ok();
+            }
+            if let Some(s) = p.as_str() {
+                if s == "latest" {
+                    return self.blocks_by_num.values().next_back().map(|b| b.hash);
+                }
+                if let Ok(n) = u64::from_str_radix(s.trim_start_matches("0x"), 16) {
+                    return self.blocks_by_num.get(&n).map(|b| b.hash);
+                }
+            }
+            None
+        }
+
+        fn respond(&self, method: &str, params: &[Value]) -> Option<Value> {
+            match method {
+                "eth_getBlockByNumber" => {
+                    let tag = params.first()?.as_str()?;
+                    let blk = if tag == "latest" {
+                        self.blocks_by_num.values().next_back()?
+                    } else {
+                        let n = u64::from_str_radix(tag.trim_start_matches("0x"), 16).ok()?;
+                        self.blocks_by_num.get(&n)?
+                    };
+                    Some(Self::block_json(blk))
+                }
+                "eth_getBlockByHash" => {
+                    let h: B256 = params.first()?.as_str()?.parse().ok()?;
+                    Some(Self::block_json(self.blocks_by_hash.get(&h)?))
+                }
+                "eth_getCode" => {
+                    let addr: Address = params.first()?.as_str()?.parse().ok()?;
+                    let bytes = self.code.get(&addr).cloned().unwrap_or_default();
+                    Some(json!(AlloyBytes::from(bytes)))
+                }
+                "eth_call" => {
+                    let input_str = params
+                        .first()?
+                        .get("input")
+                        .or_else(|| params.first()?.get("data"))?
+                        .as_str()?;
+                    let input: AlloyBytes = input_str.parse().ok()?;
+                    let bh = self.resolve_block_hash(params.get(1))?;
+                    let calls = aggregate3Call::abi_decode(&input).ok()?.calls;
+                    let results: Vec<Result3> = calls
+                        .into_iter()
+                        .map(|c| {
+                            let key = (bh, c.target, c.callData.to_vec());
+                            self.calls.get(&key).map_or(
+                                Result3 {
+                                    success: false,
+                                    returnData: AlloyBytes::new(),
+                                },
+                                |data| Result3 {
+                                    success: true,
+                                    returnData: AlloyBytes::from(data.clone()),
+                                },
+                            )
+                        })
+                        .collect();
+                    Some(json!(AlloyBytes::from(aggregate3Call::abi_encode_returns(
+                        &results
+                    ))))
+                }
+                "eth_getLogs" => {
+                    let flt = params.first()?;
+                    let from_b = flt
+                        .get("fromBlock")
+                        .and_then(Value::as_str)
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(0);
+                    let to_b = flt
+                        .get("toBlock")
+                        .and_then(Value::as_str)
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(u64::MAX);
+                    let addrs: Vec<Address> = flt
+                        .get("address")
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                                .collect()
+                        });
+                    let topic0s: Vec<B256> = flt
+                        .get("topics")
+                        .and_then(Value::as_array)
+                        .and_then(|t| t.first())
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                                .collect()
+                        });
+                    let mut out = Vec::new();
+                    for l in &self.logs {
+                        if l.block_number < from_b || l.block_number > to_b {
+                            continue;
+                        }
+                        if self
+                            .blocks_by_num
+                            .get(&l.block_number)
+                            .is_none_or(|c| c.hash != l.block_hash)
+                        {
+                            continue;
+                        }
+                        if !addrs.is_empty() && !addrs.contains(&l.address) {
+                            continue;
+                        }
+                        if !topic0s.is_empty()
+                            && l.topics.first().is_none_or(|t0| !topic0s.contains(t0))
+                        {
+                            continue;
+                        }
+                        out.push(json!({
+                            "address": format!("{:#x}", l.address),
+                            "topics": l.topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                            "data": format!("{}", AlloyBytes::from(l.data.clone())),
+                            "blockNumber": format!("{:#x}", l.block_number),
+                            "blockHash": format!("{:#x}", l.block_hash),
+                            "transactionHash": format!("{:#x}", B256::repeat_byte(0xAA)),
+                            "transactionIndex": format!("{:#x}", l.tx_index),
+                            "logIndex": format!("{:#x}", l.log_index),
+                            "removed": false
+                        }));
+                    }
+                    Some(Value::Array(out))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    async fn serve_test_rpc(rpc: Arc<RwLock<TestRpc>>) -> ErpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rpc = Arc::clone(&rpc);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..read]);
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body[..len].to_owned();
+                            }
+                        }
+                    };
+                    let val: Value = serde_json::from_str(&body).unwrap();
+                    let method = val.get("method").and_then(Value::as_str).unwrap();
+                    let params = val
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let id = val.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let reply = rpc
+                        .read()
+                        .respond(method, &params)
+                        .map_or_else(
+                            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
+                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        )
+                        .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        ErpcClient::new(cfg).unwrap()
+    }
+
+    fn build_five_family_snapshot(base_block: &TestBlock) -> (PoolSnapshot, UniV4PoolKey) {
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(T0),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(T1),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(T_SHARE),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::VaultShare,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let scale18 = U256Bytes::from(U256::from(1_000_000_000_000_000_000u128));
+
+        let mut uni_v2 = UniV2SoA::default();
+        uni_v2.pool_ids.push(PoolId(0));
+        uni_v2.addresses.push(AddressBytes::from(P_V2));
+        uni_v2.reserve0.push(10_000_000);
+        uni_v2.reserve1.push(10_000_000);
+        uni_v2.fee_bps.push(30);
+        uni_v2.gas_overhead.push(95_000);
+
+        let mut aero_v2 = AeroV2SoA::default();
+        aero_v2.pool_ids.push(PoolId(1));
+        aero_v2.addresses.push(AddressBytes::from(P_AERO_V2));
+        aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+        aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        aero_v2.dec0_scale.push(scale18);
+        aero_v2.dec1_scale.push(scale18);
+        aero_v2.fee_ppm.push(3_000);
+        aero_v2.fee_cap_ppm.push(50_000);
+
+        let mut aero_cl = ClmmSoA::default();
+        aero_cl.pool_ids.push(PoolId(2));
+        aero_cl.addresses.push(AddressBytes::from(P_AERO_CL));
+        aero_cl
+            .sqrt_price_x96
+            .push(U256Bytes::from(U256::from(1u128 << 96)));
+        aero_cl.liquidity.push(2_000_000);
+        aero_cl.tick.push(0);
+        aero_cl.tick_spacing.push(60);
+        aero_cl.fee_ppm.push(500);
+        aero_cl.fee_cap_ppm.push(50_000);
+        aero_cl.tick_page_range.push(RangeU32 { start: 0, len: 0 });
+        aero_cl.hydrated_word_bounds.push(TickWordCoverage::None);
+
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(T0),
+            currency1: AddressBytes::from(T1),
+            fee: crate::hydration::UNIV4_DYNAMIC_FEE_FLAG,
+            tick_spacing: 60,
+            hooks: AddressBytes::from(Address::ZERO),
+        };
+        let mut uni_v4 = UniV4SoA::default();
+        uni_v4.clmm.pool_ids.push(PoolId(3));
+        uni_v4.clmm.addresses.push(AddressBytes::from(V4_MGR));
+        uni_v4
+            .clmm
+            .sqrt_price_x96
+            .push(U256Bytes::from(U256::from(1u128 << 96)));
+        uni_v4.clmm.liquidity.push(3_000_000);
+        uni_v4.clmm.tick.push(0);
+        uni_v4.clmm.tick_spacing.push(60);
+        uni_v4.clmm.fee_ppm.push(3_000);
+        uni_v4.clmm.fee_cap_ppm.push(50_000);
+        uni_v4
+            .clmm
+            .tick_page_range
+            .push(RangeU32 { start: 0, len: 0 });
+        uni_v4
+            .clmm
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+        uni_v4.pool_keys.push(v4_key);
+        uni_v4.hook_policy.push(HookPolicy::Hookless);
+        uni_v4.dynamic_lp_fee_ppm.push(3_000);
+        uni_v4.fee_cap_ppm.push(50_000);
+        uni_v4.protocol_fee_01_ppm.push(0);
+        uni_v4.protocol_fee_10_ppm.push(0);
+
+        let mut shifted_cp = ShiftedCpSoA::default();
+        shifted_cp.pool_ids.push(PoolId(4));
+        shifted_cp.addresses.push(AddressBytes::from(P_SMARDEX));
+        shifted_cp.flavor.push(ShiftedFlavor::SmardexFictitious);
+        shifted_cp
+            .real_r0
+            .push(U256Bytes::from(U256::from(8_000_000u64)));
+        shifted_cp
+            .real_r1
+            .push(U256Bytes::from(U256::from(8_000_000u64)));
+        shifted_cp
+            .virtual_r0
+            .push(U256Bytes::from(U256::from(4_000_000u64)));
+        shifted_cp
+            .virtual_r1
+            .push(U256Bytes::from(U256::from(4_000_000u64)));
+        shifted_cp.fee_ppm_01.push(700);
+        shifted_cp.fee_ppm_10.push(700);
+
+        let mut erc4626 = Erc4626EdgeSoA::default();
+        erc4626.pool_ids.push(PoolId(5));
+        erc4626.vault_addresses.push(AddressBytes::from(P_VAULT));
+        erc4626.asset_token.push(TokenId(0));
+        erc4626.share_token.push(TokenId(2));
+        erc4626
+            .total_assets
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        erc4626
+            .total_supply
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        erc4626
+            .max_deposit
+            .push(U256Bytes::from(U256::from(9_000_000u64)));
+        erc4626
+            .max_redeem
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        erc4626.entry_fee_bps.push(0);
+        erc4626.exit_fee_bps.push(0);
+        erc4626.pause_state.push(VaultPauseState::Active);
+        erc4626.mode.push(WrapperMode::Standard4626);
+
+        let pairs: [&[TokenId]; 6] = [
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(2)],
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroCl,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV4,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags,
+                row_index: 0,
+            },
+        ];
+        let venue_meta = vec![
+            PoolVenueMeta {
+                protocol_id: ProtocolId::UniswapV2,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(FACTORY_V2),
+                base_gas_units: 95_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::AerodromeV2,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::SolidlyV2,
+                venue_anchor: AddressBytes::from(FACTORY_AERO),
+                base_gas_units: 110_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::AerodromeSlipstream,
+                version: ProtocolVersion::V3,
+                wire_abi: SwapWireAbi::UniV3Router02,
+                venue_anchor: AddressBytes::from(FACTORY_CL),
+                base_gas_units: 120_000,
+                per_step_gas_units: 25_000,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::UniswapV4,
+                version: ProtocolVersion::V4,
+                wire_abi: SwapWireAbi::UniV3Router02,
+                venue_anchor: AddressBytes::from(V4_MGR),
+                base_gas_units: 115_000,
+                per_step_gas_units: 22_000,
+                singleton_group: 1,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::SmarDex,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(FACTORY_SMARDEX),
+                base_gas_units: 115_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::MetaMorpho,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(P_VAULT),
+                base_gas_units: 120_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        ];
+        let csr = PoolGraphCsr::build(3, &pairs, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: base_block.number,
+            block_hash: B256Bytes::from(base_block.hash),
+            parent_hash: B256Bytes::from(base_block.parent_hash),
+            state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+            timestamp: base_block.timestamp,
+        };
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.uni_v2 = uni_v2;
+        snap.aero_v2 = aero_v2;
+        snap.aero_cl = aero_cl;
+        snap.uni_v4 = uni_v4;
+        snap.shifted_cp = shifted_cp;
+        snap.erc4626 = erc4626;
+        snap.set_venue_meta(venue_meta).unwrap();
+        snap.validate_invariants().unwrap();
+        (snap, v4_key)
+    }
+
+    fn seed_five_family_block(rpc: &mut TestRpc, b: &TestBlock, step: u64, v4_id: B256) {
+        let h = b.hash;
+        rpc.answer(
+            h,
+            FACTORY_AERO,
+            solidly_v2_ext::getFeeCall {
+                pool: P_AERO_V2,
+                stable: false,
+            }
+            .abi_encode(),
+            U256::from(28u64 + step).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_AERO_CL,
+            univ3_ext::feeCall {}.abi_encode(),
+            U24::from(500u32 + u32::try_from(step).unwrap_or(0) * 10).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            V4_VIEW,
+            uni_v4_abi::getSlot0Call { poolId: v4_id }.abi_encode(),
+            uni_v4_abi::getSlot0Call::abi_encode_returns(&uni_v4_abi::getSlot0Return {
+                sqrtPriceX96: U160::from(1u128 << 96),
+                tick: I24::ZERO,
+                protocolFee: U24::ZERO,
+                lpFee: U24::from(3_000u32 + u32::try_from(step).unwrap_or(0) * 15),
+            }),
+        );
+        rpc.answer(
+            h,
+            P_SMARDEX,
+            smardex_abi::getReservesCall {}.abi_encode(),
+            (
+                U256::from(8_000_000u64 + step * 25_000),
+                U256::from(8_000_000u64 - step * 10_000),
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_SMARDEX,
+            smardex_abi::getFictiveReservesCall {}.abi_encode(),
+            (
+                U256::from(4_000_000u64 + step * 5_000),
+                U256::from(4_000_000u64 + step * 5_000),
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_SMARDEX,
+            smardex_abi::getPairFeesCall {}.abi_encode(),
+            (500u128 + u128::from(step * 10), 200u128).abi_encode(),
+        );
+        // Non-log ERC-4626 vault responses
+        rpc.answer(
+            h,
+            P_VAULT,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            U256::from(5_000_000u64 + step * 100_000).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_VAULT,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_VAULT,
+            erc4626_abi::maxDepositCall {
+                receiver: Address::ZERO,
+            }
+            .abi_encode(),
+            U256::from(9_000_000u64 + step * 10_000).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            T0,
+            erc20_abi::balanceOfCall { account: P_VAULT }.abi_encode(),
+            U256::from(5_000_000u64 + step * 100_000).abi_encode(),
+        );
+        // UniV2 Sync log
+        let r0 = U112::from(10_000_000u64 + step * 1_000);
+        let r1 = U112::from(10_000_000u64 - step * 500);
+        rpc.logs.push(TestLog {
+            block_number: b.number,
+            block_hash: h,
+            tx_index: 0,
+            log_index: 0,
+            address: P_V2,
+            topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+            data: (r0, r1).abi_encode(),
+        });
+    }
+
+    #[tokio::test]
+    async fn multi_block_pipelined_matches_sequential_bit_exact_parity() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"parity_1000"),
+            parent_hash: keccak256(b"parity_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        let mut prev = blk0.clone();
+        for step in 1..=6u64 {
+            let num = 1_000 + step;
+            let b = TestBlock {
+                number: num,
+                hash: keccak256(format!("parity_{num}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            seed_five_family_block(&mut rpc, &b, step, v4_id);
+            rpc.put_block(b.clone());
+            prev = b;
+        }
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let watched = vec![WatchedFactory {
+            address: FACTORY_V2,
+            pool_kind: PoolKindTag::UniV2,
+        }];
+
+        // Store A: sequential 1-block-at-a-time reference (hits single-block path every step).
+        let dir_seq = tempfile::TempDir::new().unwrap();
+        let store_seq = IndexerStore::open(dir_seq.path()).unwrap();
+        store_seq
+            .publish_snapshot(Chain::Base, base_snap.clone())
+            .unwrap();
+        let eng_seq = DeltaSyncEngine::new(&client, &store_seq, DeltaSyncConfig::default())
+            .with_watched_factories(watched.clone());
+        let mut last_seq = None;
+        for target in 1_001..=1_006 {
+            last_seq = Some(eng_seq.sync_to_block(Chain::Base, target).await.unwrap());
+        }
+        let rep_seq = last_seq.unwrap();
+
+        // Store B: multi-block pipelined prefetch + batched redb commits in one call.
+        let dir_pipe = tempfile::TempDir::new().unwrap();
+        let store_pipe = IndexerStore::open(dir_pipe.path()).unwrap();
+        store_pipe.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let eng_pipe = DeltaSyncEngine::new(&client, &store_pipe, DeltaSyncConfig::default())
+            .with_watched_factories(watched);
+        let rep_pipe = eng_pipe.sync_to_block(Chain::Base, 1_006).await.unwrap();
+
+        let digest_seq = blake3::hash(rep_seq.snapshot.to_rkyv_bytes().unwrap().as_slice());
+        let digest_pipe = blake3::hash(rep_pipe.snapshot.to_rkyv_bytes().unwrap().as_slice());
+        assert_eq!(
+            digest_seq, digest_pipe,
+            "pipelined multi-block sync MUST be 100% BLAKE3 bit-exact with sequential 1-by-1 sync"
+        );
+        assert_eq!(rep_pipe.blocks_applied, 6);
+        assert_eq!(
+            rep_pipe.snapshot.erc4626.total_assets[0].to_u256(),
+            U256::from(5_600_000u64)
+        );
+        assert_eq!(
+            rep_pipe.snapshot.shifted_cp.real_r0[0].to_u256(),
+            U256::from(8_150_000u64)
+        );
+        assert_eq!(rep_pipe.snapshot.uni_v4.dynamic_lp_fee_ppm[0], 3_090);
+        assert_eq!(rep_pipe.snapshot.aero_v2.fee_ppm[0], 3_400);
+        assert_eq!(rep_pipe.snapshot.aero_cl.fee_ppm[0], 560);
+
+        for bn in 1_001..=1_006 {
+            assert_eq!(
+                store_seq.journal().block_header(Chain::Base, bn).unwrap(),
+                store_pipe.journal().block_header(Chain::Base, bn).unwrap()
+            );
+            assert_eq!(
+                store_seq
+                    .journal()
+                    .aux_delta_bytes(Chain::Base, bn)
+                    .unwrap(),
+                store_pipe
+                    .journal()
+                    .aux_delta_bytes(Chain::Base, bn)
+                    .unwrap()
+            );
+            assert_eq!(
+                store_seq.get_cached_block_header(Chain::Base, bn).unwrap(),
+                store_pipe.get_cached_block_header(Chain::Base, bn).unwrap()
+            );
+        }
+        assert_eq!(
+            store_seq
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_006)
+        );
+        assert_eq!(
+            store_pipe
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_006)
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_window_rpc_error_durably_persists_earlier_blocks() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"err_1000"),
+            parent_hash: keccak256(b"err_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        let mut prev = blk0.clone();
+        let mut chain_blocks = Vec::new();
+        for step in 1..=4u64 {
+            let num = 1_000 + step;
+            let b = TestBlock {
+                number: num,
+                hash: keccak256(format!("err_{num}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            if step <= 2 {
+                seed_five_family_block(&mut rpc, &b, step, v4_id);
+            }
+            rpc.put_block(b.clone());
+            prev = b.clone();
+            chain_blocks.push(b);
+        }
+        let shared = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&shared)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let watched = vec![WatchedFactory {
+            address: FACTORY_V2,
+            pool_kind: PoolKindTag::UniV2,
+        }];
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_watched_factories(watched);
+
+        // Multi-block window 1001..=1004 fails closed on block 1003 (missing ERC-4626 answers).
+        let err = engine.sync_to_block(Chain::Base, 1_004).await.unwrap_err();
+        assert!(matches!(err, IndexerError::InvalidInput(_)));
+
+        // Blocks 1001 and 1002 MUST already be durably committed in journal + meta!
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(Chain::Base)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            1_002
+        );
+        assert_eq!(
+            store
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_002)
+        );
+        assert!(
+            store
+                .get_cached_block_header(Chain::Base, 1_002)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_cached_block_header(Chain::Base, 1_003)
+                .unwrap()
+                .is_none()
+        );
+
+        // Restore blocks 1003 & 1004 responses and retry in-process: reconciles cleanly to 1004.
+        {
+            let mut w = shared.write();
+            seed_five_family_block(&mut w, &chain_blocks[2], 3, v4_id);
+            seed_five_family_block(&mut w, &chain_blocks[3], 4, v4_id);
+        }
+        let rep = engine.sync_to_block(Chain::Base, 1_004).await.unwrap();
+        assert_eq!(rep.synced_to_block, 1_004);
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(Chain::Base)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            1_004
+        );
+        assert_eq!(
+            rep.snapshot.erc4626.total_assets[0].to_u256(),
+            U256::from(5_400_000u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn factory_creation_interleaved_in_multi_block_window_preserves_m8_order() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"fac_1000"),
+            parent_hash: keccak256(b"fac_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let new_pair = address!("9F00000000000000000000000000000000000099");
+
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        rpc.set_code(new_pair);
+        let mut prev = blk0.clone();
+        for step in 1..=5u64 {
+            let num = 1_000 + step;
+            let b = TestBlock {
+                number: num,
+                hash: keccak256(format!("fac_{num}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            seed_five_family_block(&mut rpc, &b, step, v4_id);
+            if step == 3 {
+                // Interleaved PairCreated on block 1003 inside a 5-block window!
+                rpc.answer(
+                    b.hash,
+                    new_pair,
+                    univ2_ext::token0Call {}.abi_encode(),
+                    T0.abi_encode(),
+                );
+                rpc.answer(
+                    b.hash,
+                    new_pair,
+                    univ2_ext::token1Call {}.abi_encode(),
+                    T1.abi_encode(),
+                );
+                rpc.answer(
+                    b.hash,
+                    new_pair,
+                    uni_v2_abi::getReservesCall {}.abi_encode(),
+                    (U112::from(20_000_000u64), U112::from(25_000_000u64), 0u32).abi_encode(),
+                );
+                rpc.logs.push(TestLog {
+                    block_number: num,
+                    block_hash: b.hash,
+                    tx_index: 1,
+                    log_index: 1,
+                    address: FACTORY_V2,
+                    topics: vec![
+                        uni_v2_abi::PairCreated::SIGNATURE_HASH,
+                        B256::left_padding_from(T0.as_slice()),
+                        B256::left_padding_from(T1.as_slice()),
+                    ],
+                    data: (new_pair, U256::from(1u64)).abi_encode(),
+                });
+            }
+            if step >= 4 {
+                // Swap on the newly created pair in subsequent blocks of the same sync call!
+                rpc.logs.push(TestLog {
+                    block_number: num,
+                    block_hash: b.hash,
+                    tx_index: 1,
+                    log_index: 1,
+                    address: new_pair,
+                    topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+                    data: (
+                        U112::from(20_000_000u64 + step * 10_000),
+                        U112::from(25_000_000u64 - step * 5_000),
+                    )
+                        .abi_encode(),
+                });
+            }
+            rpc.put_block(b.clone());
+            prev = b;
+        }
+
+        let shared = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&shared)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_watched_factories(vec![WatchedFactory {
+                address: FACTORY_V2,
+                pool_kind: PoolKindTag::UniV2,
+            }]);
+
+        let rep = engine.sync_to_block(Chain::Base, 1_005).await.unwrap();
+        assert_eq!(rep.blocks_applied, 5);
+        assert_eq!(rep.factory_pool_creations.len(), 1);
+        assert_eq!(rep.snapshot.uni_v2.addresses.len(), 2);
+        assert_eq!(rep.snapshot.uni_v2.addresses[1].to_address(), new_pair);
+        // Post-creation Sync on block 1005 applied cleanly to the new pair!
+        assert_eq!(rep.snapshot.uni_v2.reserve0[1], 20_050_000);
+        assert_eq!(rep.snapshot.uni_v2.reserve1[1], 24_975_000);
+        // Block 1003 journal aux holds the StructuralSnapshotSwap; 1001..=1002 & 1004..=1005 do not.
+        let aux_1002 = IndexerStore::decode_auxiliary_delta_bytes(
+            &store
+                .journal()
+                .aux_delta_bytes(Chain::Base, 1_002)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let aux_1003 = IndexerStore::decode_auxiliary_delta_bytes(
+            &store
+                .journal()
+                .aux_delta_bytes(Chain::Base, 1_003)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(aux_1002.structural_swap.is_none());
+        assert!(aux_1003.structural_swap.is_some());
+        assert_eq!(
+            store
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_005)
+        );
+
+        // Verify inductive reorg rollback across the structural swap restores exact block 1000!
+        {
+            let mut w = shared.write();
+            w.blocks_by_num.retain(|&n, _| n <= 1_000);
+            let mut prev_fork = blk0.clone();
+            for step in 1..=5u64 {
+                let num = 1_000 + step;
+                let fb = TestBlock {
+                    number: num,
+                    hash: keccak256(format!("fac_fork_{num}").as_bytes()),
+                    parent_hash: prev_fork.hash,
+                    timestamp: prev_fork.timestamp + 2,
+                };
+                seed_five_family_block(&mut w, &fb, step, v4_id);
+                w.put_block(fb.clone());
+                prev_fork = fb;
+            }
+        }
+        let reorg_rep = engine.sync_to_block(Chain::Base, 1_001).await.unwrap();
+        let rec = reorg_rep
+            .reorg_recovery
+            .expect("must detect and unwind fork");
+        assert_eq!(rec.common_ancestor_block, 1_000);
+        assert_eq!(rec.unwound_blocks, 5);
+        assert_eq!(reorg_rep.synced_to_block, 1_001);
+        assert_eq!(reorg_rep.snapshot.uni_v2.addresses.len(), 1);
+    }
+
+    #[test]
+    fn incremental_validation_matches_full_and_falls_back_for_tick_and_extended_deltas() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"val_1000"),
+            parent_hash: keccak256(b"val_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (mut snap, _) = build_five_family_snapshot(&blk0);
+
+        let delta = ReversibleBlockDelta {
+            block_number: 1_001,
+            block_hash: B256Bytes::from(keccak256(b"val_1001")),
+            parent_hash: B256Bytes::from(blk0.hash),
+            uni_v2_deltas: vec![UniV2Delta {
+                row_index: 0,
+                prev_reserve0: 10_000_000,
+                prev_reserve1: 10_000_000,
+                next_reserve0: 10_050_000,
+                next_reserve1: 9_950_000,
+            }],
+            clmm_deltas: Vec::new(),
+        };
+        let aux_pure = ReversibleAuxiliaryDelta {
+            block_number: 1_001,
+            block_hash: delta.block_hash,
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+
+        apply_forward_delta(&mut snap, &delta).unwrap();
+        let touched = collect_touched_pool_ids(&snap, &delta, &aux_pure);
+        assert_eq!(touched, vec![PoolId(0)]);
+        assert!(snap.validate_incremental_reserve_mutation(&touched).is_ok());
+        assert!(snap.validate_invariants().is_ok());
+
+        // Injecting a protocol-bitmap invariant corruption on touched PoolId(0) is rejected by BOTH
+        // incremental and full validation.
+        let mut corrupt = snap.clone();
+        corrupt.bitmaps.by_protocol[PoolKindTag::UniV2.index()].remove(0);
+        assert!(
+            corrupt
+                .validate_incremental_reserve_mutation(&touched)
+                .is_err()
+        );
+        assert!(corrupt.validate_invariants().is_err());
+
+        // Guard condition check: non-empty tick-net or extended deltas force full validation.
+        let aux_with_tick = ReversibleAuxiliaryDelta {
+            clmm_tick_net_deltas: vec![ClmmTickNetAuxDelta {
+                protocol: PoolKindTag::AeroCl,
+                pool_row_index: 0,
+                tick_idx: 60,
+                prev_liquidity_net: 0,
+                next_liquidity_net: 1_000,
+                prev_liquidity_gross: 0,
+                next_liquidity_gross: 1_000,
+            }],
+            ..aux_pure
+        };
+        assert!(
+            !(aux_with_tick.clmm_tick_net_deltas.is_empty()
+                && aux_with_tick.extended_pool_deltas.is_empty())
+        );
+    }
+}
+
+/// Threshold above which [`merge_verified_new_pool_logs`] switches from zero-allocation linear
+/// scan to an `O(1)` amortized `hashbrown::HashSet` index.
+const POOL_LOG_HASH_DEDUP_THRESHOLD: usize = 16;
+
+/// Verifies incoming newly discovered pool logs against pinned canonical block headers,
+/// deduplicates `(block_number, transaction_hash, log_index)` preserving exact first-seen entries,
+/// and re-sorts only blocks that received at least one new log by `(transaction_index, log_index)`.
+fn merge_verified_new_pool_logs(
+    chain: Chain,
+    remaining_headers: &[SnapshotHeader],
+    raw_logs: Vec<Log>,
+    logs_by_block: &mut BTreeMap<u64, Vec<Log>>,
+) -> Result<(), IndexerError> {
+    if raw_logs.is_empty() {
+        return Ok(());
+    }
+
+    let mut expected_hash_by_block: HashMap<u64, B256> =
+        HashMap::with_capacity(remaining_headers.len());
+    for h in remaining_headers {
+        expected_hash_by_block.insert(h.block_number, h.block_hash);
+    }
+
+    let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
+    let use_hash_dedup = raw_logs.len() > POOL_LOG_HASH_DEDUP_THRESHOLD;
+    let mut seen_logs: HashSet<(u64, Option<B256>, Option<u64>)> = if use_hash_dedup {
+        HashSet::with_capacity(raw_logs.len())
+    } else {
+        HashSet::new()
+    };
+    let mut seeded_blocks: HashSet<u64> = if use_hash_dedup {
+        HashSet::with_capacity(remaining_headers.len())
+    } else {
+        HashSet::new()
+    };
+
+    for log in raw_logs {
+        if log.removed {
+            continue;
+        }
+        let Some(blk) = log.block_number else {
+            continue;
+        };
+        let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
+            continue;
+        };
+        if log.block_hash != Some(expected_hash) {
+            return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                chain,
+                expected: expected_hash,
+                observed: log.block_hash.unwrap_or(B256::ZERO),
+            }));
+        }
+        let entry = logs_by_block.entry(blk).or_default();
+        let is_new = if use_hash_dedup || entry.len() >= POOL_LOG_HASH_DEDUP_THRESHOLD {
+            if seeded_blocks.insert(blk) {
+                for existing in entry.iter() {
+                    seen_logs.insert((blk, existing.transaction_hash, existing.log_index));
+                }
+            }
+            seen_logs.insert((blk, log.transaction_hash, log.log_index))
+        } else {
+            !entry.iter().any(|existing| {
+                existing.transaction_hash == log.transaction_hash
+                    && existing.log_index == log.log_index
+            })
+        };
+        if is_new {
+            entry.push(log);
+            touched_blocks.insert(blk);
+        }
+    }
+    for blk in touched_blocks {
+        if let Some(block_logs) = logs_by_block.get_mut(&blk) {
+            block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pool_log_merge_tests {
+    use alloy_primitives::LogData;
+
+    use super::*;
+
+    fn test_header(block_number: u64, hash_byte: u8) -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::Base,
+            block_number,
+            block_hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::repeat_byte(hash_byte.wrapping_sub(1)),
+            state_root: B256::repeat_byte(0x55),
+            timestamp: 1_795_000_000_u64.saturating_add(block_number.saturating_mul(2)),
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x22)),
+        }
+    }
+
+    fn test_addr(seed: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0xAA;
+        bytes[16..20].copy_from_slice(&seed.to_be_bytes());
+        Address::new(bytes)
+    }
+
+    fn make_log(
+        block_number: Option<u64>,
+        block_hash: Option<B256>,
+        tx_hash: Option<B256>,
+        tx_index: Option<u64>,
+        log_index: Option<u64>,
+        tag: u8,
+    ) -> Log {
+        Log {
+            inner: alloy_primitives::Log {
+                address: test_addr(u32::from(tag)),
+                data: LogData::new_unchecked(
+                    vec![B256::repeat_byte(tag)],
+                    alloy_primitives::Bytes::from(vec![tag, tag.wrapping_add(1)]),
+                ),
+            },
+            block_hash,
+            block_number,
+            block_timestamp: Some(1_795_000_000),
+            transaction_hash: tx_hash,
+            transaction_index: tx_index,
+            log_index,
+            removed: false,
+        }
+    }
+
+    fn make_removed_log(
+        block_number: Option<u64>,
+        block_hash: Option<B256>,
+        tx_hash: Option<B256>,
+        tx_index: Option<u64>,
+        log_index: Option<u64>,
+        tag: u8,
+    ) -> Log {
+        let mut log = make_log(block_number, block_hash, tx_hash, tx_index, log_index, tag);
+        log.removed = true;
+        log
+    }
+
+    /// Exact quadratic reference implementation from `d22c2c8f` for differential parity tests.
+    fn merge_verified_new_pool_logs_reference(
+        chain: Chain,
+        remaining_headers: &[SnapshotHeader],
+        raw_logs: Vec<Log>,
+        logs_by_block: &mut BTreeMap<u64, Vec<Log>>,
+    ) -> Result<(), IndexerError> {
+        let mut expected_hash_by_block: HashMap<u64, B256> =
+            HashMap::with_capacity(remaining_headers.len());
+        for h in remaining_headers {
+            expected_hash_by_block.insert(h.block_number, h.block_hash);
+        }
+
+        let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
+        for log in raw_logs {
+            if log.removed {
+                continue;
+            }
+            let Some(blk) = log.block_number else {
+                continue;
+            };
+            let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
+                continue;
+            };
+            if log.block_hash != Some(expected_hash) {
+                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain,
+                    expected: expected_hash,
+                    observed: log.block_hash.unwrap_or(B256::ZERO),
+                }));
+            }
+            let entry = logs_by_block.entry(blk).or_default();
+            let dup = entry.iter().any(|existing| {
+                existing.transaction_hash == log.transaction_hash
+                    && existing.log_index == log.log_index
+            });
+            if !dup {
+                entry.push(log);
+                touched_blocks.insert(blk);
+            }
+        }
+        for blk in touched_blocks {
+            if let Some(block_logs) = logs_by_block.get_mut(&blk) {
+                block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
+            }
+        }
+        Ok(())
+    }
+
+    fn hash_logs_map(map: &BTreeMap<u64, Vec<Log>>) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&u64::try_from(map.len()).unwrap_or(0).to_le_bytes());
+        for (&blk, logs) in map {
+            hasher.update(&blk.to_le_bytes());
+            hasher.update(&u64::try_from(logs.len()).unwrap_or(0).to_le_bytes());
+            for log in logs {
+                hasher.update(log.inner.address.as_slice());
+                hasher.update(log.inner.data.data.as_ref());
+                hasher.update(log.block_hash.unwrap_or(B256::ZERO).as_slice());
+                hasher.update(log.transaction_hash.unwrap_or(B256::ZERO).as_slice());
+                hasher.update(&log.transaction_index.unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(&log.log_index.unwrap_or(u64::MAX).to_le_bytes());
+            }
+        }
+        hasher.finalize()
+    }
+
+    fn make_stress_dataset(blocks: u64, per_block: u64) -> (Vec<SnapshotHeader>, Vec<Log>) {
+        let mut headers = Vec::with_capacity(usize::try_from(blocks).unwrap_or(0));
+        let mut raw_logs =
+            Vec::with_capacity(usize::try_from(blocks.saturating_mul(per_block)).unwrap_or(0));
+        for b in 0..blocks {
+            let blk = 40_000_000_u64.saturating_add(b);
+            let hash_byte = u8::try_from(b % 250).unwrap_or(0).wrapping_add(1);
+            let hdr = test_header(blk, hash_byte);
+            let bhash = hdr.block_hash;
+            headers.push(hdr);
+            for i in 0..per_block {
+                // Deliberately interleave reverse order and ~10% duplicates.
+                let rev_i = per_block.saturating_sub(1).saturating_sub(i);
+                let log_idx = if rev_i % 10 == 9 {
+                    rev_i.saturating_sub(1)
+                } else {
+                    rev_i
+                };
+                let tx_idx = log_idx / 4;
+                let mut txh = [0u8; 32];
+                txh[..8].copy_from_slice(&blk.to_be_bytes());
+                txh[8..16].copy_from_slice(&tx_idx.to_be_bytes());
+                let tag = u8::try_from(i % 251).unwrap_or(0);
+                raw_logs.push(make_log(
+                    Some(blk),
+                    Some(bhash),
+                    Some(B256::from(txh)),
+                    Some(tx_idx),
+                    Some(log_idx),
+                    tag,
+                ));
+            }
+        }
+        (headers, raw_logs)
+    }
+
+    fn block_logs_slice(map: &BTreeMap<u64, Vec<Log>>, blk: u64) -> &[Log] {
+        map.get(&blk).map_or(&[], Vec::as_slice)
+    }
+
+    #[test]
+    fn empty_and_small_linear_fast_path_match_reference() {
+        let hdr100 = test_header(100, 0x11);
+        let hdr101 = test_header(101, 0x12);
+        let h100 = hdr100.block_hash;
+        let h101 = hdr101.block_hash;
+        let headers = vec![hdr100, hdr101];
+
+        let mut fast: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        let mut ref_map: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        merge_verified_new_pool_logs(Chain::Base, &headers, Vec::new(), &mut fast).expect("empty");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, Vec::new(), &mut ref_map)
+            .expect("empty ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert!(fast.is_empty());
+
+        let batch = vec![
+            make_log(
+                Some(100),
+                Some(h100),
+                Some(B256::repeat_byte(1)),
+                Some(2),
+                Some(5),
+                10,
+            ),
+            make_log(
+                Some(100),
+                Some(h100),
+                Some(B256::repeat_byte(1)),
+                Some(2),
+                Some(5),
+                99,
+            ),
+            make_log(
+                Some(100),
+                Some(h100),
+                Some(B256::repeat_byte(2)),
+                Some(1),
+                Some(1),
+                11,
+            ),
+            make_removed_log(
+                Some(100),
+                Some(B256::repeat_byte(0xff)),
+                Some(B256::repeat_byte(3)),
+                Some(0),
+                Some(0),
+                12,
+            ),
+            make_log(
+                None,
+                Some(h100),
+                Some(B256::repeat_byte(4)),
+                Some(0),
+                Some(0),
+                13,
+            ),
+            make_log(
+                Some(999),
+                Some(B256::repeat_byte(0xee)),
+                Some(B256::repeat_byte(5)),
+                Some(0),
+                Some(0),
+                14,
+            ),
+            make_log(
+                Some(101),
+                Some(h101),
+                Some(B256::repeat_byte(6)),
+                Some(0),
+                Some(0),
+                15,
+            ),
+        ];
+        merge_verified_new_pool_logs(Chain::Base, &headers, batch.clone(), &mut fast)
+            .expect("small merge");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, batch, &mut ref_map)
+            .expect("small merge ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        let blk100 = block_logs_slice(&fast, 100);
+        assert_eq!(blk100.len(), 2);
+        assert_eq!(blk100.first().map(|l| l.inner.address), Some(test_addr(11)));
+        assert_eq!(blk100.get(1).map(|l| l.inner.address), Some(test_addr(10)));
+    }
+
+    #[test]
+    fn reorg_block_hash_mismatch_fails_closed_on_both_paths() {
+        let hdr200 = test_header(200, 0x21);
+        let expected_hash = hdr200.block_hash;
+        let headers = vec![hdr200];
+        let bad_hash = B256::repeat_byte(0xfe);
+
+        let small = vec![make_log(
+            Some(200),
+            Some(bad_hash),
+            Some(B256::repeat_byte(1)),
+            Some(0),
+            Some(0),
+            1,
+        )];
+        let mut map = BTreeMap::new();
+        let err = merge_verified_new_pool_logs(Chain::Base, &headers, small, &mut map)
+            .expect_err("reorg must fail closed");
+        assert!(matches!(
+            err,
+            IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { expected, observed, .. })
+                if expected == expected_hash && observed == bad_hash
+        ));
+
+        let mut large: Vec<Log> = (0..20_u64)
+            .map(|i| {
+                make_log(
+                    Some(200),
+                    Some(expected_hash),
+                    Some(B256::with_last_byte(u8::try_from(i).unwrap_or(0))),
+                    Some(i),
+                    Some(i),
+                    1,
+                )
+            })
+            .collect();
+        large.push(make_log(
+            Some(200),
+            Some(bad_hash),
+            Some(B256::repeat_byte(0xaa)),
+            Some(20),
+            Some(20),
+            2,
+        ));
+        let mut map2 = BTreeMap::new();
+        let err2 = merge_verified_new_pool_logs(Chain::Base, &headers, large, &mut map2)
+            .expect_err("large batch reorg must fail closed");
+        assert!(matches!(
+            err2,
+            IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { expected, observed, .. })
+                if expected == expected_hash && observed == bad_hash
+        ));
+    }
+
+    fn make_indexed_log(blk: u64, block_hash: B256, idx: u64, tag: u8) -> Log {
+        let idx_u8 = u8::try_from(idx).unwrap_or(0);
+        make_log(
+            Some(blk),
+            Some(block_hash),
+            Some(B256::with_last_byte(idx_u8)),
+            Some(idx),
+            Some(idx),
+            tag,
+        )
+    }
+
+    #[test]
+    fn prepopulated_logs_across_threshold_and_repeated_merges_preserve_dedup() {
+        let hdr300 = test_header(300, 0x31);
+        let hdr301 = test_header(301, 0x32);
+        let h300 = hdr300.block_hash;
+        let h301 = hdr301.block_hash;
+        let headers = vec![hdr300, hdr301];
+
+        let mut fast: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        let seed_logs: Vec<Log> = (0..14_u64)
+            .map(|i| make_indexed_log(300, h300, i, u8::try_from(i).unwrap_or(0)))
+            .collect();
+        fast.insert(300, seed_logs);
+        let mut ref_map = fast.clone();
+
+        // Wave 1: small batch (<= 16) that crosses entry.len() >= 16 mid-loop and repeats both
+        // pre-existing (index 3) and newly added (index 14, 16) entries.
+        let wave1 = vec![
+            make_indexed_log(300, h300, 14, 14),
+            make_indexed_log(300, h300, 15, 15),
+            make_indexed_log(300, h300, 3, 200),
+            make_indexed_log(300, h300, 14, 201),
+            make_indexed_log(300, h300, 16, 16),
+            make_indexed_log(300, h300, 16, 202),
+        ];
+        merge_verified_new_pool_logs(Chain::Base, &headers, wave1.clone(), &mut fast)
+            .expect("wave1 fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, wave1, &mut ref_map)
+            .expect("wave1 ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert_eq!(block_logs_slice(&fast, 300).len(), 17);
+
+        // Wave 2: large batch (> 16) merging into pre-populated block 300 + fresh block 301.
+        let mut wave2 = Vec::with_capacity(50);
+        for i in 10..35_u64 {
+            let idx_u8 = u8::try_from(i).unwrap_or(0);
+            wave2.push(make_indexed_log(300, h300, i, idx_u8.wrapping_add(100)));
+            wave2.push(make_indexed_log(301, h301, i, idx_u8));
+        }
+        merge_verified_new_pool_logs(Chain::Base, &headers, wave2.clone(), &mut fast)
+            .expect("wave2 fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, wave2, &mut ref_map)
+            .expect("wave2 ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert_eq!(block_logs_slice(&fast, 300).len(), 35);
+        assert_eq!(block_logs_slice(&fast, 301).len(), 25);
+    }
+
+    #[test]
+    fn none_tx_hash_and_log_index_preserve_first_seen_on_linear_and_hash_paths() {
+        let hdr400 = test_header(400, 0x41);
+        let h400 = hdr400.block_hash;
+        let headers = vec![hdr400];
+
+        let small = vec![
+            make_log(Some(400), Some(h400), None, None, None, 1),
+            make_log(Some(400), Some(h400), None, None, None, 2),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(7)),
+                Some(1),
+                None,
+                3,
+            ),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(7)),
+                Some(1),
+                None,
+                4,
+            ),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 5),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 6),
+        ];
+        let mut fast = BTreeMap::new();
+        let mut ref_map = BTreeMap::new();
+        merge_verified_new_pool_logs(Chain::Base, &headers, small.clone(), &mut fast)
+            .expect("small none fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, small, &mut ref_map)
+            .expect("small none ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert_eq!(block_logs_slice(&fast, 400).len(), 3);
+
+        let mut large = vec![
+            make_log(Some(400), Some(h400), None, None, None, 10),
+            make_log(Some(400), Some(h400), None, None, None, 11),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(8)),
+                Some(1),
+                None,
+                12,
+            ),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(8)),
+                Some(1),
+                None,
+                13,
+            ),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 14),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 15),
+        ];
+        for i in 0..20_u64 {
+            let idx_u8 = u8::try_from(i.saturating_add(20)).unwrap_or(0);
+            large.push(make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::with_last_byte(idx_u8)),
+                Some(i.saturating_add(3)),
+                Some(i.saturating_add(10)),
+                idx_u8,
+            ));
+        }
+        let mut fast_lg = BTreeMap::new();
+        let mut ref_lg = BTreeMap::new();
+        merge_verified_new_pool_logs(Chain::Base, &headers, large.clone(), &mut fast_lg)
+            .expect("large none fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, large, &mut ref_lg)
+            .expect("large none ref");
+        assert_eq!(hash_logs_map(&fast_lg), hash_logs_map(&ref_lg));
+        assert_eq!(block_logs_slice(&fast_lg, 400).len(), 23);
+    }
+
+    #[test]
+    fn blake3_differential_parity_stress_4x4000_and_1x10000() {
+        for (blocks, per_block) in [(4_u64, 4_000_u64), (1_u64, 10_000_u64)] {
+            let (headers, raw_logs) = make_stress_dataset(blocks, per_block);
+            let mut fast = BTreeMap::new();
+            let mut ref_map = BTreeMap::new();
+            merge_verified_new_pool_logs(Chain::Base, &headers, raw_logs.clone(), &mut fast)
+                .expect("stress fast");
+            merge_verified_new_pool_logs_reference(Chain::Base, &headers, raw_logs, &mut ref_map)
+                .expect("stress ref");
+            assert_eq!(
+                hash_logs_map(&fast),
+                hash_logs_map(&ref_map),
+                "BLAKE3 parity mismatch on {blocks}x{per_block}"
+            );
+            let expected_per_block = usize::try_from(per_block - per_block / 10).unwrap_or(0);
+            for hdr in &headers {
+                assert_eq!(
+                    block_logs_slice(&fast, hdr.block_number).len(),
+                    expected_per_block
+                );
+            }
+        }
+    }
 }

@@ -10,7 +10,7 @@
   position: absolute;
   inset-block: 0;
   inset-inline-start: 0;
-  border-inline-start: 3px solid var(--ember-ink);
+  border-inline-start: 3px solid var(--brand);
   pointer-events: none;
 }
 
@@ -108,71 +108,34 @@
   }
 }
 
-/* Velvet Dusk-Plum Operate-mode header band + frosted smoked-glass Owned Portfolio metric strip. */
-.strata-overview-inner {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: clamp(1rem, 2.5vw, 2.5rem);
-}
+.strata-overview p { color: var(--ink-2); font-size: .8125rem; }
+.portfolio-claims { background: var(--surface); }
+@media (width >= 48rem) {
+  .viz-strata-row { height: 2.5rem; }
+  .portfolio-claims .viz-strata-row > td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--surface);
+    padding-block: .125rem;
+  }
+  .portfolio-claims .viz-strata-row[aria-selected="true"] > td:first-child {
+    background: var(--viz-selection);
+  }
+  .strata-table-head th { padding-block: .25rem; }
+  .portfolio-claims-action[aria-pressed] {
+    min-block-size: 1.25rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .portfolio-claims-action[aria-pressed]:focus-visible { white-space: normal; }
+  .viz-strata-row [data-slot="status-badge"] { padding-inline: .375rem; }
+  .viz-strata-row td:first-child .type-caption { line-height: 1rem; }
+  .strata-table-head, .strata-table-foot { background: var(--well); }
 
-.strata-overview h1 {
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
-  font-weight: 400;
-  letter-spacing: -0.03em;
-  line-height: 1.06;
-  text-wrap: balance;
 }
-
-.strata-overview p {
-  max-inline-size: 56ch;
-  margin-block-start: .55rem;
-  color: var(--ink-2);
-  font-size: .875rem;
-}
-
-.strata-owned-summary {
-  display: grid;
-  gap: .35rem;
-  padding: 0;
-}
-
-.strata-owned-heading {
-  color: var(--ink-2);
-  font-family: var(--font-sans);
-  font-size: .75rem;
-  font-weight: 500;
-  line-height: 1.3;
-}
-
-.strata-owned-summary dl {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: .5rem clamp(1.15rem, 2.4vw, 2.15rem);
-}
-
-.strata-owned-summary dt {
-  color: var(--ink-3);
-  font-size: .75rem;
-}
-
-.strata-owned-summary dd {
-  margin-block-start: .15rem;
-  color: var(--ink);
-}
-
-.strata-owned-summary bdi,
-.strata-summary-gap {
-  font-family: var(--font-sans);
-  font-size: clamp(1.0625rem, 1.55vw, 1.375rem);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums lining-nums;
-  letter-spacing: -.02em;
-  color: var(--ink);
-}
+@media (pointer: coarse) and (width >= 48rem) { .viz-strata-row { height: 3rem; } }
 
 .strata-analysis {
   display: grid;
@@ -414,4 +377,12 @@
     color: CanvasText;
     border-color: ButtonBorder;
   }
+}
+
+.strata-detail, .strata-detail-body, .strata-detail-body dd { min-width: 0; overflow-wrap: anywhere; }
+@media (width < 48rem) {
+  .portfolio-claims .viz-strata-row { height: auto; }
+  .portfolio-claims td:first-child { min-width: 0; }
+  .strata-claim-head { padding-bottom: .5rem; }
+  .strata-branch { row-gap: .125rem; }
 }

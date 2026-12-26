@@ -680,6 +680,18 @@ fn lookup_eip7702_delegate<D: SimStateRead>(
     Ok(delegate)
 }
 
+fn is_declared_eip7702_delegation(
+    bundle: &LoweredBundle,
+    req: &SimulationRequest<'_>,
+    addr: Address,
+) -> bool {
+    bundle.sealed_code_pins.iter().any(|p| {
+        p.address == addr && matches!(p.proxy, SealedProxyExpectation::Eip7702DelegatedEoa { .. })
+    }) || req.contract_checks.iter().any(|c| {
+        c.address == addr && matches!(c.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. })
+    })
+}
+
 fn check_unexpected_eip7702_delegations<D: SimStateRead>(
     state: &D,
     bundle: &LoweredBundle,
@@ -687,17 +699,14 @@ fn check_unexpected_eip7702_delegations<D: SimStateRead>(
     managed_custody: &BTreeSet<Address>,
     batch_cache: Option<&PreStateVerificationCache>,
 ) -> Result<(), SimError> {
-    let mut declared_7702: BTreeSet<Address> = bundle
+    let has_declared_7702 = bundle
         .sealed_code_pins
         .iter()
-        .filter(|p| matches!(p.proxy, SealedProxyExpectation::Eip7702DelegatedEoa { .. }))
-        .map(|p| p.address)
-        .collect();
-    for c in &req.contract_checks {
-        if matches!(c.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. }) {
-            declared_7702.insert(c.address);
-        }
-    }
+        .any(|p| matches!(p.proxy, SealedProxyExpectation::Eip7702DelegatedEoa { .. }))
+        || req
+            .contract_checks
+            .iter()
+            .any(|c| matches!(c.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. }));
     let mut watch_list = Vec::with_capacity(
         managed_custody
             .len()
@@ -711,7 +720,7 @@ fn check_unexpected_eip7702_delegations<D: SimStateRead>(
     watch_list.dedup();
     let block_hash = req.header.block_hash;
     for addr in watch_list {
-        if declared_7702.contains(&addr) {
+        if has_declared_7702 && is_declared_eip7702_delegation(bundle, req, addr) {
             continue;
         }
         if let Some(delegate) = lookup_eip7702_delegate(state, block_hash, addr, batch_cache)? {

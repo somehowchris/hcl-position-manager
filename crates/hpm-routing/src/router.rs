@@ -8,17 +8,21 @@
 //! [`SolveClock`] for telemetry only, so equal inputs give equal plans on every machine
 //! (design §5.5).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{U256, U512};
 use hpm_domain::{AssetId, Chain};
-use hpm_pool_state::{CarbonOrder, FluidDualCurve, PoolId, PoolKindTag, PoolSnapshot, U256Bytes};
+use hpm_pool_state::{
+    BalancerFlavor, CarbonOrder, FluidDualCurve, HookPolicy, PoolFlags, PoolId, PoolKindTag,
+    PoolSnapshot, ShiftedFlavor, SolidlyCurveKind, U256Bytes, WrapperMode,
+};
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::convex::{
     ContinuousSplitCandidate, DualFallback, Stage3PathModelCache, path_supports_readonly_eval,
-    quote_path_readonly_u256, solve_clarabel_conic, solve_dual_decomposition_with_fallback,
+    quote_path_readonly_u256_with_cache, solve_clarabel_conic_with_cache,
+    solve_dual_decomposition_with_fallback,
 };
 use crate::cover_splits::{CoverTarget, EXACT_GRID_CEILING, pool_disjoint, search_cover_splits};
 use crate::cow::{
@@ -30,19 +34,23 @@ use crate::exact_out::{CoverOutcome, ExactOutSolution, search_least_cover};
 use crate::gas::{
     BudgetGate, EvaluatedActiveSet, ExecutionBackendKind, GasContext, GasPricingMode,
     HolderFunding, ResolvedGasPricer, RoutingDaModel, STAGE3_INFEASIBLE,
-    apply_leg_gas_and_da_bytes, cmp_leg_order, compute_discontinuous_gas_cost_for_legs,
-    evaluate_active_set_with_pricer, price_execution_layout, same_leg_signature, same_topology,
-    search_active_sets_with_caches, validate_request_gas_pricing,
+    apply_leg_gas_and_da_bytes, certify_single_path_optimality, cmp_leg_order,
+    compute_concave_gross_upper_bound, compute_discontinuous_gas_cost_for_legs,
+    compute_min_two_leg_gas_out_token, evaluate_active_set_with_pricer_and_cache,
+    evaluate_single_path_incumbents, finalize_single_path_incumbents, min_single_path_fee_wei,
+    price_execution_layout, same_leg_signature, same_topology,
+    search_active_sets_with_precomputed_singles, validate_request_gas_pricing,
 };
 use crate::num::u256_mul_div_floor;
 use crate::replay::{
-    PoolStateOverlay, ProbeOutput, ShapeProbe, SplitShape, allocate_monotone_into,
-    enforce_reference_floors, replay_split_at_guaranteed_inputs, tie_first_index, widen,
+    PoolStateOverlay, PreparedHopQuoteCache, ProbeOutput, ShapeProbe, SplitShape,
+    allocate_monotone_into, enforce_reference_floors, replay_split_at_guaranteed_inputs,
+    tie_first_index, widen,
 };
 use crate::subgraph::{
-    CandidatePath, CandidateSubgraph, DirectScreenContext, MAX_CANDIDATE_PATHS, RoutingScratchpad,
-    TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_pricer,
-    extract_hydration_subgraph, filter_eligible_pools_for_request, retain_executable_venues,
+    CandidatePath, CandidateSubgraph, DirectScreenContext, GraphRoutingIndex, MAX_CANDIDATE_PATHS,
+    RoutingScratchpad, TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_pricer,
+    extract_hydration_subgraph, normalized_pool_score,
 };
 use crate::types::{
     ConvexBackendUsed, FinalistLimit, NettingMode, PortfolioFinalist, RevmVerificationState,
@@ -185,7 +193,7 @@ impl ConvexRouter {
         request: &RouteRequest,
     ) -> Result<Vec<PoolId>, RoutingError> {
         validate_request(snapshot, request)?;
-        let mut eligible = filter_eligible_pools_for_request(
+        let mut eligible = self.scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
             request.exclude_protocol_ids,
@@ -200,7 +208,7 @@ impl ConvexRouter {
                 .flavor
                 .contains(&hpm_pool_state::ClmmFlavor::EkuboQ128)
         {
-            let pending = filter_eligible_pools_for_request(
+            let pending = self.scratch.filter_eligible_pools_for_request(
                 snapshot,
                 request.exclude_protocols,
                 request.exclude_protocol_ids,
@@ -222,7 +230,8 @@ impl ConvexRouter {
             }));
         }
         if self.policy.require_executable_venue {
-            retain_executable_venues(snapshot, &mut eligible);
+            self.scratch
+                .retain_executable_venues(snapshot, &mut eligible);
         }
         if !eligible
             .iter()
@@ -304,7 +313,7 @@ impl ConvexRouter {
 
         // === Stage 1: Roaring Bitmap Eligible Pool Intersection (< 5 µs) ===
         let s1_t0 = gate.now_us();
-        let mut eligible = filter_eligible_pools_for_request(
+        let mut eligible = scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
             request.exclude_protocol_ids,
@@ -312,7 +321,7 @@ impl ConvexRouter {
             request.allowed_pools.as_ref(),
         );
         if policy.require_executable_venue {
-            retain_executable_venues(snapshot, &mut eligible);
+            scratch.retain_executable_venues(snapshot, &mut eligible);
         }
         let bitmap_us = gate.elapsed_us(s1_t0);
         let ctx = SolveCtx {
@@ -391,7 +400,7 @@ impl ConvexRouter {
 
         let residuals = flow_only_residuals(snapshot, &request.demands)?;
         let s1_t0 = gate.now_us();
-        let mut eligible = filter_eligible_pools_for_request(
+        let mut eligible = scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
             request.exclude_protocol_ids,
@@ -399,7 +408,7 @@ impl ConvexRouter {
             request.allowed_pools.as_ref(),
         );
         if policy.require_executable_venue {
-            retain_executable_venues(snapshot, &mut eligible);
+            scratch.retain_executable_venues(snapshot, &mut eligible);
         }
         let ctx = SolveCtx {
             gate: &gate,
@@ -450,7 +459,16 @@ impl ConvexRouter {
     ) -> Result<RoutingResult, RoutingError> {
         let request = ctx.request;
         let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-        let paths = trade_paths_with_pricer(scratch, ctx, snapshot, trade, Some(&mut pricer))?;
+        let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+        let paths = trade_paths_with_pricer(
+            scratch,
+            ctx,
+            snapshot,
+            trade,
+            Some(&mut pricer),
+            Some(&mut hop_cache),
+        )?;
+        let cert_floor = single_net_trade_cert_floor(request, cow, trade);
         let found = search_trade_with_pricer(
             scratch,
             ctx,
@@ -459,12 +477,18 @@ impl ConvexRouter {
             &paths.subgraph,
             trade.amount_in,
             &mut pricer,
+            &mut hop_cache,
+            cert_floor,
         )?
         .nonempty()?;
 
         // Compute best spot reference output for integer price_impact_bps telemetry.
-        let best_spot_out =
-            best_spot_reference_output(snapshot, &paths.subgraph.paths, trade.amount_in);
+        let best_spot_out = best_spot_reference_output_with_cache(
+            snapshot,
+            &paths.subgraph.paths,
+            trade.amount_in,
+            &mut hop_cache,
+        );
         let total_us = ctx.gate.elapsed_us(progress.total_start);
 
         // Stage 5: Assemble Top-M finalists enforcing per-position post-slippage `min_amount_out`
@@ -605,11 +629,18 @@ struct PortfolioSearch {
 
 impl PortfolioSearch {
     fn routes(&self, prefix: &PortfolioPrefix) -> impl Iterator<Item = &Arc<RoutedTrade>> {
+        self.route_steps(prefix).map(|(_, trade)| trade)
+    }
+
+    fn route_steps(
+        &self,
+        prefix: &PortfolioPrefix,
+    ) -> impl Iterator<Item = (usize, &Arc<RoutedTrade>)> {
         prefix
             .steps
             .iter()
             .filter_map(|&index| match self.steps.get(index)?.as_ref()? {
-                PortfolioStep::Routed(trade) => Some(trade),
+                PortfolioStep::Routed(trade) => Some((index, trade)),
                 PortfolioStep::Unroutable(_) => None,
             })
     }
@@ -686,7 +717,44 @@ impl PortfolioSearch {
 struct PortfolioWorker {
     snapshot: PoolSnapshot,
     undo: PoolStateUndoLog,
+    applied_steps: SmallVec<[usize; 8]>,
     scratch: RoutingScratchpad,
+}
+
+impl PortfolioWorker {
+    fn new(snapshot: &PoolSnapshot) -> Self {
+        Self {
+            snapshot: clone_base_snapshot(snapshot),
+            undo: PoolStateUndoLog::default(),
+            applied_steps: SmallVec::new(),
+            scratch: RoutingScratchpad::new(),
+        }
+    }
+}
+
+fn sync_prefix_state(
+    working: &mut PoolSnapshot,
+    undo: &mut PoolStateUndoLog,
+    applied_steps: &mut SmallVec<[usize; 8]>,
+    priors: &[(usize, &Arc<RoutedTrade>)],
+) -> Result<(), RoutingError> {
+    let common = applied_steps
+        .iter()
+        .zip(priors.iter())
+        .take_while(|&(&applied_id, &(target_id, _))| applied_id == target_id)
+        .count();
+    undo.rollback_to_depth(working, common);
+    applied_steps.truncate(common);
+    for &(step_id, prior) in priors.get(common..).unwrap_or_default() {
+        let depth_before = undo.frame_depth();
+        undo.push_frame();
+        if let Err(err) = commit_legs_with_undo(working, undo, &prior.legs) {
+            undo.rollback_to_depth(working, depth_before);
+            return Err(err);
+        }
+        applied_steps.push(step_id);
+    }
+    Ok(())
 }
 
 fn clone_base_snapshot(snapshot: &PoolSnapshot) -> PoolSnapshot {
@@ -703,6 +771,7 @@ struct ThreadSolveParams<'a> {
     eligible: &'a RoaringBitmap,
     pricing_snapshot: &'a PoolSnapshot,
     policy: ExecutionPolicy,
+    base_graph: Option<&'a Arc<GraphRoutingIndex>>,
 }
 
 /// Returns the bounded total worker count (including the calling thread) for parallel
@@ -724,6 +793,8 @@ enum PortfolioSpawnPolicy {
     ForceSpawnFailure,
 }
 
+type PrefixStepList<'a> = SmallVec<[(usize, &'a Arc<RoutedTrade>); 8]>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded scoped-thread portfolio chunk evaluator with fallible spawn and serial fallback"
@@ -731,7 +802,7 @@ enum PortfolioSpawnPolicy {
 fn evaluate_portfolio_prefixes(
     snapshot: &PoolSnapshot,
     workers: &mut Vec<Option<PortfolioWorker>>,
-    prior_lists: &[SmallVec<[&Arc<RoutedTrade>; 8]>],
+    prior_lists: &[PrefixStepList<'_>],
     shared_params: ThreadSolveParams<'_>,
     trade: &NetExternalTrade,
     progress: Progress,
@@ -759,11 +830,7 @@ fn evaluate_portfolio_prefixes(
         let first = iter.next();
         for ((worker_slot, priors_chunk), out_chunk) in iter {
             let run_chunk = move || {
-                let worker = worker_slot.get_or_insert_with(|| PortfolioWorker {
-                    snapshot: clone_base_snapshot(snapshot),
-                    undo: PoolStateUndoLog::default(),
-                    scratch: RoutingScratchpad::new(),
-                });
+                let worker = worker_slot.get_or_insert_with(|| PortfolioWorker::new(snapshot));
                 for (priors, out_slot) in priors_chunk.iter().zip(out_chunk.iter_mut()) {
                     *out_slot = Some(run_prefix_worker(
                         worker,
@@ -793,11 +860,7 @@ fn evaluate_portfolio_prefixes(
             let _ = spawn_res;
         }
         if let Some(((worker_slot, priors_chunk), out_chunk)) = first {
-            let worker = worker_slot.get_or_insert_with(|| PortfolioWorker {
-                snapshot: clone_base_snapshot(snapshot),
-                undo: PoolStateUndoLog::default(),
-                scratch: RoutingScratchpad::new(),
-            });
+            let worker = worker_slot.get_or_insert_with(|| PortfolioWorker::new(snapshot));
             for (priors, out_slot) in priors_chunk.iter().zip(out_chunk.iter_mut()) {
                 *out_slot = Some(run_prefix_worker(
                     worker,
@@ -815,11 +878,7 @@ fn evaluate_portfolio_prefixes(
     if outcomes.iter().any(Option::is_none)
         && let Some(worker_slot) = workers.first_mut()
     {
-        let worker = worker_slot.get_or_insert_with(|| PortfolioWorker {
-            snapshot: clone_base_snapshot(snapshot),
-            undo: PoolStateUndoLog::default(),
-            scratch: RoutingScratchpad::new(),
-        });
+        let worker = worker_slot.get_or_insert_with(|| PortfolioWorker::new(snapshot));
         for (priors, out_slot) in prior_lists.iter().zip(outcomes.iter_mut()) {
             if out_slot.is_none() {
                 *out_slot = Some(run_prefix_worker(
@@ -835,6 +894,14 @@ fn evaluate_portfolio_prefixes(
     }
 
     outcomes
+}
+
+static AVAILABLE_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+fn cached_available_parallelism() -> usize {
+    *AVAILABLE_PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+    })
 }
 
 #[expect(
@@ -854,7 +921,7 @@ fn search_portfolio(
         steps: Vec::new(),
     };
     let limit = usize::from(ctx.request.top_m_candidates);
-    let parallelism = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
+    let parallelism = cached_available_parallelism();
     let mono_parts =
         if matches!(ctx.request.budget, SolveBudget::Iterations { .. }) && parallelism >= 2 {
             ctx.gate.monotonic_parts()
@@ -862,7 +929,9 @@ fn search_portfolio(
             None
         };
     let mut workers: Vec<Option<PortfolioWorker>> = Vec::new();
-    let mut serial_scratch_snap: Option<(PoolSnapshot, PoolStateUndoLog)> = None;
+    let mut serial_scratch_snap: Option<(PoolSnapshot, PoolStateUndoLog, SmallVec<[usize; 8]>)> =
+        None;
+    let base_graph = (trades.len() >= 2).then(|| scratch.ensure_graph_index(snapshot));
 
     for trade in trades {
         let mut next = Vec::new();
@@ -881,11 +950,12 @@ fn search_portfolio(
                 eligible: ctx.eligible,
                 pricing_snapshot: ctx.pricing_snapshot,
                 policy: ctx.policy,
+                base_graph: base_graph.as_ref(),
             };
             let outcomes = {
-                let prior_lists: Vec<SmallVec<[&Arc<RoutedTrade>; 8]>> = prefixes
+                let prior_lists: Vec<PrefixStepList<'_>> = prefixes
                     .iter()
-                    .map(|prefix| search.routes(prefix).collect())
+                    .map(|prefix| search.route_steps(prefix).collect())
                     .collect();
                 evaluate_portfolio_prefixes(
                     snapshot,
@@ -931,23 +1001,38 @@ fn search_portfolio(
             }
         } else {
             for prefix in prefixes {
-                let has_priors = search.routes(&prefix).next().is_some();
-                let res = if has_priors {
-                    let (working, undo) = if let Some(Some(first_worker)) = workers.first_mut() {
-                        (&mut first_worker.snapshot, &mut first_worker.undo)
+                let res = {
+                    let prior_steps: PrefixStepList<'_> = search.route_steps(&prefix).collect();
+                    if prior_steps.is_empty() {
+                        route_trade_finalists(scratch, ctx, snapshot, trade, progress, floors)
                     } else {
-                        let pair = serial_scratch_snap.get_or_insert_with(|| {
-                            (clone_base_snapshot(snapshot), PoolStateUndoLog::default())
-                        });
-                        (&mut pair.0, &mut pair.1)
-                    };
-                    undo.rollback(working);
-                    for prior in search.routes(&prefix) {
-                        commit_legs_with_undo(working, undo, &prior.legs)?;
+                        let (working, undo, applied) =
+                            if let Some(Some(first_worker)) = workers.first_mut() {
+                                (
+                                    &mut first_worker.snapshot,
+                                    &mut first_worker.undo,
+                                    &mut first_worker.applied_steps,
+                                )
+                            } else {
+                                let tuple = serial_scratch_snap.get_or_insert_with(|| {
+                                    (
+                                        clone_base_snapshot(snapshot),
+                                        PoolStateUndoLog::default(),
+                                        SmallVec::new(),
+                                    )
+                                });
+                                (&mut tuple.0, &mut tuple.1, &mut tuple.2)
+                            };
+                        sync_prefix_state(working, undo, applied, &prior_steps)?;
+                        if let Some(graph) = base_graph.as_ref() {
+                            let mutated = undo.collect_mutated_scores(working);
+                            scratch.set_shared_graph_overlay(working, Arc::clone(graph), &mutated);
+                        }
+                        let trade_res =
+                            route_trade_finalists(scratch, ctx, working, trade, progress, floors);
+                        scratch.clear_shared_graph_overlay();
+                        trade_res
                     }
-                    route_trade_finalists(scratch, ctx, working, trade, progress, floors)
-                } else {
-                    route_trade_finalists(scratch, ctx, snapshot, trade, progress, floors)
                 };
                 match res {
                     Ok(finalists) => {
@@ -988,15 +1073,23 @@ fn search_portfolio(
 
 fn run_prefix_worker(
     worker: &mut PortfolioWorker,
-    priors: &[&Arc<RoutedTrade>],
+    priors: &[(usize, &Arc<RoutedTrade>)],
     params: ThreadSolveParams<'_>,
     trade: &NetExternalTrade,
     progress: Progress,
     floors: PortfolioFloors<'_>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
-    worker.undo.rollback(&mut worker.snapshot);
-    for prior in priors {
-        commit_legs_with_undo(&mut worker.snapshot, &mut worker.undo, &prior.legs)?;
+    sync_prefix_state(
+        &mut worker.snapshot,
+        &mut worker.undo,
+        &mut worker.applied_steps,
+        priors,
+    )?;
+    if let Some(graph) = params.base_graph {
+        let mutated = worker.undo.collect_mutated_scores(&worker.snapshot);
+        worker
+            .scratch
+            .set_shared_graph_overlay(&worker.snapshot, Arc::clone(graph), &mutated);
     }
     let thread_clock = SolveClock::Monotonic(params.mono_clock);
     let thread_gate = BudgetGate::from_parts(params.budget, params.deadline_us, &thread_clock);
@@ -1008,14 +1101,16 @@ fn run_prefix_worker(
         pricing_snapshot: params.pricing_snapshot,
         policy: params.policy,
     };
-    route_trade_finalists(
+    let res = route_trade_finalists(
         &mut worker.scratch,
         &thread_ctx,
         &worker.snapshot,
         trade,
         progress,
         floors,
-    )
+    );
+    worker.scratch.clear_shared_graph_overlay();
+    res
 }
 
 fn build_portfolio_plan(
@@ -1213,15 +1308,16 @@ fn trade_paths(
     trade: &NetExternalTrade,
 ) -> Result<TradePaths, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-    trade_paths_with_pricer(scratch, ctx, snapshot, trade, Some(&mut pricer))
+    trade_paths_with_pricer(scratch, ctx, snapshot, trade, Some(&mut pricer), None)
 }
 
-fn trade_paths_with_pricer(
+fn trade_paths_with_pricer<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    snapshot: &'s PoolSnapshot,
     trade: &NetExternalTrade,
     pricer: Option<&mut ResolvedGasPricer<'_>>,
+    hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> Result<TradePaths, RoutingError> {
     let request = ctx.request;
     let s1_t0 = ctx.gate.now_us();
@@ -1241,6 +1337,7 @@ fn trade_paths_with_pricer(
         },
         scratch,
         pricer,
+        hop_cache,
     )?;
     let stage1_us = ctx.gate.elapsed_us(s1_t0);
     if subgraph.paths.is_empty() {
@@ -1272,6 +1369,7 @@ fn search_trade(
     amount_in: U256,
 ) -> Result<TradeSearch, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
     search_trade_with_pricer(
         scratch,
         ctx,
@@ -1280,7 +1378,64 @@ fn search_trade(
         subgraph,
         amount_in,
         &mut pricer,
+        &mut hop_cache,
+        None,
     )
+}
+
+/// Returns the exact enforceable output floor required for a single-path incumbent to pass
+/// `route_single_net_trade` when certifying single-path optimality, or `None` (fail-closed) when
+/// multi-contributor `CoW` floors cannot be represented by a single threshold.
+fn single_net_trade_cert_floor(
+    request: &RouteRequest,
+    cow: &CowNettingOutcome,
+    trade: &NetExternalTrade,
+) -> Option<U256> {
+    if request
+        .demands
+        .iter()
+        .all(|demand| demand.min_amount_out.is_zero())
+    {
+        return Some(U256::ZERO);
+    }
+    if cow.records.is_empty()
+        && let [(demand_index, _)] = trade.contributors.as_slice()
+    {
+        return request
+            .demands
+            .get(*demand_index)
+            .map(|demand| demand.min_amount_out);
+    }
+    None
+}
+
+/// Returns the exact enforceable output floor required for a single-path incumbent to pass
+/// `finish_trade_finalists`, or `None` (fail-closed) for multi-contributor non-zero floors.
+fn portfolio_trade_cert_floor(
+    request: &RouteRequest,
+    trade: &NetExternalTrade,
+    floors: PortfolioFloors<'_>,
+) -> Option<U256> {
+    let all_zero = trade.contributors.iter().all(|&(idx, _)| {
+        request
+            .demands
+            .get(idx)
+            .is_some_and(|demand| demand.min_amount_out.is_zero())
+    });
+    if all_zero {
+        return Some(U256::ZERO);
+    }
+    if matches!(
+        floors,
+        PortfolioFloors::Reference | PortfolioFloors::ReferenceAll
+    ) && let [(demand_index, _)] = trade.contributors.as_slice()
+    {
+        return request
+            .demands
+            .get(*demand_index)
+            .map(|demand| demand.min_amount_out);
+    }
+    None
 }
 
 /// Returns `true` iff every pool AND every intermediate token (`!= src && != dst`) appears in at
@@ -1314,17 +1469,81 @@ fn subgraph_is_internally_vertex_disjoint(subgraph: &CandidateSubgraph) -> bool 
     subgraph.pools.iter().all(|pid| seen_pools.contains(pid))
 }
 
-fn search_trade_with_pricer(
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "trade Stage-2/3 orchestrator sharing per-trade pricer, prepared hop cache, and concavity optimality certificate"
+)]
+fn search_trade_with_pricer<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    snapshot: &'s PoolSnapshot,
     trade: &NetExternalTrade,
     subgraph: &CandidateSubgraph,
     amount_in: U256,
     pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+    single_path_cert_floor: Option<U256>,
 ) -> Result<TradeSearch, RoutingError> {
     let gate = ctx.gate;
     let request = ctx.request;
+    let gas_ctx = gas_context(ctx, trade);
+
+    // Evaluate k = 1 single-path incumbents first (always required in Stage 3 anyway, so zero
+    // extra work when Stage 2 runs). When exact concavity + minimum 2-leg zero-tick gas prove
+    // that no multi-leg split can displace the top-M single-path incumbents, skip Stage 2 and
+    // multi-split Stage 3 immediately!
+    let s3_singles_t0 = gate.now_us();
+    let singles = evaluate_single_path_incumbents(
+        snapshot,
+        pricer,
+        hop_cache,
+        ctx.chain,
+        subgraph,
+        amount_in,
+        request.max_slippage_bps,
+        gas_ctx,
+        gate,
+    )?;
+    let singles_stage3_overhead_us = gate
+        .elapsed_us(s3_singles_t0)
+        .saturating_sub(singles.replay_us);
+
+    if request.max_splits >= 2
+        && subgraph.paths.len() >= 2
+        && let Some(min_floor) = single_path_cert_floor
+        && let Some(u_gross) = compute_concave_gross_upper_bound(
+            snapshot,
+            &subgraph.paths,
+            amount_in,
+            request.max_splits,
+        )
+        && let Some(g_min_2) =
+            compute_min_two_leg_gas_out_token(snapshot, pricer, ctx.chain, gas_ctx, &subgraph.paths)
+        && certify_single_path_optimality(
+            &singles,
+            usize::from(request.top_m_candidates),
+            min_floor,
+            u_gross,
+            g_min_2,
+        )
+    {
+        let cert_t0 = gate.now_us();
+        let search = finalize_single_path_incumbents(singles, u8::MAX)?;
+        let stats = SearchStats {
+            conic_iterations: 0,
+            dual_iterations: 0,
+            evaluations: search.evaluations,
+            pruned_dust_splits: search.pruned_dust_splits,
+            stage2_us: 0,
+            stage3_us: singles_stage3_overhead_us.saturating_add(gate.elapsed_us(cert_t0)),
+            replay_us: search.replay_us,
+        };
+        return Ok(TradeSearch {
+            ranked: search.ranked_candidates,
+            stats,
+        });
+    }
 
     // Stage 2: Continuous Convex Relaxation (Fast KKT/FW warm-start + Clarabel CSC Conic + Dual Decomp).
     let s2_t0 = gate.now_us();
@@ -1336,7 +1555,7 @@ fn search_trade_with_pricer(
     if request.max_splits >= 2 && subgraph.paths.len() >= 2 {
         let path_refs: SmallVec<[&CandidatePath; MAX_CANDIDATE_PATHS]> =
             subgraph.paths.iter().collect();
-        if let Ok(fast) = model_cache.solve_fast_split_candidate(snapshot, &path_refs) {
+        if let Ok(fast) = model_cache.solve_fast_split_candidate(snapshot, &path_refs, hop_cache) {
             fast_ran_fw = fast.backend == ConvexBackendUsed::DualDecompositionFrankWolfe;
             fast_kkt_globally_optimal = fast.backend == ConvexBackendUsed::BracketedKkt
                 && model_cache.all_paths_exact_analytical(&path_refs)
@@ -1346,8 +1565,14 @@ fn search_trade_with_pricer(
         }
         if !fast_kkt_globally_optimal
             && gate.admits_conic_seed()
-            && let Ok(conic) =
-                solve_clarabel_conic(snapshot, subgraph, amount_in, gate.budget(), scratch)
+            && let Ok(conic) = solve_clarabel_conic_with_cache(
+                snapshot,
+                subgraph,
+                amount_in,
+                gate.budget(),
+                scratch,
+                hop_cache,
+            )
         {
             stats.conic_iterations = stats.conic_iterations.saturating_add(conic.iterations);
             seeds.push(conic);
@@ -1372,12 +1597,15 @@ fn search_trade_with_pricer(
     }
     stats.stage2_us = gate.elapsed_us(s2_t0);
 
-    // Stage 3 & 4: Discontinuous fixed-gas active-set pruning + exact U256 sequential replay.
+    // Stage 3 & 4: Discontinuous fixed-gas active-set pruning + exact U256 sequential replay
+    // (reusing the pre-evaluated k = 1 single-path incumbents with zero duplicate replays).
     let s3_t0 = gate.now_us();
-    let search = search_active_sets_with_caches(
+    let singles_replay_us = singles.replay_us;
+    let search = search_active_sets_with_precomputed_singles(
         snapshot,
         pricer,
         &mut model_cache,
+        hop_cache,
         ctx.chain,
         subgraph,
         &seeds,
@@ -1385,10 +1613,13 @@ fn search_trade_with_pricer(
         request.max_splits,
         request.max_slippage_bps,
         u8::MAX,
-        gas_context(ctx, trade),
+        gas_ctx,
         gate,
+        singles,
     )?;
-    stats.stage3_us = gate.elapsed_us(s3_t0).saturating_sub(search.replay_us);
+    let stage3_extra_replay = search.replay_us.saturating_sub(singles_replay_us);
+    stats.stage3_us = singles_stage3_overhead_us
+        .saturating_add(gate.elapsed_us(s3_t0).saturating_sub(stage3_extra_replay));
     stats.evaluations = search.evaluations;
     stats.pruned_dust_splits = search.pruned_dust_splits;
     stats.replay_us = search.replay_us;
@@ -1411,7 +1642,15 @@ fn route_trade_finalists(
     floors: PortfolioFloors<'_>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-    let paths = trade_paths_with_pricer(scratch, ctx, snapshot, trade, Some(&mut pricer))?;
+    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+    let paths = trade_paths_with_pricer(
+        scratch,
+        ctx,
+        snapshot,
+        trade,
+        Some(&mut pricer),
+        Some(&mut hop_cache),
+    )?;
     let found = match trade.kind {
         SwapDemandKind::SpendBucket => search_trade_with_pricer(
             scratch,
@@ -1421,6 +1660,8 @@ fn route_trade_finalists(
             &paths.subgraph,
             trade.amount_in,
             &mut pricer,
+            &mut hop_cache,
+            portfolio_trade_cert_floor(ctx.request, trade, floors),
         )?
         .nonempty()?,
         SwapDemandKind::CoverDeficit { amount_out } => cover_candidates(
@@ -1431,9 +1672,19 @@ fn route_trade_finalists(
             &paths.subgraph,
             amount_out,
             &mut pricer,
+            &mut hop_cache,
         )?,
     };
-    finish_trade_finalists(ctx, snapshot, trade, &paths, found, progress, floors)
+    finish_trade_finalists(
+        ctx,
+        snapshot,
+        trade,
+        &paths,
+        found,
+        progress,
+        floors,
+        &mut hop_cache,
+    )
 }
 
 /// Candidates of an exact-output trade, each evaluated at its least input that covers
@@ -1461,14 +1712,19 @@ fn route_trade_finalists(
 /// admits. A shape whose replay fails with an error that is not about size (a malformed pool) is
 /// dropped, as Stage 3 drops it. Telemetry sums every Stage-2/3 search and counts each final
 /// evaluation; probes and evaluations are Stage-4 time.
-fn cover_candidates(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact-output cover orchestrator sharing per-trade pricer and prepared hop cache"
+)]
+fn cover_candidates<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    snapshot: &'s PoolSnapshot,
     trade: &NetExternalTrade,
     subgraph: &CandidateSubgraph,
     amount_out: U256,
     pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<TradeSearch, RoutingError> {
     let gate = ctx.gate;
     let request = ctx.request;
@@ -1485,12 +1741,15 @@ fn cover_candidates(
     memo.slippage_bps = target.slippage_bps;
     let mut stats = SearchStats::default();
     let splits_allowed = allows_splits(request, subgraph);
-    let (capacities, split_shapes) =
-        search_cover_shapes(scratch, ctx, trade, subgraph, &mut memo, &mut stats, pricer)?;
+    let (capacities, split_shapes) = search_cover_shapes(
+        scratch, ctx, trade, subgraph, target, &mut memo, &mut stats, pricer, hop_cache,
+    )?;
 
     // 5. Verify cover and price floor at the concrete input.
     let eval_t0 = gate.now_us();
-    let mut evaluated = evaluate_covering(ctx, snapshot, trade, &memo, target, &mut stats, pricer)?;
+    let mut evaluated = evaluate_covering(
+        ctx, snapshot, trade, &memo, target, &mut stats, pricer, hop_cache,
+    )?;
     let mut complete = !splits_allowed;
     let has_capped_path = capacities.iter().any(|capacity| {
         !capacity.max_out.is_zero() && capacity.max_in < ceiling.min(U256::from(u128::MAX))
@@ -1532,6 +1791,7 @@ fn cover_candidates(
                 ConvexBackendUsed::CapacitySplit,
                 amount_in,
                 pricer,
+                hop_cache,
             );
             if !evaluated.accept_repair(replay, target, amount_in)? {
                 complete = false;
@@ -1598,14 +1858,20 @@ fn allows_splits(request: &RouteRequest, subgraph: &CandidateSubgraph) -> bool {
 }
 
 /// Discovers proportional shapes at the ceiling and at the inferred cover size.
-fn search_cover_shapes(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact-output cover shape search sharing per-trade pricer and prepared hop cache"
+)]
+fn search_cover_shapes<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
     trade: &NetExternalTrade,
     subgraph: &CandidateSubgraph,
-    memo: &mut CoverMemo<'_>,
+    target_spec: CoverTarget,
+    memo: &mut CoverMemo<'s>,
     stats: &mut SearchStats,
     pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<(SmallVec<[PathCapacity; MAX_CANDIDATE_PATHS]>, u32), RoutingError> {
     let (snapshot, amount_out, ceiling) = (memo.snapshot, memo.target, memo.ceiling);
     let gate = ctx.gate;
@@ -1613,9 +1879,17 @@ fn search_cover_shapes(
     let splits_allowed = allows_splits(request, subgraph);
     let mut split_shapes = 0u32;
 
-    // 1. Every path alone.
+    // 1. Every path alone (shortest-hop first with exact 1-probe unreachable fast-exit and
+    //    2-probe dominance/tie proof on strictly monotone pool kinds).
     let probe_t0 = gate.now_us();
-    let capacities = memo.search_single_paths(&subgraph.paths);
+    let capacities = memo.search_single_paths_bounded(
+        &subgraph.paths,
+        target_spec,
+        cover_pricing(ctx, trade),
+        usize::from(request.top_m_candidates),
+        pricer,
+        hop_cache,
+    );
 
     // 2. Fill splits over the capped paths.
     if splits_allowed && gate.admits_evaluation(split_shapes) {
@@ -1627,6 +1901,7 @@ fn search_cover_shapes(
             ceiling,
             request.max_splits,
             Some((cover_pricing(ctx, trade), pricer)),
+            hop_cache,
         );
         for fill in fills {
             if !gate.admits_evaluation(split_shapes) {
@@ -1638,6 +1913,7 @@ fn search_cover_shapes(
                 ConvexBackendUsed::CapacitySplit,
                 Some(fill.full_at.min(ceiling)),
                 None,
+                hop_cache,
             );
         }
     }
@@ -1645,22 +1921,38 @@ fn search_cover_shapes(
 
     // 3. Stage 3 at the ceiling, when nothing covers yet.
     if memo.least_cover().is_none() && splits_allowed {
-        let at_ceiling =
-            search_trade_with_pricer(scratch, ctx, snapshot, trade, subgraph, ceiling, pricer)?;
+        let at_ceiling = search_trade_with_pricer(
+            scratch, ctx, snapshot, trade, subgraph, ceiling, pricer, hop_cache, None,
+        )?;
         *stats = stats.merged(at_ceiling.stats);
         let probe_t0 = gate.now_us();
-        memo.search_stage3(at_ceiling.ranked, ceiling, None, gate, &mut split_shapes);
+        memo.search_stage3(
+            at_ceiling.ranked,
+            ceiling,
+            None,
+            gate,
+            &mut split_shapes,
+            hop_cache,
+        );
         *stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
     }
 
     // 4. Splits sized for the least covering input, once more if that lowered it by over 1 bp.
     if splits_allowed && let Some(mut scale) = memo.least_cover() {
         for _ in 0..MAX_SCALE_ROUNDS {
-            let at_scale =
-                search_trade_with_pricer(scratch, ctx, snapshot, trade, subgraph, scale, pricer)?;
+            let at_scale = search_trade_with_pricer(
+                scratch, ctx, snapshot, trade, subgraph, scale, pricer, hop_cache, None,
+            )?;
             *stats = stats.merged(at_scale.stats);
             let probe_t0 = gate.now_us();
-            memo.search_stage3(at_scale.ranked, scale, Some(scale), gate, &mut split_shapes);
+            memo.search_stage3(
+                at_scale.ranked,
+                scale,
+                Some(scale),
+                gate,
+                &mut split_shapes,
+                hop_cache,
+            );
             *stats = stats.with_replay_us(gate.elapsed_us(probe_t0));
             match memo.least_cover() {
                 Some(lowered) if lowered_by_over_one_bp(scale, lowered) => scale = lowered,
@@ -1723,14 +2015,19 @@ impl CoverEvaluations {
 
 /// Replays each shape's first gross cover. A shape rejected on price gets a bounded search for
 /// the first larger input that also meets the reference floor.
-fn evaluate_covering(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact-output cover verification sharing per-trade pricer and prepared hop cache"
+)]
+fn evaluate_covering<'s>(
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    snapshot: &'s PoolSnapshot,
     trade: &NetExternalTrade,
-    memo: &CoverMemo<'_>,
+    memo: &CoverMemo<'s>,
     target: CoverTarget,
     stats: &mut SearchStats,
     pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<CoverEvaluations, RoutingError> {
     let mut evaluated = CoverEvaluations {
         candidates: Vec::with_capacity(memo.searched.len()),
@@ -1748,6 +2045,7 @@ fn evaluate_covering(
             searched.backend,
             solution.amount_in,
             pricer,
+            hop_cache,
         );
         let Some(eval) = evaluated.optional_replay(replay)? else {
             continue;
@@ -1768,6 +2066,7 @@ fn evaluate_covering(
             target,
             solution.amount_in,
             &mut evaluated.max_out,
+            hop_cache,
         )? {
             FloorSearch::Found(input) => {
                 stats.evaluations = stats.evaluations.saturating_add(1);
@@ -1779,6 +2078,7 @@ fn evaluate_covering(
                     searched.backend,
                     input,
                     pricer,
+                    hop_cache,
                 );
                 if !evaluated.accept_repair(replay, target, input)? {
                     evaluated.floor_incomplete = true;
@@ -1805,7 +2105,7 @@ struct FloorProbes<'a> {
 impl FloorProbes<'_> {
     fn quote(
         &mut self,
-        probe: &mut ShapeProbe<'_, '_>,
+        probe: &mut ShapeProbe<'_, '_, '_>,
         input: U256,
         slippage_bps: u16,
     ) -> Result<ProbeOutput, RoutingError> {
@@ -1819,14 +2119,16 @@ impl FloorProbes<'_> {
 /// A rounded reference check can alternate between passing and failing. Test the next input,
 /// then advance past any plateau below that input's reference floor. Only the search for a fixed
 /// output threshold uses bisection, under the same monotonic replay assumptions as gross cover.
-fn next_floor_cover(
-    snapshot: &PoolSnapshot,
+fn next_floor_cover<'s>(
+    snapshot: &'s PoolSnapshot,
     shape: &SplitShape,
     target: CoverTarget,
     gross_cover: U256,
     max_out: &mut U256,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<FloorSearch<U256>, RoutingError> {
-    let mut probe = ShapeProbe::new(snapshot, shape).with_hop_slippage(target.slippage_bps);
+    let mut probe = ShapeProbe::new_with_cache(snapshot, shape, hop_cache)
+        .with_hop_slippage(target.slippage_bps);
     let ceiling = target.ceiling.min(U256::from(u128::MAX));
     let one = U256::from(1u64);
     let mut input = gross_cover;
@@ -1871,7 +2173,7 @@ fn next_floor_cover(
 /// reference floor cannot fall below `fixed_floor`, so skipped inputs cannot be admissible
 /// when terminal outputs are monotone and rejections are upward-closed.
 fn next_cover_at_fixed_floor(
-    probe: &mut ShapeProbe<'_, '_>,
+    probe: &mut ShapeProbe<'_, '_, '_>,
     target: CoverTarget,
     mut short: U256,
     ceiling: U256,
@@ -1962,14 +2264,15 @@ impl<'s> CoverMemo<'s> {
         backend: ConvexBackendUsed,
         hint: Option<U256>,
         at: Option<U256>,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
     ) -> Option<CoverOutcome> {
         let shape = canonical_shape(shape, at)?;
         if let Some(known) = self.searched.iter().find(|known| known.shape == shape) {
             return known.outcome;
         }
         let outcome = {
-            let mut probe =
-                ShapeProbe::new(self.snapshot, &shape).with_hop_slippage(self.slippage_bps);
+            let mut probe = ShapeProbe::new_with_cache(self.snapshot, &shape, hop_cache)
+                .with_hop_slippage(self.slippage_bps);
             search_least_cover(self.target, self.ceiling, hint, |amount_in| {
                 probe
                     .quote(amount_in, self.slippage_bps)
@@ -1987,9 +2290,17 @@ impl<'s> CoverMemo<'s> {
 
     /// Searches every path alone, each search starting at the least cover found so far, and
     /// returns the capacity of every path that cannot cover.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "thin unpruned wrapper retained for unit test parity"
+        )
+    )]
     fn search_single_paths(
         &mut self,
         paths: &[CandidatePath],
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
     ) -> SmallVec<[PathCapacity; MAX_CANDIDATE_PATHS]> {
         let mut capacities = SmallVec::new();
         for (index, path) in paths.iter().enumerate() {
@@ -1999,6 +2310,7 @@ impl<'s> CoverMemo<'s> {
                 ConvexBackendUsed::SinglePathIncumbent,
                 hint,
                 None,
+                hop_cache,
             );
             if let Some(CoverOutcome::Unreachable {
                 max_feasible_in,
@@ -2015,6 +2327,472 @@ impl<'s> CoverMemo<'s> {
         capacities
     }
 
+    /// Searches every single path shortest-hop first with exact 1-probe unreachable fast-exit and
+    /// 2-probe dominance/tie proof on strictly monotone pool kinds (explicitly excluding
+    /// non-monotone kinds such as `CurveNg`, `CurveCrypto`, `Balancer(Stable/StableSurge/CowBPool)`,
+    /// and sub-1.0-token `AeroV2(Stable)`). Re-sorts returned `capacities` by original path index
+    /// so downstream `fill_split_shapes_with_pricer` receives bit-identical order.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exact 1-probe unreachable and 2-probe dominance/tie classification over monotone single paths"
+    )]
+    fn search_single_paths_bounded(
+        &mut self,
+        paths: &[CandidatePath],
+        target_spec: CoverTarget,
+        pricing: CoverPricing<'_>,
+        top_m: usize,
+        pricer: &mut ResolvedGasPricer<'_>,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
+    ) -> SmallVec<[PathCapacity; MAX_CANDIDATE_PATHS]> {
+        let mut order: SmallVec<[(usize, usize); MAX_CANDIDATE_PATHS]> = paths
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| (p.hops.len(), idx))
+            .collect();
+        order.sort_unstable();
+
+        let cap = self.ceiling.min(U256::from(u128::MAX));
+        let one = U256::from(1u64);
+        let mut capacities: SmallVec<[PathCapacity; MAX_CANDIDATE_PATHS]> = SmallVec::new();
+        let mut tracker = SinglePathCoverTracker::new(self.least_cover(), top_m);
+
+        for (_, orig_idx) in order {
+            let Some(path) = paths.get(orig_idx) else {
+                continue;
+            };
+            let Some(shape) = canonical_shape(single_path_shape(path), None) else {
+                continue;
+            };
+            if let Some(known) = self.searched.iter().find(|known| known.shape == shape) {
+                if let Some(CoverOutcome::Unreachable {
+                    max_feasible_in,
+                    max_out,
+                }) = known.outcome
+                {
+                    capacities.push(PathCapacity {
+                        index: orig_idx,
+                        max_in: max_feasible_in,
+                        max_out,
+                    });
+                }
+                continue;
+            }
+
+            // Fail closed to full unpruned `search_least_cover` for any non-monotone pool kind.
+            if !monotone_path_safe(self.snapshot, path) {
+                let outcome = run_single_path_full_search(
+                    self.snapshot,
+                    &shape,
+                    self.target,
+                    self.ceiling,
+                    tracker.least_in,
+                    self.slippage_bps,
+                    hop_cache,
+                );
+                self.searched.push(SearchedShape {
+                    shape,
+                    backend: ConvexBackendUsed::SinglePathIncumbent,
+                    outcome,
+                });
+                match outcome {
+                    Some(CoverOutcome::Covered(solution)) => {
+                        tracker.record(
+                            self.snapshot,
+                            target_spec,
+                            pricing,
+                            path,
+                            solution,
+                            pricer,
+                            hop_cache,
+                        );
+                    }
+                    Some(CoverOutcome::Unreachable {
+                        max_feasible_in,
+                        max_out,
+                    }) => {
+                        capacities.push(PathCapacity {
+                            index: orig_idx,
+                            max_in: max_feasible_in,
+                            max_out,
+                        });
+                    }
+                    None => {}
+                }
+                continue;
+            }
+
+            if let Some(worst_cost) = tracker.worst_cost() {
+                let g_min = pricing.fee_floor_for_single_path(self.snapshot, pricer, path);
+                let cost_bound = worst_cost.saturating_sub(g_min);
+                // Taking `.max(least_in)` guarantees that any path with `amount_in <= least_in`
+                // is never skipped, keeping `memo.least_cover()` (Stage 4 scale) bit-identical!
+                let bound = tracker
+                    .least_in
+                    .map_or(cost_bound, |lc| cost_bound.max(lc))
+                    .min(cap)
+                    .max(one);
+
+                let probe_bound =
+                    probe_single_point(self.snapshot, &shape, bound, self.slippage_bps, hop_cache);
+                match probe_bound {
+                    SingleProbeResult::Fatal => {
+                        self.searched.push(SearchedShape {
+                            shape,
+                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                            outcome: None,
+                        });
+                    }
+                    SingleProbeResult::Feasible(out_b) if out_b.floor < self.target => {
+                        if bound == cap {
+                            let outcome = CoverOutcome::Unreachable {
+                                max_feasible_in: cap,
+                                max_out: out_b.floor,
+                            };
+                            self.searched.push(SearchedShape {
+                                shape,
+                                backend: ConvexBackendUsed::SinglePathIncumbent,
+                                outcome: Some(outcome),
+                            });
+                            capacities.push(PathCapacity {
+                                index: orig_idx,
+                                max_in: cap,
+                                max_out: out_b.floor,
+                            });
+                        } else {
+                            // Strictly dominated (`x >= bound + 1 => cost > worst_cost` AND
+                            // `x > least_in`). One probe at `cap` classifies uncapped-cover (skip!)
+                            // vs uncapped-unreachable (`capacities`) vs capped (full search).
+                            match probe_single_point(
+                                self.snapshot,
+                                &shape,
+                                cap,
+                                self.slippage_bps,
+                                hop_cache,
+                            ) {
+                                SingleProbeResult::Feasible(out_c)
+                                    if out_c.floor >= self.target =>
+                                {
+                                    // Uncapped dominated cover: skip cleanly without bisection!
+                                }
+                                SingleProbeResult::Feasible(out_c) => {
+                                    let outcome = CoverOutcome::Unreachable {
+                                        max_feasible_in: cap,
+                                        max_out: out_c.floor,
+                                    };
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome: Some(outcome),
+                                    });
+                                    capacities.push(PathCapacity {
+                                        index: orig_idx,
+                                        max_in: cap,
+                                        max_out: out_c.floor,
+                                    });
+                                }
+                                SingleProbeResult::Rejected => {
+                                    // Capped below `cap`: run full search to recover exact `max_in`.
+                                    let outcome = run_single_path_full_search(
+                                        self.snapshot,
+                                        &shape,
+                                        self.target,
+                                        self.ceiling,
+                                        Some(bound),
+                                        self.slippage_bps,
+                                        hop_cache,
+                                    );
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome,
+                                    });
+                                    match outcome {
+                                        Some(CoverOutcome::Covered(solution)) => {
+                                            tracker.record(
+                                                self.snapshot,
+                                                target_spec,
+                                                pricing,
+                                                path,
+                                                solution,
+                                                pricer,
+                                                hop_cache,
+                                            );
+                                        }
+                                        Some(CoverOutcome::Unreachable {
+                                            max_feasible_in,
+                                            max_out,
+                                        }) => {
+                                            capacities.push(PathCapacity {
+                                                index: orig_idx,
+                                                max_in: max_feasible_in,
+                                                max_out,
+                                            });
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                SingleProbeResult::Fatal => {
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    SingleProbeResult::Feasible(out_b) => {
+                        // `bound` covers! Check `bound - 1` for an exact 2-probe tie proof.
+                        if bound == one {
+                            let solution = ExactOutSolution {
+                                amount_in: one,
+                                amount_out: out_b.floor,
+                                iterations: 0,
+                            };
+                            self.searched.push(SearchedShape {
+                                shape,
+                                backend: ConvexBackendUsed::SinglePathIncumbent,
+                                outcome: Some(CoverOutcome::Covered(solution)),
+                            });
+                            tracker.record(
+                                self.snapshot,
+                                target_spec,
+                                pricing,
+                                path,
+                                solution,
+                                pricer,
+                                hop_cache,
+                            );
+                        } else {
+                            let prev = bound.saturating_sub(one);
+                            match probe_single_point(
+                                self.snapshot,
+                                &shape,
+                                prev,
+                                self.slippage_bps,
+                                hop_cache,
+                            ) {
+                                SingleProbeResult::Feasible(out_prev)
+                                    if out_prev.floor < self.target =>
+                                {
+                                    // Mathematically proven exact 1-wei least cover in 2 probes!
+                                    let solution = ExactOutSolution {
+                                        amount_in: bound,
+                                        amount_out: out_b.floor,
+                                        iterations: 1,
+                                    };
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome: Some(CoverOutcome::Covered(solution)),
+                                    });
+                                    tracker.record(
+                                        self.snapshot,
+                                        target_spec,
+                                        pricing,
+                                        path,
+                                        solution,
+                                        pricer,
+                                        hop_cache,
+                                    );
+                                }
+                                SingleProbeResult::Feasible(_) => {
+                                    // Strictly beats `bound`: bisect tightly inside `1..=prev`.
+                                    let outcome = run_single_path_full_search(
+                                        self.snapshot,
+                                        &shape,
+                                        self.target,
+                                        prev,
+                                        tracker.least_in.map(|lc| lc.min(prev)),
+                                        self.slippage_bps,
+                                        hop_cache,
+                                    );
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome,
+                                    });
+                                    if let Some(CoverOutcome::Covered(solution)) = outcome {
+                                        tracker.record(
+                                            self.snapshot,
+                                            target_spec,
+                                            pricing,
+                                            path,
+                                            solution,
+                                            pricer,
+                                            hop_cache,
+                                        );
+                                    }
+                                }
+                                SingleProbeResult::Rejected => {
+                                    let outcome = run_single_path_full_search(
+                                        self.snapshot,
+                                        &shape,
+                                        self.target,
+                                        self.ceiling,
+                                        tracker.least_in,
+                                        self.slippage_bps,
+                                        hop_cache,
+                                    );
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome,
+                                    });
+                                    match outcome {
+                                        Some(CoverOutcome::Covered(solution)) => {
+                                            tracker.record(
+                                                self.snapshot,
+                                                target_spec,
+                                                pricing,
+                                                path,
+                                                solution,
+                                                pricer,
+                                                hop_cache,
+                                            );
+                                        }
+                                        Some(CoverOutcome::Unreachable {
+                                            max_feasible_in,
+                                            max_out,
+                                        }) => {
+                                            capacities.push(PathCapacity {
+                                                index: orig_idx,
+                                                max_in: max_feasible_in,
+                                                max_out,
+                                            });
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                SingleProbeResult::Fatal => {
+                                    self.searched.push(SearchedShape {
+                                        shape,
+                                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                                        outcome: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    SingleProbeResult::Rejected => {
+                        let outcome = run_single_path_full_search(
+                            self.snapshot,
+                            &shape,
+                            self.target,
+                            self.ceiling,
+                            tracker.least_in,
+                            self.slippage_bps,
+                            hop_cache,
+                        );
+                        self.searched.push(SearchedShape {
+                            shape,
+                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                            outcome,
+                        });
+                        match outcome {
+                            Some(CoverOutcome::Covered(solution)) => {
+                                tracker.record(
+                                    self.snapshot,
+                                    target_spec,
+                                    pricing,
+                                    path,
+                                    solution,
+                                    pricer,
+                                    hop_cache,
+                                );
+                            }
+                            Some(CoverOutcome::Unreachable {
+                                max_feasible_in,
+                                max_out,
+                            }) => {
+                                capacities.push(PathCapacity {
+                                    index: orig_idx,
+                                    max_in: max_feasible_in,
+                                    max_out,
+                                });
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            } else {
+                // Fewer than `top_m` admissible single-path covers so far: 1 probe at `cap`
+                // short-circuits unreachable monotone paths in 1 probe instead of `cap_bits`!
+                match probe_single_point(self.snapshot, &shape, cap, self.slippage_bps, hop_cache) {
+                    SingleProbeResult::Feasible(out_c) if out_c.floor < self.target => {
+                        let outcome = CoverOutcome::Unreachable {
+                            max_feasible_in: cap,
+                            max_out: out_c.floor,
+                        };
+                        self.searched.push(SearchedShape {
+                            shape,
+                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                            outcome: Some(outcome),
+                        });
+                        capacities.push(PathCapacity {
+                            index: orig_idx,
+                            max_in: cap,
+                            max_out: out_c.floor,
+                        });
+                    }
+                    SingleProbeResult::Feasible(_) | SingleProbeResult::Rejected => {
+                        let outcome = run_single_path_full_search(
+                            self.snapshot,
+                            &shape,
+                            self.target,
+                            self.ceiling,
+                            tracker.least_in,
+                            self.slippage_bps,
+                            hop_cache,
+                        );
+                        self.searched.push(SearchedShape {
+                            shape,
+                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                            outcome,
+                        });
+                        match outcome {
+                            Some(CoverOutcome::Covered(solution)) => {
+                                tracker.record(
+                                    self.snapshot,
+                                    target_spec,
+                                    pricing,
+                                    path,
+                                    solution,
+                                    pricer,
+                                    hop_cache,
+                                );
+                            }
+                            Some(CoverOutcome::Unreachable {
+                                max_feasible_in,
+                                max_out,
+                            }) => {
+                                capacities.push(PathCapacity {
+                                    index: orig_idx,
+                                    max_in: max_feasible_in,
+                                    max_out,
+                                });
+                            }
+                            None => {}
+                        }
+                    }
+                    SingleProbeResult::Fatal => {
+                        self.searched.push(SearchedShape {
+                            shape,
+                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                            outcome: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Re-sort by original subgraph path index so downstream `fill_split_shapes_with_pricer`
+        // receives bit-identical deterministic ordering.
+        capacities.sort_unstable_by_key(|c| c.index);
+        capacities
+    }
+
     /// Searches the split shapes of a Stage-3 ranking made at `at`, starting at `hint`, while
     /// the gate admits them; shapes already searched cost nothing.
     fn search_stage3(
@@ -2024,6 +2802,7 @@ impl<'s> CoverMemo<'s> {
         hint: Option<U256>,
         gate: &BudgetGate<'_>,
         split_shapes: &mut u32,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
     ) {
         for eval in ranked {
             let Some(shape) = canonical_shape(eval.shape, Some(at)) else {
@@ -2036,7 +2815,7 @@ impl<'s> CoverMemo<'s> {
                 break;
             }
             *split_shapes = split_shapes.saturating_add(1);
-            self.search(shape, eval.backend, hint, None);
+            self.search(shape, eval.backend, hint, None, hop_cache);
         }
     }
 
@@ -2165,19 +2944,32 @@ fn fill_split_shapes(
 ) -> SmallVec<[FillSplit; 4]> {
     let mut pricer = pricing.map(|p| ResolvedGasPricer::new(p.snapshot));
     let combined = pricing.zip(pricer.as_mut());
+    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
     fill_split_shapes_with_pricer(
-        snapshot, paths, capacities, target, ceiling, max_splits, combined,
+        snapshot,
+        paths,
+        capacities,
+        target,
+        ceiling,
+        max_splits,
+        combined,
+        &mut hop_cache,
     )
 }
 
-fn fill_split_shapes_with_pricer(
-    snapshot: &PoolSnapshot,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fill split search sharing per-trade pricer and prepared hop cache"
+)]
+fn fill_split_shapes_with_pricer<'s>(
+    snapshot: &'s PoolSnapshot,
     paths: &[CandidatePath],
     capacities: &[PathCapacity],
     target: U256,
     ceiling: U256,
     max_splits: u8,
     mut pricing: Option<(CoverPricing<'_>, &mut ResolvedGasPricer<'_>)>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> SmallVec<[FillSplit; 4]> {
     let range = ceiling.min(U256::from(u128::MAX));
     let mut capped: SmallVec<[CappedLeg<'_>; MAX_CANDIDATE_PATHS]> = capacities
@@ -2228,7 +3020,15 @@ fn fill_split_shapes_with_pricer(
     }
     let (fill, rest, least) = loop {
         let pricing_ref = pricing.as_mut().map(|(c, p)| (*c, &mut **p));
-        if let Some(fill) = with_remainder(snapshot, paths, &head, target, range, pricing_ref) {
+        if let Some(fill) = with_remainder(
+            snapshot,
+            paths,
+            &head,
+            target,
+            range,
+            pricing_ref,
+            hop_cache,
+        ) {
             break fill;
         }
         if head.pop().is_none() {
@@ -2245,8 +3045,15 @@ fn fill_split_shapes_with_pricer(
     if kept > 0 && kept < head.len() {
         head.truncate(kept);
         let pricing_ref = pricing.as_mut().map(|(c, p)| (*c, &mut **p));
-        if let Some((fill, ..)) = with_remainder(snapshot, paths, &head, target, range, pricing_ref)
-        {
+        if let Some((fill, ..)) = with_remainder(
+            snapshot,
+            paths,
+            &head,
+            target,
+            range,
+            pricing_ref,
+            hop_cache,
+        ) {
             fills.push(fill);
         }
     }
@@ -2257,13 +3064,14 @@ fn fill_split_shapes_with_pricer(
 /// `target` alone for least below `range` (each candidate's search starting at the least found
 /// so far), weighted by that input; with the rest and that input. `None` when `head` is empty,
 /// spends the range, or no path buys the rest.
-fn with_remainder(
-    snapshot: &PoolSnapshot,
+fn with_remainder<'s>(
+    snapshot: &'s PoolSnapshot,
     paths: &[CandidatePath],
     head: &[CappedLeg<'_>],
     target: U256,
     range: U256,
     mut pricing: Option<(CoverPricing<'_>, &mut ResolvedGasPricer<'_>)>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Option<(FillSplit, U256, U256)> {
     let spent = head
         .iter()
@@ -2284,7 +3092,8 @@ fn with_remainder(
             continue;
         }
         let alone = single_path_shape(path);
-        let mut probe = ShapeProbe::new(snapshot, &alone).with_hop_slippage(slippage);
+        let mut probe =
+            ShapeProbe::new_with_cache(snapshot, &alone, hop_cache).with_hop_slippage(slippage);
         let hint = best.map(|(_, least, _)| least);
         let Ok(CoverOutcome::Covered(solution)) =
             search_least_cover(rest, budget, hint, |amount_in| {
@@ -2430,6 +3239,186 @@ struct CoverPricing<'a> {
     slippage_bps: u16,
 }
 
+struct SinglePathCoverTracker {
+    best_costs: SmallVec<[U256; 8]>,
+    least_in: Option<U256>,
+    top_m: usize,
+}
+
+impl SinglePathCoverTracker {
+    fn new(least_in: Option<U256>, top_m: usize) -> Self {
+        Self {
+            best_costs: SmallVec::new(),
+            least_in,
+            top_m,
+        }
+    }
+
+    fn worst_cost(&self) -> Option<U256> {
+        if self.top_m == 0 || self.best_costs.len() < self.top_m {
+            return None;
+        }
+        self.best_costs.get(self.top_m.saturating_sub(1)).copied()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records admissible single-path exact-output covers into the bounded top-M cost tracker"
+    )]
+    fn record<'s>(
+        &mut self,
+        snapshot: &'s PoolSnapshot,
+        target_spec: CoverTarget,
+        pricing: CoverPricing<'_>,
+        path: &CandidatePath,
+        solution: ExactOutSolution,
+        pricer: &mut ResolvedGasPricer<'_>,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
+    ) {
+        self.least_in = Some(
+            self.least_in
+                .map_or(solution.amount_in, |prev| prev.min(solution.amount_in)),
+        );
+        if self.top_m == 0 {
+            return;
+        }
+        let probe_out = ProbeOutput {
+            amount: solution.amount_out,
+            floor: solution.amount_out,
+        };
+        if !target_spec.admits(solution.amount_in, probe_out) {
+            return;
+        }
+        if let Ok(cost) = pricing.cost_for_single_path_with_cache(
+            snapshot,
+            pricer,
+            hop_cache,
+            path,
+            solution.amount_in,
+        ) {
+            self.best_costs.push(cost);
+            self.best_costs.sort_unstable();
+            self.best_costs.truncate(self.top_m);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SingleProbeResult {
+    Feasible(ProbeOutput),
+    Rejected,
+    Fatal,
+}
+
+fn probe_single_point<'s>(
+    snapshot: &'s PoolSnapshot,
+    shape: &SplitShape,
+    amount_in: U256,
+    slippage_bps: u16,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+) -> SingleProbeResult {
+    let mut probe =
+        ShapeProbe::new_with_cache(snapshot, shape, hop_cache).with_hop_slippage(slippage_bps);
+    match probe.quote(amount_in, slippage_bps) {
+        Ok(out) => SingleProbeResult::Feasible(out),
+        Err(err) if err.is_trade_local() => SingleProbeResult::Rejected,
+        Err(_) => SingleProbeResult::Fatal,
+    }
+}
+
+fn run_single_path_full_search<'s>(
+    snapshot: &'s PoolSnapshot,
+    shape: &SplitShape,
+    target: U256,
+    ceiling: U256,
+    hint: Option<U256>,
+    slippage_bps: u16,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+) -> Option<CoverOutcome> {
+    let mut probe =
+        ShapeProbe::new_with_cache(snapshot, shape, hop_cache).with_hop_slippage(slippage_bps);
+    search_least_cover(target, ceiling, hint, |amount_in| {
+        probe.quote(amount_in, slippage_bps).map(|out| out.floor)
+    })
+    .ok()
+}
+
+/// Returns `true` iff every hop along `path` belongs to a strictly monotone exact-input replay
+/// pool kind with upward-closed rejections (explicitly excluding `CurveNg`, `CurveCrypto`,
+/// `Balancer(Stable | StableSurge | CowBPool)`, sub-1.0-token `AeroV2(Stable)`, `Pendle`,
+/// `GyroElliptic`, `DiscreteBin`, `ProactivePmm`, and `ShiftedCp(FluidDex | CarbonAsym)`).
+fn monotone_path_safe(snapshot: &PoolSnapshot, path: &CandidatePath) -> bool {
+    if path.hops.is_empty() || !path_supports_readonly_eval(snapshot, &path.hops) {
+        return false;
+    }
+    for &hop in &path.hops {
+        let Some(loc) = snapshot.csr.locator(hop.pool_id) else {
+            return false;
+        };
+        if loc.flags.contains(PoolFlags::PAUSED) {
+            return false;
+        }
+        let Ok(row) = usize::try_from(loc.row_index) else {
+            return false;
+        };
+        let safe = match loc.protocol_tag {
+            PoolKindTag::UniV2 | PoolKindTag::UniV3 | PoolKindTag::AeroCl => true,
+            PoolKindTag::UniV4 => snapshot
+                .uni_v4
+                .hook_policy
+                .get(row)
+                .is_some_and(|&policy| policy == HookPolicy::Hookless),
+            PoolKindTag::AeroV2 => match snapshot.aero_v2.curve_kind.get(row).copied() {
+                Some(SolidlyCurveKind::Volatile) => true,
+                Some(SolidlyCurveKind::Stable) => {
+                    // Require normalized reserves >= 1.0 token (`r >= dec_scale`) to stay strictly
+                    // outside the sub-1.0 WAD precision regime documented in `exact_out.rs`.
+                    let r0 = snapshot.aero_v2.reserve0.get(row).map(|v| v.to_u256());
+                    let r1 = snapshot.aero_v2.reserve1.get(row).map(|v| v.to_u256());
+                    let d0 = snapshot.aero_v2.dec0_scale.get(row).map(|v| v.to_u256());
+                    let d1 = snapshot.aero_v2.dec1_scale.get(row).map(|v| v.to_u256());
+                    matches!(
+                        (r0, r1, d0, d1),
+                        (Some(r0), Some(r1), Some(d0), Some(d1))
+                            if !d0.is_zero() && !d1.is_zero() && r0 >= d0 && r1 >= d1
+                    )
+                }
+                None => false,
+            },
+            PoolKindTag::Balancer => matches!(
+                snapshot.balancer.flavor_at(row),
+                Some(BalancerFlavor::Weighted | BalancerFlavor::ReClamm)
+            ),
+            PoolKindTag::Erc4626 => matches!(
+                snapshot.erc4626.mode_at(row),
+                Some(
+                    WrapperMode::Standard4626
+                        | WrapperMode::OneWayMintOnly
+                        | WrapperMode::LinearRate
+                )
+            ),
+            PoolKindTag::ShiftedCp => matches!(
+                snapshot.shifted_cp.flavor.get(row).copied(),
+                Some(
+                    ShiftedFlavor::KyberDmm
+                        | ShiftedFlavor::SmardexFictitious
+                        | ShiftedFlavor::BancorV3
+                )
+            ),
+            PoolKindTag::CurveNg
+            | PoolKindTag::CurveCrypto
+            | PoolKindTag::Pendle
+            | PoolKindTag::GyroElliptic
+            | PoolKindTag::DiscreteBin
+            | PoolKindTag::ProactivePmm => false,
+        };
+        if !safe {
+            return false;
+        }
+    }
+    true
+}
+
 impl CoverPricing<'_> {
     fn cost_with_pricer(
         self,
@@ -2447,6 +3436,58 @@ impl CoverPricing<'_> {
         )?;
         let (_, fee) = price_execution_layout(working, self.gas, &replay.legs)?;
         exact_out_cost_with_pricer(pricer, self.token_in, replay.total_amount_in, fee)
+    }
+
+    fn cost_for_single_path_with_cache<'s>(
+        self,
+        working: &'s PoolSnapshot,
+        pricer: &mut ResolvedGasPricer<'_>,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
+        path: &CandidatePath,
+        amount_in: U256,
+    ) -> Result<U256, RoutingError> {
+        let has_step_gas_pool = path.hops.iter().any(|hop| {
+            working.csr.locator(hop.pool_id).is_none_or(|loc| {
+                matches!(
+                    loc.protocol_tag,
+                    PoolKindTag::UniV3
+                        | PoolKindTag::AeroCl
+                        | PoolKindTag::UniV4
+                        | PoolKindTag::DiscreteBin
+                )
+            })
+        });
+        if !has_step_gas_pool
+            && let Some(fee_wei) = min_single_path_fee_wei(working, self.chain, self.gas, path)
+        {
+            return exact_out_cost_with_pricer(pricer, self.token_in, amount_in, fee_wei);
+        }
+        let replay = crate::replay::replay_weighted_split_at_guaranteed_inputs_with_cache(
+            working,
+            self.chain,
+            &[path],
+            &[1u64],
+            amount_in,
+            self.slippage_bps,
+            hop_cache,
+        )?;
+        let (_, fee_wei) = price_execution_layout(working, self.gas, &replay.legs)?;
+        exact_out_cost_with_pricer(pricer, self.token_in, replay.total_amount_in, fee_wei)
+    }
+
+    fn fee_floor_for_single_path(
+        self,
+        working: &PoolSnapshot,
+        pricer: &mut ResolvedGasPricer<'_>,
+        path: &CandidatePath,
+    ) -> U256 {
+        min_single_path_fee_wei(working, self.chain, self.gas, path)
+            .and_then(|fee_wei| {
+                pricer
+                    .convert_wei_to_token_units_ceil(fee_wei, self.token_in)
+                    .ok()
+            })
+            .unwrap_or(U256::ZERO)
     }
 }
 
@@ -2547,14 +3588,19 @@ fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(
 
 /// Takes the first of `found`'s candidates whose floors reach every contributor's reference
 /// floor (`enforce_reference_floors`), or reports the first breach.
-fn finish_trade_finalists(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "finalist assembly sharing per-trade prepared hop quote cache"
+)]
+fn finish_trade_finalists<'s>(
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    snapshot: &'s PoolSnapshot,
     trade: &NetExternalTrade,
     paths: &TradePaths,
     found: TradeSearch,
     progress: Progress,
     floors: PortfolioFloors<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
     let TradeSearch { ranked, stats } = found;
     let total_us = ctx.gate.elapsed_us(progress.total_start);
@@ -2588,10 +3634,11 @@ fn finish_trade_finalists(
         let best_spot_out = match cached_spot {
             Some((cached_in, cached_out)) if cached_in == eval.replay.total_amount_in => cached_out,
             _ => {
-                let computed = best_spot_reference_output(
+                let computed = best_spot_reference_output_with_cache(
                     snapshot,
                     &paths.subgraph.paths,
                     eval.replay.total_amount_in,
+                    hop_cache,
                 );
                 cached_spot = Some((eval.replay.total_amount_in, computed));
                 computed
@@ -2654,19 +3701,25 @@ fn enforce_cow_trade_floors(
 }
 
 /// Evaluates `shape`, gas included, at `amount_in`.
-fn evaluate_shape_at(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shape evaluator sharing per-trade pricer and prepared hop cache"
+)]
+fn evaluate_shape_at<'s>(
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    snapshot: &'s PoolSnapshot,
     trade: &NetExternalTrade,
     shape: &SplitShape,
     backend: ConvexBackendUsed,
     amount_in: U256,
     pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
     let paths: SmallVec<[&CandidatePath; 8]> = shape.paths.iter().collect();
-    evaluate_active_set_with_pricer(
+    evaluate_active_set_with_pricer_and_cache(
         snapshot,
         pricer,
+        hop_cache,
         ctx.chain,
         &paths,
         &shape.weights,
@@ -2706,9 +3759,19 @@ fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct UndoCheckpoint {
+    entries: usize,
+    u256_cursor: usize,
+    u128_cursor: usize,
+}
+
 #[derive(Default)]
 struct PoolStateUndoLog {
     entries: SmallVec<[(PoolId, SavedPoolRowState); 16]>,
+    u256_buf: Vec<U256Bytes>,
+    u128_buf: Vec<u128>,
+    frames: SmallVec<[UndoCheckpoint; 8]>,
 }
 
 struct SavedErc4626 {
@@ -2778,8 +3841,9 @@ struct SavedDiscreteBin {
     vol_ref: SavedLazyVecSlot<u32>,
     last_update: SavedLazyVecSlot<u64>,
     bins_start: usize,
-    reserve_x: Box<[u128]>,
-    reserve_y: Box<[u128]>,
+    x_buf_start: usize,
+    y_buf_start: usize,
+    bin_len: usize,
 }
 
 struct SavedProactivePmm {
@@ -2821,12 +3885,14 @@ enum SavedPoolRowState {
     CurveNg {
         row: usize,
         range_start: usize,
-        balances: Box<[U256Bytes]>,
+        buf_start: usize,
+        buf_len: usize,
         lp_total_supply: Option<U256Bytes>,
     },
     Balancer {
         range_start: usize,
-        balances: Box<[U256Bytes]>,
+        buf_start: usize,
+        buf_len: usize,
     },
     Pendle {
         row: usize,
@@ -2839,11 +3905,13 @@ enum SavedPoolRowState {
         row: usize,
         d: Option<U256Bytes>,
         range_start: usize,
-        balances: Box<[U256Bytes]>,
+        buf_start: usize,
+        buf_len: usize,
     },
     GyroElliptic {
         range_start: usize,
-        balances: Box<[U256Bytes]>,
+        buf_start: usize,
+        buf_len: usize,
     },
     DiscreteBin(Box<SavedDiscreteBin>),
     ProactivePmm(Box<SavedProactivePmm>),
@@ -2851,6 +3919,38 @@ enum SavedPoolRowState {
 }
 
 impl PoolStateUndoLog {
+    fn frame_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn current_frame_start(&self) -> usize {
+        self.frames.last().map_or(0, |cp| cp.entries)
+    }
+
+    fn collect_mutated_scores(&self, working: &PoolSnapshot) -> SmallVec<[(PoolId, u64); 16]> {
+        let mut out: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
+        for &(pid, _) in &self.entries {
+            if !out.iter().any(|&(existing, _)| existing == pid) {
+                out.push((pid, normalized_pool_score(working, pid)));
+            }
+        }
+        out
+    }
+
+    fn push_frame(&mut self) {
+        self.frames.push(UndoCheckpoint {
+            entries: self.entries.len(),
+            u256_cursor: self.u256_buf.len(),
+            u128_cursor: self.u128_buf.len(),
+        });
+    }
+
+    fn push_u256_slice(&mut self, slice: &[U256Bytes]) -> (usize, usize) {
+        let start = self.u256_buf.len();
+        self.u256_buf.extend_from_slice(slice);
+        (start, slice.len())
+    }
+
     fn record_pool(&mut self, snapshot: &PoolSnapshot, pool_id: PoolId) {
         if let Some(base_pool) = self.record_single_pool(snapshot, pool_id) {
             let _ = self.record_single_pool(snapshot, base_pool);
@@ -2862,7 +3962,14 @@ impl PoolStateUndoLog {
         reason = "exhaustive sparse pre-mutation capture across all 14 PoolKindTag SoA partitions"
     )]
     fn record_single_pool(&mut self, snapshot: &PoolSnapshot, pool_id: PoolId) -> Option<PoolId> {
-        if self.entries.iter().any(|(pid, _)| *pid == pool_id) {
+        let frame_start = self.current_frame_start();
+        if self
+            .entries
+            .get(frame_start..)
+            .unwrap_or_default()
+            .iter()
+            .any(|(pid, _)| *pid == pool_id)
+        {
             return None;
         }
         let loc = snapshot.csr.locator(pool_id)?;
@@ -2931,10 +4038,12 @@ impl PoolStateUndoLog {
                 };
                 let end = start.checked_add(len)?;
                 let slice = snapshot.curve_ng.balances.get(start..end)?;
+                let (buf_start, buf_len) = self.push_u256_slice(slice);
                 SavedPoolRowState::CurveNg {
                     row,
                     range_start: start,
-                    balances: slice.to_vec().into_boxed_slice(),
+                    buf_start,
+                    buf_len,
                     lp_total_supply: snapshot.curve_ng.lp_total_supply.get(row).copied(),
                 }
             }
@@ -2947,9 +4056,11 @@ impl PoolStateUndoLog {
                 };
                 let end = start.checked_add(len)?;
                 let slice = snapshot.balancer.balances.get(start..end)?;
+                let (buf_start, buf_len) = self.push_u256_slice(slice);
                 SavedPoolRowState::Balancer {
                     range_start: start,
-                    balances: slice.to_vec().into_boxed_slice(),
+                    buf_start,
+                    buf_len,
                 }
             }
             PoolKindTag::Pendle => {
@@ -2999,11 +4110,13 @@ impl PoolStateUndoLog {
                 };
                 let end = start.checked_add(len)?;
                 let slice = snapshot.curve_crypto.balances.get(start..end)?;
+                let (buf_start, buf_len) = self.push_u256_slice(slice);
                 SavedPoolRowState::CurveCrypto {
                     row,
                     d: snapshot.curve_crypto.d.get(row).copied(),
                     range_start: start,
-                    balances: slice.to_vec().into_boxed_slice(),
+                    buf_start,
+                    buf_len,
                 }
             }
             PoolKindTag::GyroElliptic => {
@@ -3015,9 +4128,11 @@ impl PoolStateUndoLog {
                 };
                 let end = start.checked_add(len)?;
                 let slice = snapshot.gyro.balances.get(start..end)?;
+                let (buf_start, buf_len) = self.push_u256_slice(slice);
                 SavedPoolRowState::GyroElliptic {
                     range_start: start,
-                    balances: slice.to_vec().into_boxed_slice(),
+                    buf_start,
+                    buf_len,
                 }
             }
             PoolKindTag::DiscreteBin => {
@@ -3041,6 +4156,10 @@ impl PoolStateUndoLog {
                 ) else {
                     return None;
                 };
+                let x_buf_start = self.u128_buf.len();
+                self.u128_buf.extend_from_slice(rx);
+                let y_buf_start = self.u128_buf.len();
+                self.u128_buf.extend_from_slice(ry);
                 SavedPoolRowState::DiscreteBin(Box::new(SavedDiscreteBin {
                     row,
                     active_id,
@@ -3049,8 +4168,9 @@ impl PoolStateUndoLog {
                     vol_ref: SavedLazyVecSlot::capture(&t.volatility_reference, row),
                     last_update: SavedLazyVecSlot::capture(&t.time_of_last_update, row),
                     bins_start: start,
-                    reserve_x: rx.to_vec().into_boxed_slice(),
-                    reserve_y: ry.to_vec().into_boxed_slice(),
+                    x_buf_start,
+                    y_buf_start,
+                    bin_len: len,
                 }))
             }
             PoolKindTag::ProactivePmm => {
@@ -3098,12 +4218,34 @@ impl PoolStateUndoLog {
         immediate_base
     }
 
+    #[cfg(test)]
+    fn rollback(&mut self, working: &mut PoolSnapshot) {
+        self.frames.clear();
+        self.rollback_to_checkpoint(
+            working,
+            UndoCheckpoint {
+                entries: 0,
+                u256_cursor: 0,
+                u128_cursor: 0,
+            },
+        );
+    }
+
+    fn rollback_to_depth(&mut self, working: &mut PoolSnapshot, target_depth: usize) {
+        let Some(&cp) = self.frames.get(target_depth) else {
+            return;
+        };
+        self.frames.truncate(target_depth);
+        self.rollback_to_checkpoint(working, cp);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "exhaustive sparse rollback across all 14 PoolKindTag SoA partitions"
     )]
-    fn rollback(&mut self, working: &mut PoolSnapshot) {
-        for (_, saved) in self.entries.drain(..).rev() {
+    fn rollback_to_checkpoint(&mut self, working: &mut PoolSnapshot, cp: UndoCheckpoint) {
+        let had_entries = self.entries.len() > cp.entries;
+        for (_, saved) in self.entries.drain(cp.entries..).rev() {
             match saved {
                 SavedPoolRowState::UniV2 {
                     row,
@@ -3164,13 +4306,18 @@ impl PoolStateUndoLog {
                 SavedPoolRowState::CurveNg {
                     row,
                     range_start,
-                    balances,
+                    buf_start,
+                    buf_len,
                     lp_total_supply,
                 } => {
-                    if let Some(end) = range_start.checked_add(balances.len())
-                        && let Some(dst) = working.curve_ng.balances.get_mut(range_start..end)
-                    {
-                        dst.copy_from_slice(&balances);
+                    if let (Some(dst_end), Some(src_end)) = (
+                        range_start.checked_add(buf_len),
+                        buf_start.checked_add(buf_len),
+                    ) && let (Some(dst), Some(src)) = (
+                        working.curve_ng.balances.get_mut(range_start..dst_end),
+                        self.u256_buf.get(buf_start..src_end),
+                    ) {
+                        dst.copy_from_slice(src);
                     }
                     if let (Some(v), Some(s)) = (
                         lp_total_supply,
@@ -3181,12 +4328,17 @@ impl PoolStateUndoLog {
                 }
                 SavedPoolRowState::Balancer {
                     range_start,
-                    balances,
+                    buf_start,
+                    buf_len,
                 } => {
-                    if let Some(end) = range_start.checked_add(balances.len())
-                        && let Some(dst) = working.balancer.balances.get_mut(range_start..end)
-                    {
-                        dst.copy_from_slice(&balances);
+                    if let (Some(dst_end), Some(src_end)) = (
+                        range_start.checked_add(buf_len),
+                        buf_start.checked_add(buf_len),
+                    ) && let (Some(dst), Some(src)) = (
+                        working.balancer.balances.get_mut(range_start..dst_end),
+                        self.u256_buf.get(buf_start..src_end),
+                    ) {
+                        dst.copy_from_slice(src);
                     }
                 }
                 SavedPoolRowState::Pendle {
@@ -3223,25 +4375,35 @@ impl PoolStateUndoLog {
                     row,
                     d,
                     range_start,
-                    balances,
+                    buf_start,
+                    buf_len,
                 } => {
                     if let (Some(v), Some(s)) = (d, working.curve_crypto.d.get_mut(row)) {
                         *s = v;
                     }
-                    if let Some(end) = range_start.checked_add(balances.len())
-                        && let Some(dst) = working.curve_crypto.balances.get_mut(range_start..end)
-                    {
-                        dst.copy_from_slice(&balances);
+                    if let (Some(dst_end), Some(src_end)) = (
+                        range_start.checked_add(buf_len),
+                        buf_start.checked_add(buf_len),
+                    ) && let (Some(dst), Some(src)) = (
+                        working.curve_crypto.balances.get_mut(range_start..dst_end),
+                        self.u256_buf.get(buf_start..src_end),
+                    ) {
+                        dst.copy_from_slice(src);
                     }
                 }
                 SavedPoolRowState::GyroElliptic {
                     range_start,
-                    balances,
+                    buf_start,
+                    buf_len,
                 } => {
-                    if let Some(end) = range_start.checked_add(balances.len())
-                        && let Some(dst) = working.gyro.balances.get_mut(range_start..end)
-                    {
-                        dst.copy_from_slice(&balances);
+                    if let (Some(dst_end), Some(src_end)) = (
+                        range_start.checked_add(buf_len),
+                        buf_start.checked_add(buf_len),
+                    ) && let (Some(dst), Some(src)) = (
+                        working.gyro.balances.get_mut(range_start..dst_end),
+                        self.u256_buf.get(buf_start..src_end),
+                    ) {
+                        dst.copy_from_slice(src);
                     }
                 }
                 SavedPoolRowState::DiscreteBin(st) => {
@@ -3255,12 +4417,22 @@ impl PoolStateUndoLog {
                     st.id_ref.restore(&mut t.id_reference, st.row);
                     st.vol_ref.restore(&mut t.volatility_reference, st.row);
                     st.last_update.restore(&mut t.time_of_last_update, st.row);
-                    if let Some(end) = st.bins_start.checked_add(st.reserve_x.len()) {
-                        if let Some(dst) = t.bins.reserve_x.get_mut(st.bins_start..end) {
-                            dst.copy_from_slice(&st.reserve_x);
+                    if let Some(dst_end) = st.bins_start.checked_add(st.bin_len) {
+                        if let Some(x_end) = st.x_buf_start.checked_add(st.bin_len)
+                            && let (Some(dst), Some(src)) = (
+                                t.bins.reserve_x.get_mut(st.bins_start..dst_end),
+                                self.u128_buf.get(st.x_buf_start..x_end),
+                            )
+                        {
+                            dst.copy_from_slice(src);
                         }
-                        if let Some(dst) = t.bins.reserve_y.get_mut(st.bins_start..end) {
-                            dst.copy_from_slice(&st.reserve_y);
+                        if let Some(y_end) = st.y_buf_start.checked_add(st.bin_len)
+                            && let (Some(dst), Some(src)) = (
+                                t.bins.reserve_y.get_mut(st.bins_start..dst_end),
+                                self.u128_buf.get(st.y_buf_start..y_end),
+                            )
+                        {
+                            dst.copy_from_slice(src);
                         }
                     }
                 }
@@ -3305,6 +4477,11 @@ impl PoolStateUndoLog {
                     st.fluid_curves.restore(&mut t.fluid_curves, st.row);
                 }
             }
+        }
+        self.u256_buf.truncate(cp.u256_cursor);
+        self.u128_buf.truncate(cp.u128_cursor);
+        if had_entries {
+            working.bump_state_revision();
         }
     }
 }
@@ -3403,10 +4580,11 @@ fn build_cow_only_result(
 }
 
 /// Estimates ideal zero-slippage output by probing `1 / 10_000` of `amount_in` across candidate paths.
-fn best_spot_reference_output(
-    snapshot: &PoolSnapshot,
+fn best_spot_reference_output_with_cache<'s>(
+    snapshot: &'s PoolSnapshot,
     paths: &[CandidatePath],
     amount_in: U256,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> U256 {
     let probe = amount_in
         .checked_div(U256::from(10_000u64))
@@ -3416,7 +4594,7 @@ fn best_spot_reference_output(
     let mut overlay: Option<PoolStateOverlay<'_>> = None;
     for path in paths.iter().take(8) {
         let out_opt = if path_supports_readonly_eval(snapshot, &path.hops) {
-            quote_path_readonly_u256(snapshot, &path.hops, probe)
+            quote_path_readonly_u256_with_cache(&path.hops, probe, hop_cache)
         } else {
             let ov = overlay.get_or_insert_with(|| PoolStateOverlay::new(snapshot));
             ov.reset();
@@ -3711,6 +4889,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies exact-out telemetry sum across ceiling search, scale search, and shape evaluations"
+    )]
     fn exact_out_telemetry_sums_the_ceiling_search_the_scale_search_and_each_evaluation() {
         // GPT review P2-4: neither pool covers 600 alone below the 1,000 ceiling and neither is
         // capped, so Stage 3 runs at the ceiling and again at the least covering input.
@@ -3750,12 +4932,14 @@ mod tests {
         let paths = trade_paths(&mut scratch, &ctx, &snap, trade).expect("paths");
         let (ceiling, target) = (trade.amount_in, U256::from(600u64));
         let mut memo = CoverMemo::new(&snap, target, ceiling);
+        let mut hop_cache = PreparedHopQuoteCache::new(&snap);
         for path in &paths.subgraph.paths {
             memo.search(
                 single_path_shape(path),
                 ConvexBackendUsed::SinglePathIncumbent,
                 None,
                 None,
+                &mut hop_cache,
             );
         }
         assert_eq!(memo.least_cover(), None, "no single path covers");
@@ -3763,7 +4947,14 @@ mod tests {
         let at_ceiling = search_trade(&mut scratch, &ctx, &snap, trade, &paths.subgraph, ceiling)
             .expect("ceiling search");
         let ceiling_stats = at_ceiling.stats;
-        memo.search_stage3(at_ceiling.ranked, ceiling, None, &gate, &mut split_shapes);
+        memo.search_stage3(
+            at_ceiling.ranked,
+            ceiling,
+            None,
+            &gate,
+            &mut split_shapes,
+            &mut hop_cache,
+        );
         let mut scale = memo.least_cover().expect("a split covers");
         let mut scale_stats = SearchStats::default();
         let mut rounds = 0;
@@ -3778,6 +4969,7 @@ mod tests {
                 Some(scale),
                 &gate,
                 &mut split_shapes,
+                &mut hop_cache,
             );
             match memo.least_cover() {
                 Some(lowered) if lowered_by_over_one_bp(scale, lowered) => scale = lowered,
@@ -3857,7 +5049,8 @@ mod tests {
         let paths = trade_paths(&mut scratch, &ctx, &snap, trade).expect("paths");
         let (ceiling, target) = (trade.amount_in, U256::from(target));
         let mut memo = CoverMemo::new(&snap, target, ceiling);
-        let capacities = memo.search_single_paths(&paths.subgraph.paths);
+        let mut hop_cache = PreparedHopQuoteCache::new(&snap);
+        let capacities = memo.search_single_paths(&paths.subgraph.paths, &mut hop_cache);
         let fills = fill_split_shapes(
             &snap,
             &paths.subgraph.paths,
@@ -3886,6 +5079,7 @@ mod tests {
                 Some(scale),
                 &gate,
                 &mut split_shapes,
+                &mut hop_cache,
             );
             assert_eq!(memo.least_cover(), Some(lowered), "round at {scale}");
         }
@@ -4162,23 +5356,27 @@ mod tests {
             weights: weights.into_iter().collect(),
         };
         let mut memo = CoverMemo::new(&snap, U256::from(50u64), U256::from(1_000u64));
+        let mut hop_cache = PreparedHopQuoteCache::new(&snap);
         memo.search(
             single_path_shape(&path(0)),
             ConvexBackendUsed::SinglePathIncumbent,
             None,
             None,
+            &mut hop_cache,
         );
         memo.search(
             split([100, 100]),
             ConvexBackendUsed::CapacitySplit,
             None,
             None,
+            &mut hop_cache,
         );
         memo.search(
             split([500_000_000, 500_000_000]),
             ConvexBackendUsed::CapacitySplit,
             None,
             None,
+            &mut hop_cache,
         );
         assert_eq!(memo.searched.len(), 2, "scaled weights are one allocation");
         memo.search(
@@ -4186,6 +5384,7 @@ mod tests {
             ConvexBackendUsed::CapacitySplit,
             None,
             Some(U256::from(100u64)),
+            &mut hop_cache,
         );
         assert_eq!(memo.searched.len(), 2, "an unfunded leg is dropped");
         assert_eq!(
@@ -4324,10 +5523,9 @@ mod tests {
             AddressBytes::from(addr(0x21)),
             AddressBytes::from(addr(0x25)),
         ]);
-        orig.aero_v2.curve_kind.extend_from_slice(&[
-            hpm_pool_state::SolidlyCurveKind::Volatile,
-            hpm_pool_state::SolidlyCurveKind::Stable,
-        ]);
+        orig.aero_v2
+            .curve_kind
+            .extend_from_slice(&[SolidlyCurveKind::Volatile, SolidlyCurveKind::Stable]);
         orig.aero_v2.reserve0.extend_from_slice(&[
             U256Bytes::from(U256::from(400 * eth)),
             U256Bytes::from(U256::from(5_000_000 * usdc)),
@@ -4935,6 +6133,7 @@ mod tests {
             eligible: &eligible,
             pricing_snapshot: &snap,
             policy: ExecutionPolicy::default(),
+            base_graph: None,
         };
         let progress = Progress {
             bitmap_us: 0,
@@ -4943,8 +6142,7 @@ mod tests {
         };
 
         // Six independent empty-prior prefixes to evaluate across bounded worker counts.
-        let prior_lists: Vec<SmallVec<[&Arc<RoutedTrade>; 8]>> =
-            (0..6).map(|_| SmallVec::new()).collect();
+        let prior_lists: Vec<PrefixStepList<'_>> = (0..6).map(|_| SmallVec::new()).collect();
 
         let mut serial_workers = Vec::new();
         let serial_outcomes = evaluate_portfolio_prefixes(
@@ -5041,5 +6239,896 @@ mod tests {
                 assert_eq!(sa.legs, fa.legs, "spawn-failure fallback legs parity");
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies per-frame undo checkpoints, shared-pool rollback, and mid-trade failure recovery"
+    )]
+    fn undo_log_prefix_checkpoints_restore_shared_pool_and_rollback_failed_commit() {
+        let (base_snap, _block, assets) = two_pools(PairKind::ConstantProduct([
+            (10_000_000, 10_000_000),
+            (5_000_000, 5_000_000),
+        ]))
+        .expect("two pools");
+        let [token_in, token_out] = assets;
+        let dx0 = U256::from(100_000u64);
+        let dx1 = U256::from(50_000u64);
+
+        let snap_bytes = |s: &PoolSnapshot| s.to_rkyv_bytes().expect("serialize snapshot").to_vec();
+        let base_bytes = snap_bytes(&base_snap);
+        let mut working = base_snap.clone();
+        let mut undo = PoolStateUndoLog::default();
+
+        // Frame 0 mutates PoolId(0).
+        undo.push_frame();
+        undo.record_pool(&working, PoolId(0));
+        let q0 = hpm_protocols::math::apply_pool_swap(
+            &mut working,
+            PoolId(0),
+            TokenId(0),
+            TokenId(1),
+            dx0,
+        )
+        .expect("frame 0 swap");
+        let after_frame0_bytes = snap_bytes(&working);
+
+        // Frame 1 mutates the SAME PoolId(0) again: per-frame dedup must capture `after_frame0`
+        // rather than skipping because Frame 0 already recorded PoolId(0).
+        undo.push_frame();
+        undo.record_pool(&working, PoolId(0));
+        let q1 = hpm_protocols::math::apply_pool_swap(
+            &mut working,
+            PoolId(0),
+            TokenId(0),
+            TokenId(1),
+            dx1,
+        )
+        .expect("frame 1 swap");
+        assert_ne!(snap_bytes(&working), after_frame0_bytes);
+
+        // Rolling back to depth 1 must restore exact post-Frame-0 state (NOT base_snap!).
+        undo.rollback_to_depth(&mut working, 1);
+        assert_eq!(snap_bytes(&working), after_frame0_bytes);
+        assert_eq!(undo.frame_depth(), 1);
+
+        // Now verify `sync_prefix_state` rolls back cleanly when a commit diverges mid-trade.
+        let mut applied_steps: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut working2 = base_snap;
+        let mut undo2 = PoolStateUndoLog::default();
+        let make_leg = |amt_in: U256, exp_out: U256| SwapLeg {
+            pool_id: PoolId(0),
+            pool_address: Address::repeat_byte(0xAA),
+            protocol_tag: PoolKindTag::UniV2,
+            protocol_id: hpm_domain::ProtocolId::UniswapV2,
+            token_in,
+            token_out,
+            amount_in: amt_in,
+            expected_amount_out: exp_out,
+            min_amount_out: exp_out,
+            estimated_gas: 90_000,
+            crossed_ticks: 0,
+            split_index: 0,
+        };
+        let trade_ok = Arc::new(RoutedTrade {
+            kind: SwapDemandKind::SpendBucket,
+            token_in,
+            token_out,
+            amount_in: dx0,
+            amount_out: q0.amount_out,
+            min_amount_out: q0.amount_out,
+            price_impact_bps: 0,
+            legs: vec![make_leg(dx0, q0.amount_out)],
+            allocations: Vec::new(),
+            expected_gas_units: 90_000,
+            gas_cost_base: U256::ZERO,
+            gas_cost_out_token: U256::ZERO,
+            telemetry: SolverTelemetry::default(),
+        });
+        let trade_bad = Arc::new(RoutedTrade {
+            kind: SwapDemandKind::SpendBucket,
+            token_in,
+            token_out,
+            amount_in: dx1,
+            amount_out: q1.amount_out.saturating_add(U256::from(1u64)),
+            min_amount_out: q1.amount_out,
+            price_impact_bps: 0,
+            // Deliberately wrong expected_amount_out triggers CommitDiverged after mutating PoolId(0).
+            legs: vec![
+                make_leg(dx1, q1.amount_out),
+                make_leg(dx1, U256::from(999_999_999u64)),
+            ],
+            allocations: Vec::new(),
+            expected_gas_units: 180_000,
+            gas_cost_base: U256::ZERO,
+            gas_cost_out_token: U256::ZERO,
+            telemetry: SolverTelemetry::default(),
+        });
+
+        sync_prefix_state(
+            &mut working2,
+            &mut undo2,
+            &mut applied_steps,
+            &[(10, &trade_ok)],
+        )
+        .expect("step 10 commits");
+        assert_eq!(snap_bytes(&working2), after_frame0_bytes);
+        assert_eq!(applied_steps.as_slice(), &[10]);
+
+        let err = sync_prefix_state(
+            &mut working2,
+            &mut undo2,
+            &mut applied_steps,
+            &[(10, &trade_ok), (11, &trade_bad)],
+        );
+        assert!(matches!(err, Err(RoutingError::CommitDiverged { .. })));
+        assert_eq!(
+            snap_bytes(&working2),
+            after_frame0_bytes,
+            "failed mid-trade commit must roll back cleanly to prior prefix frame"
+        );
+        assert_eq!(applied_steps.as_slice(), &[10]);
+        assert_eq!(undo2.frame_depth(), 1);
+
+        // Full rollback to empty prefix restores base_snap bit-for-bit and truncates flat buffers.
+        sync_prefix_state(&mut working2, &mut undo2, &mut applied_steps, &[])
+            .expect("rollback to empty");
+        assert_eq!(snap_bytes(&working2), base_bytes);
+        assert!(applied_steps.is_empty());
+        assert_eq!(undo2.frame_depth(), 0);
+        assert_eq!(undo2.u256_buf.len(), 0);
+        assert_eq!(undo2.u128_buf.len(), 0);
+    }
+
+    #[test]
+    fn cached_available_parallelism_matches_std_and_is_positive() {
+        let expected = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
+        let first = cached_available_parallelism();
+        let second = cached_available_parallelism();
+        assert!(first >= 1);
+        assert_eq!(first, expected);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test comparing search_single_paths_bounded vs unpruned search across unreachable, tied, capped, and CurveNg pools"
+    )]
+    fn search_single_paths_bounded_matches_unpruned_across_unreachable_ties_caps_and_non_monotone()
+    {
+        use hpm_pool_state::{RangeU32, SolidlyCurveKind, TickWordCoverage};
+
+        const WAD: u128 = 1_000_000_000_000_000_000;
+        const USDC: u128 = 1_000_000;
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 63_500_000,
+            hash: B256::repeat_byte(0x77),
+            parent_hash: B256::repeat_byte(0x76),
+            state_root: B256::repeat_byte(0x75),
+            timestamp: 1_795_100_000,
+        };
+        let addr = |b: u8| Address::repeat_byte(b);
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(addr(0x81)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 3_000u128 * WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(addr(0x82)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(addr(0x83)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 3_000u128 * WAD,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        // 8 pools:
+        // 0, 1, 2: identical UniV2 WETH/USDC (exact 3-way ties!)
+        // 3: deep expensive UniV2 WETH/USDC (dominated uncapped cover!)
+        // 4: tiny UniV2 WETH/USDC (unreachable uncapped!)
+        // 5: capped UniV3 WETH/USDC (narrow tick window -> capped below ceiling!)
+        // 6: UniV2 WETH/USDT (hop 1 of 2-hop CurveNg path)
+        // 7: CurveNg USDT/USDC with dynamic offpeg fee (non-monotone -> must fail closed!)
+        let pairs: [&[TokenId]; 8] = [
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(2)],
+            &[TokenId(2), TokenId(1)],
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 1,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 2,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 3,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 4,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 5,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 0,
+            },
+        ];
+        let csr = PoolGraphCsr::build(4, &pairs, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..8);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block),
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let v2_rows: [(u32, u128, u128, u16); 6] = [
+            (0, 500 * WAD, 1_500_000 * USDC, 30),
+            (1, 500 * WAD, 1_500_000 * USDC, 30),
+            (2, 500 * WAD, 1_500_000 * USDC, 30),
+            (3, 500 * WAD, 1_200_000 * USDC, 50), // dominated cover
+            (4, 10 * WAD, 5_000 * USDC, 30),      // unreachable for 30,000 USDC
+            (6, 500 * WAD, 1_500_000 * USDC, 25), // WETH/USDT
+        ];
+        for (pid, r0, r1, fee) in v2_rows {
+            snap.uni_v2.pool_ids.push(PoolId(pid));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(addr(0xA0 + u8::try_from(pid).unwrap())));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(fee);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+
+        // Pool 5: narrow tick-window UniV3 (capped well below 100 WETH ceiling)
+        let active_tick = -196_255;
+        let sqrt_p = crate::math::clmm_sqrt_ratio_at_tick(active_tick).unwrap();
+        let r_v3 = snap
+            .uni_v3
+            .ticks
+            .push_page(&[
+                (-196_300, 1_000_000_000_000_000i128),
+                (-196_200, -1_000_000_000_000_000i128),
+            ])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(5));
+        snap.uni_v3.addresses.push(AddressBytes::from(addr(0xA5)));
+        snap.uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+        snap.uni_v3.tick.push(active_tick);
+        snap.uni_v3.liquidity.push(1_000_000_000_000_000u128);
+        snap.uni_v3.fee_ppm.push(500);
+        snap.uni_v3.tick_spacing.push(10);
+        snap.uni_v3.tick_page_range.push(r_v3);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::inclusive(-80, -73));
+
+        // Pool 7: CurveNg USDT/USDC with dynamic offpeg fee multiplier
+        let usdc_scale = U256::from(1_000_000_000_000u128) * U256::from(WAD);
+        snap.curve_ng.pool_ids.push(PoolId(7));
+        snap.curve_ng.addresses.push(AddressBytes::from(addr(0xA7)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(4_000_000 * USDC)));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(4_000_000 * USDC)));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.initial_a.push(20_000);
+        snap.curve_ng.future_a.push(20_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(1_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+
+        let weth_asset = AssetId::erc20(Chain::Base, addr(0x81));
+        let usdc_asset = AssetId::erc20(Chain::Base, addr(0x82));
+        let ceiling = U256::from(100 * WAD);
+        let target_out = U256::from(30_000 * USDC);
+        let mut req = RouteRequest::single_swap(
+            block,
+            TokenDemand::cover_deficit(weth_asset, usdc_asset, ceiling, target_out, U256::ZERO),
+            usdc_asset,
+            50_000_000,
+        );
+        req.netting = NettingMode::FlowOnly;
+        req.budget = SolveBudget::DETERMINISTIC;
+        req.top_m_candidates = 2;
+
+        let clock = SolveClock::default();
+        let gate = BudgetGate::new(req.budget, &clock);
+        let eligible = filter_eligible_pools(
+            &snap,
+            req.exclude_protocols,
+            req.filter_flags,
+            req.allowed_pools.as_ref(),
+        );
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain: Chain::Base,
+            request: &req,
+            eligible: &eligible,
+            pricing_snapshot: &snap,
+            policy: ExecutionPolicy::default(),
+        };
+        let residuals = flow_only_residuals(&snap, &req.demands).unwrap();
+        let trade = residuals.trades.first().unwrap();
+        let mut scratch = RoutingScratchpad::new();
+        let paths = trade_paths(&mut scratch, &ctx, &snap, trade).unwrap();
+
+        // CurveNg 2-hop path must be rejected by `monotone_path_safe` (fail-closed!).
+        let curve_path = paths
+            .subgraph
+            .paths
+            .iter()
+            .find(|p| p.hops.iter().any(|h| h.pool_id == PoolId(7)))
+            .expect("2-hop CurveNg path must exist");
+        assert!(
+            !monotone_path_safe(&snap, curve_path),
+            "CurveNg path must fail closed in monotone_path_safe"
+        );
+        let v2_path = paths
+            .subgraph
+            .paths
+            .iter()
+            .find(|p| p.hops.len() == 1 && p.hops.first().is_some_and(|h| h.pool_id == PoolId(0)))
+            .expect("UniV2 path");
+        assert!(monotone_path_safe(&snap, v2_path));
+
+        // Differential comparison: bounded vs unpruned `search_single_paths`!
+        {
+            let target_spec = cover_target(&ctx, trade, target_out).unwrap();
+            let mut pricer_bounded = ResolvedGasPricer::new(&snap);
+            let mut cache_bounded = PreparedHopQuoteCache::new(&snap);
+            let mut memo_bounded = CoverMemo::new(&snap, target_out, ceiling);
+            memo_bounded.slippage_bps = target_spec.slippage_bps;
+            let caps_bounded = memo_bounded.search_single_paths_bounded(
+                &paths.subgraph.paths,
+                target_spec,
+                cover_pricing(&ctx, trade),
+                usize::from(req.top_m_candidates),
+                &mut pricer_bounded,
+                &mut cache_bounded,
+            );
+
+            let mut pricer_ref = ResolvedGasPricer::new(&snap);
+            let mut cache_ref = PreparedHopQuoteCache::new(&snap);
+            let mut memo_ref = CoverMemo::new(&snap, target_out, ceiling);
+            memo_ref.slippage_bps = target_spec.slippage_bps;
+            let caps_ref = memo_ref.search_single_paths(&paths.subgraph.paths, &mut cache_ref);
+
+            // 1. Exact `least_cover` parity (0-wei delta!).
+            assert_eq!(memo_bounded.least_cover(), memo_ref.least_cover());
+            // 2. Exact `capacities` parity & original-index ordering (both unreachable Pool 4 and capped Pool 5!).
+            assert_eq!(caps_bounded.len(), caps_ref.len());
+            for (cb, cr) in caps_bounded.iter().zip(caps_ref.iter()) {
+                assert_eq!(cb.index, cr.index, "capacity index order must match");
+                assert_eq!(cb.max_in, cr.max_in, "capacity max_in must match");
+                assert_eq!(cb.max_out, cr.max_out, "capacity max_out must match");
+            }
+            // 3. Exact top-M ranked single-path finalist parity (0-wei + exact `candidate_id`s!).
+            let mut stats_b = SearchStats::default();
+            let eval_b = evaluate_covering(
+                &ctx,
+                &snap,
+                trade,
+                &memo_bounded,
+                target_spec,
+                &mut stats_b,
+                &mut pricer_bounded,
+                &mut cache_bounded,
+            )
+            .unwrap();
+            let ranked_b = rank_by_input_cost_with_pricer(
+                eval_b.candidates,
+                &mut pricer_bounded,
+                trade.token_in_id,
+            )
+            .unwrap();
+
+            let mut stats_r = SearchStats::default();
+            let eval_r = evaluate_covering(
+                &ctx,
+                &snap,
+                trade,
+                &memo_ref,
+                target_spec,
+                &mut stats_r,
+                &mut pricer_ref,
+                &mut cache_ref,
+            )
+            .unwrap();
+            let ranked_r = rank_by_input_cost_with_pricer(
+                eval_r.candidates,
+                &mut pricer_ref,
+                trade.token_in_id,
+            )
+            .unwrap();
+
+            let top_m = usize::from(req.top_m_candidates);
+            assert!(ranked_b.len() >= top_m && ranked_r.len() >= top_m);
+            for (k, (b, r)) in ranked_b.iter().zip(ranked_r.iter()).take(top_m).enumerate() {
+                assert_eq!(b.replay.total_amount_in, r.replay.total_amount_in);
+                assert_eq!(b.replay.total_amount_out, r.replay.total_amount_out);
+                assert_eq!(b.total_gas_units, r.total_gas_units);
+                assert_eq!(
+                    route_candidate_id(block.hash, b.replay.legs.iter()),
+                    route_candidate_id(block.hash, r.replay.legs.iter()),
+                    "finalist rank {k} candidate_id must be bit-exact"
+                );
+            }
+        }
+
+        // Also check sub-1.0-token AeroV2(Stable) fails closed in `monotone_path_safe`.
+        let mut tiny_stable_snap = snap;
+        tiny_stable_snap.aero_v2.pool_ids.push(PoolId(0));
+        tiny_stable_snap
+            .aero_v2
+            .addresses
+            .push(AddressBytes::from(addr(0xB0)));
+        tiny_stable_snap
+            .aero_v2
+            .curve_kind
+            .push(SolidlyCurveKind::Stable);
+        tiny_stable_snap
+            .aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(100u64)));
+        tiny_stable_snap
+            .aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(100u64)));
+        tiny_stable_snap
+            .aero_v2
+            .dec0_scale
+            .push(U256Bytes::from(U256::from(WAD)));
+        tiny_stable_snap
+            .aero_v2
+            .dec1_scale
+            .push(U256Bytes::from(U256::from(WAD)));
+        tiny_stable_snap.aero_v2.fee_ppm.push(400);
+        if let Some(slot) = tiny_stable_snap.csr.pool_locator.first_mut() {
+            *slot = PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags,
+                row_index: 0,
+            };
+        }
+        assert!(
+            !monotone_path_safe(&tiny_stable_snap, v2_path),
+            "sub-1.0-token AeroV2(Stable) must fail closed in monotone_path_safe"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies retail exact-in concavity certificate fires with exact finalist parity and does NOT false-positive on Mainnet 30 gwei $25k mixed UniV2+UniV3"
+    )]
+    fn concavity_single_path_certificate_fires_on_retail_and_rejects_mainnet_25k_mixed_split() {
+        use hpm_pool_state::{RangeU32, SolidlyCurveKind, TickWordCoverage, UniV4PoolKey};
+
+        const WAD: u128 = 1_000_000_000_000_000_000;
+        const USDC: u128 = 1_000_000;
+        const BASE_GAS: u128 = 50_000_000;
+        const BASE_L1_DA: u128 = 2_000_000_000;
+        const MAINNET_30_GWEI: u128 = 30_000_000_000;
+
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 63_500_000,
+            hash: B256::repeat_byte(0x42),
+            parent_hash: B256::repeat_byte(0x41),
+            state_root: B256::repeat_byte(0x40),
+            timestamp: 1_795_100_000,
+        };
+        let addr = |b: u8| Address::repeat_byte(b);
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(addr(0x11)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 3_000u128 * WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(addr(0x12)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(addr(0x13)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 3_000u128 * WAD,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let pairs: [&[TokenId]; 8] = [
+            &[TokenId(0), TokenId(1)], // 0: AeroCl 4 bps
+            &[TokenId(0), TokenId(1)], // 1: UniV3 5 bps
+            &[TokenId(0), TokenId(1)], // 2: UniV4 5 bps
+            &[TokenId(0), TokenId(1)], // 3: Balancer Weighted 15 bps
+            &[TokenId(0), TokenId(1)], // 4: AeroV2 Volatile 20 bps
+            &[TokenId(0), TokenId(1)], // 5: UniV2 30 bps
+            &[TokenId(1), TokenId(2)], // 6: CurveNg USDC/USDT 1 bps
+            &[TokenId(0), TokenId(2)], // 7: UniV3 WETH/USDT 5 bps
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroCl,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV4,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 1,
+            },
+        ];
+        let csr = PoolGraphCsr::build(4, &pairs, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..8);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block),
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let active_tick = -196_255;
+        let sqrt_p = crate::math::clmm_sqrt_ratio_at_tick(active_tick).unwrap();
+        let word_bounds = TickWordCoverage::inclusive(-90, -65);
+        let cl_ticks = [
+            (-206_260, 40_000_000_000_000_000i128),
+            (-199_260, 80_000_000_000_000_000i128),
+            (-196_560, 160_000_000_000_000_000i128),
+            (-195_960, -160_000_000_000_000_000i128),
+            (-193_260, -80_000_000_000_000_000i128),
+            (-186_260, -40_000_000_000_000_000i128),
+        ];
+
+        // Pool 0: AeroCl
+        let r = snap.aero_cl.ticks.push_page(&cl_ticks).unwrap();
+        snap.aero_cl.pool_ids.push(PoolId(0));
+        snap.aero_cl.addresses.push(AddressBytes::from(addr(0x20)));
+        snap.aero_cl.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+        snap.aero_cl.tick.push(active_tick);
+        snap.aero_cl.liquidity.push(280_000_000_000_000_000u128);
+        snap.aero_cl.fee_ppm.push(400);
+        snap.aero_cl.tick_spacing.push(10);
+        snap.aero_cl.tick_page_range.push(r);
+        snap.aero_cl.hydrated_word_bounds.push(word_bounds);
+
+        // Pool 1 & Pool 7: UniV3
+        for (pid, liq, b) in [
+            (1u32, 320_000_000_000_000_000u128, 0x21u8),
+            (7u32, 260_000_000_000_000_000u128, 0x27u8),
+        ] {
+            let r = snap.uni_v3.ticks.push_page(&cl_ticks).unwrap();
+            snap.uni_v3.pool_ids.push(PoolId(pid));
+            snap.uni_v3.addresses.push(AddressBytes::from(addr(b)));
+            snap.uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+            snap.uni_v3.tick.push(active_tick);
+            snap.uni_v3.liquidity.push(liq);
+            snap.uni_v3.fee_ppm.push(500);
+            snap.uni_v3.tick_spacing.push(10);
+            snap.uni_v3.tick_page_range.push(r);
+            snap.uni_v3.hydrated_word_bounds.push(word_bounds);
+        }
+
+        // Pool 2: UniV4
+        let r = snap.uni_v4.clmm.ticks.push_page(&cl_ticks).unwrap();
+        snap.uni_v4.pool_keys.push(UniV4PoolKey {
+            currency0: AddressBytes::from(addr(0x11)),
+            currency1: AddressBytes::from(addr(0x12)),
+            fee: 500,
+            tick_spacing: 10,
+            hooks: AddressBytes::from(Address::ZERO),
+        });
+        snap.uni_v4.hook_policy.push(HookPolicy::Hookless);
+        snap.uni_v4.clmm.pool_ids.push(PoolId(2));
+        snap.uni_v4
+            .clmm
+            .addresses
+            .push(AddressBytes::from(addr(0x22)));
+        snap.uni_v4
+            .clmm
+            .sqrt_price_x96
+            .push(U256Bytes::from(sqrt_p));
+        snap.uni_v4.clmm.tick.push(active_tick);
+        snap.uni_v4.clmm.liquidity.push(240_000_000_000_000_000u128);
+        snap.uni_v4.clmm.fee_ppm.push(500);
+        snap.uni_v4.clmm.tick_spacing.push(10);
+        snap.uni_v4.clmm.tick_page_range.push(r);
+        snap.uni_v4.clmm.hydrated_word_bounds.push(word_bounds);
+
+        // Pool 3: Balancer Weighted
+        let usdc_scale = U256::from(1_000_000_000_000u128) * U256::from(WAD);
+        snap.balancer.pool_ids.push(PoolId(3));
+        snap.balancer.addresses.push(AddressBytes::from(addr(0x23)));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 0, len: 2 });
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(500 * WAD)));
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(1_500_000 * USDC)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+        snap.balancer
+            .scaling_factors
+            .push(U256Bytes::from(U256::from(WAD)));
+        snap.balancer
+            .scaling_factors
+            .push(U256Bytes::from(usdc_scale));
+        snap.balancer.swap_fee_wad.push(1_500_000_000_000_000u64);
+        snap.balancer.amplification.push(0);
+
+        // Pool 4: AeroV2 Volatile
+        snap.aero_v2.pool_ids.push(PoolId(4));
+        snap.aero_v2.addresses.push(AddressBytes::from(addr(0x24)));
+        snap.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+        snap.aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(550 * WAD)));
+        snap.aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(1_650_000 * USDC)));
+        snap.aero_v2
+            .dec0_scale
+            .push(U256Bytes::from(U256::from(WAD)));
+        snap.aero_v2
+            .dec1_scale
+            .push(U256Bytes::from(U256::from(USDC)));
+        snap.aero_v2.fee_ppm.push(2_000);
+
+        // Pool 5: UniV2
+        snap.uni_v2.pool_ids.push(PoolId(5));
+        snap.uni_v2.addresses.push(AddressBytes::from(addr(0x25)));
+        snap.uni_v2.reserve0.push(600 * WAD);
+        snap.uni_v2.reserve1.push(1_800_000 * USDC);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(95_000);
+
+        // Pool 6: CurveNg 2-coin USDC/USDT
+        snap.curve_ng.pool_ids.push(PoolId(6));
+        snap.curve_ng.addresses.push(AddressBytes::from(addr(0x26)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(6_000_000 * USDC)));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(6_000_000 * USDC)));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.initial_a.push(20_000);
+        snap.curve_ng.future_a.push(20_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(1_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+
+        let weth = AssetId::erc20(Chain::Base, addr(0x11));
+        let usdc = AssetId::erc20(Chain::Base, addr(0x12));
+        let make_req = |usd: u64, gp: u128, l1: Option<u128>, top_m: u8| {
+            let mut req = RouteRequest::single_swap(
+                block,
+                TokenDemand::simple(usdc, weth, U256::from(u128::from(usd) * USDC), U256::ZERO),
+                usdc,
+                gp,
+            );
+            req.l1_base_fee_wei = l1;
+            req.max_splits = 6;
+            req.max_hops = 3;
+            req.max_slippage_bps = 100;
+            req.top_m_candidates = top_m;
+            req.budget = SolveBudget::DETERMINISTIC;
+            req
+        };
+
+        // Positive cases: certificate MUST fire (`conic == 0 && dual == 0`) AND match uncertified
+        // full search bit-for-bit across all `top_m` finalists!
+        let mut router = ConvexRouter::new();
+        for (label, usd, gp, l1, top_m) in [
+            ("base_500_m1", 500u64, BASE_GAS, Some(BASE_L1_DA), 1u8),
+            ("l1_500_m4", 500, MAINNET_30_GWEI, None, 4),
+            ("l1_1000_m4", 1_000, MAINNET_30_GWEI, None, 4),
+            ("l1_2500_m4", 2_500, MAINNET_30_GWEI, None, 4),
+            ("l1_5000_m3", 5_000, MAINNET_30_GWEI, None, 3),
+        ] {
+            let req = make_req(usd, gp, l1, top_m);
+            let certified = router.route(&snap, &req).expect("certified route");
+            assert_eq!(
+                certified.best.telemetry.conic_iterations, 0,
+                "{label}: Stage-2 Clarabel must be skipped"
+            );
+            assert_eq!(
+                certified.best.telemetry.dual_decomp_iterations, 0,
+                "{label}: Stage-2 Dual/FW must be skipped"
+            );
+
+            // Compare directly against uncertified `search_trade` (which passes cert_floor = None).
+            let clock = SolveClock::default();
+            let gate = BudgetGate::new(req.budget, &clock);
+            let eligible = filter_eligible_pools(
+                &snap,
+                req.exclude_protocols,
+                req.filter_flags,
+                req.allowed_pools.as_ref(),
+            );
+            let ctx = SolveCtx {
+                gate: &gate,
+                chain: Chain::Base,
+                request: &req,
+                eligible: &eligible,
+                pricing_snapshot: &snap,
+                policy: ExecutionPolicy::default(),
+            };
+            let cow = run_cow_netting(&snap, &req.demands, req.netting).unwrap();
+            let trade = cow.external_trades.first().unwrap();
+            let mut scratch = RoutingScratchpad::new();
+            let paths = trade_paths(&mut scratch, &ctx, &snap, trade).unwrap();
+            let uncert = search_trade(
+                &mut scratch,
+                &ctx,
+                &snap,
+                trade,
+                &paths.subgraph,
+                trade.amount_in,
+            )
+            .unwrap();
+
+            assert_eq!(certified.finalists.len(), usize::from(top_m));
+            let mut uncert_dedup: Vec<&EvaluatedActiveSet> = Vec::new();
+            for cand in &uncert.ranked {
+                if !uncert_dedup
+                    .iter()
+                    .any(|prev| same_topology(&prev.replay.legs, &cand.replay.legs))
+                {
+                    uncert_dedup.push(cand);
+                    if uncert_dedup.len() >= usize::from(top_m) {
+                        break;
+                    }
+                }
+            }
+            for (rank_idx, (c, u)) in certified
+                .finalists
+                .iter()
+                .zip(uncert_dedup.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    c.plan.net_output_after_gas, u.net_output_after_gas,
+                    "{label} rank {rank_idx} net_output_after_gas parity"
+                );
+                assert_eq!(
+                    c.plan.expected_gas_units, u.total_gas_units,
+                    "{label} rank {rank_idx} gas parity"
+                );
+                assert_eq!(
+                    c.plan.legs, u.replay.legs,
+                    "{label} rank {rank_idx} legs parity"
+                );
+            }
+        }
+
+        // Negative counterexample: Mainnet 30 gwei $25,000 mixed UniV2 + UniV3 + AeroCl!
+        // Certificate MUST NOT fire falsely: a 2-leg split strictly beats every single venue.
+        let large_req = make_req(25_000, MAINNET_30_GWEI, None, 4);
+        let large_route = router.route(&snap, &large_req).expect("25k route");
+        assert!(
+            large_route.best.telemetry.conic_iterations > 0
+                || large_route.best.telemetry.dual_decomp_iterations > 0,
+            "Mainnet 30 gwei $25k must NOT trigger single-path certificate"
+        );
+        assert!(
+            large_route.best.legs.len() >= 2,
+            "Mainnet 30 gwei $25k must discover the winning multi-leg split (got {} leg)",
+            large_route.best.legs.len()
+        );
     }
 }

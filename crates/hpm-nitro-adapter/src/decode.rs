@@ -5,8 +5,6 @@
 //! base64 + bounded Brotli `l2Msg` batches and delayed L1-to-L2 inbox payloads, and classifies
 //! `ArbOS` v60+ 125 ms PGA vs FCFS ordering (`SPEC-14 §2.3`, `ADR-030`).
 
-use std::io::Read as _;
-
 use alloy_consensus::transaction::{SignerRecoverable, Transaction as _};
 use alloy_consensus::{EthereumTxEnvelope, TxEip4844};
 use alloy_eips::eip2718::Decodable2718;
@@ -996,6 +994,835 @@ pub fn decode_base64_payload(encoded: &str) -> Result<Bytes, NitroAdapterError> 
     Ok(Bytes::from(decoded))
 }
 
+mod nitro_brotli_pool {
+    use core::cell::RefCell;
+
+    use alloy_primitives::Bytes;
+    use brotli::enc::cluster::HistogramPair;
+    use brotli::enc::command::Command;
+    use brotli::enc::entropy_encode::HuffmanTree;
+    use brotli::enc::histogram::{
+        ContextType, HistogramCommand, HistogramDistance, HistogramLiteral,
+    };
+    use brotli::enc::{
+        Allocator, BrotliAlloc, BrotliEncoderParams, PDF, SliceWrapper, SliceWrapperMut,
+        StandardAlloc, StaticCommand, ZopfliNode, floatX, s16, v8,
+    };
+    use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HuffmanCode};
+
+    use crate::error::NitroAdapterError;
+
+    /// Reusable decoder output scratch slice (`16 KiB`), sized to finish typical Nitro batches
+    /// in a single `BrotliDecompressStream` call while bounding stack/TLS footprint.
+    const DECOMP_IO_OUT_LEN: usize = 16_384;
+    /// Reusable encoder input/output scratch slices (`4 KiB`).
+    const COMP_IO_BUF_LEN: usize = 4_096;
+    /// Threshold above which decoder `u8` allocations are exclusively LZ77 ringbuffers
+    /// (`context_map <= 16_384`, `dist_context_map <= 1_024`, `context_modes <= 256`).
+    const RINGBUF_THRESHOLD_BYTES: usize = 65_536;
+    /// Maximum number of retained large decoder ringbuffers per thread.
+    const MAX_RETAINED_RINGBUFS: usize = 2;
+    /// Maximum retained ringbuffer capacity (`4 MiB + 4 KiB`), covering Nitro's `lgwin = 22`
+    /// ringbuffer (`4_194_370` bytes) while dropping anomalous `lgwin = 23/24` buffers.
+    const MAX_RETAINED_RINGBUF_CAP: usize = (1 << 22) + 4_096;
+    /// Maximum retained small/metadata decoder buffers per element type.
+    const MAX_DECOMP_POOLED_SLOTS: usize = 16;
+    /// Maximum retained encoder buffers per element type.
+    const MAX_COMP_POOLED_SLOTS: usize = 8;
+    /// Maximum retained byte capacity for decoder small `u8` buffers (`<= 64 KiB`).
+    const MAX_RETAINED_DECOMP_SMALL_BYTES: usize = RINGBUF_THRESHOLD_BYTES;
+    /// Maximum retained byte capacity for decoder `u32`/`HuffmanCode` metadata buffers (`512 KiB`).
+    const MAX_RETAINED_DECOMP_META_BYTES: usize = 512 * 1024;
+    /// Maximum retained byte capacity for a single encoder scratch buffer (`4 MiB + 4 KiB`).
+    const MAX_RETAINED_COMP_BUF_BYTES: usize = (1 << 22) + 4_096;
+
+    struct PooledBuf<T>(Vec<T>);
+
+    impl<T> Default for PooledBuf<T> {
+        fn default() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    impl<T> SliceWrapper<T> for PooledBuf<T> {
+        fn slice(&self) -> &[T] {
+            self.0.as_slice()
+        }
+    }
+
+    impl<T> SliceWrapperMut<T> for PooledBuf<T> {
+        fn slice_mut(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
+    }
+
+    struct TypedPool<T, const MAX_SLOTS: usize, const MAX_BUF_BYTES: usize>(Vec<Vec<T>>);
+
+    impl<T, const MAX_SLOTS: usize, const MAX_BUF_BYTES: usize> Default
+        for TypedPool<T, MAX_SLOTS, MAX_BUF_BYTES>
+    {
+        fn default() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    impl<T: Clone + Default, const MAX_SLOTS: usize, const MAX_BUF_BYTES: usize>
+        TypedPool<T, MAX_SLOTS, MAX_BUF_BYTES>
+    {
+        fn alloc(&mut self, len: usize) -> PooledBuf<T> {
+            if len == 0 {
+                return PooledBuf(Vec::new());
+            }
+            let max_reusable_cap = len.saturating_mul(8).max(COMP_IO_BUF_LEN);
+            let mut best_fit: Option<(usize, usize)> = None;
+            let mut largest_smaller: Option<(usize, usize)> = None;
+            for (idx, buf) in self.0.iter().enumerate() {
+                let cap = buf.capacity();
+                if cap >= len && cap <= max_reusable_cap {
+                    if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                        best_fit = Some((idx, cap));
+                    }
+                } else if cap < len && largest_smaller.is_none_or(|(_, max_cap)| cap > max_cap) {
+                    largest_smaller = Some((idx, cap));
+                }
+            }
+            let chosen = best_fit.or_else(|| {
+                (self.0.len() >= MAX_SLOTS)
+                    .then_some(largest_smaller)
+                    .flatten()
+            });
+            let mut vec = match chosen {
+                Some((idx, _)) => self.0.swap_remove(idx),
+                None => Vec::with_capacity(len),
+            };
+            vec.clear();
+            vec.resize(len, T::default());
+            PooledBuf(vec)
+        }
+
+        fn free(&mut self, buf: PooledBuf<T>) {
+            let mut vec = buf.0;
+            let cap_bytes = vec.capacity().saturating_mul(size_of::<T>());
+            if vec.capacity() == 0 || cap_bytes > MAX_BUF_BYTES {
+                return;
+            }
+            vec.clear();
+            if self.0.len() < MAX_SLOTS {
+                self.0.push(vec);
+            } else if let Some((min_idx, min_cap)) = self
+                .0
+                .iter()
+                .enumerate()
+                .map(|(idx, existing)| (idx, existing.capacity()))
+                .min_by_key(|&(_, cap)| cap)
+                && vec.capacity() > min_cap
+                && let Some(slot) = self.0.get_mut(min_idx)
+            {
+                *slot = vec;
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct DecompU8Pool {
+        ringbufs: Vec<Vec<u8>>,
+        small: TypedPool<u8, MAX_DECOMP_POOLED_SLOTS, MAX_RETAINED_DECOMP_SMALL_BYTES>,
+    }
+
+    impl DecompU8Pool {
+        fn alloc(&mut self, len: usize) -> PooledBuf<u8> {
+            if len <= RINGBUF_THRESHOLD_BYTES {
+                return self.small.alloc(len);
+            }
+            // Large decoder `u8` allocations (> 64 KiB) are exclusively ringbuffers from
+            // `BrotliAllocateRingBuffer`. Under `BrotliState::new_strict` (`large_window = false`,
+            // `custom_dict_size = 0`):
+            // - `WBITS` is bounded to RFC 7932 `10..=24` and `BROTLI_MAX_DISTANCE_BITS = 24`, so
+            //   decoded `distance_code` is strictly positive (`1..=536_870_999`) with no i32 wrap.
+            // - `BrotliAllocateRingBuffer` explicitly zeroes the two seed context bytes
+            //   `ringbuffer[ringbuffer_size - 1]` and `ringbuffer[ringbuffer_size - 2]`.
+            // - `max_distance` tracks `<= pos` until an entire ringbuffer wrap has been written by
+            //   the current stream, and `WriteRingBuffer` only emits `[partial_pos_out..pos)`.
+            // Preserving initialized `Vec<u8>` length avoids a 4 MiB per-message memset without
+            // `unsafe` and without cross-message leakage.
+            let max_reusable_cap = len.saturating_mul(2);
+            let mut best_fit: Option<(usize, usize)> = None;
+            let mut largest_smaller: Option<(usize, usize)> = None;
+            for (idx, buf) in self.ringbufs.iter().enumerate() {
+                let cap = buf.capacity();
+                if cap >= len && cap <= max_reusable_cap {
+                    if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                        best_fit = Some((idx, cap));
+                    }
+                } else if cap < len && largest_smaller.is_none_or(|(_, max_cap)| cap > max_cap) {
+                    largest_smaller = Some((idx, cap));
+                }
+            }
+            let chosen = best_fit.or_else(|| {
+                (self.ringbufs.len() >= MAX_RETAINED_RINGBUFS)
+                    .then_some(largest_smaller)
+                    .flatten()
+            });
+            let mut vec = match chosen {
+                Some((idx, _)) => self.ringbufs.swap_remove(idx),
+                None => Vec::with_capacity(len),
+            };
+            if vec.len() >= len {
+                vec.truncate(len);
+            } else {
+                vec.resize(len, 0);
+            }
+            PooledBuf(vec)
+        }
+
+        fn free(&mut self, buf: PooledBuf<u8>) {
+            let vec = buf.0;
+            let cap = vec.capacity();
+            if cap == 0 {
+                return;
+            }
+            if cap <= RINGBUF_THRESHOLD_BYTES {
+                self.small.free(PooledBuf(vec));
+                return;
+            }
+            if cap > MAX_RETAINED_RINGBUF_CAP {
+                return;
+            }
+            if self.ringbufs.len() < MAX_RETAINED_RINGBUFS {
+                self.ringbufs.push(vec);
+            } else if let Some((min_idx, min_cap)) = self
+                .ringbufs
+                .iter()
+                .enumerate()
+                .map(|(idx, existing)| (idx, existing.capacity()))
+                .min_by_key(|&(_, existing_cap)| existing_cap)
+                && cap > min_cap
+                && let Some(slot) = self.ringbufs.get_mut(min_idx)
+            {
+                *slot = vec;
+            }
+        }
+    }
+
+    struct DecompPool {
+        io_out: Vec<u8>,
+        u8s: DecompU8Pool,
+        u32s: TypedPool<u32, MAX_DECOMP_POOLED_SLOTS, MAX_RETAINED_DECOMP_META_BYTES>,
+        hcs: TypedPool<HuffmanCode, MAX_DECOMP_POOLED_SLOTS, MAX_RETAINED_DECOMP_META_BYTES>,
+    }
+
+    impl DecompPool {
+        fn new() -> Self {
+            Self {
+                io_out: vec![0_u8; DECOMP_IO_OUT_LEN],
+                u8s: DecompU8Pool::default(),
+                u32s: TypedPool::default(),
+                hcs: TypedPool::default(),
+            }
+        }
+    }
+
+    struct DecompU8Alloc<'a>(&'a mut DecompU8Pool);
+
+    impl Allocator<u8> for DecompU8Alloc<'_> {
+        type AllocatedMemory = PooledBuf<u8>;
+
+        fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+            self.0.alloc(len)
+        }
+
+        fn free_cell(&mut self, data: Self::AllocatedMemory) {
+            self.0.free(data);
+        }
+    }
+
+    struct TypedPoolAlloc<'a, T, const MAX_SLOTS: usize, const MAX_BUF_BYTES: usize>(
+        &'a mut TypedPool<T, MAX_SLOTS, MAX_BUF_BYTES>,
+    );
+
+    impl<T: Clone + Default, const MAX_SLOTS: usize, const MAX_BUF_BYTES: usize> Allocator<T>
+        for TypedPoolAlloc<'_, T, MAX_SLOTS, MAX_BUF_BYTES>
+    {
+        type AllocatedMemory = PooledBuf<T>;
+
+        fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+            self.0.alloc(len)
+        }
+
+        fn free_cell(&mut self, data: Self::AllocatedMemory) {
+            self.0.free(data);
+        }
+    }
+
+    #[derive(Default)]
+    struct CompArenas {
+        u8s: TypedPool<u8, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        u16s: TypedPool<u16, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        i32s: TypedPool<i32, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        u32s: TypedPool<u32, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        u64s: TypedPool<u64, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        commands: TypedPool<Command, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        floats: TypedPool<floatX, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        v8s: TypedPool<v8, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        s16s: TypedPool<s16, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        pdfs: TypedPool<PDF, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        static_commands:
+            TypedPool<StaticCommand, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        hist_literals:
+            TypedPool<HistogramLiteral, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        hist_commands:
+            TypedPool<HistogramCommand, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        hist_distances:
+            TypedPool<HistogramDistance, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        hist_pairs: TypedPool<HistogramPair, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        context_types: TypedPool<ContextType, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        huffman_trees: TypedPool<HuffmanTree, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+        zopfli_nodes: TypedPool<ZopfliNode, MAX_COMP_POOLED_SLOTS, MAX_RETAINED_COMP_BUF_BYTES>,
+    }
+
+    struct CompPool {
+        io_in: Vec<u8>,
+        io_out: Vec<u8>,
+        arenas: CompArenas,
+    }
+
+    impl CompPool {
+        fn new() -> Self {
+            Self {
+                io_in: vec![0_u8; COMP_IO_BUF_LEN],
+                io_out: vec![0_u8; COMP_IO_BUF_LEN],
+                arenas: CompArenas::default(),
+            }
+        }
+    }
+
+    struct CompPoolAlloc<'a>(&'a mut CompArenas);
+
+    macro_rules! impl_comp_pool_alloc {
+        ($($ty:ty => $field:ident),+ $(,)?) => {
+            $(
+                impl Allocator<$ty> for CompPoolAlloc<'_> {
+                    type AllocatedMemory = PooledBuf<$ty>;
+
+                    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+                        self.0.$field.alloc(len)
+                    }
+
+                    fn free_cell(&mut self, data: Self::AllocatedMemory) {
+                        self.0.$field.free(data);
+                    }
+                }
+            )+
+        };
+    }
+
+    impl_comp_pool_alloc!(
+        u8 => u8s,
+        u16 => u16s,
+        i32 => i32s,
+        u32 => u32s,
+        u64 => u64s,
+        Command => commands,
+        floatX => floats,
+        v8 => v8s,
+        s16 => s16s,
+        PDF => pdfs,
+        StaticCommand => static_commands,
+        HistogramLiteral => hist_literals,
+        HistogramCommand => hist_commands,
+        HistogramDistance => hist_distances,
+        HistogramPair => hist_pairs,
+        ContextType => context_types,
+        HuffmanTree => huffman_trees,
+        ZopfliNode => zopfli_nodes,
+    );
+
+    impl BrotliAlloc for CompPoolAlloc<'_> {}
+
+    thread_local! {
+        static DECOMP_POOL: RefCell<DecompPool> = RefCell::new(DecompPool::new());
+        static COMP_POOL: RefCell<CompPool> = RefCell::new(CompPool::new());
+    }
+
+    fn decompress_with_state<AllocU8, AllocU32, AllocHC>(
+        compressed: &[u8],
+        max_bytes: usize,
+        io_out: &mut [u8],
+        mut state: BrotliState<AllocU8, AllocU32, AllocHC>,
+    ) -> Result<Bytes, NitroAdapterError>
+    where
+        AllocU8: Allocator<u8>,
+        AllocU32: Allocator<u32>,
+        AllocHC: Allocator<HuffmanCode>,
+    {
+        let mut available_in = compressed.len();
+        let mut input_offset = 0_usize;
+        let mut total_out = 0_usize;
+        let mut out: Vec<u8> = Vec::new();
+
+        loop {
+            let remaining_allowance = max_bytes.saturating_sub(out.len()).saturating_add(1);
+            let mut available_out = io_out.len().min(remaining_allowance);
+            let mut output_offset = 0_usize;
+            let prev_in = available_in;
+
+            let result = BrotliDecompressStream(
+                &mut available_in,
+                &mut input_offset,
+                compressed,
+                &mut available_out,
+                &mut output_offset,
+                io_out,
+                &mut total_out,
+                &mut state,
+            );
+
+            let produced = output_offset;
+            if out.len().saturating_add(produced) > max_bytes {
+                return Err(NitroAdapterError::DecompressionLimitExceeded { max_bytes });
+            }
+
+            match result {
+                BrotliResult::ResultSuccess => {
+                    let chunk = io_out.get(..produced).ok_or_else(|| {
+                        NitroAdapterError::Decode(
+                            "Nitro Brotli decompression output offset out of bounds".to_owned(),
+                        )
+                    })?;
+                    if out.is_empty() {
+                        return Ok(Bytes::copy_from_slice(chunk));
+                    }
+                    out.extend_from_slice(chunk);
+                    return Ok(Bytes::from(out));
+                }
+                BrotliResult::NeedsMoreOutput => {
+                    if produced == 0 {
+                        return Err(NitroAdapterError::Decode(
+                            "Nitro Brotli decompression stalled without output".to_owned(),
+                        ));
+                    }
+                    let chunk = io_out.get(..produced).ok_or_else(|| {
+                        NitroAdapterError::Decode(
+                            "Nitro Brotli decompression output offset out of bounds".to_owned(),
+                        )
+                    })?;
+                    if out.is_empty() {
+                        let initial_cap = compressed
+                            .len()
+                            .saturating_mul(4)
+                            .max(produced.saturating_mul(2))
+                            .min(max_bytes);
+                        out.reserve(initial_cap);
+                    }
+                    out.extend_from_slice(chunk);
+                }
+                BrotliResult::NeedsMoreInput => {
+                    if available_in == 0 || available_in == prev_in {
+                        return Err(NitroAdapterError::Decode(
+                            "Nitro Brotli decompression failed: unexpected EOF".to_owned(),
+                        ));
+                    }
+                    if produced > 0 {
+                        let chunk = io_out.get(..produced).ok_or_else(|| {
+                            NitroAdapterError::Decode(
+                                "Nitro Brotli decompression output offset out of bounds".to_owned(),
+                            )
+                        })?;
+                        if out.is_empty() {
+                            let initial_cap = compressed
+                                .len()
+                                .saturating_mul(4)
+                                .max(produced.saturating_mul(2))
+                                .min(max_bytes);
+                            out.reserve(initial_cap);
+                        }
+                        out.extend_from_slice(chunk);
+                    }
+                }
+                BrotliResult::ResultFailure => {
+                    return Err(NitroAdapterError::Decode(
+                        "Nitro Brotli decompression failed: corrupt stream".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn decompress_bounded(
+        compressed: &[u8],
+        max_bytes: usize,
+    ) -> Result<Bytes, NitroAdapterError> {
+        if compressed.is_empty() {
+            return Err(NitroAdapterError::Decode(
+                "empty Brotli payload in Nitro message".to_owned(),
+            ));
+        }
+        let _limit_plus_one = u64::try_from(max_bytes)
+            .ok()
+            .and_then(|limit| limit.checked_add(1))
+            .ok_or(NitroAdapterError::DecompressionLimitExceeded { max_bytes })?;
+        let _usize_plus_one = max_bytes
+            .checked_add(1)
+            .ok_or(NitroAdapterError::DecompressionLimitExceeded { max_bytes })?;
+
+        DECOMP_POOL.with(|cell| {
+            cell.try_borrow_mut().map_or_else(
+                |_| {
+                    let mut io_out = vec![0_u8; DECOMP_IO_OUT_LEN];
+                    let state = BrotliState::new_strict(
+                        StandardAlloc::default(),
+                        StandardAlloc::default(),
+                        StandardAlloc::default(),
+                    );
+                    decompress_with_state(compressed, max_bytes, &mut io_out, state)
+                },
+                |mut pool| {
+                    let pool = &mut *pool;
+                    let state = BrotliState::new_strict(
+                        DecompU8Alloc(&mut pool.u8s),
+                        TypedPoolAlloc(&mut pool.u32s),
+                        TypedPoolAlloc(&mut pool.hcs),
+                    );
+                    decompress_with_state(compressed, max_bytes, &mut pool.io_out, state)
+                },
+            )
+        })
+    }
+
+    pub(super) fn compress_nitro(raw: &[u8], quality: u8) -> Result<Bytes, NitroAdapterError> {
+        let params = BrotliEncoderParams {
+            quality: i32::from(quality),
+            lgwin: 22,
+            ..Default::default()
+        };
+        let mut reader = raw;
+        let mut out = Vec::new();
+        COMP_POOL
+            .with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    let pool = &mut *pool;
+                    brotli::BrotliCompressCustomAlloc(
+                        &mut reader,
+                        &mut out,
+                        &mut pool.io_in,
+                        &mut pool.io_out,
+                        &params,
+                        CompPoolAlloc(&mut pool.arenas),
+                    )
+                } else {
+                    let mut io_in = vec![0_u8; COMP_IO_BUF_LEN];
+                    let mut io_out = vec![0_u8; COMP_IO_BUF_LEN];
+                    brotli::BrotliCompressCustomAlloc(
+                        &mut reader,
+                        &mut out,
+                        &mut io_in,
+                        &mut io_out,
+                        &params,
+                        StandardAlloc::default(),
+                    )
+                }
+            })
+            .map_err(|err| {
+                NitroAdapterError::Decode(format!("Nitro Brotli compression failed: {err}"))
+            })?;
+        Ok(Bytes::from(out))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::Read as _;
+
+        use brotli::enc::BrotliEncoderParams;
+
+        use super::{COMP_POOL, DECOMP_POOL, MAX_RETAINED_RINGBUF_CAP};
+        use crate::decode::{compress_brotli_nitro, decompress_brotli_bounded};
+        use crate::error::NitroAdapterError;
+
+        fn reference_decompress(compressed: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+            let mut decoder = brotli::Decompressor::new(compressed, 4_096);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            Ok(out)
+        }
+
+        fn poison_decomp_pool(byte: u8) {
+            DECOMP_POOL.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                pool.io_out.fill(byte);
+                for buf in &mut pool.u8s.ringbufs {
+                    buf.fill(byte);
+                }
+            });
+        }
+
+        fn prime_and_poison_ringbuffer(poison: u8) {
+            let aa_payload = vec![poison; 256 * 1024];
+            let aa_compressed = compress_brotli_nitro(&aa_payload, 1).expect("compress poison");
+            let aa_decoded =
+                decompress_brotli_bounded(&aa_compressed, aa_payload.len()).expect("decode poison");
+            assert_eq!(
+                aa_decoded.as_ref(),
+                aa_payload.as_slice(),
+                "poison message round-trip"
+            );
+            poison_decomp_pool(poison);
+            DECOMP_POOL.with(|cell| {
+                let pool = cell.borrow();
+                assert!(
+                    !pool.u8s.ringbufs.is_empty(),
+                    "expected retained ringbuffer after 256 KiB lgwin=22 message"
+                );
+            });
+        }
+
+        #[test]
+        fn ringbuffer_pool_never_leaks_poison_bytes_on_valid_empty_and_bomb_streams() {
+            const POISON: u8 = 0xAA;
+
+            prime_and_poison_ringbuffer(POISON);
+
+            // 1. Valid payloads with zero 0xAA bytes must decode identically with zero leakage.
+            for &size in &[
+                0_usize, 1, 2, 15, 16, 17, 64, 1_024, 16_384, 32_768, 131_072,
+            ] {
+                poison_decomp_pool(POISON);
+                let mut clean = Vec::with_capacity(size);
+                for idx in 0..size {
+                    let mut val = u8::try_from((idx % 251).wrapping_mul(3) % 251).unwrap_or(0x55);
+                    if val == POISON {
+                        val = 0x55;
+                    }
+                    clean.push(val);
+                }
+                let compressed = compress_brotli_nitro(&clean, 1).expect("compress clean");
+                let decoded =
+                    decompress_brotli_bounded(&compressed, size.max(16)).expect("decompress clean");
+                assert_eq!(
+                    decoded.as_ref(),
+                    clean.as_slice(),
+                    "size {size} payload mismatch"
+                );
+                assert!(
+                    !decoded.contains(&POISON),
+                    "poison byte 0xAA leaked into valid payload of size {size}"
+                );
+            }
+
+            // 2. Empty compressed input fails closed.
+            poison_decomp_pool(POISON);
+            let empty_err =
+                decompress_brotli_bounded(&[], 4_096).expect_err("empty stream must fail");
+            assert!(
+                matches!(empty_err, NitroAdapterError::Decode(_)),
+                "expected Decode error for empty input"
+            );
+
+            // 3. Decompression bombs fail closed immediately at max_bytes + 1.
+            let bomb = vec![0x55_u8; 256 * 1024];
+            let bomb_compressed = compress_brotli_nitro(&bomb, 6).expect("compress bomb");
+            for &limit in &[0_usize, 1, 64, 4_096, 16_384, 32_768] {
+                poison_decomp_pool(POISON);
+                let err = decompress_brotli_bounded(&bomb_compressed, limit)
+                    .expect_err("bomb must exceed max_bytes");
+                assert!(
+                    matches!(
+                        err,
+                        NitroAdapterError::DecompressionLimitExceeded { max_bytes } if max_bytes == limit
+                    ),
+                    "expected DecompressionLimitExceeded({limit}), got {err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn ringbuffer_pool_never_leaks_poison_bytes_on_truncated_and_corrupt_streams() {
+            const POISON: u8 = 0xAA;
+
+            prime_and_poison_ringbuffer(POISON);
+
+            // 1. Truncated streams fail closed or never emit 0xAA.
+            let sample = vec![0x55_u8; 32_768];
+            let sample_compressed = compress_brotli_nitro(&sample, 6).expect("compress sample");
+            for trunc_len in 1..sample_compressed.len() {
+                poison_decomp_pool(POISON);
+                let prefix = sample_compressed.get(..trunc_len).expect("valid prefix");
+                if let Ok(decoded) = decompress_brotli_bounded(prefix, sample.len()) {
+                    assert!(
+                        !decoded.contains(&POISON),
+                        "poison byte 0xAA leaked on truncated prefix len={trunc_len}"
+                    );
+                }
+            }
+
+            // 2. Bit-flip mutations across compressed stream (targeting distance/copy commands).
+            for byte_idx in 0..sample_compressed.len().min(64) {
+                for mask in [0x01_u8, 0x04, 0x10, 0x55, 0xFF] {
+                    poison_decomp_pool(POISON);
+                    let mut mutated = sample_compressed.to_vec();
+                    if let Some(slot) = mutated.get_mut(byte_idx) {
+                        *slot ^= mask;
+                    }
+                    if let Ok(decoded) = decompress_brotli_bounded(&mutated, sample.len()) {
+                        assert!(
+                            !decoded.contains(&POISON),
+                            "poison byte 0xAA leaked on mutated byte {byte_idx} mask {mask:#x}"
+                        );
+                    }
+                }
+            }
+
+            // 3. Crafted streams with invalid backreference / large-window header (`WBITS = 0x11`).
+            let crafted_cases: [&[u8]; 5] = [
+                // Large-window Brotli marker (0x11) requesting WBITS=30 (1 GiB): rejected by strict mode.
+                &[0x11, 0x1E, 0x00, 0x00],
+                &[0x1B, 0x0F, 0x00, 0x00, 0x24, 0xB0, 0xE2, 0x99, 0x40, 0x12],
+                &[0x81, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+                &[0x0B, 0x02, 0x80, 0x55, 0x55, 0x55, 0x03],
+                &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            ];
+            for (idx, crafted) in crafted_cases.iter().enumerate() {
+                poison_decomp_pool(POISON);
+                if let Ok(decoded) = decompress_brotli_bounded(crafted, 65_536) {
+                    assert!(
+                        !decoded.contains(&POISON),
+                        "poison byte 0xAA leaked on crafted case {idx}"
+                    );
+                }
+            }
+            // Large-window header MUST explicitly fail closed under `BrotliState::new_strict`.
+            let lw_err = decompress_brotli_bounded(&[0x11, 0x1E, 0x00, 0x00], 65_536)
+                .expect_err("large-window WBITS=30 header must fail closed");
+            assert!(
+                matches!(lw_err, NitroAdapterError::Decode(_)),
+                "expected Decode error for large-window header"
+            );
+        }
+
+        #[test]
+        fn bounded_decompression_enforces_exact_max_bytes_boundary() {
+            for &limit in &[
+                0_usize, 1, 2, 15, 16, 255, 4_096, 16_383, 16_384, 16_385, 32_768, 65_536,
+            ] {
+                let exact_payload = vec![0x33_u8; limit];
+                let exact_compressed =
+                    compress_brotli_nitro(&exact_payload, 1).expect("compress exact");
+                let decoded = decompress_brotli_bounded(&exact_compressed, limit)
+                    .expect("exact max_bytes payload must succeed");
+                assert_eq!(
+                    decoded.as_ref(),
+                    exact_payload.as_slice(),
+                    "exact boundary mismatch for limit={limit}"
+                );
+
+                let over_payload = vec![0x33_u8; limit.saturating_add(1)];
+                let over_compressed =
+                    compress_brotli_nitro(&over_payload, 1).expect("compress over");
+                let err = decompress_brotli_bounded(&over_compressed, limit)
+                    .expect_err("max_bytes + 1 must fail closed");
+                assert!(
+                    matches!(
+                        err,
+                        NitroAdapterError::DecompressionLimitExceeded { max_bytes } if max_bytes == limit
+                    ),
+                    "expected DecompressionLimitExceeded({limit}) for over-by-1 payload, got {err:?}"
+                );
+            }
+
+            let tiny = compress_brotli_nitro(b"ok", 1).expect("compress tiny");
+            let max_err = decompress_brotli_bounded(&tiny, usize::MAX)
+                .expect_err("usize::MAX limit must fail closed");
+            assert!(
+                matches!(
+                    max_err,
+                    NitroAdapterError::DecompressionLimitExceeded {
+                        max_bytes: usize::MAX
+                    }
+                ),
+                "expected DecompressionLimitExceeded(usize::MAX)"
+            );
+        }
+
+        #[test]
+        fn pool_reentrancy_parity_and_retention_cap() {
+            // 1. Parity across qualities q0, q1, q6, q9 and varied sizes (including 256 KiB stress).
+            let mut stress = Vec::with_capacity(256 * 1024);
+            for i in 0_usize..(256 * 1024) {
+                stress.push(u8::try_from((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF).unwrap_or(0));
+            }
+            let payloads: [&[u8]; 4] = [b"", b"nitro-heartbeat", &[0x7E; 12_345], &stress];
+            for quality in [0_u8, 1, 6, 9] {
+                for (p_idx, &payload) in payloads.iter().enumerate() {
+                    let compressed =
+                        compress_brotli_nitro(payload, quality).expect("compress pooled");
+                    let ref_decoded = reference_decompress(&compressed)
+                        .expect("reference decoder must accept pooled output");
+                    assert_eq!(
+                        ref_decoded.as_slice(),
+                        payload,
+                        "reference decode mismatch q={quality} payload={p_idx}"
+                    );
+                    let pooled_decoded = decompress_brotli_bounded(&compressed, payload.len())
+                        .expect("pooled decoder must succeed");
+                    assert_eq!(
+                        pooled_decoded.as_ref(),
+                        payload,
+                        "pooled decode mismatch q={quality} payload={p_idx}"
+                    );
+                }
+            }
+
+            // 2. Re-entrancy safety: holding both thread-local RefCell borrows exercises fallback.
+            let sample = b"reentrant-nitro-brotli-frame-payload-0123456789";
+            DECOMP_POOL.with(|d_cell| {
+                COMP_POOL.with(|c_cell| {
+                    let _d_guard = d_cell.borrow_mut();
+                    let _c_guard = c_cell.borrow_mut();
+                    let compressed =
+                        compress_brotli_nitro(sample, 1).expect("re-entrant compress fallback");
+                    let decoded = decompress_brotli_bounded(&compressed, sample.len())
+                        .expect("re-entrant decompress fallback");
+                    assert_eq!(
+                        decoded.as_ref(),
+                        sample.as_slice(),
+                        "re-entrant fallback round-trip mismatch"
+                    );
+                });
+            });
+
+            // 3. Bounded pool cap: an anomalous lgwin=24 (16 MiB ringbuffer) stream decodes
+            //    cleanly under strict RFC 7932 mode, and its > 4 MiB ringbuffer is dropped rather
+            //    than retained forever in TLS.
+            let large_input = vec![0x42_u8; 64 * 1024];
+            let params_lgwin24 = BrotliEncoderParams {
+                quality: 1,
+                lgwin: 24,
+                ..Default::default()
+            };
+            let mut reader = large_input.as_slice();
+            let mut lgwin24_compressed = Vec::new();
+            brotli::BrotliCompress(&mut reader, &mut lgwin24_compressed, &params_lgwin24)
+                .expect("compress lgwin=24");
+            let decoded = decompress_brotli_bounded(&lgwin24_compressed, large_input.len())
+                .expect("decompress lgwin=24");
+            assert_eq!(
+                decoded.as_ref(),
+                large_input.as_slice(),
+                "lgwin=24 payload mismatch"
+            );
+            DECOMP_POOL.with(|cell| {
+                let pool = cell.borrow();
+                for buf in &pool.u8s.ringbufs {
+                    assert!(
+                        buf.capacity() <= MAX_RETAINED_RINGBUF_CAP,
+                        "oversized ringbuffer capacity {} exceeded cap {MAX_RETAINED_RINGBUF_CAP}",
+                        buf.capacity()
+                    );
+                }
+            });
+        }
+    }
+}
+
 /// Decompresses a Brotli stream with a hard upper bound `max_bytes` preventing decompression bombs.
 ///
 /// # Errors
@@ -1007,29 +1834,7 @@ pub fn decompress_brotli_bounded(
     compressed: &[u8],
     max_bytes: usize,
 ) -> Result<Bytes, NitroAdapterError> {
-    if compressed.is_empty() {
-        return Err(NitroAdapterError::Decode(
-            "empty Brotli payload in Nitro message".to_owned(),
-        ));
-    }
-    let read_cap = u64::try_from(max_bytes)
-        .ok()
-        .and_then(|limit| limit.checked_add(1))
-        .ok_or(NitroAdapterError::DecompressionLimitExceeded { max_bytes })?;
-    let mut decoder = brotli::Decompressor::new(compressed, 4_096).take(read_cap);
-    let initial_cap = compressed
-        .len()
-        .saturating_mul(4)
-        .min(max_bytes)
-        .max(256.min(max_bytes));
-    let mut out = Vec::with_capacity(initial_cap);
-    decoder.read_to_end(&mut out).map_err(|err| {
-        NitroAdapterError::Decode(format!("Nitro Brotli decompression failed: {err}"))
-    })?;
-    if out.len() > max_bytes {
-        return Err(NitroAdapterError::DecompressionLimitExceeded { max_bytes });
-    }
-    Ok(Bytes::from(out))
+    nitro_brotli_pool::decompress_bounded(compressed, max_bytes)
 }
 
 /// Compresses `raw` using Nitro's canonical Brotli window (`lgwin = 22`) and `quality` (`0..=11`).
@@ -1043,17 +1848,7 @@ pub fn compress_brotli_nitro(raw: &[u8], quality: u8) -> Result<Bytes, NitroAdap
             "invalid Nitro Brotli compression quality {quality} (max {MAX_NITRO_BROTLI_LEVEL})"
         )));
     }
-    let params = brotli::enc::BrotliEncoderParams {
-        quality: i32::from(quality),
-        lgwin: 22,
-        ..Default::default()
-    };
-    let mut reader = raw;
-    let mut out = Vec::new();
-    brotli::BrotliCompress(&mut reader, &mut out, &params).map_err(|err| {
-        NitroAdapterError::Decode(format!("Nitro Brotli compression failed: {err}"))
-    })?;
-    Ok(Bytes::from(out))
+    nitro_brotli_pool::compress_nitro(raw, quality)
 }
 
 /// Computes the canonical signing digest for a Nitro [`BroadcastFeedMessage`].
@@ -1208,6 +2003,12 @@ pub fn address_from_verifying_key(key: &VerifyingKey) -> Result<Address, NitroAd
     Ok(Address::from_slice(tail))
 }
 
+/// Expected byte length of a recoverable secp256k1 ECDSA signature (`r || s || v`).
+const ECDSA_SIGNATURE_BYTES_LEN: usize = 65;
+
+/// Expected hexadecimal character count of a 65-byte ECDSA signature (excluding `0x` / `0X`).
+const ECDSA_SIGNATURE_HEX_LEN: usize = 130;
+
 fn decode_signature_bytes(encoded: &str) -> Result<Vec<u8>, NitroAdapterError> {
     let trimmed = encoded.trim();
     if trimmed.is_empty() {
@@ -1215,17 +2016,31 @@ fn decode_signature_bytes(encoded: &str) -> Result<Vec<u8>, NitroAdapterError> {
             "empty sequencer signature string".to_owned(),
         ));
     }
+    // Disambiguate `0x`/`0X`-prefixed 65-byte hex signatures (exact 130 ASCII hex chars) from
+    // standard Base64-encoded 65-byte Nitro sequencer signatures (88 chars, ~2/4096 of which
+    // naturally start with `"0x"` or `"0X"`).
     if let Some(hex_body) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
+        && hex_body.len() == ECDSA_SIGNATURE_HEX_LEN
+        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return hex::decode(hex_body).map_err(|err| {
             NitroAdapterError::InvalidSignature(format!("invalid hex signature: {err}"))
         });
     }
-    BASE64_STANDARD.decode(trimmed).map_err(|err| {
-        NitroAdapterError::InvalidSignature(format!("invalid base64 signature: {err}"))
-    })
+    let decoded = BASE64_STANDARD.decode(trimmed).map_err(|err| {
+        NitroAdapterError::InvalidSignature(format!(
+            "invalid sequencer signature (expected 65-byte base64 or 0x-prefixed 130-char hex): {err}"
+        ))
+    })?;
+    if decoded.len() != ECDSA_SIGNATURE_BYTES_LEN {
+        return Err(NitroAdapterError::InvalidSignature(format!(
+            "expected exact {ECDSA_SIGNATURE_BYTES_LEN}-byte ECDSA signature, got {} bytes",
+            decoded.len()
+        )));
+    }
+    Ok(decoded)
 }
 
 /// Decodes an Arbitrum Nitro `l2Msg` byte payload according to [`L1IncomingMessageHeader::kind`].
@@ -2675,5 +3490,123 @@ mod tests {
         let decoded_first = parsed_msgs.first().expect("one decoded msg");
         assert_eq!(decoded_first.sequence_number, seq);
         assert_eq!(decoded_first.verified_signer, Some(signer_addr));
+    }
+
+    #[test]
+    fn decodes_base64_signatures_starting_with_0x_and_0x_upper_and_rejects_malformed() {
+        // 1. Direct `decode_signature_bytes` round-trip for 65-byte signatures whose standard
+        //    Base64 naturally begins with `"0x"` (first 12 bits 0xD31) and `"0X"` (0xD17).
+        let mut raw_lower = [0x42u8; 65];
+        if let Some(prefix) = raw_lower.get_mut(0..2) {
+            prefix.copy_from_slice(&[0xD3, 0x10]);
+        }
+        let b64_lower = BASE64_STANDARD.encode(raw_lower);
+        assert!(
+            b64_lower.starts_with("0x"),
+            "expected Base64 starting with '0x', got {b64_lower}"
+        );
+        assert_eq!(
+            decode_signature_bytes(&b64_lower).expect("0x-prefixed Base64 must decode"),
+            raw_lower.to_vec()
+        );
+
+        let mut raw_upper = [0x24u8; 65];
+        if let Some(prefix) = raw_upper.get_mut(0..2) {
+            prefix.copy_from_slice(&[0xD1, 0x70]);
+        }
+        let b64_upper = BASE64_STANDARD.encode(raw_upper);
+        assert!(
+            b64_upper.starts_with("0X"),
+            "expected Base64 starting with '0X', got {b64_upper}"
+        );
+        assert_eq!(
+            decode_signature_bytes(&b64_upper).expect("0X-prefixed Base64 must decode"),
+            raw_upper.to_vec()
+        );
+
+        // 2. Valid 0x / 0X + 130-char hex 65-byte signatures still decode cleanly.
+        let hex_lower = format!("0x{}", hex::encode(raw_lower));
+        let hex_upper = format!("0X{}", hex::encode_upper(raw_upper));
+        assert_eq!(
+            decode_signature_bytes(&hex_lower).expect("0x hex sig must decode"),
+            raw_lower.to_vec()
+        );
+        assert_eq!(
+            decode_signature_bytes(&hex_upper).expect("0X hex sig must decode"),
+            raw_upper.to_vec()
+        );
+
+        // 3. Malformed and wrong-length hex/Base64 inputs MUST fail closed with E9006.
+        let invalid_cases = [
+            String::new(),
+            "   ".to_owned(),
+            "0xdeadbeef".to_owned(),
+            "0x123456".to_owned(), // valid 6-byte Base64 starting with 0x, wrong length != 65
+            format!("0x{}", "aa".repeat(64)), // 64 bytes hex
+            format!("0x{}gg", "aa".repeat(64)), // 130 chars with non-hex
+            "0xnot!!valid!!base64".to_owned(),
+            BASE64_STANDARD.encode([0x11u8; 64]), // valid 64-byte Base64
+            BASE64_STANDARD.encode([0x22u8; 66]), // valid 66-byte Base64
+            "0x".to_owned(),
+            hex::encode(raw_lower), // 130 raw hex without 0x prefix
+        ];
+        for bad in invalid_cases {
+            let err = decode_signature_bytes(&bad)
+                .expect_err("malformed or wrong-length signature must fail closed");
+            assert_eq!(
+                err.diag_code(),
+                DiagCode::E9006,
+                "expected E9006 for invalid input '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_real_k256_base64_signatures_starting_with_0x_and_0x_upper() {
+        let (seq_sk, seq_addr) = test_signing_key(0x55);
+        let verifier = NitroSignatureVerifier::new(seq_addr);
+        let heartbeat = [L2MessageKind::Heartbeat.as_u8()];
+        let chain_id = Chain::ArbitrumOne.chain_id().0;
+
+        for (seq, expected_prefix) in [(17_539u64, "0x"), (1_817u64, "0X")] {
+            let mut msg = BroadcastFeedMessage {
+                sequence_number: seq,
+                message: MessageWithMetadata {
+                    message: L1IncomingMessage {
+                        header: L1IncomingMessageHeader {
+                            kind: L1MessageKind::L2Message.as_u8(),
+                            sender: Address::ZERO,
+                            block_number: 22_000_000,
+                            timestamp: 1_796_340_000u64.saturating_add(seq),
+                            request_id: None,
+                            base_fee_l1: Some(U256::from(1_000_000_000u64)),
+                        },
+                        l2_msg: BASE64_STANDARD.encode(heartbeat),
+                    },
+                    delayed_messages_read: 0,
+                },
+                signature: None,
+                block_hash: None,
+                block_metadata: None,
+            };
+            let digest = compute_feed_message_hash(
+                chain_id,
+                &msg,
+                &heartbeat,
+                SignatureHashMode::NitroFeedV2,
+            );
+            let sig_bytes = sign_digest_65(&seq_sk, digest);
+            let sig_b64 = BASE64_STANDARD.encode(&sig_bytes);
+            assert!(
+                sig_b64.starts_with(expected_prefix),
+                "expected real k256 Base64 signature at seq={seq} to start with '{expected_prefix}', got {sig_b64}"
+            );
+            msg.signature = Some(sig_b64);
+
+            let recovered = verifier
+                .verify_feed_message(chain_id, &msg, &heartbeat)
+                .expect("valid real k256 Base64 signature starting with 0x/0X must verify");
+            assert_eq!(recovered, seq_addr);
+        }
     }
 }

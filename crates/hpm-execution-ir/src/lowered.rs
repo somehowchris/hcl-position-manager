@@ -1102,6 +1102,32 @@ fn validate_single_code_pin(pin: &SealedCodePin) -> Result<(), IrError> {
     validate_sealed_proxy_expectation(pin.address, &pin.proxy)
 }
 
+fn validate_sealed_code_pins_contradiction_order(
+    pins: &[SealedCodePin],
+    start_idx: usize,
+) -> Result<(), IrError> {
+    let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
+    if let Some(prefix) = pins.get(..start_idx) {
+        for prior in prefix {
+            seen_pins.insert(prior.address, prior);
+        }
+    }
+    if let Some(rest) = pins.get(start_idx..) {
+        for later in rest {
+            validate_single_code_pin(later)?;
+            if let Some(prev_pin) = seen_pins.insert(later.address, later)
+                && *prev_pin != *later
+            {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "contradictory duplicate sealed_code_pins for {}",
+                    later.address
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_sealed_code_pins(pins: &[SealedCodePin]) -> Result<(), IrError> {
     // Fast path: when pins are strictly sorted by address (`prev < pin.address`), uniqueness is
     // proven in a single O(N) pass with zero heap allocations.
@@ -1111,34 +1137,30 @@ fn validate_sealed_code_pins(pins: &[SealedCodePin]) -> Result<(), IrError> {
         if let Some(prev) = prev_addr
             && prev >= pin.address
         {
-            // Fallback for unsorted or duplicate-address slices, preserving exact validation and
-            // contradiction-detection order from `idx` onward.
-            let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
-            if let Some(prefix) = pins.get(..idx) {
-                for prior in prefix {
-                    seen_pins.insert(prior.address, prior);
-                }
-            }
-            if let Some(prev_pin) = seen_pins.insert(pin.address, pin)
-                && *prev_pin != *pin
-            {
-                return Err(IrError::InvalidSealedBundle(format!(
-                    "contradictory duplicate sealed_code_pins for {}",
-                    pin.address
-                )));
-            }
+            // Unsorted or duplicate-address fast fallback: validate remaining pins and sort
+            // borrowed refs in one contiguous Vec (1 allocation instead of O(N) BTreeMap nodes).
+            // If any contradiction exists alongside invalid pins, delegate strictly on the cold
+            // error path so validation vs contradiction error precedence is 100% preserved.
+            let mut first_invalid: Option<IrError> = None;
             if let Some(rest) = pins.get(idx.saturating_add(1)..) {
                 for later in rest {
-                    validate_single_code_pin(later)?;
-                    if let Some(prev_pin) = seen_pins.insert(later.address, later)
-                        && *prev_pin != *later
+                    if let Err(err) = validate_single_code_pin(later)
+                        && first_invalid.is_none()
                     {
-                        return Err(IrError::InvalidSealedBundle(format!(
-                            "contradictory duplicate sealed_code_pins for {}",
-                            later.address
-                        )));
+                        first_invalid = Some(err);
                     }
                 }
+            }
+            let mut refs: Vec<&SealedCodePin> = pins.iter().collect();
+            refs.sort_unstable_by_key(|p| p.address);
+            let has_contradiction = refs
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a.address == b.address && *a != *b));
+            if has_contradiction {
+                return validate_sealed_code_pins_contradiction_order(pins, idx);
+            }
+            if let Some(err) = first_invalid {
+                return Err(err);
             }
             return Ok(());
         }
@@ -1381,5 +1403,71 @@ mod tests {
             },
         ]);
         assert!(matches!(bad_unsorted, Err(IrError::InvalidSealedBundle(_))));
+    }
+
+    #[test]
+    fn validate_sealed_code_pins_preserves_unsorted_error_precedence() {
+        // Exact error precedence: contradiction at idx=1 MUST precede an invalid pin at idx=2.
+        let contradiction_before_invalid = validate_sealed_code_pins(&[
+            plain_pin(0x02, 0xaa),
+            plain_pin(0x02, 0xbb),
+            SealedCodePin {
+                address: Address::repeat_byte(0x03),
+                expected_runtime_codehash: B256::ZERO,
+                proxy: SealedProxyExpectation::None,
+                invoked_selectors: Vec::new(),
+            },
+        ]);
+        let err_msg = contradiction_before_invalid
+            .expect_err("contradiction before invalid pin must fail")
+            .to_string();
+        assert!(
+            err_msg.contains("contradictory duplicate sealed_code_pins"),
+            "expected contradiction error first, got: {err_msg}"
+        );
+
+        // Exact error precedence: invalid pin at idx=2 MUST precede contradiction at idx=3.
+        let invalid_before_contradiction = validate_sealed_code_pins(&[
+            plain_pin(0x03, 0xaa),
+            plain_pin(0x01, 0xbb),
+            SealedCodePin {
+                address: Address::repeat_byte(0x04),
+                expected_runtime_codehash: B256::ZERO,
+                proxy: SealedProxyExpectation::None,
+                invoked_selectors: Vec::new(),
+            },
+            plain_pin(0x03, 0xcc),
+        ]);
+        let err_msg2 = invalid_before_contradiction
+            .expect_err("invalid pin before contradiction must fail")
+            .to_string();
+        assert!(
+            err_msg2.contains("zero or empty runtime codehash"),
+            "expected invalid codehash error first, got: {err_msg2}"
+        );
+
+        // Large unsorted valid slice with identical duplicates passes cleanly.
+        let mut large_unsorted = Vec::with_capacity(64);
+        for i in (1..=32u8).rev() {
+            large_unsorted.push(plain_pin(i, i));
+            large_unsorted.push(plain_pin(i, i));
+        }
+        assert!(validate_sealed_code_pins(&large_unsorted).is_ok());
+
+        // Earliest contradictory address in input order wins even when a smaller address
+        // contradicts later in the slice.
+        let multi_contradiction = validate_sealed_code_pins(&[
+            plain_pin(0x09, 0xaa),
+            plain_pin(0x09, 0xbb),
+            plain_pin(0x01, 0xcc),
+            plain_pin(0x01, 0xdd),
+        ]);
+        let err_msg3 = multi_contradiction
+            .expect_err("multiple contradictions must fail")
+            .to_string();
+        assert!(
+            err_msg3.contains(&Address::repeat_byte(0x09).to_string()),
+            "expected earliest contradiction (0x09) to win, got: {err_msg3}"
+        );
     }
 }

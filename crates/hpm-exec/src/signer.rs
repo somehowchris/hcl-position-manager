@@ -211,6 +211,36 @@ impl LocalPrivateKeySigner {
         verify_recovered_address(&sig, digest, self.address)?;
         Ok(sig)
     }
+
+    /// Signs owned [`TxEip1559`] transactions using a single stack-scoped ephemeral
+    /// `PrivateKeySigner` dropped immediately before returning.
+    fn sign_eoa_txs_batch(&self, txs: Vec<TxEip1559>) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ephemeral = ephemeral_signer_from_material(&self.key)?;
+        let result = sign_eoa_txs_with_ephemeral(&ephemeral, self.address, txs);
+        drop(ephemeral);
+        result
+    }
+
+    /// Signs all sealed bundle transactions using a single stack-scoped ephemeral
+    /// `PrivateKeySigner` dropped immediately before returning.
+    fn sign_bundle_envelopes(
+        &self,
+        chain: Chain,
+        txs: &[SealedTxEnvelope],
+        fees: Eip1559FeeParams,
+    ) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+        validate_fee_params(fees)?;
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ephemeral = ephemeral_signer_from_material(&self.key)?;
+        let result = sign_sealed_txs_with_ephemeral(&ephemeral, self.address, chain, txs, fees);
+        drop(ephemeral);
+        result
+    }
 }
 
 /// On-demand encrypted Web3 V3 / EIP-2335 JSON keystore signer.
@@ -276,9 +306,10 @@ impl KeystoreSigner {
         &self.keystore_path
     }
 
-    /// Decrypts the keystore strictly on demand, signs `digest`, verifies recovered address, and
-    /// immediately drops & zeroizes the ephemeral key and passphrase.
-    fn sign_prehash(&self, digest: &B256) -> Result<Signature, ExecError> {
+    /// Decrypts the encrypted Web3 V3 keystore ONCE into a stack-scoped `Zeroizing<[u8; 32]>`
+    /// guard, verifying the derived EOA address matches `self.expected_address` and immediately
+    /// dropping the temporary signer and passphrase buffer.
+    fn decrypt_to_zeroizing_key(&self) -> Result<Zeroizing<[u8; 32]>, ExecError> {
         let ephemeral = match &self.passphrase_source {
             KeystorePassphraseSource::InMemory(secret) => {
                 PrivateKeySigner::decrypt_keystore(&self.keystore_path, secret.as_slice()).map_err(
@@ -320,13 +351,74 @@ impl KeystoreSigner {
                 signer: derived,
             });
         }
+        let key_guard = Zeroizing::new(ephemeral.to_bytes().0);
+        drop(ephemeral);
+        Ok(key_guard)
+    }
 
+    /// Decrypts the keystore strictly on demand, signs `digest`, verifies recovered address, and
+    /// immediately drops & zeroizes the ephemeral key and passphrase.
+    fn sign_prehash(&self, digest: &B256) -> Result<Signature, ExecError> {
+        let key_guard = self.decrypt_to_zeroizing_key()?;
+        let ephemeral = ephemeral_signer_from_slice(&key_guard)?;
         let sig = ephemeral
             .sign_hash_sync(digest)
             .map_err(|_| ExecError::SignerError(Cow::Borrowed("keystore ECDSA signing failed")))?;
         drop(ephemeral);
+        drop(key_guard);
         verify_recovered_address(&sig, digest, self.expected_address)?;
         Ok(sig)
+    }
+
+    /// Decrypts the Web3 V3 keystore ONCE into a stack-scoped `Zeroizing<[u8; 32]>` guard, signs
+    /// every sealed bundle transaction in `txs` in-memory with recovered-address verification, and
+    /// immediately zeroizes and drops the decrypted key material before returning (never cached
+    /// across calls).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if fee parameters are invalid, keystore decryption fails, derived
+    /// address disagrees with `self.address()`, or ECDSA signing/recovery fails.
+    pub fn sign_bundle_envelopes(
+        &self,
+        chain: Chain,
+        txs: &[SealedTxEnvelope],
+        fees: Eip1559FeeParams,
+    ) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+        validate_fee_params(fees)?;
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_guard = self.decrypt_to_zeroizing_key()?;
+        let ephemeral = ephemeral_signer_from_slice(&key_guard)?;
+        let result =
+            sign_sealed_txs_with_ephemeral(&ephemeral, self.expected_address, chain, txs, fees);
+        drop(ephemeral);
+        drop(key_guard);
+        result
+    }
+
+    /// Decrypts the Web3 V3 keystore ONCE into a stack-scoped `Zeroizing<[u8; 32]>` guard, signs
+    /// every [`TxEip1559`] in `txs` in-memory, and immediately zeroizes and drops the decrypted
+    /// key material before returning (never cached across calls).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if fee parameters are invalid, keystore decryption fails, derived
+    /// address disagrees with `self.address()`, or ECDSA signing/recovery fails.
+    pub fn sign_eoa_txs_batch(
+        &self,
+        txs: Vec<TxEip1559>,
+    ) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key_guard = self.decrypt_to_zeroizing_key()?;
+        let ephemeral = ephemeral_signer_from_slice(&key_guard)?;
+        let result = sign_eoa_txs_with_ephemeral(&ephemeral, self.expected_address, txs);
+        drop(ephemeral);
+        drop(key_guard);
+        result
     }
 }
 
@@ -538,6 +630,32 @@ pub fn sign_sealed_tx_to_raw_rlp(
     sign_owned_eoa_tx_to_raw_rlp(signer, tx)
 }
 
+/// Signs all sealed bundle transactions in `txs` into canonical EIP-2718 type-2 raw RLP bytes in
+/// exact input order.
+///
+/// For [`ExecutionSigner::KeystoreFile`], decrypts the encrypted Web3 V3 keystore **once** into a
+/// stack-scoped `Zeroizing<[u8; 32]>` guard, signs all `0..N` envelopes in-memory with per-tx
+/// recovered-address verification, and zeroizes immediately on drop before returning.
+///
+/// # Errors
+///
+/// Returns [`ExecError::ExternalSigningRequired`] for external wallets, or [`ExecError`] if fee
+/// parameters are invalid, keystore decryption fails, or ECDSA signing/recovery fails.
+pub fn sign_sealed_bundle_to_raw_rlp(
+    signer: &ExecutionSigner,
+    chain: Chain,
+    txs: &[SealedTxEnvelope],
+    fees: Eip1559FeeParams,
+) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    match signer {
+        ExecutionSigner::LocalPrivateKey(local) => local.sign_bundle_envelopes(chain, txs, fees),
+        ExecutionSigner::KeystoreFile(ks) => ks.sign_bundle_envelopes(chain, txs, fees),
+        ExecutionSigner::UnsignedExternal { sender, .. } => {
+            Err(ExecError::ExternalSigningRequired { sender: *sender })
+        }
+    }
+}
+
 /// Signs any concrete EOA [`TxEip1559`] transaction into canonical EIP-2718 raw RLP bytes using
 /// `signer`.
 ///
@@ -553,6 +671,28 @@ pub fn sign_eoa_tx_to_raw_rlp(
     tx: &TxEip1559,
 ) -> Result<SignedEip1559Tx, ExecError> {
     sign_owned_eoa_tx_to_raw_rlp(signer, tx.clone())
+}
+
+/// Signs concrete EOA [`TxEip1559`] transactions into canonical EIP-2718 raw RLP bytes in order.
+///
+/// For [`ExecutionSigner::KeystoreFile`], decrypts the encrypted keystore at most once into a
+/// stack-scoped `Zeroizing<[u8; 32]>` guard and zeroizes immediately on drop.
+///
+/// # Errors
+///
+/// Returns [`ExecError::ExternalSigningRequired`] for external wallets, or [`ExecError`] if fee
+/// caps are inconsistent, keystore decryption fails, or ECDSA signing/recovery fails.
+pub fn sign_eoa_txs_to_raw_rlp(
+    signer: &ExecutionSigner,
+    txs: Vec<TxEip1559>,
+) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    match signer {
+        ExecutionSigner::LocalPrivateKey(local) => local.sign_eoa_txs_batch(txs),
+        ExecutionSigner::KeystoreFile(ks) => ks.sign_eoa_txs_batch(txs),
+        ExecutionSigner::UnsignedExternal { sender, .. } => {
+            Err(ExecError::ExternalSigningRequired { sender: *sender })
+        }
+    }
 }
 
 fn sign_owned_eoa_tx_to_raw_rlp(
@@ -1165,14 +1305,72 @@ fn verify_recovered_address(
     Ok(())
 }
 
-fn ephemeral_signer_from_material(key: &SecretKeyMaterial) -> Result<PrivateKeySigner, ExecError> {
-    let mut key_copy = Zeroizing::new(*key.as_bytes());
+fn sign_sealed_txs_with_ephemeral(
+    ephemeral: &PrivateKeySigner,
+    expected_sender: Address,
+    chain: Chain,
+    txs: &[SealedTxEnvelope],
+    fees: Eip1559FeeParams,
+) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    let mut signed = Vec::with_capacity(txs.len());
+    for sealed in txs {
+        let tx = build_eip1559_from_sealed(chain, sealed, fees);
+        let signature_hash = tx.signature_hash();
+        let signature = ephemeral
+            .sign_hash_sync(&signature_hash)
+            .map_err(|_| ExecError::SignerError(Cow::Borrowed("ECDSA prehash signing failed")))?;
+        verify_recovered_address(&signature, &signature_hash, expected_sender)?;
+        signed.push(assemble_signed_eip1559_prehashed(
+            tx,
+            signature_hash,
+            signature,
+            expected_sender,
+            RecoveryVerifyMode::AlreadyVerifiedBySigner,
+        )?);
+    }
+    Ok(signed)
+}
+
+fn sign_eoa_txs_with_ephemeral(
+    ephemeral: &PrivateKeySigner,
+    expected_sender: Address,
+    txs: Vec<TxEip1559>,
+) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    let mut signed = Vec::with_capacity(txs.len());
+    for tx in txs {
+        validate_fee_params(Eip1559FeeParams {
+            max_fee_per_gas: tx.max_fee_per_gas,
+            max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+            gas_limit: tx.gas_limit,
+        })?;
+        let signature_hash = tx.signature_hash();
+        let signature = ephemeral
+            .sign_hash_sync(&signature_hash)
+            .map_err(|_| ExecError::SignerError(Cow::Borrowed("ECDSA prehash signing failed")))?;
+        verify_recovered_address(&signature, &signature_hash, expected_sender)?;
+        signed.push(assemble_signed_eip1559_prehashed(
+            tx,
+            signature_hash,
+            signature,
+            expected_sender,
+            RecoveryVerifyMode::AlreadyVerifiedBySigner,
+        )?);
+    }
+    Ok(signed)
+}
+
+fn ephemeral_signer_from_slice(key_bytes: &[u8; 32]) -> Result<PrivateKeySigner, ExecError> {
+    let mut key_copy = Zeroizing::new(*key_bytes);
     let mut b256 = B256::new(*key_copy);
     key_copy.zeroize();
     let result = PrivateKeySigner::from_bytes(&b256);
     b256.0.zeroize();
     result
         .map_err(|_| ExecError::SignerError(Cow::Borrowed("invalid secp256k1 private key scalar")))
+}
+
+fn ephemeral_signer_from_material(key: &SecretKeyMaterial) -> Result<PrivateKeySigner, ExecError> {
+    ephemeral_signer_from_slice(key.as_bytes())
 }
 
 fn derive_address_from_material(key: &SecretKeyMaterial) -> Result<Address, ExecError> {

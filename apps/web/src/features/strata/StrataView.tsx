@@ -4,7 +4,7 @@
  * Route 3 (`/positions`): Strata — Recursive Claim-Graph Position Tree (ADR-026 / SPEC-10 §6.3).
  *
  * - Strictly live portfolio fetched from `GET /api/hpm/v1/positions` (fail-closed 503 offline & empty states).
- * - Fixed 56px (`h-14`) rows in a fixed-layout table: the label column is wide and every text span
+ * - 40px standard rows in a fixed-layout table: the label column is wide and every text span
  *   truncates on itself (never mid-glyph on a flex container).
  * - Continuous vertical + elbow tree connectors (dashed for look-through layers).
  * - Expand / collapse controls live in the table header row.
@@ -25,10 +25,11 @@ import {
   OfflineStateCard,
 } from "@/components/glacier/BrandArt";
 import {
+  FigureStrip,
   HairlineRows,
   type HairlineRow,
 } from "@/components/glacier/Surfaces";
-import { Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
+import { Amount, ExitGap, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
@@ -702,26 +703,14 @@ export function StrataView({ initialResult }: StrataViewProps) {
             <h1 className="type-page-title">{t("strata.titleLead")}</h1>
             <p className="operate-hero-subtitle">{t("strata.overviewDescription")}</p>
           </div>
-          <div className="strata-owned-summary operate-glass-tray" data-testid="strata-owned-summary">
-            <h2 className="strata-owned-heading">
-              {t("fin.ownedClaimsOnly")} · {formatInteger(ownedTotals.count, locale)}
-            </h2>
-            <dl>
-              <div>
-                <dt>{t("strata.colMark")}</dt>
-                <dd><Amount value={valuation.markBase} denom={baseCurrency} /></dd>
-              </div>
-              <div>
-                <dt>{t("strata.colExit")}</dt>
-                <dd><Amount value={valuation.exitBase} denom={baseCurrency} /></dd>
-              </div>
-              <div>
-                <dt>{t("strata.colGap")}</dt>
-                <dd data-ui-number="true" className="strata-summary-gap">
-                  {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 0 })}
-                </dd>
-              </div>
-            </dl>
+          <div data-testid="strata-owned-summary">
+            <FigureStrip ariaLabel={t("fin.ownedClaimsOnly")} items={[
+              { id: "exit", label: t("strata.colExit"), value: <Amount value={valuation.exitBase} denom={baseCurrency} /> },
+              { id: "mark", label: t("strata.colMark"), value: <Amount value={valuation.markBase} denom={baseCurrency} /> },
+              { id: "gap", label: t("strata.colGap"),
+                value: valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 0 }) },
+              { id: "owned", label: t("fin.ownedClaimsOnly"), value: formatInteger(ownedTotals.count, locale) },
+            ]} />
           </div>
         </div>
       </header>
@@ -851,7 +840,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       aria-selected={isSelected}
                       data-testid={`strata-row-${node.positionId}`}
                       onClick={() => setSelectedId(node.positionId)}
-                      className="viz-strata-row min-h-14 cursor-pointer transition-colors transition-quick aria-[selected=false]:hover:bg-paper"
+                      className="viz-strata-row cursor-pointer transition-colors transition-quick aria-[selected=false]:hover:bg-paper"
                     >
                       {/* Tree column: continuous guides + elbow connector + 2-line focusable label button */}
                       <td role="gridcell" className="relative ps-3 pe-2 py-2 align-middle">
@@ -1016,7 +1005,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
                                     node.markOutcome === "valued" &&
                                     node.unwindOutcome === "valued" && (
                                       <span className="type-caption text-ink-2 tabular-nums" data-ui-number="true">
-                                        {formatBps(node.gapBps, locale, { decimals: 0 })}
+                                        <ExitGap bps={node.gapBps} />
                                       </span>
                                     )}
                                 </span>
@@ -1087,8 +1076,8 @@ export function StrataView({ initialResult }: StrataViewProps) {
                       >
                         {node.gapBps !== null && node.markBase !== null && node.exitBase !== null &&
                           node.markOutcome === "valued" && node.unwindOutcome === "valued"
-                          ? formatBps(node.gapBps, locale, { decimals: 0 })
-                          : "—"}
+                          ? <ExitGap bps={node.gapBps} />
+                          : <ExitGap bps={null} />}
                       </td>
 
                       {/* Yield */}

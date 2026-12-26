@@ -654,10 +654,19 @@ fn verify_single_quote_call_frames(
             let mut non_guard_depth1_count: usize = 0;
             let mut canonical_guard_frames: usize = 0;
             let executor = bundle.executor;
-            let committed_guard = bundle
+            // Hoist loop-invariant canonical `HpmPostConditionGuard` receipt verification out of
+            // the frame loop (`O(F * R) -> O(F + R)`).
+            let verified_canonical_guard = bundle
                 .postcondition_commitment
                 .as_ref()
-                .map(|pc| pc.guard_address);
+                .map(|pc| pc.guard_address)
+                .filter(|&guard_addr| {
+                    verification_receipts.iter().any(|r| {
+                        r.address == guard_addr
+                            && r.verified_codehash == CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH
+                            && r.verified_implementation.is_none()
+                    })
+                });
             for frame in frames {
                 if frame.depth == 0 {
                     depth0_count = depth0_count.saturating_add(1);
@@ -672,18 +681,13 @@ fn verify_single_quote_call_frames(
                     // to the bundle's `post_conditions.guard_address` whose REVM-verified runtime
                     // bytecode hash strictly equals `CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH`
                     // (pure read-only view bytecode that cannot mutate state or inflate balances).
-                    let is_verified_canonical_guard = committed_guard == Some(frame.target)
+                    let is_verified_canonical_guard = verified_canonical_guard
+                        == Some(frame.target)
                         && frame.value.is_zero()
                         && frame
                             .input
                             .as_ref()
-                            .starts_with(&ASSERT_POST_CONDITIONS_SELECTOR)
-                        && verification_receipts.iter().any(|r| {
-                            r.address == frame.target
-                                && r.verified_codehash
-                                    == CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH
-                                && r.verified_implementation.is_none()
-                        });
+                            .starts_with(&ASSERT_POST_CONDITIONS_SELECTOR);
                     if is_verified_canonical_guard {
                         if !frame.succeeded
                             || !frame.committed
@@ -830,4 +834,225 @@ fn extract_quote_output_credit(
         )));
     }
     Ok(credited)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, B256, Bytes, U256, address};
+    use hpm_domain::{BlockRef, Chain, ExecutionTarget, ProgramId};
+    use hpm_execution_ir::{LoweredBundle, LoweredPayload, PostConditionCommitment};
+    use hpm_registry::LiveVerificationReceipt;
+
+    use super::verify_single_quote_call_frames;
+    use crate::inspector::{CallFrame, CallFrameKind};
+    use crate::pipeline::{
+        ASSERT_POST_CONDITIONS_SELECTOR, CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+    };
+
+    const EXECUTOR: Address = address!("0x1000000000000000000000000000000000000001");
+    const ROUTER: Address = address!("0x2000000000000000000000000000000000000002");
+    const GUARD: Address = address!("0x3000000000000000000000000000000000000003");
+
+    fn test_bundle(target: ExecutionTarget, guard: Option<Address>) -> LoweredBundle {
+        LoweredBundle {
+            bundle_id: 1,
+            program_id: ProgramId(B256::repeat_byte(0x11)),
+            wave: 0,
+            chain: Chain::Base,
+            target,
+            sender: EXECUTOR,
+            executor: EXECUTOR,
+            target_address: EXECUTOR,
+            native_value: U256::ZERO,
+            nonce: 0,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 100_000,
+            gas_limit: 500_000,
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::repeat_byte(0xAA),
+                parent_hash: B256::repeat_byte(0xA9),
+                state_root: B256::repeat_byte(0xAB),
+                timestamp: 1_800_000_000,
+            },
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash: B256::repeat_byte(0x22),
+            expires_at_unix_secs: 1_900_000_000,
+            transactions: Vec::new(),
+            required_boundaries: Vec::new(),
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: guard.map(|guard_address| PostConditionCommitment {
+                guard_address,
+                mandatory_guard_call_index: 1,
+                checks_digest: B256::repeat_byte(0x44),
+                min_output_check_count: 1,
+                health_check_count: 0,
+                codehash_pin_count: 0,
+            }),
+            payload: LoweredPayload::RawCalldata { txs: Vec::new() },
+        }
+    }
+
+    fn receipt(
+        addr: Address,
+        codehash: B256,
+        impl_addr: Option<Address>,
+    ) -> LiveVerificationReceipt {
+        LiveVerificationReceipt {
+            address: addr,
+            verified_codehash: codehash,
+            verified_implementation: impl_addr,
+            verified_impl_codehash: None,
+            verified_facets: Vec::new(),
+            requires_reapproval: false,
+        }
+    }
+
+    fn ok_frame(depth: u32, target: Address, value: U256, input: &[u8]) -> CallFrame {
+        CallFrame {
+            depth,
+            kind: CallFrameKind::Call,
+            caller: EXECUTOR,
+            target,
+            bytecode_address: target,
+            codehash: B256::repeat_byte(0x55),
+            value,
+            gas_limit: 100_000,
+            gas_used: 10_000,
+            input: Bytes::copy_from_slice(input),
+            output: Bytes::new(),
+            succeeded: true,
+            committed: true,
+        }
+    }
+
+    fn canonical_guard_calldata() -> Vec<u8> {
+        let mut guard_cd = Vec::from(ASSERT_POST_CONDITIONS_SELECTOR);
+        guard_cd.extend_from_slice(&[0u8; 32]);
+        guard_cd
+    }
+
+    fn receipts_with_canonical_guard() -> Vec<LiveVerificationReceipt> {
+        let mut receipts: Vec<LiveVerificationReceipt> = (0u8..64)
+            .map(|i| {
+                receipt(
+                    Address::repeat_byte(i.wrapping_add(0x40)),
+                    B256::repeat_byte(i),
+                    None,
+                )
+            })
+            .collect();
+        receipts.push(receipt(
+            GUARD,
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            None,
+        ));
+        receipts
+    }
+
+    #[test]
+    fn hoisted_canonical_guard_accepts_valid_multicall_and_rejects_bad_receipts() {
+        let quote_cd = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
+        let guard_cd = canonical_guard_calldata();
+        let bundle = test_bundle(ExecutionTarget::Multicall3, Some(GUARD));
+        let receipts = receipts_with_canonical_guard();
+
+        let valid_frames = vec![
+            ok_frame(0, EXECUTOR, U256::ZERO, &[]),
+            ok_frame(1, ROUTER, U256::ZERO, &quote_cd),
+            ok_frame(2, Address::repeat_byte(0x99), U256::ZERO, &[]),
+            ok_frame(1, GUARD, U256::ZERO, &guard_cd),
+        ];
+        assert!(
+            verify_single_quote_call_frames(&valid_frames, &receipts, &bundle, ROUTER, &quote_cd)
+                .is_ok(),
+            "valid quote + terminal canonical guard must pass"
+        );
+
+        let proxy_receipts = vec![receipt(
+            GUARD,
+            CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH,
+            Some(Address::repeat_byte(0x88)),
+        )];
+        assert!(
+            verify_single_quote_call_frames(
+                &valid_frames,
+                &proxy_receipts,
+                &bundle,
+                ROUTER,
+                &quote_cd
+            )
+            .is_err(),
+            "proxy guard receipt must be rejected"
+        );
+
+        let bad_hash_receipts = vec![receipt(GUARD, B256::repeat_byte(0xEE), None)];
+        assert!(
+            verify_single_quote_call_frames(
+                &valid_frames,
+                &bad_hash_receipts,
+                &bundle,
+                ROUTER,
+                &quote_cd
+            )
+            .is_err(),
+            "non-canonical guard codehash must be rejected"
+        );
+    }
+
+    #[test]
+    fn hoisted_canonical_guard_rejects_bad_ordering_value_and_extra_calls() {
+        let quote_cd = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
+        let guard_cd = canonical_guard_calldata();
+        let bundle = test_bundle(ExecutionTarget::Multicall3, Some(GUARD));
+        let receipts = receipts_with_canonical_guard();
+
+        let bad_cases = [
+            (
+                "guard before quote",
+                vec![
+                    ok_frame(0, EXECUTOR, U256::ZERO, &[]),
+                    ok_frame(1, GUARD, U256::ZERO, &guard_cd),
+                    ok_frame(1, ROUTER, U256::ZERO, &quote_cd),
+                ],
+            ),
+            (
+                "guard with non-zero ETH value",
+                vec![
+                    ok_frame(0, EXECUTOR, U256::ZERO, &[]),
+                    ok_frame(1, ROUTER, U256::ZERO, &quote_cd),
+                    ok_frame(1, GUARD, U256::from(1u64), &guard_cd),
+                ],
+            ),
+            (
+                "duplicate guard frame",
+                vec![
+                    ok_frame(0, EXECUTOR, U256::ZERO, &[]),
+                    ok_frame(1, ROUTER, U256::ZERO, &quote_cd),
+                    ok_frame(1, GUARD, U256::ZERO, &guard_cd),
+                    ok_frame(1, GUARD, U256::ZERO, &guard_cd),
+                ],
+            ),
+            (
+                "subcall after terminal guard",
+                vec![
+                    ok_frame(0, EXECUTOR, U256::ZERO, &[]),
+                    ok_frame(1, ROUTER, U256::ZERO, &quote_cd),
+                    ok_frame(1, GUARD, U256::ZERO, &guard_cd),
+                    ok_frame(1, ROUTER, U256::ZERO, &quote_cd),
+                ],
+            ),
+        ];
+        for (label, frames) in bad_cases {
+            assert!(
+                verify_single_quote_call_frames(&frames, &receipts, &bundle, ROUTER, &quote_cd)
+                    .is_err(),
+                "{label} must be rejected"
+            );
+        }
+    }
 }

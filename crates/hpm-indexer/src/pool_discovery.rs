@@ -34,7 +34,7 @@ use hpm_protocols::abi::{
 };
 use hpm_protocols::amm_registry::{
     AmmVenueDescriptor, DiscoveryAdapterKind, PENDLE_ROUTER_V4, SINGLETON_GROUP_NONE,
-    SLIPSTREAM_TICK_SPACINGS, UNIV3_FEE_TIERS, gas_profile_for_wire_abi, venue_by_factory,
+    SLIPSTREAM_TICK_SPACINGS, UNIV3_FEE_TIERS, gas_profile_for_wire_abi, venue_by_factory_indexed,
     venues_for_chain, venues_for_pool_kind,
 };
 use hpm_protocols::discovery::{FactoryDescriptor, factories_for_chain};
@@ -176,7 +176,7 @@ impl ComposedDiscoveryVenue {
         reason = "maps all 14 PoolKindTag variants from manifest FactoryDescriptor to ComposedDiscoveryVenue"
     )]
     fn from_manifest_factory(factory: &FactoryDescriptor, chain: Chain) -> Option<Self> {
-        if let Some(desc) = venue_by_factory(chain, factory.address) {
+        if let Some(desc) = venue_by_factory_indexed(chain, factory.address) {
             return Some(Self::from_amm_descriptor(desc, true));
         }
         let pool_kind = factory.pool_kind?;
@@ -1411,12 +1411,17 @@ pub async fn discover_pools_for_pair(
     // 5. Merge any cached Balancer V2/V3 / Ekubo / UniV4 hints from IndexerStore touching target tokens.
     let mut cached_pools_loaded: usize = 0;
     if let Some(st) = store {
-        let cached_metas = st.load_discovered_venue_meta(chain)?;
-        for mut rec in st.load_discovered_pools(chain)? {
-            if rec.discovered_block <= header.block_number
-                && cached_seed_admitted(&rec.seed, &request.allowlisted_v4_hooks)
-                && seed_touches_pair(&rec.seed, &target_tokens)
-            {
+        let matched_cached: Vec<PersistedDiscoveredPool> = st
+            .load_discovered_pools_for_tokens(chain, header.block_number, &target_tokens)?
+            .into_iter()
+            .filter(|rec| {
+                cached_seed_admitted(&rec.seed, &request.allowlisted_v4_hooks)
+                    && !seed_records.contains_key(&rec.seed.storage_key_hash())
+            })
+            .collect();
+        if !matched_cached.is_empty() {
+            let cached_metas = st.load_discovered_venue_meta(chain)?;
+            for mut rec in matched_cached {
                 let key = rec.seed.storage_key_hash();
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
                     ensure_clmm_tick_window(&mut rec.seed, tick_window);
@@ -1598,7 +1603,7 @@ async fn scan_venues<F, T>(passes: impl IntoIterator<Item = F>) -> Result<Vec<T>
 where
     F: Future<Output = Result<T, IndexerError>>,
 {
-    const CONCURRENCY: usize = 6;
+    const CONCURRENCY: usize = 12;
     let mut passes = passes.into_iter().enumerate();
     let mut running: Vec<_> = passes
         .by_ref()
@@ -1791,7 +1796,20 @@ pub async fn discover_chain_pools(
         });
     }
 
-    for (venue, discovered, index_next, watermark) in scan_venues(passes).await? {
+    // Overlap factory venue scanning and manifest direct pool discovery concurrently.
+    let (venue_results, manifest_seeds) = tokio::try_join!(
+        scan_venues(passes),
+        discover_manifest_direct_pools(
+            client,
+            header,
+            registry,
+            chain,
+            tick_window,
+            pendle_router_addr,
+        ),
+    )?;
+
+    for (venue, discovered, index_next, watermark) in venue_results {
         for rec in discovered {
             let key = rec.seed.storage_key_hash();
             if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
@@ -1821,16 +1839,7 @@ pub async fn discover_chain_pools(
         watermarks_to_save.push((venue.factory_or_vault, watermark, index_next));
     }
 
-    // 4. Discover manifest-verified ERC-4626 vaults and flagship sample pools on `chain`.
-    let manifest_seeds = discover_manifest_direct_pools(
-        client,
-        header,
-        registry,
-        chain,
-        tick_window,
-        pendle_router_addr,
-    )
-    .await?;
+    // 4. Merge manifest-verified ERC-4626 vaults and flagship sample pools on `chain`.
     for rec in manifest_seeds {
         let key = rec.seed.storage_key_hash();
         if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
@@ -1865,9 +1874,10 @@ pub async fn discover_chain_pools(
             st.upsert_discovered_venue_meta(chain, &venue_meta)?;
         }
         let mut event_watermarks = BTreeMap::new();
+        let mut cursor_batch: Vec<(Address, u64)> = Vec::new();
         for (factory, watermark, index_next) in watermarks_to_save {
             if let Some(next) = index_next {
-                st.set_factory_index_cursor(chain, factory, header.block_number, next)?;
+                cursor_batch.push((factory, next));
             }
             event_watermarks
                 .entry(factory)
@@ -1880,7 +1890,12 @@ pub async fn discover_chain_pools(
             .into_iter()
             .filter_map(|(factory, block)| block.map(|blk| (factory, blk)))
             .collect();
-        st.advance_factory_watermarks_batch(chain, &watermark_batch)?;
+        st.advance_factory_watermarks_and_cursors_batch(
+            chain,
+            header.block_number,
+            &watermark_batch,
+            &cursor_batch,
+        )?;
     }
 
     // 6. Materialize deduplicated `PoolSeed`s + per-pool fail-closed `fee_caps` + `venue_meta`.
@@ -2054,7 +2069,7 @@ pub(crate) async fn expand_dynamic_registries(
                     {
                         continue;
                     }
-                    if let Some(known) = venue_by_factory(parent.chain, child) {
+                    if let Some(known) = venue_by_factory_indexed(parent.chain, child) {
                         if existing.insert((known.factory_or_vault, known.discovery_adapter)) {
                             extra.push(ComposedDiscoveryVenue::from_amm_descriptor(
                                 known,
@@ -2551,34 +2566,45 @@ async fn discover_from_venue(
 
     match venue.pool_kind {
         PoolKindTag::UniV2 => {
-            let mut addrs = BTreeSet::new();
-            if params.pair_scope.is_none() {
-                let view_pairs = enumerate_indexed_factory(
-                    client,
-                    header,
-                    factory_addr,
-                    univ2_ext::allPairsLengthCall {}.abi_encode(),
-                    |idx| {
-                        univ2_ext::allPairsCall {
-                            index: U256::from(idx),
-                        }
-                        .abi_encode()
-                    },
-                    params.max_per_factory,
-                    index_scan,
-                )
-                .await?;
-                addrs.extend(view_pairs);
-            }
-            let log_pairs = index_scan
-                .logs(
+            let mut view_scan = FactoryIndexScan {
+                start: index_scan.start,
+                ..FactoryIndexScan::default()
+            };
+            let (view_pairs, log_pairs) = tokio::try_join!(
+                async {
+                    if params.pair_scope.is_none() {
+                        enumerate_indexed_factory(
+                            client,
+                            header,
+                            factory_addr,
+                            univ2_ext::allPairsLengthCall {}.abi_encode(),
+                            |idx| {
+                                univ2_ext::allPairsCall {
+                                    index: U256::from(idx),
+                                }
+                                .abi_encode()
+                            },
+                            params.max_per_factory,
+                            &mut view_scan,
+                        )
+                        .await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                index_scan.logs(
                     client,
                     header,
                     factory_addr,
                     uni_v2_abi::PairCreated::SIGNATURE_HASH,
                     params,
-                )
-                .await?;
+                ),
+            )?;
+            if view_scan.next.is_some() {
+                index_scan.next = view_scan.next;
+            }
+            let mut addrs = BTreeSet::new();
+            addrs.extend(view_pairs);
             for log in log_pairs {
                 if let Ok(ev) = uni_v2_abi::PairCreated::decode_raw_log(
                     log.topics().iter().copied(),
@@ -2598,34 +2624,45 @@ async fn discover_from_venue(
             );
         }
         PoolKindTag::AeroV2 => {
-            let mut addrs = BTreeSet::new();
-            if params.pair_scope.is_none() {
-                let view_pools = enumerate_indexed_factory(
-                    client,
-                    header,
-                    factory_addr,
-                    solidly_v2_abi::allPoolsLengthCall {}.abi_encode(),
-                    |idx| {
-                        solidly_v2_ext::allPoolsCall {
-                            index: U256::from(idx),
-                        }
-                        .abi_encode()
-                    },
-                    params.max_per_factory,
-                    index_scan,
-                )
-                .await?;
-                addrs.extend(view_pools);
-            }
-            let logs = index_scan
-                .logs(
+            let mut view_scan = FactoryIndexScan {
+                start: index_scan.start,
+                ..FactoryIndexScan::default()
+            };
+            let (view_pools, logs) = tokio::try_join!(
+                async {
+                    if params.pair_scope.is_none() {
+                        enumerate_indexed_factory(
+                            client,
+                            header,
+                            factory_addr,
+                            solidly_v2_abi::allPoolsLengthCall {}.abi_encode(),
+                            |idx| {
+                                solidly_v2_ext::allPoolsCall {
+                                    index: U256::from(idx),
+                                }
+                                .abi_encode()
+                            },
+                            params.max_per_factory,
+                            &mut view_scan,
+                        )
+                        .await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                index_scan.logs(
                     client,
                     header,
                     factory_addr,
                     solidly_v2_abi::PoolCreated::SIGNATURE_HASH,
                     params,
-                )
-                .await?;
+                ),
+            )?;
+            if view_scan.next.is_some() {
+                index_scan.next = view_scan.next;
+            }
+            let mut addrs = BTreeSet::new();
+            addrs.extend(view_pools);
             for log in logs {
                 if let Ok(ev) = solidly_v2_abi::PoolCreated::decode_raw_log(
                     log.topics().iter().copied(),
@@ -2640,23 +2677,28 @@ async fn discover_from_venue(
         }
         PoolKindTag::UniV3 => match venue.discovery_adapter {
             DiscoveryAdapterKind::AlgebraFactory => {
-                let mut addrs = BTreeSet::new();
-                if !params.has_persisted_watermark {
-                    let hubs = canonical_hubs_for_chain(params.chain);
-                    let mut reqs = Vec::new();
-                    for (i, a) in hubs.iter().enumerate() {
-                        for b in hubs.iter().skip(i.saturating_add(1)) {
-                            reqs.push(mc_allow(
-                                factory_addr,
-                                algebra_ext::poolByPairCall {
-                                    tokenA: a.address,
-                                    tokenB: b.address,
-                                }
-                                .abi_encode(),
-                            ));
+                let (hub_pools, logs) = tokio::try_join!(
+                    async {
+                        if params.has_persisted_watermark {
+                            return Ok::<Vec<Address>, IndexerError>(Vec::new());
                         }
-                    }
-                    if !reqs.is_empty() {
+                        let hubs = canonical_hubs_for_chain(params.chain);
+                        let mut reqs = Vec::new();
+                        for (i, a) in hubs.iter().enumerate() {
+                            for b in hubs.iter().skip(i.saturating_add(1)) {
+                                reqs.push(mc_allow(
+                                    factory_addr,
+                                    algebra_ext::poolByPairCall {
+                                        tokenA: a.address,
+                                        tokenB: b.address,
+                                    }
+                                    .abi_encode(),
+                                ));
+                            }
+                        }
+                        if reqs.is_empty() {
+                            return Ok(Vec::new());
+                        }
                         let outputs = client
                             .multicall3_pinned_concurrent(
                                 header,
@@ -2664,24 +2706,22 @@ async fn discover_from_venue(
                                 DISCOVERY_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
                             )
                             .await?;
-                        for r in &outputs {
-                            if let Some(p) = decode_addr_result(Some(r))
-                                && !p.is_zero()
-                            {
-                                addrs.insert(p);
-                            }
-                        }
-                    }
-                }
-                let logs = index_scan
-                    .logs(
+                        Ok(outputs
+                            .iter()
+                            .filter_map(|r| decode_addr_result(Some(r)))
+                            .filter(|p| !p.is_zero())
+                            .collect())
+                    },
+                    index_scan.logs(
                         client,
                         header,
                         factory_addr,
                         algebra_ext::Pool::SIGNATURE_HASH,
                         params,
-                    )
-                    .await?;
+                    ),
+                )?;
+                let mut addrs = BTreeSet::new();
+                addrs.extend(hub_pools);
                 for log in logs {
                     if let Ok(ev) = algebra_ext::Pool::decode_raw_log(
                         log.topics().iter().copied(),
@@ -2801,33 +2841,36 @@ async fn discover_from_venue(
                 }
             }
             _ => {
-                let mut addrs = BTreeSet::new();
-                if !params.has_persisted_watermark {
-                    let tiers = if venue.fee_tiers.is_empty() {
-                        UNIV3_FEE_TIERS
-                    } else {
-                        venue.fee_tiers
-                    };
-                    let hub_pools = probe_univ3_hub_pools_with_tiers(
-                        client,
-                        header,
-                        factory_addr,
-                        params.chain,
-                        tiers,
-                        params.max_per_factory,
-                    )
-                    .await?;
-                    addrs.extend(hub_pools);
-                }
-                let logs = index_scan
-                    .logs(
+                let (hub_pools, logs) = tokio::try_join!(
+                    async {
+                        if params.has_persisted_watermark {
+                            return Ok::<Vec<Address>, IndexerError>(Vec::new());
+                        }
+                        let tiers = if venue.fee_tiers.is_empty() {
+                            UNIV3_FEE_TIERS
+                        } else {
+                            venue.fee_tiers
+                        };
+                        probe_univ3_hub_pools_with_tiers(
+                            client,
+                            header,
+                            factory_addr,
+                            params.chain,
+                            tiers,
+                            params.max_per_factory,
+                        )
+                        .await
+                    },
+                    index_scan.logs(
                         client,
                         header,
                         factory_addr,
                         uni_v3_abi::PoolCreated::SIGNATURE_HASH,
                         params,
-                    )
-                    .await?;
+                    ),
+                )?;
+                let mut addrs = BTreeSet::new();
+                addrs.extend(hub_pools);
                 for log in logs {
                     if let Ok(ev) = uni_v3_abi::PoolCreated::decode_raw_log(
                         log.topics().iter().copied(),
@@ -2852,34 +2895,45 @@ async fn discover_from_venue(
             }
         },
         PoolKindTag::AeroCl => {
-            let mut addrs = BTreeSet::new();
-            if params.pair_scope.is_none() {
-                let view_pools = enumerate_indexed_factory(
-                    client,
-                    header,
-                    factory_addr,
-                    slipstream_ext::allPoolsLengthCall {}.abi_encode(),
-                    |idx| {
-                        slipstream_ext::allPoolsCall {
-                            index: U256::from(idx),
-                        }
-                        .abi_encode()
-                    },
-                    params.max_per_factory,
-                    index_scan,
-                )
-                .await?;
-                addrs.extend(view_pools);
-            }
-            let logs = index_scan
-                .logs(
+            let mut view_scan = FactoryIndexScan {
+                start: index_scan.start,
+                ..FactoryIndexScan::default()
+            };
+            let (view_pools, logs) = tokio::try_join!(
+                async {
+                    if params.pair_scope.is_none() {
+                        enumerate_indexed_factory(
+                            client,
+                            header,
+                            factory_addr,
+                            slipstream_ext::allPoolsLengthCall {}.abi_encode(),
+                            |idx| {
+                                slipstream_ext::allPoolsCall {
+                                    index: U256::from(idx),
+                                }
+                                .abi_encode()
+                            },
+                            params.max_per_factory,
+                            &mut view_scan,
+                        )
+                        .await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                index_scan.logs(
                     client,
                     header,
                     factory_addr,
                     solidly_cl_abi::PoolCreated::SIGNATURE_HASH,
                     params,
-                )
-                .await?;
+                ),
+            )?;
+            if view_scan.next.is_some() {
+                index_scan.next = view_scan.next;
+            }
+            let mut addrs = BTreeSet::new();
+            addrs.extend(view_pools);
             for log in logs {
                 if let Ok(ev) = solidly_cl_abi::PoolCreated::decode_raw_log(
                     log.topics().iter().copied(),
@@ -3026,20 +3080,24 @@ async fn discover_from_venue(
                         v2_pools.push((ev.poolAddress, ev.poolId));
                     }
                 }
-                for batch in v2_pools.chunks(params.max_per_factory) {
-                    if params.pair_scope.is_some() && out.len() >= params.max_per_factory {
-                        break;
-                    }
-                    let records =
-                        probe_balancer_v2_pools(client, header, factory_addr, batch).await?;
+                if params.pair_scope.is_none() {
                     out.extend(
-                        records
-                            .into_iter()
-                            .filter(|record| params.matches_seed(record))
-                            .take(params.pair_scope.map_or(usize::MAX, |_| {
-                                params.max_per_factory.saturating_sub(out.len())
-                            })),
+                        probe_balancer_v2_pools(client, header, factory_addr, &v2_pools).await?,
                     );
+                } else {
+                    for batch in v2_pools.chunks(params.max_per_factory) {
+                        if out.len() >= params.max_per_factory {
+                            break;
+                        }
+                        let records =
+                            probe_balancer_v2_pools(client, header, factory_addr, batch).await?;
+                        out.extend(
+                            records
+                                .into_iter()
+                                .filter(|record| params.matches_seed(record))
+                                .take(params.max_per_factory.saturating_sub(out.len())),
+                        );
+                    }
                 }
             }
             DiscoveryAdapterKind::CowAmmFactory => {
@@ -3091,20 +3149,29 @@ async fn discover_from_venue(
                     }
                 }
                 let list: Vec<_> = pool_addrs.into_iter().collect();
-                for batch in list.chunks(params.max_per_factory) {
-                    if params.pair_scope.is_some() && out.len() >= params.max_per_factory {
-                        break;
+                if params.pair_scope.is_none() {
+                    let chunk_results =
+                        scan_venues(list.chunks(params.max_per_factory).map(|batch| {
+                            probe_balancer_v3_pools(client, header, factory_addr, batch)
+                        }))
+                        .await?;
+                    for records in chunk_results {
+                        out.extend(records);
                     }
-                    let records =
-                        probe_balancer_v3_pools(client, header, factory_addr, batch).await?;
-                    out.extend(
-                        records
-                            .into_iter()
-                            .filter(|record| params.matches_seed(record))
-                            .take(params.pair_scope.map_or(usize::MAX, |_| {
-                                params.max_per_factory.saturating_sub(out.len())
-                            })),
-                    );
+                } else {
+                    for batch in list.chunks(params.max_per_factory) {
+                        if out.len() >= params.max_per_factory {
+                            break;
+                        }
+                        let records =
+                            probe_balancer_v3_pools(client, header, factory_addr, batch).await?;
+                        out.extend(
+                            records
+                                .into_iter()
+                                .filter(|record| params.matches_seed(record))
+                                .take(params.max_per_factory.saturating_sub(out.len())),
+                        );
+                    }
                 }
             }
         },
@@ -3319,28 +3386,47 @@ async fn discover_from_venue(
         },
         PoolKindTag::ProactivePmm => match venue.discovery_adapter {
             DiscoveryAdapterKind::DodoFactory => {
+                let mut dvm_scan = FactoryIndexScan::default();
+                let (dvm_logs, dsp_logs) = tokio::try_join!(
+                    dvm_scan.logs(
+                        client,
+                        header,
+                        factory_addr,
+                        pmm_ext::NewDVM::SIGNATURE_HASH,
+                        params,
+                    ),
+                    index_scan.logs(
+                        client,
+                        header,
+                        factory_addr,
+                        pmm_ext::NewDSP::SIGNATURE_HASH,
+                        params,
+                    ),
+                )?;
+                if dvm_scan.event_scan_failed {
+                    index_scan.event_scan_failed = true;
+                }
+                if let Some(through) = dvm_scan.events_through {
+                    index_scan.events_through = Some(
+                        index_scan
+                            .events_through
+                            .map_or(through, |seen| seen.min(through)),
+                    );
+                }
                 let mut addrs = BTreeSet::new();
-                for topic in [
-                    pmm_ext::NewDVM::SIGNATURE_HASH,
-                    pmm_ext::NewDSP::SIGNATURE_HASH,
-                ] {
-                    let logs = index_scan
-                        .logs(client, header, factory_addr, topic, params)
-                        .await?;
-                    for log in logs {
-                        if let Ok(ev) = pmm_ext::NewDVM::decode_raw_log(
-                            log.topics().iter().copied(),
-                            &log.data().data,
-                        ) && !ev.dvm.is_zero()
-                        {
-                            addrs.insert(ev.dvm);
-                        } else if let Ok(ev) = pmm_ext::NewDSP::decode_raw_log(
-                            log.topics().iter().copied(),
-                            &log.data().data,
-                        ) && !ev.dsp.is_zero()
-                        {
-                            addrs.insert(ev.dsp);
-                        }
+                for log in dvm_logs.into_iter().chain(dsp_logs) {
+                    if let Ok(ev) = pmm_ext::NewDVM::decode_raw_log(
+                        log.topics().iter().copied(),
+                        &log.data().data,
+                    ) && !ev.dvm.is_zero()
+                    {
+                        addrs.insert(ev.dvm);
+                    } else if let Ok(ev) = pmm_ext::NewDSP::decode_raw_log(
+                        log.topics().iter().copied(),
+                        &log.data().data,
+                    ) && !ev.dsp.is_zero()
+                    {
+                        addrs.insert(ev.dsp);
                     }
                 }
                 let list: Vec<Address> = addrs.into_iter().collect();
@@ -3547,10 +3633,46 @@ async fn discover_from_venue(
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "probes verified manifest ERC-4626 vaults and flagship sample pools across all families"
-)]
+async fn probe_manifest_erc4626_vaults(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    vaults: &[Address],
+) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+    if vaults.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reqs: Vec<MulticallRequest> = vaults
+        .iter()
+        .map(|&v| mc_allow(v, erc4626_abi::assetCall {}.abi_encode()))
+        .collect();
+    let results = client.multicall3_pinned(header, &reqs).await?;
+    let mut out = Vec::with_capacity(vaults.len());
+    for (&vault, res) in vaults.iter().zip(results.iter()) {
+        if !res.succeeded {
+            continue;
+        }
+        if let Ok(asset) = erc4626_abi::assetCall::abi_decode_returns(res.return_data.as_ref())
+            && !asset.is_zero()
+        {
+            out.push(PersistedDiscoveredPool {
+                discovered_block: header.block_number,
+                factory_address: AddressBytes::from(Address::ZERO),
+                fee_cap_ppm: 500,
+                seed: ArchivedPoolSeedPayload::Erc4626 {
+                    vault: AddressBytes::from(vault),
+                    asset: AddressBytes::from(asset),
+                    share: AddressBytes::from(vault),
+                    entry_fee_bps: 0,
+                    exit_fee_bps: 0,
+                    pause_state: VaultPauseState::Active,
+                    expected_codehash: None,
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
 async fn discover_manifest_direct_pools(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -3560,12 +3682,12 @@ async fn discover_manifest_direct_pools(
     pendle_router: Address,
 ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
     let target_cid = chain.chain_id();
-    let mut vaults: Vec<(Address, Option<B256>)> = Vec::new();
-    let mut v2_samples: Vec<(Address, Option<B256>)> = Vec::new();
-    let mut v3_samples: Vec<(Address, Option<B256>)> = Vec::new();
-    let mut aero_cl_samples: Vec<(Address, Option<B256>)> = Vec::new();
-    let mut curve_samples: Vec<(Address, Option<B256>)> = Vec::new();
-    let mut pendle_samples: Vec<(Address, Option<B256>)> = Vec::new();
+    let mut vaults: Vec<Address> = Vec::new();
+    let mut v2_addrs: Vec<Address> = Vec::new();
+    let mut v3_addrs: Vec<Address> = Vec::new();
+    let mut aero_cl_addrs: Vec<Address> = Vec::new();
+    let mut curve_addrs: Vec<Address> = Vec::new();
+    let mut pendle_mkts: Vec<(Address, i128, u64)> = Vec::new();
 
     for entry in registry.iter_contracts() {
         if entry.chain_id != target_cid {
@@ -3576,101 +3698,701 @@ async fn discover_manifest_direct_pools(
         if id.contains("_impl_") {
             continue;
         }
-        let codehash = (!entry.codehash.is_zero()).then_some(entry.codehash);
         match entry.archetype {
-            ProtocolArchetype::Erc4626Vault => vaults.push((entry.address, codehash)),
-            ProtocolArchetype::ConstantProductAmmPool => v2_samples.push((entry.address, codehash)),
-            ProtocolArchetype::ClmmV3Pool => v3_samples.push((entry.address, codehash)),
-            ProtocolArchetype::ClmmSolidlyPool => aero_cl_samples.push((entry.address, codehash)),
-            ProtocolArchetype::StableSwapNgPool => curve_samples.push((entry.address, codehash)),
+            ProtocolArchetype::Erc4626Vault => vaults.push(entry.address),
+            ProtocolArchetype::ConstantProductAmmPool => v2_addrs.push(entry.address),
+            ProtocolArchetype::ClmmV3Pool => v3_addrs.push(entry.address),
+            ProtocolArchetype::ClmmSolidlyPool => aero_cl_addrs.push(entry.address),
+            ProtocolArchetype::StableSwapNgPool => curve_addrs.push(entry.address),
             ProtocolArchetype::YieldTokenizationMarket => {
-                pendle_samples.push((entry.address, codehash));
+                pendle_mkts.push((
+                    entry.address,
+                    1_000_000_000_000_000_000_i128,
+                    header.block_number,
+                ));
             }
             _ => {}
         }
     }
 
-    let mut out = Vec::new();
+    let (vault_out, v2_out, v3_out, aero_cl_out, curve_out, pendle_out) = tokio::try_join!(
+        probe_manifest_erc4626_vaults(client, header, &vaults),
+        probe_univ2_pairs(client, header, Address::ZERO, &v2_addrs),
+        probe_clmm_pools(
+            client,
+            header,
+            Address::ZERO,
+            PoolKindTag::UniV3,
+            &v3_addrs,
+            tick_window,
+        ),
+        probe_clmm_pools(
+            client,
+            header,
+            Address::ZERO,
+            PoolKindTag::AeroCl,
+            &aero_cl_addrs,
+            tick_window,
+        ),
+        probe_curve_ng_pools(client, header, Address::ZERO, &curve_addrs),
+        probe_pendle_markets(client, header, Address::ZERO, pendle_router, &pendle_mkts),
+    )?;
 
-    // Probe ERC-4626 vaults via pinned `asset()` Multicall3
-    if !vaults.is_empty() {
-        let reqs: Vec<MulticallRequest> = vaults
-            .iter()
-            .map(|(v, _)| mc_allow(*v, erc4626_abi::assetCall {}.abi_encode()))
-            .collect();
-        let results = client.multicall3_pinned(header, &reqs).await?;
-        for ((vault, _codehash), res) in vaults.iter().zip(results.iter()) {
-            if !res.succeeded {
-                continue;
-            }
-            if let Ok(asset) = erc4626_abi::assetCall::abi_decode_returns(res.return_data.as_ref())
-                && !asset.is_zero()
-            {
-                out.push(PersistedDiscoveredPool {
-                    discovered_block: header.block_number,
-                    factory_address: AddressBytes::from(Address::ZERO),
-                    fee_cap_ppm: 500,
-                    seed: ArchivedPoolSeedPayload::Erc4626 {
-                        vault: AddressBytes::from(*vault),
-                        asset: AddressBytes::from(asset),
-                        share: AddressBytes::from(*vault),
-                        entry_fee_bps: 0,
-                        exit_fee_bps: 0,
-                        pause_state: VaultPauseState::Active,
-                        expected_codehash: None,
-                    },
-                });
+    let total_len = vault_out
+        .len()
+        .saturating_add(v2_out.len())
+        .saturating_add(v3_out.len())
+        .saturating_add(aero_cl_out.len())
+        .saturating_add(curve_out.len())
+        .saturating_add(pendle_out.len());
+    let mut out = Vec::with_capacity(total_len);
+    out.extend(vault_out);
+    out.extend(v2_out);
+    out.extend(v3_out);
+    out.extend(aero_cl_out);
+    out.extend(curve_out);
+    out.extend(pendle_out);
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod parallel_discovery_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, address, keccak256};
+    use alloy_sol_types::{SolCall, SolEvent, SolValue};
+    use hpm_domain::{Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
+    use hpm_pool_state::PoolKindTag;
+    use hpm_protocols::abi::{erc4626 as erc4626_abi, uniswap_v2 as uni_v2_abi};
+    use hpm_protocols::amm_registry::DiscoveryAdapterKind;
+    use hpm_registry::ContractRegistry;
+    use hpm_rpc::multicall::{Result3, aggregate3Call};
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{
+        ComposedDiscoveryVenue, FactoryIndexScan, FactoryScanParams, PairScope,
+        discover_from_venue, discover_manifest_direct_pools, probe_curve_ng_pools,
+    };
+    use crate::abi_ext::{balancer_ext, curve_ng_ext, pmm_ext, univ2_ext};
+    use crate::store::ArchivedPoolSeedPayload;
+
+    #[derive(Default)]
+    struct ParallelMockRpc {
+        calls: BTreeMap<(Address, Vec<u8>), Vec<u8>>,
+        logs: Vec<(u64, Address, Vec<B256>, Vec<u8>)>,
+        fail_log_topics: BTreeSet<B256>,
+        eth_call_count: AtomicUsize,
+    }
+
+    impl ParallelMockRpc {
+        fn answer(&mut self, target: Address, calldata: Vec<u8>, ret: Vec<u8>) {
+            self.calls.insert((target, calldata), ret);
+        }
+
+        fn push_log(&mut self, block: u64, addr: Address, topics: Vec<B256>, data: Vec<u8>) {
+            self.logs.push((block, addr, topics, data));
+        }
+
+        fn handle(&self, method: &str, params: &[Value], block_hash: B256) -> Result<Value, Value> {
+            match method {
+                "eth_call" => {
+                    self.eth_call_count.fetch_add(1, Ordering::SeqCst);
+                    let input_str = params
+                        .first()
+                        .and_then(|v| v.get("input").or_else(|| v.get("data")))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let input: AlloyBytes = input_str.parse().unwrap_or_default();
+                    let calls = aggregate3Call::abi_decode(&input).map_or_default(|c| c.calls);
+                    let res: Vec<Result3> = calls
+                        .into_iter()
+                        .map(|c| {
+                            self.calls.get(&(c.target, c.callData.to_vec())).map_or(
+                                Result3 {
+                                    success: false,
+                                    returnData: AlloyBytes::new(),
+                                },
+                                |d| Result3 {
+                                    success: true,
+                                    returnData: AlloyBytes::from(d.clone()),
+                                },
+                            )
+                        })
+                        .collect();
+                    Ok(json!(AlloyBytes::from(aggregate3Call::abi_encode_returns(
+                        &res
+                    ))))
+                }
+                "eth_getLogs" => {
+                    let flt = params.first().cloned().unwrap_or(Value::Null);
+                    let topic0: Option<B256> = flt
+                        .get("topics")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse().ok());
+                    if let Some(t0) = topic0
+                        && self.fail_log_topics.contains(&t0)
+                    {
+                        return Err(json!({ "code": -32000, "message": "upstream backend error" }));
+                    }
+                    let addr_filter: Option<Address> = flt
+                        .get("address")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse().ok());
+                    let matched: Vec<Value> = self
+                        .logs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, addr, topics, _))| {
+                            addr_filter.is_none_or(|want| *addr == want)
+                                && topic0.is_none_or(|want| topics.first() == Some(&want))
+                        })
+                        .map(|(idx, (blk, addr, topics, data))| {
+                            json!({
+                                "address": format!("{addr:#x}"),
+                                "topics": topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                                "data": format!("{}", AlloyBytes::from(data.clone())),
+                                "blockNumber": format!("{blk:#x}"),
+                                "blockHash": format!("{block_hash:#x}"),
+                                "transactionHash": format!("{:#x}", B256::repeat_byte(0xAA)),
+                                "transactionIndex": "0x0",
+                                "logIndex": format!("{idx:#x}"),
+                                "removed": false
+                            })
+                        })
+                        .collect();
+                    Ok(json!(matched))
+                }
+                _ => Ok(Value::Null),
             }
         }
     }
 
-    if !v2_samples.is_empty() {
-        let addrs: Vec<Address> = v2_samples.iter().map(|(a, _)| *a).collect();
-        out.extend(probe_univ2_pairs(client, header, Address::ZERO, &addrs).await?);
+    fn dispatch_jsonrpc_item(rpc: &ParallelMockRpc, item: &Value, block_hash: B256) -> Value {
+        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = item
+            .get("params")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        match rpc.handle(method, params, block_hash) {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err }),
+        }
     }
-    if !v3_samples.is_empty() {
-        let addrs: Vec<Address> = v3_samples.iter().map(|(a, _)| *a).collect();
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                Address::ZERO,
-                PoolKindTag::UniV3,
-                &addrs,
-                tick_window,
+
+    async fn spawn_parallel_mock(
+        rpc: Arc<ParallelMockRpc>,
+        chain: Chain,
+        block_hash: B256,
+    ) -> ErpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rpc = Arc::clone(&rpc);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(slice) = chunk.get(..n) {
+                            buf.extend_from_slice(slice);
+                        }
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(buf.get(..hdr_end).unwrap_or(&[]));
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end.saturating_add(4).saturating_add(content_len) {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        return;
+                    };
+                    let body = buf.get(hdr_end.saturating_add(4)..).unwrap_or(&[]);
+                    let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                    let reply = req.as_array().map_or_else(
+                        || dispatch_jsonrpc_item(&rpc, &req, block_hash).to_string(),
+                        |batch| {
+                            let items: Vec<Value> = batch
+                                .iter()
+                                .map(|item| dispatch_jsonrpc_item(&rpc, item, block_hash))
+                                .collect();
+                            json!(items).to_string()
+                        },
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            chain.chain_id().0
+        ))
+        .expect("mock url");
+        ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(chain, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
             )
-            .await?,
+            .expect("erpc config"),
+        )
+        .expect("erpc client")
+    }
+
+    fn test_header(chain: Chain) -> SnapshotHeader {
+        SnapshotHeader {
+            chain,
+            block_number: 50_000,
+            block_hash: keccak256(b"parallel-discovery-test-block"),
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_795_000_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel partial-failure test spans UniV2 and DodoFactory mock RPC setup"
+    )]
+    #[tokio::test]
+    async fn parallel_view_and_log_scans_preserve_partial_failure_semantics() {
+        let chain = Chain::Base;
+        let header = test_header(chain);
+        let tok0 = address!("00000000000000000000000000000000000000a1");
+        let tok1 = address!("00000000000000000000000000000000000000a2");
+        let v2_factory = address!("0000000000000000000000000000000000000f01");
+        let v2_pair = address!("0000000000000000000000000000000000000e01");
+        let dodo_factory = address!("0000000000000000000000000000000000000f02");
+        let dodo_dsp = address!("0000000000000000000000000000000000000d02");
+
+        let mut rpc = ParallelMockRpc::default();
+        // UniV2: view succeeds while PairCreated log scan fails -> partial-failure preserved!
+        rpc.fail_log_topics
+            .insert(uni_v2_abi::PairCreated::SIGNATURE_HASH);
+        rpc.answer(
+            v2_factory,
+            univ2_ext::allPairsLengthCall {}.abi_encode(),
+            U256::from(1_u64).abi_encode(),
         );
-    }
-    if !aero_cl_samples.is_empty() {
-        let addrs: Vec<Address> = aero_cl_samples.iter().map(|(a, _)| *a).collect();
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                Address::ZERO,
-                PoolKindTag::AeroCl,
-                &addrs,
-                tick_window,
-            )
-            .await?,
+        rpc.answer(
+            v2_factory,
+            univ2_ext::allPairsCall { index: U256::ZERO }.abi_encode(),
+            v2_pair.abi_encode(),
         );
-    }
-    if !curve_samples.is_empty() {
-        let addrs: Vec<Address> = curve_samples.iter().map(|(a, _)| *a).collect();
-        out.extend(probe_curve_ng_pools(client, header, Address::ZERO, &addrs).await?);
-    }
-    if !pendle_samples.is_empty() {
-        let mkts: Vec<(Address, i128, u64)> = pendle_samples
-            .iter()
-            .map(|(a, _)| (*a, 1_000_000_000_000_000_000_i128, header.block_number))
-            .collect();
-        out.extend(
-            probe_pendle_markets(client, header, Address::ZERO, pendle_router, &mkts).await?,
+        rpc.answer(
+            v2_pair,
+            univ2_ext::token0Call {}.abi_encode(),
+            tok0.abi_encode(),
+        );
+        rpc.answer(
+            v2_pair,
+            univ2_ext::token1Call {}.abi_encode(),
+            tok1.abi_encode(),
+        );
+
+        // DodoFactory: NewDVM fails while NewDSP succeeds -> DSP discovered & event_scan_failed=true!
+        rpc.fail_log_topics.insert(pmm_ext::NewDVM::SIGNATURE_HASH);
+        let dsp_ev = pmm_ext::NewDSP {
+            baseToken: tok0,
+            quoteToken: tok1,
+            creator: Address::ZERO,
+            dsp: dodo_dsp,
+        };
+        rpc.push_log(
+            header.block_number,
+            dodo_factory,
+            vec![pmm_ext::NewDSP::SIGNATURE_HASH],
+            dsp_ev.encode_data(),
+        );
+        rpc.answer(
+            dodo_dsp,
+            pmm_ext::_BASE_TOKEN_Call {}.abi_encode(),
+            tok0.abi_encode(),
+        );
+        rpc.answer(
+            dodo_dsp,
+            pmm_ext::_QUOTE_TOKEN_Call {}.abi_encode(),
+            tok1.abi_encode(),
+        );
+
+        let client = spawn_parallel_mock(Arc::new(rpc), chain, header.block_hash).await;
+        let params = FactoryScanParams {
+            pair_scope: None,
+            chain,
+            scan_from: 49_900,
+            max_per_factory: 8,
+            tick_window: 8,
+            bin_window: 16,
+            initial_log_chunk_size: 1_000,
+            state_view_addr: None,
+            pendle_router_addr: Address::ZERO,
+            curve_meta_registry: None,
+            has_persisted_watermark: false,
+            allowlisted_v4_hooks: &[],
+        };
+
+        let v2_venue = ComposedDiscoveryVenue {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            chain,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: SwapWireAbi::UniV2,
+            discovery_adapter: DiscoveryAdapterKind::UniV2Factory,
+            factory_or_vault: v2_factory,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: 3_000,
+            base_gas_units: 90_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: true,
+        };
+        let mut v2_scan = FactoryIndexScan::default();
+        let v2_out = discover_from_venue(&client, &header, &v2_venue, params, &mut v2_scan)
+            .await
+            .expect("UniV2 partial log failure must still succeed via view enumeration");
+        assert_eq!(v2_out.len(), 1, "expected 1 view-discovered UniV2 pair");
+        assert_eq!(v2_scan.next, Some(1), "view cursor must advance to 1");
+        assert!(
+            v2_scan.event_scan_failed,
+            "event_scan_failed must propagate from parallel log scan"
+        );
+        assert_eq!(
+            v2_scan.events_through, None,
+            "failed log scan must not advance events_through"
+        );
+
+        let dodo_venue = ComposedDiscoveryVenue {
+            protocol_id: ProtocolId::Dodo,
+            version: ProtocolVersion::V2,
+            chain,
+            pool_kind: PoolKindTag::ProactivePmm,
+            wire_abi: SwapWireAbi::DodoProxy,
+            discovery_adapter: DiscoveryAdapterKind::DodoFactory,
+            factory_or_vault: dodo_factory,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: 3_000,
+            base_gas_units: 120_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: true,
+        };
+        let mut dodo_scan = FactoryIndexScan::default();
+        let dodo_out = discover_from_venue(&client, &header, &dodo_venue, params, &mut dodo_scan)
+            .await
+            .expect("Dodo partial NewDVM failure must still discover NewDSP");
+        assert_eq!(dodo_out.len(), 1, "expected 1 NewDSP pool");
+        assert!(
+            dodo_scan.event_scan_failed,
+            "Dodo NewDVM failure must set event_scan_failed"
+        );
+        assert_eq!(
+            dodo_scan.events_through,
+            Some(header.block_number),
+            "healthy NewDSP scan must record events_through"
         );
     }
 
-    Ok(out)
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel parity test exercises CurveNG, Balancer V2/V3, and 6-family manifest direct discovery"
+    )]
+    #[tokio::test]
+    async fn parallel_curve_ng_balancer_and_manifest_direct_preserve_exact_parity() {
+        let chain = Chain::Base;
+        let header = test_header(chain);
+        let tok0 = address!("00000000000000000000000000000000000000b1");
+        let tok1 = address!("00000000000000000000000000000000000000b2");
+        let tok2 = address!("00000000000000000000000000000000000000b3");
+
+        // 1. Curve NG parallel base_pool probing ignores base_pool of invalid rows.
+        let meta_ok = address!("0000000000000000000000000000000000000c01");
+        let base_ok = address!("0000000000000000000000000000000000000c02");
+        let broken_pool = address!("0000000000000000000000000000000000000c03");
+        let orphan_base = address!("0000000000000000000000000000000000000c04");
+
+        let mut rpc = ParallelMockRpc::default();
+        for (pool, c0, c1) in [
+            (meta_ok, tok0, tok1),
+            (base_ok, tok1, tok2),
+            (orphan_base, tok0, tok2),
+        ] {
+            rpc.answer(
+                pool,
+                curve_ng_ext::coinsCall { i: U256::ZERO }.abi_encode(),
+                c0.abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::coinsCall {
+                    i: U256::from(1_u64),
+                }
+                .abi_encode(),
+                c1.abi_encode(),
+            );
+        }
+        rpc.answer(
+            meta_ok,
+            curve_ng_ext::base_poolCall {}.abi_encode(),
+            base_ok.abi_encode(),
+        );
+        rpc.answer(
+            broken_pool,
+            curve_ng_ext::base_poolCall {}.abi_encode(),
+            orphan_base.abi_encode(),
+        );
+
+        // 2. Balancer V2 (single batch when unscoped, early exit when pair_scope is Some) & V3 chunks.
+        let bal_v2 = address!("0000000000000000000000000000000000000b20");
+        let bal_v3 = address!("0000000000000000000000000000000000000b30");
+        for idx in 1_u8..=5 {
+            let pool = Address::repeat_byte(0x40_u8.saturating_add(idx));
+            let pid = B256::repeat_byte(0x40_u8.saturating_add(idx));
+            rpc.push_log(
+                header.block_number,
+                bal_v2,
+                vec![
+                    balancer_ext::PoolRegistered::SIGNATURE_HASH,
+                    pid,
+                    B256::left_padding_from(pool.as_slice()),
+                ],
+                U256::ZERO.abi_encode(),
+            );
+            rpc.answer(
+                bal_v2,
+                balancer_ext::getPoolTokensCall { poolId: pid }.abi_encode(),
+                balancer_ext::getPoolTokensCall::abi_encode_returns(
+                    &balancer_ext::getPoolTokensReturn {
+                        tokens: vec![tok0, tok1],
+                        balances: vec![U256::ZERO, U256::ZERO],
+                        lastChangeBlock: U256::ZERO,
+                    },
+                ),
+            );
+
+            let v3_pool = Address::repeat_byte(0x50_u8.saturating_add(idx));
+            rpc.push_log(
+                header.block_number,
+                bal_v3,
+                vec![
+                    balancer_ext::PoolInitialized::SIGNATURE_HASH,
+                    B256::left_padding_from(v3_pool.as_slice()),
+                ],
+                Vec::new(),
+            );
+            let ti = balancer_ext::TokenInfo {
+                tokenType: 0,
+                rateProvider: Address::ZERO,
+                paysYieldFees: false,
+            };
+            rpc.answer(
+                bal_v3,
+                balancer_ext::getPoolTokenInfoCall { pool: v3_pool }.abi_encode(),
+                balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                    &balancer_ext::getPoolTokenInfoReturn {
+                        tokens: vec![tok0, tok1],
+                        tokenInfo: vec![ti.clone(), ti],
+                        balancesRaw: vec![U256::ZERO, U256::ZERO],
+                        lastBalancesLiveScaled18: vec![U256::ZERO, U256::ZERO],
+                    },
+                ),
+            );
+        }
+
+        // 3. Manifest direct ERC-4626 vault answer on Base.
+        let contracts_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&contracts_dir).expect("contracts manifest");
+        let first_vault = registry
+            .iter_contracts()
+            .find(|c| {
+                c.chain_id == chain.chain_id()
+                    && !c.id.as_str().contains("_impl_")
+                    && c.archetype == hpm_domain::ProtocolArchetype::Erc4626Vault
+            })
+            .expect("base erc4626 vault")
+            .address;
+        rpc.answer(
+            first_vault,
+            erc4626_abi::assetCall {}.abi_encode(),
+            tok0.abi_encode(),
+        );
+
+        let rpc = Arc::new(rpc);
+        let client = spawn_parallel_mock(Arc::clone(&rpc), chain, header.block_hash).await;
+
+        let curve_out =
+            probe_curve_ng_pools(&client, &header, Address::ZERO, &[meta_ok, broken_pool])
+                .await
+                .expect("curve ng probe");
+        let curve_addrs: Vec<Address> = curve_out
+            .iter()
+            .filter_map(|r| match r.seed {
+                ArchivedPoolSeedPayload::CurveNg { address, .. } => Some(address.to_address()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            curve_addrs,
+            vec![meta_ok, base_ok],
+            "invalid row's base_pool must not be probed; order must stay [meta_ok, base_ok]"
+        );
+
+        // Balancer V2 unscoped: 5 pools with max_per_factory=2 -> single multicall batch (1 eth_call)!
+        let v2_venue = ComposedDiscoveryVenue {
+            protocol_id: ProtocolId::BalancerV2,
+            version: ProtocolVersion::V2,
+            chain,
+            pool_kind: PoolKindTag::Balancer,
+            wire_abi: SwapWireAbi::BalancerV2Vault,
+            discovery_adapter: DiscoveryAdapterKind::BalancerV2Vault,
+            factory_or_vault: bal_v2,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: 3_000,
+            base_gas_units: 120_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: true,
+        };
+        let unscoped = FactoryScanParams {
+            pair_scope: None,
+            chain,
+            scan_from: 49_900,
+            max_per_factory: 2,
+            tick_window: 8,
+            bin_window: 16,
+            initial_log_chunk_size: 1_000,
+            state_view_addr: None,
+            pendle_router_addr: Address::ZERO,
+            curve_meta_registry: None,
+            has_persisted_watermark: false,
+            allowlisted_v4_hooks: &[],
+        };
+        let calls_before = rpc.eth_call_count.load(Ordering::SeqCst);
+        let v2_all = discover_from_venue(
+            &client,
+            &header,
+            &v2_venue,
+            unscoped,
+            &mut FactoryIndexScan::default(),
+        )
+        .await
+        .expect("balancer v2 unscoped");
+        let calls_after = rpc.eth_call_count.load(Ordering::SeqCst);
+        assert_eq!(v2_all.len(), 5, "all 5 Balancer V2 pools discovered");
+        assert_eq!(
+            calls_after.saturating_sub(calls_before),
+            1,
+            "unscoped Balancer V2 must pack all 5 pools into 1 multicall batch"
+        );
+
+        // Balancer V2 pair-scoped: stops at max_per_factory = 2!
+        let pair_tokens = BTreeSet::from([tok0, tok1]);
+        let scoped = FactoryScanParams {
+            pair_scope: Some(PairScope {
+                tokens: &pair_tokens,
+            }),
+            ..unscoped
+        };
+        let v2_scoped = discover_from_venue(
+            &client,
+            &header,
+            &v2_venue,
+            scoped,
+            &mut FactoryIndexScan::default(),
+        )
+        .await
+        .expect("balancer v2 scoped");
+        assert_eq!(
+            v2_scoped.len(),
+            2,
+            "pair-scoped Balancer V2 must stop at max_per_factory=2"
+        );
+
+        // Balancer V3 unscoped concurrent chunks via scan_venues preserve deterministic order.
+        let v3_venue = ComposedDiscoveryVenue {
+            discovery_adapter: DiscoveryAdapterKind::BalancerV3Vault,
+            factory_or_vault: bal_v3,
+            ..v2_venue
+        };
+        let v3_all = discover_from_venue(
+            &client,
+            &header,
+            &v3_venue,
+            unscoped,
+            &mut FactoryIndexScan::default(),
+        )
+        .await
+        .expect("balancer v3 concurrent chunks");
+        let v3_addrs: Vec<Address> = v3_all
+            .iter()
+            .filter_map(|r| match r.seed {
+                ArchivedPoolSeedPayload::Balancer { address, .. } => Some(address.to_address()),
+                _ => None,
+            })
+            .collect();
+        let expected_v3: Vec<Address> = (1_u8..=5)
+            .map(|i| Address::repeat_byte(0x50_u8.saturating_add(i)))
+            .collect();
+        assert_eq!(
+            v3_addrs, expected_v3,
+            "Balancer V3 concurrent scan_venues chunks must preserve sorted order"
+        );
+
+        // Manifest direct pools 6-family try_join! resolves ERC-4626 deterministically.
+        let manifest_out =
+            discover_manifest_direct_pools(&client, &header, &registry, chain, 8, Address::ZERO)
+                .await
+                .expect("manifest direct pools");
+        assert!(
+            manifest_out.iter().any(|r| matches!(
+                r.seed,
+                ArchivedPoolSeedPayload::Erc4626 { vault, .. } if vault.to_address() == first_vault
+            )),
+            "manifest direct parallel discovery must include answered ERC-4626 vault"
+        );
+    }
 }
 
 async fn enumerate_indexed_factory<F>(
@@ -3854,7 +4576,7 @@ async fn probe_univ2_pairs_with_fee(
         out.push(PersistedDiscoveredPool {
             discovered_block: header.block_number,
             factory_address: AddressBytes::from(factory),
-            fee_cap_ppm: match venue_by_factory(header.chain, factory)
+            fee_cap_ppm: match venue_by_factory_indexed(header.chain, factory)
                 .map(|venue| venue.protocol_id)
             {
                 Some(ProtocolId::CamelotV2) => 20_000,
@@ -4007,7 +4729,8 @@ async fn probe_clmm_pools(
     if pools.is_empty() {
         return Ok(Vec::new());
     }
-    let adapter = venue_by_factory(header.chain, factory).map(|venue| venue.discovery_adapter);
+    let adapter =
+        venue_by_factory_indexed(header.chain, factory).map(|venue| venue.discovery_adapter);
     let mut reqs = Vec::with_capacity(pools.len().saturating_mul(4));
     for &pool in pools {
         reqs.push(mc_allow(pool, univ2_ext::token0Call {}.abi_encode()));
@@ -4137,31 +4860,44 @@ async fn probe_curve_ng_pools(
     factory: Address,
     pools: &[Address],
 ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
-    let mut records = probe_curve_pool_rows(client, header, factory, pools).await?;
-    let mut known: BTreeSet<_> = pools.iter().copied().collect();
-    let calls: Vec<_> = records
+    if pools.is_empty() {
+        return Ok(Vec::new());
+    }
+    let calls: Vec<_> = pools
         .iter()
-        .filter_map(|record| {
-            let ArchivedPoolSeedPayload::CurveNg { address, .. } = record.seed else {
-                return None;
-            };
-            let pool = address.to_address();
-            Some(if factory.is_zero() {
+        .map(|&pool| {
+            if factory.is_zero() {
                 mc_allow(pool, curve_ng_ext::base_poolCall {}.abi_encode())
             } else {
                 mc_allow(
                     factory,
                     curve_ng_ext::get_base_poolCall { pool }.abi_encode(),
                 )
-            })
+            }
         })
         .collect();
-    let results = client
-        .multicall3_pinned_concurrent(header, &calls, DISCOVERY_MULTICALL_CONCURRENCY)
-        .await?;
-    let bases: Vec<_> = results
+    let (mut records, results) = tokio::try_join!(
+        probe_curve_pool_rows(client, header, factory, pools),
+        async {
+            client
+                .multicall3_pinned_concurrent(header, &calls, DISCOVERY_MULTICALL_CONCURRENCY)
+                .await
+                .map_err(IndexerError::from)
+        },
+    )?;
+    let valid_pools: BTreeSet<Address> = records
         .iter()
-        .filter_map(|result| decode_addr_result(Some(result)))
+        .filter_map(|record| match record.seed {
+            ArchivedPoolSeedPayload::CurveNg { address, .. } => Some(address.to_address()),
+            _ => None,
+        })
+        .collect();
+    let mut known: BTreeSet<_> = pools.iter().copied().collect();
+    let bases: Vec<_> = pools
+        .iter()
+        .zip(results.iter())
+        .filter(|&(pool, _)| valid_pools.contains(pool))
+        .filter_map(|(_, result)| decode_addr_result(Some(result)))
         .filter(|base| !base.is_zero() && known.insert(*base))
         .collect();
     records.extend(probe_curve_pool_rows(client, header, factory, &bases).await?);
@@ -5233,7 +5969,7 @@ pub(crate) async fn resolve_discovered_tokens(
     if cache_policy == TokenCachePolicy::ReuseCached
         && let Some(st) = store
     {
-        for rec in st.load_discovered_tokens(chain)? {
+        for rec in st.load_discovered_tokens_by_addresses(chain, token_addrs)? {
             cached.insert(rec.address.to_address(), rec);
         }
     }
@@ -5764,6 +6500,204 @@ fn v4_admission(hooks: Address, fee: u32, allowlist: &[Address]) -> Option<(Hook
     Some((HookPolicy::AllowlistedDeterministic(id), cap))
 }
 
+/// Bounded concurrency for parallel multi-family factory creation probes in
+/// [`probe_factory_creations_to_seeds`]. Matches [`scan_venues`].
+const FACTORY_CREATION_PROBE_CONCURRENCY: usize = 12;
+
+enum FactoryCreationProbe {
+    UniV2 {
+        factory: Address,
+        pairs: Vec<Address>,
+        fee_bps: u16,
+    },
+    AeroV2 {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    UniV3 {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    AeroCl {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    CurveNg {
+        factory: Address,
+        events_in_block: usize,
+    },
+    CowAmm {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    BalancerV2 {
+        vault: Address,
+        pools: Vec<(Address, B256)>,
+    },
+    BalancerV3 {
+        vault: Address,
+        pools: Vec<Address>,
+    },
+    Pendle {
+        factory: Address,
+        markets: Vec<(Address, i128, u64)>,
+    },
+}
+
+impl FactoryCreationProbe {
+    /// Estimated serial RPC round-trip depth used to schedule critical-path probes first
+    /// (Longest Processing Time First) without altering canonical output order.
+    const fn estimated_rpc_rounds(&self) -> u8 {
+        match self {
+            Self::CurveNg { .. } => 4,
+            Self::AeroV2 { .. } | Self::BalancerV3 { .. } => 2,
+            Self::UniV2 { .. }
+            | Self::UniV3 { .. }
+            | Self::AeroCl { .. }
+            | Self::CowAmm { .. }
+            | Self::BalancerV2 { .. }
+            | Self::Pendle { .. } => 1,
+        }
+    }
+}
+
+async fn execute_factory_creation_probe(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    pendle_router_addr: Address,
+    effective_window: u16,
+    probe: FactoryCreationProbe,
+) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+    match probe {
+        FactoryCreationProbe::UniV2 {
+            factory,
+            pairs,
+            fee_bps,
+        } => probe_univ2_pairs_with_fee(client, header, factory, &pairs, fee_bps).await,
+        FactoryCreationProbe::AeroV2 { factory, pools } => {
+            probe_solidly_v2_pools(client, header, factory, &pools).await
+        }
+        FactoryCreationProbe::UniV3 { factory, pools } => {
+            probe_clmm_pools(
+                client,
+                header,
+                factory,
+                PoolKindTag::UniV3,
+                &pools,
+                effective_window,
+            )
+            .await
+        }
+        FactoryCreationProbe::AeroCl { factory, pools } => {
+            probe_clmm_pools(
+                client,
+                header,
+                factory,
+                PoolKindTag::AeroCl,
+                &pools,
+                effective_window,
+            )
+            .await
+        }
+        FactoryCreationProbe::CurveNg {
+            factory,
+            events_in_block,
+        } => {
+            // CurveNG deploy events omit the new pool address; read strictly the last
+            // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
+            // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
+            // unindexed pool can NEVER be counted toward this block's creation quota!
+            let count_res = client
+                .multicall3_pinned(
+                    header,
+                    &[mc_allow(
+                        factory,
+                        curve_ng_ext::pool_countCall {}.abi_encode(),
+                    )],
+                )
+                .await?;
+            let total = count_res
+                .first()
+                .filter(|r| r.succeeded)
+                .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            if total > 0 && events_in_block > 0 {
+                let start = total.saturating_sub(events_in_block);
+                let reqs: Vec<MulticallRequest> = (start..total)
+                    .map(|idx| {
+                        mc_allow(
+                            factory,
+                            curve_ng_ext::pool_listCall {
+                                index: U256::from(idx),
+                            }
+                            .abi_encode(),
+                        )
+                    })
+                    .collect();
+                let list_res = client.multicall3_pinned(header, &reqs).await?;
+                let curve_pools: Vec<Address> = list_res
+                    .iter()
+                    .filter_map(|r| decode_addr_result(Some(r)))
+                    .filter(|a| !a.is_zero())
+                    .collect();
+                probe_curve_ng_pools(client, header, factory, &curve_pools).await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        FactoryCreationProbe::CowAmm { factory, pools } => {
+            probe_cow_amm_pools(client, header, factory, &pools).await
+        }
+        FactoryCreationProbe::BalancerV2 { vault, pools } => {
+            probe_balancer_v2_pools(client, header, vault, &pools).await
+        }
+        FactoryCreationProbe::BalancerV3 { vault, pools } => {
+            probe_balancer_v3_pools(client, header, vault, &pools).await
+        }
+        FactoryCreationProbe::Pendle { factory, markets } => {
+            probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await
+        }
+    }
+}
+
+async fn run_ordered_factory_probes<F, T>(
+    concurrency: usize,
+    scheduled: impl IntoIterator<Item = (usize, F)>,
+) -> Result<Vec<T>, IndexerError>
+where
+    F: Future<Output = Result<T, IndexerError>>,
+{
+    let limit = concurrency.max(1);
+    let mut queued = scheduled.into_iter();
+    let mut running: Vec<(usize, std::pin::Pin<Box<F>>)> = queued
+        .by_ref()
+        .take(limit)
+        .map(|(output_order, fut)| (output_order, Box::pin(fut)))
+        .collect();
+    let mut completed: Vec<(usize, T)> = Vec::with_capacity(running.len());
+
+    while !running.is_empty() {
+        let (position, result) = std::future::poll_fn(|cx| {
+            for (position, (_, fut)) in running.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(result) = fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((position, result));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let (output_order, _) = running.swap_remove(position);
+        completed.push((output_order, result?));
+        if let Some((next_order, next_fut)) = queued.next() {
+            running.push((next_order, Box::pin(next_fut)));
+        }
+    }
+
+    completed.sort_unstable_by_key(|(output_order, _)| *output_order);
+    Ok(completed.into_iter().map(|(_, batch)| batch).collect())
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -5889,101 +6823,108 @@ pub(crate) async fn probe_factory_creations_to_seeds(
         }
     }
 
+    let total_probes = univ2_by_factory.len()
+        + aerov2_by_factory.len()
+        + univ3_by_factory.len()
+        + aerocl_by_factory.len()
+        + curve_factory_event_counts.len()
+        + cow_by_factory.len()
+        + bal_v2_by_vault.len()
+        + bal_v3_by_vault.len()
+        + pendle_by_factory.len();
+    if total_probes == 0 {
+        return Ok(out);
+    }
+
+    let mut probes: Vec<(usize, FactoryCreationProbe)> = Vec::with_capacity(total_probes);
+    let mut next_order = 0usize;
+    let mut push_probe = |probe: FactoryCreationProbe| {
+        probes.push((next_order, probe));
+        next_order = next_order.saturating_add(1);
+    };
+
     for (factory, pairs) in univ2_by_factory {
         let fee_ppm = venues
             .iter()
             .find(|v| v.factory_or_vault == factory && v.pool_kind == PoolKindTag::UniV2)
             .map(|v| v.default_fee_ppm)
-            .or_else(|| venue_by_factory(header.chain, factory).map(|v| v.default_fee_ppm))
+            .or_else(|| venue_by_factory_indexed(header.chain, factory).map(|v| v.default_fee_ppm))
             .unwrap_or(3_000);
         let fee_bps =
             u16::try_from(fee_ppm / 100).map_err(|_| IndexerError::Overflow("factory fee bps"))?;
-        out.extend(probe_univ2_pairs_with_fee(client, header, factory, &pairs, fee_bps).await?);
+        push_probe(FactoryCreationProbe::UniV2 {
+            factory,
+            pairs,
+            fee_bps,
+        });
     }
     for (factory, pools) in aerov2_by_factory {
-        out.extend(probe_solidly_v2_pools(client, header, factory, &pools).await?);
+        push_probe(FactoryCreationProbe::AeroV2 { factory, pools });
     }
     for (factory, pools) in univ3_by_factory {
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                factory,
-                PoolKindTag::UniV3,
-                &pools,
-                effective_window,
-            )
-            .await?,
-        );
+        push_probe(FactoryCreationProbe::UniV3 { factory, pools });
     }
     for (factory, pools) in aerocl_by_factory {
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                factory,
-                PoolKindTag::AeroCl,
-                &pools,
-                effective_window,
-            )
-            .await?,
-        );
+        push_probe(FactoryCreationProbe::AeroCl { factory, pools });
     }
     for (factory, events_in_block) in curve_factory_event_counts {
-        // CurveNG deploy events omit the new pool address; read strictly the last
-        // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
-        // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
-        // unindexed pool can NEVER be counted toward this block's creation quota!
-        let count_res = client
-            .multicall3_pinned(
-                header,
-                &[mc_allow(
-                    factory,
-                    curve_ng_ext::pool_countCall {}.abi_encode(),
-                )],
-            )
-            .await?;
-        let total = count_res
-            .first()
-            .filter(|r| r.succeeded)
-            .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        if total > 0 && events_in_block > 0 {
-            let start = total.saturating_sub(events_in_block);
-            let reqs: Vec<MulticallRequest> = (start..total)
-                .map(|idx| {
-                    mc_allow(
-                        factory,
-                        curve_ng_ext::pool_listCall {
-                            index: U256::from(idx),
-                        }
-                        .abi_encode(),
-                    )
-                })
-                .collect();
-            let list_res = client.multicall3_pinned(header, &reqs).await?;
-            let curve_pools: Vec<Address> = list_res
-                .iter()
-                .filter_map(|r| decode_addr_result(Some(r)))
-                .filter(|a| !a.is_zero())
-                .collect();
-            out.extend(probe_curve_ng_pools(client, header, factory, &curve_pools).await?);
-        }
+        push_probe(FactoryCreationProbe::CurveNg {
+            factory,
+            events_in_block,
+        });
     }
     for (factory, pools) in cow_by_factory {
-        out.extend(probe_cow_amm_pools(client, header, factory, &pools).await?);
+        push_probe(FactoryCreationProbe::CowAmm { factory, pools });
     }
     for (vault, pools) in bal_v2_by_vault {
-        out.extend(probe_balancer_v2_pools(client, header, vault, &pools).await?);
+        push_probe(FactoryCreationProbe::BalancerV2 { vault, pools });
     }
     for (vault, pools) in bal_v3_by_vault {
-        out.extend(probe_balancer_v3_pools(client, header, vault, &pools).await?);
+        push_probe(FactoryCreationProbe::BalancerV3 { vault, pools });
     }
     for (factory, markets) in pendle_by_factory {
-        out.extend(
-            probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await?,
-        );
+        push_probe(FactoryCreationProbe::Pendle { factory, markets });
+    }
+
+    if probes.len() == 1 {
+        if let Some((_, probe)) = probes.pop() {
+            out.extend(
+                execute_factory_creation_probe(
+                    client,
+                    header,
+                    pendle_router_addr,
+                    effective_window,
+                    probe,
+                )
+                .await?,
+            );
+        }
+        return Ok(out);
+    }
+
+    // Launch deepest serial RPC chains first (CurveNG -> AeroV2/BalV3 -> 1-RTT families) so
+    // bounded concurrency finishes near the single longest chain while `run_ordered_factory_probes`
+    // restores the exact canonical family & BTreeMap output order before extending `out`.
+    probes.sort_by_key(|(_, a)| std::cmp::Reverse(a.estimated_rpc_rounds()));
+
+    let batches = run_ordered_factory_probes(
+        FACTORY_CREATION_PROBE_CONCURRENCY,
+        probes.into_iter().map(|(output_order, probe)| {
+            (
+                output_order,
+                execute_factory_creation_probe(
+                    client,
+                    header,
+                    pendle_router_addr,
+                    effective_window,
+                    probe,
+                ),
+            )
+        }),
+    )
+    .await?;
+    for batch in batches {
+        out.extend(batch);
     }
 
     Ok(out)
@@ -7070,6 +8011,155 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies miss-skip, hit-fail-closed, and valid cached PoolVenueMeta merge in discover_pools_for_pair"
+    )]
+    async fn discover_pools_for_pair_skips_venue_meta_only_when_zero_cached_pools_match() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, PoolVenueMeta};
+
+        use super::{PairDiscoveryRequest, discover_pools_for_pair};
+        use crate::error::IndexerError;
+        use crate::store::{ArchivedPoolSeedPayload, PersistedDiscoveredPool};
+
+        let chain = Chain::Base;
+        let bh = B256::repeat_byte(0x42);
+        let hdr = SnapshotHeader {
+            chain,
+            block_number: 30_000_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x41),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_750_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let contracts_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&contracts_dir).unwrap();
+
+        let tok_a = Address::repeat_byte(0xA1);
+        let tok_b = Address::repeat_byte(0xB2);
+        let tok_x = Address::repeat_byte(0xC3);
+        let tok_y = Address::repeat_byte(0xD4);
+        let cached_pool_addr = Address::repeat_byte(0xE5);
+        let unrelated_pool_addr = Address::repeat_byte(0xE6);
+
+        let mut rpc = MockDiscoveryRpc::default();
+        for tok in [tok_a, tok_b] {
+            rpc.answer(
+                tok,
+                erc20_ext::decimalsCall {}.abi_encode(),
+                erc20_ext::decimalsCall::abi_encode_returns(&18u8),
+            );
+        }
+        let client = serve_discovery_mock(Arc::new(RwLock::new(rpc)), bh).await;
+        let req = PairDiscoveryRequest::new(chain, tok_a, tok_b);
+
+        // 1. Store contains an unrelated cached pool AND a deliberately corrupt venue-meta row.
+        //    Because 0 cached pools touch (tok_a, tok_b), `discover_pools_for_pair` MUST skip
+        //    `load_discovered_venue_meta` and succeed cleanly.
+        let dir = TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let unrelated = PersistedDiscoveredPool {
+            discovered_block: 29_999_900,
+            factory_address: AddressBytes::from(Address::repeat_byte(0xF1)),
+            fee_cap_ppm: 3_000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: AddressBytes::from(unrelated_pool_addr),
+                token0: AddressBytes::from(tok_x),
+                token1: AddressBytes::from(tok_y),
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store.upsert_discovered_pools(chain, &[unrelated]).unwrap();
+        let corrupt_meta_addr = Address::repeat_byte(0xFE);
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, corrupt_meta_addr, &[0xDE, 0xAD])
+            .unwrap();
+
+        let miss_report = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
+            .await
+            .expect("0 matching cached pools must skip load_discovered_venue_meta");
+        assert_eq!(miss_report.cached_pools_loaded, 0);
+        assert!(
+            !miss_report
+                .pools
+                .iter()
+                .any(|p| p.fee_cap_address() == Some(unrelated_pool_addr))
+        );
+
+        // 2. Adding a cached pool matching (tok_a, tok_b) MUST trigger `load_discovered_venue_meta`
+        //    and therefore fail closed on the corrupt venue-meta row.
+        let matching = PersistedDiscoveredPool {
+            discovered_block: 29_999_950,
+            factory_address: AddressBytes::from(Address::repeat_byte(0xF2)),
+            fee_cap_ppm: 2_500,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: AddressBytes::from(cached_pool_addr),
+                token0: AddressBytes::from(tok_a),
+                token1: AddressBytes::from(tok_b),
+                fee_bps: 25,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store
+            .upsert_discovered_pools(chain, std::slice::from_ref(&matching))
+            .unwrap();
+        let hit_corrupt_err = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(hit_corrupt_err, IndexerError::Archive(_)),
+            "matching cached pool must invoke load_discovered_venue_meta and fail closed: {hit_corrupt_err:?}"
+        );
+
+        // 3. On a clean store with valid cached venue metadata + matching cached pool,
+        //    `discover_pools_for_pair` loads and attaches the exact cached `PoolVenueMeta`.
+        let clean_dir = TempDir::new().unwrap();
+        let clean_store = IndexerStore::open(clean_dir.path()).unwrap();
+        let expected_meta = PoolVenueMeta {
+            protocol_id: ProtocolId::SushiSwapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xF2)),
+            base_gas_units: 111_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        };
+        clean_store
+            .upsert_discovered_pools(chain, &[matching])
+            .unwrap();
+        clean_store
+            .upsert_discovered_venue_meta(
+                chain,
+                &BTreeMap::from([(cached_pool_addr, expected_meta)]),
+            )
+            .unwrap();
+
+        let hit_report =
+            discover_pools_for_pair(&client, &hdr, &registry, Some(&clean_store), &req)
+                .await
+                .unwrap();
+        assert_eq!(hit_report.cached_pools_loaded, 1);
+        assert!(
+            hit_report
+                .pools
+                .iter()
+                .any(|p| p.fee_cap_address() == Some(cached_pool_addr))
+        );
+        assert_eq!(
+            hit_report.venue_meta.get(&cached_pool_addr),
+            Some(&expected_meta)
+        );
+    }
+
     #[test]
     #[expect(
         clippy::too_many_lines,
@@ -7195,5 +8285,863 @@ mod tests {
                 "zero-alloc seed_touches_pair diverged from reference for {payload:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_ordered_factory_probes_bounds_concurrency_and_restores_output_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        // Deliberately submit tasks in shuffled output_order with inverted completion delays so
+        // later output indices finish first while concurrency is capped strictly at 3.
+        let schedule: [(usize, u64); 10] = [
+            (9, 1),
+            (4, 18),
+            (0, 22),
+            (7, 4),
+            (2, 16),
+            (8, 2),
+            (5, 10),
+            (1, 20),
+            (6, 8),
+            (3, 14),
+        ];
+        let futs = schedule.into_iter().map(|(output_order, delay_ms)| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            (output_order, async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(output_order.saturating_mul(10))
+            })
+        });
+
+        let results = super::run_ordered_factory_probes(3, futs).await.unwrap();
+        assert_eq!(results, vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        let max_seen = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=3).contains(&max_seen),
+            "expected bounded concurrency in 2..=3, saw {max_seen}"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 9-family out-of-order jitter + partial-revert ordering parity test"
+    )]
+    #[tokio::test]
+    async fn probe_factory_creations_parallel_preserves_canonical_order_under_jitter_and_partial_reverts()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, B256Bytes};
+        use hpm_protocols::amm_registry::{DiscoveryAdapterKind, PENDLE_ROUTER_V4};
+
+        use crate::store::PersistedFactoryCreation;
+
+        let synth_addr = |family: u8, copy: u8, role: u8| -> Address {
+            Address::from([
+                0x20 + family,
+                copy,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                role,
+            ])
+        };
+
+        let bh = B256::repeat_byte(0xCC);
+        let bh_bytes = B256Bytes::from(bh);
+        let header = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 77_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_795_000_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+
+        let mut rpc_calls: BTreeMap<(Address, Vec<u8>), Vec<u8>> = BTreeMap::new();
+        let mut target_delays: BTreeMap<Address, u64> = BTreeMap::new();
+        let mut creations: Vec<PersistedFactoryCreation> = Vec::new();
+        let mut venues: Vec<super::ComposedDiscoveryVenue> = Vec::new();
+        let mut expected_factories: Vec<Address> = Vec::new();
+        let mut log_idx = 0u64;
+
+        // Build 2 factories per family across all 9 families (18 > CONCURRENCY=12), inserting
+        // creation logs in reversed copy order and inverted per-family latency so later families
+        // finish FIRST on the wire while output must stay strictly canonical.
+        for family in 1u8..=9u8 {
+            for copy in [2u8, 1u8] {
+                let factory = synth_addr(family, copy, 0xF0);
+                let pool = synth_addr(family, copy, 0x01);
+                // Invert latency: UniV2 waits longest (~20ms), Pendle finishes fastest (~2ms).
+                let delay_ms =
+                    u64::from(10u8.saturating_sub(family)).saturating_mul(2) + u64::from(copy);
+
+                match family {
+                    1 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::UniV2,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token0Call {}.abi_encode()),
+                            univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token1Call {}.abi_encode()),
+                            univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    2 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::AeroV2,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token0Call {}.abi_encode()),
+                            univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token1Call {}.abi_encode()),
+                            univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                        );
+                        rpc_calls.insert(
+                            (pool, solidly_v2_ext::stableCall {}.abi_encode()),
+                            solidly_v2_ext::stableCall::abi_encode_returns(&false),
+                        );
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                solidly_v2_ext::getFeeCall {
+                                    pool,
+                                    stable: false,
+                                }
+                                .abi_encode(),
+                            ),
+                            solidly_v2_ext::getFeeCall::abi_encode_returns(&U256::from(30u64)),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                        target_delays.insert(factory, delay_ms / 2);
+                    }
+                    3 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::UniV3,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        // Deliberately omit copy == 2 responses to verify partial Multicall3
+                        // individual failure leaves remaining families bit-exact.
+                        if copy == 1 {
+                            rpc_calls.insert(
+                                (pool, univ2_ext::token0Call {}.abi_encode()),
+                                univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                            );
+                            rpc_calls.insert(
+                                (pool, univ2_ext::token1Call {}.abi_encode()),
+                                univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                            );
+                            rpc_calls.insert(
+                                (pool, univ3_ext::feeCall {}.abi_encode()),
+                                univ3_ext::feeCall::abi_encode_returns(&alloy_primitives::Uint::<
+                                    24,
+                                    1,
+                                >::from(
+                                    500u32
+                                )),
+                            );
+                            rpc_calls.insert(
+                                (pool, univ3_ext::tickSpacingCall {}.abi_encode()),
+                                univ3_ext::tickSpacingCall::abi_encode_returns(
+                                    &alloy_primitives::Signed::<24, 1>::try_from(10i32).unwrap(),
+                                ),
+                            );
+                        }
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    4 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::AeroCl,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token0Call {}.abi_encode()),
+                            univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token1Call {}.abi_encode()),
+                            univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ3_ext::feeCall {}.abi_encode()),
+                            univ3_ext::feeCall::abi_encode_returns(
+                                &alloy_primitives::Uint::<24, 1>::from(100u32),
+                            ),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ3_ext::tickSpacingCall {}.abi_encode()),
+                            univ3_ext::tickSpacingCall::abi_encode_returns(
+                                &alloy_primitives::Signed::<24, 1>::try_from(1i32).unwrap(),
+                            ),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    5 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::CurveNg,
+                            pool_address: AddressBytes::from(Address::ZERO),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (factory, curve_ng_ext::pool_countCall {}.abi_encode()),
+                            curve_ng_ext::pool_countCall::abi_encode_returns(&U256::from(1u64)),
+                        );
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                curve_ng_ext::pool_listCall {
+                                    index: U256::from(0u64),
+                                }
+                                .abi_encode(),
+                            ),
+                            curve_ng_ext::pool_listCall::abi_encode_returns(&pool),
+                        );
+                        rpc_calls.insert(
+                            (factory, curve_ng_ext::get_coinsCall { pool }.abi_encode()),
+                            curve_ng_ext::get_coinsCall::abi_encode_returns(&vec![
+                                BASE_WETH, BASE_USDC,
+                            ]),
+                        );
+                        target_delays.insert(factory, 2);
+                    }
+                    6 => {
+                        venues.push(super::ComposedDiscoveryVenue {
+                            protocol_id: ProtocolId::CowAmm,
+                            version: ProtocolVersion::V1,
+                            chain: Chain::Base,
+                            pool_kind: PoolKindTag::Balancer,
+                            wire_abi: SwapWireAbi::CowAmmPool,
+                            discovery_adapter: DiscoveryAdapterKind::CowAmmFactory,
+                            factory_or_vault: factory,
+                            registry_parent: None,
+                            router: None,
+                            lens_or_quoter: None,
+                            aux_address: None,
+                            fee_tiers: &[],
+                            default_fee_ppm: 0,
+                            base_gas_units: 120_000,
+                            per_step_gas_units: 0,
+                            singleton_group: 0,
+                            manifest_pinned: false,
+                        });
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Balancer,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, balancer_ext::isFinalizedCall {}.abi_encode()),
+                            balancer_ext::isFinalizedCall::abi_encode_returns(&true),
+                        );
+                        rpc_calls.insert(
+                            (pool, balancer_ext::getFinalTokensCall {}.abi_encode()),
+                            balancer_ext::getFinalTokensCall::abi_encode_returns(&vec![
+                                BASE_WETH, BASE_USDC,
+                            ]),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    7 => {
+                        let pid = B256::repeat_byte(0x70 + copy);
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Balancer,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: Some(B256Bytes::from(pid)),
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                balancer_ext::getPoolTokensCall { poolId: pid }.abi_encode(),
+                            ),
+                            balancer_ext::getPoolTokensCall::abi_encode_returns(
+                                &balancer_ext::getPoolTokensReturn {
+                                    tokens: vec![BASE_WETH, BASE_USDC],
+                                    balances: vec![U256::from(1000u64), U256::from(2000u64)],
+                                    lastChangeBlock: U256::from(77_000u64),
+                                },
+                            ),
+                        );
+                        target_delays.insert(factory, delay_ms);
+                    }
+                    8 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Balancer,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                balancer_ext::getPoolTokenInfoCall { pool }.abi_encode(),
+                            ),
+                            balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                                &balancer_ext::getPoolTokenInfoReturn {
+                                    tokens: vec![BASE_WETH, BASE_USDC],
+                                    tokenInfo: vec![
+                                        balancer_ext::TokenInfo {
+                                            tokenType: 0,
+                                            rateProvider: Address::ZERO,
+                                            paysYieldFees: false,
+                                        },
+                                        balancer_ext::TokenInfo {
+                                            tokenType: 0,
+                                            rateProvider: Address::ZERO,
+                                            paysYieldFees: false,
+                                        },
+                                    ],
+                                    balancesRaw: vec![U256::from(1000u64), U256::from(2000u64)],
+                                    lastBalancesLiveScaled18: vec![
+                                        U256::from(1000u64),
+                                        U256::from(2000u64),
+                                    ],
+                                },
+                            ),
+                        );
+                        target_delays.insert(factory, delay_ms);
+                    }
+                    _ => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Pendle,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, pendle_abi::readTokensCall {}.abi_encode()),
+                            pendle_abi::readTokensCall::abi_encode_returns(
+                                &pendle_abi::readTokensReturn {
+                                    sy: BASE_WETH,
+                                    pt: BASE_USDC,
+                                    yt: synth_addr(9, copy, 0x99),
+                                },
+                            ),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                }
+                log_idx += 1;
+            }
+            // Canonical BTreeMap ascending order within each family (copy 1 before copy 2),
+            // skipping UniV3 copy 2 whose Multicall3 intentionally failed.
+            expected_factories.push(synth_addr(family, 1, 0xF0));
+            if family != 3 {
+                expected_factories.push(synth_addr(family, 2, 0xF0));
+            }
+        }
+
+        let rpc_calls = Arc::new(rpc_calls);
+        let target_delays = Arc::new(target_delays);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_in_flight = Arc::clone(&in_flight);
+        let server_max = Arc::clone(&max_in_flight);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rpc_calls = Arc::clone(&rpc_calls);
+                let target_delays = Arc::clone(&target_delays);
+                let in_flight = Arc::clone(&server_in_flight);
+                let max_in_flight = Arc::clone(&server_max);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or_default());
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body.get(..len).unwrap_or_default().to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let input: AlloyBytes = params
+                        .first()
+                        .and_then(|p| p.get("input").or_else(|| p.get("data")))
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let calls = aggregate3Call::abi_decode(&input).unwrap().calls;
+                    let delay_ms = calls
+                        .first()
+                        .and_then(|c| target_delays.get(&c.target).copied())
+                        .unwrap_or(1);
+
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let res: Vec<Result3> = calls
+                        .into_iter()
+                        .map(|c| {
+                            rpc_calls.get(&(c.target, c.callData.to_vec())).map_or_else(
+                                || Result3 {
+                                    success: false,
+                                    returnData: AlloyBytes::new(),
+                                },
+                                |d| Result3 {
+                                    success: true,
+                                    returnData: AlloyBytes::from(d.clone()),
+                                },
+                            )
+                        })
+                        .collect();
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": AlloyBytes::from(aggregate3Call::abi_encode_returns(&res)),
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let client = ErpcClient::new(cfg).unwrap();
+
+        // Empty creations fast path.
+        let empty = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &[],
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty.len(), 0);
+
+        // Single-factory fast path.
+        let single = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            creations.get(..1).unwrap(),
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(single.len(), 1);
+
+        // Full 18-factory 9-family parallel run under inverted out-of-order delays.
+        max_in_flight.store(0, Ordering::SeqCst);
+        let first_run = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        let observed_peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_peak >= 2,
+            "expected concurrent factory RPCs, peak in-flight was {observed_peak}"
+        );
+        assert!(
+            observed_peak <= super::FACTORY_CREATION_PROBE_CONCURRENCY,
+            "exceeded FACTORY_CREATION_PROBE_CONCURRENCY: {observed_peak}"
+        );
+
+        let observed_factories: Vec<Address> = first_run
+            .iter()
+            .map(|rec| rec.factory_address.to_address())
+            .collect();
+        assert_eq!(
+            observed_factories, expected_factories,
+            "parallel probe diverged from canonical family + BTreeMap factory order"
+        );
+
+        // Repeat run must produce a 100% BLAKE3-identical output.
+        let second_run = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_run, second_run);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loopback JSON-RPC error + fee overflow test for parallel factory creation probes"
+    )]
+    #[tokio::test]
+    async fn probe_factory_creations_propagates_hard_rpc_error_and_fee_overflow() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, B256Bytes};
+        use hpm_protocols::amm_registry::{DiscoveryAdapterKind, PENDLE_ROUTER_V4};
+
+        use crate::store::PersistedFactoryCreation;
+
+        let bh = B256::repeat_byte(0xDD);
+        let header = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 78_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_795_000_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let f_ok = Address::repeat_byte(0x31);
+        let p_ok = Address::repeat_byte(0x32);
+        let f_err = Address::repeat_byte(0x41);
+        let p_err = Address::repeat_byte(0x42);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body = loop {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or_default());
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body.get(..len).unwrap_or_default().to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let input: AlloyBytes = params
+                        .first()
+                        .and_then(|p| p.get("input").or_else(|| p.get("data")))
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let calls = aggregate3Call::abi_decode(&input).unwrap().calls;
+                    let is_err_target = calls.first().is_some_and(|c| c.target == p_err);
+                    let reply = if is_err_target {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "injected factory rpc failure" }
+                        })
+                        .to_string()
+                    } else {
+                        let res = vec![
+                            Result3 {
+                                success: true,
+                                returnData: AlloyBytes::from(
+                                    univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                                ),
+                            },
+                            Result3 {
+                                success: true,
+                                returnData: AlloyBytes::from(
+                                    univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                                ),
+                            },
+                        ];
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": AlloyBytes::from(aggregate3Call::abi_encode_returns(&res)),
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let client = ErpcClient::new(cfg).unwrap();
+
+        // 1. Overflowing default_fee_ppm must still fail closed with IndexerError::Overflow.
+        let bad_venue = super::ComposedDiscoveryVenue {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            chain: Chain::Base,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: SwapWireAbi::UniV2,
+            discovery_adapter: DiscoveryAdapterKind::UniV2Factory,
+            factory_or_vault: f_ok,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: u32::MAX,
+            base_gas_units: 90_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: false,
+        };
+        let overflow_creations = vec![PersistedFactoryCreation {
+            block_number: 78_000,
+            block_hash: B256Bytes::from(bh),
+            log_index: 0,
+            factory: AddressBytes::from(f_ok),
+            pool_kind: PoolKindTag::UniV2,
+            pool_address: AddressBytes::from(p_ok),
+            pool_id: None,
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }];
+        let overflow_err = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &overflow_creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &[bad_venue],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(overflow_err, crate::error::IndexerError::Overflow(_)),
+            "expected Overflow error, got {overflow_err:?}"
+        );
+
+        // 2. Hard RPC error from one factory alongside a succeeding factory must propagate Err.
+        let mixed_creations = vec![
+            PersistedFactoryCreation {
+                block_number: 78_000,
+                block_hash: B256Bytes::from(bh),
+                log_index: 0,
+                factory: AddressBytes::from(f_ok),
+                pool_kind: PoolKindTag::UniV2,
+                pool_address: AddressBytes::from(p_ok),
+                pool_id: None,
+                tokens: Vec::new(),
+                fee_param: None,
+                tick_spacing: None,
+                hooks: None,
+            },
+            PersistedFactoryCreation {
+                block_number: 78_000,
+                block_hash: B256Bytes::from(bh),
+                log_index: 1,
+                factory: AddressBytes::from(f_err),
+                pool_kind: PoolKindTag::UniV3,
+                pool_address: AddressBytes::from(p_err),
+                pool_id: None,
+                tokens: Vec::new(),
+                fee_param: None,
+                tick_spacing: None,
+                hooks: None,
+            },
+        ];
+        let rpc_err = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &mixed_creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(rpc_err, crate::error::IndexerError::Rpc(_)),
+            "expected Rpc error propagation, got {rpc_err:?}"
+        );
     }
 }

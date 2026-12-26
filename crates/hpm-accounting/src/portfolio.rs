@@ -182,7 +182,10 @@ pub struct PortfolioBuildInput {
 pub fn build_portfolio_snapshot(
     input: &PortfolioBuildInput,
 ) -> Result<(PortfolioSnapshot, ClaimGraph), AccountingError> {
-    let mut graph = ClaimGraph::new(input.denom.base_currency);
+    let mut graph = ClaimGraph::with_capacity(
+        input.denom.base_currency,
+        input.position_trees.len().saturating_mul(2),
+    );
     for liab in &input.liabilities {
         graph.add_liability(liab.clone());
     }
@@ -202,8 +205,9 @@ pub fn build_portfolio_snapshot(
         )?;
     }
 
-    // Verify claim graph invariants (acyclicity + conservation + checked held NAV aggregation).
-    let nav_summary = graph.compute_deduplicated_nav()?;
+    // Verify claim graph invariants (acyclicity + conservation + checked held NAV aggregation)
+    // without allocating unused per-root `canonical_hash()` attribution vectors.
+    let nav_summary = graph.compute_deduplicated_nav_totals()?;
 
     // Pass 2: Build recursive PositionNodes, capacity-bounded DualValuations, and deduplicated
     // totals strictly from the finalized merged custody status in `ClaimGraph`.

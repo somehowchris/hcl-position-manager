@@ -403,68 +403,6 @@ const fn is_power_of_two_u256(a: U256Limbs) -> bool {
         == 1
 }
 
-/// Shifts a 4-limb 256-bit integer right by `shift` bits (`0..=256`).
-#[inline]
-const fn shr_u256(a: U256Limbs, shift: u32) -> U256Limbs {
-    if shift == 0 {
-        return a;
-    }
-    if shift >= 256 {
-        return [0, 0, 0, 0];
-    }
-    let [a0, a1, a2, a3] = a;
-    let word_shift = shift >> 6;
-    let bit_shift = shift & 63;
-    let shifted_words = match word_shift {
-        0 => [a0, a1, a2, a3],
-        1 => [a1, a2, a3, 0],
-        2 => [a2, a3, 0, 0],
-        _ => [a3, 0, 0, 0],
-    };
-    if bit_shift == 0 {
-        return shifted_words;
-    }
-    let [w0, w1, w2, w3] = shifted_words;
-    let inv = 64u32.wrapping_sub(bit_shift);
-    [
-        w0.wrapping_shr(bit_shift) | w1.wrapping_shl(inv),
-        w1.wrapping_shr(bit_shift) | w2.wrapping_shl(inv),
-        w2.wrapping_shr(bit_shift) | w3.wrapping_shl(inv),
-        w3.wrapping_shr(bit_shift),
-    ]
-}
-
-/// Shifts a 4-limb 256-bit integer left by `shift` bits (`0..=256`).
-#[inline]
-const fn shl_u256(a: U256Limbs, shift: u32) -> U256Limbs {
-    if shift == 0 {
-        return a;
-    }
-    if shift >= 256 {
-        return [0, 0, 0, 0];
-    }
-    let [a0, a1, a2, a3] = a;
-    let word_shift = shift >> 6;
-    let bit_shift = shift & 63;
-    let shifted_words = match word_shift {
-        0 => [a0, a1, a2, a3],
-        1 => [0, a0, a1, a2],
-        2 => [0, 0, a0, a1],
-        _ => [0, 0, 0, a0],
-    };
-    if bit_shift == 0 {
-        return shifted_words;
-    }
-    let [w0, w1, w2, w3] = shifted_words;
-    let inv = 64u32.wrapping_sub(bit_shift);
-    [
-        w0.wrapping_shl(bit_shift),
-        w1.wrapping_shl(bit_shift) | w0.wrapping_shr(inv),
-        w2.wrapping_shl(bit_shift) | w1.wrapping_shr(inv),
-        w3.wrapping_shl(bit_shift) | w2.wrapping_shr(inv),
-    ]
-}
-
 /// Exact unrolled 4-limb x 4-limb -> 8-limb little-endian schoolbook product.
 #[inline]
 fn mul_u256_wide(lhs: U256Limbs, rhs: U256Limbs) -> [u64; 8] {
@@ -1159,58 +1097,260 @@ pub fn apply_bps_u256(
     )
 }
 
-/// Exact greatest common divisor over `u128` (Euclidean algorithm, panic-free).
-#[must_use]
-pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a.checked_rem(b).unwrap_or(0);
-        a = b;
-        b = r;
+/// Branchless binary GCD over `u64` using `abs_diff`, `min`, and `trailing_zeros`.
+#[inline]
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 {
+        return b;
     }
-    a
+    if b == 0 {
+        return a;
+    }
+    let tz_a = a.trailing_zeros();
+    let tz_b = b.trailing_zeros();
+    let common_shift = if tz_a < tz_b { tz_a } else { tz_b };
+    a = a.wrapping_shr(tz_a);
+    b = b.wrapping_shr(tz_b);
+    while a != b {
+        let diff = a.abs_diff(b);
+        let min_ab = if a < b { a } else { b };
+        a = min_ab;
+        b = diff.wrapping_shr(diff.trailing_zeros());
+    }
+    a.wrapping_shl(common_shift)
 }
 
-/// Exact greatest common divisor over 4-limb 256-bit integers (multi-bit Stein's algorithm with
-/// fast `u128` Euclidean handoff).
+/// Unrolled even+odd 62-bit Lehmer-Euclid cosequence matrix on top 62-bit prefixes
+/// `x >= y >= 1` (`x < 2^62`).
+///
+/// Returns nonnegative `(u00, u01, u10, u11)` with exact determinant
+/// `u00 * u11 - u01 * u10 == 1` guaranteeing `0 < u00 * a - u01 * b < a` and
+/// `0 < u11 * b - u10 * a <= b` whenever `u01 != 0`. Uses a division-free subtraction fast
+/// path for small quotients `q in {1, 2}` (~58.5% of random steps and 100% of Fibonacci steps).
+#[inline]
+fn lehmer_62_matrix(mut x: u64, mut y: u64) -> (u64, u64, u64, u64) {
+    let mut u00 = 1u64;
+    let mut u01 = 0u64;
+    let mut u10 = 0u64;
+    let mut u11 = 1u64;
+
+    loop {
+        // Even step: reduce `x` by `q * y`.
+        let diff = x.wrapping_sub(y);
+        let (r, nu00, nu01) = if diff < y {
+            (diff, u00.wrapping_add(u10), u01.wrapping_add(u11))
+        } else {
+            let diff2 = diff.wrapping_sub(y);
+            if diff2 < y {
+                (
+                    diff2,
+                    u00.wrapping_add(u10.wrapping_shl(1)),
+                    u01.wrapping_add(u11.wrapping_shl(1)),
+                )
+            } else {
+                let q = x.checked_div(y).unwrap_or(0);
+                (
+                    x.wrapping_sub(q.wrapping_mul(y)),
+                    u00.wrapping_add(q.wrapping_mul(u10)),
+                    u01.wrapping_add(q.wrapping_mul(u11)),
+                )
+            }
+        };
+        if r < nu01 || y.wrapping_sub(r) < nu00.wrapping_add(u10) {
+            break;
+        }
+        x = r;
+        u00 = nu00;
+        u01 = nu01;
+
+        // Odd step: reduce `y` by `q * x`.
+        let diff = y.wrapping_sub(x);
+        let (r, nu10, nu11) = if diff < x {
+            (diff, u10.wrapping_add(u00), u11.wrapping_add(u01))
+        } else {
+            let diff2 = diff.wrapping_sub(x);
+            if diff2 < x {
+                (
+                    diff2,
+                    u10.wrapping_add(u00.wrapping_shl(1)),
+                    u11.wrapping_add(u01.wrapping_shl(1)),
+                )
+            } else {
+                let q = y.checked_div(x).unwrap_or(0);
+                (
+                    y.wrapping_sub(q.wrapping_mul(x)),
+                    u10.wrapping_add(q.wrapping_mul(u00)),
+                    u11.wrapping_add(q.wrapping_mul(u01)),
+                )
+            }
+        };
+        if r < nu10 || x.wrapping_sub(r) < nu11.wrapping_add(u01) {
+            break;
+        }
+        y = r;
+        u10 = nu10;
+        u11 = nu11;
+    }
+
+    (u00, u01, u10, u11)
+}
+
+/// Computes exact `c_lhs * lhs - c_rhs * rhs` knowing the exact mathematical result satisfies
+/// `0 <= res <= max(lhs, rhs) < 2^256`, specializing to 3 limbs when `(lhs[3] | rhs[3]) == 0`.
+#[inline]
+fn lehmer_sub_u256(lhs: U256Limbs, c_lhs: u64, rhs: U256Limbs, c_rhs: u64) -> U256Limbs {
+    let cl = u128::from(c_lhs);
+    let cr = u128::from(c_rhs);
+    let (p0, cp) = split_u128(u128::from(lhs[0]).wrapping_mul(cl));
+    let (p1, cp) = mul_add_carry(0, lhs[1], c_lhs, cp);
+    let (q0, cq) = split_u128(u128::from(rhs[0]).wrapping_mul(cr));
+    let (q1, cq) = mul_add_carry(0, rhs[1], c_rhs, cq);
+
+    if (lhs[3] | rhs[3]) == 0 {
+        let p2 = lhs[2].wrapping_mul(c_lhs).wrapping_add(cp);
+        let q2 = rhs[2].wrapping_mul(c_rhs).wrapping_add(cq);
+        let (d0, b0) = p0.overflowing_sub(q0);
+        let (t1, b1a) = p1.overflowing_sub(q1);
+        let (d1, b1b) = t1.overflowing_sub(u64::from(b0));
+        let d2 = p2.wrapping_sub(q2).wrapping_sub(u64::from(b1a || b1b));
+        return [d0, d1, d2, 0];
+    }
+
+    let (p2, cp) = mul_add_carry(0, lhs[2], c_lhs, cp);
+    let p3 = lhs[3].wrapping_mul(c_lhs).wrapping_add(cp);
+    let (q2, cq) = mul_add_carry(0, rhs[2], c_rhs, cq);
+    let q3 = rhs[3].wrapping_mul(c_rhs).wrapping_add(cq);
+    let (diff, _) = sub_u256_borrow([p0, p1, p2, p3], [q0, q1, q2, q3]);
+    diff
+}
+
+/// Extracts aligned top 62-bit prefixes `(x_hat, y_hat)` (`2^61 <= x_hat < 2^62`, `y_hat <= x_hat`)
+/// from two 256-bit integers satisfying `a >= b` and `(a[2] | a[3]) != 0`.
+#[inline]
+const fn extract_top_62_u256(a: U256Limbs, b: U256Limbs) -> (u64, u64) {
+    let (a_hi, a_lo, b_hi, b_lo) = if a[3] != 0 {
+        (a[3], a[2], b[3], b[2])
+    } else {
+        (a[2], a[1], b[2], b[1])
+    };
+    let lz = a_hi.leading_zeros();
+    if lz == 0 {
+        (a_hi >> 2, b_hi >> 2)
+    } else if lz == 1 {
+        (a_hi >> 1, b_hi >> 1)
+    } else if lz == 2 {
+        (a_hi, b_hi)
+    } else {
+        let sh = lz.wrapping_sub(2);
+        let inv = 64u32.wrapping_sub(sh);
+        (
+            a_hi.wrapping_shl(sh) | a_lo.wrapping_shr(inv),
+            b_hi.wrapping_shl(sh) | b_lo.wrapping_shr(inv),
+        )
+    }
+}
+
+/// Exact greatest common divisor over `u128` (62-bit Lehmer-Euclid with branchless `gcd_u64`
+/// handoff, panic-free and allocation-free).
+#[must_use]
+pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    loop {
+        if a < b {
+            core::mem::swap(&mut a, &mut b);
+        }
+        if b == 0 {
+            return a;
+        }
+        let (a_lo, a_hi) = split_u128(a);
+        if a_hi == 0 {
+            let (b_lo, _) = split_u128(b);
+            return u128::from(gcd_u64(a_lo, b_lo));
+        }
+
+        // `a >= 2^64` => `leading_zeros(a) <= 63` => `shift = 66 - lz` in `3..=66`.
+        let shift = 66u32.wrapping_sub(a.leading_zeros());
+        let (x_hat, _) = split_u128(a.wrapping_shr(shift));
+        let (y_hat, _) = split_u128(b.wrapping_shr(shift));
+
+        if y_hat == 0 {
+            let rem = a.checked_rem(b).unwrap_or(0);
+            a = b;
+            b = rem;
+            continue;
+        }
+
+        let (u00, u01, u10, u11) = lehmer_62_matrix(x_hat, y_hat);
+        if u01 == 0 {
+            if (a >> 2) >= b {
+                let rem = a.checked_rem(b).unwrap_or(0);
+                a = b;
+                b = rem;
+            } else {
+                a = a.wrapping_sub(b);
+            }
+        } else if u10 == 0 {
+            a = u128::from(u00)
+                .wrapping_mul(a)
+                .wrapping_sub(u128::from(u01).wrapping_mul(b));
+        } else {
+            let new_a = u128::from(u00)
+                .wrapping_mul(a)
+                .wrapping_sub(u128::from(u01).wrapping_mul(b));
+            let new_b = u128::from(u11)
+                .wrapping_mul(b)
+                .wrapping_sub(u128::from(u10).wrapping_mul(a));
+            a = new_a;
+            b = new_b;
+        }
+    }
+}
+
+/// Exact greatest common divisor over 4-limb 256-bit integers (unrolled 62-bit Lehmer-Euclid with
+/// 3-limb specialized linear combinations and fast `gcd_u128` / `gcd_u64` handoff).
 ///
 /// Used by `hpm-domain::Ratio` to normalize `(num, den)` so `Eq`, `Hash`, and `Ord` are
 /// mathematically consistent.
 #[must_use]
 pub fn gcd_u256(mut a: U256Limbs, mut b: U256Limbs) -> U256Limbs {
-    if is_zero_u256(a) {
-        return b;
-    }
-    if is_zero_u256(b) {
-        return a;
-    }
-
-    if (a[2] | a[3] | b[2] | b[3]) == 0 {
-        let g = gcd_u128(u128_from_limbs(a[0], a[1]), u128_from_limbs(b[0], b[1]));
-        let (lo, hi) = split_u128(g);
-        return [lo, hi, 0, 0];
-    }
-
-    let tz_a = trailing_zeros_u256(a);
-    let tz_b = trailing_zeros_u256(b);
-    let common_shift = if tz_a < tz_b { tz_a } else { tz_b };
-
-    a = shr_u256(a, tz_a);
-    b = shr_u256(b, tz_b);
-
     loop {
-        if (a[2] | a[3] | b[2] | b[3]) == 0 {
-            let g = gcd_u128(u128_from_limbs(a[0], a[1]), u128_from_limbs(b[0], b[1]));
-            let (lo, hi) = split_u128(g);
-            return shl_u256([lo, hi, 0, 0], common_shift);
-        }
-        if cmp_u256(a, b) == core::cmp::Ordering::Greater {
+        if cmp_u256(a, b) == core::cmp::Ordering::Less {
             core::mem::swap(&mut a, &mut b);
         }
-        let (diff, _) = sub_u256_borrow(b, a);
-        if is_zero_u256(diff) {
-            return shl_u256(a, common_shift);
+        if is_zero_u256(b) {
+            return a;
         }
-        b = shr_u256(diff, trailing_zeros_u256(diff));
+        if (a[2] | a[3]) == 0 {
+            let g = gcd_u128(u128_from_limbs(a[0], a[1]), u128_from_limbs(b[0], b[1]));
+            let (lo, hi) = split_u128(g);
+            return [lo, hi, 0, 0];
+        }
+
+        let (x_hat, y_hat) = extract_top_62_u256(a, b);
+        if y_hat == 0 {
+            let (_, rem) = div_u512_by_u256_general([0, 0, 0, 0], a, b);
+            a = b;
+            b = rem;
+            continue;
+        }
+
+        let (u00, u01, u10, u11) = lehmer_62_matrix(x_hat, y_hat);
+        if u01 == 0 {
+            if x_hat >= y_hat.saturating_mul(4) {
+                let (_, rem) = div_u512_by_u256_general([0, 0, 0, 0], a, b);
+                a = b;
+                b = rem;
+            } else {
+                let (diff, _) = sub_u256_borrow(a, b);
+                a = diff;
+            }
+        } else if u10 == 0 {
+            a = lehmer_sub_u256(a, u00, b, u01);
+        } else {
+            let new_a = lehmer_sub_u256(a, u00, b, u01);
+            let new_b = lehmer_sub_u256(b, u11, a, u10);
+            a = new_a;
+            b = new_b;
+        }
     }
 }
 
@@ -1971,6 +2111,277 @@ mod tests {
             let full = super::u128_from_limbs(u0, u1);
             assert_eq!(u128::from(quot), full / u128::from(den));
             assert_eq!(u128::from(rem), full % u128::from(den));
+        }
+    }
+
+    fn gcd_u128_ref(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            let r = a.checked_rem(b).unwrap_or(0);
+            a = b;
+            b = r;
+        }
+        a
+    }
+
+    const fn add_u256_test(a: U256Limbs, b: U256Limbs) -> (U256Limbs, bool) {
+        let (s0, c0) = a[0].overflowing_add(b[0]);
+        let (t1, c1a) = a[1].overflowing_add(b[1]);
+        let (s1, c1b) = t1.overflowing_add(if c0 { 1 } else { 0 });
+        let (t2, c2a) = a[2].overflowing_add(b[2]);
+        let (s2, c2b) = t2.overflowing_add(if c1a || c1b { 1 } else { 0 });
+        let (t3, c3a) = a[3].overflowing_add(b[3]);
+        let (s3, c3b) = t3.overflowing_add(if c2a || c2b { 1 } else { 0 });
+        ([s0, s1, s2, s3], c3a || c3b)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive mathematical parity suite across edge cases, all 256-bit Fibonacci pairs, and 12,000+ random/adversarial pairs"
+    )]
+    fn lehmer_62_gcd_exhaustive_mathematical_parity_and_divisibility() {
+        // 1. Edge cases for gcd_u64, gcd_u128, gcd_u256: zero, one, equal, powers of 2, MAX.
+        let edges_128: [u128; 16] = [
+            0,
+            1,
+            2,
+            3,
+            u128::from(u64::MAX - 1),
+            u128::from(u64::MAX),
+            1u128 << 64,
+            (1u128 << 64) + 1,
+            (1u128 << 65) - 1,
+            1u128 << 96,
+            (1u128 << 127) - 1,
+            1u128 << 127,
+            (1u128 << 127) + 1,
+            u128::MAX - 2,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for &a in &edges_128 {
+            for &b in &edges_128 {
+                let g = gcd_u128(a, b);
+                let expected = gcd_u128_ref(a, b);
+                assert_eq!(g, expected, "gcd_u128({a:#x}, {b:#x}) mismatch");
+                if g != 0 {
+                    assert_eq!(a % g, 0);
+                    assert_eq!(b % g, 0);
+                    assert_eq!(gcd_u128(a / g, b / g), 1);
+                }
+            }
+        }
+
+        let mut edges_256: std::vec::Vec<U256Limbs> = std::vec![
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [2, 0, 0, 0],
+            [3, 0, 0, 0],
+            [u64::MAX, 0, 0, 0],
+            [0, 1, 0, 0],
+            [u64::MAX, u64::MAX, 0, 0],
+            [0, 0, 1, 0],
+            [1, 0, 1, 0],
+            [u64::MAX, u64::MAX, u64::MAX, 0],
+            [0, 0, 0, 1],
+            [1, 0, 0, 1],
+            [0, 0, 0, 1u64 << 61],
+            [0, 0, 0, 1u64 << 62],
+            [0, 0, 0, 1u64 << 63],
+            [1, 0, 0, 1u64 << 63],
+            [u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+        ];
+        // Add powers of two across all 256 bit boundaries and top-62-bit agreement adversarial pairs.
+        for bit in [
+            0u32, 1, 61, 62, 63, 64, 65, 126, 127, 128, 190, 191, 192, 253, 254, 255,
+        ] {
+            let mut p = [0u64; 4];
+            if let Some(slot) = p.get_mut(usize::try_from(bit / 64).unwrap_or(0)) {
+                *slot = 1u64 << (bit % 64);
+            }
+            edges_256.push(p);
+        }
+        // Pairs agreeing in top 62 bits (forces u01 == 0 subtraction fallback).
+        let base_high = [
+            0x1111_2222_3333_4445u64,
+            0xAAAA_BBBB_CCCC_DDDD,
+            0x1234_5678_9ABC_DEF0,
+            0xFEDC_BA98_7654_3210,
+        ];
+        edges_256.push(base_high);
+        edges_256.push([
+            base_high[0].wrapping_add(7),
+            base_high[1],
+            base_high[2],
+            base_high[3],
+        ]);
+        edges_256.push([
+            base_high[0],
+            base_high[1].wrapping_add(1),
+            base_high[2],
+            base_high[3],
+        ]);
+
+        for &a in &edges_256 {
+            for &b in &edges_256 {
+                let g = gcd_u256(a, b);
+                let expected = gcd_u256_ref(a, b);
+                assert_eq!(g, expected, "gcd_u256({a:?}, {b:?}) mismatch");
+                if !is_zero_u256(g) {
+                    let (qa, ra) = div_u512_by_u256_general([0, 0, 0, 0], a, g);
+                    let (qb, rb) = div_u512_by_u256_general([0, 0, 0, 0], b, g);
+                    assert!(is_zero_u256(ra), "g must divide a");
+                    assert!(is_zero_u256(rb), "g must divide b");
+                    assert_eq!(gcd_u256(qa, qb), [1, 0, 0, 0], "gcd(a/g, b/g) must be 1");
+                }
+            }
+        }
+
+        // 2. ALL consecutive Fibonacci pairs up to 256-bit (worst-case Euclidean & Lehmer inputs!).
+        let mut fibs: std::vec::Vec<U256Limbs> = std::vec![[1, 0, 0, 0], [1, 0, 0, 0]];
+        loop {
+            let n = fibs.len();
+            let prev1 = fibs.get(n - 1).copied().unwrap();
+            let prev2 = fibs.get(n - 2).copied().unwrap();
+            let (sum, ovf) = add_u256_test(prev1, prev2);
+            if ovf {
+                break;
+            }
+            fibs.push(sum);
+        }
+        assert!(
+            fibs.len() > 360,
+            "expected >= 360 256-bit Fibonacci numbers"
+        );
+        for win in fibs.windows(2) {
+            let f_prev = win.first().copied().unwrap();
+            let f_curr = win.get(1).copied().unwrap();
+            assert_eq!(gcd_u256(f_curr, f_prev), [1, 0, 0, 0]);
+            assert_eq!(gcd_u256(f_prev, f_curr), [1, 0, 0, 0]);
+            // Verify Fibonacci pairs fitting in u128 too.
+            if (f_curr[2] | f_curr[3]) == 0 {
+                let a128 = super::u128_from_limbs(f_curr[0], f_curr[1]);
+                let b128 = super::u128_from_limbs(f_prev[0], f_prev[1]);
+                assert_eq!(gcd_u128(a128, b128), 1);
+            }
+        }
+        // Scaled Fibonacci pairs `gcd(k * F(n), k * F(n-1)) == k` for multi-limb `k`.
+        let k_scale: U256Limbs = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0, 0];
+        for idx in [10usize, 50, 100, 150, 180] {
+            let f1 = fibs.get(idx).copied().unwrap();
+            let f0 = fibs.get(idx - 1).copied().unwrap();
+            let p1 = mul_u256_wide(k_scale, f1);
+            let p0 = mul_u256_wide(k_scale, f0);
+            if (p1[4] | p1[5] | p1[6] | p1[7] | p0[4] | p0[5] | p0[6] | p0[7]) == 0 {
+                let a = [p1[0], p1[1], p1[2], p1[3]];
+                let b = [p0[0], p0[1], p0[2], p0[3]];
+                assert_eq!(gcd_u256(a, b), k_scale);
+            }
+        }
+
+        // 3. >= 10,000 deterministic random & adversarial 64/128/192/256-bit pairs (including
+        //    large-quotient, small-quotient, shared-factor, and exact divisibility checks!).
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // 4,000 u128 pairs across bit widths 1..=128 + large quotients + shared factors.
+        for i in 0..4_000u32 {
+            let shift_a = u32::try_from(next() % 128).unwrap();
+            let shift_b = if i % 4 == 0 {
+                // Large quotient regime
+                u32::try_from(next() % 96).unwrap()
+            } else {
+                u32::try_from(next() % 128).unwrap()
+            };
+            let raw_a = super::u128_from_limbs(next(), next()) >> shift_a;
+            let raw_b = super::u128_from_limbs(next(), next()) >> shift_b;
+            let (a, b) = if i % 5 == 0 {
+                let factor = u128::from(next() | 1);
+                (
+                    (raw_a >> 64).wrapping_mul(factor),
+                    (raw_b >> 64).wrapping_mul(factor),
+                )
+            } else {
+                (raw_a, raw_b)
+            };
+            let g = gcd_u128(a, b);
+            assert_eq!(g, gcd_u128_ref(a, b), "u128 random iter {i}");
+            if g != 0 {
+                assert_eq!(a % g, 0);
+                assert_eq!(b % g, 0);
+                assert_eq!(gcd_u128(a / g, b / g), 1);
+            }
+        }
+
+        // 7,000 U256 pairs across 64/128/192/256-bit, large-quotient, top-bit-agreeing, and shared-factor.
+        for i in 0..7_000u32 {
+            let mut a = [next(), next(), next(), next()];
+            let mut b = [next(), next(), next(), next()];
+            match i % 7 {
+                0 => {
+                    // Full 256-bit coprime/general
+                }
+                1 => {
+                    // 192-bit (3-limb specialization!)
+                    a[3] = 0;
+                    b[3] = 0;
+                }
+                2 => {
+                    // Large quotient: 256-bit vs 64-bit / 128-bit
+                    b[2] = 0;
+                    b[3] = 0;
+                    if i % 2 == 0 {
+                        b[1] = 0;
+                    }
+                }
+                3 => {
+                    // Agreeing top 64-128 bits (small difference)
+                    b[3] = a[3];
+                    b[2] = a[2];
+                }
+                4 => {
+                    // Shared 128-bit common factor!
+                    let f = [next() | 1, next(), 0, 0];
+                    let ma = [next(), next(), 0, 0];
+                    let mb = [next(), next(), 0, 0];
+                    let pa = mul_u256_wide(f, ma);
+                    let pb = mul_u256_wide(f, mb);
+                    a = [pa[0], pa[1], pa[2], pa[3]];
+                    b = [pb[0], pb[1], pb[2], pb[3]];
+                }
+                5 => {
+                    // Powers of two mixed with odd residues
+                    let tz = next() % 64;
+                    a[0] &= !0u64 << tz;
+                    b[0] &= !0u64 << (next() % 64);
+                }
+                _ => {
+                    // 128-bit via U256 entry
+                    a[2] = 0;
+                    a[3] = 0;
+                    b[2] = 0;
+                    b[3] = 0;
+                }
+            }
+            let g = gcd_u256(a, b);
+            assert_eq!(g, gcd_u256_ref(a, b), "u256 random iter {i} ({a:?}, {b:?})");
+            if !is_zero_u256(g) {
+                let (qa, ra) = div_u512_by_u256_general([0, 0, 0, 0], a, g);
+                let (qb, rb) = div_u512_by_u256_general([0, 0, 0, 0], b, g);
+                assert!(is_zero_u256(ra), "iter {i}: g must divide a");
+                assert!(is_zero_u256(rb), "iter {i}: g must divide b");
+                assert_eq!(
+                    gcd_u256(qa, qb),
+                    [1, 0, 0, 0],
+                    "iter {i}: gcd(a/g, b/g) == 1"
+                );
+            }
         }
     }
 }

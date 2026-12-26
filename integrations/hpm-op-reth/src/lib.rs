@@ -23,12 +23,14 @@ pub use exex::{
     build_op_onnx_client_config, build_op_preconf_simulator, build_op_preconf_system_context,
     checkpoint_to_exex_head, clear_sentinel_flashblock_overlay, default_optimism_protect_policy,
     derive_op_flashblock_overlay, empty_pool_snapshot, ensure_optimism_mainnet_chain_id,
-    extract_bundle_state_diffs, extract_op_block_frames, extract_op_block_refs,
-    extract_op_block_transitions, extract_op_chain_bundle_diff,
+    extract_bundle_state_diffs, extract_op_block_frames, extract_op_block_frames_filtered,
+    extract_op_block_refs, extract_op_block_transitions, extract_op_block_transitions_filtered,
+    extract_op_block_transitions_for_watch, extract_op_chain_bundle_diff,
     handle_op_indexer_event_with_sentinel, hydrate_manifest_pools_from_mdbx, indexer_prestate_pin,
     load_protect_policy_file, load_seed_pool_snapshot, map_account_status, notification_state_pin,
-    process_op_indexer_notification, run_op_indexer_exex, run_op_sentinel_exex,
-    translate_op_notification, translate_op_notification_with_lookup,
+    process_op_indexer_notification, process_op_indexer_notification_with_bridge,
+    run_op_indexer_exex, run_op_sentinel_exex, translate_op_notification,
+    translate_op_notification_with_lookup,
 };
 pub use flashblocks::{
     DEFAULT_OP_FLASHBLOCKS_WS_URL, DEFAULT_WS_IDLE_TIMEOUT, DEFAULT_WS_RECONNECT_BACKOFF,
@@ -38,7 +40,9 @@ pub use flashblocks::{
     OP_FLASHBLOCK_CADENCE_MS, parse_flashblock_json, run_flashblocks_ws_loop,
     stream_flashblocks_once,
 };
-pub use mdbx_bridge::{MdbxBridgeError, MdbxStateBridge, pin_canonical_mdbx_reader};
+pub use mdbx_bridge::{
+    MdbxBridgeError, MdbxStateBridge, PersistentMdbxBridge, pin_canonical_mdbx_reader,
+};
 
 /// Launches an Optimism [`OpNode`] with both [`INDEXER_EXEX_ID`] (`"hpm-indexer"`) and
 /// [`SENTINEL_EXEX_ID`] (`"hpm-sentinel"`) installed and wired via [`SharedOpExExBus`].

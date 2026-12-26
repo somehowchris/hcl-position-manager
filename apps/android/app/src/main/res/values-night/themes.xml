@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Velvet Obsidian-Plum Night window background (#150c13) for zero launch flash in dark mode -->
+    <style name="Theme.GlacierLedger" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF150C13</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

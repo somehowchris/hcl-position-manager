@@ -92,34 +92,13 @@ pub enum IrError {
 
 /// Flat contiguous arena storing all SSA nodes, typed values, edges, ABI output aliases, and
 /// interned symbols (zero `Box` per node, zero unchecked indexing, zero `.clone()` in traversal).
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActionGraph {
     nodes: Vec<IrNode>,
     values: Vec<IrValue>,
     edges: Vec<IrEdge>,
     output_aliases: BTreeMap<(NodeId, String), ValueId>,
     strings: StringPool,
-}
-
-impl Clone for ActionGraph {
-    fn clone(&self) -> Self {
-        // StringPool is intentionally reconstructed only on explicit ActionGraph clone.
-        let mut strings = StringPool::new();
-        for idx in 0..self.strings.len() {
-            if let Ok(sym_u32) = u32::try_from(idx)
-                && let Some(s) = self.strings.resolve(hpm_domain::Sym(sym_u32))
-            {
-                let _ = strings.intern(s);
-            }
-        }
-        Self {
-            nodes: self.nodes.clone(),
-            values: self.values.clone(),
-            edges: self.edges.clone(),
-            output_aliases: self.output_aliases.clone(),
-            strings,
-        }
-    }
 }
 
 impl ActionGraph {
@@ -510,6 +489,16 @@ impl ActionGraph {
     /// Returns [`IrError::CycleDetected`] if any directed cycle exists.
     pub fn topo_order(&self) -> Result<Vec<NodeId>, IrError> {
         let n = self.nodes.len();
+        if n == 0 {
+            if let Some(edge) = self.edges.first() {
+                return Err(IrError::InvalidNode(edge.from, 0));
+            }
+            return Ok(Vec::new());
+        }
+        if u32::try_from(n.saturating_sub(1)).is_err() {
+            return Err(IrError::CapacityExceeded);
+        }
+
         let mut indegree = vec![0u32; n];
         let offsets_len = n.checked_add(1).ok_or(IrError::CapacityExceeded)?;
         let mut offsets = vec![0usize; offsets_len];
@@ -541,20 +530,22 @@ impl ActionGraph {
             *slot = total_edges;
         }
 
-        // Scatter targets into flat CSR buffer using `offsets[from]` as write cursors, then
-        // restore row starts with a single 1-element right rotation.
-        let mut targets = vec![0usize; total_edges];
+        // Scatter compact 4-byte `u32` targets into flat CSR buffer using `offsets[from]` as write
+        // cursors, then restore row starts with a single 1-element right rotation.
+        // Per-node adjacency sorting is intentionally omitted: Kahn's min-heap applies every
+        // neighbor decrement of a popped vertex before the next `pop()`, making the output
+        // mathematically invariant to neighbor permutation (including duplicate/parallel edges).
+        let mut targets = vec![0u32; total_edges];
         for edge in &self.edges {
             let from =
                 usize::try_from(edge.from.0).map_err(|_| IrError::InvalidNode(edge.from, n))?;
-            let to = usize::try_from(edge.to.0).map_err(|_| IrError::InvalidNode(edge.to, n))?;
             let cursor = offsets
                 .get_mut(from)
                 .ok_or(IrError::InvalidNode(edge.from, n))?;
             let pos = *cursor;
             *cursor = cursor.checked_add(1).ok_or(IrError::CapacityExceeded)?;
             if let Some(slot) = targets.get_mut(pos) {
-                *slot = to;
+                *slot = edge.to.0;
             }
         }
         offsets.rotate_right(1);
@@ -562,38 +553,32 @@ impl ActionGraph {
             *first = 0;
         }
 
-        // Canonical determinism: sort each node's contiguous adjacency slice and drain
-        // zero-indegree nodes in ascending `NodeId` order.
-        for u in 0..n {
-            if let Some(&start) = offsets.get(u)
-                && let Some(&end) = offsets.get(u.saturating_add(1))
-                && end.saturating_sub(start) > 1
-                && let Some(slice) = targets.get_mut(start..end)
-            {
-                slice.sort_unstable();
-            }
-        }
-
-        let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+        let mut initial_ready: Vec<Reverse<u32>> = Vec::new();
         for (idx, &deg) in indegree.iter().enumerate() {
             if deg == 0 {
-                ready.push(Reverse(idx));
+                let idx_u32 = u32::try_from(idx).map_err(|_| IrError::CapacityExceeded)?;
+                initial_ready.push(Reverse(idx_u32));
             }
         }
+        if initial_ready.is_empty() {
+            return Err(IrError::CycleDetected(n));
+        }
 
+        let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::from(initial_ready);
         let mut order = Vec::with_capacity(n);
-        while let Some(Reverse(u)) = ready.pop() {
-            let u_u32 = u32::try_from(u).map_err(|_| IrError::CapacityExceeded)?;
+        while let Some(Reverse(u_u32)) = ready.pop() {
             order.push(NodeId(u_u32));
+            let u = usize::try_from(u_u32).map_err(|_| IrError::CapacityExceeded)?;
             if let Some(&start) = offsets.get(u)
                 && let Some(&end) = offsets.get(u.saturating_add(1))
                 && let Some(neighbors) = targets.get(start..end)
             {
-                for &v in neighbors {
+                for &v_u32 in neighbors {
+                    let v = usize::try_from(v_u32).map_err(|_| IrError::CapacityExceeded)?;
                     if let Some(deg) = indegree.get_mut(v) {
                         *deg = deg.saturating_sub(1);
                         if *deg == 0 {
-                            ready.push(Reverse(v));
+                            ready.push(Reverse(v_u32));
                         }
                     }
                 }
@@ -1109,6 +1094,224 @@ mod tests {
         assert_eq!(g.topo_order(), Err(IrError::CycleDetected(4)));
     }
 
+    fn reference_sorted_topo_order(graph: &ActionGraph) -> Result<Vec<NodeId>, IrError> {
+        let n = graph.nodes().len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indegree = vec![0usize; n];
+        for edge in graph.edges() {
+            let from = usize::try_from(edge.from.0).map_err(|_| IrError::CapacityExceeded)?;
+            let to = usize::try_from(edge.to.0).map_err(|_| IrError::CapacityExceeded)?;
+            if let Some(list) = adj.get_mut(from) {
+                list.push(to);
+            }
+            if let Some(deg) = indegree.get_mut(to) {
+                *deg = deg.saturating_add(1);
+            }
+        }
+        for list in &mut adj {
+            list.sort_unstable();
+        }
+        let mut ready = std::collections::BinaryHeap::new();
+        for (idx, &deg) in indegree.iter().enumerate() {
+            if deg == 0 {
+                ready.push(core::cmp::Reverse(idx));
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        while let Some(core::cmp::Reverse(u)) = ready.pop() {
+            let u_u32 = u32::try_from(u).map_err(|_| IrError::CapacityExceeded)?;
+            order.push(NodeId(u_u32));
+            if let Some(neighbors) = adj.get(u) {
+                for &v in neighbors {
+                    if let Some(deg) = indegree.get_mut(v) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push(core::cmp::Reverse(v));
+                        }
+                    }
+                }
+            }
+        }
+        if order.len() != n {
+            return Err(IrError::CycleDetected(n.saturating_sub(order.len())));
+        }
+        Ok(order)
+    }
+
+    #[test]
+    fn topo_order_duplicate_and_parallel_edges_invariant_to_insertion_order() {
+        let edges_spec: &[(u32, u32, DependencyKind)] = &[
+            (5, 2, DependencyKind::TokenFlow),
+            (5, 2, DependencyKind::ResourceOrder),
+            (5, 0, DependencyKind::TokenFlow),
+            (5, 0, DependencyKind::ResourceOrder),
+            (5, 0, DependencyKind::TokenFlow),
+            (4, 0, DependencyKind::TokenFlow),
+            (4, 1, DependencyKind::ResourceOrder),
+            (4, 1, DependencyKind::TokenFlow),
+            (2, 3, DependencyKind::TokenFlow),
+            (2, 3, DependencyKind::ResourceOrder),
+            (3, 1, DependencyKind::TokenFlow),
+            (3, 1, DependencyKind::ResourceOrder),
+            (6, 5, DependencyKind::TokenFlow),
+            (6, 4, DependencyKind::ResourceOrder),
+            (6, 1, DependencyKind::TokenFlow),
+        ];
+
+        let build = |spec: &[(u32, u32, DependencyKind)]| {
+            let mut g = ActionGraph::new();
+            for i in 0u32..8u32 {
+                g.push_node(dummy_node(&format!("n{i}")))
+                    .expect("push node");
+            }
+            for &(u, v, kind) in spec {
+                g.push_edge(NodeId(u), NodeId(v), kind).expect("push edge");
+            }
+            g
+        };
+
+        let fwd = build(edges_spec);
+        let mut rev_spec = edges_spec.to_vec();
+        rev_spec.reverse();
+        let rev = build(&rev_spec);
+        let mut interleaved = Vec::with_capacity(edges_spec.len());
+        for step in [0usize, 1, 2] {
+            for (idx, &item) in edges_spec.iter().enumerate() {
+                if idx % 3 == step {
+                    interleaved.push(item);
+                }
+            }
+        }
+        let shuf = build(&interleaved);
+
+        let expected = reference_sorted_topo_order(&fwd).expect("reference ok");
+        assert_eq!(
+            fwd.topo_order().expect("fwd ok"),
+            expected,
+            "forward edge order must match sorted-adjacency reference"
+        );
+        assert_eq!(
+            rev.topo_order().expect("rev ok"),
+            expected,
+            "reversed parallel-edge order must match sorted-adjacency reference"
+        );
+        assert_eq!(
+            shuf.topo_order().expect("shuf ok"),
+            expected,
+            "interleaved parallel-edge order must match sorted-adjacency reference"
+        );
+    }
+
+    #[test]
+    fn topo_order_complex_dags_match_sorted_reference_deterministically() {
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            rng
+        };
+
+        for (node_count, edge_count) in [
+            (16usize, 64usize),
+            (96usize, 640usize),
+            (256usize, 2048usize),
+        ] {
+            // Permute topological layers so edges point in both ascending and descending NodeId order.
+            let mut perm: Vec<u32> = (0..node_count)
+                .map(|i| u32::try_from(i).expect("node_count fits u32"))
+                .collect();
+            for i in (1..node_count).rev() {
+                let bound = u64::try_from(i.saturating_add(1)).expect("bound fits u64");
+                let j = usize::try_from(next_u64() % bound).expect("j fits usize");
+                perm.swap(i, j);
+            }
+
+            let mut g = ActionGraph::new();
+            for i in 0..node_count {
+                g.push_node(dummy_node(&format!("v{i}")))
+                    .expect("push node");
+            }
+            for _ in 0..edge_count {
+                let n_u64 = u64::try_from(node_count).expect("n fits u64");
+                let a = usize::try_from(next_u64() % n_u64).expect("a fits usize");
+                let b = usize::try_from(next_u64() % n_u64).expect("b fits usize");
+                if a == b {
+                    continue;
+                }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                if let (Some(&from), Some(&to)) = (perm.get(lo), perm.get(hi)) {
+                    let kind = if next_u64() & 1 == 0 {
+                        DependencyKind::TokenFlow
+                    } else {
+                        DependencyKind::ResourceOrder
+                    };
+                    g.push_edge(NodeId(from), NodeId(to), kind)
+                        .expect("push dag edge");
+                }
+            }
+
+            let actual = g.topo_order().expect("acyclic DAG topo_order");
+            let expected = reference_sorted_topo_order(&g).expect("reference DAG topo_order");
+            assert_eq!(
+                actual, expected,
+                "complex DAG ({node_count} nodes, {edge_count} edges) must match sorted reference bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn topo_order_all_cycle_early_error_and_partial_cycle_counts() {
+        // 1. Single-node self-loop: zero ready nodes -> early CycleDetected(1).
+        let mut self_loop = ActionGraph::new();
+        let s0 = self_loop.push_node(dummy_node("s0")).expect("s0");
+        self_loop
+            .push_edge(s0, s0, DependencyKind::ResourceOrder)
+            .expect("self edge");
+        assert_eq!(
+            self_loop.topo_order(),
+            Err(IrError::CycleDetected(1)),
+            "single self-loop must return CycleDetected(1)"
+        );
+
+        // 2. Disjoint all-cycle components (0->1->0 and 2->3->4->2) with duplicate edges.
+        let mut all_cycle = ActionGraph::new();
+        let nodes: Vec<NodeId> = (0u32..5u32)
+            .map(|i| {
+                all_cycle
+                    .push_node(dummy_node(&format!("c{i}")))
+                    .expect("c")
+            })
+            .collect();
+        for &(u, v) in &[(0usize, 1usize), (1, 0), (1, 0), (2, 3), (3, 4), (4, 2)] {
+            let from = *nodes.get(u).expect("from");
+            let to = *nodes.get(v).expect("to");
+            all_cycle
+                .push_edge(from, to, DependencyKind::TokenFlow)
+                .expect("cycle edge");
+        }
+        assert_eq!(
+            all_cycle.topo_order(),
+            Err(IrError::CycleDetected(5)),
+            "all-cycle graph with zero initial ready nodes must return CycleDetected(5)"
+        );
+
+        // 3. Acyclic prefix (0 -> 1) feeding into a 2-node cycle (1 -> 2 -> 3 -> 2).
+        let mut partial = ActionGraph::new();
+        let p0 = partial.push_node(dummy_node("p0")).expect("p0");
+        let p1 = partial.push_node(dummy_node("p1")).expect("p1");
+        let p2 = partial.push_node(dummy_node("p2")).expect("p2");
+        let p3 = partial.push_node(dummy_node("p3")).expect("p3");
+        for &(from, to) in &[(p0, p1), (p1, p2), (p2, p3), (p3, p2)] {
+            partial
+                .push_edge(from, to, DependencyKind::TokenFlow)
+                .expect("partial edge");
+        }
+        assert_eq!(
+            partial.topo_order(),
+            Err(IrError::CycleDetected(2)),
+            "partial cycle after 2 acyclic nodes must report exactly 2 remaining nodes"
+        );
+    }
+
     #[test]
     fn write_canonical_ir_type_and_op_asset_ids_match_to_string() {
         let native_eth = AssetId::native(Chain::EthereumMainnet);
@@ -1257,5 +1460,46 @@ mod tests {
             .write_str(&usdc_base.to_string())
             .write_u8(0);
         assert_eq!(actual_ent.finalize(), expected_ent.finalize());
+    }
+
+    #[test]
+    fn action_graph_clone_preserves_bit_exact_strings_and_isolates_mutations() {
+        let mut graph = ActionGraph::new();
+        let mut expected_syms = Vec::with_capacity(2_048);
+        for i in 0_u32..2_048 {
+            let label = format!("base.pool_{i:04}.op_{}", i % 23);
+            let sym = graph.strings_mut().intern(&label).expect("intern");
+            expected_syms.push((label, sym));
+        }
+
+        let mut cloned = graph.clone();
+        assert_eq!(
+            cloned, graph,
+            "derived ActionGraph::clone must produce an equal graph"
+        );
+        for (label, sym) in &expected_syms {
+            assert_eq!(cloned.strings().resolve(*sym), Some(label.as_str()));
+            assert_eq!(
+                cloned.strings_mut().intern(label).expect("re-intern"),
+                *sym,
+                "cloned ActionGraph StringPool must keep identical Sym lookup table"
+            );
+        }
+
+        // Mutating the clone must never corrupt the original graph or its string pool.
+        let extra = cloned
+            .strings_mut()
+            .intern("only_in_cloned_graph")
+            .expect("intern extra");
+        assert_eq!(
+            cloned.strings().resolve(extra),
+            Some("only_in_cloned_graph")
+        );
+        assert_eq!(
+            graph.strings().resolve(extra),
+            None,
+            "original ActionGraph must remain untouched after clone mutation"
+        );
+        assert_ne!(cloned, graph);
     }
 }

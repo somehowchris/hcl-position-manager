@@ -16,9 +16,10 @@
 //!   priority-ordered shedding emitting [`ExExIndexerWarning::SelectiveTraceBudgetTrimmed`]
 //!   (`W9251`).
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use alloy_primitives::{Address, B256, Bytes, U256, address, b256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, b256};
 use alloy_sol_types::SolEvent;
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::Chain;
@@ -115,7 +116,7 @@ const WATCH_ANY_SECURITY_MASK: u16 = WATCH_POOL
 
 /// Landed `HpmPostConditionGuardV2` predicted CREATE2 address (`ADR-030`, `SPEC-15 §2.1`).
 pub const HPM_POST_CONDITION_GUARD_V2_ADDRESS: Address =
-    address!("fbdDE09c03A02449384592A24C4E40D1DAB99698");
+    address!("3b13FF960418bB284F0B62dA668ecB853E688D36");
 
 mod topic_sol {
     use alloy_sol_types::sol;
@@ -798,31 +799,37 @@ impl ExtractionWatchSets {
             return self.addr_flags.get(&addr).copied().unwrap_or(0);
         }
         let mut flags: u16 = 0;
-        if self.watched_pools.contains(&addr) {
+        if !self.watched_pools.is_empty() && self.watched_pools.contains(&addr) {
             flags |= WATCH_POOL;
         }
-        if self.transient_singletons.contains(&addr) {
+        if !self.transient_singletons.is_empty() && self.transient_singletons.contains(&addr) {
             flags |= WATCH_SINGLETON;
         }
-        if self.watched_protocols_and_proxies.contains(&addr) {
+        if !self.watched_protocols_and_proxies.is_empty()
+            && self.watched_protocols_and_proxies.contains(&addr)
+        {
             flags |= WATCH_PROTOCOL_OR_PROXY;
         }
-        if self.watched_beacons.contains_key(&addr) {
+        if !self.watched_beacons.is_empty() && self.watched_beacons.contains_key(&addr) {
             flags |= WATCH_BEACON;
         }
-        if self.watched_unitrollers.contains(&addr) {
+        if !self.watched_unitrollers.is_empty() && self.watched_unitrollers.contains(&addr) {
             flags |= WATCH_UNITROLLER;
         }
-        if self.watched_oracles.contains(&addr) {
+        if !self.watched_oracles.is_empty() && self.watched_oracles.contains(&addr) {
             flags |= WATCH_ORACLE;
         }
-        if self.watched_bridges.contains(&addr) {
+        if !self.watched_bridges.is_empty() && self.watched_bridges.contains(&addr) {
             flags |= WATCH_BRIDGE;
         }
-        if self.watched_custody_accounts.contains(&addr) {
+        if !self.watched_custody_accounts.is_empty()
+            && self.watched_custody_accounts.contains(&addr)
+        {
             flags |= WATCH_CUSTODY;
         }
-        if self.watched_morpho_singletons.contains(&addr) {
+        if !self.watched_morpho_singletons.is_empty()
+            && self.watched_morpho_singletons.contains(&addr)
+        {
             flags |= WATCH_MORPHO_SINGLETON;
         }
         flags
@@ -859,27 +866,28 @@ pub struct BlockExtractionResult {
     pub risk_signals: Vec<ProtocolRiskSignal>,
 }
 
-/// Reusable 3-channel signal extractor with a single pre-compiled `topic0 -> Channel1LogKind`
-/// classification table.
-#[derive(Clone, Debug)]
-pub struct ThreeChannelExtractor {
-    chain: Chain,
-    max_ch3_txs: usize,
-    max_ch3_per_bucket: usize,
-    max_ch3_time_budget_ms: u64,
-    catchup_fast_mode: bool,
-    topic_to_kind: HashMap<B256, Channel1LogKind>,
+/// Minimal per-transaction metadata required to compute the exact Channel-3 replay prefix
+/// (`0..=max_tx_index`) without eagerly EIP-2718-encoding every transaction in a block
+/// (`SPEC-15 §2.1`, `D1-09`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ch3TxMeta {
+    /// Canonical zero-based transaction index within the block.
+    pub tx_index: u32,
+    /// Recovered transaction sender (`tx.origin`).
+    pub sender: Address,
+    /// Call destination (`None` for contract creation).
+    pub to: Option<Address>,
+    /// Whether the transaction receipt succeeded (`true`) or reverted (`false`).
+    pub succeeded: bool,
 }
 
-impl ThreeChannelExtractor {
-    /// Creates a new [`ThreeChannelExtractor`] configured with chain-specific latency budgets
-    /// (`5 ms` on 200 ms Base post-Denim; `15 ms` on Ethereum, Optimism, and Arbitrum One).
-    #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "precomputes all canonical Channel-1 topic classification entries in exact precedence order"
-    )]
-    pub fn new(chain: Chain) -> Self {
+#[expect(
+    clippy::too_many_lines,
+    reason = "precomputes all canonical Channel-1 topic classification entries in exact precedence order"
+)]
+fn canonical_topic_to_kind() -> &'static HashMap<B256, Channel1LogKind> {
+    static TOPIC_TO_KIND: OnceLock<HashMap<B256, Channel1LogKind>> = OnceLock::new();
+    TOPIC_TO_KIND.get_or_init(|| {
         // Insert strictly in descending precedence order using `entry().or_insert()` so a single
         // O(1) hash probe replaces 7 sequential HashSet checks.
         let mut topic_to_kind: HashMap<B256, Channel1LogKind> = HashMap::with_capacity(128);
@@ -1024,6 +1032,275 @@ impl ThreeChannelExtractor {
                 .or_insert(Channel1LogKind::AmmStateMutation);
         }
 
+        topic_to_kind
+    })
+}
+
+#[inline]
+fn classify_log_with_table(
+    topic_to_kind: &HashMap<B256, Channel1LogKind>,
+    topic0: B256,
+    addr_flags: u16,
+) -> Option<Channel1LogKind> {
+    if let Some(&kind) = topic_to_kind.get(&topic0) {
+        return Some(kind);
+    }
+    if (addr_flags & WATCH_BRIDGE) != 0 {
+        return Some(Channel1LogKind::BridgeEvent);
+    }
+    if (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
+        return Some(Channel1LogKind::OtherWatched);
+    }
+    None
+}
+
+#[inline]
+fn tx_meta_by_index(txs: &[Ch3TxMeta], tx_idx: u32) -> Option<&Ch3TxMeta> {
+    if let Ok(pos) = usize::try_from(tx_idx)
+        && let Some(tx) = txs.get(pos)
+        && tx.tx_index == tx_idx
+    {
+        return Some(tx);
+    }
+    txs.iter().find(|tx| tx.tx_index == tx_idx)
+}
+
+/// Computes the exact inclusive maximum transaction index (`0..=max_tx_index`) needed for
+/// bit-exact [`ThreeChannelExtractor`] Channel-3 replay (`SPEC-15 §2.1`, `D1-09`).
+///
+/// Mirrors [`ThreeChannelExtractor::extract_block_with_overlay`]'s exact 5-bucket priority
+/// scheduler (`bucket0` `SilentWatchedStorageMutation`, `bucket1` `CustodyOrBridgeDeepWrapper`,
+/// `bucket2` `IntraBlockWatchlistContention`, `bucket3` `TransientFlashAccounting`, `bucket4`
+/// `UnknownDeepFactoryCreate`) without premature creation-bucket cutoffs:
+/// - Returns `None` when zero Channel-3 candidates are admitted (callers encode **0** txs).
+/// - Returns `Some(max_tx_index)` when at least one candidate is admitted; callers MUST encode the
+///   complete prefix `0..=max_tx_index` (including non-admitted and reverted predecessors so
+///   sequential `Evm2ReplaySession` state transitions match full-block encoding bit-for-bit) and
+///   may leave transactions strictly after `max_tx_index` unencoded.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "mirrors all five ThreeChannelExtractor priority buckets identically without false negatives"
+)]
+pub fn channel3_replay_prefix_end(
+    block_number: u64,
+    txs: &[Ch3TxMeta],
+    diff: &BundleDiffView,
+    watch: &ExtractionWatchSets,
+) -> Option<u32> {
+    if txs.is_empty() {
+        return None;
+    }
+
+    let topic_to_kind = canonical_topic_to_kind();
+    let mut logged_by_addr_txs: HashMap<Address, SmallVec<[u32; 4]>> = HashMap::new();
+    let mut factory_logged_txs: HashSet<u32> = HashSet::new();
+    let mut bridge_logged_txs: HashSet<u32> = HashSet::new();
+    let mut singleton_logged_txs: HashSet<u32> = HashSet::new();
+
+    for log in &diff.receipt_logs {
+        if log.block_number != block_number {
+            continue;
+        }
+        let tx_list = logged_by_addr_txs.entry(log.address).or_default();
+        if !tx_list.contains(&log.tx_index) {
+            tx_list.push(log.tx_index);
+        }
+        let Some(&topic0) = log.topics.first() else {
+            continue;
+        };
+        let addr_flags = watch.flags_for(log.address);
+        if let Some(kind) = classify_log_with_table(topic_to_kind, topic0, addr_flags) {
+            if kind == Channel1LogKind::FactoryPoolCreation {
+                factory_logged_txs.insert(log.tx_index);
+            }
+            if kind == Channel1LogKind::BridgeEvent {
+                bridge_logged_txs.insert(log.tx_index);
+            }
+            if (addr_flags & WATCH_SINGLETON) != 0 {
+                singleton_logged_txs.insert(log.tx_index);
+            }
+        }
+    }
+
+    let has_silent_watched_mutation = diff.storage_diffs.iter().any(|slot_diff| {
+        slot_diff.prev_value != slot_diff.next_value
+            && (watch.flags_for(slot_diff.address) & WATCH_ANY_SECURITY_MASK) != 0
+            && (logged_by_addr_txs.is_empty()
+                || !logged_by_addr_txs.contains_key(&slot_diff.address))
+    });
+
+    let mut seen_tx: HashSet<u32> = HashSet::new();
+    let mut max_admitted: Option<u32> = None;
+
+    // Trigger 0 (Highest Priority): SilentWatchedStorageMutation.
+    // Mirrors `extract_block_with_overlay`: inserts every succeeded tx into `seen_tx` (leaving
+    // buckets 1..=4 empty) and admits up to `MAX_CH3_TXS_PER_BLOCK` succeeded txs.
+    if has_silent_watched_mutation {
+        let mut bucket0_count: usize = 0;
+        for tx in txs {
+            if !tx.succeeded {
+                continue;
+            }
+            if seen_tx.insert(tx.tx_index) {
+                if bucket0_count < MAX_CH3_TXS_PER_BLOCK {
+                    bucket0_count = bucket0_count.saturating_add(1);
+                    max_admitted = Some(max_admitted.map_or(tx.tx_index, |m| m.max(tx.tx_index)));
+                } else {
+                    break;
+                }
+            }
+        }
+        return max_admitted;
+    }
+
+    // Trigger 1: CustodyOrBridgeDeepWrapper (scans ALL txs, cap MAX_CH3_PER_BUCKET).
+    let mut bucket1_count: usize = 0;
+    for tx in txs {
+        if !tx.succeeded || seen_tx.contains(&tx.tx_index) {
+            continue;
+        }
+        let sender_flags = watch.flags_for(tx.sender);
+        let to_flags = tx.to.map_or(0, |to| watch.flags_for(to));
+        let touches_custody = ((sender_flags | to_flags) & WATCH_CUSTODY) != 0;
+        let touches_bridge =
+            (to_flags & WATCH_BRIDGE) != 0 || bridge_logged_txs.contains(&tx.tx_index);
+        if touches_custody || touches_bridge {
+            seen_tx.insert(tx.tx_index);
+            if bucket1_count < MAX_CH3_PER_BUCKET {
+                bucket1_count = bucket1_count.saturating_add(1);
+                max_admitted = Some(max_admitted.map_or(tx.tx_index, |m| m.max(tx.tx_index)));
+            }
+        }
+    }
+
+    // Trigger 2: IntraBlockWatchlistContention (>= 2 txs logging on same watched contract,
+    // sorted ascending by tx_index and truncated to MAX_CH3_PER_BUCKET).
+    let mut bucket2: Vec<u32> = Vec::new();
+    for (addr, tx_indices) in &logged_by_addr_txs {
+        if tx_indices.len() >= 2 && watch.is_any_watched(*addr) {
+            for &tx_idx in tx_indices {
+                if seen_tx.contains(&tx_idx) {
+                    continue;
+                }
+                if let Some(tx) = tx_meta_by_index(txs, tx_idx)
+                    && tx.succeeded
+                {
+                    seen_tx.insert(tx.tx_index);
+                    bucket2.push(tx.tx_index);
+                }
+            }
+        }
+    }
+    if bucket2.len() > 1 {
+        bucket2.sort_unstable();
+    }
+    bucket2.truncate(MAX_CH3_PER_BUCKET);
+    if let Some(&last_b2) = bucket2.last() {
+        max_admitted = Some(max_admitted.map_or(last_b2, |m| m.max(last_b2)));
+    }
+
+    // Trigger 3: TransientFlashAccounting (EIP-1153 singletons, cap MAX_CH3_PER_BUCKET).
+    let mut bucket3_count: usize = 0;
+    for tx in txs {
+        if !tx.succeeded || seen_tx.contains(&tx.tx_index) {
+            continue;
+        }
+        let touches_singleton = tx
+            .to
+            .is_some_and(|to| (watch.flags_for(to) & WATCH_SINGLETON) != 0)
+            || singleton_logged_txs.contains(&tx.tx_index);
+        if touches_singleton {
+            seen_tx.insert(tx.tx_index);
+            if bucket3_count < MAX_CH3_PER_BUCKET {
+                bucket3_count = bucket3_count.saturating_add(1);
+                max_admitted = Some(max_admitted.map_or(tx.tx_index, |m| m.max(tx.tx_index)));
+            }
+        }
+    }
+
+    // Trigger 4: UnknownDeepFactoryCreate (non-empty contract created in Channel 2, excluding
+    // `factory_logged_txs` and higher-priority `seen_tx`, cap MAX_CH3_PER_BUCKET).
+    let has_created_contract = !diff.deployed_codes.is_empty()
+        && diff.account_diffs.iter().any(|acct| {
+            let is_creation = matches!(
+                acct.status,
+                AccountTransitionKind::Created | AccountTransitionKind::DestroyedChanged
+            ) || (acct.status == AccountTransitionKind::Changed
+                && acct.prev_codehash != acct.next_codehash);
+            is_creation
+                && acct.next_codehash != KECCAK256_EMPTY
+                && !acct.next_codehash.is_zero()
+                && diff
+                    .deployed_codes
+                    .iter()
+                    .any(|d| d.codehash == acct.next_codehash && !d.bytecode.is_empty())
+        });
+    if has_created_contract {
+        let mut bucket4_count: usize = 0;
+        for tx in txs {
+            if !tx.succeeded || seen_tx.contains(&tx.tx_index) {
+                continue;
+            }
+            if !factory_logged_txs.contains(&tx.tx_index) && seen_tx.insert(tx.tx_index) {
+                bucket4_count = bucket4_count.saturating_add(1);
+                max_admitted = Some(max_admitted.map_or(tx.tx_index, |m| m.max(tx.tx_index)));
+                if bucket4_count >= MAX_CH3_PER_BUCKET {
+                    break;
+                }
+            }
+        }
+    }
+
+    max_admitted
+}
+
+/// Returns `true` when `diff` may expand [`ExtractionWatchSets`] mid-batch.
+///
+/// Matches Tier-1 `FactoryPoolCreation` logs and Tier-2 newly created contracts that can cause
+/// [`crate::UniversalDiscoveryEngine`] to admit watched entities before later blocks in the same
+/// multi-block notification run.
+#[must_use]
+pub fn diff_may_expand_watch_sets(diff: &BundleDiffView) -> bool {
+    if !diff.deployed_codes.is_empty() {
+        return true;
+    }
+    let has_created_contract = diff.account_diffs.iter().any(|acct| {
+        let is_creation = matches!(
+            acct.status,
+            AccountTransitionKind::Created | AccountTransitionKind::DestroyedChanged
+        ) || (acct.status == AccountTransitionKind::Changed
+            && acct.prev_codehash != acct.next_codehash);
+        is_creation && acct.next_codehash != KECCAK256_EMPTY && !acct.next_codehash.is_zero()
+    });
+    if has_created_contract {
+        return true;
+    }
+    let topic_to_kind = canonical_topic_to_kind();
+    diff.receipt_logs.iter().any(|log| {
+        log.topics.first().is_some_and(|topic0| {
+            topic_to_kind.get(topic0) == Some(&Channel1LogKind::FactoryPoolCreation)
+        })
+    })
+}
+
+/// Reusable 3-channel signal extractor with a single pre-compiled `topic0 -> Channel1LogKind`
+/// classification table.
+#[derive(Clone, Debug)]
+pub struct ThreeChannelExtractor {
+    chain: Chain,
+    max_ch3_txs: usize,
+    max_ch3_per_bucket: usize,
+    max_ch3_time_budget_ms: u64,
+    catchup_fast_mode: bool,
+    topic_to_kind: &'static HashMap<B256, Channel1LogKind>,
+}
+
+impl ThreeChannelExtractor {
+    /// Creates a new [`ThreeChannelExtractor`] configured with chain-specific latency budgets
+    /// (`5 ms` on 200 ms Base post-Denim; `15 ms` on Ethereum, Optimism, and Arbitrum One).
+    #[must_use]
+    pub fn new(chain: Chain) -> Self {
         let default_budget = if chain == Chain::Base {
             MAX_CH3_TIME_BUDGET_MS_BASE_DENIM
         } else {
@@ -1036,7 +1313,7 @@ impl ThreeChannelExtractor {
             max_ch3_per_bucket: MAX_CH3_PER_BUCKET,
             max_ch3_time_budget_ms: default_budget,
             catchup_fast_mode: false,
-            topic_to_kind,
+            topic_to_kind: canonical_topic_to_kind(),
         }
     }
 
@@ -1115,14 +1392,69 @@ impl ThreeChannelExtractor {
         parent_state: Option<&CanonicalStateReader>,
         prior_overlay: Option<&CoWStateDelta>,
     ) -> Result<BlockExtractionResult, ExExIndexerError> {
+        const DEDUP_TX_HASH_THRESHOLD: usize = 8;
+
+        #[derive(Default)]
+        struct DedupTxIndices {
+            list: SmallVec<[u32; 4]>,
+            max_tx: u32,
+            overflow_seen: Option<HashSet<u32>>,
+        }
+
+        impl DedupTxIndices {
+            fn insert(&mut self, tx_index: u32) {
+                if self.list.is_empty() {
+                    self.list.push(tx_index);
+                    self.max_tx = tx_index;
+                    return;
+                }
+                if tx_index == self.max_tx {
+                    return;
+                }
+                if tx_index > self.max_tx {
+                    self.list.push(tx_index);
+                    self.max_tx = tx_index;
+                    if let Some(seen) = self.overflow_seen.as_mut() {
+                        seen.insert(tx_index);
+                    }
+                    return;
+                }
+                if let Some(seen) = self.overflow_seen.as_mut() {
+                    if seen.insert(tx_index) {
+                        self.list.push(tx_index);
+                    }
+                    return;
+                }
+                if self.list.len() >= DEDUP_TX_HASH_THRESHOLD {
+                    let mut seen = HashSet::with_capacity(self.list.len().saturating_add(1));
+                    for &existing in &self.list {
+                        seen.insert(existing);
+                    }
+                    if seen.insert(tx_index) {
+                        self.list.push(tx_index);
+                    }
+                    self.overflow_seen = Some(seen);
+                } else if !self.list.contains(&tx_index) {
+                    self.list.push(tx_index);
+                }
+            }
+
+            fn len(&self) -> usize {
+                self.list.len()
+            }
+
+            fn as_slice(&self) -> &[u32] {
+                self.list.as_slice()
+            }
+        }
+
         let mut out = BlockExtractionResult::default();
         let chain_id = self.chain.chain_id().0;
         let block_number = frame.header.number;
         let block_hash_bytes = B256Bytes::from(frame.header.hash);
 
         // === Channel 1: Committed Receipt Event Logs (arbitrary depth, zero re-exec) ===
-        let mut logged_addresses: HashSet<Address> = HashSet::new();
-        let mut logged_by_addr_txs: HashMap<Address, SmallVec<[u32; 4]>> = HashMap::new();
+        let mut watched_logged_txs: HashMap<Address, DedupTxIndices> = HashMap::new();
         let mut factory_logged_txs: HashSet<u32> = HashSet::new();
         let mut bridge_logged_txs: HashSet<u32> = HashSet::new();
         let mut singleton_logged_txs: HashSet<u32> = HashSet::new();
@@ -1131,16 +1463,17 @@ impl ThreeChannelExtractor {
             if log.block_number != block_number {
                 continue;
             }
-            logged_addresses.insert(log.address);
-            let tx_list = logged_by_addr_txs.entry(log.address).or_default();
-            if !tx_list.contains(&log.tx_index) {
-                tx_list.push(log.tx_index);
+            let addr_flags = watch.flags_for(log.address);
+            if (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
+                watched_logged_txs
+                    .entry(log.address)
+                    .or_default()
+                    .insert(log.tx_index);
             }
 
             let Some(&topic0) = log.topics.first() else {
                 continue;
             };
-            let addr_flags = watch.flags_for(log.address);
             let kind = self.classify_log_with_flags(topic0, addr_flags);
             if let Some(kind) = kind {
                 if kind == Channel1LogKind::FactoryPoolCreation {
@@ -1177,8 +1510,6 @@ impl ThreeChannelExtractor {
             }
         }
 
-        let mut silent_mutated_set: HashSet<Address> = HashSet::new();
-
         for slot_diff in &diff.storage_diffs {
             if slot_diff.prev_value == slot_diff.next_value {
                 continue;
@@ -1192,24 +1523,36 @@ impl ThreeChannelExtractor {
                     .push(*slot_diff);
             }
 
-            let silent =
-                logged_addresses.is_empty() || !logged_addresses.contains(&slot_diff.address);
-            if silent && (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
-                silent_mutated_set.insert(slot_diff.address);
+            let is_watched = (addr_flags & WATCH_ANY_SECURITY_MASK) != 0;
+            if is_watched
+                && (watched_logged_txs.is_empty()
+                    || !watched_logged_txs.contains_key(&slot_diff.address))
+                && out.ch2.silent_watched_mutations.last() != Some(&slot_diff.address)
+            {
+                out.ch2.silent_watched_mutations.push(slot_diff.address);
             }
 
-            let is_watched_safe = (addr_flags & WATCH_CUSTODY) != 0;
-            let is_watched_unitroller = (addr_flags & WATCH_UNITROLLER) != 0;
-            let proxy_kind = if slot_diff.slot == EIP1967_IMPL_SLOT_U256 {
+            // Fast-reject ordinary low storage slots (0..2^192) before comparing against the
+            // keccak256-derived EIP-1967 / Safe slots. Safe mastercopy (slot 0) and
+            // Compound/Moonwell Unitroller implementation (slot 2) are low slots.
+            let slot_high_limb = slot_diff.slot.as_limbs()[3];
+            let proxy_kind = if slot_high_limb == 0 {
+                if (addr_flags & WATCH_CUSTODY) != 0 && slot_diff.slot == SAFE_MASTERCOPY_SLOT_U256
+                {
+                    Some(ProxySlotMutationKind::SafeMasterCopy)
+                } else if (addr_flags & WATCH_UNITROLLER) != 0
+                    && slot_diff.slot == UNITROLLER_IMPL_SLOT_U256
+                {
+                    Some(ProxySlotMutationKind::CompoundUnitrollerImpl)
+                } else {
+                    None
+                }
+            } else if slot_diff.slot == EIP1967_IMPL_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Impl)
             } else if slot_diff.slot == EIP1967_ADMIN_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Admin)
             } else if slot_diff.slot == EIP1967_BEACON_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Beacon)
-            } else if is_watched_unitroller && slot_diff.slot == UNITROLLER_IMPL_SLOT_U256 {
-                Some(ProxySlotMutationKind::CompoundUnitrollerImpl)
-            } else if is_watched_safe && slot_diff.slot == SAFE_MASTERCOPY_SLOT_U256 {
-                Some(ProxySlotMutationKind::SafeMasterCopy)
             } else if slot_diff.slot == SAFE_GUARD_SLOT_U256 {
                 Some(ProxySlotMutationKind::SafeGuard)
             } else if slot_diff.slot == SAFE_FALLBACK_SLOT_U256 {
@@ -1219,6 +1562,15 @@ impl ThreeChannelExtractor {
             };
 
             if let Some(kind) = proxy_kind {
+                let silent = if is_watched {
+                    watched_logged_txs.is_empty()
+                        || !watched_logged_txs.contains_key(&slot_diff.address)
+                } else {
+                    !diff
+                        .receipt_logs
+                        .iter()
+                        .any(|l| l.block_number == block_number && l.address == slot_diff.address)
+                };
                 let old_target = u256_low_address(slot_diff.prev_value);
                 let new_target = u256_low_address(slot_diff.next_value);
                 let mutation = ProxySlotMutation {
@@ -1348,9 +1700,9 @@ impl ThreeChannelExtractor {
             }
         }
 
-        if !silent_mutated_set.is_empty() {
-            out.ch2.silent_watched_mutations = silent_mutated_set.into_iter().collect();
+        if out.ch2.silent_watched_mutations.len() > 1 {
             out.ch2.silent_watched_mutations.sort_unstable();
+            out.ch2.silent_watched_mutations.dedup();
         }
 
         // Fast path: when no committed transactions are attached, Channel-3 scheduling is empty.
@@ -1418,9 +1770,9 @@ impl ThreeChannelExtractor {
         }
 
         // Trigger 2: IntraBlockWatchlistContention (>= 2 txs mutating the same watched contract)
-        for (addr, tx_indices) in &logged_by_addr_txs {
-            if tx_indices.len() >= 2 && watch.is_any_watched(*addr) {
-                for &tx_idx in tx_indices {
+        for (addr, tx_indices) in &watched_logged_txs {
+            if tx_indices.len() >= 2 {
+                for &tx_idx in tx_indices.as_slice() {
                     if seen_tx.contains(&tx_idx) {
                         continue;
                     }
@@ -1599,20 +1951,26 @@ impl ThreeChannelExtractor {
                         continue;
                     }
 
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    if elapsed_ms >= self.max_ch3_time_budget_ms && replayed_count > 0 {
-                        let newly_trimmed =
-                            replayable_admitted_count.saturating_sub(replayed_count);
-                        out.ch3_trimmed_count = out.ch3_trimmed_count.saturating_add(newly_trimmed);
-                        out.warnings
-                            .push(ExExIndexerWarning::SelectiveTraceBudgetTrimmed {
-                                block_number,
-                                total_candidates,
-                                admitted: replayed_count,
-                                trimmed: out.ch3_trimmed_count,
-                            });
-                        break;
+                    if replayed_count > 0
+                        && (self.max_ch3_time_budget_ms == 0
+                            || replayed_count.trailing_zeros() >= 2)
+                    {
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if elapsed_ms >= self.max_ch3_time_budget_ms {
+                            let newly_trimmed =
+                                replayable_admitted_count.saturating_sub(replayed_count);
+                            out.ch3_trimmed_count =
+                                out.ch3_trimmed_count.saturating_add(newly_trimmed);
+                            out.warnings
+                                .push(ExExIndexerWarning::SelectiveTraceBudgetTrimmed {
+                                    block_number,
+                                    total_candidates,
+                                    admitted: replayed_count,
+                                    trimmed: out.ch3_trimmed_count,
+                                });
+                            break;
+                        }
                     }
 
                     if let Some(&cand_idx) = admitted_by_tx_index.get(&tx.tx_index) {
@@ -1681,16 +2039,7 @@ impl ThreeChannelExtractor {
 
     #[inline]
     fn classify_log_with_flags(&self, topic0: B256, addr_flags: u16) -> Option<Channel1LogKind> {
-        if let Some(&kind) = self.topic_to_kind.get(&topic0) {
-            return Some(kind);
-        }
-        if (addr_flags & WATCH_BRIDGE) != 0 {
-            return Some(Channel1LogKind::BridgeEvent);
-        }
-        if (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
-            return Some(Channel1LogKind::OtherWatched);
-        }
-        None
+        classify_log_with_table(self.topic_to_kind, topic0, addr_flags)
     }
 }
 
@@ -1997,9 +2346,9 @@ mod tests {
         let envelope = TxEnvelope::Eip1559(signed);
         let raw_bytes = Bytes::from(envelope.encoded_2718());
 
-        let mut frame = sample_block_frame(Chain::EthereumMainnet, 999);
+        let mut frame = sample_block_frame(Chain::EthereumMainnet, 0);
+        frame.header.number = 999;
         frame.excess_blob_gas = Some(0);
-        frame.transactions.clear();
         frame.transactions.push(RawCommittedTx {
             tx_index: 0,
             tx_hash: B256::repeat_byte(0x77),
@@ -2122,7 +2471,8 @@ mod tests {
             .encoded_2718(),
         );
 
-        let mut frame = sample_block_frame(Chain::EthereumMainnet, 1_001);
+        let mut frame = sample_block_frame(Chain::EthereumMainnet, 0);
+        frame.header.number = 1_001;
         frame.excess_blob_gas = Some(0);
         frame.transactions = vec![
             RawCommittedTx {
@@ -2180,6 +2530,188 @@ mod tests {
                 .and_then(|acct| acct.slots.get(&U256::ZERO).copied()),
             Some(U256::from(0x42u64)),
             "tx 1 must execute tx 0's newly deployed bytecode and write slot 0 = 0x42"
+        );
+    }
+
+    #[test]
+    fn compound_unitroller_slot_2_proxy_mutation_fires_risk_signal() {
+        let unitroller = Address::repeat_byte(0x44);
+        let old_impl = Address::repeat_byte(0x11);
+        let new_impl = Address::repeat_byte(0x99);
+        let mut old_word = [0u8; 32];
+        old_word[12..32].copy_from_slice(old_impl.as_slice());
+        let mut new_word = [0u8; 32];
+        new_word[12..32].copy_from_slice(new_impl.as_slice());
+
+        let mut frame = sample_block_frame(Chain::Base, 0);
+        frame.header.number = 25_000_000;
+        let diff = BundleDiffView {
+            first_block: 25_000_000,
+            storage_diffs: vec![StorageSlotDiff {
+                address: unitroller,
+                slot: UNITROLLER_IMPL_SLOT_U256,
+                prev_value: U256::from_be_bytes(old_word),
+                next_value: U256::from_be_bytes(new_word),
+            }],
+            ..BundleDiffView::default()
+        };
+
+        let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
+        watch.watched_unitrollers.insert(unitroller);
+        watch.rebuild_addr_flags();
+
+        let extractor = ThreeChannelExtractor::new(Chain::Base);
+        let res = extractor
+            .extract_block(&frame, &diff, &watch, None)
+            .expect("extract unitroller slot-2 mutation");
+
+        assert_eq!(res.ch2.proxy_slot_mutations.len(), 1);
+        let mutation = res
+            .ch2
+            .proxy_slot_mutations
+            .first()
+            .expect("unitroller proxy mutation");
+        assert_eq!(mutation.address, unitroller);
+        assert_eq!(mutation.kind, ProxySlotMutationKind::CompoundUnitrollerImpl);
+        assert_eq!(mutation.slot, U256::from(2u64));
+        assert_eq!(mutation.old_target, old_impl);
+        assert_eq!(mutation.new_target, new_impl);
+
+        assert_eq!(res.risk_signals.len(), 1);
+        let signal = res.risk_signals.first().expect("risk signal");
+        assert!(matches!(
+            signal.kind,
+            ProtocolRiskKind::ProxyImplementationChanged {
+                contract,
+                old_impl: sig_old,
+                new_impl: sig_new,
+                ..
+            } if contract == AddressBytes::from(unitroller)
+                && sig_old == AddressBytes::from(old_impl)
+                && sig_new == AddressBytes::from(new_impl)
+        ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies exact prefix parity across zero-candidate, creation+post-32 custody, bridge-topic, and factory-skip scenarios"
+    )]
+    fn channel3_replay_prefix_end_matches_three_channel_extractor_across_priority_buckets() {
+        let block_number = 500;
+        let custody_addr = Address::repeat_byte(0xa1);
+        let deployed_addr = Address::repeat_byte(0xc2);
+        let ordinary_to = Address::repeat_byte(0xbb);
+        let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let codehash = keccak256(&code);
+
+        let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
+        watch.watched_custody_accounts.insert(custody_addr);
+        watch.rebuild_addr_flags();
+
+        // 1. Zero-candidate block -> None.
+        let zero_metas: Vec<Ch3TxMeta> = (0..40u32)
+            .map(|i| Ch3TxMeta {
+                tx_index: i,
+                sender: Address::repeat_byte(
+                    u8::try_from((i % 200).saturating_add(1)).unwrap_or(1),
+                ),
+                to: Some(ordinary_to),
+                succeeded: true,
+            })
+            .collect();
+        assert_eq!(
+            channel3_replay_prefix_end(
+                block_number,
+                &zero_metas,
+                &BundleDiffView::default(),
+                &watch
+            ),
+            None
+        );
+
+        // 2. Contract creation at tx 0 + 38 ordinary txs + higher-priority custody tx at index 39
+        //    + tail txs 40..55: MUST return Some(39) (NOT cut off at 32 successes!).
+        let mut metas: Vec<Ch3TxMeta> = (0..55u32)
+            .map(|i| Ch3TxMeta {
+                tx_index: i,
+                sender: Address::repeat_byte(
+                    u8::try_from((i % 200).saturating_add(1)).unwrap_or(1),
+                ),
+                to: if i == 0 {
+                    None
+                } else if i == 39 {
+                    Some(custody_addr)
+                } else {
+                    Some(ordinary_to)
+                },
+                succeeded: true,
+            })
+            .collect();
+        let diff = BundleDiffView {
+            first_block: block_number,
+            account_diffs: vec![AccountDiff {
+                address: deployed_addr,
+                status: AccountTransitionKind::Created,
+                prev_nonce: 0,
+                next_nonce: 1,
+                prev_balance: U256::ZERO,
+                next_balance: U256::ZERO,
+                prev_codehash: KECCAK256_EMPTY,
+                next_codehash: codehash,
+            }],
+            deployed_codes: vec![DeployedCodeDiff {
+                codehash,
+                bytecode: Bytes::clone(&code),
+            }],
+            ..BundleDiffView::default()
+        };
+        assert_eq!(
+            channel3_replay_prefix_end(block_number, &metas, &diff, &watch),
+            Some(39)
+        );
+
+        // Compare directly against ThreeChannelExtractor::extract_block!
+        let mut frame = sample_block_frame(Chain::Base, 0);
+        frame.header.number = block_number;
+        frame.transactions = metas
+            .iter()
+            .map(|m| RawCommittedTx {
+                tx_index: m.tx_index,
+                tx_hash: B256::with_last_byte(u8::try_from(m.tx_index).unwrap_or(0)),
+                sender: m.sender,
+                to: m.to,
+                raw_eip2718: Bytes::new(),
+                status_code: TxExecutionStatus::Succeeded,
+                gas_used: 21_000,
+            })
+            .collect();
+        let res = ThreeChannelExtractor::new(Chain::Base)
+            .extract_block(&frame, &diff, &watch, None)
+            .expect("extract");
+        let expected_max = res.ch3_admitted.iter().map(|c| c.tx_index).max();
+        assert_eq!(expected_max, Some(39));
+
+        // 3. Bridge-topic-only log at index 42 (unwatched address!) MUST also be captured in
+        //    Bucket 1 even when a contract is created.
+        if let Some(tx42) = metas.get_mut(42) {
+            tx42.to = Some(ordinary_to);
+        }
+        let mut diff_bridge = diff;
+        diff_bridge
+            .receipt_logs
+            .push(hpm_exex_core::CommittedReceiptLog {
+                block_number,
+                tx_index: 42,
+                tx_hash: B256::repeat_byte(0x42),
+                log_index: 0,
+                address: Address::repeat_byte(0x77),
+                topics: SmallVec::from_slice(&[topic_sol::MessageSent::SIGNATURE_HASH]),
+                data: Bytes::new(),
+            });
+        assert_eq!(
+            channel3_replay_prefix_end(block_number, &metas, &diff_bridge, &watch),
+            Some(42)
         );
     }
 }

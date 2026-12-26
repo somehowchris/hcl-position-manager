@@ -212,7 +212,7 @@ fn bpool_pow(base: U256, exponent: U256) -> Result<U256, ProtocolError> {
     bpool_mul_div(whole_pow, sum, WAD)
 }
 
-fn quote_cow_bpool_exact_in(
+pub(crate) fn quote_cow_bpool_exact_in(
     params: WeightedSwapParams,
     amount_in: U256,
 ) -> Result<BalancerSwapQuote, ProtocolError> {
@@ -559,7 +559,7 @@ pub fn compute_stable_surge_fee_wad(
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SurgeFeeConfig {
     base_fee: u64,
     max_surge_fee: u64,
@@ -599,9 +599,17 @@ fn finalize_stable_surge_fee(
     post_xp: &mut [U256],
     cfg: SurgeFeeConfig,
 ) -> Result<u64, ProtocolError> {
+    let old_imb = stable_imbalance_wad(pre_xp)?;
+    finalize_stable_surge_fee_with_old_imb(old_imb, post_xp, cfg)
+}
+
+fn finalize_stable_surge_fee_with_old_imb(
+    old_imb: U256,
+    post_xp: &mut [U256],
+    cfg: SurgeFeeConfig,
+) -> Result<u64, ProtocolError> {
     let threshold = U256::from(cfg.surge_threshold);
     let max_fee = U256::from(cfg.max_surge_fee);
-    let old_imb = stable_imbalance_wad(pre_xp)?;
     let new_imb = stable_imbalance_wad(post_xp)?;
     if new_imb <= threshold || new_imb <= old_imb {
         return Ok(cfg.base_fee);
@@ -617,6 +625,105 @@ fn finalize_stable_surge_fee(
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
         .min(max_fee);
     u64::try_from(eff).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))
+}
+
+/// Prepared immutable Balancer `Stable` / `StableSurge` context caching scaled balances `xp`,
+/// invariant `D`, and (for `StableSurge`) the pre-trade imbalance `old_imb`.
+#[derive(Debug)]
+pub(crate) struct PreparedBalancerStable {
+    ctx: BalancerStableContext,
+    flavor: BalancerFlavor,
+    swap_fee_wad: u64,
+    surge: Option<(SurgeFeeConfig, U256)>,
+}
+
+impl PreparedBalancerStable {
+    pub(crate) fn prepare(
+        view: &BalancerExtendedView<'_>,
+        idx_in: usize,
+        idx_out: usize,
+    ) -> Result<Self, ProtocolError> {
+        if idx_in == idx_out {
+            return Err(ProtocolError::InvalidParameters(
+                "Balancer idx_in and idx_out must be distinct",
+            ));
+        }
+        let ctx = prepare_balancer_stable_context(
+            view.balances,
+            view.scaling_factors,
+            view.amplification,
+            view.amp_precision,
+            (idx_in, idx_out),
+        )?;
+        let surge = if view.flavor == BalancerFlavor::StableSurge {
+            let cfg = SurgeFeeConfig {
+                base_fee: view.swap_fee_wad,
+                max_surge_fee: view.max_surge_fee_wad,
+                surge_threshold: view.surge_threshold_wad,
+            };
+            if cfg.max_surge_fee > cfg.base_fee {
+                let threshold = U256::from(cfg.surge_threshold);
+                let max_fee = U256::from(cfg.max_surge_fee);
+                if max_fee >= WAD || threshold >= WAD {
+                    return Err(ProtocolError::InvalidParameters(
+                        "StableSurge max_surge_fee_wad and surge_threshold_wad must be < 1e18",
+                    ));
+                }
+                let mut pre_xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::from_slice(&ctx.xp);
+                let old_imb = stable_imbalance_wad(&mut pre_xp)?;
+                Some((cfg, old_imb))
+            } else {
+                None
+            }
+        } else {
+            if U256::from(view.swap_fee_wad) >= WAD {
+                return Err(ProtocolError::InvalidParameters(
+                    "Balancer Stable swap_fee_wad must be < 1e18",
+                ));
+            }
+            None
+        };
+        Ok(Self {
+            ctx,
+            flavor: view.flavor,
+            swap_fee_wad: view.swap_fee_wad,
+            surge,
+        })
+    }
+
+    pub(crate) fn quote(&self, amount_in: U256) -> Result<BalancerSwapQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        match self.flavor {
+            BalancerFlavor::Stable => {
+                quote_balancer_stable_with_context(&self.ctx, self.swap_fee_wad, amount_in)
+            }
+            BalancerFlavor::StableSurge => {
+                let preview = quote_balancer_stable_with_context(&self.ctx, 0, amount_in)?;
+                let eff_fee_wad = if let Some((cfg, old_imb)) = self.surge {
+                    let mut post_xp: SmallVec<[U256; MAX_STACK_COINS]> =
+                        SmallVec::from_slice(&self.ctx.xp);
+                    if let Some(slot) = post_xp.get_mut(self.ctx.idx_in) {
+                        *slot = mul_wad_down(preview.new_balance_in, self.ctx.scale_in)?;
+                    }
+                    if let Some(slot) = post_xp.get_mut(self.ctx.idx_out) {
+                        *slot = mul_wad_down(preview.new_balance_out, self.ctx.scale_out)?;
+                    }
+                    finalize_stable_surge_fee_with_old_imb(old_imb, &mut post_xp, cfg)?
+                } else {
+                    self.swap_fee_wad
+                };
+                if eff_fee_wad == 0 {
+                    return Ok(preview);
+                }
+                quote_balancer_stable_with_context(&self.ctx, eff_fee_wad, amount_in)
+            }
+            _ => Err(ProtocolError::InvalidParameters(
+                "PreparedBalancerStable supports only Stable and StableSurge",
+            )),
+        }
+    }
 }
 
 /// Computes `sum(|xp_k - median|) / sum(xp)` in WAD.
@@ -645,6 +752,7 @@ fn stable_imbalance_wad(xp: &mut [U256]) -> Result<U256, ProtocolError> {
     mul_div_down(diff_sum, WAD, total)
 }
 
+#[derive(Debug)]
 struct BalancerStableContext {
     xp: SmallVec<[U256; MAX_STACK_COINS]>,
     bal_in: U256,

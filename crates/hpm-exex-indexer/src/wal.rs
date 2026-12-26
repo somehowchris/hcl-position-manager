@@ -1047,6 +1047,241 @@ impl ExExUndoWal {
         Ok((next_ckpt, barrier))
     }
 
+    /// Atomically commits a contiguous batch of blocks (all per-block undo bundles, timestamp
+    /// index rows, final checkpoint, optional subsystem state snapshot, and rolling undo pruning)
+    /// inside **ONE** `redb` [`Durability::Immediate`] write transaction, minting a single
+    /// [`FinishedHeightBarrier`] strictly after `commit()` succeeds.
+    ///
+    /// Preserves identical per-block undo rows so partial tip reverts (`D1-03`) work identically
+    /// to committing each block individually while eliminating `K - 1` redundant `fdatasync`s and
+    /// B-tree transaction commits on multi-block `ChainCommitted` batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError`] on empty batch, continuity mismatch (`E9003`), missing aux
+    /// delta (`E9204`), or WAL storage errors (`E9001`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single atomic multi-block ACID 4-table redb commit with upfront fail-closed continuity validation and single-txn pruning"
+    )]
+    pub fn commit_blocks_batch_atomic_with_subsystem_state(
+        &self,
+        inputs: &[WalBlockCommitInput<'_>],
+        subsystem_state: Option<&ExExSubsystemStateSnapshot>,
+    ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
+        let Some(first) = inputs.first() else {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(
+                "commit_blocks_batch_atomic_with_subsystem_state called with empty batch"
+                    .to_owned(),
+            ));
+        };
+        if inputs.len() == 1 {
+            let (ckpt, barrier_opt) = self.commit_block_internal(
+                first,
+                CommitDurabilityOverride::ForceImmediate,
+                subsystem_state,
+            )?;
+            let barrier = barrier_opt.ok_or_else(|| {
+                ExExIndexerError::WalOrCheckpointCorrupt(
+                    "ForceImmediate commit did not emit FinishedHeightBarrier".to_owned(),
+                )
+            })?;
+            return Ok((ckpt, barrier));
+        }
+
+        let chain = first.chain;
+        let cid = chain.chain_id().0;
+
+        for input in inputs {
+            if input.chain != chain {
+                return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "mixed chains in WAL batch commit: expected {chain}, observed {}",
+                    input.chain
+                )));
+            }
+            let h = input.header.block_number;
+            if self.aux_policy == AuxDeltaPresencePolicy::RequirePresent
+                && input.pool_undo.aux_delta_rkyv.is_empty()
+            {
+                return Err(ExExIndexerError::UndoJournalAuxDeltaMissing {
+                    chain,
+                    block_number: h,
+                });
+            }
+            if input.pool_undo.block_delta.block_number != h
+                || input.pool_undo.block_delta.block_hash != input.header.block_hash
+                || input.pool_undo.block_delta.parent_hash != input.header.parent_hash
+            {
+                return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "pool_undo block_delta header mismatch at block {h}"
+                )));
+            }
+        }
+
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+
+        let (reorg_epoch, base_wal_generation, mut prev_block_opt) =
+            rt.checkpoints.get(&cid).map_or((0u64, 0u64, None), |prev| {
+                (
+                    prev.reorg_epoch,
+                    prev.wal_generation,
+                    Some((prev.block_number, prev.block_hash)),
+                )
+            });
+
+        for input in inputs {
+            let h = input.header.block_number;
+            if let Some((prev_h, prev_hash)) = prev_block_opt {
+                let expected_block = prev_h.checked_add(1).ok_or_else(|| {
+                    ExExIndexerError::WalOrCheckpointCorrupt(
+                        "block_number u64::MAX overflow".to_owned(),
+                    )
+                })?;
+                if h != expected_block || input.header.parent_hash != prev_hash {
+                    return Err(ExExIndexerError::OverlayPinContinuityMismatch {
+                        chain,
+                        expected_block,
+                        observed_block: h,
+                        expected_parent: prev_hash.to_b256(),
+                        observed_parent: input.header.parent_hash.to_b256(),
+                    });
+                }
+            }
+            prev_block_opt = Some((h, input.header.block_hash));
+        }
+
+        let Some(last) = inputs.last() else {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(
+                "commit_blocks_batch_atomic_with_subsystem_state missing tip".to_owned(),
+            ));
+        };
+        let batch_len_u64 = u64::try_from(inputs.len()).unwrap_or(u64::MAX);
+        let next_ckpt = ExExCheckpoint {
+            chain_id: cid,
+            block_number: last.header.block_number,
+            block_hash: last.header.block_hash,
+            parent_hash: last.header.parent_hash,
+            state_root: last.header.state_root,
+            reorg_epoch,
+            wal_generation: base_wal_generation.saturating_add(batch_len_u64),
+            finished_height: last.header.block_number,
+            rkyv_snapshot_file: last.rkyv_snapshot_file.to_owned(),
+            watchlist_revision: last.watchlist_revision,
+        };
+
+        encode_rkyv_into(&next_ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+        if let Some(sub_state) = subsystem_state {
+            encode_rkyv_into(
+                sub_state,
+                "ExExSubsystemStateSnapshot",
+                &mut rt.subsystem_scratch,
+            )?;
+        }
+
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| wal_err("begin commit_blocks_batch txn", &e))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| wal_err("set immediate durability", &e))?;
+
+        let need_initial_range_prune = !rt.initial_prune_done.contains(&cid);
+        {
+            let mut wal_tbl = write_txn
+                .open_table(EXEX_BLOCK_WAL_TABLE)
+                .map_err(|e| wal_err("open exex_block_wal", &e))?;
+            let mut ts_tbl = write_txn
+                .open_table(EXEX_TS_TO_BLOCK_TABLE)
+                .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
+            let mut ckpts = write_txn
+                .open_table(EXEX_CHECKPOINTS_TABLE)
+                .map_err(|e| wal_err("open exex_checkpoints", &e))?;
+
+            for input in inputs {
+                let disc_opt = (!is_discovery_undo_empty(input.discovery_undo))
+                    .then_some(input.discovery_undo);
+                let bridge_opt = (!is_bridge_undo_trivially_empty(
+                    input.bridge_undo,
+                    &input.pool_undo.prev_header,
+                ))
+                .then_some(input.bridge_undo);
+                let proto_opt = (!is_protocol_undo_trivially_empty(
+                    input.protocol_undo,
+                    &input.pool_undo.prev_header,
+                ))
+                .then_some(input.protocol_undo);
+
+                encode_wal_bundle_into(
+                    &mut rt.bundle_scratch,
+                    &mut rt.section_scratch,
+                    &input.header,
+                    Some(input.pool_undo),
+                    disc_opt,
+                    bridge_opt,
+                    proto_opt,
+                )?;
+                wal_tbl
+                    .insert(
+                        (cid, input.header.block_number),
+                        rt.bundle_scratch.as_slice(),
+                    )
+                    .map_err(|e| wal_err("insert exex_block_wal batch", &e))?;
+                ts_tbl
+                    .insert((cid, input.header.timestamp), input.header.block_number)
+                    .map_err(|e| wal_err("insert exex_ts_to_block batch", &e))?;
+            }
+
+            ckpts
+                .insert(cid, rt.ckpt_scratch.as_slice())
+                .map_err(|e| wal_err("insert exex_checkpoints batch", &e))?;
+            if subsystem_state.is_some() {
+                let mut sub_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
+                sub_tbl
+                    .insert(cid, rt.subsystem_scratch.as_slice())
+                    .map_err(|e| wal_err("insert exex_subsystem_state batch", &e))?;
+            }
+
+            if let Some(anchor_floor) = last.header.block_number.checked_sub(self.max_undo_depth)
+                && let Some(prune_floor) = anchor_floor.checked_sub(1)
+            {
+                if need_initial_range_prune {
+                    prune_u64_keyed_table_inclusive(&mut wal_tbl, cid, prune_floor)?;
+                } else {
+                    let prune_start = prune_floor.saturating_sub(batch_len_u64.saturating_sub(1));
+                    for expired_h in prune_start..=prune_floor {
+                        let _ = wal_tbl
+                            .remove((cid, expired_h))
+                            .map_err(|e| wal_err("remove expired wal bundle batch", &e))?;
+                    }
+                }
+            }
+        }
+
+        write_txn
+            .commit()
+            .map_err(|e| wal_err("commit_blocks_batch_atomic", &e))?;
+
+        if need_initial_range_prune {
+            rt.initial_prune_done.insert(cid);
+        }
+        rt.durable_finished_heights
+            .insert(cid, last.header.block_number);
+        rt.unflushed_commits.insert(cid, 0);
+        rt.checkpoints.insert(cid, copy_checkpoint(&next_ckpt));
+
+        let barrier = FinishedHeightBarrier {
+            chain_id: cid,
+            block_number: next_ckpt.finished_height,
+            block_hash: next_ckpt.block_hash,
+            wal_generation: next_ckpt.wal_generation,
+        };
+        Ok((next_ckpt, barrier))
+    }
+
     /// Updates only the persisted `watchlist_revision` in `exex_checkpoints` inside a
     /// [`Durability::Immediate`] write transaction without altering canonical block height or
     /// `finished_height`.

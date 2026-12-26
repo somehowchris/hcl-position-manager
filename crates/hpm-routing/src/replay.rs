@@ -13,9 +13,13 @@
 //! enforced floor to its reference-price floor (design §5.5).
 
 use alloy_primitives::{Address, U256, U512};
+use hashbrown::HashMap;
 use hpm_domain::{AssetId, AssetKind, Chain};
 use hpm_pool_state::{PoolId, PoolKindTag, PoolSnapshot, TokenId};
-use hpm_protocols::math::{PoolOverlay, quote_pool_swap_for_execution};
+use hpm_protocols::ProtocolError;
+use hpm_protocols::math::{
+    PoolOverlay, PreparedPoolQuote, SwapQuote, quote_pool_swap_for_execution,
+};
 use smallvec::SmallVec;
 
 use crate::error::RoutingError;
@@ -103,9 +107,136 @@ impl SplitShape {
     }
 }
 
+const SMALL_PREPARED_CACHE_LIMIT: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PreparedHopKey {
+    pool_id: PoolId,
+    token_in: TokenId,
+    token_out: TokenId,
+}
+
+/// Per-trade read-only prepared-quote cache bound to `&'a PoolSnapshot`.
+///
+/// Zero-allocation on construction: only pools that amortize expensive invariant or tick-ratio
+/// setup (`CurveNg`, `CurveCrypto`, `BalancerStable`/`StableSurge`, hydrated-tick CLMM/`UniV4`/
+/// Ekubo) enter the cache; O(1) pool kinds (`UniV2`, `AeroV2`, `BalancerWeighted`, etc.) bypass
+/// directly to [`quote_pool_swap_for_execution`]. Small working sets (`<= 24` hops) use a packed
+/// linear scan over 12-byte keys with zero hashing overhead and spill lazily into `HashMap`.
 #[derive(Debug)]
-enum ProbeBackend<'s> {
-    ReadOnly(&'s PoolSnapshot),
+pub(crate) struct PreparedHopQuoteCache<'a> {
+    snapshot: &'a PoolSnapshot,
+    keys: Vec<PreparedHopKey>,
+    values: Vec<PreparedPoolQuote<'a>>,
+    overflow: Option<HashMap<PreparedHopKey, PreparedPoolQuote<'a>>>,
+}
+
+impl<'a> PreparedHopQuoteCache<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(snapshot: &'a PoolSnapshot) -> Self {
+        Self {
+            snapshot,
+            keys: Vec::new(),
+            values: Vec::new(),
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn snapshot(&self) -> &'a PoolSnapshot {
+        self.snapshot
+    }
+
+    #[inline]
+    pub(crate) fn quote_swap(
+        &mut self,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+        amount_in: U256,
+    ) -> Result<SwapQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        if !hpm_protocols::math::benefits_from_prepared_quote(self.snapshot, pool_id) {
+            return quote_pool_swap_for_execution(
+                self.snapshot,
+                pool_id,
+                token_in,
+                token_out,
+                amount_in,
+            );
+        }
+        let key = PreparedHopKey {
+            pool_id,
+            token_in,
+            token_out,
+        };
+        if let Some(pos) = self.keys.iter().position(|&existing| existing == key)
+            && let Some(prepared) = self.values.get_mut(pos)
+        {
+            return prepared.quote(amount_in);
+        }
+        if let Some(overflow) = self.overflow.as_mut()
+            && let Some(prepared) = overflow.get_mut(&key)
+        {
+            return prepared.quote(amount_in);
+        }
+        let mut prepared =
+            PreparedPoolQuote::prepare_for_execution(self.snapshot, pool_id, token_in, token_out)?;
+        let quote = prepared.quote(amount_in);
+        if self.keys.len() < SMALL_PREPARED_CACHE_LIMIT {
+            self.keys.push(key);
+            self.values.push(prepared);
+        } else {
+            self.overflow
+                .get_or_insert_with(|| HashMap::with_capacity(32))
+                .insert(key, prepared);
+        }
+        quote
+    }
+
+    #[inline]
+    pub(crate) fn quote_hop(
+        &mut self,
+        hop: PathHop,
+        amount_in: U256,
+    ) -> Result<ReplayedHop, RoutingError> {
+        let quote = self
+            .quote_swap(hop.pool_id, hop.token_in, hop.token_out, amount_in)
+            .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?;
+        let pool_address = pool_address_in_snapshot(self.snapshot, hop.pool_id)?;
+        Ok(ReplayedHop {
+            pool_address,
+            protocol_tag: quote.pool_kind,
+            amount_out: quote.amount_out,
+            crossed_ticks: quote.crossed_ticks,
+            hop_gas: quote.estimated_gas,
+        })
+    }
+}
+
+#[derive(Debug)]
+enum HopCacheRef<'s, 'c> {
+    Owned(PreparedHopQuoteCache<'s>),
+    Borrowed(&'c mut PreparedHopQuoteCache<'s>),
+}
+
+impl<'s> HopCacheRef<'s, '_> {
+    #[inline]
+    const fn as_mut(&mut self) -> &mut PreparedHopQuoteCache<'s> {
+        match self {
+            Self::Owned(cache) => cache,
+            Self::Borrowed(cache) => cache,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ProbeBackend<'s, 'c> {
+    ReadOnly(HopCacheRef<'s, 'c>),
     Stateful(Box<PoolStateOverlay<'s>>),
 }
 
@@ -115,11 +246,11 @@ enum ProbeBackend<'s> {
 /// It allocates the input exactly as [`replay_weighted_split`] does and applies the same pool
 /// swaps in the same leg and hop order, but retains only the total output and terminal floor.
 /// When every active hop in the shape uses a distinct pool with no Curve metapool overlap, probes
-/// run directly against `quote_pool_swap_for_execution` without allocating or resetting a
+/// run directly through [`PreparedHopQuoteCache`] without allocating or resetting a
 /// `PoolStateOverlay`; otherwise it reuses a single overlay from probe to probe.
 #[derive(Debug)]
-pub(crate) struct ShapeProbe<'s, 'p> {
-    backend: ProbeBackend<'s>,
+pub(crate) struct ShapeProbe<'s, 'p, 'c> {
+    backend: ProbeBackend<'s, 'c>,
     shape: &'p SplitShape,
     tie_first: usize,
     amounts: SmallVec<[U256; 8]>,
@@ -132,11 +263,31 @@ pub(crate) struct ProbeOutput {
     pub(crate) floor: U256,
 }
 
-impl<'s, 'p> ShapeProbe<'s, 'p> {
-    /// A probe of `shape` on `snapshot`.
+impl<'s, 'p, 'c> ShapeProbe<'s, 'p, 'c> {
+    /// A probe of `shape` on `snapshot` with a local prepared-quote cache.
     pub(crate) fn new(snapshot: &'s PoolSnapshot, shape: &'p SplitShape) -> Self {
         let backend = if shape_supports_readonly_probe(snapshot, shape) {
-            ProbeBackend::ReadOnly(snapshot)
+            ProbeBackend::ReadOnly(HopCacheRef::Owned(PreparedHopQuoteCache::new(snapshot)))
+        } else {
+            ProbeBackend::Stateful(Box::new(PoolStateOverlay::new(snapshot)))
+        };
+        Self {
+            backend,
+            shape,
+            tie_first: tie_first_index(&shape.paths),
+            amounts: SmallVec::new(),
+            hop_slippage_bps: 0,
+        }
+    }
+
+    /// A probe of `shape` on `snapshot` reusing a shared per-trade [`PreparedHopQuoteCache`].
+    pub(crate) fn new_with_cache(
+        snapshot: &'s PoolSnapshot,
+        shape: &'p SplitShape,
+        cache: &'c mut PreparedHopQuoteCache<'s>,
+    ) -> Self {
+        let backend = if shape_supports_readonly_probe(snapshot, shape) {
+            ProbeBackend::ReadOnly(HopCacheRef::Borrowed(cache))
         } else {
             ProbeBackend::Stateful(Box::new(PoolStateOverlay::new(snapshot)))
         };
@@ -199,16 +350,12 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
                     return Ok(ProbeOutput::default());
                 }
                 let out = match &mut self.backend {
-                    ProbeBackend::ReadOnly(snapshot) => {
-                        quote_pool_swap_for_execution(
-                            snapshot,
-                            hop.pool_id,
-                            hop.token_in,
-                            hop.token_out,
-                            amount,
-                        )
-                        .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?
-                        .amount_out
+                    ProbeBackend::ReadOnly(cache) => {
+                        cache
+                            .as_mut()
+                            .quote_swap(hop.pool_id, hop.token_in, hop.token_out, amount)
+                            .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?
+                            .amount_out
                     }
                     ProbeBackend::Stateful(overlay) => overlay.execute_hop(hop, amount)?.amount_out,
                 };
@@ -383,6 +530,7 @@ impl<'a> PoolStateOverlay<'a> {
 
 enum ReplayHopExecutor<'a, 's> {
     ReadOnly(&'s PoolSnapshot),
+    ReadOnlyCached(&'a mut PreparedHopQuoteCache<'s>),
     Overlay(&'a mut PoolStateOverlay<'s>),
 }
 
@@ -391,6 +539,7 @@ impl<'s> ReplayHopExecutor<'_, 's> {
     const fn snapshot(&self) -> &'s PoolSnapshot {
         match self {
             Self::ReadOnly(s) => s,
+            Self::ReadOnlyCached(c) => c.snapshot(),
             Self::Overlay(o) => o.inner.snapshot(),
         }
     }
@@ -416,6 +565,7 @@ impl<'s> ReplayHopExecutor<'_, 's> {
                     hop_gas: quote.estimated_gas,
                 })
             }
+            Self::ReadOnlyCached(cache) => cache.quote_hop(hop, amount_in),
             Self::Overlay(overlay) => overlay.execute_hop(hop, amount_in),
         }
     }
@@ -694,16 +844,18 @@ pub fn replay_split_sequential(
         split_amounts,
         max_slippage_bps,
         HopInput::Quoted,
+        None,
     )
 }
 
-fn replay_split_sized(
-    snapshot: &PoolSnapshot,
+fn replay_split_sized<'s>(
+    snapshot: &'s PoolSnapshot,
     chain: Chain,
     paths: &[&CandidatePath],
     split_amounts: &[U256],
     max_slippage_bps: u16,
     hop_input: HopInput,
+    hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> Result<SplitReplayOutcome, RoutingError> {
     if paths.is_empty() || paths.len() != split_amounts.len() {
         return Err(RoutingError::InvalidRequest(
@@ -713,10 +865,11 @@ fn replay_split_sized(
 
     let mut stateful_overlay = (!split_supports_readonly_replay(snapshot, paths, split_amounts))
         .then(|| PoolStateOverlay::new(snapshot));
-    let mut executor = stateful_overlay.as_mut().map_or(
-        ReplayHopExecutor::ReadOnly(snapshot),
-        ReplayHopExecutor::Overlay,
-    );
+    let mut executor = match (stateful_overlay.as_mut(), hop_cache) {
+        (Some(overlay), _) => ReplayHopExecutor::Overlay(overlay),
+        (None, Some(cache)) => ReplayHopExecutor::ReadOnlyCached(cache),
+        (None, None) => ReplayHopExecutor::ReadOnly(snapshot),
+    };
     let mut legs: Vec<SwapLeg> = Vec::with_capacity(paths.len().saturating_mul(2));
     let mut total_in = U256::ZERO;
     let mut total_out = U256::ZERO;
@@ -787,6 +940,27 @@ pub fn replay_weighted_split<W: Copy + Into<u128>>(
     replay_split_sequential(snapshot, chain, paths, &split_amounts, max_slippage_bps)
 }
 
+pub(crate) fn replay_weighted_split_at_guaranteed_inputs_with_cache<'s, W: Copy + Into<u128>>(
+    snapshot: &'s PoolSnapshot,
+    chain: Chain,
+    paths: &[&CandidatePath],
+    weights: &[W],
+    amount_in: U256,
+    max_slippage_bps: u16,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+) -> Result<SplitReplayOutcome, RoutingError> {
+    let amounts = quantize_split_amounts_u256(amount_in, weights, tie_first_index(paths))?;
+    replay_split_sized(
+        snapshot,
+        chain,
+        paths,
+        &amounts,
+        max_slippage_bps,
+        HopInput::Guaranteed,
+        Some(hop_cache),
+    )
+}
+
 /// Replays concrete leg arguments using the minimum enforceable intermediate amount.
 ///
 /// VM lowering also uses these amounts to prove funding. When a venue can pipe an exact
@@ -821,6 +995,7 @@ pub(crate) fn replay_split_at_guaranteed_inputs(
         amounts,
         max_slippage_bps,
         HopInput::Guaranteed,
+        None,
     )
 }
 

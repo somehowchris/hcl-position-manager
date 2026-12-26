@@ -14,7 +14,7 @@
 //! node, because it could still land in any later block, inside a clock advance included.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use serde_json::Value;
@@ -24,12 +24,16 @@ use tokio::task::JoinHandle;
 use crate::clock::ClockRefusal;
 use crate::error::ForkProofError;
 use crate::link::{LinkError, NodeLink, NodeMethod, Retirement, is_error_reply};
+use crate::node::PollBackoff;
 
 /// How long a submitted transaction may take to show its receipt before the node is retired.
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often an unsettled transaction's receipt is polled.
-const SETTLE_POLL: Duration = Duration::from_millis(25);
+/// Maximum interval (ms) between receipt polls for an unsettled transaction.
+const SETTLE_POLL_CAP_MS: u64 = 25;
+
+/// Maximum interval between receipt polls for an unsettled transaction.
+const SETTLE_POLL: Duration = Duration::from_millis(SETTLE_POLL_CAP_MS);
 
 /// A clock write whose RPCs have started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +284,9 @@ impl ChainWrites {
     pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
         let settle_timeout = self.state.lock().settle_timeout;
         while let Some(tx_hash) = self.next_unsettled() {
+            let started = Instant::now();
             let receipt = tokio::time::timeout(settle_timeout, async {
+                let mut backoff = PollBackoff::new(1, SETTLE_POLL_CAP_MS);
                 loop {
                     // Register the Notify waiter BEFORE checking `is_unsettled` so a concurrent
                     // `settled(tx_hash)` from `send_recorded` cannot race between check and await!
@@ -309,10 +315,14 @@ impl ChainWrites {
                     if !self.is_unsettled(tx_hash) {
                         return Ok::<(), LinkError>(());
                     }
+                    let remaining = settle_timeout
+                        .saturating_sub(started.elapsed())
+                        .min(SETTLE_POLL);
+                    let delay = backoff.next_delay(remaining);
                     tokio::select! {
                         biased;
                         () = sleep_notified => {}
-                        () = tokio::time::sleep(SETTLE_POLL) => {}
+                        () = tokio::time::sleep(delay) => {}
                     }
                 }
             })
@@ -549,6 +559,28 @@ mod tests {
         assert!(
             harness.latest_header().await.is_ok(),
             "healthy Anvil node must remain usable after concurrent error settlement"
+        );
+    }
+
+    #[test]
+    fn settle_poll_backoff_respects_cap_and_remaining_deadline() {
+        let mut backoff = PollBackoff::new(1, SETTLE_POLL_CAP_MS);
+        let schedule: Vec<Duration> = (0..7).map(|_| backoff.next_delay(SETTLE_POLL)).collect();
+        assert_eq!(
+            schedule,
+            [
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                SETTLE_POLL,
+                SETTLE_POLL,
+            ]
+        );
+        assert_eq!(
+            backoff.next_delay(Duration::from_millis(7)),
+            Duration::from_millis(7)
         );
     }
 }

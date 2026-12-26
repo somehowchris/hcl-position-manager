@@ -13,6 +13,8 @@
 //!   `code` to `None`; runtime bytecode is always loaded through [`SimStateRead::code_by_hash`].
 
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
@@ -22,13 +24,17 @@ use hpm_sim::{
     OfflineWitnessDb, ReplayCommitMode, ReplayOptions, ReplayTxOutcome, SimAccountInfo,
     SimBytecode, SimError, SimStateRead, derive_subblock_overlay,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::error::ExExCoreError;
 use crate::feed::{CanonicalBlockFrame, OverlayPin};
 
 /// Default bounded request queue depth for [`MdbxSnapshotHandle`] and [`NitroStateHandle`].
 pub const DEFAULT_STATE_CHANNEL_CAPACITY: usize = 256;
+
+/// Default bounded capacity for the cross-block immutable [`SharedCodeCache`] (`B256 ->
+/// SimBytecode`, ~64–96 MiB ceiling at typical 16–24 KiB contracts).
+pub const DEFAULT_IMMUTABLE_CODE_CACHE_CAPACITY: usize = 4_096;
 
 /// Maximum number of contiguous Optimism 200 ms Flashblocks subblocks per 2-second canonical
 /// block (`index 0..10`, i.e., `0..=9`; `SPEC-14 §2.2`).
@@ -75,22 +81,423 @@ pub enum StateReadRequest {
     },
 }
 
-/// Snapshot-pinned read-through cache honoring `TMPO19-13`/`19`, `TMPO19-24`, and `TMPO19-29`.
+/// Shared head-generation pin synchronized between a persistent MDBX bridge owner
+/// (`integrations/hpm-reth-*`) and every [`MdbxSnapshotHandle`] it issues.
+///
+/// Checking [`Self::generation`] on the hot read path is a single lock-free `AtomicU64::load`;
+/// the observed block hash is only read on the cold error path when failing closed with
+/// [`SimError::ReorgDetected`].
+#[derive(Debug)]
+pub struct PersistentHeadPin {
+    active_generation: Arc<AtomicU64>,
+    active_block_hash: Arc<RwLock<B256>>,
+}
+
+impl PersistentHeadPin {
+    /// Creates a new head pin initialized to `(initial_generation, initial_block_hash)`.
+    #[must_use]
+    pub fn new(initial_generation: u64, initial_block_hash: B256) -> Self {
+        Self {
+            active_generation: Arc::new(AtomicU64::new(initial_generation)),
+            active_block_hash: Arc::new(RwLock::new(initial_block_hash)),
+        }
+    }
+
+    /// Cheap `O(1)` shared handle (`Arc::clone`).
+    #[must_use]
+    #[inline]
+    pub fn share(&self) -> Self {
+        Self {
+            active_generation: Arc::clone(&self.active_generation),
+            active_block_hash: Arc::clone(&self.active_block_hash),
+        }
+    }
+
+    /// Advances the active generation monotonically, publishes `new_block_hash`, and returns the
+    /// newly assigned generation (immediately invalidating all older snapshot handles).
+    pub fn advance(&self, new_block_hash: B256) -> u64 {
+        *self.active_block_hash.write() = new_block_hash;
+        self.active_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Returns the currently active head generation.
+    #[must_use]
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.active_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently active canonical block hash (or `B256::ZERO` when released).
+    #[must_use]
+    #[inline]
+    pub fn block_hash(&self) -> B256 {
+        *self.active_block_hash.read()
+    }
+}
+
+impl Clone for PersistentHeadPin {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+
+/// Message dispatched from [`MdbxSnapshotHandle`] or a persistent MDBX bridge owner to a single
+/// long-lived Reth MDBX worker thread (`integrations/hpm-reth-*`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-variant persistent MDBX bridge protocol (zero dyn)"
+)]
+#[derive(Debug)]
+pub enum PersistentBridgeMessage {
+    /// Serve a head-generation-pinned [`StateReadRequest`] against the currently pinned provider.
+    Read {
+        /// Monotonic head generation this snapshot handle was pinned to.
+        head_generation: u64,
+        /// Canonical block hash this snapshot handle was pinned to (for fail-closed diagnostics).
+        expected_block_hash: B256,
+        /// Concrete state read operation.
+        request: StateReadRequest,
+    },
+    /// Wake the persistent worker to apply a queued head switch, head release, or shutdown
+    /// transition in-place and acknowledge once the prior provider has been dropped.
+    SwitchHead {
+        /// One-shot acknowledgment sent after the worker swaps or drops the pinned provider.
+        ack: mpsc::SyncSender<()>,
+    },
+}
+
+#[derive(Debug)]
+struct LruNode {
+    key: B256,
+    value: SimBytecode,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Zero-`unsafe`, O(1) bounded LRU map storing cryptographically verified `B256 -> SimBytecode`.
+#[derive(Debug)]
+struct BoundedCodeLru {
+    capacity: usize,
+    index: HashMap<B256, usize>,
+    nodes: Vec<LruNode>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl BoundedCodeLru {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let Some(node) = self.nodes.get(idx) else {
+            return;
+        };
+        let prev = node.prev;
+        let next = node.next;
+        if let Some(p) = prev {
+            if let Some(prev_node) = self.nodes.get_mut(p) {
+                prev_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(next_node) = self.nodes.get_mut(n) {
+                next_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node_mut) = self.nodes.get_mut(idx) {
+            node_mut.prev = None;
+            node_mut.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node_mut) = self.nodes.get_mut(idx) {
+            node_mut.prev = None;
+            node_mut.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(head_node) = self.nodes.get_mut(h) {
+                head_node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front(idx);
+    }
+
+    #[inline]
+    fn peek(&self, key: &B256) -> Option<(usize, SimBytecode)> {
+        let &idx = self.index.get(key)?;
+        let node = self.nodes.get(idx)?;
+        Some((idx, node.value.share()))
+    }
+
+    fn insert(&mut self, key: B256, value: SimBytecode) {
+        if let Some(&existing_idx) = self.index.get(&key) {
+            if let Some(node) = self.nodes.get_mut(existing_idx) {
+                node.value = value;
+            }
+            self.move_to_front(existing_idx);
+            return;
+        }
+        if self.nodes.len() < self.capacity {
+            let idx = self.nodes.len();
+            self.nodes.push(LruNode {
+                key,
+                value,
+                prev: None,
+                next: None,
+            });
+            self.index.insert(key, idx);
+            self.push_front(idx);
+            return;
+        }
+        if let Some(evict_idx) = self.tail {
+            self.detach(evict_idx);
+            if let Some(node) = self.nodes.get_mut(evict_idx) {
+                let evicted_key = node.key;
+                self.index.remove(&evicted_key);
+                node.key = key;
+                node.value = value;
+                self.index.insert(key, evict_idx);
+                self.push_front(evict_idx);
+            }
+        }
+    }
+}
+
+/// Bounded cross-block immutable bytecode cache (`B256 -> SimBytecode`) shared across sequential
+/// canonical blocks and chain reorgs (`SPEC-14`, `SPEC-15`).
+///
+/// Keyed strictly by cryptographic `keccak256(bytecode)`: entries are verified via
+/// [`SimBytecode::verify_code_hash`] before publication, checked on the caller side BEFORE
+/// crossing the MDBX worker channel, and returned via O(1) [`SimBytecode::share`]. Mutable
+/// account, storage, and block-hash state NEVER lives here.
+#[derive(Debug)]
+pub struct SharedCodeCache {
+    inner: Arc<RwLock<BoundedCodeLru>>,
+}
+
+impl Default for SharedCodeCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_IMMUTABLE_CODE_CACHE_CAPACITY)
+    }
+}
+
+impl SharedCodeCache {
+    /// Creates an empty bounded cross-block immutable bytecode cache holding up to `capacity`
+    /// distinct verified `B256 -> SimBytecode` entries (minimum `1`).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(BoundedCodeLru::new(capacity))),
+        }
+    }
+
+    /// Cheap `O(1)` shared handle (`Arc::clone`).
+    #[must_use]
+    #[inline]
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Looks up a verified bytecode by `code_hash` under a shared read lock, returning an `O(1)`
+    /// [`SimBytecode::share`] handle on hit and promoting non-head hits to MRU when uncontended.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, code_hash: &B256) -> Option<SimBytecode> {
+        let (idx, code, already_head) = {
+            let guard = self.inner.read();
+            let (idx, code) = guard.peek(code_hash)?;
+            (idx, code, guard.head == Some(idx))
+        };
+        if !already_head
+            && let Some(mut write_guard) = self.inner.try_write()
+            && write_guard.index.get(code_hash) == Some(&idx)
+        {
+            write_guard.move_to_front(idx);
+        }
+        Some(code)
+    }
+
+    /// Cryptographically verifies `keccak256(code) == code_hash` once and inserts `(code_hash,
+    /// code)` into the bounded LRU cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::VerificationFailed`] (`E3031`) if `code` disagrees with `code_hash`.
+    pub fn insert_verified(&self, code_hash: B256, code: SimBytecode) -> Result<(), SimError> {
+        if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+            return Ok(());
+        }
+        code.verify_code_hash(code_hash)?;
+        self.inner.write().insert(code_hash, code);
+        Ok(())
+    }
+
+    /// Returns the number of cached verified bytecodes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.read().index.len()
+    }
+
+    /// Returns `true` iff no verified bytecodes are currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.read().index.is_empty()
+    }
+
+    /// Returns the maximum number of entries retained by this cache.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.read().capacity
+    }
+}
+
+impl Clone for SharedCodeCache {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+
+type WaiterMap<K, T> = Mutex<HashMap<K, Vec<mpsc::SyncSender<Result<T, SimError>>>>>;
+
+/// Block-scoped snapshot-pinned read-through cache for mutable state (`accounts`, `storage`,
+/// `block_hashes`) with independent per-table `RwLock`s honoring `TMPO19-13`/`19`, `TMPO19-24`,
+/// and `TMPO19-29`.
+///
+/// Immutable verified contract bytecodes live separately in [`SharedCodeCache`] so they survive
+/// across blocks and reorgs without redundant MDBX fetches or `keccak256` hashing.
 #[derive(Debug, Default)]
 struct PinnedReadCache {
-    accounts: HashMap<Address, Option<SimAccountInfo>>,
-    code_by_hash: HashMap<B256, SimBytecode>,
-    storage: HashMap<(Address, U256), U256>,
-    block_hashes: HashMap<u64, B256>,
+    accounts: RwLock<HashMap<Address, Option<SimAccountInfo>>>,
+    storage: RwLock<HashMap<(Address, U256), U256>>,
+    block_hashes: RwLock<HashMap<u64, B256>>,
 }
 
 impl PinnedReadCache {
-    fn clear(&mut self) {
-        self.accounts.clear();
-        self.code_by_hash.clear();
-        self.storage.clear();
-        self.block_hashes.clear();
+    fn clear(&self) {
+        self.accounts.write().clear();
+        self.storage.write().clear();
+        self.block_hashes.write().clear();
     }
+}
+
+/// Keyed in-flight miss coalescing maps preventing concurrent candidate workers from dispatching
+/// duplicate worker-channel requests for the same cold key.
+#[derive(Debug, Default)]
+struct InFlightCoalescer {
+    basic: WaiterMap<Address, Option<SimAccountInfo>>,
+    code: WaiterMap<B256, SimBytecode>,
+    storage: WaiterMap<(Address, U256), U256>,
+    block_hash: WaiterMap<u64, B256>,
+}
+
+enum CoalesceStep<T> {
+    Hit(T),
+    Follower(mpsc::Receiver<Result<T, SimError>>),
+    Leader,
+}
+
+fn duplicate_sim_error(err: &SimError) -> SimError {
+    match err {
+        SimError::RpcUnavailable {
+            chain,
+            block_hash,
+            reason,
+        } => SimError::RpcUnavailable {
+            chain: *chain,
+            block_hash: *block_hash,
+            reason: String::from(reason.as_str()),
+        },
+        SimError::ReorgDetected { expected, observed } => SimError::ReorgDetected {
+            expected: *expected,
+            observed: *observed,
+        },
+        SimError::MissingWitness { key } => SimError::MissingWitness {
+            key: String::from(key.as_str()),
+        },
+        SimError::VerificationFailed {
+            code,
+            address,
+            detail,
+        } => SimError::VerificationFailed {
+            code: *code,
+            address: *address,
+            detail: String::from(detail.as_str()),
+        },
+        other => SimError::EvmExecutionError(other.to_string()),
+    }
+}
+
+fn begin_coalesced_lookup<K: Eq + Hash, T>(
+    in_flight: &WaiterMap<K, T>,
+    key: K,
+    recheck_cache: impl FnOnce() -> Option<T>,
+) -> CoalesceStep<T> {
+    let mut guard = in_flight.lock();
+    if let Some(hit) = recheck_cache() {
+        return CoalesceStep::Hit(hit);
+    }
+    if let Some(waiters) = guard.get_mut(&key) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        waiters.push(tx);
+        return CoalesceStep::Follower(rx);
+    }
+    guard.insert(key, Vec::new());
+    CoalesceStep::Leader
+}
+
+fn finish_coalesced_lookup<K: Eq + Hash, T>(
+    in_flight: &WaiterMap<K, T>,
+    key: &K,
+    result: &Result<T, SimError>,
+    share_ok: impl Fn(&T) -> T,
+) {
+    let waiters = in_flight.lock().remove(key).unwrap_or_default();
+    for waiter in waiters {
+        let msg = match result {
+            Ok(val) => Ok(share_ok(val)),
+            Err(err) => Err(duplicate_sim_error(err)),
+        };
+        let _ = waiter.send(msg);
+    }
+}
+
+#[derive(Debug)]
+enum StateWorkerSender {
+    Direct(mpsc::SyncSender<StateReadRequest>),
+    Persistent {
+        tx: mpsc::SyncSender<PersistentBridgeMessage>,
+        head_generation: u64,
+        head_pin: PersistentHeadPin,
+    },
 }
 
 /// Shared interior for channel-backed canonical state handles ([`MdbxSnapshotHandle`] and
@@ -101,8 +508,11 @@ struct ChannelStateInner {
     chain: Chain,
     block_number: u64,
     block_hash: B256,
-    tx: mpsc::SyncSender<StateReadRequest>,
-    cache: RwLock<PinnedReadCache>,
+    sender: StateWorkerSender,
+    cache: PinnedReadCache,
+    code_cache: SharedCodeCache,
+    in_flight: InFlightCoalescer,
+    cache_epoch: AtomicU64,
 }
 
 impl ChannelStateInner {
@@ -112,14 +522,92 @@ impl ChannelStateInner {
         block_number: u64,
         block_hash: B256,
         tx: mpsc::SyncSender<StateReadRequest>,
+        code_cache: SharedCodeCache,
     ) -> Self {
         Self {
             backend_label,
             chain,
             block_number,
             block_hash,
-            tx,
-            cache: RwLock::new(PinnedReadCache::default()),
+            sender: StateWorkerSender::Direct(tx),
+            cache: PinnedReadCache::default(),
+            code_cache,
+            in_flight: InFlightCoalescer::default(),
+            cache_epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs head-generation-pinned persistent worker handle sharing immutable code cache"
+    )]
+    fn new_persistent(
+        backend_label: &'static str,
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        head_generation: u64,
+        head_pin: PersistentHeadPin,
+        tx: mpsc::SyncSender<PersistentBridgeMessage>,
+        code_cache: SharedCodeCache,
+    ) -> Self {
+        Self {
+            backend_label,
+            chain,
+            block_number,
+            block_hash,
+            sender: StateWorkerSender::Persistent {
+                tx,
+                head_generation,
+                head_pin,
+            },
+            cache: PinnedReadCache::default(),
+            code_cache,
+            in_flight: InFlightCoalescer::default(),
+            cache_epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn ensure_head_current(&self) -> Result<(), SimError> {
+        if let StateWorkerSender::Persistent {
+            head_generation,
+            head_pin,
+            ..
+        } = &self.sender
+            && head_pin.generation() != *head_generation
+        {
+            return Err(SimError::ReorgDetected {
+                expected: self.block_hash,
+                observed: head_pin.block_hash(),
+            });
+        }
+        Ok(())
+    }
+
+    fn send_request(&self, op: &'static str, request: StateReadRequest) -> Result<(), SimError> {
+        match &self.sender {
+            StateWorkerSender::Direct(tx) => {
+                tx.send(request).map_err(|_| self.disconnected_error(op))
+            }
+            StateWorkerSender::Persistent {
+                tx,
+                head_generation,
+                head_pin,
+            } => {
+                if head_pin.generation() != *head_generation {
+                    return Err(SimError::ReorgDetected {
+                        expected: self.block_hash,
+                        observed: head_pin.block_hash(),
+                    });
+                }
+                tx.send(PersistentBridgeMessage::Read {
+                    head_generation: *head_generation,
+                    expected_block_hash: self.block_hash,
+                    request,
+                })
+                .map_err(|_| self.disconnected_error(op))
+            }
         }
     }
 
@@ -135,122 +623,219 @@ impl ChannelStateInner {
     }
 
     fn clear_cache(&self) {
-        self.cache.write().clear();
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.cache.clear();
     }
 
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        {
-            let guard = self.cache.read();
-            if let Some(cached) = guard.accounts.get(&address) {
-                return Ok(cached.as_ref().map(SimAccountInfo::without_code));
-            }
+        self.ensure_head_current()?;
+        if let Some(cached) = self.cache.accounts.read().get(&address) {
+            return Ok(cached.as_ref().map(SimAccountInfo::without_code));
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::BasicAccount {
-                address,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("basic_account"))?;
-        let fetched = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("basic_account"))??;
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.basic, address, || {
+            self.cache
+                .accounts
+                .read()
+                .get(&address)
+                .map(|cached| cached.as_ref().map(SimAccountInfo::without_code))
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("basic_account"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
 
-        let mut extracted_code: Option<(B256, SimBytecode)> = None;
-        let normalized = fetched.map(|info| {
-            let stripped = info.without_code();
-            if let Some(code) = info.code {
-                let hash = stripped.normalized_code_hash();
-                if hash != KECCAK256_EMPTY {
-                    code.seed_hash(hash);
-                    extracted_code = Some((hash, code));
+        let outcome = (|| -> Result<Option<SimAccountInfo>, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.send_request(
+                "basic_account",
+                StateReadRequest::BasicAccount {
+                    address,
+                    reply: reply_tx,
+                },
+            )?;
+            let fetched = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("basic_account"))??;
+
+            let mut extracted_code: Option<(B256, SimBytecode)> = None;
+            let normalized = match fetched {
+                Some(info) => {
+                    let stripped = info.without_code();
+                    if let Some(code) = info.code {
+                        let hash = stripped.normalized_code_hash();
+                        if hash != KECCAK256_EMPTY {
+                            code.verify_code_hash(hash)?;
+                            extracted_code = Some((hash, code));
+                        }
+                    }
+                    Some(stripped)
                 }
-            }
-            stripped
-        });
+                None => None,
+            };
 
-        let result = normalized.as_ref().map(SimAccountInfo::without_code);
-        {
-            let mut guard = self.cache.write();
-            if let Some((hash, code)) = extracted_code {
-                guard.code_by_hash.insert(hash, code);
+            let result = normalized.as_ref().map(SimAccountInfo::without_code);
+            if self.cache_epoch.load(Ordering::Acquire) == epoch
+                && self.ensure_head_current().is_ok()
+            {
+                // Publish verified bytecode BEFORE account metadata so readers observing a
+                // code_hash never miss an already-fetched contract (`TMPO19-29`).
+                if let Some((hash, code)) = extracted_code {
+                    let _ = self.code_cache.insert_verified(hash, code);
+                }
+                self.cache.accounts.write().insert(address, normalized);
             }
-            guard.accounts.insert(address, normalized);
-        }
-        Ok(result)
+            Ok(result)
+        })();
+
+        finish_coalesced_lookup(&self.in_flight.basic, &address, &outcome, |opt| {
+            opt.as_ref().map(SimAccountInfo::without_code)
+        });
+        outcome
     }
 
     fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
         if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
             return Ok(SimBytecode::empty());
         }
-        {
-            let guard = self.cache.read();
-            if let Some(code) = guard.code_by_hash.get(&code_hash) {
-                return Ok(code.share());
-            }
+        // Fast caller-side immutable cache hit BEFORE touching the worker thread channel.
+        if let Some(code) = self.code_cache.get(&code_hash) {
+            return Ok(code);
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::CodeByHash {
-                code_hash,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("code_by_hash"))?;
-        let fetched = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("code_by_hash"))??;
-        fetched.seed_hash(code_hash);
-        let shared = fetched.share();
-        self.cache.write().code_by_hash.insert(code_hash, fetched);
-        Ok(shared)
+        self.ensure_head_current()?;
+        match begin_coalesced_lookup(&self.in_flight.code, code_hash, || {
+            self.code_cache.get(&code_hash)
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("code_by_hash"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
+
+        let outcome = (|| -> Result<SimBytecode, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.send_request(
+                "code_by_hash",
+                StateReadRequest::CodeByHash {
+                    code_hash,
+                    reply: reply_tx,
+                },
+            )?;
+            let fetched = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("code_by_hash"))??;
+            // Cryptographically verify keccak256(raw) == code_hash once (O(1) OnceLock load if
+            // the bridge worker already verified via `SimBytecode::from_stored_verified`).
+            fetched.verify_code_hash(code_hash)?;
+            let shared = fetched.share();
+            self.code_cache.inner.write().insert(code_hash, fetched);
+            Ok(shared)
+        })();
+
+        finish_coalesced_lookup(
+            &self.in_flight.code,
+            &code_hash,
+            &outcome,
+            SimBytecode::share,
+        );
+        outcome
     }
 
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
-        {
-            let guard = self.cache.read();
-            if let Some(&val) = guard.storage.get(&(address, slot)) {
-                return Ok(val);
-            }
+        self.ensure_head_current()?;
+        let key = (address, slot);
+        if let Some(&val) = self.cache.storage.read().get(&key) {
+            return Ok(val);
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::StorageAt {
-                address,
-                slot,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("storage_at"))?;
-        let val = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("storage_at"))??;
-        self.cache.write().storage.insert((address, slot), val);
-        Ok(val)
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.storage, key, || {
+            self.cache.storage.read().get(&key).copied()
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("storage_at"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
+
+        let outcome = (|| -> Result<U256, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.send_request(
+                "storage_at",
+                StateReadRequest::StorageAt {
+                    address,
+                    slot,
+                    reply: reply_tx,
+                },
+            )?;
+            let val = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("storage_at"))??;
+            if self.cache_epoch.load(Ordering::Acquire) == epoch
+                && self.ensure_head_current().is_ok()
+            {
+                self.cache.storage.write().insert(key, val);
+            }
+            Ok(val)
+        })();
+
+        finish_coalesced_lookup(&self.in_flight.storage, &key, &outcome, |v| *v);
+        outcome
     }
 
     fn block_hash(&self, number: u64) -> Result<B256, SimError> {
-        {
-            let guard = self.cache.read();
-            if let Some(&hash) = guard.block_hashes.get(&number) {
-                return Ok(hash);
-            }
+        self.ensure_head_current()?;
+        if let Some(&hash) = self.cache.block_hashes.read().get(&number) {
+            return Ok(hash);
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::BlockHash {
-                number,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("block_hash"))?;
-        let hash = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("block_hash"))??;
-        self.cache.write().block_hashes.insert(number, hash);
-        Ok(hash)
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.block_hash, number, || {
+            self.cache.block_hashes.read().get(&number).copied()
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("block_hash"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
+
+        let outcome = (|| -> Result<B256, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.send_request(
+                "block_hash",
+                StateReadRequest::BlockHash {
+                    number,
+                    reply: reply_tx,
+                },
+            )?;
+            let hash = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("block_hash"))??;
+            if self.cache_epoch.load(Ordering::Acquire) == epoch
+                && self.ensure_head_current().is_ok()
+            {
+                self.cache.block_hashes.write().insert(number, hash);
+            }
+            Ok(hash)
+        })();
+
+        finish_coalesced_lookup(&self.in_flight.block_hash, &number, &outcome, |h| *h);
+        outcome
     }
 }
 
@@ -270,8 +855,30 @@ impl MdbxSnapshotHandle {
         block_hash: B256,
         capacity: usize,
     ) -> (Self, mpsc::Receiver<StateReadRequest>) {
+        Self::channel_pair_with_code_cache(
+            chain,
+            block_number,
+            block_hash,
+            capacity,
+            SharedCodeCache::default(),
+        )
+    }
+
+    /// Creates a bounded synchronous request/reply channel pair sharing a cross-block immutable
+    /// [`SharedCodeCache`].
+    #[must_use]
+    pub fn channel_pair_with_code_cache(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        capacity: usize,
+        code_cache: SharedCodeCache,
+    ) -> (Self, mpsc::Receiver<StateReadRequest>) {
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
-        (Self::new(chain, block_number, block_hash, tx), rx)
+        (
+            Self::with_code_cache(chain, block_number, block_hash, tx, code_cache),
+            rx,
+        )
     }
 
     /// Wraps an existing bounded request sender pinned to `(chain, block_number, block_hash)`.
@@ -282,6 +889,25 @@ impl MdbxSnapshotHandle {
         block_hash: B256,
         tx: mpsc::SyncSender<StateReadRequest>,
     ) -> Self {
+        Self::with_code_cache(
+            chain,
+            block_number,
+            block_hash,
+            tx,
+            SharedCodeCache::default(),
+        )
+    }
+
+    /// Wraps an existing bounded request sender pinned to `(chain, block_number, block_hash)`
+    /// while sharing a cross-block immutable [`SharedCodeCache`].
+    #[must_use]
+    pub fn with_code_cache(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        tx: mpsc::SyncSender<StateReadRequest>,
+        code_cache: SharedCodeCache,
+    ) -> Self {
         Self {
             inner: Arc::new(ChannelStateInner::new(
                 "mdbx-local",
@@ -289,6 +915,34 @@ impl MdbxSnapshotHandle {
                 block_number,
                 block_hash,
                 tx,
+                code_cache,
+            )),
+        }
+    }
+
+    /// Wraps a long-lived persistent MDBX worker channel pinned to `(chain, block_number,
+    /// block_hash, head_generation)` with a fresh block-scoped mutable cache and a shared
+    /// cross-block immutable [`SharedCodeCache`].
+    #[must_use]
+    pub fn from_persistent(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        head_generation: u64,
+        head_pin: PersistentHeadPin,
+        tx: mpsc::SyncSender<PersistentBridgeMessage>,
+        code_cache: SharedCodeCache,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ChannelStateInner::new_persistent(
+                "mdbx-local",
+                chain,
+                block_number,
+                block_hash,
+                head_generation,
+                head_pin,
+                tx,
+                code_cache,
             )),
         }
     }
@@ -299,6 +953,12 @@ impl MdbxSnapshotHandle {
         Self {
             inner: Arc::clone(&self.inner),
         }
+    }
+
+    /// Returns a shared handle to this snapshot's cross-block immutable [`SharedCodeCache`].
+    #[must_use]
+    pub fn code_cache(&self) -> SharedCodeCache {
+        self.inner.code_cache.share()
     }
 
     /// Returns the pinned network [`Chain`].
@@ -319,7 +979,8 @@ impl MdbxSnapshotHandle {
         self.inner.block_hash
     }
 
-    /// Clears all locally cached reads (`TMPO19-24`).
+    /// Clears all block-scoped cached reads (`accounts`, `storage`, `block_hashes`; `TMPO19-24`)
+    /// while preserving cryptographically immutable verified bytecodes in [`SharedCodeCache`].
     pub fn clear_cache(&self) {
         self.inner.clear_cache();
     }
@@ -385,6 +1046,7 @@ impl NitroStateHandle {
                 block_number,
                 block_hash,
                 tx,
+                SharedCodeCache::default(),
             )),
         }
     }
@@ -465,6 +1127,17 @@ pub enum CanonicalStateReader {
 }
 
 impl CanonicalStateReader {
+    /// Cheap `O(1)` shared handle (`Arc::clone` across all four concrete backends).
+    #[must_use]
+    pub fn share(&self) -> Self {
+        match self {
+            Self::MdbxLocal(handle) => Self::MdbxLocal(handle.share()),
+            Self::NitroLocalIpc(handle) => Self::NitroLocalIpc(handle.share()),
+            Self::ErpcPinned(fork_db) => Self::ErpcPinned(fork_db.share()),
+            Self::InMemoryFixture(witness) => Self::InMemoryFixture(witness.share()),
+        }
+    }
+
     /// Flushes any cached reads held by the active canonical backend (`TMPO19-24`).
     pub fn clear_cache(&self) {
         match self {
@@ -1487,5 +2160,274 @@ mod tests {
                 .balance,
             U256::ZERO
         );
+    }
+
+    #[test]
+    fn mdbx_snapshot_handle_coalesces_concurrent_cold_reads_into_single_worker_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use std::time::Duration;
+
+        let (handle, rx) = MdbxSnapshotHandle::channel_pair(
+            Chain::EthereumMainnet,
+            21_000_000,
+            B256::repeat_byte(0xAA),
+            16,
+        );
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls_bg = Arc::clone(&worker_calls);
+        let target_addr = Address::repeat_byte(0x42);
+        let target_slot = U256::from(8u64);
+        let expected_val = U256::from(0xDEAD_BEEF_u64);
+
+        let worker = thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                worker_calls_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                thread::sleep(Duration::from_millis(25));
+                match req {
+                    StateReadRequest::StorageAt { reply, .. } => {
+                        let _ = reply.send(Ok(expected_val));
+                    }
+                    StateReadRequest::BasicAccount { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    StateReadRequest::CodeByHash { reply, .. } => {
+                        let _ = reply.send(Ok(SimBytecode::empty()));
+                    }
+                    StateReadRequest::BlockHash { reply, .. } => {
+                        let _ = reply.send(Ok(B256::ZERO));
+                    }
+                }
+            }
+        });
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut threads = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let h = handle.share();
+            let b = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                b.wait();
+                h.storage_at(target_addr, target_slot)
+                    .expect("coalesced storage read")
+            }));
+        }
+        for t in threads {
+            assert_eq!(t.join().expect("reader thread"), expected_val);
+        }
+        drop(handle);
+        worker.join().expect("worker join");
+
+        assert_eq!(
+            worker_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "4 concurrent cold reads on the same key must coalesce into exactly 1 worker request"
+        );
+    }
+
+    #[test]
+    fn shared_code_cache_bounded_lru_evicts_oldest_and_rejects_forged_bytecode() {
+        use alloy_primitives::keccak256;
+
+        let cache = SharedCodeCache::new(2);
+        assert_eq!(cache.capacity(), 2);
+        assert!(cache.is_empty());
+
+        let b1 = Bytes::from_static(&[0x60, 0x01, 0x00]);
+        let h1 = keccak256(&b1);
+        let b2 = Bytes::from_static(&[0x60, 0x02, 0x00]);
+        let h2 = keccak256(&b2);
+        let b3 = Bytes::from_static(&[0x60, 0x03, 0x00]);
+        let h3 = keccak256(&b3);
+
+        // Forged digest MUST fail closed with E3031 and never enter the cache.
+        let forged_err = cache
+            .insert_verified(h2, SimBytecode::from_stored(Bytes::clone(&b1)))
+            .expect_err("forged digest must be rejected");
+        assert!(matches!(
+            forged_err,
+            SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                ..
+            }
+        ));
+        assert!(cache.is_empty());
+
+        cache
+            .insert_verified(h1, SimBytecode::from_stored(Bytes::clone(&b1)))
+            .expect("insert h1");
+        cache
+            .insert_verified(h2, SimBytecode::from_stored(Bytes::clone(&b2)))
+            .expect("insert h2");
+        assert_eq!(cache.len(), 2);
+
+        // Touch h1 to promote it to MRU so h2 becomes LRU.
+        assert_eq!(
+            cache.get(&h1).expect("hit h1").original_byte_slice(),
+            b1.as_ref()
+        );
+
+        // Inserting h3 evicts LRU (h2), keeping h1 and h3.
+        cache
+            .insert_verified(h3, SimBytecode::from_stored(Bytes::clone(&b3)))
+            .expect("insert h3");
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&h2).is_none(), "LRU entry h2 must be evicted");
+        assert_eq!(
+            cache.get(&h1).expect("h1 retained").original_byte_slice(),
+            b1.as_ref()
+        );
+        assert_eq!(
+            cache.get(&h3).expect("h3 retained").original_byte_slice(),
+            b3.as_ref()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end persistent MDBX handle test covering cold miss, E3031 forged rejection, head advance, and warm cross-block hit"
+    )]
+    fn persistent_mdbx_handle_reuses_code_cache_across_heads_and_fails_closed_on_stale_reads() {
+        use alloy_primitives::keccak256;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let code_bytes = Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x00]);
+        let code_hash = keccak256(&code_bytes);
+        let forged_hash = B256::repeat_byte(0xcc);
+        let addr = Address::repeat_byte(0x33);
+        let slot = U256::from(1u64);
+
+        let (tx, rx) = mpsc::sync_channel::<PersistentBridgeMessage>(16);
+        let head_pin = PersistentHeadPin::new(1, B256::repeat_byte(0x11));
+        let code_cache = SharedCodeCache::new(64);
+        let code_worker_hits = Arc::new(AtomicUsize::new(0));
+        let code_worker_hits_bg = Arc::clone(&code_worker_hits);
+        let code_bytes_bg = Bytes::clone(&code_bytes);
+
+        let worker = thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    PersistentBridgeMessage::SwitchHead { ack } => {
+                        let _ = ack.send(());
+                    }
+                    PersistentBridgeMessage::Read { request, .. } => match request {
+                        StateReadRequest::CodeByHash {
+                            code_hash: req_hash,
+                            reply,
+                        } => {
+                            code_worker_hits_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                            // Deliberately return code_bytes even for forged_hash to prove caller
+                            // verifies keccak256 and rejects forged responses fail-closed.
+                            let _ = req_hash;
+                            let _ = reply
+                                .send(Ok(SimBytecode::from_stored(Bytes::clone(&code_bytes_bg))));
+                        }
+                        StateReadRequest::StorageAt { reply, .. } => {
+                            let _ = reply.send(Ok(U256::from(77u64)));
+                        }
+                        StateReadRequest::BasicAccount { reply, .. } => {
+                            let _ = reply.send(Ok(Some(SimAccountInfo::new(
+                                U256::from(5u64),
+                                1,
+                                code_hash,
+                                None,
+                            ))));
+                        }
+                        StateReadRequest::BlockHash { reply, .. } => {
+                            let _ = reply.send(Ok(B256::repeat_byte(0x10)));
+                        }
+                    },
+                }
+            }
+        });
+
+        let handle_blk1 = MdbxSnapshotHandle::from_persistent(
+            Chain::Base,
+            100,
+            B256::repeat_byte(0x11),
+            1,
+            head_pin.share(),
+            tx.clone(),
+            code_cache.share(),
+        );
+
+        // Cold code fetch hits worker once and caches verified bytecode.
+        let fetched1 = handle_blk1.code_by_hash(code_hash).expect("cold fetch");
+        assert_eq!(fetched1.original_byte_slice(), code_bytes.as_ref());
+        assert_eq!(code_worker_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Forged worker response MUST fail closed with E3031 and NOT poison SharedCodeCache.
+        let forged_res = handle_blk1.code_by_hash(forged_hash);
+        assert!(matches!(
+            forged_res,
+            Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                ..
+            })
+        ));
+        assert!(code_cache.get(&forged_hash).is_none());
+        assert_eq!(code_worker_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // Populate mutable caches at block 100.
+        assert_eq!(
+            handle_blk1.storage_at(addr, slot).expect("storage blk1"),
+            U256::from(77u64)
+        );
+        assert!(
+            handle_blk1
+                .basic_account(addr)
+                .expect("account blk1")
+                .is_some()
+        );
+        assert_eq!(
+            handle_blk1.block_hash(99).expect("block_hash blk1"),
+            B256::repeat_byte(0x10)
+        );
+
+        // Advance head generation (simulating head switch / reorg to block 101).
+        let gen2 = head_pin.advance(B256::repeat_byte(0x22));
+        assert_eq!(gen2, 2);
+
+        // Stale block-100 handle MUST fail closed with ReorgDetected on every mutable read!
+        assert!(matches!(
+            handle_blk1.basic_account(addr),
+            Err(SimError::ReorgDetected { expected, observed })
+                if expected == B256::repeat_byte(0x11) && observed == B256::repeat_byte(0x22)
+        ));
+        assert!(matches!(
+            handle_blk1.storage_at(addr, slot),
+            Err(SimError::ReorgDetected { .. })
+        ));
+        assert!(matches!(
+            handle_blk1.block_hash(99),
+            Err(SimError::ReorgDetected { .. })
+        ));
+
+        // Fresh block-101 handle sharing code_cache gets caller-side hit with ZERO worker traffic!
+        let handle_blk2 = MdbxSnapshotHandle::from_persistent(
+            Chain::Base,
+            101,
+            B256::repeat_byte(0x22),
+            gen2,
+            head_pin.share(),
+            tx,
+            code_cache.share(),
+        );
+        handle_blk2.clear_cache();
+        let fetched2 = handle_blk2
+            .code_by_hash(code_hash)
+            .expect("warm cross-block hit");
+        assert_eq!(fetched2.original_byte_slice(), code_bytes.as_ref());
+        assert_eq!(
+            code_worker_hits.load(AtomicOrdering::SeqCst),
+            2,
+            "cross-block code_by_hash hit must bypass worker channel completely"
+        );
+
+        drop(handle_blk1);
+        drop(handle_blk2);
+        worker.join().expect("worker join");
     }
 }

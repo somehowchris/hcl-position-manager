@@ -1,12 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use hpm_kernel::{mul_div_ceil_u64, mul_div_floor_u64, pro_rata_allocate_u128};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    language::{Asset, BPS, Finance, Leg, Role, Strategy, Trigger},
+    language::{Allocation, Asset, BPS, Finance, Leg, Role, Strategy, Trigger},
 };
+
+const INDEX_THRESHOLD: usize = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,9 +214,160 @@ pub(crate) struct FinancePreview<'a> {
 struct AllocationInput<'a> {
     name: &'a str,
     source: &'a str,
-    target: Leg<'a>,
+    target_name: &'a str,
+    target_role: Role,
     receipt: Option<&'a str>,
     amount: u64,
+    carry_bps: u64,
+    target_horizon_return_bps: u64,
+    target_balance: u64,
+}
+
+enum LegIndex<'a> {
+    Small,
+    Indexed {
+        lot_assets: Vec<Asset<'a>>,
+        legs: HashMap<&'a str, (&'a LegState, Range<usize>)>,
+    },
+}
+
+impl<'a> LegIndex<'a> {
+    fn leg_state(&self, snapshot: &'a Snapshot, leg: Leg<'a>) -> Result<&'a LegState> {
+        if let Self::Indexed { legs, .. } = self
+            && let Some((state, _)) = legs.get(leg.name)
+        {
+            return Ok(state);
+        }
+        snapshot.leg(leg)
+    }
+}
+
+enum ReceiptDeduper<'a> {
+    Small(Vec<&'a str>),
+    Large(HashSet<&'a str>),
+}
+
+impl<'a> ReceiptDeduper<'a> {
+    fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    fn insert(&mut self, receipt: &'a str) -> bool {
+        match self {
+            Self::Small(items) => {
+                if items.contains(&receipt) {
+                    return false;
+                }
+                if items.len() < INDEX_THRESHOLD {
+                    items.push(receipt);
+                    return true;
+                }
+                let mut set = HashSet::with_capacity(64);
+                for existing in items.drain(..) {
+                    set.insert(existing);
+                }
+                set.insert(receipt);
+                *self = Self::Large(set);
+                true
+            }
+            Self::Large(set) => set.insert(receipt),
+        }
+    }
+}
+
+struct BatchCollector<'a> {
+    batches: Vec<(Asset<'a>, Asset<'a>, Vec<AllocationInput<'a>>)>,
+    index: Option<HashMap<(&'a str, &'a str), usize>>,
+    initial_batch_cap: usize,
+}
+
+impl<'a> BatchCollector<'a> {
+    fn new(use_index: bool) -> Self {
+        Self {
+            batches: Vec::new(),
+            index: use_index.then(|| HashMap::with_capacity(16)),
+            initial_batch_cap: if use_index { 128 } else { 4 },
+        }
+    }
+
+    fn push(&mut self, source: Asset<'a>, target: Asset<'a>, input: AllocationInput<'a>) {
+        if let Some(index) = self.index.as_mut() {
+            let key = (source.name, target.name);
+            let idx = *index.entry(key).or_insert_with(|| {
+                let next = self.batches.len();
+                self.batches
+                    .push((source, target, Vec::with_capacity(self.initial_batch_cap)));
+                next
+            });
+            if let Some((_, _, orders)) = self.batches.get_mut(idx) {
+                orders.push(input);
+            }
+            return;
+        }
+        if let Some((_, _, orders)) = self
+            .batches
+            .iter_mut()
+            .find(|(s, t, _)| *s == source && *t == target)
+        {
+            orders.push(input);
+        } else {
+            let mut orders = Vec::with_capacity(self.initial_batch_cap);
+            orders.push(input);
+            self.batches.push((source, target, orders));
+        }
+    }
+
+    fn into_sorted(mut self) -> Vec<(Asset<'a>, Asset<'a>, Vec<AllocationInput<'a>>)> {
+        if self.batches.len() > 1 {
+            self.batches.sort_by_key(|(s, t, _)| (*s, *t));
+        }
+        self.batches
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_allocation_lot<'a>(
+    allocation: &Allocation<'a>,
+    lot_idx: usize,
+    lot: &Lot<'a>,
+    asset: Asset<'a>,
+    source_horizon_return_bps: u64,
+    target_state: &LegState,
+    staged_remaining: &mut [u64],
+    inputs: &mut BatchCollector<'a>,
+) -> Result<()> {
+    let amount = mul_div_floor_u64(lot.available, allocation.weight, BPS)?;
+    if amount == 0 {
+        return Ok(());
+    }
+    let rem = staged_remaining.get_mut(lot_idx).ok_or(Error::Overflow)?;
+    *rem = rem.checked_sub(amount).ok_or(Error::Overflow)?;
+    if asset.chain != allocation.target.asset.chain {
+        return Err(Error::Observation(
+            "reward asset needs cross-chain settlement".into(),
+        ));
+    }
+    let carry_bps = if lot.receipt.is_some() {
+        0
+    } else {
+        source_horizon_return_bps
+    };
+    inputs.push(
+        asset,
+        allocation.target.asset,
+        AllocationInput {
+            name: allocation.name,
+            source: lot.source,
+            target_name: allocation.target.name,
+            target_role: allocation.target.role,
+            receipt: lot.receipt,
+            amount,
+            carry_bps,
+            target_horizon_return_bps: target_state.horizon_return_bps,
+            target_balance: target_state.balance,
+        },
+    );
+    Ok(())
 }
 
 impl Snapshot {
@@ -260,7 +414,7 @@ pub(crate) fn evaluate<'a>(
             return Err(Error::Observation("denomination price must be one".into()));
         }
     }
-    collect_lots(strategy, snapshot, &mut evaluation)?;
+    let leg_index = collect_lots(strategy, snapshot, &mut evaluation)?;
     if snapshot.seconds_since_settlement < strategy.cooldown {
         evaluation.decision = Decision::Cooldown;
         return Ok(evaluation);
@@ -270,58 +424,88 @@ pub(crate) fn evaluate<'a>(
         return Ok(evaluation);
     }
 
-    let mut inputs = BTreeMap::<_, Vec<_>>::new();
+    let use_index = matches!(leg_index, LegIndex::Indexed { .. });
+    let mut inputs = BatchCollector::new(use_index);
     let mut staged_remaining: Vec<u64> = evaluation
         .lots
         .iter()
         .map(|lot| lot.remaining_if_executed)
         .collect();
     for allocation in &strategy.allocations {
-        for (lot_idx, lot) in evaluation.lots.iter().enumerate() {
-            if lot.source != allocation.source.name {
-                continue;
+        let source_state = leg_index.leg_state(snapshot, allocation.source)?;
+        let target_state = leg_index.leg_state(snapshot, allocation.target)?;
+        match &leg_index {
+            LegIndex::Indexed { lot_assets, legs } => {
+                if let Some((_, range)) = legs.get(allocation.source.name) {
+                    for lot_idx in range.start..range.end {
+                        let lot = evaluation.lots.get(lot_idx).ok_or(Error::Overflow)?;
+                        let asset = *lot_assets.get(lot_idx).ok_or(Error::Overflow)?;
+                        push_allocation_lot(
+                            allocation,
+                            lot_idx,
+                            lot,
+                            asset,
+                            source_state.horizon_return_bps,
+                            target_state,
+                            &mut staged_remaining,
+                            &mut inputs,
+                        )?;
+                    }
+                }
             }
-            let amount = mul_div_floor_u64(lot.available, allocation.weight, BPS)?;
-            if amount == 0 {
-                continue;
+            LegIndex::Small => {
+                for (lot_idx, lot) in evaluation.lots.iter().enumerate() {
+                    if lot.source != allocation.source.name {
+                        continue;
+                    }
+                    let asset = find_asset(strategy, lot.asset)?;
+                    push_allocation_lot(
+                        allocation,
+                        lot_idx,
+                        lot,
+                        asset,
+                        source_state.horizon_return_bps,
+                        target_state,
+                        &mut staged_remaining,
+                        &mut inputs,
+                    )?;
+                }
             }
-            let rem = staged_remaining
-                .get_mut(lot_idx)
-                .ok_or(Error::Overflow)?;
-            *rem = rem.checked_sub(amount).ok_or(Error::Overflow)?;
-            let asset = find_asset(strategy, lot.asset)?;
-            if asset.chain != allocation.target.asset.chain {
-                return Err(Error::Observation(
-                    "reward asset needs cross-chain settlement".into(),
-                ));
-            }
-            inputs
-                .entry((asset, allocation.target.asset))
-                .or_default()
-                .push(AllocationInput {
-                    name: allocation.name,
-                    source: lot.source,
-                    target: allocation.target,
-                    receipt: lot.receipt,
-                    amount,
-                });
         }
     }
 
-    if inputs.is_empty() {
+    let sorted_batches = inputs.into_sorted();
+    if sorted_batches.is_empty() {
         evaluation.decision = Decision::NoAllocation;
         return Ok(evaluation);
     }
 
     let mut advantage = -i128::from(snapshot.execution_cost);
     let mut cost = snapshot.execution_cost;
-    let mut post_debt_payments = BTreeMap::<_, u64>::new();
-    let mut staged_conversions = Vec::with_capacity(inputs.len());
-    for ((source, target), orders) in inputs {
-        let batch = conversion(snapshot, source, target, &orders)?;
+    let mut post_debt_payments = HashMap::<&'a str, u64>::new();
+    let mut staged_conversions = Vec::with_capacity(sorted_batches.len());
+    let mut weights_scratch = Vec::<u128>::new();
+    let mut allocated_scratch = Vec::<u128>::new();
+    for (source, target, orders) in sorted_batches {
+        let source_market = snapshot.market(source)?;
+        let target_market = if source == target {
+            source_market
+        } else {
+            snapshot.market(target)?
+        };
+        let batch = conversion(
+            snapshot,
+            source,
+            target,
+            source_market,
+            target_market,
+            &orders,
+            &mut weights_scratch,
+            &mut allocated_scratch,
+        )?;
         if source != target {
-            let input_mark = snapshot.market(source)?.mark.up(batch.input)?;
-            let output_mark = snapshot.market(target)?.mark.down(batch.output)?;
+            let input_mark = source_market.mark.up(batch.input)?;
+            let output_mark = target_market.mark.down(batch.output)?;
             cost = add(
                 cost,
                 input_mark.checked_sub(output_mark).ok_or(Error::Overflow)?,
@@ -332,34 +516,24 @@ pub(crate) fn evaluate<'a>(
                 evaluation.decision = Decision::NoAllocation;
                 return Ok(evaluation);
             }
-            if order.target.role == Role::Debt {
-                let paid = post_debt_payments.entry(order.target.name).or_default();
+            if order.target_role == Role::Debt {
+                let paid = post_debt_payments.entry(order.target_name).or_default();
                 *paid = add(*paid, fill.output)?;
-                if *paid > snapshot.leg(order.target)?.balance {
+                if *paid > order.target_balance {
                     return Err(Error::Observation(format!(
                         "allocations exceed debt in {}",
-                        order.target.name
+                        order.target_name
                     )));
                 }
             }
-            let carry = match order.receipt {
-                Some(_) => 0,
-                None => {
-                    snapshot
-                        .legs
-                        .get(order.source)
-                        .ok_or_else(|| missing("leg", order.source))?
-                        .horizon_return_bps
-                }
-            };
-            let wait = snapshot.market(source)?.horizon_mark.up(horizon_amount(
+            let wait = source_market.horizon_mark.up(horizon_amount(
                 fill.input,
-                carry,
+                order.carry_bps,
                 mul_div_ceil_u64,
             )?)?;
-            let allocated = snapshot.market(target)?.horizon_mark.down(horizon_amount(
+            let allocated = target_market.horizon_mark.down(horizon_amount(
                 fill.output,
-                snapshot.leg(order.target)?.horizon_return_bps,
+                order.target_horizon_return_bps,
                 mul_div_floor_u64,
             )?)?;
             advantage = advantage
@@ -414,8 +588,15 @@ fn collect_lots<'a>(
     strategy: &Strategy<'a>,
     snapshot: &'a Snapshot,
     evaluation: &mut Evaluation<'a>,
-) -> Result<()> {
-    let mut receipts = std::collections::BTreeSet::new();
+) -> Result<LegIndex<'a>> {
+    let use_index =
+        strategy.legs.len() > INDEX_THRESHOLD || strategy.allocations.len() > INDEX_THRESHOLD;
+    let mut receipts = ReceiptDeduper::new();
+    let mut lot_assets = use_index.then(|| Vec::with_capacity(strategy.legs.len()));
+    let mut indexed_legs = use_index.then(|| HashMap::with_capacity(strategy.legs.len()));
+    if use_index {
+        evaluation.lots.reserve(strategy.legs.len());
+    }
     for leg in strategy.legs.values() {
         let state = snapshot.leg(*leg)?;
         if state.undistributed_yield > state.balance
@@ -448,6 +629,7 @@ fn collect_lots<'a>(
         } else {
             0
         };
+        let lot_start = evaluation.lots.len();
         let available = liquid_yield - reserved;
         if available != 0 {
             evaluation.lots.push(Lot {
@@ -457,6 +639,9 @@ fn collect_lots<'a>(
                 available,
                 remaining_if_executed: available,
             });
+            if let Some(assets) = lot_assets.as_mut() {
+                assets.push(leg.asset);
+            }
         }
         for reward in &state.rewards {
             if reward.status != RewardStatus::Settled || reward.amount == 0 {
@@ -475,31 +660,66 @@ fn collect_lots<'a>(
                 available: reward.amount,
                 remaining_if_executed: reward.amount,
             });
+            if let Some(assets) = lot_assets.as_mut() {
+                assets.push(reward_asset);
+            }
+        }
+        let lot_end = evaluation.lots.len();
+        if let Some(map) = indexed_legs.as_mut() {
+            map.insert(leg.name, (state, lot_start..lot_end));
         }
     }
-    for lot in &evaluation.lots {
-        if strategy
-            .allocations
-            .iter()
-            .any(|rule| rule.source.name == lot.source)
-        {
-            evaluation.eligible_value = add(
-                evaluation.eligible_value,
-                snapshot
-                    .market(find_asset(strategy, lot.asset)?)?
-                    .mark
-                    .down(lot.available)?,
-            )?;
+
+    let allocated_sources: Option<HashSet<&'a str>> =
+        (strategy.allocations.len() > INDEX_THRESHOLD).then(|| {
+            let mut set = HashSet::with_capacity(strategy.allocations.len());
+            for rule in &strategy.allocations {
+                set.insert(rule.source.name);
+            }
+            set
+        });
+    let mut last_market: Option<(&'a str, &'a Market)> = None;
+    for (idx, lot) in evaluation.lots.iter().enumerate() {
+        let is_allocated = match &allocated_sources {
+            Some(set) => set.contains(lot.source),
+            None => strategy
+                .allocations
+                .iter()
+                .any(|rule| rule.source.name == lot.source),
+        };
+        if is_allocated {
+            let asset = match &lot_assets {
+                Some(assets) => *assets.get(idx).ok_or(Error::Overflow)?,
+                None => find_asset(strategy, lot.asset)?,
+            };
+            let market = match last_market {
+                Some((cached_name, cached_market)) if cached_name == asset.name => cached_market,
+                _ => {
+                    let fetched = snapshot.market(asset)?;
+                    last_market = Some((asset.name, fetched));
+                    fetched
+                }
+            };
+            evaluation.eligible_value =
+                add(evaluation.eligible_value, market.mark.down(lot.available)?)?;
         }
     }
-    Ok(())
+    Ok(match (lot_assets, indexed_legs) {
+        (Some(lot_assets), Some(legs)) => LegIndex::Indexed { lot_assets, legs },
+        _ => LegIndex::Small,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conversion<'a>(
     snapshot: &Snapshot,
     source: Asset<'a>,
     target: Asset<'a>,
+    source_market: &Market,
+    target_market: &Market,
     orders: &[AllocationInput<'a>],
+    weights: &mut Vec<u128>,
+    allocated: &mut Vec<u128>,
 ) -> Result<Conversion<'a>> {
     let input = orders
         .iter()
@@ -507,26 +727,25 @@ fn conversion<'a>(
     let output = if source == target {
         input
     } else {
-        let marked = snapshot.market(source)?.mark.down(input)?;
+        let marked = source_market.mark.down(input)?;
         let after_fee = mul_div_floor_u64(marked, BPS - snapshot.conversion_fee_bps, BPS)?;
-        snapshot.market(target)?.mark.inverse_down(after_fee)?
+        target_market.mark.inverse_down(after_fee)?
     };
 
-    let weights = orders
-        .iter()
-        .map(|order| u128::from(order.amount))
-        .collect::<Vec<_>>();
-    let mut allocated = vec![0; weights.len()];
-    let dust = pro_rata_allocate_u128(u128::from(output), &weights, &mut allocated)?;
+    weights.clear();
+    weights.extend(orders.iter().map(|order| u128::from(order.amount)));
+    allocated.clear();
+    allocated.resize(weights.len(), 0);
+    let dust = pro_rata_allocate_u128(u128::from(output), weights, allocated)?;
     let fills = orders
         .iter()
-        .zip(allocated)
+        .zip(allocated.iter().copied())
         .map(|(order, output)| {
             Ok(Fill {
                 allocation: order.name,
                 source: order.source,
-                target: order.target.name,
-                action: match order.target.role {
+                target: order.target_name,
+                action: match order.target_role {
                     Role::Collateral => AllocationAction::PostCollateral,
                     Role::Yield => AllocationAction::Deploy,
                     Role::Debt => AllocationAction::Repay,
@@ -557,17 +776,18 @@ fn finance<'a>(
     if state.liquidation_threshold_bps == 0 || state.liquidation_threshold_bps > BPS {
         return Err(Error::Observation("invalid liquidation threshold".into()));
     }
-    let added_collateral = conversions
-        .iter()
-        .flat_map(|batch| &batch.fills)
-        .filter(|fill| fill.target == policy.collateral.name)
-        .try_fold(0, |sum, fill| add(sum, fill.output))?;
+    let mut added_collateral = 0u64;
+    let mut repayment = 0u64;
+    for batch in conversions {
+        for fill in &batch.fills {
+            if fill.target == policy.collateral.name {
+                added_collateral = add(added_collateral, fill.output)?;
+            } else if fill.target == policy.debt.name {
+                repayment = add(repayment, fill.output)?;
+            }
+        }
+    }
     let prior_debt = snapshot.leg(policy.debt)?;
-    let repayment = conversions
-        .iter()
-        .flat_map(|batch| &batch.fills)
-        .filter(|fill| fill.target == policy.debt.name)
-        .try_fold(0, |sum, fill| add(sum, fill.output))?;
     let debt = prior_debt
         .balance
         .checked_sub(repayment)
@@ -952,6 +1172,351 @@ mod tests {
                 "NoAllocation MUST NOT decrement lot.remaining_if_executed"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn large_multi_leg_multi_allocation_indexed_path_matches_reference_parity() -> Result<()> {
+        use std::fmt::Write as _;
+
+        // Build > 8 legs (24 legs), 96 allocations, 120 settled rewards, and a finance policy
+        // so every indexed path (LegIndex::Indexed, allocated_sources HashSet, scratch buffer
+        // reuse, pre-resolved AllocationInput, and fused finance()) is thoroughly exercised.
+        let mut hcl = String::from(
+            r#"
+asset "base" {
+  chain_id = 8453
+  decimals = 6
+}
+asset "usdc" {
+  chain_id = 8453
+  decimals = 6
+}
+asset "weth" {
+  chain_id = 8453
+  decimals = 6
+}
+asset "rew0" {
+  chain_id = 8453
+  decimals = 6
+}
+asset "rew1" {
+  chain_id = 8453
+  decimals = 6
+}
+strategy "large_parity" {
+  denomination     = asset.base
+  horizon_seconds  = 2592000
+  cooldown_seconds = 3600
+  min_advantage    = units("0.001", asset.base)
+  max_cost         = units("1000000", asset.base)
+  trigger          = proceeds_at_least(units("0.001", asset.base))
+  leg "backing" {
+    role  = "collateral"
+    asset = asset.base
+  }
+  leg "credit" {
+    role  = "debt"
+    asset = asset.usdc
+  }
+  leg "carry" {
+    role      = "yield"
+    asset     = asset.usdc
+    funded_by = leg.credit
+  }
+"#,
+        );
+        for i in 0..21 {
+            let (role, asset) = match i % 4 {
+                0 => ("yield", "usdc"),
+                1 => ("yield", "weth"),
+                2 => ("reserve", "base"),
+                _ => ("debt", "weth"),
+            };
+            let _ = writeln!(
+                hcl,
+                "  leg \"leg_{i:02}\" {{\n    role = \"{role}\"\n    asset = asset.{asset}\n  }}"
+            );
+        }
+        let targets = ["backing", "credit", "carry", "leg_02"];
+        let mut alloc_idx = 0usize;
+        for i in 0..24 {
+            let src = match i {
+                0 => String::from("carry"),
+                1 => String::from("backing"),
+                2 => String::from("credit"),
+                n => format!("leg_{:02}", n - 3),
+            };
+            for (t_idx, target) in targets.iter().enumerate() {
+                let weight = match t_idx {
+                    0 => 3000,
+                    1 => 2000,
+                    2 => 2500,
+                    _ => 2500,
+                };
+                let _ = writeln!(
+                    hcl,
+                    "  allocate \"alloc_{alloc_idx:03}\" {{\n    from = leg.{src}\n    to = leg.{target}\n    weight_bps = {weight}\n  }}"
+                );
+                alloc_idx += 1;
+            }
+        }
+        hcl.push_str(
+            r#"
+  finance "fin" {
+    collateral     = leg.backing
+    debt           = leg.credit
+    deploy         = leg.carry
+    target_ltv_bps = 4500
+    min_health_bps = 14000
+    max_borrow     = units("500000", asset.usdc)
+    min_advantage  = units("0.001", asset.base)
+  }
+}
+"#,
+        );
+
+        let mut legs_map = BTreeMap::new();
+        let mut receipt_seq = 0usize;
+        for i in 0..24usize {
+            let (name, is_yield, is_debt) = match i {
+                0 => (String::from("carry"), true, false),
+                1 => (String::from("backing"), false, false),
+                2 => (String::from("credit"), false, true),
+                n => {
+                    let k = n - 3;
+                    (format!("leg_{k:02}"), k % 4 < 2, k % 4 == 3)
+                }
+            };
+            let mut rewards = Vec::new();
+            for _ in 0..5 {
+                rewards.push(Reward {
+                    receipt: format!("r#{receipt_seq:04}"),
+                    asset: if receipt_seq.is_multiple_of(2) {
+                        String::from("rew0")
+                    } else {
+                        String::from("rew1")
+                    },
+                    amount: 40_000
+                        + u64::try_from(receipt_seq % 101).map_err(|_| Error::Overflow)?,
+                    status: RewardStatus::Settled,
+                });
+                receipt_seq += 1;
+            }
+            let yld = if is_yield {
+                120_000 + u64::try_from(i).map_err(|_| Error::Overflow)? * 1_000
+            } else {
+                0
+            };
+            legs_map.insert(
+                name.clone(),
+                LegState {
+                    balance: if is_debt {
+                        100_000_000_000
+                    } else {
+                        5_000_000_000
+                    },
+                    undistributed_yield: yld,
+                    withdrawable: yld,
+                    unreserved_interest: if name == "credit" { 20_000 } else { 0 },
+                    horizon_return_bps: if is_debt {
+                        200
+                    } else if name == "backing" {
+                        550
+                    } else {
+                        350 + u64::try_from(i % 40).map_err(|_| Error::Overflow)?
+                    },
+                    rewards,
+                },
+            );
+        }
+
+        let mut markets = BTreeMap::new();
+        markets.insert(
+            String::from("base"),
+            Market {
+                mark: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+                horizon_mark: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+            },
+        );
+        markets.insert(
+            String::from("usdc"),
+            Market {
+                mark: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+                horizon_mark: Ratio {
+                    numerator: 101,
+                    denominator: 100,
+                },
+            },
+        );
+        markets.insert(
+            String::from("weth"),
+            Market {
+                mark: Ratio {
+                    numerator: 2,
+                    denominator: 1,
+                },
+                horizon_mark: Ratio {
+                    numerator: 21,
+                    denominator: 10,
+                },
+            },
+        );
+        markets.insert(
+            String::from("rew0"),
+            Market {
+                mark: Ratio {
+                    numerator: 3,
+                    denominator: 2,
+                },
+                horizon_mark: Ratio {
+                    numerator: 3,
+                    denominator: 2,
+                },
+            },
+        );
+        markets.insert(
+            String::from("rew1"),
+            Market {
+                mark: Ratio {
+                    numerator: 5,
+                    denominator: 4,
+                },
+                horizon_mark: Ratio {
+                    numerator: 5,
+                    denominator: 4,
+                },
+            },
+        );
+
+        let snapshot = Snapshot {
+            horizon_seconds: 2_592_000,
+            fresh: true,
+            seconds_since_settlement: 86_400,
+            piggyback: false,
+            conversion_fee_bps: 10,
+            execution_cost: 250,
+            markets,
+            legs: legs_map,
+            financing: Some(FinanceState {
+                oracle_debt_per_collateral: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+                stressed_debt_per_collateral: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+                liquidation_threshold_bps: 8_000,
+                available_borrow_and_deploy: 500_000_000,
+                max_post_debt: 200_000_000_000,
+                incremental_cost: 75,
+            }),
+        };
+
+        let body = language::parse(&hcl)?;
+        let defs = language::compile(&body)?;
+        let strategy = defs
+            .get("large_parity")
+            .ok_or_else(|| missing("strategy", "large_parity"))?;
+
+        let result = evaluate(strategy, &snapshot)?;
+
+        // Independent brute-force reference check over lots, conversions, and advantage.
+        assert_eq!(result.reserved_interest.len(), 1);
+        assert_eq!(result.reserved_interest[0].amount, 20_000);
+        // 12 yield legs + 120 settled rewards = 132 lots total
+        assert_eq!(result.lots.len(), 132);
+        let mut expected_eligible = 0u64;
+        for lot in &result.lots {
+            let asset = find_asset(strategy, lot.asset)?;
+            expected_eligible = add(
+                expected_eligible,
+                snapshot.market(asset)?.mark.down(lot.available)?,
+            )?;
+            // Every source has 4 allocations totaling 10_000 bps; rounding down leaves only tiny dust.
+            let expected_spent: u64 = strategy
+                .allocations
+                .iter()
+                .filter(|rule| rule.source.name == lot.source)
+                .try_fold(0u64, |acc, rule| {
+                    add(acc, mul_div_floor_u64(lot.available, rule.weight, BPS)?)
+                })?;
+            assert_eq!(
+                lot.remaining_if_executed,
+                lot.available - expected_spent,
+                "lot conservation failed for {}",
+                lot.source
+            );
+        }
+        assert_eq!(result.eligible_value, expected_eligible);
+
+        let mut ref_advantage = -i128::from(snapshot.execution_cost);
+        let mut ref_cost = snapshot.execution_cost;
+        let mut ref_added_collateral = 0u64;
+        let mut ref_repayment = 0u64;
+        for batch in &result.conversions {
+            let src_asset = find_asset(strategy, batch.from_asset)?;
+            let dst_asset = find_asset(strategy, batch.to_asset)?;
+            assert_eq!(
+                batch.input,
+                batch.fills.iter().map(|f| f.input).sum::<u64>()
+            );
+            assert_eq!(
+                batch.output,
+                batch.unallocated_output + batch.fills.iter().map(|f| f.output).sum::<u64>()
+            );
+            if src_asset != dst_asset {
+                let in_m = snapshot.market(src_asset)?.mark.up(batch.input)?;
+                let out_m = snapshot.market(dst_asset)?.mark.down(batch.output)?;
+                ref_cost = add(ref_cost, in_m - out_m)?;
+            }
+            for fill in &batch.fills {
+                if fill.target == "backing" {
+                    ref_added_collateral = add(ref_added_collateral, fill.output)?;
+                }
+                if fill.target == "credit" {
+                    ref_repayment = add(ref_repayment, fill.output)?;
+                }
+                let carry = if fill.receipt.is_some() {
+                    0
+                } else {
+                    snapshot
+                        .legs
+                        .get(fill.source)
+                        .ok_or_else(|| missing("leg", fill.source))?
+                        .horizon_return_bps
+                };
+                let target_hret = snapshot
+                    .legs
+                    .get(fill.target)
+                    .ok_or_else(|| missing("leg", fill.target))?
+                    .horizon_return_bps;
+                let wait = snapshot.market(src_asset)?.horizon_mark.up(horizon_amount(
+                    fill.input,
+                    carry,
+                    mul_div_ceil_u64,
+                )?)?;
+                let alloc = snapshot
+                    .market(dst_asset)?
+                    .horizon_mark
+                    .down(horizon_amount(fill.output, target_hret, mul_div_floor_u64)?)?;
+                ref_advantage += i128::from(alloc) - i128::from(wait);
+            }
+        }
+        assert_eq!(result.allocation_cost, Some(ref_cost));
+        assert_eq!(result.allocation_advantage, Some(ref_advantage));
+        assert!(ref_added_collateral > 0 && ref_repayment > 0);
+        assert_eq!(result.decision, Decision::Allocate);
         Ok(())
     }
 }

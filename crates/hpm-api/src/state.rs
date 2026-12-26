@@ -1,27 +1,30 @@
 //! Shared zero-`dyn`, zero-clone (`Arc`-backed) Axum application state (`SPEC-09 §4.1`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
+use bytes::Bytes;
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, Chain, DualValuation, ExecutionTarget, FrictionBreakdown,
-    InefficiencyStatus, PortfolioSnapshot, SCHEMA_VERSION, SignedBaseAmountDto,
+    InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION, SignedBaseAmountDto,
     SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
-use hpm_hcl::{CompileMode, CompileOptions, compile_str};
+use hpm_hcl::{CompileMode, CompileOptions, CompiledProgram, compile_str};
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::ApiConfig;
 use crate::dto::{
-    ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, ProtocolCatalogResponse,
-    ProtocolModuleDto, SimulateResponse, UnsignedEip1559TxDto, VerifiedContractBindingDto,
+    ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto,
+    ProtocolCatalogResponse, ProtocolModuleDto, SimulateResponse, UnsignedEip1559TxDto,
+    VerifiedContractBindingDto,
 };
 use crate::events::EventBus;
 use crate::metrics::ApiMetrics;
@@ -61,6 +64,9 @@ pub struct CachedPlan {
     pub async_strategy: AsyncExecutionStrategy,
     /// Base denominator currency used when building this plan.
     pub base_currency: AssetId,
+    /// Pre-compiled `CompileMode::Check` program retained for zero-recompile reuse in
+    /// `POST /v1/simulate` by `plan_id` (shared zero-copy via `Arc`).
+    pub program: Option<Arc<CompiledProgram>>,
     /// Planned response payload (shared zero-copy via `Arc`).
     pub response: Arc<PlanApiResponse>,
 }
@@ -129,22 +135,201 @@ impl<V> BoundedMap<V> {
         }
     }
 
-    fn insert(&mut self, key: String, value: Arc<V>) {
+    fn insert(&mut self, key: String, value: Arc<V>) -> (Option<Arc<V>>, Option<Arc<V>>) {
+        let mut evicted_val = None;
         if !self.entries.contains_key(key.as_str()) {
             while self.entries.len() >= self.capacity {
                 if let Some(evicted) = self.order.pop_front() {
-                    let _ = self.entries.remove(evicted.as_str());
+                    evicted_val = self.entries.remove(evicted.as_str());
                 } else {
                     break;
                 }
             }
             self.order.push_back(String::from(key.as_str()));
         }
-        let _ = self.entries.insert(key, value);
+        let replaced = self.entries.insert(key, value);
+        (evicted_val, replaced)
     }
 
     fn get(&self, key: &str) -> Option<Arc<V>> {
         self.entries.get(key).map(Arc::clone)
+    }
+
+    fn get_scoped(&self, session_key: &str, artifact_id: &str) -> Option<Arc<V>> {
+        let sk = session_key.as_bytes();
+        let ak = artifact_id.as_bytes();
+        let sep_idx = sk.len();
+        let after_sep = sep_idx.saturating_add(1);
+        let total_len = after_sep.saturating_add(ak.len());
+        let mut stack = [0u8; 160];
+        if total_len <= stack.len() {
+            if let Some(left) = stack.get_mut(..sep_idx) {
+                left.copy_from_slice(sk);
+            }
+            if let Some(sep) = stack.get_mut(sep_idx) {
+                *sep = b':';
+            }
+            if let Some(right) = stack.get_mut(after_sep..total_len) {
+                right.copy_from_slice(ak);
+            }
+            if let Some(bytes) = stack.get(..total_len)
+                && let Ok(key) = core::str::from_utf8(bytes)
+            {
+                return self.entries.get(key).map(Arc::clone);
+            }
+        }
+        let owned = scoped_artifact_key(session_key, artifact_id);
+        self.entries.get(owned.as_str()).map(Arc::clone)
+    }
+}
+
+/// Backing accounting claim-graph attachment for the active portfolio snapshot.
+#[derive(Debug)]
+pub(crate) enum PortfolioClaimGraph {
+    /// No accounting claim graph was attached to this snapshot.
+    Absent,
+    /// Pre-validated immutable claim graph ready for read-only scoped NAV queries.
+    Validated(Arc<hpm_accounting::ValidatedClaimGraph>),
+    /// An attached claim graph failed acyclicity or attribution conservation; fail closed.
+    Invalid,
+}
+
+impl PortfolioClaimGraph {
+    fn share(&self) -> Self {
+        match self {
+            Self::Absent => Self::Absent,
+            Self::Validated(graph) => Self::Validated(Arc::clone(graph)),
+            Self::Invalid => Self::Invalid,
+        }
+    }
+}
+
+/// Write-epoch-keyed cached result of `CrossChainSagaStore::verify_store_invariants` for `/readyz`.
+#[derive(Debug)]
+struct CachedSagaReadiness {
+    epoch: u64,
+    result: Result<(), Arc<str>>,
+}
+
+/// Write-epoch-keyed pre-serialized JSON response for `GET /v1/sagas`.
+#[derive(Debug)]
+struct CachedSagasList {
+    epoch: u64,
+    body: Bytes,
+}
+
+/// Pre-indexed valid observed position entry derived once in `ApiState::set_portfolio` so
+/// `POST /v1/diff` avoids per-request `PositionId`/`U256` parsing, `BTreeMap` churn, and
+/// repeated JSON serialization of unchanged destroy entries.
+#[derive(Debug)]
+pub(crate) struct IndexedObservedPosition {
+    pub position_id: Arc<str>,
+    pub amount: U256,
+    /// Slot index inside [`ObservedPositionIndex::non_zero_spans`] iff `!amount.is_zero()`.
+    pub non_zero_slot: Option<usize>,
+}
+
+/// Immutable pre-indexed observed portfolio lookup built once on `set_portfolio*` and shared
+/// zero-copy across concurrent `POST /v1/diff` workers.
+#[derive(Debug, Default)]
+pub(crate) struct ObservedPositionIndex {
+    /// Valid, deduplicated (last-wins) observed positions in strict lexicographical `position_id`
+    /// order — matches `BTreeMap<String, ...>` iteration order 1:1.
+    pub sorted_entries: Vec<IndexedObservedPosition>,
+    /// O(1) lookup from `position_id` string to index inside `sorted_entries`.
+    pub by_id: HashMap<Arc<str>, usize>,
+    /// Byte spans `(start, end)` inside `destroy_json_arena` for each non-zero entry in strict
+    /// lexicographical order; each span starts with a leading `','` byte immediately followed by
+    /// the serialized `PositionDiffEntryDto` JSON object, enabling `O(D)` bulk `memcpy` slicing!
+    non_zero_spans: Vec<(usize, usize)>,
+    /// Single contiguous JSON byte arena holding comma-prefixed pre-serialized
+    /// `PositionDiffEntryDto` destroy objects for every non-zero entry in `sorted_entries`.
+    destroy_json_arena: Vec<u8>,
+}
+
+impl ObservedPositionIndex {
+    pub(crate) fn from_snapshot(snapshot: &PortfolioSnapshotDto) -> Self {
+        if snapshot.positions.is_empty() {
+            return Self::default();
+        }
+        // Preserve exact baseline semantics: skip invalid PositionIds, parse U256 (default 0 on
+        // malformed), last-wins on duplicate position_id, sorted lexicographically by position_id.
+        let mut dedup: BTreeMap<&str, (&PositionNodeDto, U256)> = BTreeMap::new();
+        for pos in &snapshot.positions {
+            if PositionId::new(pos.position_id.as_str()).is_err() {
+                continue;
+            }
+            let amount =
+                U256::from_str_radix(pos.receipt_quantity_raw.trim(), 10).unwrap_or(U256::ZERO);
+            let _ = dedup.insert(pos.position_id.as_str(), (pos, amount));
+        }
+
+        let mut sorted_entries = Vec::with_capacity(dedup.len());
+        let mut by_id = HashMap::with_capacity(dedup.len());
+        let mut non_zero_spans = Vec::with_capacity(dedup.len());
+        let mut destroy_json_arena = Vec::with_capacity(dedup.len().saturating_mul(256));
+
+        for (raw_id, (pos, amount)) in dedup {
+            let position_id: Arc<str> = Arc::from(raw_id);
+            let non_zero_slot = if amount.is_zero() {
+                None
+            } else {
+                let start = destroy_json_arena.len();
+                destroy_json_arena.push(b',');
+                let obs_raw = format!("{amount}");
+                let delta_raw = format!("-{obs_raw}");
+                let dto = PositionDiffEntryDto {
+                    position_id: String::from(raw_id),
+                    symbol: String::from("-"),
+                    change_kind: String::from("destroy"),
+                    chain: String::from(pos.chain.as_str()),
+                    protocol: String::from(pos.protocol.as_str()),
+                    receipt_asset: String::from(pos.receipt_asset.as_str()),
+                    observed_raw: obs_raw,
+                    desired_raw: String::from("0"),
+                    delta_raw_signed: delta_raw,
+                };
+                if serde_json::to_writer(&mut destroy_json_arena, &dto).is_ok() {
+                    let slot = non_zero_spans.len();
+                    non_zero_spans.push((start, destroy_json_arena.len()));
+                    Some(slot)
+                } else {
+                    destroy_json_arena.truncate(start);
+                    None
+                }
+            };
+            let idx = sorted_entries.len();
+            let _ = by_id.insert(Arc::clone(&position_id), idx);
+            sorted_entries.push(IndexedObservedPosition {
+                position_id,
+                amount,
+                non_zero_slot,
+            });
+        }
+
+        Self {
+            sorted_entries,
+            by_id,
+            non_zero_spans,
+            destroy_json_arena,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn non_zero_len(&self) -> usize {
+        self.non_zero_spans.len()
+    }
+
+    /// Returns the contiguous comma-prefixed JSON byte slice for non-zero entries `lo..hi`
+    /// (`lo < hi <= non_zero_len()`). Byte 0 of the returned slice is `b','`.
+    #[must_use]
+    pub(crate) fn destroy_json_range(&self, lo: usize, hi: usize) -> Option<&[u8]> {
+        if lo >= hi {
+            return None;
+        }
+        let &(start, _) = self.non_zero_spans.get(lo)?;
+        let &(_, end) = self.non_zero_spans.get(hi.saturating_sub(1))?;
+        self.destroy_json_arena.get(start..end)
     }
 }
 
@@ -158,22 +343,35 @@ struct ApiStateInner {
     /// Cached immutable `CompileMode::Plan` options sharing the `Arc`-backed module corpus.
     base_plan_compile_options: CompileOptions,
     protocol_catalog: Arc<ProtocolCatalogResponse>,
+    /// Lazily pre-serialized immutable wire JSON bytes for `GET /v1/protocols`.
+    protocol_catalog_json: OnceLock<Bytes>,
     metrics: Arc<ApiMetrics>,
     events: EventBus,
     otlp: OtlpSpanExporter,
     started_at: Instant,
     /// Optional server-side clock override (`0` = real wall clock; NEVER controllable over HTTP!).
     clock_override_unix_secs: AtomicU64,
-    plans: Mutex<BoundedMap<CachedPlan>>,
-    executions: Mutex<BoundedMap<CachedExecution>>,
+    /// Bounded concurrency semaphore guarding CPU-bound `spawn_blocking` HCL compilation/planning.
+    cpu_work_permits: Arc<Semaphore>,
+    /// Write-epoch-keyed cache for `GET /readyz` `CrossChainSagaStore::verify_store_invariants()`.
+    saga_readiness_cache: RwLock<Option<CachedSagaReadiness>>,
+    /// Single-flight lock coalescing cold/post-write `GET /readyz` invariant verifications.
+    saga_readiness_flight: Arc<AsyncMutex<()>>,
+    /// Write-epoch-keyed pre-serialized JSON cache for `GET /v1/sagas`.
+    sagas_list_cache: RwLock<Option<CachedSagasList>>,
+    /// Single-flight lock coalescing cold/post-write `GET /v1/sagas` table scans.
+    sagas_list_flight: Arc<AsyncMutex<()>>,
+    plans: RwLock<BoundedMap<CachedPlan>>,
+    executions: RwLock<BoundedMap<CachedExecution>>,
     /// Bounded record of offline-witness / unverified-guard `execution_id`s so `POST /v1/execute`
     /// returns explicit `422 HPM-SIM-UNVERIFIED` instead of generic 404.
-    unverified_executions: Mutex<BoundedMap<String>>,
+    unverified_executions: RwLock<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
-    latest_reviews: Mutex<BoundedMap<LatestReviewRecord>>,
-    portfolio: Mutex<(
+    latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
+    portfolio: RwLock<(
         Arc<PortfolioSnapshotDto>,
-        Option<Arc<hpm_accounting::ClaimGraph>>,
+        Arc<ObservedPositionIndex>,
+        PortfolioClaimGraph,
     )>,
 }
 
@@ -227,6 +425,8 @@ impl ApiState {
             runtime.config().base_currency,
             now_unix_ms(),
         ));
+        let default_observed_index = Arc::new(ObservedPositionIndex::default());
+        let cpu_permits = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             inner: Arc::new(ApiStateInner {
                 config,
@@ -235,16 +435,26 @@ impl ApiState {
                 base_check_compile_options,
                 base_plan_compile_options,
                 protocol_catalog,
+                protocol_catalog_json: OnceLock::new(),
                 metrics,
                 events,
                 otlp,
                 started_at: Instant::now(),
                 clock_override_unix_secs: AtomicU64::new(0),
-                plans: Mutex::new(BoundedMap::new(cache_cap)),
-                executions: Mutex::new(BoundedMap::new(cache_cap)),
-                unverified_executions: Mutex::new(BoundedMap::new(cache_cap)),
-                latest_reviews: Mutex::new(BoundedMap::new(cache_cap)),
-                portfolio: Mutex::new((default_portfolio, None)),
+                cpu_work_permits: Arc::new(Semaphore::new(cpu_permits)),
+                saga_readiness_cache: RwLock::new(None),
+                saga_readiness_flight: Arc::new(AsyncMutex::new(())),
+                sagas_list_cache: RwLock::new(None),
+                sagas_list_flight: Arc::new(AsyncMutex::new(())),
+                plans: RwLock::new(BoundedMap::new(cache_cap)),
+                executions: RwLock::new(BoundedMap::new(cache_cap)),
+                unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
+                latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
+                portfolio: RwLock::new((
+                    default_portfolio,
+                    default_observed_index,
+                    PortfolioClaimGraph::Absent,
+                )),
             }),
         }
     }
@@ -267,36 +477,59 @@ impl ApiState {
     }
 
     /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`,
-    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`].
+    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`] and refreshing
+    /// the pre-indexed observed position table for `POST /v1/diff`.
     pub fn set_portfolio(&self, snapshot: PortfolioSnapshotDto) {
-        let mut guard = self.inner.portfolio.lock();
-        *guard = (Arc::new(snapshot), None);
+        let observed_index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
+        let next = (
+            Arc::new(snapshot),
+            observed_index,
+            PortfolioClaimGraph::Absent,
+        );
+        let prev = {
+            let mut guard = self.inner.portfolio.write();
+            core::mem::replace(&mut *guard, next)
+        };
+        drop(prev);
     }
 
     /// Atomically replaces the active in-memory [`PortfolioSnapshotDto`] together with its
     /// backing accounting [`hpm_accounting::ClaimGraph`] so filtered `GET /v1/positions` queries
-    /// recompute scoped liabilities and net NAV directly from accounting claims.
+    /// recompute scoped liabilities and net NAV directly from pre-validated accounting claims.
     pub fn set_portfolio_with_claim_graph(
         &self,
         snapshot: PortfolioSnapshotDto,
         claim_graph: hpm_accounting::ClaimGraph,
     ) {
-        let mut guard = self.inner.portfolio.lock();
-        *guard = (Arc::new(snapshot), Some(Arc::new(claim_graph)));
+        let observed_index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
+        let graph = hpm_accounting::ValidatedClaimGraph::validate(claim_graph)
+            .map_or(PortfolioClaimGraph::Invalid, |validated| {
+                PortfolioClaimGraph::Validated(Arc::new(validated))
+            });
+        let next = (Arc::new(snapshot), observed_index, graph);
+        let prev = {
+            let mut guard = self.inner.portfolio.write();
+            core::mem::replace(&mut *guard, next)
+        };
+        drop(prev);
     }
 
     /// Atomically updates the latest simulated review snapshot for `session_key` served by
     /// `GET /v1/review/latest`.
     pub fn set_latest_review(&self, session_key: String, record: LatestReviewRecord) {
-        let mut guard = self.inner.latest_reviews.lock();
-        guard.insert(session_key, Arc::new(record));
+        let record = Arc::new(record);
+        let dropped = {
+            let mut guard = self.inner.latest_reviews.write();
+            guard.insert(session_key, record)
+        };
+        drop(dropped);
     }
 
     /// Returns a zero-copy `Arc` handle to the latest simulated review snapshot for `session_key`,
     /// or `None` if no simulation has been run yet in this session.
     #[must_use]
     pub fn latest_review(&self, session_key: &str) -> Option<Arc<LatestReviewRecord>> {
-        let guard = self.inner.latest_reviews.lock();
+        let guard = self.inner.latest_reviews.read();
         guard.get(session_key)
     }
 
@@ -308,11 +541,13 @@ impl ApiState {
         execution_id: &str,
         reason: String,
     ) {
-        let mut guard = self.inner.unverified_executions.lock();
-        guard.insert(
-            scoped_artifact_key(session_key, execution_id),
-            Arc::new(reason),
-        );
+        let key = scoped_artifact_key(session_key, execution_id);
+        let value = Arc::new(reason);
+        let dropped = {
+            let mut guard = self.inner.unverified_executions.write();
+            guard.insert(key, value)
+        };
+        drop(dropped);
     }
 
     /// Looks up whether `execution_id` came from an unverified/offline simulation in `session_key`.
@@ -322,29 +557,120 @@ impl ApiState {
         session_key: &str,
         execution_id: &str,
     ) -> Option<Arc<String>> {
-        let guard = self.inner.unverified_executions.lock();
-        let scoped = scoped_artifact_key(session_key, execution_id);
-        guard.get(scoped.as_str())
+        let guard = self.inner.unverified_executions.read();
+        guard.get_scoped(session_key, execution_id)
     }
 
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`].
     #[must_use]
     pub fn portfolio(&self) -> Arc<PortfolioSnapshotDto> {
-        let guard = self.inner.portfolio.lock();
+        let guard = self.inner.portfolio.read();
         Arc::clone(&guard.0)
     }
 
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
-    /// backing accounting [`hpm_accounting::ClaimGraph`].
+    /// pre-validated backing accounting [`hpm_accounting::ValidatedClaimGraph`].
     #[must_use]
     pub fn portfolio_with_claim_graph(
         &self,
     ) -> (
         Arc<PortfolioSnapshotDto>,
-        Option<Arc<hpm_accounting::ClaimGraph>>,
+        Option<Arc<hpm_accounting::ValidatedClaimGraph>>,
     ) {
-        let guard = self.inner.portfolio.lock();
-        (Arc::clone(&guard.0), guard.1.as_ref().map(Arc::clone))
+        let guard = self.inner.portfolio.read();
+        let graph = match &guard.2 {
+            PortfolioClaimGraph::Validated(validated) => Some(Arc::clone(validated)),
+            PortfolioClaimGraph::Absent | PortfolioClaimGraph::Invalid => None,
+        };
+        (Arc::clone(&guard.0), graph)
+    }
+
+    /// Internal accessor returning the exact attached claim-graph state (distinguishing absent vs
+    /// invalid graphs so filtered `GET /v1/positions` always fails closed on invalid graphs).
+    #[must_use]
+    pub(crate) fn portfolio_with_claim_graph_state(
+        &self,
+    ) -> (Arc<PortfolioSnapshotDto>, PortfolioClaimGraph) {
+        let guard = self.inner.portfolio.read();
+        (Arc::clone(&guard.0), guard.2.share())
+    }
+
+    /// Returns a zero-copy `Arc` handle to the pre-indexed observed positions for `POST /v1/diff`.
+    #[must_use]
+    pub(crate) fn observed_position_index(&self) -> Arc<ObservedPositionIndex> {
+        let guard = self.inner.portfolio.read();
+        Arc::clone(&guard.1)
+    }
+
+    /// Looks up a cached `CrossChainSagaStore::verify_store_invariants` result matching `epoch`.
+    #[must_use]
+    pub(crate) fn cached_saga_readiness(&self, epoch: u64) -> Option<Result<(), Arc<str>>> {
+        let guard = self.inner.saga_readiness_cache.read();
+        guard
+            .as_ref()
+            .filter(|c| c.epoch == epoch)
+            .map(|c| c.result.as_ref().map(|&()| ()).map_err(Arc::clone))
+    }
+
+    /// Stores a verified `CrossChainSagaStore::verify_store_invariants` result for `epoch`.
+    pub(crate) fn store_saga_readiness(&self, epoch: u64, result: Result<(), Arc<str>>) {
+        let mut guard = self.inner.saga_readiness_cache.write();
+        if guard.as_ref().is_none_or(|c| epoch >= c.epoch) {
+            *guard = Some(CachedSagaReadiness { epoch, result });
+        }
+    }
+
+    /// Acquires the single-flight async mutex serializing cold `GET /readyz` invariant checks.
+    pub(crate) async fn lock_saga_readiness_flight(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.inner.saga_readiness_flight)
+            .lock_owned()
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_saga_readiness_flight(
+        &self,
+    ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+        Arc::clone(&self.inner.saga_readiness_flight).try_lock_owned()
+    }
+
+    /// Looks up a cached pre-serialized `GET /v1/sagas` JSON payload matching `epoch`.
+    #[must_use]
+    pub(crate) fn cached_sagas_list(&self, epoch: u64) -> Option<Bytes> {
+        let guard = self.inner.sagas_list_cache.read();
+        guard
+            .as_ref()
+            .filter(|c| c.epoch == epoch)
+            .map(|c| Bytes::clone(&c.body))
+    }
+
+    /// Stores a pre-serialized `GET /v1/sagas` JSON payload for `epoch`.
+    pub(crate) fn store_sagas_list(&self, epoch: u64, body: Bytes) {
+        let mut guard = self.inner.sagas_list_cache.write();
+        if guard.as_ref().is_none_or(|c| epoch >= c.epoch) {
+            *guard = Some(CachedSagasList { epoch, body });
+        }
+    }
+
+    /// Acquires the single-flight async mutex serializing cold `GET /v1/sagas` table scans.
+    pub(crate) async fn lock_sagas_list_flight(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.inner.sagas_list_flight).lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_sagas_list_flight(
+        &self,
+    ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+        Arc::clone(&self.inner.sagas_list_flight).try_lock_owned()
+    }
+
+    /// Acquires a bounded permit before offloading CPU-heavy HCL compilation or DAG planning onto
+    /// Tokio's blocking thread pool.
+    pub(crate) async fn acquire_cpu_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.inner.cpu_work_permits)
+            .acquire_owned()
+            .await
+            .ok()
     }
 
     /// Borrows the server [`ApiConfig`].
@@ -406,6 +732,17 @@ impl ApiState {
     #[must_use]
     pub fn protocol_catalog_arc(&self) -> Arc<ProtocolCatalogResponse> {
         Arc::clone(&self.inner.protocol_catalog)
+    }
+
+    /// Returns lazily cached, immutable pre-serialized JSON wire bytes for `GET /v1/protocols`
+    /// via O(1) `Bytes::clone` (byte-for-byte identical to `serde_json::to_vec(protocol_catalog)`).
+    #[must_use]
+    pub fn protocol_catalog_json_bytes(&self) -> Bytes {
+        let cached = self.inner.protocol_catalog_json.get_or_init(|| {
+            serde_json::to_vec(self.inner.protocol_catalog.as_ref())
+                .map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from)
+        });
+        Bytes::clone(cached)
     }
 
     /// Returns the authoritative server Unix timestamp in seconds (wall clock, or an internal
@@ -492,26 +829,32 @@ impl ApiState {
 
     /// Stores a planned strategy in the bounded session-scoped plan cache (`New Major 1`).
     pub fn cache_plan(&self, session_key: &str, plan_id: &str, cached: CachedPlan) {
-        let mut guard = self.inner.plans.lock();
-        guard.insert(scoped_artifact_key(session_key, plan_id), Arc::new(cached));
+        let key = scoped_artifact_key(session_key, plan_id);
+        let value = Arc::new(cached);
+        let dropped = {
+            let mut guard = self.inner.plans.write();
+            guard.insert(key, value)
+        };
+        drop(dropped);
     }
 
     /// Looks up a cached plan by `(session_key, plan_id)` (`New Major 1`).
     #[must_use]
     pub fn get_plan(&self, session_key: &str, plan_id: &str) -> Option<Arc<CachedPlan>> {
-        let guard = self.inner.plans.lock();
-        let scoped = scoped_artifact_key(session_key, plan_id);
-        guard.get(scoped.as_str())
+        let guard = self.inner.plans.read();
+        guard.get_scoped(session_key, plan_id)
     }
 
     /// Stores a simulated sealed unsigned bundle in the bounded session-scoped execution cache
     /// (`New Major 1`).
     pub fn cache_execution(&self, session_key: &str, execution_id: &str, cached: CachedExecution) {
-        let mut guard = self.inner.executions.lock();
-        guard.insert(
-            scoped_artifact_key(session_key, execution_id),
-            Arc::new(cached),
-        );
+        let key = scoped_artifact_key(session_key, execution_id);
+        let value = Arc::new(cached);
+        let dropped = {
+            let mut guard = self.inner.executions.write();
+            guard.insert(key, value)
+        };
+        drop(dropped);
     }
 
     /// Looks up a cached execution by `(session_key, execution_id)` (`New Major 1`).
@@ -521,9 +864,8 @@ impl ApiState {
         session_key: &str,
         execution_id: &str,
     ) -> Option<Arc<CachedExecution>> {
-        let guard = self.inner.executions.lock();
-        let scoped = scoped_artifact_key(session_key, execution_id);
-        guard.get(scoped.as_str())
+        let guard = self.inner.executions.read();
+        guard.get_scoped(session_key, execution_id)
     }
 }
 

@@ -37,6 +37,7 @@ KEEP_CLUSTER=0
 SKIP_BUILD=0
 ALLOW_EXISTING=0
 CREATED_PROFILE=0
+NETPOL_TMP_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -144,6 +145,9 @@ print("present" if found else "absent")
 }
 
 cleanup() {
+  if [[ -n "${NETPOL_TMP_DIR}" ]]; then
+    rm -rf "${NETPOL_TMP_DIR}"
+  fi
   if [[ "${CREATED_PROFILE}" -eq 1 && "${KEEP_CLUSTER}" -eq 0 ]]; then
     echo "=== Cleaning up Minikube profile '${PROFILE}' created by this run ==="
     minikube delete -p "${PROFILE}" || true
@@ -170,8 +174,24 @@ helm lint infra/helm/hpm-stack --strict
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   echo "=== [2/9] Building hardened non-root container images (UID 65532) ==="
-  DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.hpm-api -t hpm-api:local .
-  DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.web -t hpm-web:local .
+  DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.hpm-api -t hpm-api:local . &
+  api_build_pid=$!
+  DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.web -t hpm-web:local . &
+  web_build_pid=$!
+
+  api_build_rc=0
+  wait "${api_build_pid}" || api_build_rc=$?
+  web_build_rc=0
+  wait "${web_build_pid}" || web_build_rc=$?
+  if [[ "${api_build_rc}" -ne 0 ]]; then
+    echo "ERROR: docker build failed for hpm-api:local (exit=${api_build_rc})" >&2
+  fi
+  if [[ "${web_build_rc}" -ne 0 ]]; then
+    echo "ERROR: docker build failed for hpm-web:local (exit=${web_build_rc})" >&2
+  fi
+  if [[ "${api_build_rc}" -ne 0 || "${web_build_rc}" -ne 0 ]]; then
+    exit 1
+  fi
 else
   echo "=== [2/9] Skipping image builds (--skip-build); verifying local tags exist ==="
   docker image inspect hpm-api:local >/dev/null
@@ -200,12 +220,31 @@ else
 fi
 
 echo "=== [4/9] Loading hpm-api:local and hpm-web:local into Minikube ==="
-minikube -p "${PROFILE}" image load hpm-api:local
-minikube -p "${PROFILE}" image load hpm-web:local
+minikube -p "${PROFILE}" image load hpm-api:local &
+api_load_pid=$!
+minikube -p "${PROFILE}" image load hpm-web:local &
+web_load_pid=$!
+
+api_load_rc=0
+wait "${api_load_pid}" || api_load_rc=$?
+web_load_rc=0
+wait "${web_load_pid}" || web_load_rc=$?
+if [[ "${api_load_rc}" -ne 0 ]]; then
+  echo "ERROR: minikube image load failed for hpm-api:local (exit=${api_load_rc})" >&2
+fi
+if [[ "${web_load_rc}" -ne 0 ]]; then
+  echo "ERROR: minikube image load failed for hpm-web:local (exit=${web_load_rc})" >&2
+fi
+if [[ "${api_load_rc}" -ne 0 || "${web_load_rc}" -ne 0 ]]; then
+  exit 1
+fi
 
 echo "=== [5/9] Resolving explicit /32 IPv4 CIDRs for configured public RPC upstreams (zero 0.0.0.0/0) ==="
 ERPC_CIDRS_JSON="$(python3 - <<'PY'
-import json, socket
+from concurrent.futures import ThreadPoolExecutor
+import json
+import socket
+
 hosts = [
     "eth.drpc.org",
     "eth-pokt.nodies.app",
@@ -216,11 +255,17 @@ hosts = [
     "base-pokt.nodies.app",
     "base-rpc.publicnode.com",
 ]
-cidrs = sorted({
-    f"{info[4][0]}/32"
-    for h in hosts
-    for info in (socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM) if h else [])
-})
+
+def resolve_host(host: str) -> list[str]:
+    if not host:
+        return []
+    return [
+        f"{info[4][0]}/32"
+        for info in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    ]
+
+with ThreadPoolExecutor(max_workers=8) as pool:
+    cidrs = sorted({cidr for group in pool.map(resolve_host, hosts) for cidr in group})
 print(json.dumps(cidrs))
 PY
 )"
@@ -270,36 +315,81 @@ echo "=== [9/9] Verifying live Calico kernel NetworkPolicy isolation from worklo
 WEB_POD="$(k -n "${NAMESPACE}" get pod -l app.kubernetes.io/name=hpm-web -o jsonpath='{.items[0].metadata.name}')"
 API_POD="$(k -n "${NAMESPACE}" get pod -l app.kubernetes.io/name=hpm-api -o jsonpath='{.items[0].metadata.name}')"
 
-echo "--- Checking allowed egress: hpm-web -> hpm-api:8787 ---"
-k -n "${NAMESPACE}" exec "${WEB_POD}" -- wget -qO- --timeout=5 http://hpm-api:8787/healthz
-echo ""
+NETPOL_TMP_DIR="$(mktemp -d)"
+netpol_names=(
+  "web_to_api"
+  "web_block_internet"
+  "web_block_erpc"
+  "api_to_erpc"
+  "api_block_internet"
+)
+netpol_pids=()
 
-echo "--- Checking blocked egress: hpm-web -> 1.1.1.1:443 (MUST fail/timeout) ---"
-if k -n "${NAMESPACE}" exec "${WEB_POD}" -- wget -qO- --timeout=3 https://1.1.1.1 >/dev/null 2>&1; then
-  echo "FAIL: hpm-web reached external internet despite default-deny NetworkPolicy!" >&2
+(
+  echo "--- Checking allowed egress: hpm-web -> hpm-api:8787 ---"
+  k -n "${NAMESPACE}" exec "${WEB_POD}" -- wget -qO- --timeout=5 http://hpm-api:8787/healthz
+  echo ""
+) >"${NETPOL_TMP_DIR}/web_to_api.out" 2>"${NETPOL_TMP_DIR}/web_to_api.err" &
+netpol_pids+=($!)
+
+(
+  echo "--- Checking blocked egress: hpm-web -> 1.1.1.1:443 (MUST fail/timeout) ---"
+  if k -n "${NAMESPACE}" exec "${WEB_POD}" -- wget -qO- --timeout=3 https://1.1.1.1 >/dev/null 2>&1; then
+    echo "FAIL: hpm-web reached external internet despite default-deny NetworkPolicy!" >&2
+    exit 1
+  fi
+  echo "PASS: Calico blocked hpm-web -> 1.1.1.1:443"
+) >"${NETPOL_TMP_DIR}/web_block_internet.out" 2>"${NETPOL_TMP_DIR}/web_block_internet.err" &
+netpol_pids+=($!)
+
+(
+  echo "--- Checking blocked egress: hpm-web -> erpc:4000 (MUST fail/timeout; web has ZERO RPC egress) ---"
+  if k -n "${NAMESPACE}" exec "${WEB_POD}" -- wget -qO- --timeout=3 http://erpc:4000/main/evm/1 >/dev/null 2>&1; then
+    echo "FAIL: hpm-web reached erpc:4000 despite strict web->api-only NetworkPolicy!" >&2
+    exit 1
+  fi
+  echo "PASS: Calico blocked hpm-web -> erpc:4000"
+) >"${NETPOL_TMP_DIR}/web_block_erpc.out" 2>"${NETPOL_TMP_DIR}/web_block_erpc.err" &
+netpol_pids+=($!)
+
+(
+  echo "--- Checking allowed egress: hpm-api -> erpc:4000 & otel-collector:4318 ---"
+  k -n "${NAMESPACE}" exec "${API_POD}" -- curl -fsS --max-time 5 -X POST http://erpc:4000/main/evm/1 \
+    -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+  echo ""
+) >"${NETPOL_TMP_DIR}/api_to_erpc.out" 2>"${NETPOL_TMP_DIR}/api_to_erpc.err" &
+netpol_pids+=($!)
+
+(
+  echo "--- Checking blocked egress: hpm-api -> 1.1.1.1:443 (MUST fail/timeout; kernel-enforced ADR-001) ---"
+  if k -n "${NAMESPACE}" exec "${API_POD}" -- curl -fsS --max-time 3 https://1.1.1.1 >/dev/null 2>&1; then
+    echo "FAIL: hpm-api reached external internet despite RPC-only NetworkPolicy!" >&2
+    exit 1
+  fi
+  echo "PASS: Calico blocked hpm-api -> 1.1.1.1:443"
+) >"${NETPOL_TMP_DIR}/api_block_internet.out" 2>"${NETPOL_TMP_DIR}/api_block_internet.err" &
+netpol_pids+=($!)
+
+netpol_rc=0
+for i in "${!netpol_pids[@]}"; do
+  check_name="${netpol_names[$i]}"
+  check_rc=0
+  wait "${netpol_pids[$i]}" || check_rc=$?
+  cat "${NETPOL_TMP_DIR}/${check_name}.out"
+  if [[ -s "${NETPOL_TMP_DIR}/${check_name}.err" ]]; then
+    cat "${NETPOL_TMP_DIR}/${check_name}.err" >&2
+  fi
+  if [[ "${check_rc}" -ne 0 ]]; then
+    echo "ERROR: NetworkPolicy check '${check_name}' failed (exit=${check_rc})" >&2
+    netpol_rc=1
+  fi
+done
+rm -rf "${NETPOL_TMP_DIR}"
+NETPOL_TMP_DIR=""
+if [[ "${netpol_rc}" -ne 0 ]]; then
   exit 1
 fi
-echo "PASS: Calico blocked hpm-web -> 1.1.1.1:443"
-
-echo "--- Checking blocked egress: hpm-web -> erpc:4000 (MUST fail/timeout; web has ZERO RPC egress) ---"
-if k -n "${NAMESPACE}" exec "${WEB_POD}" -- wget -qO- --timeout=3 http://erpc:4000/main/evm/1 >/dev/null 2>&1; then
-  echo "FAIL: hpm-web reached erpc:4000 despite strict web->api-only NetworkPolicy!" >&2
-  exit 1
-fi
-echo "PASS: Calico blocked hpm-web -> erpc:4000"
-
-echo "--- Checking allowed egress: hpm-api -> erpc:4000 & otel-collector:4318 ---"
-k -n "${NAMESPACE}" exec "${API_POD}" -- curl -fsS --max-time 5 -X POST http://erpc:4000/main/evm/1 \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
-echo ""
-
-echo "--- Checking blocked egress: hpm-api -> 1.1.1.1:443 (MUST fail/timeout; kernel-enforced ADR-001) ---"
-if k -n "${NAMESPACE}" exec "${API_POD}" -- curl -fsS --max-time 3 https://1.1.1.1 >/dev/null 2>&1; then
-  echo "FAIL: hpm-api reached external internet despite RPC-only NetworkPolicy!" >&2
-  exit 1
-fi
-echo "PASS: Calico blocked hpm-api -> 1.1.1.1:443"
 
 echo "--- Checking PVC durability on hpm-api (/var/lib/hpm) ---"
 k -n "${NAMESPACE}" exec "${API_POD}" -- ls -la /var/lib/hpm

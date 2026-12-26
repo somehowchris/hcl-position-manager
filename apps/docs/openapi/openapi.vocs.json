@@ -5011,6 +5011,11 @@
       }
     }
   },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080"
+    }
+  ],
   "tags": [
     {
       "description": "Kubernetes liveness/readiness probes, Prometheus metrics, and OpenAPI 3.1 document",

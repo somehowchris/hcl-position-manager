@@ -433,6 +433,15 @@ pub fn quote_discrete_bin_exact_in_at_time(
     )
 }
 
+/// Controls whether discrete-bin quoting materializes post-swap `modified_bins` overlay state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscreteBinPostState {
+    /// Materialize full `post_state.modified_bins` for overlay commit / sequential replay.
+    Capture,
+    /// Skip cloning and pushing `modified_bins` when the caller discards `post_state` (read-only quotes).
+    Discard,
+}
+
 /// Directional Infinity fee and share of fees removed from the pool's input credits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BinProtocolFees {
@@ -460,6 +469,8 @@ impl BinProtocolFees {
                     U256::from(self.protocol_fee_ppm) * U256::from(1_000_000_000_000u64);
                 mul_div_down(fee_paid, protocol_wad, fee_wad)?
             }
+        } else if self.protocol_share_bps == 0 {
+            U256::ZERO
         } else {
             mul_div_down(
                 fee_paid,
@@ -487,7 +498,9 @@ impl BinCurve {
     fn maverick(
         tick_spacing: u16,
         direction: SwapDirection,
+        walk_direction: SwapDirection,
         (tick, a, b): (i32, u128, u128),
+        prev_tick_sqrt: &mut Option<(i32, U256)>,
     ) -> Result<Self, ProtocolError> {
         let spacing = i32::from(tick_spacing);
         let lower_index = tick
@@ -496,18 +509,21 @@ impl BinCurve {
         let upper_index = lower_index
             .checked_add(spacing)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let lower = mul_shr_u256(
-            get_sqrt_ratio_at_tick(lower_index)?,
-            WAD,
-            96,
-            Rounding::Down,
-        )?;
-        let upper = mul_shr_u256(
-            get_sqrt_ratio_at_tick(upper_index)?,
-            WAD,
-            96,
-            Rounding::Down,
-        )?;
+        let tick_sqrt = |index: i32, cached: Option<(i32, U256)>| -> Result<U256, ProtocolError> {
+            if let Some((cached_index, cached_sqrt)) = cached
+                && cached_index == index
+            {
+                return Ok(cached_sqrt);
+            }
+            mul_shr_u256(get_sqrt_ratio_at_tick(index)?, WAD, 96, Rounding::Down)
+        };
+        let cached = *prev_tick_sqrt;
+        let lower = tick_sqrt(lower_index, cached)?;
+        let upper = tick_sqrt(upper_index, cached)?;
+        *prev_tick_sqrt = Some(match walk_direction {
+            SwapDirection::OneForZero => (upper_index, upper),
+            SwapDirection::ZeroForOne => (lower_index, lower),
+        });
         let a = U256::from(a);
         let b = U256::from(b);
         let liquidity = maverick_tick_liquidity(a, b, lower, upper)?;
@@ -619,11 +635,33 @@ fn maverick_scales(
 /// # Errors
 ///
 /// Returns validation, liquidity, or arithmetic errors from the bin walk.
+pub fn quote_discrete_bin_with_fees(
+    view: &DiscreteBinPoolView<'_>,
+    overlay: Option<&DiscreteBinOverlayState>,
+    direction: SwapDirection,
+    amount_in: U256,
+    timing: LiquidityBookTiming,
+    timestamp: u64,
+    fees: BinProtocolFees,
+) -> Result<DiscreteBinQuote, ProtocolError> {
+    quote_discrete_bin_with_fees_mode(
+        view,
+        overlay,
+        direction,
+        amount_in,
+        timing,
+        timestamp,
+        fees,
+        DiscreteBinPostState::Capture,
+    )
+}
+
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "bin stepping state machine for Liquidity Book, Maverick and Infinity"
 )]
-pub fn quote_discrete_bin_with_fees(
+pub(crate) fn quote_discrete_bin_with_fees_mode(
     view: &DiscreteBinPoolView<'_>,
     overlay: Option<&DiscreteBinOverlayState>,
     direction: SwapDirection,
@@ -631,6 +669,7 @@ pub fn quote_discrete_bin_with_fees(
     mut timing: LiquidityBookTiming,
     timestamp: u64,
     fees: BinProtocolFees,
+    post_state_mode: DiscreteBinPostState,
 ) -> Result<DiscreteBinQuote, ProtocolError> {
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
@@ -675,10 +714,17 @@ pub fn quote_discrete_bin_with_fees(
     if track_time {
         lb_volatility = timing.update_references(lb_volatility, active_id, vol_accum, timestamp)?;
     }
+    let capture_post_state = matches!(post_state_mode, DiscreteBinPostState::Capture);
     let mut modified_bins: SmallVec<[(i32, u128, u128); MAX_INLINE_TOUCHED_BINS]> = SmallVec::new();
-    if let Some(ov) = overlay {
+    if capture_post_state && let Some(ov) = overlay {
         modified_bins.extend_from_slice(&ov.modified_bins);
     }
+    let initial_overlay_len = modified_bins.len();
+    let discard_overlay_bins: &[(i32, u128, u128)] = if capture_post_state {
+        &[]
+    } else {
+        overlay.map_or(&[], |ov| ov.modified_bins.as_slice())
+    };
 
     let native_maverick =
         view.flavor == BinFlavor::MaverickV1V2 && fees.maverick_v2_decimals.is_some();
@@ -748,6 +794,8 @@ pub fn quote_discrete_bin_with_fees(
         ));
     }
     let mut lb_price_cache: Option<LbPriceCache> = None;
+    let mut maverick_tick_sqrt_cache: Option<(i32, U256)> = None;
+    let mut prev_bin_id: Option<i32> = None;
 
     let mut amount_remaining = amount_in
         .checked_mul(input_scale)
@@ -773,6 +821,18 @@ pub fn quote_discrete_bin_with_fees(
             .get(idx)
             .copied()
             .ok_or(ProtocolError::InvalidParameters("bin index out of bounds"))?;
+        if let Some(prev_id) = prev_bin_id {
+            let strictly_monotone = match walk_direction {
+                SwapDirection::ZeroForOne => bin_id < prev_id,
+                SwapDirection::OneForZero => bin_id > prev_id,
+            };
+            if !strictly_monotone {
+                return Err(ProtocolError::InvalidParameters(
+                    "DiscreteBin bin_ids must be strictly ascending",
+                ));
+            }
+        }
+        prev_bin_id = Some(bin_id);
         if bin_id != active_id {
             let steps = if native_maverick {
                 u16::try_from(active_id.abs_diff(bin_id))
@@ -797,9 +857,20 @@ pub fn quote_discrete_bin_with_fees(
             .copied()
             .ok_or(ProtocolError::InvalidParameters("bin reserve_y missing"))?;
 
-        let (rx, ry) = modified_bins
-            .iter()
-            .find(|&&(id, _, _)| id == bin_id)
+        // Since `cur_idx` walks `bin_ids` strictly monotonically, a bin touched during this swap
+        // is never revisited; only the incoming overlay prefix can contain a prior entry.
+        let overlay_prefix = if capture_post_state {
+            modified_bins.get(..initial_overlay_len).unwrap_or(&[])
+        } else {
+            discard_overlay_bins
+        };
+        let overlay_pos = if overlay_prefix.is_empty() {
+            None
+        } else {
+            overlay_prefix.iter().position(|&(id, _, _)| id == bin_id)
+        };
+        let (rx, ry) = overlay_pos
+            .and_then(|pos| overlay_prefix.get(pos))
             .map_or((base_res_x, base_res_y), |&(_, mx, my)| (mx, my));
 
         let avail_out_u128 = match direction {
@@ -834,7 +905,13 @@ pub fn quote_discrete_bin_with_fees(
         };
 
         let curve = if native_maverick {
-            BinCurve::maverick(view.bin_step, direction, (bin_id, rx, ry))?
+            BinCurve::maverick(
+                view.bin_step,
+                direction,
+                walk_direction,
+                (bin_id, rx, ry),
+                &mut maverick_tick_sqrt_cache,
+            )?
         } else if matches!(
             view.flavor,
             BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin
@@ -878,7 +955,14 @@ pub fn quote_discrete_bin_with_fees(
                         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
                 ),
             };
-            upsert_modified_bin(&mut modified_bins, bin_id, post_x, post_y);
+            if capture_post_state {
+                if let Some(slot) = overlay_pos.and_then(|pos| modified_bins.get_mut(pos)) {
+                    slot.1 = post_x;
+                    slot.2 = post_y;
+                } else {
+                    modified_bins.push((bin_id, post_x, post_y));
+                }
+            }
 
             amount_remaining = amount_remaining.saturating_sub(max_in_gross);
             total_out = total_out
@@ -920,7 +1004,14 @@ pub fn quote_discrete_bin_with_fees(
                         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
                 ),
             };
-            upsert_modified_bin(&mut modified_bins, bin_id, post_x, post_y);
+            if capture_post_state {
+                if let Some(slot) = overlay_pos.and_then(|pos| modified_bins.get_mut(pos)) {
+                    slot.1 = post_x;
+                    slot.2 = post_y;
+                } else {
+                    modified_bins.push((bin_id, post_x, post_y));
+                }
+            }
 
             total_out = total_out
                 .checked_add(out_u256)
@@ -965,20 +1056,6 @@ const fn advance_bin_idx(idx: usize, len: usize, direction: SwapDirection) -> Op
             let next = idx.saturating_add(1);
             if next < len { Some(next) } else { None }
         }
-    }
-}
-
-fn upsert_modified_bin(
-    modified: &mut SmallVec<[(i32, u128, u128); MAX_INLINE_TOUCHED_BINS]>,
-    bin_id: i32,
-    rx: u128,
-    ry: u128,
-) {
-    if let Some(slot) = modified.iter_mut().find(|(id, _, _)| *id == bin_id) {
-        slot.1 = rx;
-        slot.2 = ry;
-    } else {
-        modified.push((bin_id, rx, ry));
     }
 }
 
@@ -1144,6 +1221,433 @@ mod fee_tests {
             lb_total_fee_wad(5_000, 100, u32::MAX, u32::MAX, 0),
             ref_lb_total_fee_wad_u512(5_000, 100, u32::MAX, u32::MAX, 0)
         );
+    }
+
+    /// Uncached reference implementation (full linear scan on `modified_bins` + uncached Maverick
+    /// tick square-root boundary math) proving 0-wei bit-exact parity.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained uncached reference implementation mirroring bin-stepping math"
+    )]
+    fn ref_quote_discrete_bin_uncached(
+        view: &DiscreteBinPoolView<'_>,
+        overlay: Option<&DiscreteBinOverlayState>,
+        direction: SwapDirection,
+        amount_in: U256,
+        fees: BinProtocolFees,
+    ) -> Result<DiscreteBinQuote, ProtocolError> {
+        let mut active_id = overlay.map_or(view.active_id, |o| o.active_id);
+        let mut vol_accum = overlay.map_or(view.vol_accum, |o| o.vol_accum);
+        let reference = overlay
+            .and_then(|state| state.lb_volatility)
+            .or(view.lb_volatility);
+        let lb_volatility = reference.unwrap_or(LiquidityBookVolatility {
+            id_reference: active_id,
+            volatility_reference: vol_accum,
+            max_volatility_accumulator: u32::MAX,
+        });
+        let mut modified_bins: SmallVec<[(i32, u128, u128); MAX_INLINE_TOUCHED_BINS]> =
+            SmallVec::new();
+        if let Some(ov) = overlay {
+            modified_bins.extend_from_slice(&ov.modified_bins);
+        }
+        let native_maverick =
+            view.flavor == BinFlavor::MaverickV1V2 && fees.maverick_v2_decimals.is_some();
+        let (input_scale, output_scale) = maverick_scales(
+            fees.maverick_v2_decimals.filter(|_| native_maverick),
+            direction,
+        )?;
+        let walk_direction = if native_maverick {
+            match direction {
+                SwapDirection::ZeroForOne => SwapDirection::OneForZero,
+                SwapDirection::OneForZero => SwapDirection::ZeroForOne,
+            }
+        } else {
+            direction
+        };
+        let mut cur_idx: Option<usize> = match walk_direction {
+            SwapDirection::ZeroForOne => view
+                .bin_ids
+                .partition_point(|&id| id <= active_id)
+                .checked_sub(1),
+            SwapDirection::OneForZero => {
+                let pos = view.bin_ids.partition_point(|&id| id < active_id);
+                (pos < view.bin_ids.len()).then_some(pos)
+            }
+        };
+        let directional_lp_ppm = match direction {
+            SwapDirection::ZeroForOne => view.fee_a_in_ppm,
+            SwapDirection::OneForZero => view.fee_b_in_ppm,
+        };
+        let lb_fallback_ppm = if view.lb_volatility.is_some() {
+            0
+        } else {
+            directional_lp_ppm
+        };
+        let mut amount_remaining = amount_in
+            .checked_mul(input_scale)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let mut total_out = U256::ZERO;
+        let mut total_fee = U256::ZERO;
+        let mut crossed_bins: u16 = 0;
+
+        while !amount_remaining.is_zero() {
+            let idx = cur_idx.ok_or(ProtocolError::TickWindowExhausted {
+                current_tick: active_id,
+                boundary_tick: active_id,
+            })?;
+            let bin_id = view
+                .bin_ids
+                .get(idx)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters("bin index out of bounds"))?;
+            if bin_id != active_id {
+                let steps = if native_maverick {
+                    u16::try_from(active_id.abs_diff(bin_id))
+                        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+                } else {
+                    1
+                };
+                crossed_bins += steps;
+                active_id = bin_id;
+            }
+            let base_x = view
+                .reserve_x
+                .get(idx)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters("reserve_x out of bounds"))?;
+            let base_y = view
+                .reserve_y
+                .get(idx)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters("reserve_y out of bounds"))?;
+            let (rx, ry) = modified_bins
+                .iter()
+                .find(|&&(id, _, _)| id == bin_id)
+                .map_or((base_x, base_y), |&(_, x, y)| (x, y));
+            let avail_out_u128 = match direction {
+                SwapDirection::ZeroForOne => ry,
+                SwapDirection::OneForZero => rx,
+            };
+            if avail_out_u128 == 0 {
+                cur_idx = advance_bin_idx(idx, view.bin_ids.len(), walk_direction);
+                continue;
+            }
+            if view.flavor == BinFlavor::LiquidityBook {
+                vol_accum = lb_volatility.at_bin(bin_id);
+            }
+            let fee_wad = match view.flavor {
+                BinFlavor::LiquidityBook => lb_total_fee_wad(
+                    view.base_factor,
+                    view.bin_step,
+                    view.var_fee_ctl,
+                    vol_accum,
+                    lb_fallback_ppm,
+                ),
+                BinFlavor::MaverickV1V2 => {
+                    U256::from(directional_lp_ppm) * U256::from(1_000_000_000_000u64)
+                }
+                BinFlavor::PancakeInfinityBin => {
+                    let ppm = composite_swap_fee_ppm(fees.protocol_fee_ppm, directional_lp_ppm)?;
+                    U256::from(ppm) * U256::from(1_000_000_000_000u64)
+                }
+            };
+            let curve = if native_maverick {
+                let mut no_cache = None;
+                BinCurve::maverick(
+                    view.bin_step,
+                    direction,
+                    walk_direction,
+                    (bin_id, rx, ry),
+                    &mut no_cache,
+                )?
+            } else {
+                BinCurve::ConstantSum(u256_to_u512(bin_price_x128(
+                    view.flavor,
+                    bin_id,
+                    view.bin_step,
+                )?))
+            };
+            let max_in_net_512 = curve.capacity(U512::from(avail_out_u128), direction)?;
+            let fee_complement = WAD_U512.saturating_sub(u256_to_u512(fee_wad));
+            let max_in_gross_512 =
+                mul_div_u512(max_in_net_512, WAD_U512, fee_complement, Rounding::Up)?;
+            let max_in_gross = u512_to_u256(max_in_gross_512)?;
+            let upsert = |bins: &mut SmallVec<[(i32, u128, u128); MAX_INLINE_TOUCHED_BINS]>,
+                          id: i32,
+                          px: u128,
+                          py: u128| {
+                if let Some(slot) = bins.iter_mut().find(|(k, _, _)| *k == id) {
+                    slot.1 = px;
+                    slot.2 = py;
+                } else {
+                    bins.push((id, px, py));
+                }
+            };
+            if amount_remaining >= max_in_gross {
+                let max_in_net = u512_to_u256(max_in_net_512)?;
+                let bin_fee = max_in_gross.saturating_sub(max_in_net);
+                let add_in = fees.reserve_credit(view.flavor, max_in_gross, bin_fee, fee_wad)?;
+                let (px, py) = match direction {
+                    SwapDirection::ZeroForOne => (rx + add_in, 0),
+                    SwapDirection::OneForZero => (0, ry + add_in),
+                };
+                upsert(&mut modified_bins, bin_id, px, py);
+                amount_remaining -= max_in_gross;
+                total_out += U256::from(avail_out_u128);
+                total_fee += bin_fee;
+                if !amount_remaining.is_zero() {
+                    cur_idx = advance_bin_idx(idx, view.bin_ids.len(), walk_direction);
+                }
+            } else {
+                let bin_fee = mul_wad_up(amount_remaining, fee_wad)?;
+                let net_in = amount_remaining - bin_fee;
+                let out_u256 = u512_to_u256(curve.output(u256_to_u512(net_in), direction)?)?
+                    .min(U256::from(avail_out_u128));
+                let add_in =
+                    fees.reserve_credit(view.flavor, amount_remaining, bin_fee, fee_wad)?;
+                let out_u128 = u128::try_from(out_u256)
+                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+                let (px, py) = match direction {
+                    SwapDirection::ZeroForOne => (rx + add_in, ry - out_u128),
+                    SwapDirection::OneForZero => (rx - out_u128, ry + add_in),
+                };
+                upsert(&mut modified_bins, bin_id, px, py);
+                total_out += out_u256;
+                total_fee += bin_fee;
+                amount_remaining = U256::ZERO;
+            }
+        }
+        Ok(DiscreteBinQuote {
+            amount_in,
+            amount_out: total_out / output_scale,
+            fee_paid: total_fee.div_ceil(input_scale),
+            crossed_bins,
+            estimated_gas: DISCRETE_BIN_BASE_GAS
+                + u64::from(crossed_bins) * DISCRETE_BIN_PER_STEP_GAS,
+            post_state: DiscreteBinOverlayState {
+                active_id,
+                vol_accum,
+                lb_volatility: reference.map(|_| lb_volatility),
+                time_of_last_update: None,
+                modified_bins,
+            },
+        })
+    }
+
+    fn assert_capture_and_discard_match_ref(
+        label: &str,
+        view: &DiscreteBinPoolView<'_>,
+        overlay: Option<&DiscreteBinOverlayState>,
+        direction: SwapDirection,
+        amount_in: U256,
+        fees: BinProtocolFees,
+    ) -> DiscreteBinQuote {
+        let cap = quote_discrete_bin_with_fees(
+            view,
+            overlay,
+            direction,
+            amount_in,
+            LiquidityBookTiming::default(),
+            0,
+            fees,
+        )
+        .unwrap();
+        let expected =
+            ref_quote_discrete_bin_uncached(view, overlay, direction, amount_in, fees).unwrap();
+        assert_eq!(cap, expected, "{label}: Capture must match reference");
+        let dis = quote_discrete_bin_with_fees_mode(
+            view,
+            overlay,
+            direction,
+            amount_in,
+            LiquidityBookTiming::default(),
+            0,
+            fees,
+            DiscreteBinPostState::Discard,
+        )
+        .unwrap();
+        assert_eq!(
+            dis.amount_out, cap.amount_out,
+            "{label}: Discard amount_out"
+        );
+        assert_eq!(dis.fee_paid, cap.fee_paid, "{label}: Discard fee_paid");
+        assert_eq!(
+            dis.crossed_bins, cap.crossed_bins,
+            "{label}: Discard crossed_bins"
+        );
+        assert_eq!(
+            dis.post_state.active_id, cap.post_state.active_id,
+            "{label}: Discard active_id"
+        );
+        assert!(
+            dis.post_state.modified_bins.is_empty(),
+            "{label}: Discard must not populate modified_bins"
+        );
+        cap
+    }
+
+    #[test]
+    fn discrete_bin_prefix_scan_and_discard_match_reference_fresh_and_multi_swap() {
+        let ids: Vec<i32> = (0..120usize)
+            .map(|i| LB_ID_OFFSET - 60 + i32::try_from(i).unwrap())
+            .collect();
+        let rx: Vec<u128> = ids
+            .iter()
+            .map(|&id| {
+                if id >= LB_ID_OFFSET {
+                    10u128.pow(18)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let ry: Vec<u128> = ids
+            .iter()
+            .map(|&id| {
+                if id <= LB_ID_OFFSET {
+                    10u128.pow(18)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let view = DiscreteBinPoolView {
+            flavor: BinFlavor::LiquidityBook,
+            active_id: LB_ID_OFFSET,
+            bin_step: 1,
+            base_factor: 2_000,
+            var_fee_ctl: 10_000,
+            vol_accum: 0,
+            lb_volatility: None,
+            fee_a_in_ppm: 0,
+            fee_b_in_ppm: 0,
+            bin_ids: &ids,
+            reserve_x: &rx,
+            reserve_y: &ry,
+        };
+        let fees = BinProtocolFees::default();
+
+        // Leg 1 (fresh) -> Leg 2 (reverse over all modified + new base bins) -> Leg 3 (re-cross).
+        let q1 = assert_capture_and_discard_match_ref(
+            "lb leg 1",
+            &view,
+            None,
+            SwapDirection::ZeroForOne,
+            U256::from(25_500_000_000_000_000_000u128),
+            fees,
+        );
+        let q2 = assert_capture_and_discard_match_ref(
+            "lb leg 2",
+            &view,
+            Some(&q1.post_state),
+            SwapDirection::OneForZero,
+            U256::from(45_700_000_000_000_000_000u128),
+            fees,
+        );
+        let _q3 = assert_capture_and_discard_match_ref(
+            "lb leg 3",
+            &view,
+            Some(&q2.post_state),
+            SwapDirection::ZeroForOne,
+            U256::from(30_100_000_000_000_000_000u128),
+            fees,
+        );
+
+        // Duplicate bin IDs must fail closed rather than double-spending a bin.
+        let dup_view = DiscreteBinPoolView {
+            bin_ids: &[LB_ID_OFFSET - 1, LB_ID_OFFSET, LB_ID_OFFSET],
+            reserve_x: &[0, 0, 0],
+            reserve_y: &[1_000_000, 1_000_000, 1_000_000],
+            ..view
+        };
+        assert!(
+            quote_discrete_bin_with_fees(
+                &dup_view,
+                None,
+                SwapDirection::ZeroForOne,
+                U256::from(2_500_000u64),
+                LiquidityBookTiming::default(),
+                0,
+                fees,
+            )
+            .is_err(),
+            "duplicate bin_ids must fail closed"
+        );
+    }
+
+    #[test]
+    fn maverick_shared_boundary_tick_cache_matches_uncached_across_directions_gaps_and_overlays() {
+        for &(bin_step, decimals) in &[(1u16, [18u8, 18]), (10, [18, 18]), (60, [6, 18])] {
+            let ids: Vec<i32> = (-25..=25).collect();
+            let rx: Vec<u128> = ids
+                .iter()
+                .map(|&t| {
+                    if t <= 0 && t % 7 != 0 {
+                        500_000_000_000_000_000
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let ry: Vec<u128> = ids
+                .iter()
+                .map(|&t| {
+                    if t >= 0 && t % 6 != 0 {
+                        500_000_000_000_000_000
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let view = DiscreteBinPoolView {
+                flavor: BinFlavor::MaverickV1V2,
+                active_id: 0,
+                bin_step,
+                base_factor: 0,
+                var_fee_ctl: 0,
+                vol_accum: 0,
+                lb_volatility: None,
+                fee_a_in_ppm: 1_500,
+                fee_b_in_ppm: 2_000,
+                bin_ids: &ids,
+                reserve_x: &rx,
+                reserve_y: &ry,
+            };
+            let fees = BinProtocolFees {
+                protocol_share_bps: 500,
+                maverick_v2_decimals: Some(decimals),
+                ..BinProtocolFees::default()
+            };
+            let scale_a = U256::from(10u8).pow(U256::from(decimals[0]));
+            let scale_b = U256::from(10u8).pow(U256::from(decimals[1]));
+
+            let q_zfo = assert_capture_and_discard_match_ref(
+                "maverick zfo",
+                &view,
+                None,
+                SwapDirection::ZeroForOne,
+                U256::from(6u64) * scale_a,
+                fees,
+            );
+            assert!(
+                q_zfo.crossed_bins >= 10,
+                "must cross multiple contiguous + gapped ticks"
+            );
+
+            let q_ofz = assert_capture_and_discard_match_ref(
+                "maverick ofz overlay",
+                &view,
+                Some(&q_zfo.post_state),
+                SwapDirection::OneForZero,
+                U256::from(10u64) * scale_b,
+                fees,
+            );
+            assert!(
+                q_ofz.crossed_bins >= 15,
+                "must cross overlay + negative base ticks"
+            );
+        }
     }
 
     proptest::proptest! {

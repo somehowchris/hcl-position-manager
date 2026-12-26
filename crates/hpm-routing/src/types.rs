@@ -4,7 +4,7 @@
 use core::cell::Cell;
 use std::time::Instant;
 
-use alloy_primitives::{Address, B256, I256, U256, b256, keccak256};
+use alloy_primitives::{Address, B256, I256, Keccak256, U256, b256, keccak256};
 use hpm_domain::{
     AssetId, BlockRef, ChainId, DiagCode, ExecutionId, PositionId, ProtocolId, ProtocolIdMask,
 };
@@ -867,26 +867,43 @@ impl RouteCandidate {
     }
 }
 
+const CANDIDATE_ID_DOMAIN: &[u8; 28] = b"hpm.dev/v1/routing-candidate";
+
+#[inline]
+const fn asset_address_bytes(asset: AssetId) -> [u8; 20] {
+    match asset.kind {
+        hpm_domain::AssetKind::Native => Address::ZERO.into_array(),
+        hpm_domain::AssetKind::Erc20(token) => token.into_array(),
+    }
+}
+
 pub(crate) fn route_candidate_id<'a>(
     block_hash: B256,
     legs: impl IntoIterator<Item = &'a SwapLeg>,
 ) -> B256 {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"hpm.dev/v1/routing-candidate");
-    bytes.extend_from_slice(block_hash.as_slice());
+    let mut hasher = Keccak256::new();
+    let mut header = [0u8; 60];
+    let (domain_dst, hash_dst) = header.split_at_mut(CANDIDATE_ID_DOMAIN.len());
+    domain_dst.copy_from_slice(CANDIDATE_ID_DOMAIN);
+    hash_dst.copy_from_slice(block_hash.as_slice());
+    hasher.update(header.as_slice());
+
+    let mut leg_buf = [0u8; 109];
     for leg in legs {
-        bytes.extend_from_slice(&leg.pool_id.0.to_be_bytes());
-        bytes.extend_from_slice(&[leg.split_index]);
-        bytes.extend_from_slice(&leg.amount_in.to_be_bytes::<32>());
-        bytes.extend_from_slice(&leg.min_amount_out.to_be_bytes::<32>());
-        for asset in [leg.token_in, leg.token_out] {
-            match asset.kind {
-                hpm_domain::AssetKind::Native => bytes.extend_from_slice(Address::ZERO.as_slice()),
-                hpm_domain::AssetKind::Erc20(token) => bytes.extend_from_slice(token.as_slice()),
-            }
-        }
+        let (pool_dst, rest) = leg_buf.split_at_mut(4);
+        let (split_dst, rest) = rest.split_at_mut(1);
+        let (amount_in_dst, rest) = rest.split_at_mut(32);
+        let (min_out_dst, rest) = rest.split_at_mut(32);
+        let (token_in_dst, token_out_dst) = rest.split_at_mut(20);
+        pool_dst.copy_from_slice(&leg.pool_id.0.to_be_bytes());
+        split_dst.copy_from_slice(&[leg.split_index]);
+        amount_in_dst.copy_from_slice(&leg.amount_in.to_be_bytes::<32>());
+        min_out_dst.copy_from_slice(&leg.min_amount_out.to_be_bytes::<32>());
+        token_in_dst.copy_from_slice(&asset_address_bytes(leg.token_in));
+        token_out_dst.copy_from_slice(&asset_address_bytes(leg.token_out));
+        hasher.update(leg_buf.as_slice());
     }
-    keccak256(bytes)
+    hasher.finalize()
 }
 
 /// Full Stage-5 result containing the winning [`RoutePlan`] and Top-$M$ [`RouteCandidate`] finalists.
@@ -1033,4 +1050,123 @@ pub fn resolved_protocol_id(
         || default_protocol_id(fallback_tag),
         |meta| meta.protocol_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_domain::Chain;
+
+    use super::*;
+
+    fn reference_route_candidate_id<'a>(
+        block_hash: B256,
+        legs: impl IntoIterator<Item = &'a SwapLeg>,
+    ) -> B256 {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"hpm.dev/v1/routing-candidate");
+        bytes.extend_from_slice(block_hash.as_slice());
+        for leg in legs {
+            bytes.extend_from_slice(&leg.pool_id.0.to_be_bytes());
+            bytes.extend_from_slice(&[leg.split_index]);
+            bytes.extend_from_slice(&leg.amount_in.to_be_bytes::<32>());
+            bytes.extend_from_slice(&leg.min_amount_out.to_be_bytes::<32>());
+            for asset in [leg.token_in, leg.token_out] {
+                match asset.kind {
+                    hpm_domain::AssetKind::Native => {
+                        bytes.extend_from_slice(Address::ZERO.as_slice());
+                    }
+                    hpm_domain::AssetKind::Erc20(token) => {
+                        bytes.extend_from_slice(token.as_slice());
+                    }
+                }
+            }
+        }
+        keccak256(bytes)
+    }
+
+    fn synthetic_leg(idx: u32) -> SwapLeg {
+        let mut addr_in = [0u8; 20];
+        let mut addr_out = [0u8; 20];
+        let (_, tail_in) = addr_in.split_at_mut(16);
+        let (_, tail_out) = addr_out.split_at_mut(16);
+        tail_in.copy_from_slice(&idx.saturating_add(1).to_be_bytes());
+        tail_out.copy_from_slice(&idx.saturating_add(1_001).to_be_bytes());
+        let token_in = if idx.is_multiple_of(3) {
+            AssetId::native(Chain::Base)
+        } else {
+            AssetId::erc20(Chain::Base, Address::new(addr_in))
+        };
+        let token_out = if idx.is_multiple_of(5) {
+            AssetId::native(Chain::EthereumMainnet)
+        } else {
+            AssetId::erc20(Chain::Base, Address::new(addr_out))
+        };
+        let scale = U256::from(idx.saturating_add(1));
+        SwapLeg {
+            pool_id: PoolId(idx.wrapping_mul(17).wrapping_add(3)),
+            pool_address: Address::new(addr_in),
+            protocol_tag: PoolKindTag::UniV3,
+            protocol_id: ProtocolId::UniswapV3,
+            token_in,
+            token_out,
+            amount_in: U256::from_limbs([
+                u64::from(idx),
+                u64::from(idx).wrapping_mul(0xDEAD_BEEF),
+                u64::from(idx).wrapping_add(7),
+                u64::from(idx % 2),
+            ]),
+            expected_amount_out: U256::from(2_500_000_000u64).saturating_mul(scale),
+            min_amount_out: U256::from_limbs([
+                u64::from(idx).wrapping_add(99),
+                u64::from(idx).wrapping_mul(0xCAFE_BABE),
+                0,
+                u64::from(idx % 3),
+            ]),
+            estimated_gas: 120_000,
+            crossed_ticks: 2,
+            split_index: u8::try_from(idx % 6).unwrap_or(0),
+        }
+    }
+
+    #[test]
+    fn route_candidate_id_streaming_keccak_matches_vec_concat_encoding_byte_for_byte() {
+        let block_hashes = [B256::ZERO, B256::repeat_byte(0xAB), B256::repeat_byte(0xFF)];
+        for block_hash in block_hashes {
+            for leg_count in [0usize, 1, 4, 64] {
+                let legs: Vec<SwapLeg> = (0..leg_count)
+                    .map(|i| synthetic_leg(u32::try_from(i).unwrap_or(0)))
+                    .collect();
+                let candidate = RouteCandidate {
+                    rank: 1,
+                    plan: RoutePlan {
+                        source: SwapRouter::LocalConvex,
+                        snapshot_block_hash: block_hash,
+                        legs: legs.clone(),
+                        cow_netting: Vec::new(),
+                        position_allocations: Vec::new(),
+                        net_in_by_token: SmallVec::new(),
+                        net_out_by_token: SmallVec::new(),
+                        expected_gas_units: 200_000,
+                        gas_cost_base: U256::ZERO,
+                        gas_cost_out_token: U256::ZERO,
+                        net_output_after_gas: U256::ZERO,
+                        price_impact_bps: 0,
+                        telemetry: SolverTelemetry::default(),
+                    },
+                    revm_verified: RevmVerificationState::PendingSimulation,
+                };
+                let expected = reference_route_candidate_id(block_hash, legs.iter());
+                assert_eq!(
+                    route_candidate_id(block_hash, legs.iter()),
+                    expected,
+                    "streaming route_candidate_id mismatch for leg_count={leg_count}, block_hash={block_hash}"
+                );
+                assert_eq!(
+                    candidate.candidate_id(),
+                    expected,
+                    "RouteCandidate::candidate_id mismatch for leg_count={leg_count}"
+                );
+            }
+        }
+    }
 }

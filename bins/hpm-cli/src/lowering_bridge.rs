@@ -67,6 +67,51 @@ const MULTICALL3_RUNTIME_HEX: &str = "608060405260043610610033575f3560e01c806317
 /// Compiled runtime bytecode hex for standard `WETH9`.
 const WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c8063313ce56711610062578063313ce5671461018757806370a08231146101ad57806395d89b41146101d8578063a9059cbb14610207578063d0e30db014610226578063dd62ed3e1461022e575f80fd5b806306fdde03146100b0578063095ea7b3146100fe57806318160ddd1461012d57806323b872dd146101495780632e1a7d4d14610168575f80fd5b366100ac576100aa610264565b005b5f80fd5b3480156100bb575f80fd5b506100e86040518060400160405280600d81526020016c2bb930b83832b21022ba3432b960991b81525081565b6040516100f5919061075b565b60405180910390f35b348015610109575f80fd5b5061011d6101183660046107c2565b6102f5565b60405190151581526020016100f5565b348015610138575f80fd5b50475b6040519081526020016100f5565b348015610154575f80fd5b5061011d6101633660046107ea565b610361565b348015610173575f80fd5b506100aa610182366004610823565b6105c2565b348015610192575f80fd5b5061019b601281565b60405160ff90911681526020016100f5565b3480156101b8575f80fd5b5061013b6101c736600461083a565b5f6020819052908152604090205481565b3480156101e3575f80fd5b506100e8604051806040016040528060048152602001630ae8aa8960e31b81525081565b348015610212575f80fd5b5061011d6102213660046107c2565b610748565b6100aa610264565b348015610239575f80fd5b5061013b610248366004610853565b600160209081525f928352604080842090915290825290205481565b335f9081526020819052604081208054349290610282908490610898565b909155505060405134815233907fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c9060200160405180910390a260405134815233905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a3565b335f8181526001602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b9259061034f9086815260200190565b60405180910390a35060015b92915050565b6001600160a01b0383165f908152602081905260408120548211156103cd5760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064015b60405180910390fd5b6001600160a01b038416331480159061040957506001600160a01b0384165f9081526001602090815260408083203384529091529020545f1914155b15610511576001600160a01b0384165f9081526001602090815260408083203384529091529020548211156104805760405162461bcd60e51b815260206004820152601c60248201527f574554483a20696e73756666696369656e7420616c6c6f77616e63650000000060448201526064016103c4565b6001600160a01b0384165f908152600160209081526040808320338452909152812080548492906104b29084906108ab565b90915550506001600160a01b0384165f81815260016020908152604080832033808552908352928190205490519081529192917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925910160405180910390a35b6001600160a01b0384165f90815260208190526040812080548492906105389084906108ab565b90915550506001600160a01b0383165f9081526020819052604081208054849290610564908490610898565b92505081905550826001600160a01b0316846001600160a01b03167fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef846040516105b091815260200190565b60405180910390a35060019392505050565b335f908152602081905260409020548111156106205760405162461bcd60e51b815260206004820152601a60248201527f574554483a20696e73756666696369656e742062616c616e636500000000000060448201526064016103c4565b335f908152602081905260408120805483929061063e9084906108ab565b909155505060405181815233907f7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b659060200160405180910390a26040518181525f9033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a36040515f90339083908381818185875af1925050503d805f81146106ee576040519150601f19603f3d011682016040523d82523d5f602084013e6106f3565b606091505b50509050806107445760405162461bcd60e51b815260206004820152601960248201527f574554483a20455448207472616e73666572206661696c65640000000000000060448201526064016103c4565b5050565b5f610754338484610361565b9392505050565b5f602080835283518060208501525f5b818110156107875785810183015185820160400152820161076b565b505f604082860101526040601f19601f8301168501019250505092915050565b80356001600160a01b03811681146107bd575f80fd5b919050565b5f80604083850312156107d3575f80fd5b6107dc836107a7565b946020939093013593505050565b5f805f606084860312156107fc575f80fd5b610805846107a7565b9250610813602085016107a7565b9150604084013590509250925092565b5f60208284031215610833575f80fd5b5035919050565b5f6020828403121561084a575f80fd5b610754826107a7565b5f8060408385031215610864575f80fd5b61086d836107a7565b915061087b602084016107a7565b90509250929050565b634e487b7160e01b5f52601160045260245ffd5b8082018082111561035b5761035b610884565b8181038181111561035b5761035b61088456fea2646970667358221220b50f36e54788d1d88fa2bb143e3a19dfadc406c4a893f51dcc33c63530cc701c64736f6c63430008180033";
 
+struct CachedEmbeddedWitnessBytecodes {
+    multicall3: Vec<u8>,
+    weth9: Vec<u8>,
+    multicall3_hash: B256,
+    weth9_hash: B256,
+}
+
+static CACHED_EMBEDDED_WITNESS_BYTECODES: std::sync::LazyLock<
+    Result<CachedEmbeddedWitnessBytecodes, String>,
+> = std::sync::LazyLock::new(|| {
+    let multicall3 = decode_hex_bytes(MULTICALL3_RUNTIME_HEX)
+        .map_err(|err| format!("failed decoding embedded Multicall3 bytecode: {err}"))?;
+    let weth9 = decode_hex_bytes(WETH9_RUNTIME_HEX)
+        .map_err(|err| format!("failed decoding embedded WETH9 bytecode: {err}"))?;
+    let multicall3_hash = keccak256(&multicall3);
+    let weth9_hash = keccak256(&weth9);
+    Ok(CachedEmbeddedWitnessBytecodes {
+        multicall3,
+        weth9,
+        multicall3_hash,
+        weth9_hash,
+    })
+});
+
+fn cached_embedded_witness_bytecodes() -> Result<&'static CachedEmbeddedWitnessBytecodes, CliError>
+{
+    CACHED_EMBEDDED_WITNESS_BYTECODES
+        .as_ref()
+        .map_err(|detail| CliError::Codec {
+            detail: String::from(detail.as_str()),
+        })
+}
+
+fn cached_embedded_witness_codehash(bytes: &[u8]) -> B256 {
+    if let Ok(cached) = CACHED_EMBEDDED_WITNESS_BYTECODES.as_ref() {
+        if std::ptr::eq(bytes, cached.multicall3.as_slice()) {
+            return cached.multicall3_hash;
+        }
+        if std::ptr::eq(bytes, cached.weth9.as_slice()) {
+            return cached.weth9_hash;
+        }
+    }
+    keccak256(bytes)
+}
+
 /// Execution backend provenance of a simulated strategy bundle (`FC-01`, `FC-10`).
 #[expect(
     clippy::exhaustive_enums,
@@ -400,17 +445,34 @@ pub async fn plan_lower_and_simulate_with_mode(
         let live_header = erpc
             .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
             .await?;
-        let live_nonce = match params.nonce_override {
-            Some(n) => n,
-            None => {
-                erpc.get_transaction_count_pinned(&live_header, sender)
-                    .await?
+        let mut code_addrs = Vec::with_capacity(target_selectors.len().saturating_add(2));
+        code_addrs.push(CANONICAL_MULTICALL3);
+        if guard_address != CANONICAL_MULTICALL3 {
+            code_addrs.push(guard_address);
+        }
+        for &target_addr in target_selectors.keys() {
+            if target_addr != CANONICAL_MULTICALL3 && target_addr != guard_address {
+                code_addrs.push(target_addr);
             }
-        };
-        let mc3_code = erpc
-            .get_code_pinned(&live_header, CANONICAL_MULTICALL3)
-            .await?;
-        let guard_onchain = erpc.get_code_pinned(&live_header, guard_address).await?;
+        }
+        let (live_nonce, code_map) = fetch_live_nonce_and_codes(
+            erpc.as_ref(),
+            &live_header,
+            sender,
+            params.nonce_override,
+            &code_addrs,
+        )
+        .await?;
+        let mc3_code = code_map.get(&CANONICAL_MULTICALL3).ok_or_else(|| {
+            CliError::rpc_or_index(format!(
+                "missing eth_getCode response for Multicall3 ({CANONICAL_MULTICALL3:#x})"
+            ))
+        })?;
+        let guard_onchain = code_map.get(&guard_address).ok_or_else(|| {
+            CliError::rpc_or_index(format!(
+                "missing eth_getCode response for guard ({guard_address:#x})"
+            ))
+        })?;
         let guard_matches_onchain =
             !guard_onchain.is_empty() && keccak256(guard_onchain.as_ref()) == guard_codehash;
 
@@ -424,7 +486,11 @@ pub async fn plan_lower_and_simulate_with_mode(
         let mut fetched_targets: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
         let mut all_targets_have_live_code = true;
         for &target_addr in target_selectors.keys() {
-            let code = erpc.get_code_pinned(&live_header, target_addr).await?;
+            let code = code_map.get(&target_addr).ok_or_else(|| {
+                CliError::rpc_or_index(format!(
+                    "missing eth_getCode response for target contract ({target_addr:#x})"
+                ))
+            })?;
             if code.is_empty() {
                 all_targets_have_live_code = false;
             }
@@ -496,14 +562,15 @@ pub async fn plan_lower_and_simulate_with_mode(
         } else {
             // Live guard not deployed onchain at `guard_address` or target missing bytecode:
             // run explicitly marked `OfflineWitness` (blocked from `--keystore` live broadcast!).
-            let fallback_mc3 = decode_hex_bytes(MULTICALL3_RUNTIME_HEX)?;
-            let fallback_weth = decode_hex_bytes(WETH9_RUNTIME_HEX)?;
-            let effective_mc3 = if mc3_code.is_empty() {
-                fallback_mc3.as_slice()
+            let cached = cached_embedded_witness_bytecodes()?;
+            let (effective_mc3, mc3_hash) = if mc3_code.is_empty() {
+                (cached.multicall3.as_slice(), cached.multicall3_hash)
             } else {
-                mc3_code.as_ref()
+                (
+                    mc3_code.as_ref(),
+                    cached_embedded_witness_codehash(mc3_code.as_ref()),
+                )
             };
-            let mc3_hash = keccak256(effective_mc3);
 
             let mut witness_contracts: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
             let mut v_hashes = BTreeMap::new();
@@ -520,10 +587,13 @@ pub async fn plan_lower_and_simulate_with_mode(
             let mut checks = Vec::with_capacity(target_selectors.len());
 
             for (target_addr, selectors) in target_selectors {
-                let code_bytes = match fetched_targets.remove(&target_addr) {
-                    Some(live_bytes) if !live_bytes.is_empty() => live_bytes,
+                let (code_bytes, code_hash) = match fetched_targets.remove(&target_addr) {
+                    Some(live_bytes) if !live_bytes.is_empty() => {
+                        let hash = cached_embedded_witness_codehash(&live_bytes);
+                        (live_bytes, hash)
+                    }
                     _ if target_addr == weth_for_chain(chain) => {
-                        Vec::from(fallback_weth.as_slice())
+                        (Vec::from(cached.weth9.as_slice()), cached.weth9_hash)
                     }
                     _ => {
                         return Err(CliError::policy_blocked(format!(
@@ -532,7 +602,6 @@ pub async fn plan_lower_and_simulate_with_mode(
                         )));
                     }
                 };
-                let code_hash = keccak256(&code_bytes);
                 v_hashes.insert(target_addr, code_hash);
                 pins.push(SealedCodePin {
                     address: target_addr,
@@ -570,9 +639,8 @@ pub async fn plan_lower_and_simulate_with_mode(
         }
     } else {
         let offline_header = deterministic_offline_header(chain, now_unix_secs);
-        let mc3_bytes = decode_hex_bytes(MULTICALL3_RUNTIME_HEX)?;
-        let weth_bytes = decode_hex_bytes(WETH9_RUNTIME_HEX)?;
-        let mc3_hash = keccak256(&mc3_bytes);
+        let cached = cached_embedded_witness_bytecodes()?;
+        let mc3_hash = cached.multicall3_hash;
         let offline_nonce = params.nonce_override.unwrap_or(0);
 
         let mut witness_contracts: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
@@ -596,7 +664,7 @@ pub async fn plan_lower_and_simulate_with_mode(
                     "offline local witness only bundles canonical WETH9 ({MAINNET_WETH:#x} / {BASE_WETH:#x} / {ARBITRUM_WETH:#x}); pass `--rpc-url <URL>` to simulate contract {target_addr:#x} against live fork state"
                 )));
             }
-            let code_hash = keccak256(&weth_bytes);
+            let code_hash = cached.weth9_hash;
             v_hashes.insert(target_addr, code_hash);
             pins.push(SealedCodePin {
                 address: target_addr,
@@ -608,7 +676,7 @@ pub async fn plan_lower_and_simulate_with_mode(
                 target: target_addr,
                 expectedHash: code_hash,
             });
-            witness_contracts.insert(target_addr, Vec::from(weth_bytes.as_slice()));
+            witness_contracts.insert(target_addr, Vec::from(cached.weth9.as_slice()));
         }
 
         let db = build_offline_witness_db(
@@ -616,7 +684,7 @@ pub async fn plan_lower_and_simulate_with_mode(
             sender,
             offline_nonce,
             &witness_contracts,
-            &mc3_bytes,
+            cached.multicall3.as_slice(),
             guard_address,
             guard_bytes,
         )?;
@@ -857,6 +925,25 @@ pub async fn plan_lower_and_simulate_with_mode(
         plan: planned.plan,
         sim,
     })
+}
+
+/// Fetches sender nonce (unless overridden) and all deduplicated target runtime bytecodes
+/// concurrently at the pinned EIP-1898 `header`.
+pub(crate) async fn fetch_live_nonce_and_codes(
+    erpc: &hpm_rpc::ErpcClient,
+    header: &SnapshotHeader,
+    sender: Address,
+    nonce_override: Option<u64>,
+    code_addrs: &[Address],
+) -> Result<(u64, BTreeMap<Address, bytes::Bytes>), hpm_rpc::RpcError> {
+    let nonce_fut = async {
+        match nonce_override {
+            Some(n) => Ok(n),
+            None => erpc.get_transaction_count_pinned(header, sender).await,
+        }
+    };
+    let codes_fut = erpc.get_codes_pinned_batch(header, code_addrs, 16);
+    tokio::try_join!(nonce_fut, codes_fut)
 }
 
 pub(crate) struct TranslatedCalls {
@@ -1618,6 +1705,59 @@ use "wrap_eth" {{
     }
 
     #[test]
+    fn cached_embedded_witness_bytecodes_match_fresh_decode_keccak_and_custom_fallback()
+    -> Result<(), String> {
+        let first = super::cached_embedded_witness_bytecodes()
+            .map_err(|e| format!("first cached_embedded_witness_bytecodes: {e}"))?;
+        let second = super::cached_embedded_witness_bytecodes()
+            .map_err(|e| format!("second cached_embedded_witness_bytecodes: {e}"))?;
+        let fresh_mc3 = super::decode_hex_bytes(MULTICALL3_RUNTIME_HEX)
+            .map_err(|e| format!("fresh mc3 decode: {e}"))?;
+        let fresh_weth = super::decode_hex_bytes(WETH9_RUNTIME_HEX)
+            .map_err(|e| format!("fresh weth decode: {e}"))?;
+
+        if first.multicall3 != fresh_mc3 || first.weth9 != fresh_weth {
+            return Err(String::from(
+                "cached witness bytecodes differ from fresh decode",
+            ));
+        }
+        if !std::ptr::eq(first, second) {
+            return Err(String::from(
+                "LazyLock must return identical static reference",
+            ));
+        }
+        if first.multicall3_hash != super::keccak256(&fresh_mc3)
+            || first.weth9_hash != super::keccak256(&fresh_weth)
+        {
+            return Err(String::from(
+                "cached witness codehashes differ from keccak256",
+            ));
+        }
+        if super::cached_embedded_witness_codehash(first.multicall3.as_slice())
+            != first.multicall3_hash
+            || super::cached_embedded_witness_codehash(first.weth9.as_slice()) != first.weth9_hash
+        {
+            return Err(String::from("cached codehash fast-path mismatch"));
+        }
+
+        let custom = [0x60u8, 0x00, 0x60, 0x00, 0xf3];
+        if super::cached_embedded_witness_codehash(&custom) != super::keccak256(custom) {
+            return Err(String::from("custom slice fallback codehash mismatch"));
+        }
+        let prefix_len = first.weth9.len().saturating_sub(1);
+        let prefix = first
+            .weth9
+            .get(..prefix_len)
+            .ok_or_else(|| String::from("expected non-empty weth9 prefix"))?;
+        if super::cached_embedded_witness_codehash(prefix) != super::keccak256(prefix) {
+            return Err(String::from(
+                "prefix slice sharing base pointer must NOT hit cached hash",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn build_simulation_mandate_intersects_all_mandates_preserves_passive_and_never_widens()
     -> Result<(), String> {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1702,6 +1842,100 @@ risk_mandate "m_second" {{
         if super::build_simulation_mandate(super::Chain::EthereumMainnet, &program).is_ok() {
             return Err(String::from(
                 "disallowed target chain EthereumMainnet must fail closed instead of widening mandate.chains",
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_live_nonce_and_codes_deduplicates_and_respects_nonce_override()
+    -> Result<(), String> {
+        let guard_addr = address!("0x0000000000000000000000000000000000009002");
+        let missing_code_addr = address!("0x0000000000000000000000000000000000009999");
+        let lazy_reads = Arc::new(AtomicUsize::new(0));
+        let (port, shutdown) =
+            spawn_live_fork_mainnet_mock_rpc(guard_addr, Arc::clone(&lazy_reads)).await?;
+        let rpc_url = format!("http://127.0.0.1:{port}");
+
+        let managed = super::connect_chain_rpc(
+            super::Chain::EthereumMainnet,
+            Some(rpc_url.as_str()),
+            hpm_rpc::DEFAULT_ERPC_BASE_URL,
+        )
+        .await
+        .map_err(|e| format!("connect mock rpc: {e}"))?;
+        let erpc = managed.client();
+        let hdr = erpc
+            .fetch_snapshot_header(
+                super::Chain::EthereumMainnet,
+                super::BlockNumberOrTag::Latest,
+            )
+            .await
+            .map_err(|e| format!("fetch header: {e}"))?;
+
+        let addrs = [
+            CANONICAL_MULTICALL3,
+            guard_addr,
+            MAINNET_WETH,
+            MAINNET_WETH,
+            missing_code_addr,
+        ];
+        let (live_nonce, codes) = super::fetch_live_nonce_and_codes(
+            erpc.as_ref(),
+            &hdr,
+            DEFAULT_PREVIEW_SENDER,
+            None,
+            &addrs,
+        )
+        .await
+        .map_err(|e| format!("fetch_live_nonce_and_codes(None): {e}"))?;
+        if live_nonce != 0 {
+            return Err(format!("expected live nonce 0, got {live_nonce}"));
+        }
+        if codes.len() != 4 {
+            return Err(format!(
+                "expected 4 deduplicated code entries, got {}",
+                codes.len()
+            ));
+        }
+        if codes
+            .get(&CANONICAL_MULTICALL3)
+            .is_none_or(bytes::Bytes::is_empty)
+        {
+            return Err(String::from("expected non-empty Multicall3 bytecode"));
+        }
+        if codes.get(&guard_addr).is_none_or(bytes::Bytes::is_empty) {
+            return Err(String::from("expected non-empty guard bytecode"));
+        }
+        if codes.get(&MAINNET_WETH).is_none_or(bytes::Bytes::is_empty) {
+            return Err(String::from("expected non-empty WETH bytecode"));
+        }
+        if !codes
+            .get(&missing_code_addr)
+            .is_some_and(bytes::Bytes::is_empty)
+        {
+            return Err(String::from(
+                "expected empty bytecode for undeployed address",
+            ));
+        }
+
+        let (override_nonce, codes2) = super::fetch_live_nonce_and_codes(
+            erpc.as_ref(),
+            &hdr,
+            DEFAULT_PREVIEW_SENDER,
+            Some(42),
+            &addrs,
+        )
+        .await
+        .map_err(|e| format!("fetch_live_nonce_and_codes(Some(42)): {e}"))?;
+        let _ = shutdown.send(());
+        if override_nonce != 42 {
+            return Err(format!("expected override nonce 42, got {override_nonce}"));
+        }
+        if codes2.len() != 4 {
+            return Err(format!(
+                "expected 4 code entries on second call, got {}",
+                codes2.len()
             ));
         }
         Ok(())

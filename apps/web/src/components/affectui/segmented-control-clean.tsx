@@ -58,6 +58,84 @@ export type SegmentedControlProps<T extends string = string> = {
   className?: string;
 };
 
+/**
+ * O(log N) binary-search lookup for the nearest horizontal segment index given interleaved
+ * `[left_0, right_0, left_1, right_1, ...]` bounds (supports both LTR ascending and RTL descending
+ * layouts with exact lower-index tie-breaking parity against a left-to-right linear scan).
+ */
+export function findNearestOptionIndex(
+  bounds: Float64Array,
+  count: number,
+  clientX: number,
+): number {
+  if (count <= 0) return -1;
+  if (count === 1) return 0;
+
+  const isAscending = bounds[0]! < bounds[2]!;
+  if (!isAscending) {
+    // RTL / overlapping fallback: preserve exact lowest-index tie-breaking.
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < count; i += 1) {
+      const left = bounds[i * 2]!;
+      const right = bounds[i * 2 + 1]!;
+      const d = clientX < left ? left - clientX : clientX > right ? clientX - right : 0;
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  if (clientX <= bounds[1]!) return 0;
+  const lastIdx = count - 1;
+  if (clientX > bounds[lastIdx * 2 + 1]!) return lastIdx;
+
+  // Binary search for the smallest index `lo` with `right_lo >= clientX`.
+  let lo = 0;
+  let hi = lastIdx;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bounds[mid * 2 + 1]! >= clientX) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const leftLo = bounds[lo * 2]!;
+  if (clientX >= leftLo || lo === 0) return lo;
+  const distPrev = clientX - bounds[(lo - 1) * 2 + 1]!;
+  const distLo = leftLo - clientX;
+  return distLo < distPrev ? lo : lo - 1;
+}
+
+export interface OptionBoundsSnapshot {
+  readonly bounds: Float64Array;
+  readonly count: number;
+  readonly scrollLeft: number;
+  readonly windowScrollX: number;
+  readonly isLtr: boolean;
+}
+
+/**
+ * Resolves the nearest option index from a gesture-start viewport bounds snapshot, translating
+ * `clientX` by any horizontal scroll displacement (`scroller.scrollLeft` / `window.scrollX`) that
+ * occurred after `pointerdown` (for example, when `reveal()` centers a newly selected option).
+ */
+export function findNearestOptionInSnapshot(
+  snapshot: OptionBoundsSnapshot,
+  clientX: number,
+  currentScrollLeft: number,
+  currentWindowScrollX = 0,
+): number {
+  const adjustedX =
+    clientX +
+    (currentScrollLeft - snapshot.scrollLeft) +
+    (currentWindowScrollX - snapshot.windowScrollX);
+  return findNearestOptionIndex(snapshot.bounds, snapshot.count, adjustedX);
+}
+
 export function SegmentedControl<T extends string = string>({
   options: rawOptions,
   value,
@@ -98,6 +176,7 @@ export function SegmentedControl<T extends string = string>({
   const glideTimer = useRef(0);
   const placed = useRef<T | undefined>(undefined);
   const press = useRef<{ id: number; touch: boolean; drag: boolean; x: number; moved: boolean } | null>(null);
+  const pressBounds = useRef<OptionBoundsSnapshot | null>(null);
 
   const buttons = () => Array.from(track.current?.querySelectorAll<HTMLElement>(":scope > .ui-segc__opt") ?? []);
   const activeIndex = options.findIndex((o) => o.value === current);
@@ -111,50 +190,44 @@ export function SegmentedControl<T extends string = string>({
     onChange?.(v);
   };
 
-  /** Buttons get the width of their content, so a changed label or count makes them – and the control – glide to the new size */
-  const measure = () => {
-    const els = buttons();
-    const first = els[0];
-    if (!first || !track.current) return;
-    const cs = getComputedStyle(first);
-    const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
-    const widths = els.map((b) => (b.firstElementChild as HTMLElement).offsetWidth + pad);
-    if (fullWidth) {
-      track.current.style.setProperty("--ui-segc-min", `${Math.max(...widths)}px`);
-      els.forEach((b) => (b.style.width = ""));
-    } else els.forEach((b, i) => (b.style.width = `${widths[i]}px`));
-  };
-
   /** Moves the pill (or line) under the active option. Without `animate` it follows at once – unless a glide is still running */
   const place = (animate: boolean) => {
     const t = track.current;
     const p = pill.current;
     if (!t || !p) return;
     const btn = t.querySelector<HTMLElement>(":scope > .ui-segc__opt[data-active]");
-    if (!btn || !btn.offsetWidth) {
+    const btnWidth = btn ? btn.offsetWidth : 0;
+    if (!btn || !btnWidth) {
       p.style.opacity = "0";
       return;
     }
     let x = btn.offsetLeft;
-    let w = btn.offsetWidth;
+    let w = btnWidth;
+    const trackWidth = t.clientWidth;
     // The line sits under the text only, not under the whole button
     if (variant === "underline") {
       const content = btn.firstElementChild as HTMLElement;
       x += content.offsetLeft;
       w = content.offsetWidth;
     }
-    const instant = !p.dataset.ready || (!animate && !gliding.current);
+    const wasReady = p.dataset.ready === "1";
+    const instant = !wasReady || (!animate && !gliding.current);
     const prev = parseFloat(p.style.left) || 0;
     // The edge facing the target leads, the other one trails – the stretch
     if (!instant && x !== prev) p.dataset.dir = x > prev ? "right" : "left";
     if (instant) p.style.transition = "none";
     p.style.opacity = "1";
     p.style.left = `${x}px`;
-    p.style.right = `${t.clientWidth - x - w}px`;
+    p.style.right = `${trackWidth - x - w}px`;
     if (instant) {
       p.dataset.ready = "1";
-      void p.offsetWidth;
-      p.style.transition = "";
+      if (!wasReady) {
+        requestAnimationFrame(() => {
+          if (pill.current) pill.current.style.transition = "";
+        });
+      } else {
+        p.style.transition = "";
+      }
     }
   };
 
@@ -163,9 +236,10 @@ export function SegmentedControl<T extends string = string>({
     const s = scroller.current;
     if (!s) return;
     const max = s.scrollWidth - s.clientWidth;
+    const scrollLeft = s.scrollLeft;
     root.current?.toggleAttribute("data-overflow", max > 1);
-    s.style.setProperty("--ui-segc-fade-l", s.scrollLeft > 1 ? "24px" : "0px");
-    s.style.setProperty("--ui-segc-fade-r", s.scrollLeft < max - 1 ? "24px" : "0px");
+    s.style.setProperty("--ui-segc-fade-l", scrollLeft > 1 ? "24px" : "0px");
+    s.style.setProperty("--ui-segc-fade-r", scrollLeft < max - 1 ? "24px" : "0px");
   };
 
   /** Keeps the active option in view when the control scrolls */
@@ -179,15 +253,131 @@ export function SegmentedControl<T extends string = string>({
     s.scrollTo({ left: Math.max(0, left), behavior: allowMotion ? "smooth" : "auto" });
   };
 
-  // Sizes: measured on mount and whenever a label, the container or the font changes
+  // Sizes: measured on mount and whenever a label, the container or the font changes.
+  // All DOM layout reads are batched BEFORE any DOM style writes so `sync()` triggers 0 forced reflows.
   useLayoutEffect(() => {
     const t = track.current;
     const s = scroller.current;
     if (!t || !s) return;
     const sync = () => {
-      measure();
-      place(false);
-      fades();
+      pressBounds.current = null;
+      const els = buttons();
+      const first = els[0];
+      const p = pill.current;
+      if (!first) {
+        if (p) p.style.opacity = "0";
+        return;
+      }
+
+      // === Phase 1: ALL DOM reads (zero interleaved writes) ===
+      const cs = getComputedStyle(first);
+      const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+      const trackCs = getComputedStyle(t);
+      const gap = parseFloat(trackCs.columnGap || trackCs.gap) || 0;
+      const trackPadL = parseFloat(trackCs.paddingLeft) || 0;
+      const trackPadR = parseFloat(trackCs.paddingRight) || 0;
+      const scrollerCs = getComputedStyle(s);
+      const sPadL = parseFloat(scrollerCs.paddingLeft) || 0;
+      const sPadR = parseFloat(scrollerCs.paddingRight) || 0;
+
+      const count = els.length;
+      const widths = new Float64Array(count);
+      const contentWidths = new Float64Array(count);
+      let maxWidth = 0;
+      let totalWidths = 0;
+      let activeIdx = -1;
+      for (let i = 0; i < count; i += 1) {
+        const b = els[i]!;
+        const content = b.firstElementChild as HTMLElement;
+        const cw = content.offsetWidth;
+        const bw = cw + pad;
+        contentWidths[i] = cw;
+        widths[i] = bw;
+        if (bw > maxWidth) maxWidth = bw;
+        totalWidths += bw;
+        if (b.hasAttribute("data-active")) activeIdx = i;
+      }
+      const scrollerClientW = s.clientWidth;
+      const scrollerScrollLeft = s.scrollLeft;
+      const scrollerContentW = Math.max(0, scrollerClientW - sPadL - sPadR);
+
+      // Compute post-write geometry analytically from the read snapshot (zero post-write reflow!).
+      let nextTrackWidth = scrollerContentW;
+      let pillX = 0;
+      let pillW = 0;
+      if (fullWidth) {
+        const minGridW = trackPadL + count * maxWidth + gap * Math.max(0, count - 1) + trackPadR;
+        nextTrackWidth = Math.max(scrollerContentW, minGridW);
+        const colW = (nextTrackWidth - trackPadL - trackPadR - gap * Math.max(0, count - 1)) / count;
+        if (activeIdx >= 0) {
+          pillX = trackPadL + activeIdx * (colW + gap);
+          pillW = colW;
+          if (variant === "underline") {
+            const cw = contentWidths[activeIdx]!;
+            pillX += Math.max(0, (colW - cw) / 2);
+            pillW = cw;
+          }
+        }
+      } else {
+        const contentTotal = trackPadL + totalWidths + gap * Math.max(0, count - 1) + trackPadR;
+        nextTrackWidth = Math.max(scrollerContentW, contentTotal);
+        if (activeIdx >= 0) {
+          let xAcc = trackPadL;
+          for (let i = 0; i < activeIdx; i += 1) {
+            xAcc += widths[i]! + gap;
+          }
+          pillX = xAcc;
+          pillW = widths[activeIdx]!;
+          if (variant === "underline") {
+            const cw = contentWidths[activeIdx]!;
+            pillX += Math.max(0, (pillW - cw) / 2);
+            pillW = cw;
+          }
+        }
+      }
+
+      const nextScrollW = Math.max(scrollerClientW, sPadL + nextTrackWidth + sPadR);
+      const maxScroll = nextScrollW - scrollerClientW;
+
+      // === Phase 2: ALL DOM writes (zero subsequent reads) ===
+      if (fullWidth) {
+        t.style.setProperty("--ui-segc-min", `${maxWidth}px`);
+        for (let i = 0; i < count; i += 1) {
+          if (els[i]!.style.width !== "") els[i]!.style.width = "";
+        }
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          const targetW = `${widths[i]!}px`;
+          if (els[i]!.style.width !== targetW) els[i]!.style.width = targetW;
+        }
+      }
+
+      if (p) {
+        if (activeIdx < 0 || !pillW) {
+          p.style.opacity = "0";
+        } else {
+          const wasReady = p.dataset.ready === "1";
+          const instant = !wasReady || !gliding.current;
+          if (instant) p.style.transition = "none";
+          p.style.opacity = "1";
+          p.style.left = `${pillX}px`;
+          p.style.right = `${nextTrackWidth - pillX - pillW}px`;
+          if (instant) {
+            p.dataset.ready = "1";
+            if (!wasReady) {
+              requestAnimationFrame(() => {
+                if (pill.current) pill.current.style.transition = "";
+              });
+            } else {
+              p.style.transition = "";
+            }
+          }
+        }
+      }
+
+      root.current?.toggleAttribute("data-overflow", maxScroll > 1);
+      s.style.setProperty("--ui-segc-fade-l", scrollerScrollLeft > 1 ? "24px" : "0px");
+      s.style.setProperty("--ui-segc-fade-r", scrollerScrollLeft < maxScroll - 1 ? "24px" : "0px");
     };
     sync();
     // Width transitions only after the first measure, so nothing grows in on load
@@ -249,30 +439,61 @@ export function SegmentedControl<T extends string = string>({
 
   /* ---------- Pointer: press feedback and dragging across options ---------- */
 
-  /** The option under (or nearest to) a horizontal pointer position */
+  /** Captures horizontal bounding boxes once per drag gesture into a compact Float64Array. */
+  const captureOptionBounds = (): OptionBoundsSnapshot => {
+    const els = buttons();
+    const count = els.length;
+    const bounds = new Float64Array(count * 2);
+    for (let i = 0; i < count; i += 1) {
+      const r = els[i]!.getBoundingClientRect();
+      bounds[i * 2] = r.left;
+      bounds[i * 2 + 1] = r.right;
+    }
+    const scrollLeft = scroller.current?.scrollLeft ?? 0;
+    const windowScrollX = typeof window !== "undefined" ? window.scrollX : 0;
+    const isLtr = count < 2 || bounds[0]! < bounds[2]!;
+    return { bounds, count, scrollLeft, windowScrollX, isLtr };
+  };
+
+  /** The option under (or nearest to) a horizontal pointer position via O(log N) binary search. */
   const optionAt = (clientX: number) => {
-    let best = -1;
-    let dist = Infinity;
-    buttons().forEach((b, i) => {
-      const r = b.getBoundingClientRect();
-      const d = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0;
-      if (d < dist) {
-        dist = d;
-        best = i;
-      }
-    });
-    return options[best];
+    const currentScrollLeft = scroller.current?.scrollLeft ?? 0;
+    const currentWindowScrollX = typeof window !== "undefined" ? window.scrollX : 0;
+    let snapshot = pressBounds.current;
+    if (!snapshot) {
+      snapshot = captureOptionBounds();
+      if (press.current) pressBounds.current = snapshot;
+    } else if (
+      !snapshot.isLtr &&
+      (currentScrollLeft !== snapshot.scrollLeft || currentWindowScrollX !== snapshot.windowScrollX)
+    ) {
+      // RTL scrollLeft conventions can differ across engines; re-snapshot when scrolled.
+      snapshot = captureOptionBounds();
+      pressBounds.current = snapshot;
+    }
+    const idx = findNearestOptionInSnapshot(
+      snapshot,
+      clientX,
+      currentScrollLeft,
+      currentWindowScrollX,
+    );
+    return idx >= 0 ? options[idx] : undefined;
   };
 
   const endPress = () => {
     press.current = null;
+    pressBounds.current = null;
     root.current?.removeAttribute("data-pressed");
   };
 
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled || e.button !== 0) return;
+    pressBounds.current = captureOptionBounds();
     const opt = optionAt(e.clientX);
-    if (!opt || opt.disabled) return;
+    if (!opt || opt.disabled) {
+      pressBounds.current = null;
+      return;
+    }
     const touch = e.pointerType === "touch";
     // Touch: picks on lift (so swiping to scroll doesn't pick), but the pill itself can be dragged right away
     const drag = !touch || opt.value === latest.current;

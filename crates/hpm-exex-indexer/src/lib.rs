@@ -30,12 +30,12 @@ pub use discovery::{
 pub use engine::{ExExIndexerConfig, ExExIndexerEngine, IndexerStepOutcome};
 pub use error::{ExExIndexerError, ExExIndexerWarning};
 pub use extract::{
-    APPROVE_TOPIC0, BlockExtractionResult, Channel1LogKind, Channel1Signal, Channel2Signal,
-    Channel3Candidate, Channel3TraceResult, Channel3TriggerReason, CreatedContractSignal,
-    ExtractionWatchSets, MAX_CH3_PER_BUCKET, MAX_CH3_TXS_PER_BLOCK, ProxySlotMutation,
-    ProxySlotMutationKind, ThreeChannelExtractor, WATCH_BEACON, WATCH_BRIDGE, WATCH_CUSTODY,
-    WATCH_MORPHO_SINGLETON, WATCH_ORACLE, WATCH_POOL, WATCH_PROTOCOL_OR_PROXY, WATCH_SINGLETON,
-    WATCH_UNITROLLER,
+    APPROVE_TOPIC0, BlockExtractionResult, Ch3TxMeta, Channel1LogKind, Channel1Signal,
+    Channel2Signal, Channel3Candidate, Channel3TraceResult, Channel3TriggerReason,
+    CreatedContractSignal, ExtractionWatchSets, MAX_CH3_PER_BUCKET, MAX_CH3_TXS_PER_BLOCK,
+    ProxySlotMutation, ProxySlotMutationKind, ThreeChannelExtractor, WATCH_BEACON, WATCH_BRIDGE,
+    WATCH_CUSTODY, WATCH_MORPHO_SINGLETON, WATCH_ORACLE, WATCH_POOL, WATCH_PROTOCOL_OR_PROXY,
+    WATCH_SINGLETON, WATCH_UNITROLLER, channel3_replay_prefix_end, diff_may_expand_watch_sets,
 };
 pub use materialize::{
     CROSS_VERIFY_INTERVAL_BLOCKS, DecodedBalancerV3Balance, DecodedClmmSlot0, DecodedClmmTick,

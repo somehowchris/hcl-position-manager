@@ -40,30 +40,33 @@ use hpm_domain::{BlockRef, CanonicalWriter, Chain, SwapWireAbi};
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleConditioningMode, BundleDiffView,
     CanonicalBlockFrame, CanonicalStateReader, ChainFeedEvent, CommittedBlockTransition,
-    CommittedReceiptLog, DeployedCodeDiff, DiscoveredEntityKind, DiscoveryTrustTier, DualLaneItem,
-    ExExCheckpoint, GuardianConfirmationTier, GuardianCustodyTier, IndexerIpcEvent, OverlayPin,
-    ProtocolRiskSignal, RawCommittedTx, SentinelWatchlistSync, StateOverlayStack, StorageSlotDiff,
-    TxExecutionStatus,
+    CommittedReceiptLog, DEFAULT_STATE_CHANNEL_CAPACITY, DeployedCodeDiff, DiscoveredEntityKind,
+    DiscoveryTrustTier, DualLaneItem, ExExCheckpoint, GuardianConfirmationTier,
+    GuardianCustodyTier, IndexerIpcEvent, OverlayPin, ProtocolRiskSignal, RawCommittedTx,
+    SentinelWatchlistSync, SharedCodeCache, StateOverlayStack, StorageSlotDiff, TxExecutionStatus,
 };
 use hpm_exex_indexer::discovery::SAFETY_FLAGS_ALL_CLEAN;
 use hpm_exex_indexer::{
-    DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_WATCHLIST_CHANNEL_CAPACITY, DiscoveredEntityRecord,
-    DiscoveredPoolParams, ExExIndexerConfig, ExExIndexerEngine, ExExUndoWal,
+    Ch3TxMeta, DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_WATCHLIST_CHANNEL_CAPACITY, DiscoveredEntityRecord,
+    DiscoveredPoolParams, ExExIndexerConfig, ExExIndexerEngine, ExExUndoWal, ExtractionWatchSets,
     IndexerSubscriberReceiver, InitialLiquidity, PoolSnapshotMutator, SnapshotPublisher,
-    decode_univ2_slot8, decode_univ3_slot0, find_pool_by_address,
+    channel3_replay_prefix_end, decode_univ2_slot8, decode_univ3_slot0, diff_may_expand_watch_sets,
+    find_pool_by_address,
 };
 use hpm_exex_sentinel::{
     ActionLadderConfig, AdminMutationFlags, AntiGriefingConfig, AntiGriefingFlags, BidTierSpec,
     CandidateEvalContext, CandidateEvalOutcome, CandidateTxSummary, ChainEventOutcome,
-    ChainFeeEnvironment, CounterfactualTxInput, DEFAULT_GUARDIAN_INTENT_TTL_SECS,
-    DEFAULT_SIM_QUEUE_CAPACITY, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT,
-    EIP1967_IMPLEMENTATION_SLOT, ExitRecipientTarget, FiredTrigger, FrontrunPreservation,
-    GuardianDispatchTransport, HotExitCacheKey, HotExitPlan, IndexerEventOutcome, NativePriceQuote,
-    OnnxAssistConfig, OnnxAssistMode, OnnxClientConfig, OnnxInferenceBackend, OnnxRolloutStage,
-    OnnxSidecarClient, PinnedOnnxModelManifest, PositionStateProbe, ProtectEconomics,
+    ChainFeeEnvironment, CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput,
+    DEFAULT_GUARDIAN_INTENT_TTL_SECS, DEFAULT_SIM_QUEUE_CAPACITY, EIP1967_ADMIN_SLOT,
+    EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, ExitRecipientTarget, FiredTrigger,
+    FrontrunPreservation, GuardianDispatchTransport, HotExitCacheKey, HotExitPlan,
+    IndexerEventOutcome, NativePriceQuote, OnnxAssistConfig, OnnxAssistMode, OnnxClientConfig,
+    OnnxInferenceBackend, OnnxRolloutStage, OnnxSidecarClient, OwnedCounterfactualSimSession,
+    PinnedOnnxModelManifest, PositionProbeBatchItem, PositionStateProbe, ProtectEconomics,
     ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule, SentinelEngine,
-    SentinelStateStore, SimCandidate, Tier0UnsignedWebhookPayload, TriggerIntentBuildParams,
-    WatchlistRegistry, parse_protect_policies_hcl, select_unwind_pct_bps,
+    SentinelError, SentinelStateStore, SentinelWatchSnapshot, SharedCounterfactualBatch,
+    SimCandidate, Tier0UnsignedWebhookPayload, TriggerIntentBuildParams, WatchlistRegistry,
+    parse_protect_policies_hcl, select_unwind_pct_bps,
 };
 use hpm_kernel::ConfirmationTier;
 use hpm_pool_state::{
@@ -83,15 +86,13 @@ use reth_node_api::{FullNodeComponents, NodeTypes};
 use reth_provider::{HeaderProvider, StateProviderFactory};
 use reth_transaction_pool::{PoolTransaction, TransactionPool, ValidPoolTransaction};
 use revm::database::states::reverts::AccountInfoRevert;
-use revm::database::states::{
-    AccountRevert, AccountStatus, BundleAccount, BundleState, RevertToSlot,
-};
+use revm::database::states::{AccountRevert, AccountStatus, BundleState, RevertToSlot};
 use revm::state::AccountInfo;
 use smallvec::SmallVec;
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::mdbx_bridge::pin_canonical_mdbx_reader;
+use crate::mdbx_bridge::{PersistentMdbxBridge, pin_canonical_mdbx_reader};
 
 /// Canonical Reth `ExEx` registration identifier for `ExEx` #2 (Discovery & Indexer).
 pub const INDEXER_EXEX_ID: &str = "hpm-indexer";
@@ -219,10 +220,22 @@ pub struct MainnetHostArgs {
     )]
     pub max_undo_depth: u64,
 
+    /// Periodic full `.rkyv` disk checkpoint cadence in blocks (`redb` WAL stays immediate every
+    /// block; genesis, structural pool admissions, and reorgs always write `.rkyv` immediately).
+    #[arg(
+        long = "hpm.rkyv-checkpoint-cadence-blocks",
+        env = "HPM_EXEX_RKYV_CHECKPOINT_CADENCE_BLOCKS",
+        default_value_t = DEFAULT_RKYV_CHECKPOINT_CADENCE_BLOCKS
+    )]
+    pub rkyv_checkpoint_cadence_blocks: u64,
+
     /// Disable selective Channel-3 `evm2` deep-call replay inside `ExEx` #2 (enabled by default).
     #[arg(long = "hpm.disable-ch3-replay", default_value_t = false)]
     pub disable_ch3_replay: bool,
 }
+
+/// Default `.rkyv` full-snapshot disk checkpoint cadence in blocks for Ethereum Mainnet `ExEx` #2.
+pub const DEFAULT_RKYV_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
 
 impl Default for MainnetHostArgs {
     fn default() -> Self {
@@ -234,6 +247,7 @@ impl Default for MainnetHostArgs {
             seed_snapshot: None,
             allow_empty_bootstrap: false,
             max_undo_depth: DEFAULT_EXEX_UNDO_DEPTH,
+            rkyv_checkpoint_cadence_blocks: DEFAULT_RKYV_CHECKPOINT_CADENCE_BLOCKS,
             disable_ch3_replay: false,
         }
     }
@@ -445,6 +459,8 @@ pub struct MainnetExExConfig {
     pub monitored_positions: Vec<MonitoredPositionSpec>,
     /// Rolling reversible undo WAL window in blocks.
     pub max_undo_depth: u64,
+    /// Periodic `.rkyv` snapshot checkpoint cadence in blocks (`>= 1`).
+    pub rkyv_checkpoint_cadence_blocks: u64,
     /// Whether Channel-3 selective `evm2` replay is enabled in `ExEx` #2.
     pub enable_channel3_replay: bool,
 }
@@ -470,6 +486,7 @@ impl MainnetExExConfig {
             bootstrap_pools: Vec::new(),
             monitored_positions: Vec::new(),
             max_undo_depth: args.max_undo_depth,
+            rkyv_checkpoint_cadence_blocks: args.rkyv_checkpoint_cadence_blocks.max(1),
             enable_channel3_replay: !args.disable_ch3_replay,
         })
     }
@@ -488,6 +505,7 @@ impl MainnetExExConfig {
             bootstrap_pools: Vec::new(),
             monitored_positions: Vec::new(),
             max_undo_depth: DEFAULT_EXEX_UNDO_DEPTH,
+            rkyv_checkpoint_cadence_blocks: DEFAULT_RKYV_CHECKPOINT_CADENCE_BLOCKS,
             enable_channel3_replay: true,
         }
     }
@@ -548,6 +566,7 @@ pub struct SharedMainnetExExBus {
     watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
     watchlist_rx: Arc<Mutex<Option<mpsc::Receiver<SentinelWatchlistSync>>>>,
     sentinel_outcomes_tx: broadcast::Sender<SentinelHostOutcome>,
+    code_cache: SharedCodeCache,
 }
 
 impl Default for SharedMainnetExExBus {
@@ -569,7 +588,15 @@ impl SharedMainnetExExBus {
             watchlist_tx,
             watchlist_rx: Arc::new(Mutex::new(Some(watchlist_rx))),
             sentinel_outcomes_tx,
+            code_cache: SharedCodeCache::default(),
         }
+    }
+
+    /// Returns a shared handle to the bounded cross-block immutable bytecode cache shared between
+    /// co-hosted `"hpm-indexer"` and `"hpm-sentinel"` persistent MDBX bridges.
+    #[must_use]
+    pub fn code_cache(&self) -> SharedCodeCache {
+        self.code_cache.share()
     }
 
     /// Publishes `"hpm-indexer"`'s live [`SnapshotPublisher`] handle to co-hosted consumers.
@@ -1162,10 +1189,130 @@ pub fn extract_chain_bundle_diff(chain: &RethChain<EthPrimitives>) -> BundleDiff
     diff
 }
 
+#[inline]
+fn encode_tx_2718_reusing<T: Encodable2718>(tx: &T, scratch: &mut Vec<u8>) -> Bytes {
+    scratch.clear();
+    tx.encode_2718(scratch);
+    Bytes::copy_from_slice(scratch.as_slice())
+}
+
+fn decompose_mainnet_per_block_diffs(
+    chain: &RethChain<EthPrimitives>,
+) -> eyre::Result<Vec<BundleDiffView>> {
+    let block_numbers: Vec<u64> = chain
+        .blocks_iter()
+        .map(alloy_consensus::BlockHeader::number)
+        .collect();
+    if block_numbers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut logs_by_block = extract_per_block_receipt_logs(chain);
+    if block_numbers.len() == 1 {
+        let outcome = chain.execution_outcome();
+        let mut diff = extract_bundle_state_diffs(outcome.first_block, &outcome.bundle);
+        diff.receipt_logs = logs_by_block.into_iter().next().unwrap_or_default();
+        return Ok(vec![diff]);
+    }
+
+    let outcome = chain.execution_outcome();
+    let bundle = &outcome.bundle;
+
+    if bundle.state.is_empty() && bundle.contracts.is_empty() {
+        let mut diffs = Vec::with_capacity(block_numbers.len());
+        let mut logs_iter = logs_by_block.into_iter();
+        for block_number in block_numbers {
+            diffs.push(BundleDiffView {
+                first_block: block_number,
+                receipt_logs: logs_iter.next().unwrap_or_default(),
+                ..BundleDiffView::default()
+            });
+        }
+        return Ok(diffs);
+    }
+
+    if bundle.reverts.len() != block_numbers.len() {
+        eyre::bail!(
+            "refusing multi-block transition extraction ({} blocks) with non-empty aggregate \
+             BundleState but bundle.reverts.len() == {} (expected exact per-block reverts)",
+            block_numbers.len(),
+            bundle.reverts.len()
+        );
+    }
+
+    let prefix_len = bundle.reverts.len().saturating_sub(1);
+    let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
+        revm::primitives::HashMap::default();
+    for (idx, block_reverts) in bundle.reverts.iter().take(prefix_len).enumerate() {
+        for (addr, _) in block_reverts {
+            earliest_revert_block.entry(*addr).or_insert(idx);
+        }
+    }
+
+    let mut cursor = SparseRevertOverlay::new(bundle);
+    let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(block_numbers.len());
+
+    for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
+        let Some(&block_number) = block_numbers.get(idx) else {
+            eyre::bail!("missing block number at index {idx} during transition decomposition");
+        };
+        let mut diff =
+            extract_single_block_diff_from_revert(block_number, &cursor, bundle, block_reverts);
+        if idx > 0 {
+            for (address, acct_revert) in block_reverts {
+                if earliest_revert_block
+                    .get(address)
+                    .is_some_and(|&first_idx| first_idx < idx)
+                {
+                    cursor.apply_revert(*address, acct_revert);
+                }
+            }
+        }
+        if let Some(logs) = logs_by_block.get_mut(idx) {
+            diff.receipt_logs = core::mem::take(logs);
+        }
+        diffs_rev.push(diff);
+    }
+
+    diffs_rev.reverse();
+    Ok(diffs_rev)
+}
+
+fn compute_mainnet_block_ch3_prefix_end(
+    block: &reth_primitives_traits::RecoveredBlock<reth_ethereum_primitives::Block>,
+    receipts: &[reth_ethereum_primitives::Receipt],
+    diff: &BundleDiffView,
+    watch: &ExtractionWatchSets,
+    tx_metas: &mut Vec<Ch3TxMeta>,
+) -> Option<usize> {
+    let tx_count = block.body().transactions.len();
+    if tx_count == 0 {
+        return None;
+    }
+    tx_metas.clear();
+    tx_metas.reserve(tx_count);
+    for (tx_idx, (tx, &sender)) in block
+        .body()
+        .transactions
+        .iter()
+        .zip(block.senders().iter())
+        .enumerate()
+    {
+        let succeeded = receipts.get(tx_idx).is_none_or(TxReceipt::status);
+        tx_metas.push(Ch3TxMeta {
+            tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
+            sender,
+            to: tx.to(),
+            succeeded,
+        });
+    }
+    channel3_replay_prefix_end(block.number(), tx_metas, diff, watch)
+        .and_then(|idx| usize::try_from(idx).ok())
+}
+
 /// Extracts exact per-block [`CommittedBlockTransition`]s from a Reth Ethereum
 /// [`RethChain<EthPrimitives>`], decomposing multi-block [`BundleState`] transitions via REVM's
-/// per-block `reverts` so every intermediate block receives its exact pre/post account, storage,
-/// deployed-code, and receipt-log diff (`W2-05(a)`, `D1-03`).
+/// per-block `reverts` without cloning `BundleState` or `BundleAccount` (`W2-05(a)`, `D1-03`).
 ///
 /// # Errors
 ///
@@ -1174,110 +1321,304 @@ pub fn extract_chain_bundle_diff(chain: &RethChain<EthPrimitives>) -> BundleDiff
 pub fn extract_committed_transitions(
     chain: &RethChain<EthPrimitives>,
 ) -> eyre::Result<Vec<CommittedBlockTransition>> {
-    let frames = extract_block_frames(chain);
-    if frames.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut logs_by_block = extract_per_block_receipt_logs(chain);
-    if frames.len() == 1 {
-        let outcome = chain.execution_outcome();
-        let mut diff = extract_bundle_state_diffs(outcome.first_block, &outcome.bundle);
-        diff.receipt_logs = logs_by_block.into_iter().next().unwrap_or_default();
-        let Some(frame) = frames.into_iter().next() else {
-            return Ok(Vec::new());
-        };
-        return Ok(vec![CommittedBlockTransition {
-            frame,
-            diff: Arc::new(diff),
-        }]);
-    }
-
-    let outcome = chain.execution_outcome();
-    let bundle = &outcome.bundle;
-
-    if bundle.state.is_empty() && bundle.contracts.is_empty() {
-        let mut transitions = Vec::with_capacity(frames.len());
-        let mut logs_iter = logs_by_block.into_iter();
-        for frame in frames {
-            let block_number = frame.header.number;
-            let diff = BundleDiffView {
-                first_block: block_number,
-                receipt_logs: logs_iter.next().unwrap_or_default(),
-                ..BundleDiffView::default()
-            };
-            transitions.push(CommittedBlockTransition {
-                frame,
-                diff: Arc::new(diff),
-            });
-        }
-        return Ok(transitions);
-    }
-
-    if bundle.reverts.len() != frames.len() {
-        eyre::bail!(
-            "refusing multi-block transition extraction ({} blocks) with non-empty aggregate \
-             BundleState but bundle.reverts.len() == {} (expected exact per-block reverts)",
-            frames.len(),
-            bundle.reverts.len()
-        );
-    }
-
-    let mut working = bundle.clone();
-    let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(frames.len());
-
-    for idx in (0..frames.len()).rev() {
-        let Some(frame) = frames.get(idx) else {
-            eyre::bail!("missing block frame at index {idx} during transition decomposition");
-        };
-        let Some(block_reverts) = working.reverts.pop() else {
-            eyre::bail!(
-                "missing REVM reverts entry for block {}",
-                frame.header.number
-            );
-        };
-        let mut diff = extract_single_block_diff_from_revert(
-            frame.header.number,
-            &mut working,
-            bundle,
-            block_reverts,
-        );
-        if let Some(logs) = logs_by_block.get_mut(idx) {
-            diff.receipt_logs = core::mem::take(logs);
-        }
-        diffs_rev.push(diff);
-    }
-
-    diffs_rev.reverse();
-    let mut transitions = Vec::with_capacity(frames.len());
-    for (frame, diff) in frames.into_iter().zip(diffs_rev) {
-        transitions.push(CommittedBlockTransition {
-            frame,
-            diff: Arc::new(diff),
-        });
-    }
-    Ok(transitions)
+    extract_committed_transitions_filtered(chain, |_, _, _, _, _| true)
 }
 
-fn extract_single_block_diff_from_revert(
+/// Extracts exact per-block [`CommittedBlockTransition`]s from a Reth Ethereum
+/// [`RethChain<EthPrimitives>`] without cloning `BundleState`, lazily EIP-2718-encoding ONLY
+/// transactions accepted by `should_encode` using a single reusable scratch `Vec<u8>`.
+///
+/// # Errors
+///
+/// Fails closed if a multi-block chain contains non-empty aggregate state diffs without matching
+/// per-block `bundle.reverts` entries.
+pub fn extract_committed_transitions_filtered<F>(
+    chain: &RethChain<EthPrimitives>,
+    should_encode: F,
+) -> eyre::Result<Vec<CommittedBlockTransition>>
+where
+    F: FnMut(usize, usize, Address, Option<Address>, &reth_ethereum_primitives::Receipt) -> bool,
+{
+    let diffs = decompose_mainnet_per_block_diffs(chain)?;
+    if diffs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frames = extract_block_frames_filtered(chain, should_encode);
+    Ok(frames
+        .into_iter()
+        .zip(diffs)
+        .map(|(frame, diff)| CommittedBlockTransition {
+            frame,
+            diff: Arc::new(diff),
+        })
+        .collect())
+}
+
+/// Extracts exact per-block [`CommittedBlockTransition`]s for `"hpm-indexer"` without cloning
+/// `BundleState`, lazily EIP-2718-encoding ONLY the exact replay prefix `0..=max_admitted_tx_index`
+/// required by `ThreeChannelExtractor` when `watch` is `Some` (zero encoded bytes when `watch` is
+/// `None` or zero Channel-3 candidates are admitted).
+///
+/// # Errors
+///
+/// Fails closed if a multi-block chain contains non-empty aggregate state diffs without matching
+/// per-block `bundle.reverts` entries.
+pub fn extract_committed_transitions_for_watch(
+    chain: &RethChain<EthPrimitives>,
+    watch: Option<&ExtractionWatchSets>,
+) -> eyre::Result<Vec<CommittedBlockTransition>> {
+    let diffs = decompose_mainnet_per_block_diffs(chain)?;
+    if diffs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let per_block_prefix_ends: Vec<Option<usize>> = if let Some(watch_sets) = watch {
+        let mut tx_metas: Vec<Ch3TxMeta> = Vec::new();
+        let last_block_idx = diffs.len().saturating_sub(1);
+        let mut prior_block_may_discover = false;
+        let mut ends = Vec::with_capacity(diffs.len());
+        for (idx, (block, receipts)) in chain.blocks_and_receipts().enumerate() {
+            let prefix_end = if prior_block_may_discover {
+                block.body().transactions.len().checked_sub(1)
+            } else {
+                diffs.get(idx).and_then(|diff| {
+                    compute_mainnet_block_ch3_prefix_end(
+                        block,
+                        receipts,
+                        diff,
+                        watch_sets,
+                        &mut tx_metas,
+                    )
+                })
+            };
+            ends.push(prefix_end);
+            if idx < last_block_idx
+                && !prior_block_may_discover
+                && diffs.get(idx).is_some_and(diff_may_expand_watch_sets)
+            {
+                prior_block_may_discover = true;
+            }
+        }
+        ends
+    } else {
+        vec![None; diffs.len()]
+    };
+    let frames = extract_block_frames_filtered(chain, |block_idx, tx_idx, _, _, _| {
+        per_block_prefix_ends
+            .get(block_idx)
+            .and_then(|opt| *opt)
+            .is_some_and(|max_inclusive| tx_idx <= max_inclusive)
+    });
+    Ok(frames
+        .into_iter()
+        .zip(diffs)
+        .map(|(frame, diff)| CommittedBlockTransition {
+            frame,
+            diff: Arc::new(diff),
+        })
+        .collect())
+}
+
+/// Borrowed sparse reverse-state overlay avoiding `BundleState::clone()`, `BundleAccount::clone()`,
+/// and `AccountRevert::clone()` during per-block revert decomposition.
+struct SparseAccountOverlay<'a> {
+    info: Option<&'a AccountInfo>,
+    status: AccountStatus,
+    storage_wiped: bool,
+    storage_overrides: revm::primitives::HashMap<U256, Option<U256>>,
+}
+
+enum AccountOverlayState<'b, 'a> {
+    Unmodified,
+    Deleted,
+    Overridden(&'b SparseAccountOverlay<'a>),
+}
+
+struct SparseAccountView<'b, 'a> {
+    base_acct: Option<&'a revm::database::BundleAccount>,
+    overlay: AccountOverlayState<'b, 'a>,
+}
+
+impl<'a> SparseAccountView<'_, 'a> {
+    #[inline]
+    fn info(&self) -> Option<&'a AccountInfo> {
+        match self.overlay {
+            AccountOverlayState::Overridden(ov) => ov.info,
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Unmodified => self.base_acct.and_then(|a| a.info.as_ref()),
+        }
+    }
+
+    #[inline]
+    fn status(&self) -> Option<AccountStatus> {
+        match self.overlay {
+            AccountOverlayState::Overridden(ov) => Some(ov.status),
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Unmodified => self.base_acct.map(|a| a.status),
+        }
+    }
+
+    #[inline]
+    fn slot_value(&self, slot: U256) -> U256 {
+        match self.overlay {
+            AccountOverlayState::Deleted => U256::ZERO,
+            AccountOverlayState::Overridden(ov) => {
+                if let Some(overridden) = ov.storage_overrides.get(&slot) {
+                    return overridden.unwrap_or(U256::ZERO);
+                }
+                if ov.storage_wiped {
+                    return U256::ZERO;
+                }
+                self.base_acct
+                    .and_then(|a| a.storage.get(&slot))
+                    .map_or(U256::ZERO, |s| s.present_value)
+            }
+            AccountOverlayState::Unmodified => self
+                .base_acct
+                .and_then(|a| a.storage.get(&slot))
+                .map_or(U256::ZERO, |s| s.present_value),
+        }
+    }
+
+    fn for_each_nonzero_slot(&self, mut f: impl FnMut(U256, U256)) {
+        match self.overlay {
+            AccountOverlayState::Deleted => {}
+            AccountOverlayState::Overridden(ov) => {
+                for (&slot, &val_opt) in &ov.storage_overrides {
+                    if let Some(v) = val_opt
+                        && !v.is_zero()
+                    {
+                        f(slot, v);
+                    }
+                }
+                if !ov.storage_wiped
+                    && let Some(base_acct) = self.base_acct
+                {
+                    for (&slot, s_val) in &base_acct.storage {
+                        if !ov.storage_overrides.contains_key(&slot)
+                            && !s_val.present_value.is_zero()
+                        {
+                            f(slot, s_val.present_value);
+                        }
+                    }
+                }
+            }
+            AccountOverlayState::Unmodified => {
+                if let Some(base_acct) = self.base_acct {
+                    for (&slot, s_val) in &base_acct.storage {
+                        if !s_val.present_value.is_zero() {
+                            f(slot, s_val.present_value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SparseRevertOverlay<'a> {
+    base: &'a BundleState,
+    overlays: revm::primitives::HashMap<Address, Option<SparseAccountOverlay<'a>>>,
+}
+
+impl<'a> SparseRevertOverlay<'a> {
+    fn new(base: &'a BundleState) -> Self {
+        Self {
+            base,
+            overlays: revm::primitives::HashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn account_view<'b>(&'b self, address: &Address) -> SparseAccountView<'b, 'a> {
+        let overlay = if self.overlays.is_empty() {
+            AccountOverlayState::Unmodified
+        } else {
+            match self.overlays.get(address) {
+                Some(Some(ov)) => AccountOverlayState::Overridden(ov),
+                Some(None) => AccountOverlayState::Deleted,
+                None => AccountOverlayState::Unmodified,
+            }
+        };
+        let base_acct = match overlay {
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Overridden(ov) if ov.storage_wiped => None,
+            AccountOverlayState::Overridden(_) | AccountOverlayState::Unmodified => {
+                self.base.state.get(address)
+            }
+        };
+        SparseAccountView { base_acct, overlay }
+    }
+
+    fn apply_revert(&mut self, address: Address, revert: &'a AccountRevert) {
+        let base_acct = self.base.state.get(&address);
+        let original_info_is_none = base_acct.is_none_or(|a| a.original_info.is_none());
+
+        let slot = self.overlays.entry(address).or_insert_with(|| {
+            base_acct.map(|acct| SparseAccountOverlay {
+                info: acct.info.as_ref(),
+                status: acct.status,
+                storage_wiped: false,
+                storage_overrides: revm::primitives::HashMap::default(),
+            })
+        });
+
+        let ov = slot.get_or_insert_with(|| SparseAccountOverlay {
+            info: None,
+            status: AccountStatus::LoadedNotExisting,
+            storage_wiped: true,
+            storage_overrides: revm::primitives::HashMap::default(),
+        });
+
+        ov.status = revert.previous_status;
+        match &revert.account {
+            AccountInfoRevert::DoNothing => {}
+            AccountInfoRevert::DeleteIt => {
+                ov.info = None;
+                ov.storage_wiped = true;
+                ov.storage_overrides.clear();
+                if original_info_is_none {
+                    *slot = None;
+                }
+                return;
+            }
+            AccountInfoRevert::RevertTo(info) => {
+                ov.info = Some(info);
+            }
+        }
+
+        for (&key, &rev_slot) in &revert.storage {
+            match rev_slot {
+                RevertToSlot::Some(value) => {
+                    ov.storage_overrides.insert(key, Some(value));
+                }
+                RevertToSlot::Destroyed => {
+                    ov.storage_overrides.insert(key, None);
+                }
+            }
+        }
+    }
+}
+
+fn extract_single_block_diff_from_revert<'a>(
     block_number: u64,
-    working: &mut BundleState,
-    full_bundle: &BundleState,
-    block_reverts: Vec<(Address, AccountRevert)>,
+    cursor: &SparseRevertOverlay<'a>,
+    full_bundle: &'a BundleState,
+    block_reverts: &'a [(Address, AccountRevert)],
 ) -> BundleDiffView {
     let mut account_diffs = Vec::with_capacity(block_reverts.len());
     let mut storage_diffs = Vec::new();
     let mut deployed_codes_map: BTreeMap<B256, Bytes> = BTreeMap::new();
 
     for (address, acct_revert) in block_reverts {
-        let post_acct = working.state.get(&address);
-        let post_info = post_acct.and_then(|a| a.info.clone());
-        let post_status = post_acct.map(|a| a.status);
+        let address = *address;
+        let view = cursor.account_view(&address);
+        let post_info = view.info();
+        let post_status = view.status();
 
         let pre_info = match &acct_revert.account {
-            AccountInfoRevert::DoNothing => post_info.clone(),
+            AccountInfoRevert::DoNothing => post_info,
             AccountInfoRevert::DeleteIt => None,
-            AccountInfoRevert::RevertTo(info) => Some(info.clone()),
+            AccountInfoRevert::RevertTo(info) => Some(info),
         };
 
         let mut addr_had_storage_diff = false;
@@ -1286,9 +1627,7 @@ fn extract_single_block_diff_from_revert(
                 RevertToSlot::Some(v) => v,
                 RevertToSlot::Destroyed => U256::ZERO,
             };
-            let next_value = post_acct
-                .and_then(|a| a.storage.get(&slot).map(|s| s.present_value))
-                .unwrap_or(U256::ZERO);
+            let next_value = view.slot_value(slot);
             if prev_value != next_value {
                 storage_diffs.push(StorageSlotDiff {
                     address,
@@ -1300,21 +1639,18 @@ fn extract_single_block_diff_from_revert(
             }
         }
 
-        if let Some(pa) = post_acct
-            && (matches!(acct_revert.account, AccountInfoRevert::DeleteIt)
-                || acct_revert.wipe_storage)
-        {
-            for (&slot, slot_val) in &pa.storage {
-                if !acct_revert.storage.contains_key(&slot) && !slot_val.present_value.is_zero() {
+        if matches!(acct_revert.account, AccountInfoRevert::DeleteIt) || acct_revert.wipe_storage {
+            view.for_each_nonzero_slot(|slot, present_value| {
+                if !acct_revert.storage.contains_key(&slot) {
                     storage_diffs.push(StorageSlotDiff {
                         address,
                         slot,
                         prev_value: U256::ZERO,
-                        next_value: slot_val.present_value,
+                        next_value: present_value,
                     });
                     addr_had_storage_diff = true;
                 }
-            }
+            });
         }
 
         let storage_presence = if addr_had_storage_diff {
@@ -1323,15 +1659,15 @@ fn extract_single_block_diff_from_revert(
             StorageDeltaPresence::Absent
         };
         let status_opt = classify_reverted_block_account_transition(
-            &acct_revert,
+            acct_revert,
             post_status,
-            pre_info.as_ref(),
-            post_info.as_ref(),
+            pre_info,
+            post_info,
             storage_presence,
         );
         if let Some(status) = status_opt {
-            let (prev_nonce, prev_balance, prev_codehash) = account_info_fields(pre_info.as_ref());
-            let (next_nonce, next_balance, next_codehash) = account_info_fields(post_info.as_ref());
+            let (prev_nonce, prev_balance, prev_codehash) = account_info_fields(pre_info);
+            let (next_nonce, next_balance, next_codehash) = account_info_fields(post_info);
             account_diffs.push(AccountDiff {
                 address,
                 status,
@@ -1350,8 +1686,6 @@ fn extract_single_block_diff_from_revert(
                 deployed_codes_map.insert(next_codehash, bytecode.original_bytes());
             }
         }
-
-        apply_account_revert_in_place(working, address, acct_revert);
     }
 
     account_diffs.sort_by_key(|a| a.address);
@@ -1417,38 +1751,21 @@ fn classify_reverted_block_account_transition(
     }
 }
 
-fn apply_account_revert_in_place(
-    working: &mut BundleState,
-    address: Address,
-    acct_revert: AccountRevert,
-) {
-    match working.state.entry(address) {
-        revm::primitives::hash_map::Entry::Occupied(mut entry) => {
-            let account = entry.get_mut();
-            if account.revert(acct_revert) {
-                entry.remove();
-            }
-        }
-        revm::primitives::hash_map::Entry::Vacant(entry) => {
-            let mut account = BundleAccount::new(
-                None,
-                None,
-                revm::primitives::HashMap::default(),
-                AccountStatus::LoadedNotExisting,
-            );
-            if !account.revert(acct_revert) {
-                entry.insert(account);
-            }
-        }
-    }
-}
-
-/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`].
+/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`],
+/// lazily EIP-2718-encoding ONLY transactions accepted by `should_encode` with one reusable
+/// scratch `Vec<u8>`.
 #[must_use]
-pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBlockFrame> {
+pub fn extract_block_frames_filtered<F>(
+    chain: &RethChain<EthPrimitives>,
+    mut should_encode: F,
+) -> Vec<CanonicalBlockFrame>
+where
+    F: FnMut(usize, usize, Address, Option<Address>, &reth_ethereum_primitives::Receipt) -> bool,
+{
     let mut frames = Vec::with_capacity(chain.len());
+    let mut scratch = Vec::new();
 
-    for (block, receipts) in chain.blocks_and_receipts() {
+    for (block_idx, (block, receipts)) in chain.blocks_and_receipts().enumerate() {
         let header = block.header();
         let block_ref = BlockRef {
             chain: Chain::EthereumMainnet,
@@ -1474,7 +1791,12 @@ pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBl
             let gas_used = cumulative.saturating_sub(prev_cumulative_gas);
             prev_cumulative_gas = cumulative;
 
-            let raw_eip2718 = Bytes::from(tx.encoded_2718());
+            let to = tx.to();
+            let raw_eip2718 = if should_encode(block_idx, tx_idx, sender, to, receipt) {
+                encode_tx_2718_reusing(tx, &mut scratch)
+            } else {
+                Bytes::new()
+            };
             let status_code = if receipt.status() {
                 TxExecutionStatus::Succeeded
             } else {
@@ -1485,7 +1807,7 @@ pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBl
                 tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
                 tx_hash: *tx.tx_hash(),
                 sender,
-                to: tx.to(),
+                to,
                 raw_eip2718,
                 status_code,
                 gas_used,
@@ -1503,6 +1825,12 @@ pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBl
     }
 
     frames
+}
+
+/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`].
+#[must_use]
+pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBlockFrame> {
+    extract_block_frames_filtered(chain, |_, _, _, _, _| true)
 }
 
 /// Extracts ascending [`BlockRef`] metadata for every block in a Reth [`RethChain<EthPrimitives>`].
@@ -1596,6 +1924,29 @@ where
                 timestamp: hdr.timestamp(),
             })
     })
+}
+
+fn translate_notification_for_sentinel<P>(
+    notification: &ExExNotification<EthPrimitives>,
+    provider: &P,
+) -> ChainFeedEvent
+where
+    P: HeaderProvider,
+{
+    match notification {
+        ExExNotification::ChainCommitted { new } => ChainFeedEvent::CanonicalCommitted {
+            chain: Chain::EthereumMainnet,
+            blocks: extract_block_frames_filtered(new, |_, _, _, _, _| false),
+            diff: Arc::new(BundleDiffView::default()),
+        },
+        ExExNotification::ChainReorged { old, new } => ChainFeedEvent::CanonicalReorged {
+            chain: Chain::EthereumMainnet,
+            reverted_blocks: extract_block_refs(old),
+            committed_blocks: extract_block_frames_filtered(new, |_, _, _, _, _| false),
+            new_diff: Arc::new(BundleDiffView::default()),
+        },
+        ExExNotification::ChainReverted { .. } => translate_notification(notification, provider),
+    }
 }
 
 /// Translates an Ethereum L1 P2P transaction pool notification (`ValidPoolTransaction`) into
@@ -1864,6 +2215,7 @@ where
     let mut idx_cfg = ExExIndexerConfig::new(Chain::EthereumMainnet, &config.data_dir);
     idx_cfg.max_undo_depth = config.max_undo_depth;
     idx_cfg.enable_channel3_replay = config.enable_channel3_replay;
+    idx_cfg.publisher.rkyv_checkpoint_cadence_blocks = config.rkyv_checkpoint_cadence_blocks.max(1);
 
     let initial_pools = resolve_initial_indexer_pools(
         ctx.provider(),
@@ -1886,6 +2238,12 @@ where
         "hpm-indexer ExEx started and aligned to ExExCheckpoint"
     );
 
+    let mut mdbx_bridge = PersistentMdbxBridge::spawn_idle_with_code_cache(
+        Chain::EthereumMainnet,
+        DEFAULT_STATE_CHANNEL_CAPACITY,
+        bus.code_cache(),
+    )?;
+
     let mut watchlist_rx = bus.take_watchlist_receiver().await;
 
     loop {
@@ -1907,12 +2265,33 @@ where
                 let Some(notification) = maybe_notif? else {
                     break;
                 };
-                process_indexer_notification(&ctx, &mut engine, &notification)?;
+                run_off_reactor_blocking(|| {
+                    process_indexer_notification(
+                        &ctx,
+                        &mut engine,
+                        &mut mdbx_bridge,
+                        &config,
+                        &notification,
+                    )
+                })?;
             }
         }
     }
 
     Ok(())
+}
+
+fn run_off_reactor_blocking<R>(f: impl FnOnce() -> R) -> R {
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+        matches!(
+            h.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+    }) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
 }
 
 fn apply_indexer_watchlist_sync(engine: &mut ExExIndexerEngine, sync: &SentinelWatchlistSync) {
@@ -1937,6 +2316,8 @@ fn apply_indexer_watchlist_sync(engine: &mut ExExIndexerEngine, sync: &SentinelW
 fn process_indexer_notification<Node>(
     ctx: &ExExContext<Node>,
     engine: &mut ExExIndexerEngine,
+    mdbx_bridge: &mut PersistentMdbxBridge,
+    config: &MainnetExExConfig,
     notification: &ExExNotification<EthPrimitives>,
 ) -> eyre::Result<()>
 where
@@ -1944,7 +2325,7 @@ where
 {
     let is_reverted = matches!(notification, ExExNotification::ChainReverted { .. });
     let (pre_num, pre_hash) = notification_pre_state_pin(notification);
-    match pin_canonical_mdbx_reader(ctx.provider(), Chain::EthereumMainnet, pre_num, pre_hash) {
+    match mdbx_bridge.switch_head_from_factory(ctx.provider(), pre_num, pre_hash) {
         Ok(reader) => engine.set_state_reader(Some(reader)),
         Err(err) => {
             warn!(
@@ -1955,17 +2336,19 @@ where
                 "unable to pin pre-state MDBX reader for notification; proceeding with diff-only view"
             );
             engine.set_state_reader(None);
+            mdbx_bridge.release_head();
         }
     }
 
+    let watch = config.enable_channel3_replay.then(|| engine.watch_sets());
     let step_result = match notification {
         ExExNotification::ChainCommitted { new } => {
-            let transitions = extract_committed_transitions(new)?;
+            let transitions = extract_committed_transitions_for_watch(new, watch)?;
             engine.process_committed_transitions(&transitions)
         }
         ExExNotification::ChainReorged { old, new } => {
             let reverted_blocks = extract_block_refs(old);
-            let transitions = extract_committed_transitions(new)?;
+            let transitions = extract_committed_transitions_for_watch(new, watch)?;
             engine.process_reorg_transitions(&reverted_blocks, &transitions)
         }
         ExExNotification::ChainReverted { .. } => {
@@ -1974,8 +2357,10 @@ where
         }
     };
 
-    // Release the MDBX read transaction promptly between notifications.
+    // Release the MDBX read transaction promptly between notifications while retaining the
+    // persistent worker thread and immutable SharedCodeCache.
     engine.set_state_reader(None);
+    mdbx_bridge.release_head();
     let outcome = step_result?;
 
     // Strict post-fsync FinishedHeight barrier from exact durable block pair:
@@ -2187,7 +2572,13 @@ fn refresh_position_hot_exit_plans(
 fn init_mainnet_sentinel<Node>(
     ctx: &mut ExExContext<Node>,
     config: &MainnetExExConfig,
-) -> eyre::Result<(SentinelEngine, ExExHead, Vec<MonitoredPositionSpec>)>
+    code_cache: SharedCodeCache,
+) -> eyre::Result<(
+    SentinelEngine,
+    PersistentMdbxBridge,
+    ExExHead,
+    Vec<MonitoredPositionSpec>,
+)>
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
 {
@@ -2210,12 +2601,17 @@ where
     ctx.notifications.set_with_head(startup_head);
 
     // W2-03: Strict fail-closed historical/canonical MDBX state pin (NEVER substitute latest()).
-    let initial_reader = pin_canonical_mdbx_reader(
+    let mdbx_bridge = PersistentMdbxBridge::from_factory_with_code_cache(
         ctx.provider(),
         Chain::EthereumMainnet,
         initial_pin.canonical_block_number,
         initial_pin.canonical_block_hash,
+        DEFAULT_STATE_CHANNEL_CAPACITY,
+        code_cache,
     )?;
+    let initial_reader = mdbx_bridge
+        .canonical_reader()
+        .ok_or_else(|| eyre::eyre!("missing initial persistent Mainnet Sentinel MDBX reader"))?;
     let overlay = StateOverlayStack::new(initial_pin, initial_reader);
 
     // W2-08: Enforce SO_PEERCRED + pinned Tier-A / Tier-B SHA-256 digests when ONNX is enabled.
@@ -2255,7 +2651,129 @@ where
     }
     refresh_position_hot_exit_plans(&mut engine, &active_positions);
 
-    Ok((engine, startup_head, active_positions))
+    Ok((engine, mdbx_bridge, startup_head, active_positions))
+}
+
+struct SimBatchRequest {
+    pin: OverlayPin,
+    canonical: Arc<CanonicalStateReader>,
+    chain_sim: ChainSimulator,
+    tx_input: CounterfactualTxInput,
+    position_specs: Vec<(B256, Vec<PositionStateProbe>, ProtectTriggers)>,
+    watch_snapshot: Arc<SentinelWatchSnapshot>,
+    sim_config: CounterfactualSimConfig,
+    reply: std::sync::mpsc::SyncSender<Result<SharedCounterfactualBatch, SentinelError>>,
+}
+
+/// Persistent off-reactor simulation worker owning a single warm [`OwnedCounterfactualSimSession`]
+/// so speculative mempool simulation executes strictly ONCE per candidate across all monitored
+/// positions without stalling Reth's async `ExEx` reactor (`SPEC-14 §3.4`).
+struct MainnetSimWorker {
+    tx: std::sync::mpsc::SyncSender<SimBatchRequest>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MainnetSimWorker {
+    fn spawn() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SimBatchRequest>(DEFAULT_SIM_QUEUE_CAPACITY);
+        let handle = std::thread::Builder::new()
+            .name("hpm-sentinel-sim-worker".to_owned())
+            .spawn(move || {
+                let mut warm: Option<(OverlayPin, usize, OwnedCounterfactualSimSession)> = None;
+                while let Ok(req) = rx.recv() {
+                    let canonical_ptr = Arc::as_ptr(&req.canonical).addr();
+                    let needs_new = warm
+                        .as_ref()
+                        .is_none_or(|(p, ptr, _)| *p != req.pin || *ptr != canonical_ptr);
+                    if needs_new {
+                        warm = Some((
+                            req.pin,
+                            canonical_ptr,
+                            OwnedCounterfactualSimSession::new(
+                                req.pin,
+                                Arc::clone(&req.canonical),
+                                req.chain_sim.share(),
+                            ),
+                        ));
+                    } else if let Some((_, _, sess)) = warm.as_mut() {
+                        sess.reset_for_chain_sim(req.chain_sim.share());
+                    }
+
+                    let batch_items: Vec<PositionProbeBatchItem<'_>> = req
+                        .position_specs
+                        .iter()
+                        .map(|(key, probes, triggers)| PositionProbeBatchItem {
+                            position_key: *key,
+                            probes: probes.as_slice(),
+                            triggers,
+                        })
+                        .collect();
+
+                    let res = match warm.as_mut() {
+                        Some((_, _, sess)) => sess
+                            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                                &req.tx_input,
+                                &batch_items,
+                                &req.watch_snapshot,
+                                req.sim_config,
+                            ),
+                        None => Err(SentinelError::WalOrCheckpoint(
+                            "missing warm OwnedCounterfactualSimSession".to_owned(),
+                        )),
+                    };
+                    let _ = req.reply.send(res);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx,
+            handle: Some(handle),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches pinned state reader, simulator, candidate tx, positions, and watch snapshot to off-reactor worker"
+    )]
+    fn simulate_batch_blocking(
+        &self,
+        pin: OverlayPin,
+        canonical: Arc<CanonicalStateReader>,
+        chain_sim: ChainSimulator,
+        tx_input: CounterfactualTxInput,
+        positions: &[MonitoredPositionSpec],
+        triggers: &ProtectTriggers,
+        watch_snapshot: Arc<SentinelWatchSnapshot>,
+        sim_config: CounterfactualSimConfig,
+    ) -> Option<Result<SharedCounterfactualBatch, SentinelError>> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let position_specs = positions
+            .iter()
+            .map(|pos| (pos.position_key, pos.probes.clone(), *triggers))
+            .collect();
+        let req = SimBatchRequest {
+            pin,
+            canonical,
+            chain_sim,
+            tx_input,
+            position_specs,
+            watch_snapshot,
+            sim_config,
+            reply: reply_tx,
+        };
+        if self.tx.try_send(req).is_err() {
+            return None;
+        }
+        reply_rx.recv().ok()
+    }
+}
+
+impl Drop for MainnetSimWorker {
+    fn drop(&mut self) {
+        // Dropping `self.tx` (by replacing it) or after `self` fields drop closes `rx`.
+        // Only detach gracefully if handle is still running; channel closes immediately after Drop.
+        let _ = self.handle.take();
+    }
 }
 
 async fn drain_admitted_mempool_candidates<Node>(
@@ -2263,6 +2781,7 @@ async fn drain_admitted_mempool_candidates<Node>(
     engine: &mut SentinelEngine,
     positions: &[MonitoredPositionSpec],
     pending_meta: &mut HashMap<B256, PendingTxMeta>,
+    sim_worker: Option<&MainnetSimWorker>,
     bus: &SharedMainnetExExBus,
 ) where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
@@ -2273,7 +2792,16 @@ async fn drain_admitted_mempool_candidates<Node>(
             break;
         };
         evaluated = evaluated.saturating_add(1);
-        evaluate_single_sim_candidate(ctx, engine, positions, pending_meta, candidate, bus).await;
+        evaluate_single_sim_candidate(
+            ctx,
+            engine,
+            positions,
+            pending_meta,
+            candidate,
+            sim_worker,
+            bus,
+        )
+        .await;
     }
 }
 
@@ -2305,16 +2833,73 @@ fn build_candidate_chain_simulator(pin: OverlayPin, tx_hash: B256) -> Option<Cha
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs borrowed CandidateEvalContext tying position, tx metadata, and fee environment to one lifetime"
+)]
+fn build_candidate_eval_ctx<'a>(
+    pos: &'a MonitoredPositionSpec,
+    tx_hash: B256,
+    meta: &'a PendingTxMeta,
+    tx_input: CounterfactualTxInput,
+    chain_sim: ChainSimulator,
+    fee_env: &'a ChainFeeEnvironment,
+    now_unix_secs: u64,
+    target_code_len: usize,
+    target_age_blocks: u64,
+) -> CandidateEvalContext<'a> {
+    CandidateEvalContext {
+        position_key: pos.position_key,
+        holder: pos.holder,
+        confirmation_tier: ConfirmationTier::Tier0UnconfirmedMempool,
+        now_unix_secs,
+        tx_summary: CandidateTxSummary {
+            tx_hash,
+            from: meta.from,
+            to: meta.to,
+            input: meta.input.as_ref(),
+            gas_limit: meta.gas_limit,
+            access_list_addresses: &meta.access_list_addresses,
+            access_list_slots: &meta.access_list_slots,
+            target_code_len,
+            target_age_blocks,
+            is_eip7702_delegated: meta.is_eip7702_delegated,
+        },
+        raw_calldata: meta.input.as_ref(),
+        target_code: &[],
+        tx_input,
+        chain_sim,
+        probes: &pos.probes,
+        fee_env,
+        native_price: pos.native_price,
+        forgone_yield_base: pos.forgone_yield_base,
+        reentry_gas_limit: pos.reentry_gas_limit,
+        base_p_material_bps: pos.base_p_material_bps,
+        bid_tiers: &pos.bid_tiers,
+        frontrun_preservation: FrontrunPreservation::DoesNotPreserve,
+        standalone_credibility: None,
+        guard_v2_address: pos.guard_v2_address,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "screens Stage-1 once, executes Stage-2 once off-reactor across all positions, and finalizes per-position dispatch"
+)]
 async fn evaluate_single_sim_candidate<Node>(
     ctx: &ExExContext<Node>,
     engine: &mut SentinelEngine,
     positions: &[MonitoredPositionSpec],
     pending_meta: &mut HashMap<B256, PendingTxMeta>,
     candidate: SimCandidate,
+    sim_worker: Option<&MainnetSimWorker>,
     bus: &SharedMainnetExExBus,
 ) where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
 {
+    if positions.is_empty() {
+        return;
+    }
     let tx_hash = candidate.tx_hash;
     let Some(meta) = pending_meta
         .remove(&tx_hash)
@@ -2350,40 +2935,170 @@ async fn evaluate_single_sim_candidate<Node>(
         sender_override: candidate.sender_override.or(Some(meta.from)),
     };
 
-    for pos in positions {
-        let eval_ctx = CandidateEvalContext {
-            position_key: pos.position_key,
-            holder: pos.holder,
-            confirmation_tier: ConfirmationTier::Tier0UnconfirmedMempool,
+    // Fast off-reactor single-execution path: screen Stage-1/Tier-A ONCE, execute Stage-2 ONCE
+    // on the dedicated warm OwnedCounterfactualSimSession across all monitored positions, verify
+    // the pin is still current, and finalize per-position economics/dispatch.
+    if let (Some(worker), Some(canonical_arc), Some(first_pos)) = (
+        sim_worker,
+        engine.shared_canonical_reader(),
+        positions.first(),
+    ) {
+        let first_eval = build_candidate_eval_ctx(
+            first_pos,
+            tx_hash,
+            &meta,
+            tx_input.clone(),
+            chain_sim.share(),
+            &fee_env,
             now_unix_secs,
-            tx_summary: CandidateTxSummary {
-                tx_hash,
-                from: meta.from,
-                to: meta.to,
-                input: meta.input.as_ref(),
-                gas_limit: meta.gas_limit,
-                access_list_addresses: &meta.access_list_addresses,
-                access_list_slots: &meta.access_list_slots,
-                target_code_len,
-                target_age_blocks,
-                is_eip7702_delegated: meta.is_eip7702_delegated,
-            },
-            raw_calldata: meta.input.as_ref(),
-            target_code: &[],
-            tx_input: tx_input.clone(),
-            chain_sim: chain_sim.clone(),
-            probes: &pos.probes,
-            fee_env: &fee_env,
-            native_price: pos.native_price,
-            forgone_yield_base: pos.forgone_yield_base,
-            reentry_gas_limit: pos.reentry_gas_limit,
-            base_p_material_bps: pos.base_p_material_bps,
-            bid_tiers: &pos.bid_tiers,
-            frontrun_preservation: FrontrunPreservation::DoesNotPreserve,
-            standalone_credibility: None,
-            guard_v2_address: pos.guard_v2_address,
-        };
+            target_code_len,
+            target_age_blocks,
+        );
+        match engine.screen_candidate_stage1(&first_eval).await {
+            Ok(Some(early_outcome)) => {
+                for pos in positions {
+                    log_candidate_eval_outcome(pos.position_key, tx_hash, &early_outcome);
+                    bus.emit_sentinel_outcome(SentinelHostOutcome::CandidateEvaluated {
+                        position_key: pos.position_key,
+                        tx_hash,
+                        outcome: Box::new(early_outcome.clone()),
+                    });
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    target: "hpm::reth_mainnet::sentinel",
+                    tx_hash = %tx_hash,
+                    error = %err,
+                    "SentinelEngine::screen_candidate_stage1 failed for candidate mempool tx"
+                );
+                return;
+            }
+        }
 
+        let watch_snapshot = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let sim_config = engine.sim_config();
+        let batch_opt = run_off_reactor_blocking(|| {
+            worker.simulate_batch_blocking(
+                pin,
+                canonical_arc,
+                chain_sim.share(),
+                tx_input.clone(),
+                positions,
+                &triggers,
+                watch_snapshot,
+                sim_config,
+            )
+        });
+        if let Some(batch_res) = batch_opt {
+            // Drop stale speculative batch if canonical block or reorg epoch moved while simulating.
+            if engine.overlay_pin() != pin {
+                return;
+            }
+            match batch_res {
+                Ok(batch) => {
+                    let SharedCounterfactualBatch {
+                        tx_hash: batch_tx_hash,
+                        outcome,
+                        structural,
+                        positions: pos_evals,
+                    } = batch;
+                    let mut outcome_opt = Some(outcome);
+                    let mut structural_opt = Some(structural);
+                    let mut pairs = positions.iter().zip(pos_evals).peekable();
+                    while let Some((pos, pos_eval)) = pairs.next() {
+                        let (pos_outcome, pos_structural) = if pairs.peek().is_none() {
+                            match (outcome_opt.take(), structural_opt.take()) {
+                                (Some(o), Some(s)) => (o, s),
+                                _ => break,
+                            }
+                        } else {
+                            match (outcome_opt.as_ref(), structural_opt.as_ref()) {
+                                (Some(o), Some(s)) => (o.clone(), s.clone()),
+                                _ => break,
+                            }
+                        };
+                        let sim_result = CounterfactualSimResult {
+                            tx_hash: batch_tx_hash,
+                            outcome: pos_outcome,
+                            structural: pos_structural,
+                            observations: pos_eval.observations,
+                            probe_failures: pos_eval.probe_failures,
+                            fired_triggers: pos_eval.fired_triggers,
+                            v_pre_base: pos_eval.v_pre_base,
+                            v_post_unprotected_base: pos_eval.v_post_unprotected_base,
+                            delta_loss_base: pos_eval.delta_loss_base,
+                        };
+                        let eval_ctx = build_candidate_eval_ctx(
+                            pos,
+                            tx_hash,
+                            &meta,
+                            tx_input.clone(),
+                            chain_sim.share(),
+                            &fee_env,
+                            now_unix_secs,
+                            target_code_len,
+                            target_age_blocks,
+                        );
+                        match engine
+                            .evaluate_candidate_tx_with_precomputed_sim(&eval_ctx, sim_result)
+                            .await
+                        {
+                            Ok(eval_outcome) => {
+                                log_candidate_eval_outcome(
+                                    pos.position_key,
+                                    tx_hash,
+                                    &eval_outcome,
+                                );
+                                bus.emit_sentinel_outcome(
+                                    SentinelHostOutcome::CandidateEvaluated {
+                                        position_key: pos.position_key,
+                                        tx_hash,
+                                        outcome: Box::new(eval_outcome),
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    target: "hpm::reth_mainnet::sentinel",
+                                    position_key = %pos.position_key,
+                                    tx_hash = %tx_hash,
+                                    error = %err,
+                                    "SentinelEngine::evaluate_candidate_tx_with_precomputed_sim returned error"
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        target: "hpm::reth_mainnet::sentinel",
+                        tx_hash = %tx_hash,
+                        error = %err,
+                        "off-reactor OwnedCounterfactualSimSession returned error for candidate mempool tx"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    for pos in positions {
+        let eval_ctx = build_candidate_eval_ctx(
+            pos,
+            tx_hash,
+            &meta,
+            tx_input.clone(),
+            chain_sim.share(),
+            &fee_env,
+            now_unix_secs,
+            target_code_len,
+            target_age_blocks,
+        );
         match engine.evaluate_candidate_tx(&eval_ctx).await {
             Ok(outcome) => {
                 log_candidate_eval_outcome(pos.position_key, tx_hash, &outcome);
@@ -2711,12 +3426,18 @@ fn escalate_fired_risk_signal(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards ExEx context, sentinel engine, persistent MDBX bridge, active positions, pending metadata, sim worker, and bus"
+)]
 async fn process_sentinel_notification<Node>(
     ctx: &ExExContext<Node>,
     engine: &mut SentinelEngine,
+    mdbx_bridge: &mut PersistentMdbxBridge,
     positions: &[MonitoredPositionSpec],
     pending_meta: &mut HashMap<B256, PendingTxMeta>,
     notification: &ExExNotification<EthPrimitives>,
+    sim_worker: Option<&MainnetSimWorker>,
     bus: &SharedMainnetExExBus,
 ) -> eyre::Result<()>
 where
@@ -2724,14 +3445,14 @@ where
 {
     // W2-01: Drain any queued admitted mempool candidates BEFORE canonical commit clears sim_queue.
     if !engine.sim_queue().is_empty() {
-        drain_admitted_mempool_candidates(ctx, engine, positions, pending_meta, bus).await;
+        drain_admitted_mempool_candidates(ctx, engine, positions, pending_meta, sim_worker, bus)
+            .await;
     }
 
     let (pin_num, pin_hash) = notification_state_pin(notification);
     // W2-03: Strictly fail closed if requested canonical/historical MDBX state is unavailable!
-    let next_reader =
-        pin_canonical_mdbx_reader(ctx.provider(), Chain::EthereumMainnet, pin_num, pin_hash)?;
-    let feed_event = translate_notification(notification, ctx.provider());
+    let next_reader = mdbx_bridge.switch_head_from_factory(ctx.provider(), pin_num, pin_hash)?;
+    let feed_event = translate_notification_for_sentinel(notification, ctx.provider());
     let outcome = engine
         .on_chain_event(feed_event, Some(next_reader), None, current_unix_secs())
         .await?;
@@ -2795,6 +3516,10 @@ where
 ///
 /// Returns an error on chain-ID mismatch, MDBX pin failure, ONNX manifest validation failure,
 /// storage, WAL, or continuity failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "main async select loop multiplexing Reth chain notifications, live L1 mempool listener, and indexer IPC events"
+)]
 pub async fn run_sentinel_exex<Node>(
     mut ctx: ExExContext<Node>,
     config: MainnetExExConfig,
@@ -2807,7 +3532,8 @@ where
     validate_mainnet_chain_id(ctx.config.chain.chain().id())?;
     validate_mainnet_chain_id(ctx.provider().chain_spec().chain().id())?;
 
-    let (mut engine, startup_head, active_positions) = init_mainnet_sentinel(&mut ctx, &config)?;
+    let (mut engine, mut mdbx_bridge, startup_head, active_positions) =
+        init_mainnet_sentinel(&mut ctx, &config, bus.code_cache())?;
 
     // Push initial watchlist sync to co-hosted hpm-indexer.
     let watchlist_tx = bus.watchlist_sender();
@@ -2823,6 +3549,7 @@ where
     let mut pending_tx_rx = ctx.pool().new_transactions_listener();
     let mut pending_meta: HashMap<B256, PendingTxMeta> = HashMap::new();
     let mut risk_alert_seq: u64 = 0;
+    let sim_worker = MainnetSimWorker::spawn();
 
     info!(
         target: "hpm::reth_mainnet::sentinel",
@@ -2880,9 +3607,11 @@ where
                 process_sentinel_notification(
                     &ctx,
                     &mut engine,
+                    &mut mdbx_bridge,
                     &active_positions,
                     &mut pending_meta,
                     &notification,
+                    sim_worker.as_ref(),
                     &bus,
                 )
                 .await?;
@@ -2901,6 +3630,7 @@ where
                         &mut engine,
                         &active_positions,
                         &mut pending_meta,
+                        sim_worker.as_ref(),
                         &bus,
                     )
                     .await;

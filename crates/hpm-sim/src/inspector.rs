@@ -15,6 +15,7 @@ use evm2::interpreter::{
     GasTracker, Host, InstrStop, Interpreter, Message, MessageKind, MessageResult, MessageResultExt,
 };
 use evm2::{EvmTypesHost, ExecutionError, Inspector, InspectorConfig};
+use smallvec::SmallVec;
 
 /// Canonical fatal abort message emitted when execution exceeds `max_call_frames`.
 pub const HPM_MAX_CALL_FRAMES_ERROR: &str = "hpm:max_call_frames";
@@ -268,6 +269,7 @@ struct FrameCheckpoint {
     safe_failures: usize,
     selfdestructs: usize,
     erc20_false_returns: usize,
+    committed_indices: usize,
 }
 
 /// Static-dispatch `evm2` inspector with zero `dyn` and zero per-opcode step overhead.
@@ -291,6 +293,9 @@ pub struct HpmInspector {
     active_stack: Vec<usize>,
     /// Per-frame checkpoints so reverted/halted frames roll back speculative observations.
     frame_checkpoints: Vec<FrameCheckpoint>,
+    /// Indices into `frames` whose `committed` flag is currently `true`, checkpointed per frame
+    /// so ancestor reverts roll back only actually committed descendants in O(N) total time.
+    committed_indices: SmallVec<[usize; 64]>,
     /// Committed (non-reverted) logs observed during execution (populated only when
     /// `log_capture == InspectorLogCapture::Enabled`).
     observed_logs: Vec<Log>,
@@ -329,6 +334,7 @@ impl HpmInspector {
             frames: Vec::new(),
             active_stack: Vec::new(),
             frame_checkpoints: Vec::new(),
+            committed_indices: SmallVec::new_const(),
             observed_logs: Vec::new(),
             safe_module_failures: Vec::new(),
             selfdestructs: Vec::new(),
@@ -381,6 +387,7 @@ impl HpmInspector {
         self.frames.clear();
         self.active_stack.clear();
         self.frame_checkpoints.clear();
+        self.committed_indices.clear();
         self.observed_logs.clear();
         self.safe_module_failures.clear();
         self.selfdestructs.clear();
@@ -411,6 +418,7 @@ impl HpmInspector {
     /// Takes recorded call frames out of the inspector without cloning.
     #[must_use]
     pub fn take_frames(&mut self) -> Vec<CallFrame> {
+        self.committed_indices.clear();
         std::mem::take(&mut self.frames)
     }
 
@@ -600,12 +608,13 @@ impl HpmInspector {
             .collect()
     }
 
-    const fn current_checkpoint(&self) -> FrameCheckpoint {
+    fn current_checkpoint(&self) -> FrameCheckpoint {
         FrameCheckpoint {
             observed_logs: self.observed_logs.len(),
             safe_failures: self.safe_module_failures.len(),
             selfdestructs: self.selfdestructs.len(),
             erc20_false_returns: self.erc20_silent_false_returns.len(),
+            committed_indices: self.committed_indices.len(),
         }
     }
 
@@ -615,6 +624,14 @@ impl HpmInspector {
         self.selfdestructs.truncate(mark.selfdestructs);
         self.erc20_silent_false_returns
             .truncate(mark.erc20_false_returns);
+        if let Some(tail) = self.committed_indices.get(mark.committed_indices..) {
+            for &idx in tail {
+                if let Some(frame) = self.frames.get_mut(idx) {
+                    frame.committed = false;
+                }
+            }
+            self.committed_indices.truncate(mark.committed_indices);
+        }
     }
 
     fn handle_budget_exceeded<T: EvmTypesHost>(
@@ -662,23 +679,21 @@ impl HpmInspector {
         {
             self.rollback_to(mark);
         }
-        if let Some(frame_idx) = self.active_stack.pop() {
-            if let Some(frame) = self.frames.get_mut(frame_idx) {
-                if let Some(deployed) = deployed_address {
-                    frame.target = deployed;
-                    frame.bytecode_address = deployed;
-                }
-                frame.gas_used = result.gas.spent();
-                frame.output = Bytes::clone(&result.output);
-                frame.succeeded = succeeded;
-                frame.committed = succeeded;
+        if let Some(frame_idx) = self.active_stack.pop()
+            && let Some(frame) = self.frames.get_mut(frame_idx)
+        {
+            if let Some(deployed) = deployed_address {
+                frame.target = deployed;
+                frame.bytecode_address = deployed;
+            }
+            frame.gas_used = result.gas.spent();
+            frame.output = Bytes::clone(&result.output);
+            frame.succeeded = succeeded;
+            frame.committed = succeeded;
+            if succeeded {
+                self.committed_indices.push(frame_idx);
                 if let Some(silent_false) = check_frame_erc20_silent_false(frame_idx, frame) {
                     self.erc20_silent_false_returns.push(silent_false);
-                }
-            }
-            if !succeeded && let Some(descendants) = self.frames.get_mut(frame_idx..) {
-                for desc in descendants {
-                    desc.committed = false;
                 }
             }
         }
@@ -1311,5 +1326,298 @@ mod tests {
             keccak256(b"ExecutionFromModuleSuccess(address)"),
             "SAFE_MODULE_SUCCESS_TOPIC must match runtime keccak256"
         );
+    }
+
+    fn call_seq_bytecode(targets: &[Address], end_stop: InstrStop) -> Vec<u8> {
+        let mut code = Vec::new();
+        for target in targets {
+            code.extend_from_slice(&[
+                0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+            ]);
+            code.extend_from_slice(target.as_slice());
+            code.extend_from_slice(&[0x5A, 0xF1, 0x50]);
+        }
+        if end_stop == InstrStop::Revert {
+            code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xFD]);
+        } else {
+            code.push(0x00);
+        }
+        code
+    }
+
+    fn nested_tree_fixture_db(
+        sender: Address,
+        leaf_ok: Address,
+        leaf_rev: Address,
+        child_ok_mixed: Address,
+        child_rev_with_ok_leaves: Address,
+        root_ok: Address,
+        root_rev: Address,
+    ) -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &sender,
+            AccountInfo::default().with_balance(U256::from(10_000_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            &leaf_ok,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0x00]))),
+        );
+        db.insert_account_info(
+            &leaf_rev,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[
+                0x60, 0x00, 0x60, 0x00, 0xFD,
+            ]))),
+        );
+        db.insert_account_info(
+            &child_ok_mixed,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(call_seq_bytecode(
+                &[leaf_ok, leaf_rev, leaf_ok],
+                InstrStop::Stop,
+            )))),
+        );
+        db.insert_account_info(
+            &child_rev_with_ok_leaves,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(call_seq_bytecode(
+                &[leaf_ok, leaf_ok],
+                InstrStop::Revert,
+            )))),
+        );
+        db.insert_account_info(
+            &root_ok,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(call_seq_bytecode(
+                &[child_ok_mixed, child_rev_with_ok_leaves, leaf_ok],
+                InstrStop::Stop,
+            )))),
+        );
+        db.insert_account_info(
+            &root_rev,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from(call_seq_bytecode(
+                &[child_ok_mixed, child_rev_with_ok_leaves, leaf_ok],
+                InstrStop::Revert,
+            )))),
+        );
+        db
+    }
+
+    #[test]
+    fn nested_call_trees_partial_reverts_and_parent_rollback_clear_grandchildren() {
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let leaf_ok = address!("0x2000000000000000000000000000000000000002");
+        let leaf_rev = address!("0x2000000000000000000000000000000000000003");
+        let child_ok_mixed = address!("0x3000000000000000000000000000000000000004");
+        let child_rev_with_ok_leaves = address!("0x3000000000000000000000000000000000000005");
+        let root_ok = address!("0x4000000000000000000000000000000000000006");
+        let root_rev = address!("0x4000000000000000000000000000000000000007");
+
+        let db = nested_tree_fixture_db(
+            sender,
+            leaf_ok,
+            leaf_rev,
+            child_ok_mixed,
+            child_rev_with_ok_leaves,
+            root_ok,
+            root_rev,
+        );
+        let mut evm = make_evm(db);
+        let mut insp = HpmInspector::new(256);
+
+        let tx_ok = make_tx(sender, root_ok, U256::ZERO, Bytes::new(), 1_000_000);
+        let res_ok = evm
+            .transact_with_inspector(&tx_ok, &mut insp)
+            .expect("root_ok executes")
+            .discard();
+        assert!(res_ok.is_success(), "root_ok succeeds");
+        let summary_ok: Vec<(Address, bool, bool)> = insp
+            .frames()
+            .iter()
+            .map(|f| (f.target, f.succeeded, f.committed))
+            .collect();
+        assert_eq!(
+            summary_ok,
+            vec![
+                (root_ok, true, true),
+                (child_ok_mixed, true, true),
+                (leaf_ok, true, true),
+                (leaf_rev, false, false),
+                (leaf_ok, true, true),
+                (child_rev_with_ok_leaves, false, false),
+                (leaf_ok, true, false),
+                (leaf_ok, true, false),
+                (leaf_ok, true, true),
+            ],
+            "partial child reverts must roll back only reverted subtrees"
+        );
+
+        insp.reset();
+        let tx_rev = make_tx(sender, root_rev, U256::ZERO, Bytes::new(), 1_000_000);
+        let res_rev = evm
+            .transact_with_inspector(&tx_rev, &mut insp)
+            .expect("root_rev executes")
+            .discard();
+        assert!(res_rev.is_revert(), "root_rev reverts");
+        let summary_rev: Vec<(Address, bool, bool)> = insp
+            .frames()
+            .iter()
+            .map(|f| (f.target, f.succeeded, f.committed))
+            .collect();
+        assert_eq!(
+            summary_rev,
+            vec![
+                (root_rev, false, false),
+                (child_ok_mixed, true, false),
+                (leaf_ok, true, false),
+                (leaf_rev, false, false),
+                (leaf_ok, true, false),
+                (child_rev_with_ok_leaves, false, false),
+                (leaf_ok, true, false),
+                (leaf_ok, true, false),
+                (leaf_ok, true, false),
+            ],
+            "parent revert must roll back all previously committed children and grandchildren"
+        );
+        assert!(
+            insp.committed_indices.is_empty(),
+            "committed_indices must drain completely on top-level revert"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum FrameEvent {
+        Enter(u32),
+        Exit(InstrStop),
+    }
+
+    fn build_spill_parity_events() -> Vec<FrameEvent> {
+        let mut events = vec![FrameEvent::Enter(0)];
+        for branch in 0u32..5 {
+            events.push(FrameEvent::Enter(1));
+            for leaf in 0u32..25 {
+                events.push(FrameEvent::Enter(2));
+                let stop = if leaf % 7 == 0 {
+                    InstrStop::Revert
+                } else {
+                    InstrStop::Stop
+                };
+                events.push(FrameEvent::Exit(stop));
+            }
+            let branch_stop = if branch == 1 || branch == 3 {
+                InstrStop::Revert
+            } else {
+                InstrStop::Stop
+            };
+            events.push(FrameEvent::Exit(branch_stop));
+        }
+        for d in 1u32..=20 {
+            events.push(FrameEvent::Enter(d));
+        }
+        for d in (1u32..=20).rev() {
+            let stop = if d == 5 {
+                InstrStop::Revert
+            } else {
+                InstrStop::Stop
+            };
+            events.push(FrameEvent::Exit(stop));
+        }
+        events.push(FrameEvent::Exit(InstrStop::Stop));
+        events
+    }
+
+    fn assert_rollback_parity(events: &[FrameEvent], root_stop: InstrStop) {
+        let mut insp = HpmInspector::new(1_024);
+        let mut naive_frames: Vec<(u32, bool, bool)> = Vec::new();
+        let mut naive_stack: Vec<usize> = Vec::new();
+
+        let mut run_events = events.to_vec();
+        if let Some(last) = run_events.last_mut() {
+            *last = FrameEvent::Exit(root_stop);
+        }
+
+        for ev in run_events {
+            match ev {
+                FrameEvent::Enter(depth) => {
+                    let idx = insp.frames.len();
+                    insp.frames.push(CallFrame {
+                        depth,
+                        kind: CallFrameKind::Call,
+                        caller: Address::ZERO,
+                        target: Address::ZERO,
+                        bytecode_address: Address::ZERO,
+                        codehash: B256::ZERO,
+                        value: U256::ZERO,
+                        gas_limit: 100_000,
+                        gas_used: 0,
+                        input: Bytes::new(),
+                        output: Bytes::new(),
+                        succeeded: false,
+                        committed: false,
+                    });
+                    insp.active_stack.push(idx);
+                    let mark = insp.current_checkpoint();
+                    insp.frame_checkpoints.push(mark);
+
+                    naive_stack.push(naive_frames.len());
+                    naive_frames.push((depth, false, false));
+                }
+                FrameEvent::Exit(stop) => {
+                    let res: MessageResultExt<()> = MessageResultExt {
+                        stop,
+                        ..MessageResultExt::default()
+                    };
+                    insp.finish_frame(&res, None);
+
+                    let succeeded = res.is_success();
+                    if let Some(idx) = naive_stack.pop() {
+                        if let Some(entry) = naive_frames.get_mut(idx) {
+                            entry.1 = succeeded;
+                            entry.2 = succeeded;
+                        }
+                        if !succeeded && let Some(descendants) = naive_frames.get_mut(idx..) {
+                            for desc in descendants {
+                                desc.2 = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            insp.frames.len() > 140,
+            "test tree must exceed 64-element SmallVec inline capacity"
+        );
+        let actual: Vec<(u32, bool, bool)> = insp
+            .frames
+            .iter()
+            .map(|f| (f.depth, f.succeeded, f.committed))
+            .collect();
+        assert_eq!(
+            actual, naive_frames,
+            "committed_indices rollback must match naive slice rollback bit-for-bit"
+        );
+        let committed_count = actual.iter().filter(|(_, _, c)| *c).count();
+        assert_eq!(
+            insp.committed_indices.len(),
+            committed_count,
+            "committed_indices length must equal count of committed frames"
+        );
+        if root_stop == InstrStop::Stop {
+            assert!(
+                insp.committed_indices.spilled(),
+                "committed_indices must spill past 64 inline entries on succeeding run"
+            );
+        } else {
+            assert!(
+                insp.committed_indices.is_empty(),
+                "committed_indices must be empty after root revert"
+            );
+        }
+    }
+
+    #[test]
+    fn committed_indices_spills_past_64_frames_and_matches_naive_slice_rollback_bit_for_bit() {
+        let events = build_spill_parity_events();
+        assert_rollback_parity(&events, InstrStop::Stop);
+        assert_rollback_parity(&events, InstrStop::Revert);
     }
 }

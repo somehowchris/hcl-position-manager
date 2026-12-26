@@ -379,6 +379,9 @@ pub(crate) enum ClaimBindingCheck<'a> {
         /// Exact expected `keccak256(raw_eip2718)` hash bound onto the claim at `tx_index`.
         expected_tx_hash: B256,
     },
+    /// Used IMMEDIATELY BEFORE an ordered JSON-RPC batch `eth_sendRawTransaction` submission so
+    /// every `(tx_index, expected_tx_hash)` in the batch is verified bound in ONE live store read.
+    RequireBoundTxs(&'a [(u32, B256)]),
     /// Used BEFORE re-binding a crash-interrupted `ReservedPendingBroadcast` fee-bump replacement
     /// in `Broadcaster::replace_unconfirmed_entry`: accepts the claim as pre-authenticated when
     /// EITHER `expected_tx_hash` OR a persisted `superseded_attempts` hash is already bound at
@@ -535,6 +538,18 @@ fn verify_persisted_claim_match(
                         "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
                     ),
                 });
+            }
+        }
+        ClaimBindingCheck::RequireBoundTxs(txs) => {
+            for &(tx_index, expected_tx_hash) in txs {
+                if !live.is_tx_hash_bound_at(tx_index, expected_tx_hash) {
+                    return Err(ExecError::InvalidBoundaryReservation {
+                        boundary_id: req_b,
+                        detail: Cow::Borrowed(
+                            "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
+                        ),
+                    });
+                }
             }
         }
         ClaimBindingCheck::RequireBoundTxOrSuperseded {

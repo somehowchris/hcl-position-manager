@@ -31,10 +31,11 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, btree_map};
 use std::fmt;
 
 use alloy_primitives::{Address, U256};
-use hpm_domain::{AccountStack, AssetId, AssetKind};
+use hpm_domain::{AccountStack, AssetId, AssetKind, Chain};
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, ApprovalSpec, ArgPath, ArgStep, BalanceCheckSpec, BoundCall, BoundKind,
     BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, GuardCheckRef, GuardSection,
@@ -251,7 +252,38 @@ pub fn assign_balance_check(
     }
 }
 
-/// Checks every `Allowance` mode of a round against the approval it names.
+/// Minimum possible [`AssetId`] under its derived `Ord`: `Chain::EthereumMainnet` is the first
+/// variant of [`Chain`] and `AssetKind::Native` is the first variant of [`AssetKind`].
+const MIN_ASSET_ID: AssetId = AssetId::native(Chain::EthereumMainnet);
+
+/// Iterates all `classes.by_call` entries belonging to `call_index` in ascending `AssetId` order
+/// via `BTreeMap::range` in `O(log M + k)` time instead of scanning the entire map (`O(M)`).
+pub(crate) fn yields_for_call(
+    classes: &YieldClassMap,
+    call_index: u16,
+) -> btree_map::Range<'_, (u16, AssetId), (YieldClass, RateKind)> {
+    let start = (call_index, MIN_ASSET_ID);
+    call_index.checked_add(1).map_or_else(
+        || classes.by_call.range(start..),
+        |next| classes.by_call.range(start..(next, MIN_ASSET_ID)),
+    )
+}
+
+/// Below this call count, direct slice scans stay in L1 cache with zero heap allocations.
+const SMALL_ROUND_SCAN_THRESHOLD: usize = 32;
+
+/// Last approval observed before the current call for one `(token, spender)` pair.
+#[derive(Clone, Copy)]
+struct LatestApproval {
+    /// Position of the approval in `calls`.
+    pos: usize,
+    /// `call.index` of the approval call.
+    index: u16,
+    /// Granted ERC-20 allowance, or `None` for an ERC-721 approval.
+    allowance: Option<U256>,
+}
+
+/// Checks every `Allowance` mode of a round against the approval it names in a single `O(N)` pass.
 ///
 /// An `Allowance { approval_call }` mode on a max-spent bound of `calls[k]` holds only when
 /// `approval_call` is the last approval of that token to `calls[k]`'s target before `k`, it is
@@ -267,6 +299,79 @@ pub(crate) fn verify_allowance_caps(
     calls: &[BoundCall],
     assigned: &[Vec<StepBound>],
 ) -> Result<(), RoundLoweringError> {
+    let outcome = if calls.len() <= SMALL_ROUND_SCAN_THRESHOLD {
+        verify_allowance_caps_direct(calls, assigned)
+    } else {
+        verify_allowance_caps_indexed(calls, assigned)
+    };
+    outcome.map_err(|(call_idx, bound, reason)| refuse(call_idx, bound.clone(), reason))
+}
+
+fn verify_allowance_caps_indexed<'a>(
+    calls: &[BoundCall],
+    assigned: &'a [Vec<StepBound>],
+) -> Result<(), (u16, &'a BoundKind, Unenforceable)> {
+    let has_allowance_mode = assigned.iter().take(calls.len()).any(|bounds| {
+        bounds.iter().any(|b| {
+            matches!(
+                (&b.bound, &b.mode),
+                (
+                    BoundKind::MaxSpent { .. },
+                    EnforcementMode::Allowance { .. }
+                )
+            )
+        })
+    });
+    if !has_allowance_mode {
+        return Ok(());
+    }
+
+    let approval_count = calls.iter().filter(|call| call.approval.is_some()).count();
+    let mut last_approval: HashMap<(Address, Address), LatestApproval> =
+        HashMap::with_capacity(approval_count);
+    let mut last_non_approval_touch: HashMap<Address, Option<usize>> =
+        HashMap::with_capacity(approval_count);
+
+    for (position, (call, bounds)) in calls.iter().zip(assigned).enumerate() {
+        for step_bound in bounds {
+            if let (
+                BoundKind::MaxSpent { asset, amount },
+                EnforcementMode::Allowance { approval_call },
+            ) = (&step_bound.bound, &step_bound.mode)
+            {
+                allowance_cap_indexed(
+                    &last_approval,
+                    &last_non_approval_touch,
+                    call.target,
+                    *asset,
+                    *amount,
+                    *approval_call,
+                )
+                .map_err(|reason| (call.index, &step_bound.bound, reason))?;
+            }
+        }
+        if let Some(spec) = &call.approval {
+            last_approval.insert(
+                (spec.token, spec.spender),
+                LatestApproval {
+                    pos: position,
+                    index: call.index,
+                    allowance: approval_allowance(spec),
+                },
+            );
+            last_non_approval_touch.entry(spec.token).or_insert(None);
+        } else if let Some(slot) = last_non_approval_touch.get_mut(&call.target) {
+            *slot = Some(position);
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation direct scan for small rounds (`calls.len() <= SMALL_ROUND_SCAN_THRESHOLD`).
+fn verify_allowance_caps_direct<'a>(
+    calls: &[BoundCall],
+    assigned: &'a [Vec<StepBound>],
+) -> Result<(), (u16, &'a BoundKind, Unenforceable)> {
     for (position, (call, bounds)) in calls.iter().zip(assigned).enumerate() {
         let earlier = calls.get(..position).unwrap_or_default();
         for step_bound in bounds {
@@ -275,17 +380,15 @@ pub(crate) fn verify_allowance_caps(
                 EnforcementMode::Allowance { approval_call },
             ) = (&step_bound.bound, &step_bound.mode)
             {
-                allowance_cap(earlier, call.target, *asset, *amount, *approval_call)
-                    .map_err(|reason| refuse(call.index, step_bound.bound.clone(), reason))?;
+                allowance_cap_direct(earlier, call.target, *asset, *amount, *approval_call)
+                    .map_err(|reason| (call.index, &step_bound.bound, reason))?;
             }
         }
     }
     Ok(())
 }
 
-/// Whether the approval `approval_call` among `earlier` caps a pull of `asset` by `spender` at
-/// `max`.
-fn allowance_cap(
+fn allowance_cap_direct(
     earlier: &[BoundCall],
     spender: Address,
     asset: AssetId,
@@ -328,8 +431,113 @@ fn allowance_cap(
     }
 }
 
+/// Whether the tracked approval `approval_call` caps a pull of `asset` by `spender` at `max`.
+fn allowance_cap_indexed(
+    last_approval: &HashMap<(Address, Address), LatestApproval>,
+    last_non_approval_touch: &HashMap<Address, Option<usize>>,
+    spender: Address,
+    asset: AssetId,
+    max: U256,
+    approval_call: u16,
+) -> Result<(), Unenforceable> {
+    let AssetKind::Erc20(token) = asset.kind else {
+        return Err(Unenforceable::SourceMismatch);
+    };
+    let Some(&governing) = last_approval.get(&(token, spender)) else {
+        return Err(Unenforceable::ApprovalMissing);
+    };
+    let allowance = governing
+        .allowance
+        .filter(|_| governing.index == approval_call)
+        .ok_or(Unenforceable::ApprovalMissing)?;
+    if allowance == U256::MAX {
+        return Err(Unenforceable::Vacuous);
+    }
+    if last_non_approval_touch
+        .get(&token)
+        .and_then(|&touch_pos| touch_pos)
+        .is_some_and(|touch_pos| touch_pos > governing.pos)
+    {
+        Err(Unenforceable::AllowanceMayChange)
+    } else if allowance > max {
+        Err(Unenforceable::ApprovalExceedsBound)
+    } else {
+        Ok(())
+    }
+}
+
+/// Compact per-approval accumulator for [`verify_exact_approvals`].
+struct ExactApprovalState {
+    approval_call: u16,
+    asset: AssetId,
+    allowance: U256,
+    total: U256,
+    last_consumer_pos: Option<usize>,
+    failed: bool,
+}
+
+fn record_earliest_err(
+    earliest_err: &mut Option<(usize, RoundLoweringError)>,
+    slot: usize,
+    err: RoundLoweringError,
+) {
+    if earliest_err
+        .as_ref()
+        .is_none_or(|&(existing_slot, _)| slot < existing_slot)
+    {
+        *earliest_err = Some((slot, err));
+    }
+}
+
+impl ExactApprovalState {
+    fn record_spend(
+        &mut self,
+        slot: usize,
+        position: usize,
+        consumer_call: u16,
+        asset: AssetId,
+        amount: U256,
+        earliest_err: &mut Option<(usize, RoundLoweringError)>,
+    ) {
+        if self.asset != asset || self.failed {
+            return;
+        }
+        if self.last_consumer_pos == Some(position) {
+            self.failed = true;
+            record_earliest_err(
+                earliest_err,
+                slot,
+                refuse(
+                    consumer_call,
+                    BoundKind::MaxSpent { asset, amount },
+                    Unenforceable::DuplicateBound,
+                ),
+            );
+            return;
+        }
+        self.last_consumer_pos = Some(position);
+        if let Some(sum) = self.total.checked_add(amount) {
+            self.total = sum;
+        } else {
+            self.failed = true;
+            record_earliest_err(
+                earliest_err,
+                slot,
+                refuse(
+                    self.approval_call,
+                    BoundKind::MaxSpent {
+                        asset,
+                        amount: U256::MAX,
+                    },
+                    Unenforceable::ApprovalExceedsBound,
+                ),
+            );
+        }
+    }
+}
+
 /// Checks that no ERC-20 approval of the round exceeds what its consumers may spend (§6.1 "an
-/// exact approval", DD-43).
+/// exact approval", DD-43) in a single `O(N + B)` pass.
 ///
 /// The consumers of `calls[a]`'s approval are the later calls to its spender, up to the next
 /// approval of the same token and spender; together their declared max-spent bounds of the
@@ -343,6 +551,86 @@ fn allowance_cap(
 /// Returns [`RoundLoweringError::UnenforceableBound`] (`E7100`) on any unlimited approval,
 /// duplicate consumer bound, summation overflow, or approval exceeding its consumers' total.
 pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLoweringError> {
+    if calls.len() <= SMALL_ROUND_SCAN_THRESHOLD {
+        verify_exact_approvals_direct(calls)
+    } else {
+        verify_exact_approvals_indexed(calls)
+    }
+}
+
+fn verify_exact_approvals_indexed(calls: &[BoundCall]) -> Result<(), RoundLoweringError> {
+    let approval_count = calls
+        .iter()
+        .filter(|call| {
+            call.approval
+                .as_ref()
+                .and_then(approval_allowance)
+                .is_some()
+        })
+        .count();
+    if approval_count == 0 {
+        return Ok(());
+    }
+
+    let mut approvals: Vec<ExactApprovalState> = Vec::with_capacity(approval_count);
+    let mut active_by_pair: HashMap<(Address, Address), usize> =
+        HashMap::with_capacity(approval_count);
+    let mut earliest_err: Option<(usize, RoundLoweringError)> = None;
+
+    for (position, call) in calls.iter().enumerate() {
+        // Any approval (ERC-20 or ERC-721) closes an earlier window for the same `(token, spender)`
+        // before this call's own bounds are accumulated.
+        if let Some(spec) = &call.approval {
+            let _ = active_by_pair.remove(&(spec.token, spec.spender));
+        }
+
+        if !active_by_pair.is_empty() {
+            accumulate_consumer_bounds(
+                position,
+                call,
+                &active_by_pair,
+                &mut approvals,
+                &mut earliest_err,
+            );
+        }
+
+        if let Some(spec) = &call.approval
+            && let Some(allowance) = approval_allowance(spec)
+        {
+            open_exact_approval(
+                call,
+                spec,
+                allowance,
+                &mut approvals,
+                &mut active_by_pair,
+                &mut earliest_err,
+            );
+        }
+    }
+
+    for (slot, state) in approvals.into_iter().enumerate() {
+        if let Some((err_slot, _)) = earliest_err
+            && err_slot == slot
+            && let Some((_, err)) = earliest_err.take()
+        {
+            return Err(err);
+        }
+        if !state.failed && state.allowance > state.total {
+            return Err(refuse(
+                state.approval_call,
+                BoundKind::MaxSpent {
+                    asset: state.asset,
+                    amount: state.total,
+                },
+                Unenforceable::ApprovalExceedsBound,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation direct scan for small rounds (`calls.len() <= SMALL_ROUND_SCAN_THRESHOLD`).
+fn verify_exact_approvals_direct(calls: &[BoundCall]) -> Result<(), RoundLoweringError> {
     for (position, call) in calls.iter().enumerate() {
         let Some((spec, allowance)) = call
             .approval
@@ -363,7 +651,7 @@ pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLow
             ));
         }
         let later = calls.get(position.saturating_add(1)..).unwrap_or_default();
-        let consumed = consumed_under(call.index, later, spec, asset)?;
+        let consumed = consumed_under_direct(call.index, later, spec, asset)?;
         if allowance > consumed {
             return Err(refuse(
                 call.index,
@@ -378,12 +666,7 @@ pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLow
     Ok(())
 }
 
-/// The total of `asset` the consumers of the approval `spec` may spend: the declared max-spent
-/// bounds of the calls to its spender among `later`, up to the next approval of the same pair.
-///
-/// Rejects duplicate `MaxSpent` entries for `(call, asset)` and fails closed on `U256` addition
-/// overflow instead of saturating to `U256::MAX`.
-fn consumed_under(
+fn consumed_under_direct(
     approval_call: u16,
     later: &[BoundCall],
     spec: &ApprovalSpec,
@@ -431,6 +714,68 @@ fn consumed_under(
     Ok(total)
 }
 
+fn accumulate_consumer_bounds(
+    position: usize,
+    call: &BoundCall,
+    active_by_pair: &HashMap<(Address, Address), usize>,
+    approvals: &mut [ExactApprovalState],
+    earliest_err: &mut Option<(usize, RoundLoweringError)>,
+) {
+    for declared in &call.bounds {
+        if let BoundKind::MaxSpent { asset, amount } = declared.kind
+            && let AssetKind::Erc20(token) = asset.kind
+            && let Some(&slot) = active_by_pair.get(&(token, call.target))
+            && let Some(state) = approvals.get_mut(slot)
+        {
+            state.record_spend(slot, position, call.index, asset, amount, earliest_err);
+        }
+    }
+}
+
+fn open_exact_approval(
+    call: &BoundCall,
+    spec: &ApprovalSpec,
+    allowance: U256,
+    approvals: &mut Vec<ExactApprovalState>,
+    active_by_pair: &mut HashMap<(Address, Address), usize>,
+    earliest_err: &mut Option<(usize, RoundLoweringError)>,
+) {
+    let asset = AssetId::erc20(call.chain, spec.token);
+    let slot = approvals.len();
+    if allowance == U256::MAX {
+        approvals.push(ExactApprovalState {
+            approval_call: call.index,
+            asset,
+            allowance,
+            total: U256::ZERO,
+            last_consumer_pos: None,
+            failed: true,
+        });
+        record_earliest_err(
+            earliest_err,
+            slot,
+            refuse(
+                call.index,
+                BoundKind::MaxSpent {
+                    asset,
+                    amount: U256::MAX,
+                },
+                Unenforceable::Vacuous,
+            ),
+        );
+    } else {
+        approvals.push(ExactApprovalState {
+            approval_call: call.index,
+            asset,
+            allowance,
+            total: U256::ZERO,
+            last_consumer_pos: None,
+            failed: false,
+        });
+        active_by_pair.insert((spec.token, spec.spender), slot);
+    }
+}
+
 /// Short name of a bound kind, for messages.
 pub(crate) const fn bound_label(bound: &BoundKind) -> &'static str {
     match bound {
@@ -473,13 +818,22 @@ impl EoaStep<'_> {
         &self,
         mut guard: Option<&mut SnapshotPostConditionBundle>,
     ) -> Result<Vec<StepBound>, RoundLoweringError> {
-        if !self.call.pins.iter().any(|(at, _)| *at == self.call.target) {
+        let mut pin_index =
+            (self.call.pins.len() > PIN_INDEX_THRESHOLD).then(|| PinIndex::build(&self.call.pins));
+        let target_pinned = pin_index.as_ref().map_or_else(
+            || self.call.pins.iter().any(|(at, _)| *at == self.call.target),
+            |index| index.contains(self.call.target),
+        );
+        if !target_pinned {
             return Err(RoundLoweringError::UnpinnedTarget {
                 call: self.call.index,
                 target: self.call.target,
             });
         }
         let pricing = self.pricing();
+        let native = AssetId::native(self.call.chain);
+        let mut has_native_max_spent = false;
+        let mut has_deadline = false;
         let mut bounds = Vec::with_capacity(
             self.call
                 .bounds
@@ -488,10 +842,24 @@ impl EoaStep<'_> {
                 .saturating_add(1),
         );
         for declared in &self.call.bounds {
-            let mode = self
-                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut())
+            let mode_res = match (&declared.kind, pin_index.as_mut()) {
+                (BoundKind::CodeIdentity { address, pin }, Some(index)) => {
+                    index.check_and_mark_declared(*address, pin).map(Some)
+                }
+                _ => self.declared_mode_with_guard(declared, pricing, guard.as_deref_mut()),
+            };
+            let mode = mode_res
                 .map_err(|reason| refuse(self.call.index, declared.kind.clone(), reason))?;
             if let Some(mode) = mode {
+                match declared.kind {
+                    BoundKind::MaxSpent { asset, .. } if asset == native => {
+                        has_native_max_spent = true;
+                    }
+                    BoundKind::Deadline { .. } => {
+                        has_deadline = true;
+                    }
+                    _ => {}
+                }
                 bounds.push(StepBound {
                     bound: declared.kind.clone(),
                     mode,
@@ -500,29 +868,38 @@ impl EoaStep<'_> {
         }
         let atomic = guard.is_some();
         if let Some(guard) = guard {
-            let native = AssetId::native(self.call.chain);
-            if !self.call.value.is_zero()
-                && !bounds.iter().any(|bound| matches!(bound.bound, BoundKind::MaxSpent { asset, .. } if asset == native))
-            {
-                let bound = BoundKind::MaxSpent { asset: native, amount: self.call.value };
-                let mode = self.guard_spend(guard, native, self.call.value)
-                    .map_err(|reason| refuse(self.call.index, BoundKind::MaxSpent {
-                        asset: native, amount: self.call.value,
-                    }, reason))?;
+            if !self.call.value.is_zero() && !has_native_max_spent {
+                let bound = BoundKind::MaxSpent {
+                    asset: native,
+                    amount: self.call.value,
+                };
+                let mode = self
+                    .guard_spend(guard, native, self.call.value)
+                    .map_err(|reason| {
+                        refuse(
+                            self.call.index,
+                            BoundKind::MaxSpent {
+                                asset: native,
+                                amount: self.call.value,
+                            },
+                            reason,
+                        )
+                    })?;
                 bounds.push(StepBound { bound, mode });
             }
         } else {
             self.refuse_native_value()?;
         }
-        if !bounds
-            .iter()
-            .any(|b| matches!(b.bound, BoundKind::Deadline { .. }))
-        {
+        if !has_deadline {
             bounds.push(self.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
         }
         for (address, pin) in &self.call.pins {
-            self.refuse_conflicting_pin(*address, pin)?;
-            if !declares_identity(&bounds, *address, pin) {
+            self.refuse_conflicting_pin(*address, pin, pin_index.as_ref())?;
+            let already_declared = pin_index.as_mut().map_or_else(
+                || declares_identity(&bounds, *address, pin),
+                |index| index.mark_emitted(*address),
+            );
+            if !already_declared {
                 bounds.push(StepBound {
                     bound: BoundKind::CodeIdentity {
                         address: *address,
@@ -775,19 +1152,22 @@ impl EoaStep<'_> {
         &self,
         address: Address,
         pin: &CodeIdentity,
+        pin_index: Option<&PinIndex<'_>>,
     ) -> Result<(), RoundLoweringError> {
-        self.code_identity_mode(address, pin)
-            .map(drop)
-            .map_err(|reason| {
-                refuse(
-                    self.call.index,
-                    BoundKind::CodeIdentity {
-                        address,
-                        pin: pin.clone(),
-                    },
-                    reason,
-                )
-            })
+        let mode = pin_index.map_or_else(
+            || self.code_identity_mode(address, pin),
+            |index| index.check_pin(address, pin),
+        );
+        mode.map(drop).map_err(|reason| {
+            refuse(
+                self.call.index,
+                BoundKind::CodeIdentity {
+                    address,
+                    pin: pin.clone(),
+                },
+                reason,
+            )
+        })
     }
 
     /// Refuses native value: its max spent is mandatory and has no mode (§6.1 "native value:
@@ -812,11 +1192,7 @@ impl EoaStep<'_> {
     /// spent of its asset, because the class map also lists assets spent at a protocol rate. A
     /// declared discovered minimum has no step bound, so it never covers a priced entry.
     fn require_minimums(&self, bounds: &[StepBound]) -> Result<(), RoundLoweringError> {
-        let missing = self
-            .classes
-            .by_call
-            .iter()
-            .filter(|&(&(index, _), _)| index == self.call.index)
+        let missing = yields_for_call(self.classes, self.call.index)
             .find(|&(&(_, asset), &(class, _))| !bounds_yield(bounds, asset, class));
         match missing {
             Some((&(_, asset), &(class, _))) => Err(refuse(
@@ -885,14 +1261,10 @@ impl EoaStep<'_> {
                 }
             )
         });
-        let classified = self
-            .classes
-            .by_call
-            .iter()
-            .any(|(&(index, _), &(class, _))| {
-                index == self.call.index && class == YieldClass::Market
-            });
-        if declared || classified {
+        if declared
+            || yields_for_call(self.classes, self.call.index)
+                .any(|(_, &(class, _))| class == YieldClass::Market)
+        {
             Pricing::Market
         } else {
             Pricing::Other
@@ -920,11 +1292,451 @@ const fn no_deadline_argument(pricing: Pricing) -> Result<EnforcementMode, Unenf
     }
 }
 
+/// Minimum `call.pins.len()` before indexing pins in a single `HashMap` to avoid `O(P^2 + P*B)`
+/// linear scans while keeping small calls zero-extra-allocation.
+const PIN_INDEX_THRESHOLD: usize = 24;
+
+/// State of one contract address in [`PinIndex`].
+enum PinSlot<'a> {
+    /// All pins seen for this address agree on this identity, not yet emitted into `bounds`.
+    Pending(&'a CodeIdentity),
+    /// All pins seen for this address agree on this identity and it has been emitted into `bounds`.
+    Emitted(&'a CodeIdentity),
+    /// At least two pins for this address disagree on their identity.
+    Conflict,
+}
+
+/// Single-allocation `O(P)` index over `BoundCall::pins` preserving exact linear conflict and
+/// deduplication semantics.
+struct PinIndex<'a> {
+    by_address: std::collections::HashMap<Address, PinSlot<'a>>,
+}
+
+impl<'a> PinIndex<'a> {
+    fn build(pins: &'a [(Address, CodeIdentity)]) -> Self {
+        let mut by_address = std::collections::HashMap::with_capacity(pins.len());
+        for (address, pin) in pins {
+            match by_address.entry(*address) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(PinSlot::Pending(pin));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get() {
+                    PinSlot::Pending(held) | PinSlot::Emitted(held) if *held == pin => {}
+                    PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict => {
+                        slot.insert(PinSlot::Conflict);
+                    }
+                },
+            }
+        }
+        Self { by_address }
+    }
+
+    fn contains(&self, address: Address) -> bool {
+        self.by_address.contains_key(&address)
+    }
+
+    fn check_pin(
+        &self,
+        address: Address,
+        pin: &CodeIdentity,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        match self.by_address.get(&address) {
+            None => Ok(EnforcementMode::SimulationGateOnly(
+                SimOnlyReason::CodeIdentityOnEoa,
+            )),
+            Some(PinSlot::Pending(held) | PinSlot::Emitted(held)) if *held == pin => Ok(
+                EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa),
+            ),
+            Some(PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict) => {
+                Err(Unenforceable::IdentityConflict)
+            }
+        }
+    }
+
+    fn check_and_mark_declared(
+        &mut self,
+        address: Address,
+        pin: &CodeIdentity,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        let mode = || EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa);
+        self.by_address.get_mut(&address).map_or_else(
+            || Ok(mode()),
+            |slot| match *slot {
+                PinSlot::Pending(held) if held == pin => {
+                    *slot = PinSlot::Emitted(held);
+                    Ok(mode())
+                }
+                PinSlot::Emitted(held) if held == pin => Ok(mode()),
+                PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict => {
+                    Err(Unenforceable::IdentityConflict)
+                }
+            },
+        )
+    }
+
+    fn mark_emitted(&mut self, address: Address) -> bool {
+        self.by_address
+            .get_mut(&address)
+            .is_some_and(|slot| match *slot {
+                PinSlot::Pending(held) => {
+                    *slot = PinSlot::Emitted(held);
+                    false
+                }
+                PinSlot::Emitted(_) | PinSlot::Conflict => true,
+            })
+    }
+}
+
 /// Whether `bounds` already hold the code identity `pin` of `address`.
 fn declares_identity(bounds: &[StepBound], address: Address, pin: &CodeIdentity) -> bool {
     bounds.iter().any(|b| {
         matches!(&b.bound, BoundKind::CodeIdentity { address: at, pin: held } if *at == address && held == pin)
     })
+}
+
+#[cfg(test)]
+mod pin_index_differential_tests {
+    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256};
+    use hpm_domain::{AssetId, Chain};
+    use hpm_execution_ir::model::{
+        BoundCall, BoundKind, BoundSource, CodeIdentity, DeclaredBound, EnforcementMode,
+        IntentIndex, SimOnlyReason, StepBound, YieldClassMap,
+    };
+
+    use super::{EoaStep, Pricing, declares_identity, refuse};
+    use crate::guard::SnapshotPostConditionBundle;
+    use crate::v2::RoundLoweringError;
+
+    /// Reference linear oracle preserving the exact pre-`PinIndex` `EoaStep::assign` semantics.
+    fn assign_linear_oracle(
+        step: &EoaStep<'_>,
+        mut guard: Option<&mut SnapshotPostConditionBundle>,
+    ) -> Result<Vec<StepBound>, RoundLoweringError> {
+        if !step.call.pins.iter().any(|(at, _)| *at == step.call.target) {
+            return Err(RoundLoweringError::UnpinnedTarget {
+                call: step.call.index,
+                target: step.call.target,
+            });
+        }
+        let pricing = step.pricing();
+        let mut bounds = Vec::new();
+        for declared in &step.call.bounds {
+            let mode = step
+                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut())
+                .map_err(|reason| refuse(step.call.index, declared.kind.clone(), reason))?;
+            if let Some(mode) = mode {
+                bounds.push(StepBound {
+                    bound: declared.kind.clone(),
+                    mode,
+                });
+            }
+        }
+        let atomic = guard.is_some();
+        if let Some(guard) = guard {
+            let native = AssetId::native(step.call.chain);
+            if !step.call.value.is_zero()
+                && !bounds.iter().any(
+                    |bound| matches!(bound.bound, BoundKind::MaxSpent { asset, .. } if asset == native),
+                )
+            {
+                let bound = BoundKind::MaxSpent {
+                    asset: native,
+                    amount: step.call.value,
+                };
+                let mode = step
+                    .guard_spend(guard, native, step.call.value)
+                    .map_err(|reason| {
+                        refuse(
+                            step.call.index,
+                            BoundKind::MaxSpent {
+                                asset: native,
+                                amount: step.call.value,
+                            },
+                            reason,
+                        )
+                    })?;
+                bounds.push(StepBound { bound, mode });
+            }
+        } else {
+            step.refuse_native_value()?;
+        }
+        if !bounds
+            .iter()
+            .any(|b| matches!(b.bound, BoundKind::Deadline { .. }))
+        {
+            bounds.push(step.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
+        }
+        for (address, pin) in &step.call.pins {
+            step.refuse_conflicting_pin(*address, pin, None)?;
+            if !declares_identity(&bounds, *address, pin) {
+                bounds.push(StepBound {
+                    bound: BoundKind::CodeIdentity {
+                        address: *address,
+                        pin: pin.clone(),
+                    },
+                    mode: EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa),
+                });
+            }
+        }
+        step.require_minimums(&bounds)?;
+        Ok(bounds)
+    }
+
+    fn addr(idx: u16) -> Address {
+        let mut raw = [0_u8; 20];
+        let be = idx.to_be_bytes();
+        raw[0] = 0x55;
+        raw[18] = be[0];
+        raw[19] = be[1];
+        Address::from(raw)
+    }
+
+    fn pin(tag: u8, idx: u16) -> CodeIdentity {
+        let mut raw = [tag; 32];
+        let be = idx.to_be_bytes();
+        raw[30] = be[0];
+        raw[31] = be[1];
+        CodeIdentity::Manifest {
+            id: format!("contract_{tag}_{idx}"),
+            codehash: B256::from(raw),
+            proxy: None,
+        }
+    }
+
+    fn make_call(
+        target: Address,
+        value: U256,
+        bounds: Vec<DeclaredBound>,
+        pins: Vec<(Address, CodeIdentity)>,
+    ) -> BoundCall {
+        BoundCall {
+            index: 3,
+            chain: Chain::Base,
+            intent: IntentIndex(0),
+            target,
+            value,
+            calldata: AlloyBytes::new(),
+            bounds,
+            pins,
+            approval: None,
+            verify: Vec::new(),
+        }
+    }
+
+    fn assert_parity(call: &BoundCall, label: &str) {
+        let holder = addr(0xFFFF);
+        let classes = YieldClassMap::default();
+        let deadline = 1_800_000_000_u64;
+        let step = EoaStep {
+            holder,
+            call,
+            abi_shape: None,
+            classes: &classes,
+            round_deadline: deadline,
+        };
+
+        // 1. EOA mode parity.
+        let actual_eoa = step.assign(None);
+        let oracle_eoa = assign_linear_oracle(&step, None);
+        assert_eq!(actual_eoa, oracle_eoa, "EOA parity mismatch on {label}");
+
+        // 2. Atomic batch-guard mode parity (both Result AND mutated guard bundle).
+        let mut actual_guard = SnapshotPostConditionBundle {
+            deadline: U256::from(deadline),
+            ..SnapshotPostConditionBundle::default()
+        };
+        let mut oracle_guard = actual_guard.clone();
+        let actual_atomic = step.assign(Some(&mut actual_guard));
+        let oracle_atomic = assign_linear_oracle(&step, Some(&mut oracle_guard));
+        assert_eq!(
+            actual_atomic, oracle_atomic,
+            "atomic Result parity mismatch on {label}"
+        );
+        assert_eq!(
+            actual_guard, oracle_guard,
+            "atomic guard parity mismatch on {label}"
+        );
+    }
+
+    #[test]
+    fn differential_parity_across_pin_sizes_duplicates_and_declared_bounds() {
+        let native = AssetId::native(Chain::Base);
+        let deadline = 1_800_000_000_u64;
+
+        for count in [0_u16, 1, 24, 25, 64, 512] {
+            let mut pins = Vec::with_capacity(usize::from(count));
+            for i in 1_u16..=count {
+                pins.push((addr(i), pin(1, i)));
+            }
+            let target = addr(1);
+
+            // Plain case (P=0 tests unpinned target; P>=1 tests clean assign across threshold 24->25).
+            let plain = make_call(target, U256::ZERO, Vec::new(), pins.clone());
+            assert_parity(&plain, &format!("plain_p{count}"));
+
+            // Native value + undeclared/declared MaxSpent and Deadline in atomic & EOA modes.
+            let with_value = make_call(target, U256::from(77_u64), Vec::new(), pins.clone());
+            assert_parity(&with_value, &format!("value_undeclared_p{count}"));
+
+            let declared_native_and_deadline = vec![
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::MaxSpent {
+                        asset: native,
+                        amount: U256::from(77_u64),
+                    },
+                    by: BoundSource::TxValue,
+                },
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::Deadline { unix: deadline },
+                    by: BoundSource::None,
+                },
+            ];
+            let with_declared = make_call(
+                target,
+                U256::from(77_u64),
+                declared_native_and_deadline,
+                pins.clone(),
+            );
+            assert_parity(&with_declared, &format!("value_declared_p{count}"));
+
+            // Duplicate identical pins (including target and tail pins) + matching & extra declared CodeIdentity bounds.
+            if count >= 2 {
+                let mut dup_pins = pins.clone();
+                dup_pins.push((addr(1), pin(1, 1)));
+                dup_pins.push((addr(count), pin(1, count)));
+                dup_pins.insert(1, (addr(2), pin(1, 2)));
+                let declared = vec![
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(1),
+                            pin: pin(1, 1),
+                        },
+                        by: BoundSource::None,
+                    },
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(1),
+                            pin: pin(1, 1),
+                        },
+                        by: BoundSource::None,
+                    },
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(count),
+                            pin: pin(1, count),
+                        },
+                        by: BoundSource::None,
+                    },
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(9_999),
+                            pin: pin(9, 9_999),
+                        },
+                        by: BoundSource::None,
+                    },
+                ];
+                let dup_call = make_call(target, U256::ZERO, declared, dup_pins);
+                assert_parity(&dup_call, &format!("duplicates_and_declared_p{count}"));
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_for_first_conflict_precedence_and_target_pin_conflicts() {
+        for pad in [22_u16, 23, 60, 508] {
+            let mut base_pins: Vec<(Address, CodeIdentity)> = (100_u16
+                ..100_u16.saturating_add(pad))
+                .map(|i| (addr(i), pin(1, i)))
+                .collect();
+            let a = addr(1);
+            let b = addr(2);
+
+            // Order 1: (A, p1), (B, q1), ..., (B, q2), (A, p2) -> A appears FIRST in pins so A must win!
+            let mut order1 = vec![(a, pin(1, 1)), (b, pin(1, 2))];
+            order1.extend(base_pins.iter().cloned());
+            order1.push((b, pin(2, 2)));
+            order1.push((a, pin(2, 1)));
+            assert_parity(
+                &make_call(a, U256::ZERO, Vec::new(), order1.clone()),
+                &format!("multi_conflict_a_first_pad{pad}"),
+            );
+
+            // Order 2: (B, q1), (A, p1), ..., (A, p2), (B, q2) -> B appears FIRST in pins even though A closes sooner!
+            let mut order2 = vec![(b, pin(1, 2)), (a, pin(1, 1))];
+            order2.extend(base_pins.iter().cloned());
+            order2.push((a, pin(2, 1)));
+            order2.push((b, pin(2, 2)));
+            assert_parity(
+                &make_call(a, U256::ZERO, Vec::new(), order2.clone()),
+                &format!("multi_conflict_b_first_pad{pad}"),
+            );
+
+            // Order 3: Unpinned target takes precedence over any pin-list conflict!
+            assert_parity(
+                &make_call(addr(7_777), U256::ZERO, Vec::new(), order1),
+                &format!("unpinned_target_before_conflict_pad{pad}"),
+            );
+
+            // Order 4: Conflict at the very last pair of pins.
+            let mut tail_conflict = Vec::with_capacity(base_pins.len().saturating_add(3));
+            tail_conflict.push((a, pin(1, 1)));
+            tail_conflict.append(&mut base_pins);
+            tail_conflict.push((b, pin(1, 2)));
+            tail_conflict.push((b, pin(2, 2)));
+            assert_parity(
+                &make_call(a, U256::ZERO, Vec::new(), tail_conflict),
+                &format!("tail_conflict_pad{pad}"),
+            );
+
+            // Order 5: Declared CodeIdentity conflicts with one of two conflicting pins -> fails during declared pass!
+            let declared_on_conflicting = vec![DeclaredBound {
+                call: 3,
+                kind: BoundKind::CodeIdentity {
+                    address: a,
+                    pin: pin(1, 1),
+                },
+                by: BoundSource::None,
+            }];
+            assert_parity(
+                &make_call(a, U256::ZERO, declared_on_conflicting, order2),
+                &format!("declared_hits_conflicting_pin_before_b_pad{pad}"),
+            );
+
+            // Order 6: Declared CodeIdentity disagrees with a single non-conflicting pin in call.pins.
+            let mut clean_pins: Vec<(Address, CodeIdentity)> = (1_u16..=pad.saturating_add(3))
+                .map(|i| (addr(i), pin(1, i)))
+                .collect();
+            clean_pins.push((addr(9_001), pin(1, 9_001)));
+            let declared_disagrees = vec![
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::CodeIdentity {
+                        address: addr(2),
+                        pin: pin(1, 2),
+                    },
+                    by: BoundSource::None,
+                },
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::CodeIdentity {
+                        address: addr(3),
+                        pin: pin(9, 3),
+                    },
+                    by: BoundSource::None,
+                },
+            ];
+            assert_parity(
+                &make_call(addr(1), U256::ZERO, declared_disagrees, clean_pins),
+                &format!("declared_disagrees_single_pin_pad{pad}"),
+            );
+        }
+    }
 }
 
 /// Whether `bounds` bound a yield of `asset` in `class` (see `EoaStep::require_minimums`).
@@ -1371,5 +2183,584 @@ mod tests {
             &ArgPath::new("legs[1].minOut").expect("path"),
             ExpectedArg::Uint(U256::from(111_u64)),
         ));
+    }
+
+    const fn test_addr(tag: u8, id: u16) -> Address {
+        let [hi, lo] = id.to_be_bytes();
+        Address::new([
+            tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo,
+        ])
+    }
+
+    fn mk_call(
+        index: u16,
+        target: Address,
+        bounds: Vec<DeclaredBound>,
+        approval: Option<ApprovalSpec>,
+    ) -> BoundCall {
+        BoundCall {
+            index,
+            chain: Chain::Base,
+            intent: hpm_execution_ir::model::IntentIndex(u32::from(index)),
+            target,
+            value: U256::ZERO,
+            calldata: alloy_primitives::Bytes::new(),
+            bounds,
+            pins: vec![(
+                target,
+                CodeIdentity::Observed(alloy_primitives::B256::repeat_byte(0x0b)),
+            )],
+            approval,
+            verify: Vec::new(),
+        }
+    }
+
+    const fn mk_approval(
+        token: Address,
+        spender: Address,
+        standard: hpm_execution_ir::model::TokenStandard,
+        amount: U256,
+    ) -> ApprovalSpec {
+        ApprovalSpec {
+            token,
+            spender,
+            standard,
+            amount,
+        }
+    }
+
+    fn dense_test_classes() -> YieldClassMap {
+        let mut classes = YieldClassMap::default();
+        let populated_calls: Vec<u16> = (0u16..120)
+            .filter(|i| i.checked_rem(3) != Some(1))
+            .chain([u16::MAX.saturating_sub(1), u16::MAX])
+            .collect();
+        for idx in populated_calls {
+            let chain_idx = usize::from(idx).checked_rem(Chain::ALL.len()).unwrap_or(0);
+            let chain = Chain::ALL.get(chain_idx).copied().expect("chain");
+            classes.by_call.insert(
+                (idx, AssetId::native(chain)),
+                (YieldClass::Discovered, RateKind::Variable),
+            );
+            classes.by_call.insert(
+                (idx, AssetId::erc20(chain, test_addr(0x11, idx))),
+                (YieldClass::Market, RateKind::Variable),
+            );
+            classes.by_call.insert(
+                (idx, AssetId::erc20(chain, test_addr(0x22, idx))),
+                (YieldClass::ProtocolRate, RateKind::Fixed),
+            );
+        }
+        classes
+    }
+
+    #[test]
+    fn yields_for_call_matches_full_scan_on_dense_and_boundary_windows() {
+        for chain in Chain::ALL {
+            assert!(
+                MIN_ASSET_ID <= AssetId::native(chain),
+                "MIN_ASSET_ID must be <= native asset for {chain:?}"
+            );
+            assert!(
+                MIN_ASSET_ID <= AssetId::erc20(chain, Address::ZERO),
+                "MIN_ASSET_ID must be <= zero ERC-20 asset for {chain:?}"
+            );
+            assert!(
+                MIN_ASSET_ID <= AssetId::erc20(chain, Address::repeat_byte(0xff)),
+                "MIN_ASSET_ID must be <= max ERC-20 asset for {chain:?}"
+            );
+        }
+
+        let empty = YieldClassMap::default();
+        for idx in [0u16, 1, 42, u16::MAX.saturating_sub(1), u16::MAX] {
+            assert_eq!(
+                yields_for_call(&empty, idx).count(),
+                0,
+                "empty YieldClassMap must yield nothing for call {idx}"
+            );
+        }
+
+        let classes = dense_test_classes();
+        for idx in (0u16..125).chain([
+            u16::MAX.saturating_sub(2),
+            u16::MAX.saturating_sub(1),
+            u16::MAX,
+        ]) {
+            let range_items: Vec<_> = yields_for_call(&classes, idx).collect();
+            let scan_items: Vec<_> = classes
+                .by_call
+                .iter()
+                .filter(|&(&(k, _), _)| k == idx)
+                .collect();
+            assert_eq!(
+                range_items, scan_items,
+                "yields_for_call diverged from full scan at call {idx}"
+            );
+        }
+    }
+
+    fn require_minimums_oracle(
+        classes: &YieldClassMap,
+        idx: u16,
+        bounds: &[StepBound],
+    ) -> Result<(), RoundLoweringError> {
+        classes
+            .by_call
+            .iter()
+            .filter(|&(&(k, _), _)| k == idx)
+            .find(|&(&(_, asset), &(class, _))| !bounds_yield(bounds, asset, class))
+            .map_or(Ok(()), |(&(_, asset), &(class, _))| {
+                Err(refuse(
+                    idx,
+                    BoundKind::MinReceived {
+                        asset,
+                        amount: U256::ZERO,
+                        class,
+                    },
+                    Unenforceable::MissingMinimum,
+                ))
+            })
+    }
+
+    #[test]
+    fn require_minimums_matches_full_scan_on_edge_windows() {
+        let classes = dense_test_classes();
+        let holder = test_addr(0xaa, 1);
+        let router = test_addr(0xcc, 1);
+        for &idx in &[0u16, 1, 2, 119, u16::MAX.saturating_sub(1), u16::MAX] {
+            let call = mk_call(idx, router, Vec::new(), None);
+            let step = EoaStep {
+                holder,
+                call: &call,
+                abi_shape: None,
+                classes: &classes,
+                round_deadline: 1_800_000_000,
+            };
+            assert_eq!(
+                step.require_minimums(&[]),
+                require_minimums_oracle(&classes, idx, &[]),
+                "require_minimums(empty) mismatch at call {idx}"
+            );
+
+            let chain_idx = usize::from(idx).checked_rem(Chain::ALL.len()).unwrap_or(0);
+            let chain = Chain::ALL.get(chain_idx).copied().expect("chain");
+            let market_only = vec![StepBound {
+                bound: BoundKind::MinReceived {
+                    asset: AssetId::erc20(chain, test_addr(0x11, idx)),
+                    amount: U256::from(10u64),
+                    class: YieldClass::Market,
+                },
+                mode: EnforcementMode::NativeCheck {
+                    call: idx,
+                    command: 0,
+                },
+            }];
+            assert_eq!(
+                step.require_minimums(&market_only),
+                require_minimums_oracle(&classes, idx, &market_only),
+                "require_minimums(partial) mismatch at call {idx}"
+            );
+
+            let mut full_bounds = market_only;
+            full_bounds.push(StepBound {
+                bound: BoundKind::MaxSpent {
+                    asset: AssetId::erc20(chain, test_addr(0x22, idx)),
+                    amount: U256::from(5u64),
+                },
+                mode: EnforcementMode::SimulationGateOnly(SimOnlyReason::ProtocolRateOnEoa),
+            });
+            assert_eq!(
+                step.require_minimums(&full_bounds),
+                Ok(()),
+                "require_minimums(full) must succeed at call {idx}"
+            );
+        }
+    }
+
+    const fn allowance_bound(token: Address, amount: U256, approval_call: u16) -> StepBound {
+        StepBound {
+            bound: BoundKind::MaxSpent {
+                asset: AssetId::erc20(Chain::Base, token),
+                amount,
+            },
+            mode: EnforcementMode::Allowance { approval_call },
+        }
+    }
+
+    fn assert_allowance_cap_parity(label: &str, calls: &[BoundCall], assigned: &[Vec<StepBound>]) {
+        assert_eq!(
+            verify_allowance_caps_indexed(calls, assigned),
+            verify_allowance_caps_direct(calls, assigned),
+            "verify_allowance_caps mismatch on `{label}`"
+        );
+    }
+
+    fn assert_tail_allowance_parity(label: &str, calls: &[BoundCall], tail_bound: StepBound) {
+        let mut assigned = vec![Vec::new(); calls.len()];
+        if let Some(last) = assigned.last_mut() {
+            last.push(tail_bound);
+        }
+        assert_allowance_cap_parity(label, calls, &assigned);
+    }
+
+    #[test]
+    fn verify_allowance_caps_indexed_matches_direct_edge_cases() {
+        use hpm_execution_ir::model::TokenStandard;
+
+        let (t1, t2) = (test_addr(0x10, 1), test_addr(0x10, 2));
+        let (s1, s2) = (test_addr(0x20, 1), test_addr(0x20, 2));
+        let appr = |idx, tok, sp, std, amt| {
+            mk_call(idx, tok, Vec::new(), Some(mk_approval(tok, sp, std, amt)))
+        };
+        let noop = |idx, target| mk_call(idx, target, Vec::new(), None);
+        let u = U256::from;
+
+        assert_tail_allowance_parity(
+            "reset_to_zero_valid",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::ZERO),
+                appr(1, t1, s1, TokenStandard::Erc20, u(500u64)),
+                noop(2, s1),
+            ],
+            allowance_bound(t1, u(500u64), 1),
+        );
+        assert_tail_allowance_parity(
+            "interleaved_non_approval_touch_on_token",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, u(100u64)),
+                noop(1, t1),
+                noop(2, s1),
+            ],
+            allowance_bound(t1, u(100u64), 0),
+        );
+        assert_tail_allowance_parity(
+            "interleaved_other_spender_approval_allowed",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, u(100u64)),
+                appr(1, t1, s2, TokenStandard::Erc20, u(200u64)),
+                noop(2, s1),
+            ],
+            allowance_bound(t1, u(100u64), 0),
+        );
+        assert_tail_allowance_parity(
+            "erc721_overwrites_erc20_approval",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, u(100u64)),
+                appr(1, t1, s1, TokenStandard::Erc721, u(7u64)),
+                noop(2, s1),
+            ],
+            allowance_bound(t1, u(100u64), 0),
+        );
+        assert_tail_allowance_parity(
+            "non_approval_touch_before_reapproval_is_cleared",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, u(50u64)),
+                noop(1, t1),
+                appr(2, t1, s1, TokenStandard::Erc20, u(100u64)),
+                noop(3, s1),
+            ],
+            allowance_bound(t1, u(100u64), 2),
+        );
+        assert_tail_allowance_parity(
+            "unlimited_approval_vacuous_precedes_touch_check",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::MAX),
+                noop(1, t1),
+                noop(2, s1),
+            ],
+            allowance_bound(t1, u(100u64), 0),
+        );
+        assert_tail_allowance_parity(
+            "native_asset_source_mismatch",
+            &[noop(0, s1)],
+            StepBound {
+                bound: BoundKind::MaxSpent {
+                    asset: AssetId::native(Chain::Base),
+                    amount: u(10u64),
+                },
+                mode: EnforcementMode::Allowance { approval_call: 0 },
+            },
+        );
+        assert_allowance_cap_parity(
+            "exceeds_bound_with_multiple_tokens",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, u(200u64)),
+                appr(1, t2, s2, TokenStandard::Erc20, u(300u64)),
+                noop(2, s2),
+                noop(3, s1),
+            ],
+            &[
+                Vec::new(),
+                Vec::new(),
+                vec![allowance_bound(t2, u(300u64), 1)],
+                vec![allowance_bound(t1, u(150u64), 0)],
+            ],
+        );
+    }
+
+    #[test]
+    fn verify_allowance_caps_indexed_matches_direct_fuzz() {
+        use hpm_execution_ir::model::TokenStandard;
+
+        let tokens = [
+            test_addr(0x10, 1),
+            test_addr(0x10, 2),
+            test_addr(0x10, 3),
+            test_addr(0x10, 4),
+        ];
+        let spenders = [test_addr(0x20, 1), test_addr(0x20, 2), test_addr(0x20, 3)];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *s
+        };
+
+        for case_id in 0u32..200 {
+            let len = usize::try_from(next_u64(&mut seed).checked_rem(72).unwrap_or(0))
+                .expect("len fits usize");
+            let mut calls = Vec::with_capacity(len);
+            let mut assigned = Vec::with_capacity(len);
+            let mut latest_ok: HashMap<(Address, Address), u16> = HashMap::new();
+
+            for pos in 0..len {
+                let idx = u16::try_from(pos).expect("pos fits u16");
+                let r = next_u64(&mut seed);
+                let kind = r.checked_rem(6).unwrap_or(0);
+                let tok_idx =
+                    usize::try_from(r.wrapping_shr(8).checked_rem(4).unwrap_or(0)).expect("idx");
+                let sp_idx =
+                    usize::try_from(r.wrapping_shr(12).checked_rem(3).unwrap_or(0)).expect("idx");
+                let tok = tokens.get(tok_idx).copied().expect("tok");
+                let sp = spenders.get(sp_idx).copied().expect("sp");
+
+                if kind <= 1 {
+                    let std = if r.wrapping_shr(16).checked_rem(10) == Some(0) {
+                        TokenStandard::Erc721
+                    } else {
+                        TokenStandard::Erc20
+                    };
+                    let amt = match r.wrapping_shr(20).checked_rem(12).unwrap_or(0) {
+                        0 => U256::ZERO,
+                        1 => U256::MAX,
+                        k => U256::from(k.saturating_mul(50)),
+                    };
+                    calls.push(mk_call(
+                        idx,
+                        tok,
+                        Vec::new(),
+                        Some(mk_approval(tok, sp, std, amt)),
+                    ));
+                    assigned.push(Vec::new());
+                    latest_ok.insert((tok, sp), idx);
+                } else if kind == 2 {
+                    calls.push(mk_call(idx, tok, Vec::new(), None));
+                    assigned.push(Vec::new());
+                } else {
+                    let bound_len = u64::try_from(len.max(1)).expect("len");
+                    let approval_call = if r.wrapping_shr(24).checked_rem(5) == Some(0) {
+                        u16::try_from(r.wrapping_shr(28).checked_rem(bound_len).unwrap_or(0))
+                            .expect("u16")
+                    } else {
+                        latest_ok.get(&(tok, sp)).copied().unwrap_or(0)
+                    };
+                    let max_amt = U256::from(
+                        r.wrapping_shr(32)
+                            .checked_rem(12)
+                            .unwrap_or(0)
+                            .saturating_mul(50),
+                    );
+                    calls.push(mk_call(idx, sp, Vec::new(), None));
+                    assigned.push(vec![allowance_bound(tok, max_amt, approval_call)]);
+                }
+            }
+
+            assert_eq!(
+                verify_allowance_caps_indexed(&calls, &assigned),
+                verify_allowance_caps_direct(&calls, &assigned),
+                "verify_allowance_caps fuzz mismatch on case {case_id} (len={len})"
+            );
+        }
+    }
+
+    const fn max_spent_decl(call: u16, token: Address, amount: U256) -> DeclaredBound {
+        DeclaredBound {
+            call,
+            kind: BoundKind::MaxSpent {
+                asset: AssetId::erc20(Chain::Base, token),
+                amount,
+            },
+            by: BoundSource::None,
+        }
+    }
+
+    fn assert_exact_approval_parity(label: &str, calls: &[BoundCall]) {
+        assert_eq!(
+            verify_exact_approvals_indexed(calls),
+            verify_exact_approvals_direct(calls),
+            "verify_exact_approvals mismatch on `{label}`"
+        );
+    }
+
+    #[test]
+    fn verify_exact_approvals_indexed_matches_direct_edge_cases() {
+        use hpm_execution_ir::model::TokenStandard;
+
+        let (t1, t2) = (test_addr(0x10, 1), test_addr(0x10, 2));
+        let (s1, s2) = (test_addr(0x20, 1), test_addr(0x20, 2));
+        let appr = |idx, tok, sp, std, amt| {
+            mk_call(idx, tok, Vec::new(), Some(mk_approval(tok, sp, std, amt)))
+        };
+
+        assert_exact_approval_parity(
+            "earlier_duplicate_bound_wins_over_later_vacuous_approval",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::from(100u64)),
+                appr(1, t2, s2, TokenStandard::Erc20, U256::MAX),
+                mk_call(
+                    2,
+                    s1,
+                    vec![
+                        max_spent_decl(2, t1, U256::from(60u64)),
+                        max_spent_decl(2, t1, U256::from(40u64)),
+                    ],
+                    None,
+                ),
+            ],
+        );
+        assert_exact_approval_parity(
+            "earlier_exceeds_bound_wins_over_later_vacuous_approval",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::from(100u64)),
+                appr(1, t2, s2, TokenStandard::Erc20, U256::MAX),
+                mk_call(2, s1, vec![max_spent_decl(2, t1, U256::from(50u64))], None),
+            ],
+        );
+        assert_exact_approval_parity(
+            "reset_to_zero_passes_and_splits_window",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::from(100u64)),
+                mk_call(1, s1, vec![max_spent_decl(1, t1, U256::from(100u64))], None),
+                appr(2, t1, s1, TokenStandard::Erc20, U256::ZERO),
+                mk_call(3, s1, Vec::new(), None),
+            ],
+        );
+        assert_exact_approval_parity(
+            "reset_to_zero_still_detects_duplicate_bound_in_its_window",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::ZERO),
+                mk_call(
+                    1,
+                    s1,
+                    vec![
+                        max_spent_decl(1, t1, U256::from(1u64)),
+                        max_spent_decl(1, t1, U256::from(2u64)),
+                    ],
+                    None,
+                ),
+            ],
+        );
+        assert_exact_approval_parity(
+            "erc721_closes_preceding_erc20_window",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::from(100u64)),
+                appr(1, t1, s1, TokenStandard::Erc721, U256::from(9u64)),
+                mk_call(2, s1, vec![max_spent_decl(2, t1, U256::from(100u64))], None),
+            ],
+        );
+        assert_exact_approval_parity(
+            "u256_overflow_fails_closed_before_later_duplicate",
+            &[
+                appr(0, t1, s1, TokenStandard::Erc20, U256::from(10u64)),
+                mk_call(
+                    1,
+                    s1,
+                    vec![max_spent_decl(
+                        1,
+                        t1,
+                        U256::MAX.saturating_sub(U256::from(5u64)),
+                    )],
+                    None,
+                ),
+                mk_call(
+                    2,
+                    s1,
+                    vec![
+                        max_spent_decl(2, t1, U256::from(10u64)),
+                        max_spent_decl(2, t1, U256::from(1u64)),
+                    ],
+                    None,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn verify_exact_approvals_indexed_matches_direct_fuzz() {
+        use hpm_execution_ir::model::TokenStandard;
+
+        let tokens = [test_addr(0x10, 1), test_addr(0x10, 2), test_addr(0x10, 3)];
+        let spenders = [test_addr(0x20, 1), test_addr(0x20, 2), test_addr(0x20, 3)];
+        let mut seed = 0xd1b5_4a32_d192_ed03_u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *s
+        };
+
+        for case_id in 0u32..250 {
+            let len = usize::try_from(next_u64(&mut seed).checked_rem(80).unwrap_or(0))
+                .expect("len fits usize");
+            let mut calls = Vec::with_capacity(len);
+            for pos in 0..len {
+                let idx = u16::try_from(pos).expect("pos fits u16");
+                let r = next_u64(&mut seed);
+                let kind = r.checked_rem(5).unwrap_or(0);
+                let sp_idx =
+                    usize::try_from(r.wrapping_shr(12).checked_rem(3).unwrap_or(0)).expect("idx");
+                let sp = spenders.get(sp_idx).copied().expect("sp");
+
+                if kind <= 1 {
+                    let tok_idx = usize::try_from(r.wrapping_shr(8).checked_rem(3).unwrap_or(0))
+                        .expect("idx");
+                    let tok = tokens.get(tok_idx).copied().expect("tok");
+                    let std = if r.wrapping_shr(16).checked_rem(8) == Some(0) {
+                        TokenStandard::Erc721
+                    } else {
+                        TokenStandard::Erc20
+                    };
+                    let amt = match r.wrapping_shr(20).checked_rem(10).unwrap_or(0) {
+                        0 => U256::ZERO,
+                        1 => U256::MAX,
+                        k => U256::from(k.saturating_mul(25)),
+                    };
+                    calls.push(mk_call(
+                        idx,
+                        tok,
+                        Vec::new(),
+                        Some(mk_approval(tok, sp, std, amt)),
+                    ));
+                } else {
+                    let n_bounds = usize::try_from(r.wrapping_shr(16).checked_rem(3).unwrap_or(0))
+                        .expect("nb");
+                    let mut bounds = Vec::with_capacity(n_bounds);
+                    for _ in 0..n_bounds {
+                        let rb = next_u64(&mut seed);
+                        let tok_idx = usize::try_from(rb.checked_rem(3).unwrap_or(0)).expect("idx");
+                        let tok = tokens.get(tok_idx).copied().expect("tok");
+                        let amt = match rb.wrapping_shr(8).checked_rem(12).unwrap_or(0) {
+                            0 => U256::MAX.saturating_sub(U256::from(10u64)),
+                            k => U256::from(k.saturating_mul(20)),
+                        };
+                        bounds.push(max_spent_decl(idx, tok, amt));
+                    }
+                    calls.push(mk_call(idx, sp, bounds, None));
+                }
+            }
+
+            assert_eq!(
+                verify_exact_approvals_indexed(&calls),
+                verify_exact_approvals_direct(&calls),
+                "verify_exact_approvals fuzz mismatch on case {case_id} (len={len})"
+            );
+        }
     }
 }

@@ -5117,5 +5117,573 @@ async fn zero_custody_scan_errors_fail_closed_and_execute_enforces_json_media_ty
     assert_eq!(secret_prob.code, "HPM-CUSTODY-REJECTED");
 }
 
+#[tokio::test]
+async fn readyz_and_sagas_caches_invalidate_immediately_on_saga_store_mutations() {
+    let root = workspace_root();
+    let contracts = Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).unwrap());
+    let protocols = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let saga_store =
+        Arc::new(CrossChainSagaStore::open(tmp.path().join("sagas_cache.redb")).unwrap());
+    let saga_a = B256::repeat_byte(0x11);
+    let saga_b = B256::repeat_byte(0x22);
+
+    let make_req = |saga_id: B256, boundary: u32| CreateSagaRequest {
+        saga_id,
+        boundary_id: BoundaryId(boundary),
+        protocol: BridgeProtocol::AcrossV3,
+        strategy: AsyncExecutionStrategy::ParallelPreAsync,
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        sender: SYNTH_WALLET,
+        recipient: SYNTH_WALLET,
+        expected_src_emitter: SYNTH_SPOKE,
+        expected_dst_asset: default_base_usdc(),
+        expected_dst_emitter: SYNTH_SPOKE,
+        expected_source_bridge_id: None,
+        amount_in: U256::from(10_000_000_000u64),
+        min_amount_out: U256::from(9_950_000_000u64),
+        fill_deadline_unix_secs: 1_800_000_000,
+        sla_timeout_unix_secs: 1_800_003_600,
+        now_unix_secs: 1_795_789_800,
+    };
+
+    let _ = saga_store
+        .create_saga(make_req(saga_a, 1))
+        .expect("create saga A");
+    let epoch_1 = saga_store.write_epoch();
+
+    let runtime = HpmRuntime::new(
+        RuntimeConfig::strict_defaults(default_base_usdc()).unwrap(),
+        contracts,
+    )
+    .with_saga_store(Arc::clone(&saga_store));
+    let state = ApiState::new(test_api_config(), runtime, protocols);
+    let app = build_router(state);
+
+    // 1. Cold & warm /readyz + /v1/sagas return 1 active saga with exact wire JSON parity.
+    for _ in 0..2 {
+        let ready_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_resp.status(), StatusCode::OK);
+        let ready_dto: ReadinessResponse =
+            serde_json::from_slice(&read_body_bytes(ready_resp).await).unwrap();
+        assert_eq!(ready_dto.status, "ready");
+        assert!(
+            ready_dto
+                .components
+                .iter()
+                .any(|c| { c.component == "saga_store" && c.status == "ready" })
+        );
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/sagas")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        assert_eq!(
+            list_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let raw_bytes = read_body_bytes(list_resp).await;
+        let expected_records = saga_store.list_active_sagas().unwrap();
+        let expected_dto = SagaListResponse {
+            schema_version: String::from(hpm_domain::SCHEMA_VERSION),
+            store_configured: true,
+            sagas: expected_records
+                .iter()
+                .map(SagaRecordDto::from_bridge)
+                .collect(),
+        };
+        assert_eq!(
+            raw_bytes,
+            serde_json::to_vec(&expected_dto).unwrap(),
+            "GET /v1/sagas cached Bytes must match SagaListResponse JSON byte-for-byte"
+        );
+    }
+
+    // 2. Mutate store: create saga B -> write_epoch advances and /v1/sagas immediately sees 2 sagas!
+    let _ = saga_store
+        .create_saga(make_req(saga_b, 2))
+        .expect("create saga B");
+    assert!(saga_store.write_epoch() > epoch_1);
+
+    let list_after_add = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/sagas")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_after_add.status(), StatusCode::OK);
+    let parsed_after_add: SagaListResponse =
+        serde_json::from_slice(&read_body_bytes(list_after_add).await).unwrap();
+    assert_eq!(parsed_after_add.sagas.len(), 2);
+
+    // 3. Mutate saga A to broadcast -> terminal SourceFailed; /v1/sagas drops to 1 and /v1/sagas/{id}
+    //    reflects `source_failed` while /readyz re-verifies invariants at the new epoch!
+    let _ = saga_store
+        .record_source_broadcasted(
+            saga_a,
+            hpm_bridge::SourceBroadcastRecord {
+                source_exec_id: hpm_domain::ExecutionId(B256::repeat_byte(0x31)),
+                approval_expires_at_unix_secs: 1_800_000_000,
+                source_nonce_lease_digest: B256::repeat_byte(0x32),
+                source_tx_hash: B256::repeat_byte(0x33),
+                now_unix_secs: 1_795_789_900,
+            },
+        )
+        .expect("broadcast saga A");
+    let _ = saga_store
+        .record_source_failed(saga_a, "source tx reverted", 1_795_789_950)
+        .expect("fail saga A");
+
+    let list_after_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/sagas")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let parsed_after_fail: SagaListResponse =
+        serde_json::from_slice(&read_body_bytes(list_after_fail).await).unwrap();
+    assert_eq!(parsed_after_fail.sagas.len(), 1);
+    assert_eq!(parsed_after_fail.sagas[0].saga_id, format!("{saga_b:#x}"));
+
+    let by_id_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/sagas/{saga_a:#x}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_id_resp.status(), StatusCode::OK);
+    let by_id_dto: SagaRecordDto =
+        serde_json::from_slice(&read_body_bytes(by_id_resp).await).unwrap();
+    assert_eq!(by_id_dto.state, "source_failed");
+
+    let ready_after = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_after.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn post_diff_pre_indexed_portfolio_matches_explicit_observed_positions_byte_for_byte() {
+    use hpm_api::dto::{
+        DualValuationDto, FrictionBreakdownDto, ObservedPositionInput, PositionNodeDto,
+        SignedBaseAmountWire,
+    };
+
+    let state = build_test_state(test_api_config());
+    let root = workspace_root();
+    let hcl_04 = std::fs::read_to_string(root.join("examples/04-weth-wrap-minimal.hcl")).unwrap();
+
+    let zero_amt = || SignedBaseAmountWire {
+        denom: String::from("8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        raw_signed: String::from("0"),
+        display: String::from("0.00"),
+    };
+    let make_node = |id: &str, chain: &str, proto: &str, asset: &str, qty: &str| PositionNodeDto {
+        position_id: String::from(id),
+        label: String::from(id),
+        chain: String::from(chain),
+        protocol: String::from(proto),
+        layer_depth: 0,
+        layer_kind: String::from("funding_root"),
+        is_look_through_only: false,
+        receipt_asset: String::from(asset),
+        receipt_quantity_raw: String::from(qty),
+        base_currency: String::from("8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        principal_base: zero_amt(),
+        accrued_yield_base: zero_amt(),
+        incentives_base: zero_amt(),
+        fees_base: zero_amt(),
+        realized_pnl_base: zero_amt(),
+        unrealized_pnl_base: zero_amt(),
+        yield_breakdown: Vec::new(),
+        dual_valuation: DualValuationDto {
+            base_currency: String::from("8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+            mark_outcome: String::from("valued"),
+            unwind_outcome: String::from("valued"),
+            onchain_mark_base: Some(String::from("100")),
+            swap_realizable_base: Some(String::from("100")),
+            joint_realizable_base: None,
+            inefficiency_gap_base: Some(String::from("0")),
+            inefficiency_gap_bps: Some(0),
+            friction_breakdown: FrictionBreakdownDto {
+                slippage_base: String::from("0"),
+                protocol_exit_fees_base: String::from("0"),
+                gas_cost_base: String::from("0"),
+                unexplained_leak_base: String::from("0"),
+            },
+            status: String::from("nominal"),
+            completeness: String::from("complete"),
+        },
+        health_factor_bps: None,
+        risk_flags: Vec::new(),
+        children: Vec::new(),
+    };
+
+    // Include ALL tricky edge cases: unsorted IDs, overlapping desired ID (`eth_wallet`),
+    // duplicate IDs (last-wins), malformed numeric amount, whitespace-padded leading-zero amount,
+    // zero amount, and an invalid PositionId!
+    let raw_cases = vec![
+        (
+            "zeta_pos",
+            "mainnet",
+            "aave_v3",
+            "1:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+            "777",
+        ),
+        ("eth_wallet", "base", "weth", "8453:native", "100"),
+        ("eth_wallet", "base", "weth", "8453:native", " 00250 "),
+        (
+            "dup_destroy",
+            "base",
+            "morpho",
+            "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "999",
+        ),
+        (
+            "dup_destroy",
+            "arbitrum",
+            "pendle",
+            "42161:0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+            " 00042 ",
+        ),
+        (
+            "malformed_amt",
+            "base",
+            "weth",
+            "8453:native",
+            "not_a_number",
+        ),
+        ("zero_amt", "base", "weth", "8453:native", "0"),
+        ("", "base", "weth", "8453:native", "500"),
+        (
+            "alpha_pos",
+            "optimism",
+            "velodrome_v2",
+            "10:0x4200000000000000000000000000000000000006",
+            "123456",
+        ),
+    ];
+
+    let mut snap = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 1_795_789_800_000);
+    snap.positions = raw_cases
+        .iter()
+        .map(|&(id, c, p, a, q)| make_node(id, c, p, a, q))
+        .collect();
+    state.set_portfolio(snap);
+
+    let explicit_inputs: Vec<ObservedPositionInput> = raw_cases
+        .iter()
+        .map(|&(id, c, p, a, q)| ObservedPositionInput {
+            position_id: String::from(id),
+            chain: String::from(c),
+            protocol: String::from(p),
+            receipt_asset: String::from(a),
+            receipt_amount_raw: String::from(q),
+            base_value_raw: None,
+        })
+        .collect();
+
+    let app = build_router(state.share());
+
+    let indexed_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/diff",
+            serde_json::json!({
+                "path": "04-weth-wrap-minimal.hcl",
+                "source": hcl_04
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(indexed_resp.status(), StatusCode::OK);
+    assert_eq!(
+        indexed_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let indexed_bytes = read_body_bytes(indexed_resp).await;
+
+    let explicit_resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/diff",
+            serde_json::json!({
+                "path": "04-weth-wrap-minimal.hcl",
+                "source": hcl_04,
+                "observed_positions": explicit_inputs
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(explicit_resp.status(), StatusCode::OK);
+    let explicit_bytes = read_body_bytes(explicit_resp).await;
+
+    assert_eq!(
+        indexed_bytes, explicit_bytes,
+        "pre-indexed observed_positions:None MUST produce 100% byte-for-byte identical JSON to explicit observed_positions:Some(...)"
+    );
+
+    let parsed: DiffResponse = serde_json::from_slice(&indexed_bytes).unwrap();
+    let destroy_ids: Vec<&str> = parsed
+        .entries
+        .iter()
+        .filter(|e| e.symbol == "-")
+        .map(|e| e.position_id.as_str())
+        .collect();
+    assert_eq!(
+        destroy_ids,
+        vec!["eth_wallet", "alpha_pos", "dup_destroy", "zeta_pos"],
+        "desired eth_wallet (target=0, observed=250) + non-desired sorted destroy entries must match exact order"
+    );
+    let overlap_entry = parsed
+        .entries
+        .iter()
+        .find(|e| e.position_id == "eth_wallet")
+        .expect("eth_wallet overlap entry");
+    assert_eq!(
+        overlap_entry.observed_raw, "250",
+        "duplicate overlapping position_id must preserve last-wins canonical amount"
+    );
+    let dup_entry = parsed
+        .entries
+        .iter()
+        .find(|e| e.position_id == "dup_destroy")
+        .expect("dup_destroy entry");
+    assert_eq!(dup_entry.chain, "arbitrum");
+    assert_eq!(dup_entry.protocol, "pendle");
+    assert_eq!(dup_entry.observed_raw, "42");
+    assert_eq!(dup_entry.delta_raw_signed, "-42");
+
+    // Replacing portfolio via `set_portfolio` must immediately refresh ObservedPositionIndex.
+    state.set_portfolio(empty_portfolio_snapshot(
+        SYNTH_WALLET,
+        default_base_usdc(),
+        1_795_789_900_000,
+    ));
+    let refreshed_resp = app
+        .oneshot(authed_post(
+            "/v1/diff",
+            serde_json::json!({
+                "path": "04-weth-wrap-minimal.hcl",
+                "source": hcl_04
+            }),
+        ))
+        .await
+        .unwrap();
+    let refreshed: DiffResponse =
+        serde_json::from_slice(&read_body_bytes(refreshed_resp).await).unwrap();
+    assert_eq!(refreshed.to_destroy, 0);
+}
+
+#[tokio::test]
+async fn get_protocols_serves_byte_exact_pre_serialized_catalog() {
+    let state = build_test_state(test_api_config());
+    let expected_bytes = serde_json::to_vec(state.protocol_catalog()).unwrap();
+    let app = build_router(state);
+
+    for _ in 0..3 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/protocols")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = read_body_bytes(resp).await;
+        assert_eq!(
+            body, expected_bytes,
+            "GET /v1/protocols cached Bytes must be byte-for-byte identical to ProtocolCatalogResponse JSON"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_loopback_sse_stalled_clients_never_block_fast_readers_and_keepalive_comments_emit() {
+    let cfg = ApiConfig {
+        sse_buffer_capacity: 16,
+        sse_heartbeat_secs: 1,
+        ..test_api_config()
+    };
+    let state = build_test_state(cfg);
+    let pub_state = state.share();
+    let (addr, shutdown) = spawn_ephemeral_server(state).await.expect("spawn server");
+
+    // 1. Open 10 stalled TCP clients that subscribe to /v1/events and NEVER read from the socket.
+    let mut stalled_clients = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /v1/events HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        stalled_clients.push(s);
+    }
+
+    // 2. Open 5 fast readers expecting initial heartbeat + 40 live events (exceeding 16-slot ring).
+    let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut fast_handles = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let ready_c = Arc::clone(&ready);
+        fast_handles.push(tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /v1/events?max_events=41 HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut acc = Vec::new();
+            let mut marked = false;
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                if !marked
+                    && acc
+                        .windows(b"event: heartbeat".len())
+                        .any(|w| w == b"event: heartbeat")
+                {
+                    marked = true;
+                    ready_c.fetch_add(1, Ordering::Release);
+                }
+            }
+            String::from_utf8(acc).unwrap()
+        }));
+    }
+
+    while ready.load(Ordering::Acquire) < 5 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Publish 40 live events in small batches so fast readers drain without overflowing the 16-slot
+    // broadcast ring, while the 10 stalled readers overflow the ring completely!
+    for batch in 0u64..10 {
+        for offset in 1u64..=4 {
+            let seq_check = batch * 4 + offset;
+            let _ = pub_state.publish_event(
+                "indexer.progress",
+                None,
+                None,
+                serde_json::json!({ "seq_check": seq_check }),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for handle in fast_handles {
+        let stream_text = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("fast SSE reader must not stall behind slow clients")
+            .unwrap();
+        assert!(
+            stream_text
+                .to_ascii_lowercase()
+                .contains("content-type: text/event-stream"),
+            "missing text/event-stream content-type:\n{stream_text}"
+        );
+        assert!(
+            stream_text
+                .to_ascii_lowercase()
+                .contains("cache-control: no-cache, no-transform"),
+            "missing no-cache, no-transform header:\n{stream_text}"
+        );
+        assert!(
+            stream_text
+                .to_ascii_lowercase()
+                .contains("x-accel-buffering: no"),
+            "missing x-accel-buffering: no header:\n{stream_text}"
+        );
+        assert!(stream_text.contains("id: 1\n"), "missing first live event");
+        assert!(stream_text.contains("id: 40\n"), "missing 40th live event");
+    }
+
+    // 3. Verify idle stream emits `: keepalive\n\n` comment + `event: heartbeat` after 1s.
+    let mut idle_stream = TcpStream::connect(addr).await.unwrap();
+    let idle_req = format!(
+        "GET /v1/events?last_event_id=40&max_events=1 HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+    );
+    idle_stream.write_all(idle_req.as_bytes()).await.unwrap();
+    let mut idle_buf = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        idle_stream.read_to_end(&mut idle_buf),
+    )
+    .await
+    .expect("idle SSE stream must emit keepalive + heartbeat within timeout")
+    .unwrap();
+    let idle_text = String::from_utf8(idle_buf).unwrap();
+    assert!(
+        idle_text.contains(": keepalive\n\n"),
+        "idle SSE stream must emit `: keepalive` comment:\n{idle_text}"
+    );
+    assert!(
+        idle_text.contains("event: heartbeat\n"),
+        "idle SSE stream must emit heartbeat event:\n{idle_text}"
+    );
+
+    drop(stalled_clients);
+    let _ = shutdown.send(());
+}
+
 // Keep AssetId import used across address checks if needed
 const _: fn(Chain) -> AssetId = AssetId::native;

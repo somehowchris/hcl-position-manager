@@ -15,6 +15,7 @@
 [crates]
 hpm-accounting    = { max_clones = 24 }  # tightened from 48 (-24 clones; in-place LotQueue relief & nested maps)
 hpm-api           = { max_clones = 0 }
+hpm-app-core      = { max_clones = 0 }   # shared sans-IO native app core (zero non-test clones)
 hpm-bridge        = { max_clones = 11 }
 hpm-cli           = { max_clones = 1 }
 hpm-domain        = { max_clones = 1 }

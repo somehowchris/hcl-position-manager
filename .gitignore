@@ -25,8 +25,9 @@ apps/web/playwright-report/
 apps/docs/.vocs/
 apps/docs/docs/dist/
 
-# Local HPM runtime state & Impeccable local config
+# Local HPM runtime state, Reth node data & Impeccable local config
 .hpm/
+.reth-data/
 .impeccable/config.local.json
 
 # Foundry / Solidity build artifacts (root and contracts/ subproject)
@@ -44,6 +45,7 @@ lcov.info
 !.env.example
 
 # Logs, coverage & temporary files
+__pycache__/
 coverage/
 *.log
 tmp/
