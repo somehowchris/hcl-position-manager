@@ -348,8 +348,6 @@ pub const fn compound_threshold_met(
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
-    use std::thread;
     use std::vec;
     use std::vec::Vec;
 
@@ -1163,8 +1161,8 @@ mod tests {
         F: Fn(S::Value) -> Result<(), TestCaseError> + Sync,
     {
         const MAX_WORKERS: usize = 10;
-        let workers_usize = thread::available_parallelism()
-            .map_or(1, NonZeroUsize::get)
+        let workers_usize = std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
             .min(MAX_WORKERS);
         let workers = u32::try_from(workers_usize)
             .unwrap_or(1)
@@ -1175,7 +1173,7 @@ mod tests {
         let strategy_ref = &strategy_fn;
         let check_ref = &check;
 
-        let outcomes = thread::scope(|scope| {
+        let outcomes = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(usize::try_from(workers).unwrap_or(1));
             for worker_idx in 0..workers {
                 let cases = if worker_idx < extra_cases {
