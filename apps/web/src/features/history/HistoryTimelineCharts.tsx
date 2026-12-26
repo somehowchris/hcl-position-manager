@@ -1,6 +1,6 @@
 "use client";
 
-import React, { memo, useCallback, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import type { HistoricalCheckpoint } from "@/lib/api/types";
 import { formatDecimalString, UNICODE_MINUS, type AppLocale } from "@/lib/format/amount";
@@ -67,8 +67,9 @@ export function computeHistoryChartGeometry(
   pts: readonly HistoricalCheckpoint[],
   curveMode: "value" | "twr",
   requestedFrom: number | null,
-  width: number,
+  rawWidth: number,
 ): HistoryChartGeometry {
+  const width = Math.max(220, Number.isFinite(rawWidth) && rawWidth > 0 ? Math.round(rawWidth) : 720);
   const height = Math.round(Math.max(244, Math.min(324, width * 0.36)));
   const chartTop = 26;
   const chartBottom = height - 48;
@@ -761,6 +762,11 @@ export const HistoryTimelineInteractive = memo(function HistoryTimelineInteracti
   const [pointerIdx, setPointerIdx] = useState<number | null>(null);
   const [keyboardIdx, setKeyboardIdx] = useState<number | null>(null);
 
+  useEffect(() => {
+    setPointerIdx(null);
+    setKeyboardIdx(null);
+  }, [checkpoints]);
+
   const pinAndReset = useCallback(
     (index: number) => {
       setPointerIdx(null);
@@ -1004,9 +1010,10 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
   readonly locale: AppLocale;
   readonly t: (key: MessageKey) => string;
 }) {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
   const batchedPaths = useMemo(() => {
     if (rows.length <= BATCH_BARS_THRESHOLD) return null;
-    const unit = 64 / scale;
+    const unit = 64 / safeScale;
     const yieldParts: string[] = [];
     const swapParts: string[] = [];
     const incParts: string[] = [];
@@ -1043,7 +1050,7 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
       costD: costParts.join(" "),
       unpriced,
     };
-  }, [rows, scale, geometry]);
+  }, [rows, safeScale, geometry]);
 
   return (
     <figure className="m-0 space-y-2">
@@ -1081,7 +1088,7 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
           fontSize="11"
           fontFamily="var(--font-mono)"
         >
-          {formatDecimalString(scale.toFixed(0), { locale, compact: true })}
+          {formatDecimalString(safeScale.toFixed(0), { locale, compact: true })}
         </text>
         {batchedPaths ? (
           <>
@@ -1105,7 +1112,7 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
           rows.map((r) => {
             const cx = geometry.xFor(r.idx);
             const barW = geometry.barWidthAt(r.idx, 14);
-            const unit = 64 / scale;
+            const unit = 64 / safeScale;
             const yH = Math.max(0, r.dYield) * unit;
             const sH = Math.max(0, r.dSwap) * unit;
             const iH = Math.max(0, r.dInc) * unit;
@@ -1154,7 +1161,7 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
           {t("history.periods.costs")}
         </li>
         <li className="text-ink-3" data-ui-number="true">
-          {formatDecimalString(scale.toFixed(0), { locale, compact: true })} {ccy}{" "}
+          {formatDecimalString(safeScale.toFixed(0), { locale, compact: true })} {ccy}{" "}
           {t("history.periods.scaleMax")}
         </li>
       </ul>
