@@ -148,13 +148,22 @@ spec:
 
               (
                 echo "=== [2/7] hpm-api /healthz, /readyz, /metrics, /v1/protocols ==="
-                (curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/healthz" | grep -q '"status":"alive"') &
+                (
+                  curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/healthz" -o "${TMPDIR_SMOKE}/s2-healthz.body"
+                  grep -q '"status":"alive"' "${TMPDIR_SMOKE}/s2-healthz.body"
+                ) &
                 P1=$!
-                (curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/readyz" | grep -q '"status":"ready"') &
+                (
+                  curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/readyz" -o "${TMPDIR_SMOKE}/s2-readyz.body"
+                  grep -q '"status":"ready"' "${TMPDIR_SMOKE}/s2-readyz.body"
+                ) &
                 P2=$!
-                (curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/metrics" | grep -q 'hpm_http_requests_total') &
+                (
+                  curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/metrics" -o "${TMPDIR_SMOKE}/s2-metrics.body"
+                  grep -q 'hpm_http_requests_total' "${TMPDIR_SMOKE}/s2-metrics.body"
+                ) &
                 P3=$!
-                curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/v1/protocols" > "${TMPDIR_SMOKE}/s2-proto.json" &
+                curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/v1/protocols" -o "${TMPDIR_SMOKE}/s2-proto.json" &
                 P4=$!
                 S_FAIL=0
                 wait "$P1" || S_FAIL=$?
@@ -174,15 +183,23 @@ spec:
                 HCL_ESC="$(sed -e ':a;N;$!ba;s/\\/\\\\/g;s/"/\\"/g;s/\r//g;s/\t/\\t/g;s/\n/\\n/g' /app/examples/01-aave-v3-lending.hcl)"
                 printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s","mode":"check"}' "$HCL_ESC" > "${TMPDIR_SMOKE}/compile-req.json"
                 printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s"}' "$HCL_ESC" > "${TMPDIR_SMOKE}/plan-req.json"
-                (curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/compile" \
-                  -H "Content-Type: application/json" \
-                  -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
-                  --data-binary "@${TMPDIR_SMOKE}/compile-req.json" | grep -q '"success":true') &
+                (
+                  curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/compile" \
+                    -H "Content-Type: application/json" \
+                    -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
+                    --data-binary "@${TMPDIR_SMOKE}/compile-req.json" \
+                    -o "${TMPDIR_SMOKE}/s3-compile.body"
+                  grep -q '"success":true' "${TMPDIR_SMOKE}/s3-compile.body"
+                ) &
                 P1=$!
-                (curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/plan" \
-                  -H "Content-Type: application/json" \
-                  -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
-                  --data-binary "@${TMPDIR_SMOKE}/plan-req.json" | grep -q '"plan_id"') &
+                (
+                  curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/plan" \
+                    -H "Content-Type: application/json" \
+                    -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
+                    --data-binary "@${TMPDIR_SMOKE}/plan-req.json" \
+                    -o "${TMPDIR_SMOKE}/s3-plan.body"
+                  grep -q '"plan_id"' "${TMPDIR_SMOKE}/s3-plan.body"
+                ) &
                 P2=$!
                 S_FAIL=0
                 wait "$P1" || S_FAIL=$?
@@ -194,11 +211,17 @@ spec:
 
               (
                 echo "=== [4/7] hpm-web SSR + runtime-config + live proxy /api/hpm/v1/protocols ==="
-                (curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/" | grep -qi "<!DOCTYPE html") &
+                (
+                  curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/" -o "${TMPDIR_SMOKE}/s4-root.body"
+                  grep -qi "<!DOCTYPE html" "${TMPDIR_SMOKE}/s4-root.body"
+                ) &
                 P1=$!
-                (curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" | grep -q '"clusterMode":true') &
+                (
+                  curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" -o "${TMPDIR_SMOKE}/s4-runtime.body"
+                  grep -q '"clusterMode":true' "${TMPDIR_SMOKE}/s4-runtime.body"
+                ) &
                 P2=$!
-                curl -fsS -D "${TMPDIR_SMOKE}/web-headers.txt" "http://hpm-web:{{ .Values.web.service.port }}/api/hpm/v1/protocols" > "${TMPDIR_SMOKE}/web-proto.json" &
+                curl -fsS -D "${TMPDIR_SMOKE}/web-headers.txt" "http://hpm-web:{{ .Values.web.service.port }}/api/hpm/v1/protocols" -o "${TMPDIR_SMOKE}/web-proto.json" &
                 P3=$!
                 S_FAIL=0
                 wait "$P1" || S_FAIL=$?
@@ -215,13 +238,21 @@ spec:
 
               (
                 echo "=== [5/7] eRPC JSON-RPC routing + TM-15 blocked eth_sendTransaction ==="
-                (curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x1"') &
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s5-chainid.body"
+                  grep -qi '"result":"0x1"' "${TMPDIR_SMOKE}/s5-chainid.body"
+                ) &
                 P1=$!
-                (curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[{}]}' | grep -qi 'ErrUpstreamMethodIgnored\|ErrEndpointUnsupported\|not supported\|ignored') &
+                (
+                  curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[{}]}' \
+                    -o "${TMPDIR_SMOKE}/s5-blocked.body"
+                  grep -qi 'ErrUpstreamMethodIgnored\|ErrEndpointUnsupported\|not supported\|ignored' "${TMPDIR_SMOKE}/s5-blocked.body"
+                ) &
                 P2=$!
                 S_FAIL=0
                 wait "$P1" || S_FAIL=$?
@@ -234,37 +265,63 @@ spec:
               {{- if .Values.smoke.anvil.enabled }}
               (
                 echo "=== [6/7] Dual Ephemeral Anvil Nodes (anvil-smoke-a & anvil-smoke-b) + Genuine 2-of-2 eRPC Quorum ==="
-                (curl -fsS -X POST "http://anvil-smoke-a:{{ .Values.smoke.anvil.service.port }}" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"') &
+                (
+                  curl -fsS -X POST "http://anvil-smoke-a:{{ .Values.smoke.anvil.service.port }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s6-anvil-a.body"
+                  grep -qi '"result":"0x7a69"' "${TMPDIR_SMOKE}/s6-anvil-a.body"
+                ) &
                 P1=$!
-                (curl -fsS -X POST "http://anvil-smoke-b:{{ .Values.smoke.anvil.service.port }}" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":4,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"') &
+                (
+                  curl -fsS -X POST "http://anvil-smoke-b:{{ .Values.smoke.anvil.service.port }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":4,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s6-anvil-b.body"
+                  grep -qi '"result":"0x7a69"' "${TMPDIR_SMOKE}/s6-anvil-b.body"
+                ) &
                 P2=$!
-                (curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":5,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"') &
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":5,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-chainid.body"
+                  grep -qi '"result":"0x7a69"' "${TMPDIR_SMOKE}/s6-erpc-chainid.body"
+                ) &
                 P3=$!
-                (curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":6,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001","latest"]}' | grep -qi '"result":"0x"') &
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":6,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001","latest"]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-getcode.body"
+                  grep -qi '"result":"0x"' "${TMPDIR_SMOKE}/s6-erpc-getcode.body"
+                ) &
                 P4=$!
-                (curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":7,"method":"eth_getTransactionCount","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","latest"]}' | grep -qi '"result":"0x0"') &
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":7,"method":"eth_getTransactionCount","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","latest"]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-txcount.body"
+                  grep -qi '"result":"0x0"' "${TMPDIR_SMOKE}/s6-erpc-txcount.body"
+                ) &
                 P5=$!
-                (curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                  -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":8,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}' | grep -qi '"result":"0x"') &
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":8,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-call.body"
+                  grep -qi '"result":"0x"' "${TMPDIR_SMOKE}/s6-erpc-call.body"
+                ) &
                 P6=$!
                 curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
                   -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":9,"method":"eth_sendTransaction","params":[{}]}' > "${TMPDIR_SMOKE}/s6-blocked.json" &
+                  -d '{"jsonrpc":"2.0","id":9,"method":"eth_sendTransaction","params":[{}]}' \
+                  -o "${TMPDIR_SMOKE}/s6-blocked.json" &
                 P7=$!
                 curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
                   -H "Content-Type: application/json" \
-                  -d '{"jsonrpc":"2.0","id":10,"method":"net_listening","params":[]}' > "${TMPDIR_SMOKE}/s6-unlisted.json" &
+                  -d '{"jsonrpc":"2.0","id":10,"method":"net_listening","params":[]}' \
+                  -o "${TMPDIR_SMOKE}/s6-unlisted.json" &
                 P8=$!
                 S_FAIL=0
                 wait "$P1" || S_FAIL=$?
@@ -290,7 +347,8 @@ spec:
               {{- if .Values.otelCollector.enabled }}
               (
                 echo "=== [7/7] OpenTelemetry Collector health & Calico negative egress check ==="
-                curl -fsS "http://otel-collector:{{ .Values.otelCollector.service.healthPort }}/" | grep -qi 'Server available'
+                curl -fsS "http://otel-collector:{{ .Values.otelCollector.service.healthPort }}/" -o "${TMPDIR_SMOKE}/s7-otel.body"
+                grep -qi 'Server available' "${TMPDIR_SMOKE}/s7-otel.body"
               ) >"${TMPDIR_SMOKE}/s7.log" 2>"${TMPDIR_SMOKE}/s7.err" &
               PID_S7=$!
               {{- end }}
