@@ -3,7 +3,7 @@
 //! Testable natively on `x86_64` via `cargo nextest run -p hpm-wasm` and exposed to `wasm32`
 //! through [`crate`]'s five `#[wasm_bindgen]` JSON entrypoints.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use alloy_primitives::Address;
@@ -15,13 +15,13 @@ use hpm_domain::{
 use hpm_execution_ir::{IrOp, NodeId};
 use hpm_flow::{FlowDagArena, FlowPlanOutput, FlowPlanner, FlowPlannerConfig};
 use hpm_hcl::intel::{
-    AsyncStrategyDto, DocumentSymbols, GraphEdgeKindDto, GraphModeDto, GraphNodeCategoryDto,
-    GraphNodeStateDto, GraphStageDto, HclCompletionsResponse, HclDefinitionResponse,
-    HclHoverResponse, IntelDiagnosticDto, LiveGraphBoundaryDto, LiveGraphBundleDto, LiveGraphDto,
-    LiveGraphEdgeDto, LiveGraphNodeDto, LiveGraphSummaryDto, ProtocolCatalogIndex, SpanDto,
-    Utf16LineIndex, Utf16Mapper, build_diagnostics, complete_at_cursor,
-    complete_at_cursor_with_arena, complete_at_cursor_with_mapper, definition_at_cursor,
-    definition_at_cursor_with_mapper, definition_at_cursor_with_symbols, diagnostics_for_span,
+    AsyncStrategyDto, DiagnosticSeverityDto, DocumentSymbols, GraphEdgeKindDto, GraphModeDto,
+    GraphNodeCategoryDto, GraphNodeStateDto, GraphStageDto, HclCompletionsResponse,
+    HclDefinitionResponse, HclHoverResponse, IntelDiagnosticDto, LiveGraphBoundaryDto,
+    LiveGraphBundleDto, LiveGraphDto, LiveGraphEdgeDto, LiveGraphNodeDto, LiveGraphSummaryDto,
+    ProtocolCatalogIndex, SpanDto, Utf16LineIndex, Utf16Mapper, build_diagnostics,
+    complete_at_cursor, complete_at_cursor_with_arena, complete_at_cursor_with_mapper,
+    definition_at_cursor, definition_at_cursor_with_mapper, definition_at_cursor_with_symbols,
     extract_ast_fallback_graph_from_arena, format_scaled_u256, hover_at_cursor,
     hover_at_cursor_with_arena, hover_at_cursor_with_mapper, parse_best_effort,
 };
@@ -300,7 +300,7 @@ pub(crate) fn analyze_hcl_internal(
     );
     let ok = !diagnostics
         .iter()
-        .any(|d| d.severity == hpm_hcl::intel::DiagnosticSeverityDto::Error);
+        .any(|d| d.severity == DiagnosticSeverityDto::Error);
 
     let (program_id, graph) = match outcome.file {
         Some(CompiledFile::V1(program)) => (
@@ -565,7 +565,8 @@ fn build_solved_v1_graph(
         FlowPlanner::new(cfg).plan(arena, Vec::new())
     });
 
-    let use_spans = collect_root_use_spans(root_arena);
+    let use_spans = UseSpanIndex::from_arena(root_arena, mapper);
+    let diag_index = DiagnosticSpanIndex::new(diagnostics);
     let asset_names = build_asset_name_lookup(program);
     let async_strategy = map_async_strategy(program.workspace.async_strategy);
 
@@ -589,8 +590,7 @@ fn build_solved_v1_graph(
             .or_else(|| pos.protocol.map(|p| String::from(p.tag())));
         let receipt_label = format_asset_id(pos.receipt_asset, &asset_names);
         let mapped_span = remap_root_span(Some(pos.span), pos_id_str, &use_spans, mapper);
-        let (diag_sev, diag_count) =
-            mapped_span.map_or((None, 0), |sp| diagnostics_for_span(sp, diagnostics));
+        let (diag_sev, diag_count) = mapped_span.map_or((None, 0), |sp| diag_index.for_span(sp));
 
         nodes.push(LiveGraphNodeDto {
             id: format!("pos:{pos_id_str}"),
@@ -654,7 +654,7 @@ fn build_solved_v1_graph(
             &asset_names,
             &pos_ids_set,
             mapper,
-            diagnostics,
+            &diag_index,
             registry,
             &mut chains_set,
             &mut nodes,
@@ -716,11 +716,11 @@ fn build_solved_v1_graph(
 fn append_solved_dag_elements(
     plan: &FlowPlanOutput,
     program: &CompiledProgram,
-    use_spans: &[(&str, SourceSpan)],
+    use_spans: &UseSpanIndex<'_>,
     asset_names: &BTreeMap<AssetId, String>,
     pos_ids_set: &BTreeSet<String>,
     mapper: &Utf16Mapper<'_>,
-    diagnostics: &[IntelDiagnosticDto],
+    diag_index: &DiagnosticSpanIndex<'_>,
     registry: Option<&ContractRegistry>,
     chains_set: &mut BTreeSet<String>,
     nodes: &mut Vec<LiveGraphNodeDto>,
@@ -803,8 +803,7 @@ fn append_solved_dag_elements(
 
         let remap_hint = contract_call.map_or(flow_node.label.as_str(), |cc| cc.label.as_str());
         let mapped_span = remap_root_span(flow_node.source_span, remap_hint, use_spans, mapper);
-        let (diag_sev, diag_count) =
-            mapped_span.map_or((None, 0), |sp| diagnostics_for_span(sp, diagnostics));
+        let (diag_sev, diag_count) = mapped_span.map_or((None, 0), |sp| diag_index.for_span(sp));
 
         let dag_node_id = format!("dag:{}", flow_node.idx.0);
 
@@ -923,10 +922,10 @@ fn append_solved_dag_elements(
 }
 
 struct AsyncBoundaryIndex<'a> {
-    bundle_by_id: BTreeMap<u32, usize>,
-    node_idx_by_id: BTreeMap<&'a str, usize>,
-    has_intra_bundle_in: Vec<bool>,
-    existing_async_pairs: BTreeSet<(usize, usize)>,
+    bundle_by_id: HashMap<u32, usize>,
+    bundle_bridge_node: Vec<Option<(&'a str, Option<&'a str>)>>,
+    bundle_entry_node: Vec<Option<&'a str>>,
+    existing_async_pairs: HashSet<(usize, usize)>,
 }
 
 impl<'a> AsyncBoundaryIndex<'a> {
@@ -935,16 +934,14 @@ impl<'a> AsyncBoundaryIndex<'a> {
         nodes: &'a [LiveGraphNodeDto],
         edges: &[LiveGraphEdgeDto],
     ) -> Self {
-        let bundle_by_id: BTreeMap<u32, usize> = bundles
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.bundle_id, i))
-            .collect();
-        let node_idx_by_id: BTreeMap<&'a str, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.id.as_str(), i))
-            .collect();
+        let mut bundle_by_id: HashMap<u32, usize> = HashMap::with_capacity(bundles.len());
+        for (i, b) in bundles.iter().enumerate() {
+            bundle_by_id.insert(b.bundle_id, i);
+        }
+        let mut node_idx_by_id: HashMap<&'a str, usize> = HashMap::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            node_idx_by_id.insert(n.id.as_str(), i);
+        }
 
         let mut node_bundle: Vec<Option<usize>> = vec![None; nodes.len()];
         for (b_idx, bundle) in bundles.iter().enumerate() {
@@ -958,7 +955,7 @@ impl<'a> AsyncBoundaryIndex<'a> {
         }
 
         let mut has_intra_bundle_in: Vec<bool> = vec![false; nodes.len()];
-        let mut existing_async_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut existing_async_pairs: HashSet<(usize, usize)> = HashSet::new();
         for e in edges {
             let (Some(&from_idx), Some(&to_idx)) = (
                 node_idx_by_id.get(e.from.as_str()),
@@ -982,17 +979,55 @@ impl<'a> AsyncBoundaryIndex<'a> {
             }
         }
 
+        let mut bundle_bridge_node: Vec<Option<(&'a str, Option<&'a str>)>> =
+            Vec::with_capacity(bundles.len());
+        let mut bundle_entry_node: Vec<Option<&'a str>> = Vec::with_capacity(bundles.len());
+        for bundle in bundles {
+            let bridge_info = bundle
+                .node_ids
+                .iter()
+                .find(|nid| {
+                    node_idx_by_id
+                        .get(nid.as_str())
+                        .and_then(|&idx| nodes.get(idx))
+                        .is_some_and(|n| n.kind == "bridge")
+                })
+                .or_else(|| bundle.node_ids.last())
+                .map(|nid| {
+                    let asset = node_idx_by_id
+                        .get(nid.as_str())
+                        .and_then(|&idx| nodes.get(idx))
+                        .and_then(|n| n.outputs.first().or_else(|| n.inputs.first()))
+                        .map(String::as_str);
+                    (nid.as_str(), asset)
+                });
+            bundle_bridge_node.push(bridge_info);
+
+            let entry_node = bundle
+                .node_ids
+                .iter()
+                .find(|cand| {
+                    !node_idx_by_id
+                        .get(cand.as_str())
+                        .and_then(|&idx| has_intra_bundle_in.get(idx).copied())
+                        .unwrap_or(false)
+                })
+                .or_else(|| bundle.node_ids.first())
+                .map(String::as_str);
+            bundle_entry_node.push(entry_node);
+        }
+
         Self {
             bundle_by_id,
-            node_idx_by_id,
-            has_intra_bundle_in,
+            bundle_bridge_node,
+            bundle_entry_node,
             existing_async_pairs,
         }
     }
 }
 
 /// Ensures every solved `AsyncBoundary` connects its Wave 0 bridge producer node to an entry node
-/// of each dependent post-async bundle with an explicit `async_bridge` edge in `O((V + E + B) log V)`.
+/// of each dependent post-async bundle with an explicit `async_bridge` edge in `O(V + E + B)`.
 fn ensure_async_boundary_edges(
     boundaries: &[LiveGraphBoundaryDto],
     bundles: &[LiveGraphBundleDto],
@@ -1009,62 +1044,30 @@ fn ensure_async_boundary_edges(
         let Some(&src_b_idx) = index.bundle_by_id.get(&boundary.source_bundle_id) else {
             continue;
         };
-        let Some(src_bundle) = bundles.get(src_b_idx) else {
-            continue;
-        };
-        let Some(src_node_id) = src_bundle
-            .node_ids
-            .iter()
-            .find(|nid| {
-                index
-                    .node_idx_by_id
-                    .get(nid.as_str())
-                    .and_then(|&idx| nodes.get(idx))
-                    .is_some_and(|n| n.kind == "bridge")
-            })
-            .or_else(|| src_bundle.node_ids.last())
+        let Some((src_node_id, bridge_asset)) =
+            index.bundle_bridge_node.get(src_b_idx).copied().flatten()
         else {
             continue;
         };
-        let src_node = index
-            .node_idx_by_id
-            .get(src_node_id.as_str())
-            .and_then(|&idx| nodes.get(idx));
-        let bridge_asset = src_node
-            .and_then(|n| n.outputs.first().or_else(|| n.inputs.first()))
-            .map(|s| String::from(s.as_str()));
 
         for &dep_bundle_id in &boundary.dependent_bundle_ids {
             let Some(&dep_b_idx) = index.bundle_by_id.get(&dep_bundle_id) else {
                 continue;
             };
-            let Some(dep_bundle) = bundles.get(dep_b_idx) else {
-                continue;
-            };
             if index.existing_async_pairs.contains(&(src_b_idx, dep_b_idx)) {
                 continue;
             }
-            let Some(dst_node_id) = dep_bundle
-                .node_ids
-                .iter()
-                .find(|cand| {
-                    !index
-                        .node_idx_by_id
-                        .get(cand.as_str())
-                        .and_then(|&idx| index.has_intra_bundle_in.get(idx).copied())
-                        .unwrap_or(false)
-                })
-                .or_else(|| dep_bundle.node_ids.first())
+            let Some(dst_node_id) = index.bundle_entry_node.get(dep_b_idx).copied().flatten()
             else {
                 continue;
             };
             edges.push(LiveGraphEdgeDto {
                 id: format!("e:{}", *edge_seq),
-                from: String::from(src_node_id.as_str()),
-                to: String::from(dst_node_id.as_str()),
+                from: String::from(src_node_id),
+                to: String::from(dst_node_id),
                 kind: GraphEdgeKindDto::AsyncBridge,
                 label: Some(String::from(boundary.bridge_protocol.as_str())),
-                asset: bridge_asset.as_deref().map(String::from),
+                asset: bridge_asset.map(String::from),
                 amount_display: None,
             });
             *edge_seq = edge_seq.saturating_add(1);
@@ -1174,6 +1177,7 @@ fn build_solved_v2_graph(
         }
     }
 
+    let diag_index = DiagnosticSpanIndex::new(diagnostics);
     let mut nodes = Vec::new();
     let mut chains_set = BTreeSet::new();
 
@@ -1184,8 +1188,7 @@ fn build_solved_v2_graph(
         let span = pos_spans
             .get(name.as_str())
             .map(|&sp| mapper.span_to_dto(sp));
-        let (diag_sev, diag_count) =
-            span.map_or((None, 0), |sp| diagnostics_for_span(sp, diagnostics));
+        let (diag_sev, diag_count) = span.map_or((None, 0), |sp| diag_index.for_span(sp));
         nodes.push(LiveGraphNodeDto {
             id: format!("pos:{name}"),
             label: String::from(name.as_str()),
@@ -1265,24 +1268,309 @@ fn detect_schema_generation(arena: &AstArena) -> SchemaGenerationDto {
     SchemaGenerationDto::V1
 }
 
-fn collect_root_use_spans(root_arena: &AstArena) -> Vec<(&str, SourceSpan)> {
-    let mut spans = Vec::new();
-    for &bid in &root_arena.top_blocks {
-        let Some(block) = root_arena.get_block(bid) else {
-            continue;
-        };
-        if block.kind == BlockKind::Use
-            && let Some(lbl) = root_arena
-                .labels(block.labels)
-                .first()
-                .and_then(|l| root_arena.resolve(l.value))
-        {
-            spans.push((lbl, block.span));
+/// `O(log D + k)` interval-overlap index over diagnostics matching `diagnostics_for_span`.
+///
+/// Uses `prefix_max_end` with dual `partition_point` when diagnostics are sorted by
+/// `start_byte` and `len > 8`, falling back to a zero-allocation full linear scan for small
+/// (`<= 8`) or unsorted diagnostic slices.
+struct DiagnosticSpanIndex<'a> {
+    diagnostics: &'a [IntelDiagnosticDto],
+    prefix_max_end: Vec<usize>,
+}
+
+impl<'a> DiagnosticSpanIndex<'a> {
+    fn new(diagnostics: &'a [IntelDiagnosticDto]) -> Self {
+        if diagnostics.len() <= 8 {
+            return Self {
+                diagnostics,
+                prefix_max_end: Vec::new(),
+            };
+        }
+        let mut prefix_max_end = Vec::with_capacity(diagnostics.len());
+        let mut prev_start = 0usize;
+        let mut max_end = 0usize;
+        for (idx, d) in diagnostics.iter().enumerate() {
+            if idx > 0 && d.span.start_byte < prev_start {
+                return Self {
+                    diagnostics,
+                    prefix_max_end: Vec::new(),
+                };
+            }
+            prev_start = d.span.start_byte;
+            let eff_end = d.span.end_byte.max(d.span.start_byte.saturating_add(1));
+            if eff_end > max_end {
+                max_end = eff_end;
+            }
+            prefix_max_end.push(max_end);
+        }
+        Self {
+            diagnostics,
+            prefix_max_end,
         }
     }
-    // Longest prefix first so `foo_bar` matches before `foo`.
-    spans.sort_by_key(|a| core::cmp::Reverse(a.0.len()));
-    spans
+
+    fn for_span(&self, span: SpanDto) -> (Option<DiagnosticSeverityDto>, usize) {
+        if self.diagnostics.is_empty() {
+            return (None, 0);
+        }
+        let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+        let mut best: Option<DiagnosticSeverityDto> = None;
+        let mut count = 0usize;
+
+        if self.prefix_max_end.is_empty() {
+            for d in self.diagnostics {
+                let d_end_eff = d.span.end_byte.max(d.span.start_byte.saturating_add(1));
+                if d.span.start_byte < span_end_eff && d_end_eff > span.start_byte {
+                    count = count.saturating_add(1);
+                    best = Some(match best {
+                        Some(prev) if prev <= d.severity => prev,
+                        _ => d.severity,
+                    });
+                }
+            }
+            return (best, count);
+        }
+
+        let upper = self
+            .diagnostics
+            .partition_point(|d| d.span.start_byte < span_end_eff);
+        let lower = self.prefix_max_end.get(..upper).map_or(0, |prefix| {
+            prefix.partition_point(|&m| m <= span.start_byte)
+        });
+        for d in self.diagnostics.get(lower..upper).unwrap_or(&[]) {
+            let d_end_eff = d.span.end_byte.max(d.span.start_byte.saturating_add(1));
+            if d_end_eff > span.start_byte {
+                count = count.saturating_add(1);
+                best = Some(match best {
+                    Some(prev) if prev <= d.severity => prev,
+                    _ => d.severity,
+                });
+            }
+        }
+        (best, count)
+    }
+}
+
+type UseSpanMap<'a> = HashMap<&'a str, (usize, SpanDto)>;
+
+/// Pre-mapped index of top-level `use "<name>"` block spans in `FileId(0)`.
+///
+/// Uses a zero-allocation `Empty` variant when no `use` blocks exist, a compact `Small` slice
+/// (`<= 4` `use` blocks, zero `HashMap` allocation on starter HCL), and a delimiter-indexed
+/// `HashMap<&str, (usize, SpanDto)>` for `> 4` `use` blocks while preserving exact longest-name
+/// then declaration-order tie-breaking.
+enum UseSpanIndex<'a> {
+    Empty,
+    Small(Vec<(&'a str, SpanDto)>),
+    Indexed {
+        by_name: UseSpanMap<'a>,
+        min_len: usize,
+        max_len: usize,
+    },
+}
+
+impl<'a> UseSpanIndex<'a> {
+    fn from_arena(root_arena: &'a AstArena, mapper: &Utf16Mapper<'_>) -> Self {
+        let mut small: Vec<(&'a str, SpanDto)> = Vec::new();
+        let mut indexed: Option<(UseSpanMap<'a>, usize, usize)> = None;
+        let mut decl_order = 0usize;
+
+        for &bid in &root_arena.top_blocks {
+            let Some(block) = root_arena.get_block(bid) else {
+                continue;
+            };
+            if block.kind == BlockKind::Use
+                && let Some(lbl) = root_arena
+                    .labels(block.labels)
+                    .first()
+                    .and_then(|l| root_arena.resolve(l.value))
+            {
+                let span_dto = mapper.span_to_dto(block.span);
+                if let Some((by_name, min_len, max_len)) = indexed.as_mut() {
+                    let len = lbl.len();
+                    if len < *min_len {
+                        *min_len = len;
+                    }
+                    if len > *max_len {
+                        *max_len = len;
+                    }
+                    by_name.entry(lbl).or_insert((decl_order, span_dto));
+                } else if small.len() < 4 {
+                    small.push((lbl, span_dto));
+                } else {
+                    let mut by_name: UseSpanMap<'a> = HashMap::with_capacity(8);
+                    let mut min_len = usize::MAX;
+                    let mut max_len = 0usize;
+                    for (prev_order, (name, sp)) in
+                        core::mem::take(&mut small).into_iter().enumerate()
+                    {
+                        let len = name.len();
+                        if len < min_len {
+                            min_len = len;
+                        }
+                        if len > max_len {
+                            max_len = len;
+                        }
+                        by_name.entry(name).or_insert((prev_order, sp));
+                    }
+                    let len = lbl.len();
+                    if len < min_len {
+                        min_len = len;
+                    }
+                    if len > max_len {
+                        max_len = len;
+                    }
+                    by_name.entry(lbl).or_insert((decl_order, span_dto));
+                    indexed = Some((by_name, min_len, max_len));
+                }
+                decl_order = decl_order.saturating_add(1);
+            }
+        }
+
+        if let Some((by_name, min_len, max_len)) = indexed {
+            Self::Indexed {
+                by_name,
+                min_len,
+                max_len,
+            }
+        } else if small.is_empty() {
+            Self::Empty
+        } else {
+            // Stable sort preserves earliest declaration order on equal lengths.
+            small.sort_by_key(|a| core::cmp::Reverse(a.0.len()));
+            Self::Small(small)
+        }
+    }
+
+    #[cfg(test)]
+    fn from_pairs(raw: &[(&'a str, SourceSpan)], mapper: &Utf16Mapper<'_>) -> Self {
+        if raw.is_empty() {
+            return Self::Empty;
+        }
+        if raw.len() <= 4 {
+            let mut small: Vec<(&'a str, SpanDto)> = raw
+                .iter()
+                .map(|&(name, sp)| (name, mapper.span_to_dto(sp)))
+                .collect();
+            small.sort_by_key(|a| core::cmp::Reverse(a.0.len()));
+            return Self::Small(small);
+        }
+        let mut by_name: HashMap<&'a str, (usize, SpanDto)> = HashMap::with_capacity(raw.len());
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        for (decl_order, &(name, sp)) in raw.iter().enumerate() {
+            let len = name.len();
+            if len < min_len {
+                min_len = len;
+            }
+            if len > max_len {
+                max_len = len;
+            }
+            by_name
+                .entry(name)
+                .or_insert_with(|| (decl_order, mapper.span_to_dto(sp)));
+        }
+        Self::Indexed {
+            by_name,
+            min_len,
+            max_len,
+        }
+    }
+
+    fn lookup_label(&self, label_hint: &str) -> Option<SpanDto> {
+        match self {
+            Self::Empty => None,
+            Self::Small(entries) => {
+                for &(use_name, span_dto) in entries {
+                    let matches = label_hint == use_name
+                        || label_hint
+                            .strip_prefix(use_name)
+                            .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('.'))
+                        || contains_delimited_use_prefix(label_hint, use_name);
+                    if matches {
+                        return Some(span_dto);
+                    }
+                }
+                None
+            }
+            Self::Indexed {
+                by_name,
+                min_len,
+                max_len,
+            } => lookup_indexed_use_span(label_hint, by_name, *min_len, *max_len),
+        }
+    }
+}
+
+fn lookup_indexed_use_span(
+    label_hint: &str,
+    by_name: &HashMap<&str, (usize, SpanDto)>,
+    min_len: usize,
+    max_len: usize,
+) -> Option<SpanDto> {
+    if (min_len..=max_len).contains(&label_hint.len())
+        && let Some(&(_, span_dto)) = by_name.get(label_hint)
+    {
+        return Some(span_dto);
+    }
+
+    let mut best: Option<(usize, usize, SpanDto)> = None;
+    let consider = |best: &mut Option<(usize, usize, SpanDto)>, cand: &str| {
+        if let Some(&(decl_order, span_dto)) = by_name.get(cand) {
+            let cand_len = cand.len();
+            let beats = best.is_none_or(|(best_len, best_decl, _)| {
+                cand_len > best_len || (cand_len == best_len && decl_order < best_decl)
+            });
+            if beats {
+                *best = Some((cand_len, decl_order, span_dto));
+            }
+        }
+    };
+
+    // Prefix matches: `label_hint` begins with `<use_name>_` or `<use_name>.`.
+    for (end, b) in label_hint.bytes().enumerate().rev() {
+        if b != b'_' && b != b'.' {
+            continue;
+        }
+        if best.is_some_and(|(best_len, _, _)| end < best_len) {
+            break;
+        }
+        if (min_len..=max_len).contains(&end)
+            && let Some(cand) = label_hint.get(..end)
+        {
+            consider(&mut best, cand);
+        }
+    }
+
+    // Delimited matches: `.` or `:` followed by `<use_name>_`.
+    for (delim_idx, b) in label_hint.bytes().enumerate() {
+        if b != b'.' && b != b':' {
+            continue;
+        }
+        let start = delim_idx.saturating_add(1);
+        if best.is_some_and(|(best_len, _, _)| label_hint.len().saturating_sub(start) < best_len) {
+            break;
+        }
+        for (end, eb) in label_hint.bytes().enumerate().rev() {
+            if end < start {
+                break;
+            }
+            if eb != b'_' {
+                continue;
+            }
+            let cand_len = end.saturating_sub(start);
+            if best.is_some_and(|(best_len, _, _)| cand_len < best_len) {
+                break;
+            }
+            if (min_len..=max_len).contains(&cand_len)
+                && let Some(cand) = label_hint.get(start..end)
+            {
+                consider(&mut best, cand);
+            }
+        }
+    }
+
+    best.map(|(_, _, sp)| sp)
 }
 
 fn contains_delimited_use_prefix(label_hint: &str, use_name: &str) -> bool {
@@ -1301,7 +1589,7 @@ fn contains_delimited_use_prefix(label_hint: &str, use_name: &str) -> bool {
 fn remap_root_span(
     raw_span: Option<SourceSpan>,
     label_hint: &str,
-    use_spans: &[(&str, SourceSpan)],
+    use_spans: &UseSpanIndex<'_>,
     mapper: &Utf16Mapper<'_>,
 ) -> Option<SpanDto> {
     if let Some(span) = raw_span
@@ -1310,17 +1598,7 @@ fn remap_root_span(
         return Some(mapper.span_to_dto(span));
     }
     // Remap template-expanded FileId(1+) spans back to the owning `use "<name>"` span in FileId(0).
-    for &(use_name, use_span) in use_spans {
-        let matches = label_hint == use_name
-            || label_hint
-                .strip_prefix(use_name)
-                .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('.'))
-            || contains_delimited_use_prefix(label_hint, use_name);
-        if matches {
-            return Some(mapper.span_to_dto(use_span));
-        }
-    }
-    None
+    use_spans.lookup_label(label_hint)
 }
 
 fn compute_active_node_id(nodes: &[LiveGraphNodeDto], cursor_utf16: usize) -> Option<String> {
@@ -1510,9 +1788,11 @@ const fn empty_graph() -> LiveGraphDto {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use hpm_hcl::intel::diagnostics_for_span;
     use hpm_registry::ManifestFile;
     use serde_json::json;
 
@@ -2016,5 +2296,502 @@ swap "swap_on_base" {
                 .map(|n| n.id.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn linear_reference_use_span(
+        raw_uses: &[(&str, SourceSpan)],
+        label_hint: &str,
+        mapper: &Utf16Mapper<'_>,
+    ) -> Option<SpanDto> {
+        let mut sorted: Vec<(&str, SourceSpan)> = raw_uses.to_vec();
+        sorted.sort_by_key(|a| core::cmp::Reverse(a.0.len()));
+        for &(use_name, use_span) in &sorted {
+            let matches = label_hint == use_name
+                || label_hint
+                    .strip_prefix(use_name)
+                    .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('.'))
+                || contains_delimited_use_prefix(label_hint, use_name);
+            if matches {
+                return Some(mapper.span_to_dto(use_span));
+            }
+        }
+        None
+    }
+
+    fn linear_reference_diagnostics(
+        span: SpanDto,
+        diagnostics: &[IntelDiagnosticDto],
+    ) -> (Option<DiagnosticSeverityDto>, usize) {
+        let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+        let mut best: Option<DiagnosticSeverityDto> = None;
+        let mut count = 0usize;
+        for d in diagnostics {
+            let d_end_eff = d.span.end_byte.max(d.span.start_byte.saturating_add(1));
+            if d.span.start_byte < span_end_eff && d_end_eff > span.start_byte {
+                count = count.saturating_add(1);
+                best = Some(match best {
+                    Some(prev) if prev <= d.severity => prev,
+                    _ => d.severity,
+                });
+            }
+        }
+        (best, count)
+    }
+
+    fn make_diag(
+        id: &str,
+        start_byte: usize,
+        end_byte: usize,
+        severity: DiagnosticSeverityDto,
+    ) -> IntelDiagnosticDto {
+        IntelDiagnosticDto {
+            id: id.to_owned(),
+            code: "W2005".to_owned(),
+            hpm_code: "HPM-W2005".to_owned(),
+            severity,
+            span: SpanDto {
+                start_utf16: start_byte,
+                end_utf16: end_byte,
+                start_byte,
+                end_byte,
+                line: 1,
+                col: u32::try_from(start_byte.saturating_add(1)).unwrap_or(u32::MAX),
+                end_line: 1,
+                end_col: u32::try_from(end_byte.saturating_add(1)).unwrap_or(u32::MAX),
+                length: end_byte.saturating_sub(start_byte),
+            },
+            message: String::new(),
+            help: None,
+            quick_fixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn use_span_index_matches_linear_reference_across_all_edge_cases() {
+        let dummy_src = "a".repeat(256);
+        let mapper = Utf16Mapper::new(&dummy_src);
+        let mk = |start: u32, end: u32| SourceSpan::new(FileId(0), start, end);
+
+        let probes = [
+            "",
+            "_",
+            ".",
+            "._",
+            ":_",
+            "foo",
+            "foo_bar",
+            "foo_bar_baz",
+            "foo.bar",
+            "call.foo_bar_inner",
+            "pos:foo_bar_baz_leaf",
+            "foo_a.bar_b_x",
+            "bar_b.foo_a_x",
+            "call.a.b_c_d",
+            "x:dup_inner",
+            "dup",
+            "unmatched_label",
+            "call.wrap_eth_other",
+        ];
+
+        // 1. Empty (0 uses)
+        let empty_idx = UseSpanIndex::from_pairs(&[], &mapper);
+        for probe in probes {
+            assert_eq!(
+                empty_idx.lookup_label(probe),
+                linear_reference_use_span(&[], probe, &mapper),
+                "empty mismatch on {probe:?}"
+            );
+        }
+
+        // 2. Small (<= 4 uses)
+        let small_raw = [
+            ("foo", mk(0, 5)),
+            ("foo_bar", mk(6, 15)),
+            ("dup", mk(16, 20)),
+            ("dup", mk(21, 25)),
+        ];
+        let small_idx = UseSpanIndex::from_pairs(&small_raw, &mapper);
+        for probe in probes {
+            assert_eq!(
+                small_idx.lookup_label(probe),
+                linear_reference_use_span(&small_raw, probe, &mapper),
+                "small mismatch on {probe:?}"
+            );
+        }
+
+        // 3. Indexed (> 4 uses): duplicates, equal-length ties, dot/colon/underscore in names, empty name.
+        let indexed_raw = [
+            ("foo", mk(0, 3)),
+            ("foo_a", mk(4, 9)),
+            ("bar_b", mk(10, 15)),
+            ("foo_bar", mk(16, 23)),
+            ("foo_bar_baz", mk(24, 35)),
+            ("a.b_c", mk(36, 41)),
+            ("dup", mk(42, 45)),
+            ("dup", mk(46, 49)),
+            ("", mk(50, 51)),
+        ];
+        let indexed = UseSpanIndex::from_pairs(&indexed_raw, &mapper);
+        for probe in probes {
+            assert_eq!(
+                indexed.lookup_label(probe),
+                linear_reference_use_span(&indexed_raw, probe, &mapper),
+                "indexed mismatch on {probe:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_span_index_matches_linear_reference_on_boundary_nested_zero_width_and_unsorted() {
+        let mk_span = |start: usize, end: usize| SpanDto {
+            start_utf16: start,
+            end_utf16: end,
+            start_byte: start,
+            end_byte: end,
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 1,
+            length: end.saturating_sub(start),
+        };
+
+        // 1. Empty
+        let empty_idx = DiagnosticSpanIndex::new(&[]);
+        assert_eq!(empty_idx.for_span(mk_span(0, 10)), (None, 0));
+
+        // 2. Small (<= 8)
+        let small = vec![
+            make_diag("d0", 5, 5, DiagnosticSeverityDto::Warning),
+            make_diag("d1", 10, 20, DiagnosticSeverityDto::Error),
+        ];
+        let small_idx = DiagnosticSpanIndex::new(&small);
+        for s in 0..25 {
+            for e in [s, s + 1, s + 5] {
+                let sp = mk_span(s, e);
+                assert_eq!(small_idx.for_span(sp), diagnostics_for_span(sp, &small));
+                assert_eq!(
+                    small_idx.for_span(sp),
+                    linear_reference_diagnostics(sp, &small)
+                );
+            }
+        }
+
+        // 3. Sorted (> 8) with nested, overlapping, identical-start, touching, and zero-width spans.
+        let sorted = vec![
+            make_diag("outer", 0, 100, DiagnosticSeverityDto::Info),
+            make_diag("same_start_short", 10, 10, DiagnosticSeverityDto::Warning),
+            make_diag("same_start_mid", 10, 15, DiagnosticSeverityDto::Error),
+            make_diag("same_start_long", 10, 60, DiagnosticSeverityDto::Info),
+            make_diag("touch_left", 15, 20, DiagnosticSeverityDto::Warning),
+            make_diag("zero_20", 20, 20, DiagnosticSeverityDto::Error),
+            make_diag("mid_25_30", 25, 30, DiagnosticSeverityDto::Warning),
+            make_diag("mid_28_35", 28, 35, DiagnosticSeverityDto::Info),
+            make_diag("late_50_55", 50, 55, DiagnosticSeverityDto::Warning),
+            make_diag("late_70_70", 70, 70, DiagnosticSeverityDto::Error),
+            make_diag("tail_90_95", 90, 95, DiagnosticSeverityDto::Info),
+            make_diag("after_120_130", 120, 130, DiagnosticSeverityDto::Error),
+        ];
+        let sorted_idx = DiagnosticSpanIndex::new(&sorted);
+        assert!(
+            !sorted_idx.prefix_max_end.is_empty(),
+            "sorted >8 diagnostics must use indexed prefix_max_end"
+        );
+        for start in [
+            0, 9, 10, 11, 14, 15, 19, 20, 21, 27, 35, 52, 60, 70, 99, 100, 125, 140,
+        ] {
+            for width in [0, 1, 5, 25] {
+                let sp = mk_span(start, start + width);
+                let got = sorted_idx.for_span(sp);
+                assert_eq!(
+                    got,
+                    diagnostics_for_span(sp, &sorted),
+                    "mismatch vs diagnostics_for_span at {sp:?}"
+                );
+                assert_eq!(
+                    got,
+                    linear_reference_diagnostics(sp, &sorted),
+                    "mismatch vs linear reference at {sp:?}"
+                );
+            }
+        }
+
+        // 4. Unsorted (> 8): must fall back to full linear scan and match linear reference identically.
+        let mut unsorted = sorted;
+        unsorted.reverse();
+        let unsorted_idx = DiagnosticSpanIndex::new(&unsorted);
+        assert!(
+            unsorted_idx.prefix_max_end.is_empty(),
+            "unsorted diagnostics must fall back cleanly to linear scan"
+        );
+        for start in [0, 10, 15, 20, 52, 70, 125] {
+            for width in [0, 1, 10] {
+                let sp = mk_span(start, start + width);
+                assert_eq!(
+                    unsorted_idx.for_span(sp),
+                    linear_reference_diagnostics(sp, &unsorted),
+                    "unsorted mismatch at {sp:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs multi-bundle fixture with intra-bundle edges, cycles, and duplicate dependent bundles"
+    )]
+    fn async_boundary_index_matches_linear_reference_across_multi_bundle_edges() {
+        let mk_node = |id: &str, kind: &str, outputs: Vec<&str>| LiveGraphNodeDto {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            kind: kind.to_owned(),
+            category: GraphNodeCategoryDto::Action,
+            chain: "base".to_owned(),
+            protocol: None,
+            wave: 0,
+            bundle_id: None,
+            stage: GraphStageDto::Tx,
+            state: GraphNodeStateDto::Ready,
+            position_id: None,
+            inputs: vec!["ETH".to_owned()],
+            outputs: outputs.into_iter().map(str::to_owned).collect(),
+            span: None,
+            diagnostic_severity: None,
+            diagnostic_count: 0,
+        };
+        let nodes = vec![
+            mk_node("dag:0", "swap", vec!["USDC"]),
+            mk_node("dag:1", "bridge", vec!["USDC_BASE"]),
+            mk_node("dag:2", "swap", vec!["WETH"]),
+            mk_node("dag:3", "deposit", vec!["aWETH"]),
+            mk_node("dag:4", "swap", vec!["DAI"]),
+            mk_node("dag:5", "deposit", vec!["sDAI"]),
+        ];
+        let bundles = vec![
+            LiveGraphBundleDto {
+                bundle_id: 10,
+                wave: 0,
+                chain: "mainnet".to_owned(),
+                target: "multicall3".to_owned(),
+                node_ids: vec!["dag:0".to_owned(), "dag:1".to_owned()],
+                required_boundaries: vec![],
+            },
+            LiveGraphBundleDto {
+                bundle_id: 20,
+                wave: 1,
+                chain: "base".to_owned(),
+                target: "multicall3".to_owned(),
+                // dag:2 has intra-bundle incoming edge from dag:3, so dag:3 is entry node!
+                node_ids: vec!["dag:2".to_owned(), "dag:3".to_owned()],
+                required_boundaries: vec![1],
+            },
+            LiveGraphBundleDto {
+                bundle_id: 30,
+                wave: 1,
+                chain: "base".to_owned(),
+                target: "multicall3".to_owned(),
+                // Cycle inside bundle -> falls back to first node (`dag:4`)!
+                node_ids: vec!["dag:4".to_owned(), "dag:5".to_owned()],
+                required_boundaries: vec![1],
+            },
+        ];
+        let base_edges = vec![
+            LiveGraphEdgeDto {
+                id: "e:0".to_owned(),
+                from: "dag:3".to_owned(),
+                to: "dag:2".to_owned(),
+                kind: GraphEdgeKindDto::AssetFlow,
+                label: None,
+                asset: None,
+                amount_display: None,
+            },
+            LiveGraphEdgeDto {
+                id: "e:1".to_owned(),
+                from: "dag:4".to_owned(),
+                to: "dag:5".to_owned(),
+                kind: GraphEdgeKindDto::AssetFlow,
+                label: None,
+                asset: None,
+                amount_display: None,
+            },
+            LiveGraphEdgeDto {
+                id: "e:2".to_owned(),
+                from: "dag:5".to_owned(),
+                to: "dag:4".to_owned(),
+                kind: GraphEdgeKindDto::Order,
+                label: None,
+                asset: None,
+                amount_display: None,
+            },
+        ];
+        let boundaries = vec![LiveGraphBoundaryDto {
+            boundary_id: 1,
+            from_wave: 0,
+            to_wave: 1,
+            source_chain: "mainnet".to_owned(),
+            dest_chain: "base".to_owned(),
+            bridge_protocol: "across_v3".to_owned(),
+            source_bundle_id: 10,
+            dependent_bundle_ids: vec![20, 30, 20],
+            eta_p50_secs: 15,
+            eta_p95_secs: 60,
+        }];
+
+        let mut edges = base_edges;
+        let mut seq = edges.len();
+        ensure_async_boundary_edges(&boundaries, &bundles, &nodes, &mut edges, &mut seq);
+
+        let async_edges: Vec<_> = edges
+            .iter()
+            .filter(|e| e.kind == GraphEdgeKindDto::AsyncBridge)
+            .collect();
+        assert_eq!(
+            async_edges.len(),
+            2,
+            "duplicate dep_bundle_id must be deduped"
+        );
+        assert_eq!(
+            async_edges
+                .first()
+                .map(|e| (e.from.as_str(), e.to.as_str(), e.asset.as_deref())),
+            Some(("dag:1", "dag:3", Some("USDC_BASE")))
+        );
+        assert_eq!(
+            async_edges
+                .get(1)
+                .map(|e| (e.from.as_str(), e.to.as_str(), e.asset.as_deref())),
+            Some(("dag:1", "dag:4", Some("USDC_BASE")))
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds 500-use and 1000-use+1000-W2005 strategies to verify E2E span/diagnostic/BLAKE3 parity"
+    )]
+    fn large_use_and_warning_documents_preserve_exact_spans_diagnostics_and_blake3_determinism() {
+        let cat = load_real_catalog();
+        let weth_mod = cat
+            .index
+            .get_module("protocols/weth/protocol.hcl")
+            .expect("weth module");
+        let build_large = |n_use: usize, n_warn: usize| -> String {
+            let mut s = format!(
+                r#"workspace "parity_strategy" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+}}
+
+module "weth" {{
+  source  = "protocols/weth/protocol.hcl"
+  version = "{ver}"
+  sha256  = "sha256:{sha}"
+}}
+
+asset "eth_base" {{
+  chain    = "base"
+  native   = true
+  decimals = 18
+}}
+
+asset "weth_base" {{
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+
+position "eth_root" {{
+  chain            = "base"
+  receipt_standard = "native"
+  receipt_asset    = asset.eth_base
+  base_currency    = asset.usdc_base
+  layer_kind       = "funding_root"
+}}
+"#,
+                ver = weth_mod.version,
+                sha = weth_mod.sha256_hex,
+            );
+            for i in 0..n_warn {
+                let _ = write!(
+                    s,
+                    "\ninput \"amt_{i}\" {{\n  type = \"quantity(asset.weth_base)\"\n}}\n"
+                );
+            }
+            for i in 0..n_use {
+                let _ = write!(
+                    s,
+                    r#"
+use "weth_pos_{i}" {{
+  template = "weth.position"
+  params = {{
+    parent        = position.eth_root
+    chain         = "base"
+    wrapped_asset = asset.weth_base
+    base_currency = asset.usdc_base
+  }}
+}}
+"#
+                );
+            }
+            s.push_str(
+                r#"
+use "wrap_eth" {
+  template = "weth.wrap_base"
+  params = {
+    amount = 1000000000000000000
+  }
+}
+"#,
+            );
+            s
+        };
+
+        for (n_use, n_warn) in [(500usize, 0usize), (1000usize, 1000usize)] {
+            let src = build_large(n_use, n_warn);
+            let req = HclAnalyzeRequest {
+                version: 1,
+                path: Some("strategy.hcl".to_owned()),
+                source: src,
+                cursor_utf16: None,
+                input_bindings: BTreeMap::new(),
+            };
+            let resp_a = analyze_hcl(Some(&cat), &req);
+            let resp_b = analyze_hcl(Some(&cat), &req);
+            assert!(
+                resp_a.ok,
+                "large document ({n_use},{n_warn}) must compile cleanly"
+            );
+            assert_eq!(resp_a.diagnostics.len(), n_warn);
+            assert_eq!(resp_a.graph.summary.position_count, n_use + 1);
+            assert_eq!(resp_a.graph.summary.action_count, 1);
+
+            // Verify every node's diagnostic metadata matches `diagnostics_for_span` verbatim.
+            for node in &resp_a.graph.nodes {
+                let sp = node
+                    .span
+                    .expect("every expanded node must map to FileId(0) span");
+                let (expected_sev, expected_cnt) = diagnostics_for_span(sp, &resp_a.diagnostics);
+                assert_eq!(
+                    (node.diagnostic_severity, node.diagnostic_count),
+                    (expected_sev, expected_cnt)
+                );
+            }
+
+            let json_a = serde_json::to_string(&resp_a).unwrap();
+            let json_b = serde_json::to_string(&resp_b).unwrap();
+            assert_eq!(
+                blake3_hash_bytes(json_a.as_bytes()),
+                blake3_hash_bytes(json_b.as_bytes()),
+                "analyze_hcl JSON must be 100% BLAKE3 deterministic"
+            );
+        }
     }
 }
