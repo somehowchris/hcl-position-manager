@@ -13,7 +13,10 @@ use hpm_domain::{
     InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION, SignedBaseAmountDto,
     SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
-use hpm_hcl::{CompileMode, CompileOptions, CompiledProgram, compile_str};
+use hpm_hcl::{
+    CompileMode, CompileOptions, CompileOutcome, CompiledProgram, ExternalQuotePolicy,
+    ModuleResolutionPolicy, RenderTheme, compile_str, render_envelope,
+};
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
@@ -22,9 +25,9 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Se
 
 use crate::config::ApiConfig;
 use crate::dto::{
-    ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto,
-    ProtocolCatalogResponse, ProtocolModuleDto, SimulateResponse, UnsignedEip1559TxDto,
-    VerifiedContractBindingDto,
+    CompileResponse, ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, PositionDiffEntryDto,
+    PositionNodeDto, ProtocolCatalogResponse, ProtocolModuleDto, SimulateResponse,
+    UnsignedEip1559TxDto, VerifiedContractBindingDto,
 };
 use crate::events::EventBus;
 use crate::metrics::ApiMetrics;
@@ -204,6 +207,357 @@ impl PortfolioClaimGraph {
     }
 }
 
+/// Maximum number of cached Stage-1 HCL compile artifacts retained in memory per [`ApiState`].
+pub(crate) const MAX_COMPILE_CACHE_ENTRIES: usize = 64;
+
+/// Maximum accounted byte footprint (`source.len() + cached JSON bytes`) of any single Stage-1
+/// compile cache entry (`2 MiB`); larger payloads bypass caching to prevent RAM exhaustion.
+pub(crate) const MAX_COMPILE_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum aggregate accounted byte footprint across all entries in the Stage-1 compile cache
+/// (`16 MiB`); oldest FIFO entries are evicted before inserting whenever this budget would be
+/// exceeded.
+pub(crate) const MAX_COMPILE_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether [`CachedCompileArtifact::from_outcome`] should eagerly render `miette` diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MietteRenderMode {
+    /// Skip `miette` rendering (`rendered_diagnostics: null`).
+    Disabled,
+    /// Render diagnostics using `RenderTheme::UnicodeNoColor`.
+    UnicodeNoColor,
+}
+
+/// Content-addressed, domain-separated BLAKE3 cache key for deterministic Stage-1 HCL compilation.
+///
+/// Incorporates:
+/// - the immutable compile-environment fingerprint (verified protocol modules, contract registry,
+///   and `CompileOptions` policy flags),
+/// - the authenticated session principal key (preventing cross-session cache hits or timing
+///   side-channels),
+/// - compilation mode (`CompileMode::Check` vs `CompileMode::Plan`),
+/// - logical source path, raw UTF-8 strategy source, and canonicalized `input_bindings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CompileCacheKey([u8; 32]);
+
+fn update_blake3_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let _ = hasher.update(&len.to_le_bytes());
+    let _ = hasher.update(bytes);
+}
+
+fn compute_compile_env_fingerprint(
+    protocol_modules: &ProtocolModuleRegistry,
+    contract_registry: &ContractRegistry,
+    base_opts: &CompileOptions,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let _ = hasher.update(b"hpm.api.compile.env.v1\0");
+    let quotes_tag = match base_opts.external_quotes {
+        ExternalQuotePolicy::Disallowed => 0u8,
+        ExternalQuotePolicy::Allowed => 1u8,
+    };
+    let resolution_tag = match base_opts.module_resolution {
+        ModuleResolutionPolicy::RegistryOnly => 0u8,
+        ModuleResolutionPolicy::AllowFilesystemFallback => 1u8,
+    };
+    let _ = hasher.update(&[quotes_tag, resolution_tag]);
+    if let Some(dir) = base_opts.contracts_dir.as_deref() {
+        let _ = hasher.update(&[1u8]);
+        update_blake3_len_prefixed(&mut hasher, dir.to_string_lossy().as_bytes());
+    } else {
+        let _ = hasher.update(&[0u8]);
+    }
+    let mod_count = u64::try_from(protocol_modules.entries().len()).unwrap_or(u64::MAX);
+    let _ = hasher.update(&mod_count.to_le_bytes());
+    for (path, entry) in protocol_modules.entries() {
+        update_blake3_len_prefixed(&mut hasher, path.as_bytes());
+        update_blake3_len_prefixed(&mut hasher, entry.sha256.as_bytes());
+    }
+    let mut contracts: Vec<_> = contract_registry.iter_contracts().collect();
+    contracts.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    let contract_count = u64::try_from(contracts.len()).unwrap_or(u64::MAX);
+    let _ = hasher.update(&contract_count.to_le_bytes());
+    for vc in contracts {
+        update_blake3_len_prefixed(&mut hasher, vc.id.as_str().as_bytes());
+        let _ = hasher.update(&vc.chain_id.0.to_le_bytes());
+        let _ = hasher.update(vc.address.as_slice());
+        let _ = hasher.update(vc.codehash.as_slice());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+impl CompileCacheKey {
+    /// Builds a domain-separated, length-prefixed BLAKE3 cache key scoped to `session_key` and
+    /// `env_fingerprint`.
+    #[must_use]
+    pub(crate) fn build(
+        env_fingerprint: &[u8; 32],
+        session_key: &str,
+        path: &str,
+        source: &str,
+        input_bindings: &BTreeMap<String, String>,
+        mode: CompileMode,
+    ) -> Self {
+        let mode_tag = match mode {
+            CompileMode::Check => 0u8,
+            CompileMode::Plan => 1u8,
+        };
+        let mut hasher = blake3::Hasher::new();
+        let _ = hasher.update(b"hpm.api.compile.key.v1\0");
+        let _ = hasher.update(env_fingerprint);
+        let _ = hasher.update(&[mode_tag]);
+        update_blake3_len_prefixed(&mut hasher, session_key.as_bytes());
+        update_blake3_len_prefixed(&mut hasher, path.as_bytes());
+        update_blake3_len_prefixed(&mut hasher, source.as_bytes());
+        let bindings_len = u64::try_from(input_bindings.len()).unwrap_or(u64::MAX);
+        let _ = hasher.update(&bindings_len.to_le_bytes());
+        for (k, v) in input_bindings {
+            update_blake3_len_prefixed(&mut hasher, k.as_bytes());
+            update_blake3_len_prefixed(&mut hasher, v.as_bytes());
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
+/// Immutable cached Stage-1 HCL compilation artifact shared zero-copy across `POST /v1/compile`,
+/// `POST /v1/plan`, `POST /v1/diff`, and `GET /v1/ws` within the same authenticated session.
+#[derive(Debug)]
+pub(crate) struct CachedCompileArtifact {
+    /// Compiled program if Stage-1 compilation succeeded with zero errors.
+    pub(crate) program: Option<Arc<CompiledProgram>>,
+    /// `true` iff compilation emitted at least one error diagnostic.
+    pub(crate) has_errors: bool,
+    /// `true` iff compilation emitted any diagnostic (error, warning, or info).
+    pub(crate) has_diagnostics: bool,
+    /// Pre-built `CompileResponse` with `rendered_diagnostics: None`.
+    pub(crate) response_no_miette: Arc<CompileResponse>,
+    /// Pre-serialized JSON wire bytes for `POST /v1/compile` with `render_miette == false`.
+    pub(crate) response_no_miette_json: Bytes,
+    /// Base byte footprint (`source.len() + response_no_miette_json.len()`).
+    base_bytes: usize,
+    /// Lazily populated pre-serialized JSON wire bytes for `POST /v1/compile` with
+    /// `render_miette == true`.
+    response_miette_json: OnceLock<Bytes>,
+}
+
+impl CachedCompileArtifact {
+    /// Builds a shared artifact from a freshly computed [`CompileOutcome`].
+    #[must_use]
+    pub(crate) fn from_outcome(
+        outcome: CompileOutcome,
+        path: &str,
+        source: &str,
+        render_mode: MietteRenderMode,
+    ) -> Self {
+        let has_errors = outcome.diagnostics.has_errors();
+        let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
+        let response_no_miette = Arc::new(CompileResponse::from_outcome(&outcome, source, None));
+        let response_no_miette_json = serde_json::to_vec(response_no_miette.as_ref())
+            .map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+        let base_bytes = source.len().saturating_add(response_no_miette_json.len());
+        let response_miette_json = OnceLock::new();
+        if !has_diagnostics {
+            let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
+        } else if render_mode == MietteRenderMode::UnicodeNoColor {
+            let rendered = hpm_domain::SourceFile::new(hpm_domain::FileId(0), path, source)
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor));
+            let resp_m = CompileResponse::from_outcome(&outcome, source, rendered);
+            let bytes =
+                serde_json::to_vec(&resp_m).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+            let _ = response_miette_json.set(bytes);
+        }
+        let program = if has_errors {
+            None
+        } else {
+            outcome.program.map(Arc::new)
+        };
+        Self {
+            program,
+            has_errors,
+            has_diagnostics,
+            response_no_miette,
+            response_no_miette_json,
+            base_bytes,
+            response_miette_json,
+        }
+    }
+
+    /// Returns cached JSON bytes for `render_miette: true` if already rendered (O(1) `Bytes::clone`).
+    #[must_use]
+    pub(crate) fn miette_json_bytes(&self) -> Option<Bytes> {
+        let bytes = self.response_miette_json.get()?;
+        Some(Bytes::clone(bytes))
+    }
+
+    /// Returns the total accounted byte footprint of this artifact (base + extra `miette` bytes).
+    #[must_use]
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        let miette_extra = if self.has_diagnostics {
+            self.response_miette_json.get().map_or(0, Bytes::len)
+        } else {
+            0
+        };
+        self.base_bytes.saturating_add(miette_extra)
+    }
+
+    /// Attempts to populate `response_miette_json` once, returning the added byte delta (`0` if
+    /// already initialized).
+    fn set_miette_json_once(&self, bytes: Bytes) -> usize {
+        let len = bytes.len();
+        if self.response_miette_json.set(bytes).is_ok() && self.has_diagnostics {
+            len
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CompileCacheEntry {
+    artifact: Arc<CachedCompileArtifact>,
+    accounted_bytes: usize,
+}
+
+/// Entry-count- and byte-budget-bounded FIFO cache for [`CachedCompileArtifact`].
+#[derive(Debug)]
+struct BoundedCompileCache {
+    max_entries: usize,
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
+    total_bytes: usize,
+    order: VecDeque<CompileCacheKey>,
+    entries: HashMap<CompileCacheKey, CompileCacheEntry>,
+}
+
+impl BoundedCompileCache {
+    fn new(max_entries: usize, max_entry_bytes: usize, max_total_bytes: usize) -> Self {
+        let cap = max_entries.clamp(1, MAX_COMPILE_CACHE_ENTRIES);
+        Self {
+            max_entries: cap,
+            max_entry_bytes: max_entry_bytes.max(1),
+            max_total_bytes: max_total_bytes.max(max_entry_bytes.max(1)),
+            total_bytes: 0,
+            order: VecDeque::with_capacity(cap),
+            entries: HashMap::with_capacity(cap),
+        }
+    }
+
+    fn get(&self, key: &CompileCacheKey) -> Option<Arc<CachedCompileArtifact>> {
+        self.entries.get(key).map(|e| Arc::clone(&e.artifact))
+    }
+
+    fn insert(
+        &mut self,
+        key: CompileCacheKey,
+        artifact: Arc<CachedCompileArtifact>,
+    ) -> (bool, Vec<Arc<CachedCompileArtifact>>) {
+        let entry_bytes = artifact.accounted_bytes();
+        if entry_bytes > self.max_entry_bytes || entry_bytes > self.max_total_bytes {
+            return (false, Vec::new());
+        }
+        let mut evicted = Vec::new();
+        if let Some(prev) = self.entries.get_mut(&key) {
+            let new_total = self
+                .total_bytes
+                .saturating_sub(prev.accounted_bytes)
+                .saturating_add(entry_bytes);
+            if new_total <= self.max_total_bytes {
+                self.total_bytes = new_total;
+                let old_art = core::mem::replace(&mut prev.artifact, artifact);
+                prev.accounted_bytes = entry_bytes;
+                evicted.push(old_art);
+                return (true, evicted);
+            }
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.accounted_bytes);
+                evicted.push(removed.artifact);
+            }
+            self.order.retain(|k| k != &key);
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_total_bytes
+        {
+            let Some(oldest_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.accounted_bytes);
+                evicted.push(removed.artifact);
+            }
+        }
+
+        if self.entries.len() < self.max_entries
+            && self.total_bytes.saturating_add(entry_bytes) <= self.max_total_bytes
+        {
+            self.order.push_back(key);
+            let _ = self.entries.insert(
+                key,
+                CompileCacheEntry {
+                    artifact,
+                    accounted_bytes: entry_bytes,
+                },
+            );
+            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+            (true, evicted)
+        } else {
+            (false, evicted)
+        }
+    }
+
+    /// Attaches lazily rendered `miette` JSON bytes to an existing cached entry iff the resulting
+    /// entry remains within `max_entry_bytes`, evicting oldest OTHER entries if needed to preserve
+    /// `total_bytes <= max_total_bytes`.
+    fn attach_miette_json(
+        &mut self,
+        key: &CompileCacheKey,
+        bytes: Bytes,
+    ) -> (Bytes, Vec<Arc<CachedCompileArtifact>>) {
+        let mut evicted = Vec::new();
+        let Some(existing_entry) = self.entries.get(key) else {
+            return (bytes, evicted);
+        };
+        if let Some(already) = existing_entry.artifact.miette_json_bytes() {
+            return (already, evicted);
+        }
+        let extra_len = if existing_entry.artifact.has_diagnostics {
+            bytes.len()
+        } else {
+            0
+        };
+        let new_entry_bytes = existing_entry.accounted_bytes.saturating_add(extra_len);
+        if new_entry_bytes > self.max_entry_bytes || new_entry_bytes > self.max_total_bytes {
+            return (bytes, evicted);
+        }
+        while self.total_bytes.saturating_add(extra_len) > self.max_total_bytes {
+            let Some(oldest_key) = self.order.pop_front() else {
+                break;
+            };
+            if oldest_key == *key {
+                self.order.push_back(oldest_key);
+                break;
+            }
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.accounted_bytes);
+                evicted.push(removed.artifact);
+            }
+        }
+        if self.total_bytes.saturating_add(extra_len) <= self.max_total_bytes
+            && let Some(entry) = self.entries.get_mut(key)
+        {
+            let added = entry.artifact.set_miette_json_once(Bytes::clone(&bytes));
+            entry.accounted_bytes = entry.accounted_bytes.saturating_add(added);
+            self.total_bytes = self.total_bytes.saturating_add(added);
+            if let Some(cached) = entry.artifact.miette_json_bytes() {
+                return (cached, evicted);
+            }
+        }
+        (bytes, evicted)
+    }
+}
+
 /// Write-epoch-keyed cached result of `CrossChainSagaStore::verify_store_invariants` for `/readyz`.
 #[derive(Debug)]
 struct CachedSagaReadiness {
@@ -339,9 +693,20 @@ struct ApiStateInner {
     runtime: HpmRuntime,
     protocol_modules: ProtocolModuleRegistry,
     /// Cached immutable `CompileMode::Check` options sharing the `Arc`-backed module corpus.
+    ///
+    /// Immutability invariant: `runtime.registry()`, `protocol_modules`, `base_check_compile_options`,
+    /// and `base_plan_compile_options` are strictly immutable after [`ApiState::new`] construction
+    /// (zero interior mutability or setter APIs). `compile_env_fingerprint` binds all of them into
+    /// every [`CompileCacheKey`].
     base_check_compile_options: CompileOptions,
     /// Cached immutable `CompileMode::Plan` options sharing the `Arc`-backed module corpus.
     base_plan_compile_options: CompileOptions,
+    /// Immutable BLAKE3 fingerprint of verified protocol modules, contract registry, and base
+    /// `CompileOptions` policy flags.
+    compile_env_fingerprint: [u8; 32],
+    /// Session-scoped, count- and byte-bounded Stage-1 HCL compile cache shared across
+    /// `/v1/compile`, `/v1/plan`, `/v1/diff`, and `/v1/ws`.
+    compile_cache: RwLock<BoundedCompileCache>,
     protocol_catalog: Arc<ProtocolCatalogResponse>,
     /// Lazily pre-serialized immutable wire JSON bytes for `GET /v1/protocols`.
     protocol_catalog_json: OnceLock<Bytes>,
@@ -410,6 +775,11 @@ impl ApiState {
     ) -> Self {
         let base_check_compile_options = protocol_modules.build_compile_options(CompileMode::Check);
         let base_plan_compile_options = protocol_modules.build_compile_options(CompileMode::Plan);
+        let compile_env_fingerprint = compute_compile_env_fingerprint(
+            &protocol_modules,
+            runtime.registry(),
+            &base_check_compile_options,
+        );
         let protocol_catalog = Arc::new(build_protocol_catalog_with_options(
             &protocol_modules,
             runtime.registry(),
@@ -434,6 +804,12 @@ impl ApiState {
                 protocol_modules,
                 base_check_compile_options,
                 base_plan_compile_options,
+                compile_env_fingerprint,
+                compile_cache: RwLock::new(BoundedCompileCache::new(
+                    MAX_COMPILE_CACHE_ENTRIES,
+                    MAX_COMPILE_CACHE_ENTRY_BYTES,
+                    MAX_COMPILE_CACHE_TOTAL_BYTES,
+                )),
                 protocol_catalog,
                 protocol_catalog_json: OnceLock::new(),
                 metrics,
@@ -689,6 +1065,73 @@ impl ApiState {
     #[must_use]
     pub fn protocol_modules(&self) -> &ProtocolModuleRegistry {
         &self.inner.protocol_modules
+    }
+
+    /// Builds a domain-separated, session-scoped [`CompileCacheKey`] bound to this [`ApiState`]'s
+    /// immutable registry/options environment fingerprint.
+    #[must_use]
+    pub(crate) fn compile_cache_key(
+        &self,
+        session_key: &str,
+        path: &str,
+        source: &str,
+        input_bindings: &BTreeMap<String, String>,
+        mode: CompileMode,
+    ) -> CompileCacheKey {
+        CompileCacheKey::build(
+            &self.inner.compile_env_fingerprint,
+            session_key,
+            path,
+            source,
+            input_bindings,
+            mode,
+        )
+    }
+
+    /// Looks up a session-scoped cached Stage-1 HCL compile artifact (O(1) `Arc::clone`).
+    #[must_use]
+    pub(crate) fn get_cached_compile(
+        &self,
+        key: &CompileCacheKey,
+    ) -> Option<Arc<CachedCompileArtifact>> {
+        let guard = self.inner.compile_cache.read();
+        guard.get(key)
+    }
+
+    /// Inserts a Stage-1 HCL compile artifact into the bounded session-scoped compile cache if its
+    /// accounted byte footprint fits within [`MAX_COMPILE_CACHE_ENTRY_BYTES`], evicting oldest
+    /// entries as needed outside the write lock. Returns `true` iff the entry was cached.
+    pub(crate) fn insert_cached_compile(
+        &self,
+        key: CompileCacheKey,
+        artifact: Arc<CachedCompileArtifact>,
+    ) -> bool {
+        let (stored, evicted) = {
+            let mut guard = self.inner.compile_cache.write();
+            guard.insert(key, artifact)
+        };
+        drop(evicted);
+        stored
+    }
+
+    /// Attaches lazily rendered `miette` JSON wire bytes to an existing cached compile entry
+    /// (enforcing both per-entry and total byte budgets) and returns the wire bytes to send.
+    #[must_use]
+    pub(crate) fn attach_compile_miette_json(&self, key: &CompileCacheKey, bytes: Bytes) -> Bytes {
+        let (out, evicted) = {
+            let mut guard = self.inner.compile_cache.write();
+            guard.attach_miette_json(key, bytes)
+        };
+        drop(evicted);
+        out
+    }
+
+    /// Returns `(entry_count, total_accounted_bytes)` currently held in the compile cache.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn compile_cache_stats(&self) -> (usize, usize) {
+        let guard = self.inner.compile_cache.read();
+        (guard.entries.len(), guard.total_bytes)
     }
 
     /// Borrows the pre-built immutable base [`CompileOptions`] for `mode` (zero allocations;
@@ -1031,4 +1474,220 @@ pub const fn default_base_usdc() -> AssetId {
         Chain::Base,
         alloy_primitives::address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
     )
+}
+
+#[cfg(test)]
+mod compile_cache_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SyntheticDiags {
+        Clean,
+        WithWarning,
+    }
+
+    fn synthetic_artifact(
+        source_len: usize,
+        json_len: usize,
+        diags: SyntheticDiags,
+    ) -> Arc<CachedCompileArtifact> {
+        let has_diagnostics = diags == SyntheticDiags::WithWarning;
+        let response_no_miette = Arc::new(CompileResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            success: true,
+            program_id: None,
+            diagnostics: crate::dto::DiagnosticEnvelopeDto {
+                schema_version: String::from(SCHEMA_VERSION),
+                error_count: 0,
+                warning_count: usize::from(has_diagnostics),
+                diagnostics: Vec::new(),
+            },
+            rendered_diagnostics: None,
+            workspace: None,
+            positions: Vec::new(),
+            actions: Vec::new(),
+            contract_calls: Vec::new(),
+            protocols_used: Vec::new(),
+        });
+        let response_no_miette_json = Bytes::from(vec![b'x'; json_len]);
+        let response_miette_json = OnceLock::new();
+        if !has_diagnostics {
+            let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
+        }
+        Arc::new(CachedCompileArtifact {
+            program: None,
+            has_errors: false,
+            has_diagnostics,
+            response_no_miette,
+            response_no_miette_json,
+            base_bytes: source_len.saturating_add(json_len),
+            response_miette_json,
+        })
+    }
+
+    #[test]
+    fn compile_cache_key_domain_separates_all_inputs_and_prevents_boundary_collisions() {
+        let env_a = [0x11u8; 32];
+        let env_b = [0x22u8; 32];
+        let empty = BTreeMap::new();
+
+        let base = CompileCacheKey::build(
+            &env_a,
+            "session-a",
+            "strategy.hcl",
+            "workspace \"a\" {}",
+            &empty,
+            CompileMode::Check,
+        );
+        let diff_env = CompileCacheKey::build(
+            &env_b,
+            "session-a",
+            "strategy.hcl",
+            "workspace \"a\" {}",
+            &empty,
+            CompileMode::Check,
+        );
+        let diff_session = CompileCacheKey::build(
+            &env_a,
+            "session-b",
+            "strategy.hcl",
+            "workspace \"a\" {}",
+            &empty,
+            CompileMode::Check,
+        );
+        let diff_mode = CompileCacheKey::build(
+            &env_a,
+            "session-a",
+            "strategy.hcl",
+            "workspace \"a\" {}",
+            &empty,
+            CompileMode::Plan,
+        );
+        let diff_path = CompileCacheKey::build(
+            &env_a,
+            "session-a",
+            "other.hcl",
+            "workspace \"a\" {}",
+            &empty,
+            CompileMode::Check,
+        );
+        let diff_source = CompileCacheKey::build(
+            &env_a,
+            "session-a",
+            "strategy.hcl",
+            "workspace \"b\" {}",
+            &empty,
+            CompileMode::Check,
+        );
+
+        assert_ne!(base, diff_env, "env fingerprint must separate keys");
+        assert_ne!(base, diff_session, "session key must separate keys");
+        assert_ne!(base, diff_mode, "compile mode must separate keys");
+        assert_ne!(base, diff_path, "logical path must separate keys");
+        assert_ne!(base, diff_source, "source text must separate keys");
+
+        // Framing/boundary collision tests: length-prefixed hashing prevents ("a","bc") == ("ab","c").
+        let p1 = CompileCacheKey::build(&env_a, "s", "a", "bc", &empty, CompileMode::Check);
+        let p2 = CompileCacheKey::build(&env_a, "s", "ab", "c", &empty, CompileMode::Check);
+        assert_ne!(p1, p2, "path/source boundary must be length-prefixed");
+
+        let mut b1 = BTreeMap::new();
+        let _ = b1.insert(String::from("a"), String::from("bc"));
+        let mut b2 = BTreeMap::new();
+        let _ = b2.insert(String::from("ab"), String::from("c"));
+        let kb1 = CompileCacheKey::build(&env_a, "s", "p", "src", &b1, CompileMode::Check);
+        let kb2 = CompileCacheKey::build(&env_a, "s", "p", "src", &b2, CompileMode::Check);
+        let k_empty = CompileCacheKey::build(&env_a, "s", "p", "src", &empty, CompileMode::Check);
+        assert_ne!(
+            kb1, kb2,
+            "binding key/value boundary must be length-prefixed"
+        );
+        assert_ne!(kb1, k_empty, "non-empty bindings must differ from empty");
+    }
+
+    #[test]
+    fn bounded_compile_cache_enforces_entry_cap_byte_budget_and_oversized_bypass() {
+        let env = [0x33u8; 32];
+        let empty = BTreeMap::new();
+        let mut cache = BoundedCompileCache::new(3, 500, 1_000);
+
+        // 1. Oversized single entry (> max_entry_bytes = 500) must bypass cleanly.
+        let k_huge = CompileCacheKey::build(&env, "s", "p", "huge", &empty, CompileMode::Check);
+        let (stored_huge, _) =
+            cache.insert(k_huge, synthetic_artifact(300, 201, SyntheticDiags::Clean));
+        assert!(!stored_huge, "entry exceeding max_entry_bytes must bypass");
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+
+        // 2. Insert 3 entries of 300 B each (900 B <= 1000 B total, 3 <= 3 count).
+        let k1 = CompileCacheKey::build(&env, "s", "p", "1", &empty, CompileMode::Check);
+        let k2 = CompileCacheKey::build(&env, "s", "p", "2", &empty, CompileMode::Check);
+        let k3 = CompileCacheKey::build(&env, "s", "p", "3", &empty, CompileMode::Check);
+        assert!(
+            cache
+                .insert(k1, synthetic_artifact(100, 200, SyntheticDiags::Clean))
+                .0
+        );
+        assert!(
+            cache
+                .insert(k2, synthetic_artifact(100, 200, SyntheticDiags::Clean))
+                .0
+        );
+        assert!(
+            cache
+                .insert(
+                    k3,
+                    synthetic_artifact(100, 200, SyntheticDiags::WithWarning)
+                )
+                .0
+        );
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.total_bytes, 900);
+
+        // 3. Lazy miette attachment (150 B) pushes total to 1,050 B > 1,000 B -> evicts oldest k1!
+        let (miette_out, evicted) = cache.attach_miette_json(&k3, Bytes::from(vec![b'm'; 150]));
+        assert_eq!(miette_out.len(), 150);
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.get(&k1).is_none(), "oldest entry k1 must be evicted");
+        assert!(cache.get(&k2).is_some());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 750);
+        assert_eq!(
+            cache
+                .get(&k3)
+                .and_then(|a| a.miette_json_bytes())
+                .map(|b| b.len()),
+            Some(150)
+        );
+
+        // 4. Inserting a 450 B entry (750 + 450 = 1200 > 1000) evicts k2 cleanly.
+        let k4 = CompileCacheKey::build(&env, "s", "p", "4", &empty, CompileMode::Check);
+        let (stored_4, evicted_4) =
+            cache.insert(k4, synthetic_artifact(200, 250, SyntheticDiags::Clean));
+        assert!(stored_4);
+        assert_eq!(evicted_4.len(), 1);
+        assert!(cache.get(&k2).is_none());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, 900);
+
+        // 5. Lazy miette that would exceed per-entry cap (300 + 250 = 550 > 500) returns bytes
+        //    without mutating cache or inflating total_bytes.
+        let k5 = CompileCacheKey::build(&env, "s", "p", "5", &empty, CompileMode::Check);
+        assert!(
+            cache
+                .insert(
+                    k5,
+                    synthetic_artifact(100, 200, SyntheticDiags::WithWarning)
+                )
+                .0
+        );
+        let bytes_before = cache.total_bytes;
+        let (oversized_miette, _) = cache.attach_miette_json(&k5, Bytes::from(vec![b'z'; 250]));
+        assert_eq!(oversized_miette.len(), 250);
+        assert_eq!(cache.total_bytes, bytes_before);
+        assert!(
+            cache.get(&k5).and_then(|a| a.miette_json_bytes()).is_none(),
+            "oversized lazy miette must not be stored"
+        );
+    }
 }

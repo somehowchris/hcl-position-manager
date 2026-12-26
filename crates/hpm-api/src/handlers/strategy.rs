@@ -71,7 +71,10 @@ use crate::error::{
 use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
-use crate::state::{ApiState, CachedExecution, CachedPlan, LatestReviewRecord};
+use crate::state::{
+    ApiState, CachedCompileArtifact, CachedExecution, CachedPlan, CompileCacheKey,
+    LatestReviewRecord, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
+};
 use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
 /// Canonical Multicall3 deployment address across Ethereum Mainnet and Base.
@@ -101,9 +104,97 @@ const DEFAULT_SIM_SENDER: Address = address!("0x7a93c4e28b1f6d045e39a7c12d84f06b
 const DEFAULT_SIM_COINBASE: Address = address!("0x4d18f7b02c95e3a618d40f2b7c6e91a38504d2f9");
 const LOCAL_SIM_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b421a9c7");
 
-/// Stage-1 HCL compilation endpoint (`POST /v1/compile`).
-///
-/// Compiles strategy HCL via the verified `ADR-025` `ProtocolModuleRegistry` + `hpm-hcl`,
+fn json_bytes_ok_response(bytes: Bytes) -> Response {
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+fn compile_and_cache_json(
+    state: &ApiState,
+    cache_key: CompileCacheKey,
+    req: CompileRequest,
+    mode: CompileMode,
+) -> Bytes {
+    let path = req.path.as_deref().unwrap_or("strategy.hcl");
+    let render_mode = if req.render_miette {
+        MietteRenderMode::UnicodeNoColor
+    } else {
+        MietteRenderMode::Disabled
+    };
+    let outcome = if req.input_bindings.is_empty() {
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(mode),
+        )
+    } else {
+        let opts = state.compile_options_with_bindings(mode, req.input_bindings);
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    };
+
+    if let Some(existing) = state.get_cached_compile(&cache_key) {
+        if render_mode == MietteRenderMode::UnicodeNoColor {
+            if let Some(already) = existing.miette_json_bytes() {
+                return already;
+            }
+            let src = req.source.as_str();
+            let rendered = if outcome.diagnostics.diagnostics.is_empty() {
+                None
+            } else {
+                SourceFile::new(FileId(0), path, src).ok().map(|sf| {
+                    render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor)
+                })
+            };
+            let resp_m = CompileResponse::from_outcome(&outcome, src, rendered);
+            let bytes =
+                serde_json::to_vec(&resp_m).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+            return state.attach_compile_miette_json(&cache_key, bytes);
+        }
+        return Bytes::clone(&existing.response_no_miette_json);
+    }
+
+    if req.source.len() > MAX_COMPILE_CACHE_ENTRY_BYTES {
+        let rendered = if render_mode == MietteRenderMode::UnicodeNoColor
+            && !outcome.diagnostics.diagnostics.is_empty()
+        {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        let resp = CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered);
+        return serde_json::to_vec(&resp).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+    }
+
+    let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+        outcome,
+        path,
+        req.source.as_str(),
+        render_mode,
+    ));
+    let out_bytes = if render_mode == MietteRenderMode::UnicodeNoColor {
+        artifact
+            .miette_json_bytes()
+            .unwrap_or_else(|| Bytes::clone(&artifact.response_no_miette_json))
+    } else {
+        Bytes::clone(&artifact.response_no_miette_json)
+    };
+    let _ = state.insert_cached_compile(cache_key, artifact);
+    out_bytes
+}
+
+/// Compiles an HCL strategy via `POST /v1/compile`,
 /// returning `ProgramId`, structured `miette`-compatible diagnostics with spans, positions,
 /// IR actions, and concrete `contract_calls`.
 ///
@@ -123,10 +214,13 @@ const LOCAL_SIM_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b42
 pub async fn post_compile(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
     Json(req): Json<CompileRequest>,
-) -> Result<Json<CompileResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let started = Instant::now();
     let trace_id = extract_trace_id(ext.as_ref());
+    let session_key =
+        session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let instance = String::from("/v1/compile");
 
     if req.source.trim().is_empty() {
@@ -140,6 +234,27 @@ pub async fn post_compile(
     }
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
+    let path_str = req.path.as_deref().unwrap_or("strategy.hcl");
+    let cache_key = state.compile_cache_key(
+        session_key.as_str(),
+        path_str,
+        req.source.as_str(),
+        &req.input_bindings,
+        mode,
+    );
+    if let Some(cached) = state.get_cached_compile(&cache_key) {
+        let maybe_bytes = if req.render_miette {
+            cached.miette_json_bytes()
+        } else {
+            Some(Bytes::clone(&cached.response_no_miette_json))
+        };
+        if let Some(bytes) = maybe_bytes {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics().record_hcl_compile(elapsed_us);
+            return Ok(json_bytes_ok_response(bytes));
+        }
+    }
+
     let permit = state
         .acquire_cpu_permit()
         .await
@@ -150,33 +265,9 @@ pub async fn post_compile(
             trace_id: String::from(trace_id.as_str()),
         })?;
     let worker_state = state.share();
-    let compiled = tokio::task::spawn_blocking(move || {
+    let body_bytes = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let path = req.path.as_deref().unwrap_or("strategy.hcl");
-        let outcome = if req.input_bindings.is_empty() {
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                worker_state.base_compile_options(mode),
-            )
-        } else {
-            let opts = worker_state.compile_options_with_bindings(mode, req.input_bindings);
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                &opts,
-            )
-        };
-        let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
-            SourceFile::new(FileId(0), path, req.source.as_str())
-                .ok()
-                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
-        } else {
-            None
-        };
-        CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered)
+        compile_and_cache_json(&worker_state, cache_key, req, mode)
     })
     .await
     .map_err(|err| ApiError::Internal {
@@ -189,7 +280,7 @@ pub async fn post_compile(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_hcl_compile(elapsed_us);
 
-    Ok(Json(compiled))
+    Ok(json_bytes_ok_response(body_bytes))
 }
 
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
@@ -256,53 +347,94 @@ pub async fn post_plan(
             let _permit = permit;
             let state = worker_state;
             let path = req.path.as_deref().unwrap_or("strategy.hcl");
-            let (outcome, input_bindings) = if req.input_bindings.is_empty() {
-                let outcome = compile_str(
-                    path,
-                    req.source.as_str(),
-                    Some(state.runtime().registry()),
-                    state.base_compile_options(CompileMode::Check),
-                );
-                (outcome, req.input_bindings)
+            let cache_key = state.compile_cache_key(
+                session_key.as_str(),
+                path,
+                req.source.as_str(),
+                &req.input_bindings,
+                CompileMode::Check,
+            );
+            // Reuse cached `Arc<CompiledProgram>` ONLY when Stage-1 emitted zero diagnostics
+            // (zero errors AND zero warnings), preserving full warning fidelity in
+            // `PlanAndRouteRequest.initial_diagnostics` without cloning `Diagnostic` values.
+            let (program, input_bindings, initial_diagnostics) = if let Some(cached) =
+                state.get_cached_compile(&cache_key)
+                && !cached.has_diagnostics
+                && let Some(prog) = cached.program.as_ref()
+            {
+                (Arc::clone(prog), req.input_bindings, Vec::new())
             } else {
-                let opts =
-                    state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-                let outcome = compile_str(
-                    path,
-                    req.source.as_str(),
-                    Some(state.runtime().registry()),
-                    &opts,
-                );
-                (outcome, opts.input_bindings)
+                let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+                    let outcome = compile_str(
+                        path,
+                        req.source.as_str(),
+                        Some(state.runtime().registry()),
+                        state.base_compile_options(CompileMode::Check),
+                    );
+                    (outcome, req.input_bindings)
+                } else {
+                    let opts =
+                        state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                    let outcome = compile_str(
+                        path,
+                        req.source.as_str(),
+                        Some(state.runtime().registry()),
+                        &opts,
+                    );
+                    (outcome, opts.input_bindings)
+                };
+                if outcome.diagnostics.has_errors() {
+                    return Err(ApiError::Unprocessable {
+                        diag_code: outcome
+                            .diagnostics
+                            .diagnostics
+                            .first()
+                            .map_or(DiagCode::E0001, |d| d.code),
+                        title: "HCL Compilation Failed During Planning",
+                        detail: format!(
+                            "strategy failed compilation with {} diagnostic(s)",
+                            outcome.diagnostics.diagnostics.len()
+                        ),
+                        instance,
+                        trace_id,
+                        diagnostics: outcome.diagnostics.diagnostics,
+                    });
+                }
+                if outcome.diagnostics.diagnostics.is_empty()
+                    && req.source.len() <= MAX_COMPILE_CACHE_ENTRY_BYTES
+                {
+                    let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+                        outcome,
+                        path,
+                        req.source.as_str(),
+                        MietteRenderMode::Disabled,
+                    ));
+                    let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
+                        return Err(ApiError::Unprocessable {
+                            diag_code: DiagCode::E0001,
+                            title: "HCL Compilation Produced No Program",
+                            detail: String::from("compiler returned no CompiledProgram"),
+                            instance,
+                            trace_id,
+                            diagnostics: Vec::new(),
+                        });
+                    };
+                    let _ = state.insert_cached_compile(cache_key, artifact);
+                    (prog, input_bindings, Vec::new())
+                } else {
+                    let Some(prog) = outcome.program.map(Arc::new) else {
+                        return Err(ApiError::Unprocessable {
+                            diag_code: DiagCode::E0001,
+                            title: "HCL Compilation Produced No Program",
+                            detail: String::from("compiler returned no CompiledProgram"),
+                            instance,
+                            trace_id,
+                            diagnostics: outcome.diagnostics.diagnostics,
+                        });
+                    };
+                    (prog, input_bindings, outcome.diagnostics.diagnostics)
+                }
             };
-            if outcome.diagnostics.has_errors() {
-                return Err(ApiError::Unprocessable {
-                    diag_code: outcome
-                        .diagnostics
-                        .diagnostics
-                        .first()
-                        .map_or(DiagCode::E0001, |d| d.code),
-                    title: "HCL Compilation Failed During Planning",
-                    detail: format!(
-                        "strategy failed compilation with {} diagnostic(s)",
-                        outcome.diagnostics.diagnostics.len()
-                    ),
-                    instance,
-                    trace_id,
-                    diagnostics: outcome.diagnostics.diagnostics,
-                });
-            }
-            let Some(program) = outcome.program else {
-                return Err(ApiError::Unprocessable {
-                    diag_code: DiagCode::E0001,
-                    title: "HCL Compilation Produced No Program",
-                    detail: String::from("compiler returned no CompiledProgram"),
-                    instance,
-                    trace_id,
-                    diagnostics: outcome.diagnostics.diagnostics,
-                });
-            };
-            let program = Arc::new(program);
 
             let target = if let Some(raw_backend) = req.backend.as_deref() {
                 let Some(parsed) = parse_execution_target_label(raw_backend) else {
@@ -373,7 +505,7 @@ pub async fn post_plan(
                 );
             }
 
-            let has_compile_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
+            let has_compile_diagnostics = !initial_diagnostics.is_empty();
             let planned = state
                 .runtime()
                 .plan_and_route(PlanAndRouteRequest {
@@ -391,7 +523,7 @@ pub async fn post_plan(
                         )
                     })?,
                     planner_config: Some(planner_cfg),
-                    initial_diagnostics: outcome.diagnostics.diagnostics,
+                    initial_diagnostics,
                     route_request: None,
                     pool_snapshot: None,
                 })
@@ -1547,6 +1679,18 @@ pub async fn get_latest_review(
     })
 }
 
+#[derive(Serialize)]
+struct DiffResponseView<'a> {
+    schema_version: &'static str,
+    program_id: &'a str,
+    to_create: usize,
+    to_update: usize,
+    to_destroy: usize,
+    unchanged: usize,
+    entries: &'a [PositionDiffEntryDto],
+    diagnostics: &'a DiagnosticEnvelopeDto,
+}
+
 /// Terraform-style live vs target state diff (`POST /v1/diff`).
 ///
 /// # Errors
@@ -1571,9 +1715,12 @@ pub async fn get_latest_review(
 pub async fn post_diff(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
     Json(req): Json<DiffRequest>,
 ) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
+    let session_key =
+        session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let instance = String::from("/v1/diff");
 
     if req.source.trim().is_empty() {
@@ -1601,49 +1748,98 @@ pub async fn post_diff(
     let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         let path = req.path.as_deref().unwrap_or("strategy.hcl");
-        let outcome = if req.input_bindings.is_empty() {
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                worker_state.base_compile_options(CompileMode::Check),
+        let cache_key = worker_state.compile_cache_key(
+            session_key.as_str(),
+            path,
+            req.source.as_str(),
+            &req.input_bindings,
+            CompileMode::Check,
+        );
+        let (program, cached_resp_holder, owned_diagnostics): (
+            Arc<CompiledProgram>,
+            Option<Arc<CompileResponse>>,
+            Option<DiagnosticEnvelopeDto>,
+        ) = if let Some(cached) = worker_state.get_cached_compile(&cache_key)
+            && !cached.has_errors
+            && let Some(prog) = cached.program.as_ref()
+        {
+            (
+                Arc::clone(prog),
+                Some(Arc::clone(&cached.response_no_miette)),
+                None,
             )
         } else {
-            let opts =
-                worker_state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                &opts,
-            )
-        };
-        if outcome.diagnostics.has_errors() {
-            return Err(ApiError::Unprocessable {
-                diag_code: outcome
-                    .diagnostics
-                    .diagnostics
-                    .first()
-                    .map_or(DiagCode::E0001, |d| d.code),
-                title: "HCL Compilation Failed During Diff",
-                detail: format!(
-                    "target strategy failed compilation with {} diagnostic(s)",
-                    outcome.diagnostics.diagnostics.len()
-                ),
-                instance,
-                trace_id,
-                diagnostics: outcome.diagnostics.diagnostics,
-            });
-        }
-        let Some(program) = outcome.program else {
-            return Err(ApiError::Unprocessable {
-                diag_code: DiagCode::E0001,
-                title: "HCL Compilation Produced No Program",
-                detail: String::from("compiler returned no CompiledProgram"),
-                instance,
-                trace_id,
-                diagnostics: outcome.diagnostics.diagnostics,
-            });
+            let outcome = if req.input_bindings.is_empty() {
+                compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(worker_state.runtime().registry()),
+                    worker_state.base_compile_options(CompileMode::Check),
+                )
+            } else {
+                let opts = worker_state
+                    .compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(worker_state.runtime().registry()),
+                    &opts,
+                )
+            };
+            if outcome.diagnostics.has_errors() {
+                return Err(ApiError::Unprocessable {
+                    diag_code: outcome
+                        .diagnostics
+                        .diagnostics
+                        .first()
+                        .map_or(DiagCode::E0001, |d| d.code),
+                    title: "HCL Compilation Failed During Diff",
+                    detail: format!(
+                        "target strategy failed compilation with {} diagnostic(s)",
+                        outcome.diagnostics.diagnostics.len()
+                    ),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            }
+            if req.source.len() <= MAX_COMPILE_CACHE_ENTRY_BYTES {
+                let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+                    outcome,
+                    path,
+                    req.source.as_str(),
+                    MietteRenderMode::Disabled,
+                ));
+                let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
+                    return Err(ApiError::Unprocessable {
+                        diag_code: DiagCode::E0001,
+                        title: "HCL Compilation Produced No Program",
+                        detail: String::from("compiler returned no CompiledProgram"),
+                        instance,
+                        trace_id,
+                        diagnostics: Vec::new(),
+                    });
+                };
+                let resp_arc = Arc::clone(&artifact.response_no_miette);
+                let _ = worker_state.insert_cached_compile(cache_key, artifact);
+                (prog, Some(resp_arc), None)
+            } else {
+                let Some(prog) = outcome.program.map(Arc::new) else {
+                    return Err(ApiError::Unprocessable {
+                        diag_code: DiagCode::E0001,
+                        title: "HCL Compilation Produced No Program",
+                        detail: String::from("compiler returned no CompiledProgram"),
+                        instance,
+                        trace_id,
+                        diagnostics: outcome.diagnostics.diagnostics,
+                    });
+                };
+                let diag_dto = DiagnosticEnvelopeDto::from_domain(
+                    &outcome.diagnostics,
+                    Some(req.source.as_str()),
+                );
+                (prog, None, Some(diag_dto))
+            }
         };
 
         let desired_targets = derive_desired_position_targets(&program);
@@ -1682,8 +1878,17 @@ pub async fn post_diff(
         }
 
         let program_id = format!("{:#x}", program.program_id.0);
-        let diagnostics =
-            DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(req.source.as_str()));
+        let fallback_empty_diag = DiagnosticEnvelopeDto {
+            schema_version: String::from(SCHEMA_VERSION),
+            error_count: 0,
+            warning_count: 0,
+            diagnostics: Vec::new(),
+        };
+        let diagnostics: &DiagnosticEnvelopeDto = cached_resp_holder
+            .as_deref()
+            .map(|resp| &resp.diagnostics)
+            .or(owned_diagnostics.as_ref())
+            .unwrap_or(&fallback_empty_diag);
 
         if let Some(explicit) = req.observed_positions.as_deref() {
             let mut explicit_dedup: BTreeMap<&str, (&ObservedPositionInput, U256)> =
@@ -1729,14 +1934,14 @@ pub async fn post_diff(
                     });
                 }
             }
-            serde_json::to_vec(&DiffResponse {
-                schema_version: String::from(SCHEMA_VERSION),
-                program_id,
+            serde_json::to_vec(&DiffResponseView {
+                schema_version: SCHEMA_VERSION,
+                program_id: program_id.as_str(),
                 to_create: counts.to_create,
                 to_update: counts.to_update,
                 to_destroy: counts.to_destroy,
                 unchanged: counts.unchanged,
-                entries,
+                entries: entries.as_slice(),
                 diagnostics,
             })
             .map_err(|err| ApiError::Internal {
@@ -1811,7 +2016,7 @@ pub async fn post_diff(
                 &desired_entries,
                 &destroyed_ranges,
                 destroyed_bytes,
-                &diagnostics,
+                diagnostics,
             )
             .map_err(|err| ApiError::Internal {
                 diag_code: DiagCode::E8001,
@@ -3983,5 +4188,373 @@ call "wrap_eth" {
             .await;
             assert_eq!(sim.report.approval_digest, sim_plan.report.approval_digest);
         }
+    }
+
+    async fn post_authed_raw(
+        app: axum::Router,
+        token: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> (StatusCode, Vec<u8>) {
+        use axum::body::Body;
+        use axum::http::{Method, Request, header};
+        use tower::ServiceExt as _;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::SESSION_HEADER, token)
+            .body(Body::from(payload.to_string()))
+            .expect("request");
+        let resp = app.oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body bytes");
+        (status, bytes.to_vec())
+    }
+
+    fn build_compile_cache_test_state(token: &str) -> ApiState {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState")
+    }
+
+    const TEST_WARNING_UNBOUND_INPUT_HCL: &str = r#"
+workspace "warn_unbound_input" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+input "required_wei" {
+  type = "uint256"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "weth_direct" {
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}
+call "wrap_eth" {
+  chain = "base"
+  call  = weth_direct::deposit()
+  value = 100000000000000000
+}
+"#;
+
+    #[tokio::test]
+    async fn compile_cache_byte_exact_parity_across_compile_plan_and_diff() {
+        let token = "unit-cache-parity-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = format!("{token}:0123456789abcdef");
+
+        // 1. POST /v1/compile cold miss vs warm hit (render_miette false & true) are byte-exact.
+        let (st1, compile_cold) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        let (st2, compile_warm) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(compile_cold, compile_warm);
+
+        let (st3, compile_miette) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl", "render_miette": true }),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(compile_cold, compile_miette);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // 2. POST /v1/plan warm hit matches a completely fresh cold ApiState byte-for-byte.
+        let (plan_warm_st, plan_warm) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl" }),
+        )
+        .await;
+        assert_eq!(plan_warm_st, StatusCode::OK);
+        let fresh_plan_app = crate::build_router(build_compile_cache_test_state(token));
+        let (plan_cold_st, plan_cold) = post_authed_raw(
+            fresh_plan_app,
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl" }),
+        )
+        .await;
+        assert_eq!(plan_cold_st, StatusCode::OK);
+        assert_eq!(plan_warm, plan_cold);
+
+        // 3. POST /v1/diff warm hit matches fresh cold ApiState byte-for-byte (both explicit
+        //    observed_positions AND server snapshot paths).
+        let explicit_obs = serde_json::json!([
+            {
+                "position_id": "legacy_pos",
+                "chain": "base",
+                "protocol": "aave_v3",
+                "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "receipt_amount_raw": "5000000"
+            }
+        ]);
+        for payload in [
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl" }),
+            serde_json::json!({
+                "source": TEST_CACHED_PLAN_WETH_HCL,
+                "path": "weth.hcl",
+                "observed_positions": explicit_obs
+            }),
+        ] {
+            let (diff_warm_st, diff_warm) =
+                post_authed_raw(app.clone(), &session, "/v1/diff", payload.clone()).await;
+            assert_eq!(diff_warm_st, StatusCode::OK);
+            let fresh_diff_app = crate::build_router(build_compile_cache_test_state(token));
+            let (diff_cold_st, diff_cold) =
+                post_authed_raw(fresh_diff_app, &session, "/v1/diff", payload).await;
+            assert_eq!(diff_cold_st, StatusCode::OK);
+            assert_eq!(diff_warm, diff_cold);
+        }
+    }
+
+    #[tokio::test]
+    async fn compile_cache_isolates_sessions_and_distinguishes_mode_vars_path_and_miette() {
+        let token = "unit-cache-iso-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session_a = format!("{token}:1111111111111111");
+        let session_b = format!("{token}:2222222222222222");
+
+        // Session A warms cache -> 1 entry.
+        let (sa, bytes_a) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(sa, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // Session B with identical payload MUST miss cache (2 entries) and return identical JSON.
+        let (sb, bytes_b) = post_authed_raw(
+            app.clone(),
+            &session_b,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(sb, StatusCode::OK);
+        assert_eq!(bytes_a, bytes_b);
+        assert_eq!(state.compile_cache_stats().0, 2);
+
+        // Same session with render_miette: true populates miette on the same entry (still 2 entries)
+        // and includes rendered_diagnostics while render_miette: false keeps it null.
+        let (sm, bytes_miette) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": true }),
+        )
+        .await;
+        assert_eq!(sm, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 2);
+        let parsed_no_m: CompileResponse = serde_json::from_slice(&bytes_a).expect("parse");
+        let parsed_m: CompileResponse = serde_json::from_slice(&bytes_miette).expect("parse");
+        assert!(parsed_no_m.rendered_diagnostics.is_none());
+        assert!(parsed_m.rendered_diagnostics.is_some());
+        assert!(parsed_m.diagnostics.warning_count >= 1);
+
+        // Same source in mode="plan" fails closed on unbound input (E2006) -> distinct entry (3).
+        let (sp, bytes_plan_mode) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "plan" }),
+        )
+        .await;
+        assert_eq!(sp, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 3);
+        let parsed_plan: CompileResponse = serde_json::from_slice(&bytes_plan_mode).expect("parse");
+        assert!(!parsed_plan.success);
+        assert!(parsed_plan.diagnostics.error_count > 0);
+
+        // Providing input_bindings resolves the warning -> distinct entry (4) with 0 warnings.
+        let (sv, bytes_bound) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({
+                "source": TEST_WARNING_UNBOUND_INPUT_HCL,
+                "path": "a.hcl",
+                "mode": "plan",
+                "input_bindings": { "required_wei": "100" }
+            }),
+        )
+        .await;
+        assert_eq!(sv, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 4);
+        let parsed_bound: CompileResponse = serde_json::from_slice(&bytes_bound).expect("parse");
+        assert!(parsed_bound.success);
+        assert_eq!(parsed_bound.diagnostics.error_count, 0);
+        assert_eq!(parsed_bound.diagnostics.warning_count, 0);
+
+        // Different logical path creates distinct entry (5).
+        let (spath, _) = post_authed_raw(
+            app,
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "b.hcl", "mode": "check" }),
+        )
+        .await;
+        assert_eq!(spath, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 5);
+    }
+
+    #[tokio::test]
+    async fn compile_cache_preserves_warnings_and_errors_verbatim_in_plan_and_diff() {
+        let token = "unit-cache-warn-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = format!("{token}:abcdef0123456789");
+
+        // Warm cache with warning-bearing HCL (unbound input -> W2005 in check mode).
+        let (sc, _) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+        )
+        .await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // POST /v1/plan MUST preserve the exact W2005 warning diagnostic byte-for-byte vs uncached.
+        let (plan_warm_st, plan_warm) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+        )
+        .await;
+        let fresh_plan = crate::build_router(build_compile_cache_test_state(token));
+        let (plan_cold_st, plan_cold) = post_authed_raw(
+            fresh_plan,
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+        )
+        .await;
+        assert_eq!(plan_warm_st, StatusCode::OK);
+        assert_eq!(plan_cold_st, StatusCode::OK);
+        assert_eq!(plan_warm, plan_cold);
+        let plan_dto: PlanApiResponse = serde_json::from_slice(&plan_warm).expect("plan dto");
+        assert!(
+            plan_dto.diagnostics.warning_count >= 1,
+            "plan must preserve W2005 warning diagnostic"
+        );
+
+        // POST /v1/diff (server snapshot + explicit observed) MUST preserve exact W2005 warnings.
+        let explicit_obs = serde_json::json!([
+            {
+                "position_id": "warn_obs",
+                "chain": "base",
+                "protocol": "aave_v3",
+                "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "receipt_amount_raw": "1000"
+            }
+        ]);
+        for payload in [
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+            serde_json::json!({
+                "source": TEST_WARNING_UNBOUND_INPUT_HCL,
+                "path": "warn.hcl",
+                "observed_positions": explicit_obs
+            }),
+        ] {
+            let (diff_warm_st, diff_warm) =
+                post_authed_raw(app.clone(), &session, "/v1/diff", payload.clone()).await;
+            let fresh_diff = crate::build_router(build_compile_cache_test_state(token));
+            let (diff_cold_st, diff_cold) =
+                post_authed_raw(fresh_diff, &session, "/v1/diff", payload).await;
+            assert_eq!(diff_warm_st, StatusCode::OK);
+            assert_eq!(diff_cold_st, StatusCode::OK);
+            assert_eq!(diff_warm, diff_cold);
+            let diff_dto: DiffResponse = serde_json::from_slice(&diff_warm).expect("diff dto");
+            assert!(
+                diff_dto.diagnostics.warning_count >= 1,
+                "diff must preserve W2005 warning diagnostic"
+            );
+        }
+
+        // Error-bearing HCL cached via /v1/compile must still yield HTTP 422 on /v1/plan & /v1/diff.
+        let bad_hcl = "unknown_block \"broken\" { bad_attr = 1 }";
+        let (sb_c, _) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
+        )
+        .await;
+        assert_eq!(sb_c, StatusCode::OK);
+        let (sb_p, _) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
+        )
+        .await;
+        let (sb_d, _) = post_authed_raw(
+            app,
+            &session,
+            "/v1/diff",
+            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
+        )
+        .await;
+        assert_eq!(sb_p, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(sb_d, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
