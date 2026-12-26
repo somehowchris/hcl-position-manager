@@ -189,7 +189,9 @@ test("LiveDependencyGraph SSR renders single-tablist-safe ARIA group, CVD+ disti
   assert.equal(zeroTabs.length, 1);
 });
 
-test("LiveDependencyGraph SSR renders dimmed last-valid-graph banner and Swiss-German de-CH copy", () => {
+test("LiveDependencyGraph SSR renders dimmed last-valid-graph banner and Swiss-German de-CH copy", async () => {
+  const { loadDeChCatalog } = await import("@/lib/i18n/messages");
+  await loadDeChCatalog();
   const html = renderGraphHtml({ locale: "de-CH", isStale: true, staleErrorLine: 19 });
   assert.ok(html.includes('data-stale-graph="true"'));
   assert.ok(html.includes('data-testid="score-graph-stale-banner"'));
