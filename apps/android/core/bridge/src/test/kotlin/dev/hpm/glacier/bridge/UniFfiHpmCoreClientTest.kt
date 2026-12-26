@@ -833,6 +833,8 @@ class UniFfiHpmCoreClientTest {
         var theme: String = "light"
         var privacy: String = "visible"
         var lastCommandJson: String? = null
+        private var nextSubscriptionId: Long = 1L
+        private val revisionListeners: LinkedHashMap<Long, (Long, Int, String) -> Unit> = linkedMapOf()
 
         override val abiVersion: String = "test-0.1"
         override val watchSnapshotMaxBytes: Int = HpmCoreBridge.WATCH_SNAPSHOT_MAX_BYTES
@@ -849,12 +851,17 @@ class UniFfiHpmCoreClientTest {
                     privacy = if (privacy == "visible") "redacted" else "visible"
                 }
             }
-            return NativeDispatchOutput(
+            val result = NativeDispatchOutput(
                 revision = revision,
                 dirtyMask = 1,
                 dirtySlicesJson = "[\"shell\"]",
                 effectsJson = nextEffectsJson,
             )
+            val listeners = synchronized(revisionListeners) { revisionListeners.values.toList() }
+            for (listener in listeners) {
+                listener(result.revision, result.dirtyMask, result.dirtySlicesJson)
+            }
+            return result
         }
 
         override fun snapshotJson(): String = snapshotProvider(revision, route, theme, privacy)
@@ -869,13 +876,14 @@ class UniFfiHpmCoreClientTest {
         override fun exportWatchSnapshotV1(): ByteArray = byteArrayOf()
         override fun subscribeRevisions(
             onRevision: (revision: Long, dirtyMask: Int, dirtySlicesJson: String) -> Unit,
-        ): Long {
+        ): Long = synchronized(revisionListeners) {
             val id = nextSubscriptionId++
             revisionListeners[id] = onRevision
-            return id
+            id
         }
-        override fun unsubscribeRevisions(subscriptionId: Long): Boolean =
+        override fun unsubscribeRevisions(subscriptionId: Long): Boolean = synchronized(revisionListeners) {
             revisionListeners.remove(subscriptionId) != null
+        }
         override fun openJournal(path: String): HpmJournalBridge = error("unused in unit test")
         override fun deriveHpmLinkSas(
             initiatorPk: ByteArray,
@@ -1054,7 +1062,8 @@ class UniFfiHpmCoreClientTest {
                 }
             }
             // Mirror native `HpmCoreHandle::dispatch_json` synchronous observer notification before return.
-            for (listener in revisionListeners.values.toList()) {
+            val listeners = synchronized(revisionListeners) { revisionListeners.values.toList() }
+            for (listener in listeners) {
                 listener(result.revision, result.dirtyMask, result.dirtySlicesJson)
             }
             return result
@@ -1098,13 +1107,14 @@ class UniFfiHpmCoreClientTest {
         override fun exportWatchSnapshotV1(): ByteArray = byteArrayOf()
         override fun subscribeRevisions(
             onRevision: (revision: Long, dirtyMask: Int, dirtySlicesJson: String) -> Unit,
-        ): Long {
+        ): Long = synchronized(revisionListeners) {
             val id = nextSubscriptionId++
             revisionListeners[id] = onRevision
-            return id
+            id
         }
-        override fun unsubscribeRevisions(subscriptionId: Long): Boolean =
+        override fun unsubscribeRevisions(subscriptionId: Long): Boolean = synchronized(revisionListeners) {
             revisionListeners.remove(subscriptionId) != null
+        }
         override fun openJournal(path: String): HpmJournalBridge = error("unused in unit test")
         override fun verifyHpmLinkEnvelope(
             sharedKey: ByteArray,
