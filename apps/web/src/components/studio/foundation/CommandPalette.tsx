@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
 import { Action, Block, Icon, Ledger, Lock, Paper, type Option, type Specimen } from "./shared";
 import { DemoScore } from "./DemoScore";
 import "./shell.css";
@@ -6,15 +6,70 @@ import "./shell.css";
 export const destinations = ["Fleet", "Strata", "History", "Score", "Rail", "Review"] as const;
 export type Destination = (typeof destinations)[number];
 
-interface Command {
-  label: string;
-  destination: Destination;
-  group: string;
-  shortcut: string;
-  detail?: "export" | "costs";
+export interface PaletteCommand {
+  readonly label: string;
+  readonly destination: Destination;
+  readonly group: string;
+  readonly shortcut: string;
+  readonly detail?: "export" | "costs";
 }
 
-const commands: Command[] = [
+export interface PaletteGroupedSection<T extends PaletteCommand = PaletteCommand> {
+  readonly group: string;
+  readonly entries: readonly { readonly item: T; readonly index: number; readonly isRecent: boolean }[];
+}
+
+export function orderPaletteCommands<T extends PaletteCommand>(
+  allCommands: readonly T[],
+  option: Option,
+  recentRankMap: ReadonlyMap<Destination, number>,
+): readonly T[] {
+  const ordered = [...allCommands];
+  if (option === "B") {
+    const fallbackRank = recentRankMap.size;
+    ordered.sort((a, b) => {
+      const ra = a.detail ? fallbackRank : (recentRankMap.get(a.destination) ?? fallbackRank);
+      const rb = b.detail ? fallbackRank : (recentRankMap.get(b.destination) ?? fallbackRank);
+      return ra - rb;
+    });
+  } else if (option === "C") {
+    ordered.reverse();
+  }
+  return ordered;
+}
+
+export function filterPaletteCommands<T extends PaletteCommand>(
+  ordered: readonly T[],
+  query: string,
+): readonly T[] {
+  const normalized = query.toLowerCase().trim();
+  if (normalized.length === 0) return ordered;
+  return ordered.filter((c) => c.label.toLowerCase().includes(normalized));
+}
+
+export function groupPaletteCommands<T extends PaletteCommand>(
+  results: readonly T[],
+  recentRankMap: ReadonlyMap<Destination, number>,
+): readonly PaletteGroupedSection<T>[] {
+  const byGroup = new Map<string, { readonly item: T; readonly index: number; readonly isRecent: boolean }[]>();
+  for (let i = 0; i < results.length; i += 1) {
+    const item = results[i]!;
+    const isRecent = !item.detail && recentRankMap.has(item.destination);
+    let bucket = byGroup.get(item.group);
+    if (!bucket) {
+      bucket = [];
+      byGroup.set(item.group, bucket);
+    }
+    bucket.push({ item, index: i, isRecent });
+  }
+  const sections: PaletteGroupedSection<T>[] = [];
+  for (const [group, entries] of byGroup) {
+    sections.push({ group, entries });
+  }
+  return sections;
+}
+
+const commands: PaletteCommand[] = [
   ...destinations.map((destination, i) => ({
     label: destination === "Score" ? "Open Score · Strategy editor" : destination === "Rail" ? "Open Rail map" : `Open ${destination}`,
     destination, group: "Destinations", shortcut: String(i + 1),
@@ -25,7 +80,7 @@ const commands: Command[] = [
 
 export function Launcher({ option, go, restoreOnCancel }: {
   option: Option;
-  go: (destination: Destination, detail?: Command["detail"]) => void;
+  go: (destination: Destination, detail?: PaletteCommand["detail"]) => void;
   restoreOnCancel?: boolean;
 }) {
   const id = useId();
@@ -33,16 +88,28 @@ export function Launcher({ option, go, restoreOnCancel }: {
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const [recent, setRecent] = useState<Destination[]>(["Review", "History"]);
-  const shortcutLabel = /Mac|iPad|iPhone/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
-  const ordered = [...commands];
-  function recentRank(item: Command) {
-    const rank = recent.indexOf(item.destination);
-    return item.detail || rank === -1 ? recent.length : rank;
-  }
-  if (option === "B") ordered.sort((a, b) => recentRank(a) - recentRank(b));
-  if (option === "C") ordered.reverse();
-  const results = ordered.filter((c) => c.label.toLowerCase().includes(query.toLowerCase().trim()));
-  const groups = [...new Set(results.map((c) => c.group))];
+  const shortcutLabel = typeof navigator !== "undefined" && /Mac|iPad|iPhone/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
+
+  const recentRankMap = useMemo(() => {
+    const map = new Map<Destination, number>();
+    for (let i = 0; i < recent.length; i += 1) {
+      map.set(recent[i]!, i);
+    }
+    return map;
+  }, [recent]);
+
+  const ordered = useMemo(
+    () => orderPaletteCommands(commands, option, recentRankMap),
+    [option, recentRankMap],
+  );
+  const results = useMemo(
+    () => filterPaletteCommands(ordered, query),
+    [ordered, query],
+  );
+  const groupedSections = useMemo(
+    () => groupPaletteCommands(results, recentRankMap),
+    [results, recentRankMap],
+  );
 
   function open() {
     setCursor(0);
@@ -66,7 +133,7 @@ export function Launcher({ option, go, restoreOnCancel }: {
     document.getElementById(`${id}-item-${cursor}`)?.scrollIntoView({ block: "nearest" });
   }, [id, cursor, query]);
 
-  function choose(item: Command) {
+  function choose(item: PaletteCommand) {
     setRecent((prev) => [item.destination, ...prev.filter((d) => d !== item.destination)].slice(0, 3));
     dialog.current?.close("navigate");
     go(item.destination, item.detail);
@@ -109,15 +176,16 @@ export function Launcher({ option, go, restoreOnCancel }: {
           <Action kind="quiet" aria-label="Close commands" onClick={() => dialog.current?.close()}><Icon name="close" /></Action>
         </div>
         <div id={id} role="listbox" aria-label="Matching commands">
-          {groups.map((group) => (
+          {groupedSections.map(({ group, entries }) => (
             <div key={group} role="group" aria-label={group}>
               <div className="studio-type-label fd-muted" aria-hidden="true">{group}</div>
-              {results.map((item, i) => item.group === group && (
-                <div role="option" id={`${id}-item-${i}`} key={item.label}
-                  aria-selected={i === cursor} className="fd-row" onMouseMove={() => setCursor(i)}
+              {entries.map(({ item, index, isRecent }) => (
+                <div role="option" id={`${id}-item-${index}`} key={item.label}
+                  aria-selected={index === cursor} className="fd-row"
+                  onMouseMove={() => setCursor((prev) => (prev === index ? prev : index))}
                   onMouseDown={(e) => e.preventDefault()} onClick={() => choose(item)}>
                   <Icon name={item.destination} />{item.label}
-                  {option === "B" && recentRank(item) < recent.length && <span className="studio-type-label">Recent</span>}
+                  {option === "B" && isRecent && <span className="studio-type-label">Recent</span>}
                   {option === "C" && <kbd>Alt {item.shortcut}</kbd>}
                 </div>
               ))}
@@ -136,9 +204,9 @@ export function Launcher({ option, go, restoreOnCancel }: {
 
 export function CommandPalette({ option, sample }: Specimen) {
   const heading = useRef<HTMLHeadingElement>(null);
-  const [route, setRoute] = useState<Pick<Command, "destination" | "detail">>();
+  const [route, setRoute] = useState<Pick<PaletteCommand, "destination" | "detail">>();
   const { destination: location = "Fleet", detail } = route ?? {};
-  function go(destination: Destination, detail?: Command["detail"]) {
+  function go(destination: Destination, detail?: PaletteCommand["detail"]) {
     setRoute({ destination, detail });
   }
   useLayoutEffect(() => {
