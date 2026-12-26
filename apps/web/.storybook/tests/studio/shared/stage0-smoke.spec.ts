@@ -1,8 +1,9 @@
 import { expect, test } from "@playwright/test";
 import {
-  createStudioSpies, destinationReorg, exitGapRuler, fleetPortfolio, heartbeats, mismatchedPrompt,
+  createStudioSpies, destinationReorg, exitGapRuler, heartbeats, mismatchedPrompt,
   opWithdrawals, signGates, signingIntents, STUDIO_NOW_MS, strataPortfolio, studioFixtures, webVerdicts,
 } from "../../../../stories/studio/shared/studioFixtures";
+import { fleet, fleetPortfolio } from "../../../../stories/studio/shared/studioFleetFixture";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
   captureStudioMatrix, isolateStudio, runStrictAxeAudit, studioViewports,
@@ -21,7 +22,8 @@ test.afterEach(async ({ page }) => {
 });
 
 test("Stage 0 preserves native and web fixture distinctions without signing or clipboard access", async () => {
-  expect(Object.keys(studioFixtures)).toHaveLength(10);
+  expect(Object.keys(studioFixtures)).toHaveLength(9);
+  expect(Object.keys({ ...studioFixtures, fleet })).toHaveLength(10);
   expect(fleetPortfolio.fleetRows).toHaveLength(520);
   const nested = strataPortfolio.strataTree[0]?.children[0]?.children[0]?.children[0];
   expect(nested?.positionId).toBe("strata.pendle_v4_pt");

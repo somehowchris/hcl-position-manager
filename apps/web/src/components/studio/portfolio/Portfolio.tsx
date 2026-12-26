@@ -3,7 +3,8 @@ import { usePreferences } from "@/components/providers/PreferencesProvider";
 import type { FleetPositionRow, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import { formatDecimalString } from "@/lib/format/amount";
-import { exitGapRuler, fleetPortfolio, strataPortfolio, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
+import { exitGapRuler, strataPortfolio, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
+import { fleetPortfolio } from "../../../../stories/studio/shared/studioFleetFixture";
 import "./portfolio.css";
 
 export type Candidate = { option: "A" | "B" | "C" };

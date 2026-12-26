@@ -1,11 +1,13 @@
 import { exitGapRuler, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
+import { fleet } from "../../../../stories/studio/shared/studioFleetFixture";
 import { SWISS_APOSTROPHE, UNICODE_MINUS, type AppLocale } from "@/lib/format/amount";
 
 export { exitGapRuler, createStudioSpies } from "../../../../stories/studio/shared/studioFixtures";
 export type Candidate = { option: "A" | "B" | "C" };
 export type Basis = "Solo" | "Joint";
 
-export const { review, degraded, fleet } = studioFixtures;
+export { fleet };
+export const { review, degraded } = studioFixtures;
 export const { analysis } = studioFixtures.history;
 export const { series, summary } = analysis.export;
 export const missing = series.find(c => c.onchain_mark_base_raw === null)!;
