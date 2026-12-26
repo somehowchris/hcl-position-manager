@@ -3,11 +3,12 @@
 //! Provides EIP-1898 block-hash pinning, `scc` async-safe coalescing & code caching, `Multicall3`
 //! batching, adaptive `eth_getLogs`, and archive-tier historical reads.
 
+use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::{fmt, future::Future};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
@@ -23,7 +24,9 @@ use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
+use tokio::runtime::{Handle as TokioHandle, Id as TokioRuntimeId};
 use tokio::sync::{OnceCell, Semaphore};
+use url::Url;
 
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{ErpcConfig, build_strict_erpc_http_client_with_timeouts};
@@ -237,6 +240,34 @@ impl Drop for AtomicFlagGuard<'_> {
     }
 }
 
+const MAX_FOREIGN_RUNTIME_CLIENTS: usize = 16;
+
+enum ResolvedRpcClient<'a> {
+    Primary(&'a RpcClient),
+    Foreign(Arc<RpcClient>),
+}
+
+impl Deref for ResolvedRpcClient<'_> {
+    type Target = RpcClient;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Primary(client) => client,
+            Self::Foreign(client) => client,
+        }
+    }
+}
+
+fn make_rpc_client(
+    url: &Url,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<RpcClient, RpcError> {
+    let http_client =
+        build_strict_erpc_http_client_with_timeouts(connect_timeout, request_timeout)?;
+    Ok(RpcClient::new_http_with_client(http_client, url.clone()))
+}
+
 /// Strictly RPC-only Alloy JSON-RPC client pinned to local `erpc` gateways (`SPEC-08 §3`).
 ///
 /// Uses lock-free / async-safe `scc::HashMap` (zero `dashmap`, zero `std::sync::Mutex`, zero
@@ -244,6 +275,8 @@ impl Drop for AtomicFlagGuard<'_> {
 pub struct ErpcClient {
     config: ErpcConfig,
     clients: BTreeMap<Chain, RpcClient>,
+    primary_runtime_id: OnceLock<TokioRuntimeId>,
+    foreign_runtime_clients: scc::HashMap<(TokioRuntimeId, Chain), Arc<RpcClient>>,
     code_cache: scc::HashMap<CodeCacheKey, CodeCacheEntry>,
     code_cache_seq: AtomicU64,
     code_cache_evicting: AtomicBool,
@@ -284,16 +317,18 @@ impl ErpcClient {
         }
         let mut clients = BTreeMap::new();
         for (&chain, url) in config.endpoints() {
-            let http_client = build_strict_erpc_http_client_with_timeouts(
-                config.connect_timeout(),
-                config.request_timeout(),
-            )?;
-            let client = RpcClient::new_http_with_client(http_client, url.clone());
+            let client = make_rpc_client(url, config.connect_timeout(), config.request_timeout())?;
             clients.insert(chain, client);
+        }
+        let primary_runtime_id = OnceLock::new();
+        if let Ok(handle) = TokioHandle::try_current() {
+            let _ = primary_runtime_id.set(handle.id());
         }
         Ok(Self {
             config,
             clients,
+            primary_runtime_id,
+            foreign_runtime_clients: scc::HashMap::new(),
             code_cache: scc::HashMap::new(),
             code_cache_seq: AtomicU64::new(1),
             code_cache_evicting: AtomicBool::new(false),
@@ -334,10 +369,54 @@ impl ErpcClient {
         self.telemetry.snapshot()
     }
 
-    fn client_for(&self, chain: Chain) -> Result<&RpcClient, RpcError> {
-        self.clients
+    fn client_for(&self, chain: Chain) -> Result<ResolvedRpcClient<'_>, RpcError> {
+        let primary = self
+            .clients
             .get(&chain)
-            .ok_or(RpcError::UnconfiguredChain(chain))
+            .ok_or(RpcError::UnconfiguredChain(chain))?;
+        let Ok(handle) = TokioHandle::try_current() else {
+            return Ok(ResolvedRpcClient::Primary(primary));
+        };
+        let current_id = handle.id();
+        let bound_id = *self.primary_runtime_id.get_or_init(|| current_id);
+        if bound_id == current_id {
+            return Ok(ResolvedRpcClient::Primary(primary));
+        }
+
+        // Cross-runtime call (e.g., an ErpcClient built on Runtime A invoked from a dedicated
+        // OS-thread runtime such as ErpcDbBridge): isolate Hyper's HTTP pool to `current_id` so
+        // connections driven by another runtime are never reused or leaked into Runtime A's pool.
+        let key = (current_id, chain);
+        if let Some(existing) = self
+            .foreign_runtime_clients
+            .read_sync(&key, |_, client| Arc::clone(client))
+        {
+            return Ok(ResolvedRpcClient::Foreign(existing));
+        }
+        let url = self
+            .config
+            .endpoints()
+            .get(&chain)
+            .ok_or(RpcError::UnconfiguredChain(chain))?;
+        let built = Arc::new(make_rpc_client(
+            url,
+            self.config.connect_timeout(),
+            self.config.request_timeout(),
+        )?);
+        if self.foreign_runtime_clients.len() >= MAX_FOREIGN_RUNTIME_CLIENTS {
+            self.foreign_runtime_clients.clear_sync();
+        }
+        match self
+            .foreign_runtime_clients
+            .insert_sync(key, Arc::clone(&built))
+        {
+            Ok(()) => Ok(ResolvedRpcClient::Foreign(built)),
+            Err(_) => Ok(ResolvedRpcClient::Foreign(
+                self.foreign_runtime_clients
+                    .read_sync(&key, |_, client| Arc::clone(client))
+                    .unwrap_or(built),
+            )),
+        }
     }
 
     async fn request<P: RpcSend, R: RpcRecv>(
