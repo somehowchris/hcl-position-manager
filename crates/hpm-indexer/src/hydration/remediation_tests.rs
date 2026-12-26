@@ -1686,21 +1686,36 @@ mod parallel_hydration_regression_tests {
 
         // 5. Cross-request tombstone: when another request detects the reorg on `shared_cache`,
         //    a resident snapshot sharing `shared_cache` is immediately rejected without RPCs.
+        //    Run the unhydrated concurrent-fetch reorg on a dedicated mock RPC server so any
+        //    cancelled in-flight Multicall3 TCP requests dropped by `tokio::try_join!` cannot
+        //    arrive asynchronously and perturb `rpc`'s counters in the assertions below.
         let shared_cache = LazyPageCache::new();
-        rpc.reset_counts();
+        let unhydrated_rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let _ = seed_candidate_rpc(&unhydrated_rpc, ekubo_core, p_v3, p_cl, p_bin);
+        unhydrated_rpc.reorg_active.store(true, Ordering::SeqCst);
+        let unhydrated_client = serve_mock(Arc::clone(&unhydrated_rpc)).await;
         let mut unhydrated_req = base_snap.clone();
+        let unhydrated_err = hydrate_candidate_pages(
+            &unhydrated_client,
+            &hdr,
+            &mut unhydrated_req,
+            &cands,
+            &shared_cache,
+            2,
+            2,
+        )
+        .await
+        .unwrap_err();
         assert!(
-            hydrate_candidate_pages(
-                &client,
-                &hdr,
-                &mut unhydrated_req,
-                &cands,
-                &shared_cache,
-                2,
-                2,
-            )
-            .await
-            .is_err()
+            matches!(
+                unhydrated_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == unhydrated_rpc.reorg_hash
+            ),
+            "unhydrated concurrent fetch must fail closed with ReorgDetected and tombstone shared_cache, got {unhydrated_err:?}"
         );
         rpc.reset_counts();
         let mut resident_cross = resident_snap.clone();
@@ -1731,12 +1746,16 @@ mod parallel_hydration_regression_tests {
 
         // 6. Fresh empty cache (no tombstone yet) with resident CLMM/Ekubo snapshot pages STILL
         //    verifies live canonicality on the resident warm path and fails closed with `ReorgDetected`.
+        //    Use a dedicated mock RPC server to keep counter assertions strictly isolated.
         let fresh_cache = LazyPageCache::new();
-        rpc.reset_counts();
+        let fresh_rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let _ = seed_candidate_rpc(&fresh_rpc, ekubo_core, p_v3, p_cl, p_bin);
+        fresh_rpc.reorg_active.store(true, Ordering::SeqCst);
+        let fresh_client = serve_mock(Arc::clone(&fresh_rpc)).await;
         let mut resident_fresh = resident_snap.clone();
         let clmm_cands = [PoolId(0), PoolId(1), PoolId(2)];
         let fresh_err = hydrate_candidate_pages(
-            &client,
+            &fresh_client,
             &hdr,
             &mut resident_fresh,
             &clmm_cands,
@@ -1753,12 +1772,12 @@ mod parallel_hydration_regression_tests {
                     chain: Chain::EthereumMainnet,
                     expected,
                     observed,
-                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+                }) if expected == hdr.block_hash && observed == fresh_rpc.reorg_hash
             ),
             "resident CLMM snapshot with fresh cache must verify canonicality and fail closed, got {fresh_err:?}"
         );
-        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 1);
-        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
+        assert_eq!(fresh_rpc.header_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fresh_rpc.multicall_chunks.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
