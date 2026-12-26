@@ -522,6 +522,16 @@ impl ExExIndexerEngine {
             return Ok(combined);
         }
 
+        // Fast-path multi-block Immediate WAL batch commit: collapses K separate Durability::Immediate
+        // redb write transactions (K fsyncs) + K spare-pool catchup cycles + double CoWStateDelta
+        // conversions into ONE atomic ACID WAL commit & tip publication while preserving identical
+        // per-block undo records (`D1-03`), custom watchlists on rollback, and fail-closed rollback (`D1-13`).
+        if transitions.len() > 1
+            && matches!(self.wal.durability_policy(), WalDurabilityPolicy::Immediate)
+        {
+            return self.process_committed_transitions_batched_immediate(transitions);
+        }
+
         let mut prior_overlay: Option<CoWStateDelta> = None;
         let last_idx = transitions.len().saturating_sub(1);
         for (idx, transition) in transitions.iter().enumerate() {
@@ -549,6 +559,594 @@ impl ExExIndexerEngine {
                 }
             }
             accumulate_step_outcome(&mut combined, step);
+        }
+        Ok(combined)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched multi-block Immediate WAL pipeline preserving per-block undo records, cadence checkpoints, custom watchlist entries, and full fail-closed rollback"
+    )]
+    fn process_committed_transitions_batched_immediate(
+        &mut self,
+        transitions: &[CommittedBlockTransition],
+    ) -> Result<IndexerStepOutcome, ExExIndexerError> {
+        struct StagedBatchBlock {
+            header_record: BlockHeaderRecord,
+            pool_undo: PoolBlockUndoRecord,
+            aux_delta: ReversibleAuxiliaryDelta,
+            touched_pool_ids: Vec<u32>,
+            next_snapshot_header: PoolSnapshotHeader,
+            discovery_undo: crate::discovery::DiscoveryBlockUndo,
+            bridge_undo: crate::bridges::BridgeBlockUndo,
+            protocol_undo: crate::protocols::ProtocolBlockUndo,
+        }
+
+        let mut combined = self.empty_step_outcome();
+        let cadence = self
+            .publisher
+            .config()
+            .rkyv_checkpoint_cadence_blocks
+            .max(1);
+        let last_idx = transitions.len().saturating_sub(1);
+        let mut prior_overlay: Option<CoWStateDelta> = None;
+
+        let mut cursor = 0usize;
+        while cursor < transitions.len() {
+            // If a single block remains or the next block is at generation 0 (forced initial disk
+            // write), execute directly via the single-block path.
+            if cursor == last_idx || self.publisher.current_generation() == 0 {
+                let Some(transition) = transitions.get(cursor) else {
+                    break;
+                };
+                if transition.frame.header.chain != self.chain {
+                    return Err(ExExIndexerError::OverlayPinContinuityMismatch {
+                        chain: self.chain,
+                        expected_block: self.checkpoint.block_number,
+                        observed_block: transition.frame.header.number,
+                        expected_parent: self.checkpoint.block_hash.to_b256(),
+                        observed_parent: transition.frame.header.parent_hash,
+                    });
+                }
+                let step = self.apply_committed_block_with_overlay(
+                    &transition.frame,
+                    &transition.diff,
+                    prior_overlay.as_ref(),
+                )?;
+                if cursor < last_idx {
+                    let block_delta = transition.diff.to_cow_state_delta();
+                    match prior_overlay.as_mut() {
+                        Some(acc) => acc.merge_owned(block_delta),
+                        None => prior_overlay = Some(block_delta),
+                    }
+                }
+                accumulate_step_outcome(&mut combined, step);
+                cursor = cursor.saturating_add(1);
+                continue;
+            }
+
+            // Acquire working PoolSnapshot copy ONCE for this contiguous non-structural run.
+            let mut next_pools_arc = if let Some(mut spare) = self.spare_pools.take() {
+                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                    for entry in self.pending_spare_deltas.drain(..) {
+                        apply_forward_delta(spare_mut, &entry.block_delta)?;
+                        forward_aux_delta_onto_snapshot(spare_mut, &entry.aux_delta)?;
+                        spare_mut.header = entry.next_header;
+                    }
+                    spare
+                } else {
+                    self.pending_spare_deltas.clear();
+                    Arc::clone(&self.working_pools)
+                }
+            } else {
+                self.pending_spare_deltas.clear();
+                Arc::clone(&self.working_pools)
+            };
+
+            let mut staged_blocks: Vec<StagedBatchBlock> =
+                Vec::with_capacity(transitions.len().saturating_sub(cursor));
+            let mut watch_set_undo: Vec<(WatchSetBucket, Address)> = Vec::new();
+            let mut batch_discovered_events = Vec::new();
+            let mut batch_risk_signals = Vec::new();
+            let mut batch_warnings = Vec::new();
+            let mut batch_ch3_traces: usize = 0;
+            let mut batch_digest_hasher = blake3::Hasher::new();
+
+            let mut expected_block =
+                self.checkpoint.block_number.checked_add(1).ok_or_else(|| {
+                    ExExIndexerError::WalOrCheckpointCorrupt(
+                        "checkpoint block_number overflow".to_owned(),
+                    )
+                })?;
+            let mut expected_parent = self.checkpoint.block_hash.to_b256();
+            let mut structural_stop_idx: Option<usize> = None;
+
+            let mut run_err: Option<ExExIndexerError> = None;
+            let mut idx = cursor;
+            while let Some(transition) = transitions.get(idx) {
+                let frame = &transition.frame;
+                let diff = &transition.diff;
+                let block_number = frame.header.number;
+
+                if frame.header.chain != self.chain
+                    || block_number != expected_block
+                    || frame.header.parent_hash != expected_parent
+                {
+                    run_err = Some(ExExIndexerError::OverlayPinContinuityMismatch {
+                        chain: self.chain,
+                        expected_block,
+                        observed_block: block_number,
+                        expected_parent,
+                        observed_parent: frame.header.parent_hash,
+                    });
+                    break;
+                }
+
+                let ch3_reader = if self.enable_channel3_replay {
+                    self.state_reader.as_ref()
+                } else {
+                    None
+                };
+                let mut extracted = match self.extractor.extract_block_with_overlay(
+                    frame,
+                    diff,
+                    &self.watch_sets,
+                    ch3_reader,
+                    prior_overlay.as_ref(),
+                ) {
+                    Ok(ext) => ext,
+                    Err(err) => {
+                        run_err = Some(err);
+                        break;
+                    }
+                };
+                let discovery_outcome = match self.discovery.process_block(
+                    frame,
+                    diff,
+                    &extracted,
+                    self.state_reader.as_ref(),
+                ) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        run_err = Some(err);
+                        break;
+                    }
+                };
+
+                let has_structural_amm_admission = discovery_outcome
+                    .records
+                    .iter()
+                    .any(|(_, rec)| matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }));
+                if has_structural_amm_admission {
+                    // Revert this block's discovery mutation, flush preceding non-structural blocks
+                    // atomically, then run this structural block through the full single-block path
+                    // (without leaking its warnings, risk signals, or CH3 trace count into the
+                    // preceding batch!).
+                    let _ = self.discovery.apply_undo(&discovery_outcome.undo);
+                    structural_stop_idx = Some(idx);
+                    break;
+                }
+
+                batch_ch3_traces = batch_ch3_traces.saturating_add(extracted.ch3_traces.len());
+                batch_warnings.append(&mut extracted.warnings);
+                for sig in core::mem::take(&mut extracted.risk_signals) {
+                    push_unique_risk(&mut batch_risk_signals, sig);
+                }
+
+                for mutation in &extracted.ch2.proxy_slot_mutations {
+                    self.decoders.invalidate_address(mutation.address);
+                    for &child in self.discovery.beacon_children(mutation.address) {
+                        self.decoders.invalidate_address(child);
+                    }
+                }
+
+                batch_warnings.extend(discovery_outcome.warnings);
+                for sig in discovery_outcome.risk_signals {
+                    push_unique_risk(&mut batch_risk_signals, sig);
+                }
+
+                let next_pools = Arc::make_mut(&mut next_pools_arc);
+                let prev_header = next_pools.header;
+                let mut block_delta = ReversibleBlockDelta {
+                    block_number,
+                    block_hash: B256Bytes::from(frame.header.hash),
+                    parent_hash: B256Bytes::from(frame.header.parent_hash),
+                    uni_v2_deltas: Vec::new(),
+                    clmm_deltas: Vec::new(),
+                };
+                let mut aux_delta = ReversibleAuxiliaryDelta {
+                    block_number,
+                    block_hash: B256Bytes::from(frame.header.hash),
+                    aero_v2_deltas: Vec::new(),
+                    erc4626_deltas: Vec::new(),
+                    clmm_tick_net_deltas: Vec::new(),
+                    curve_ng_deltas: Vec::new(),
+                    balancer_deltas: Vec::new(),
+                    pendle_deltas: Vec::new(),
+                    extended_pool_deltas: Vec::new(),
+                    structural_swap: None,
+                };
+                let mut touched_pool_ids = Vec::new();
+                let mut block_overlay: Option<CoWStateDelta> = None;
+
+                let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
+                    let touched_pools =
+                        collect_touched_pools(diff, &extracted, &self.pool_addr_index);
+                    if !touched_pools.is_empty() {
+                        let overlay_ref =
+                            block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+                        if let Some(reader) = self.state_reader.as_ref() {
+                            let post_state = LayeredOverlayDb::with_layers(
+                                reader,
+                                prior_overlay.as_ref(),
+                                None,
+                                Some(overlay_ref),
+                            );
+                            materialize_touched_pools(
+                                &mut self.decoders,
+                                &self.discovery,
+                                &self.protocols,
+                                next_pools,
+                                frame,
+                                &touched_pools,
+                                &post_state,
+                                &mut block_delta,
+                                &mut aux_delta,
+                                &mut touched_pool_ids,
+                            )?;
+                        } else {
+                            let fallback_base = OfflineWitnessDb::new(
+                                OfflineWitnessSnapshot::new(),
+                                WitnessMissPolicy::AllowEmptyAccountLookup,
+                            );
+                            let post_state = LayeredOverlayDb::with_layers(
+                                &fallback_base,
+                                prior_overlay.as_ref(),
+                                None,
+                                Some(overlay_ref),
+                            );
+                            materialize_touched_pools(
+                                &mut self.decoders,
+                                &self.discovery,
+                                &self.protocols,
+                                next_pools,
+                                frame,
+                                &touched_pools,
+                                &post_state,
+                                &mut block_delta,
+                                &mut aux_delta,
+                                &mut touched_pool_ids,
+                            )?;
+                        }
+                    }
+
+                    let next_snapshot_header = PoolSnapshotHeader::from_block_ref(frame.header);
+                    let touched_pids: Vec<PoolId> =
+                        touched_pool_ids.iter().copied().map(PoolId).collect();
+                    PoolSnapshotMutator::finalize_and_validate_incremental(
+                        next_pools,
+                        next_snapshot_header,
+                        &touched_pids,
+                    )?;
+                    Ok(next_snapshot_header)
+                })(
+                );
+
+                let next_snapshot_header = match pool_step_result {
+                    Ok(hdr) => hdr,
+                    Err(err) => {
+                        let _ = self.discovery.apply_undo(&discovery_outcome.undo);
+                        run_err = Some(err);
+                        break;
+                    }
+                };
+
+                let watch_undo_mark = watch_set_undo.len();
+                if !discovery_outcome.records.is_empty() {
+                    for (_key, rec) in &discovery_outcome.records {
+                        watch_discovered_entity_recorded(
+                            &mut self.watch_sets,
+                            &rec.entity,
+                            &mut watch_set_undo,
+                        );
+                    }
+                    self.watch_sets.rebuild_addr_flags();
+                }
+                batch_discovered_events.extend(discovery_outcome.events);
+
+                let bridge_outcome = self.bridges.process_block(frame, diff, &extracted);
+                for sig in bridge_outcome.risk_signals {
+                    push_unique_risk(&mut batch_risk_signals, sig);
+                }
+
+                let protocol_outcome = self.protocols.process_block(frame, diff, &extracted);
+                for sig in protocol_outcome.risk_signals {
+                    push_unique_risk(&mut batch_risk_signals, sig);
+                }
+
+                let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
+                    Ok(bytes) => bytes.into_vec(),
+                    Err(err) => {
+                        rollback_watch_set_insertions(
+                            &mut self.watch_sets,
+                            &watch_set_undo,
+                            watch_undo_mark,
+                        );
+                        watch_set_undo.truncate(watch_undo_mark);
+                        self.rollback_uncommitted_subsystems(
+                            &discovery_outcome.undo,
+                            &bridge_outcome.undo,
+                            &protocol_outcome.undo,
+                            PoolIndexRollback::Preserve,
+                        );
+                        run_err = Some(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                            "serialize aux_delta: {err}"
+                        )));
+                        break;
+                    }
+                };
+                let block_digest = compute_fast_delta_digest(&block_delta, &aux_delta_rkyv);
+                batch_digest_hasher.update(&block_digest);
+
+                // Reuse `block_overlay` directly into `prior_overlay` when more blocks follow
+                // (avoids calling `diff.to_cow_state_delta()` twice per block!).
+                if idx < last_idx {
+                    let owned_delta = block_overlay.unwrap_or_else(|| diff.to_cow_state_delta());
+                    match prior_overlay.as_mut() {
+                        Some(acc) => acc.merge_owned(owned_delta),
+                        None => prior_overlay = Some(owned_delta),
+                    }
+                }
+
+                let header_record = BlockHeaderRecord {
+                    block_number,
+                    block_hash: B256Bytes::from(frame.header.hash),
+                    parent_hash: B256Bytes::from(frame.header.parent_hash),
+                    state_root: B256Bytes::from(frame.header.state_root),
+                    timestamp: frame.header.timestamp,
+                    base_fee_per_gas: frame.base_fee_per_gas,
+                };
+                let pool_undo = PoolBlockUndoRecord {
+                    block_delta,
+                    aux_delta_rkyv,
+                    prev_header,
+                    pre_block_snapshot_rkyv: None,
+                };
+                staged_blocks.push(StagedBatchBlock {
+                    header_record,
+                    pool_undo,
+                    aux_delta,
+                    touched_pool_ids,
+                    next_snapshot_header,
+                    discovery_undo: discovery_outcome.undo,
+                    bridge_undo: bridge_outcome.undo,
+                    protocol_undo: protocol_outcome.undo,
+                });
+
+                expected_block = block_number.saturating_add(1);
+                expected_parent = frame.header.hash;
+                idx = idx.saturating_add(1);
+
+                // Stop the batch right at a cadence disk-checkpoint boundary so the cadence `.rkyv`
+                // snapshot is written cleanly at its exact height.
+                if block_number.rem_euclid(cadence) == 0 {
+                    break;
+                }
+            }
+
+            if let Some(err) = run_err {
+                for blk in staged_blocks.iter().rev() {
+                    self.rollback_uncommitted_subsystems(
+                        &blk.discovery_undo,
+                        &blk.bridge_undo,
+                        &blk.protocol_undo,
+                        PoolIndexRollback::Preserve,
+                    );
+                }
+                // Surgically undo ONLY newly discovered watch entries from this uncommitted batch,
+                // preserving all custom entries added via `apply_watchlist_sync` or `watch_sets_mut`.
+                rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
+                return Err(err);
+            }
+
+            if !staged_blocks.is_empty() {
+                let Some(tip_blk) = staged_blocks.last() else {
+                    return Err(ExExIndexerError::WalOrCheckpointCorrupt(
+                        "empty staged batch".to_owned(),
+                    ));
+                };
+                let tip_block_number = tip_blk.header_record.block_number;
+                let tip_block_hash = tip_blk.header_record.block_hash;
+
+                let bridge_epoch = self.bridges.state_epoch();
+                let next_bridges_arc = match self.spare_bridges.take() {
+                    Some((ep, mut spare)) if ep == bridge_epoch => {
+                        if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                            spare_mut.block_number = tip_block_number;
+                            spare_mut.block_hash = tip_block_hash;
+                            spare
+                        } else {
+                            Arc::new(self.bridges.snapshot())
+                        }
+                    }
+                    _ => Arc::new(self.bridges.snapshot()),
+                };
+                let protocol_epoch = self.protocols.state_epoch();
+                let next_protocols_arc = match self.spare_protocols.take() {
+                    Some((ep, mut spare)) if ep == protocol_epoch => {
+                        if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                            spare_mut.block_number = tip_block_number;
+                            spare_mut.block_hash = tip_block_hash;
+                            spare
+                        } else {
+                            Arc::new(self.protocols.snapshot())
+                        }
+                    }
+                    _ => Arc::new(self.protocols.snapshot()),
+                };
+
+                let batch_digest = batch_digest_hasher.finalize();
+                let staged = match self.publisher.stage_publication_with_delta_digest(
+                    self.chain,
+                    Arc::clone(&next_pools_arc),
+                    Arc::clone(&next_bridges_arc),
+                    Arc::clone(&next_protocols_arc),
+                    SnapshotDiskPolicy::OnCadence,
+                    PoolValidationState::Validated,
+                    Some(batch_digest.as_bytes()),
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        for blk in staged_blocks.iter().rev() {
+                            self.rollback_uncommitted_subsystems(
+                                &blk.discovery_undo,
+                                &blk.bridge_undo,
+                                &blk.protocol_undo,
+                                PoolIndexRollback::Preserve,
+                            );
+                        }
+                        rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
+                        return Err(err);
+                    }
+                };
+
+                let current_subsystem_epochs = (
+                    self.discovery.state_epoch(),
+                    self.bridges.state_epoch(),
+                    self.protocols.state_epoch(),
+                );
+                let subsystem_snapshot_opt =
+                    (current_subsystem_epochs != self.last_persisted_subsystem_epochs).then(|| {
+                        build_subsystem_state_snapshot(
+                            self.chain,
+                            tip_block_number,
+                            tip_block_hash,
+                            &self.discovery,
+                            &self.bridges,
+                            &self.protocols,
+                        )
+                    });
+
+                let rkyv_path = staged.header().rkyv_snapshot_path.as_str();
+                let wal_inputs: Vec<WalBlockCommitInput<'_>> = staged_blocks
+                    .iter()
+                    .map(|blk| WalBlockCommitInput {
+                        chain: self.chain,
+                        header: blk.header_record,
+                        pool_undo: &blk.pool_undo,
+                        discovery_undo: &blk.discovery_undo,
+                        bridge_undo: &blk.bridge_undo,
+                        protocol_undo: &blk.protocol_undo,
+                        rkyv_snapshot_file: rkyv_path,
+                        watchlist_revision: self.watchlist_revision,
+                    })
+                    .collect();
+
+                let (committed_ckpt, barrier) =
+                    match self.wal.commit_blocks_batch_atomic_with_subsystem_state(
+                        &wal_inputs,
+                        subsystem_snapshot_opt.as_ref(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            for blk in staged_blocks.iter().rev() {
+                                self.rollback_uncommitted_subsystems(
+                                    &blk.discovery_undo,
+                                    &blk.bridge_undo,
+                                    &blk.protocol_undo,
+                                    PoolIndexRollback::Preserve,
+                                );
+                            }
+                            rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
+                            return Err(err);
+                        }
+                    };
+
+                self.checkpoint = committed_ckpt;
+                self.last_persisted_subsystem_epochs = current_subsystem_epochs;
+                self.publisher
+                    .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+                self.publisher
+                    .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+
+                let pub_outcome = activate_staged_with_ipc_events(
+                    &self.publisher,
+                    self.chain,
+                    staged,
+                    &batch_risk_signals,
+                    &batch_discovered_events,
+                    staged_blocks.iter_mut().map(|blk| {
+                        (
+                            blk.header_record.block_number,
+                            blk.header_record.block_hash,
+                            blk.header_record.parent_hash,
+                            core::mem::take(&mut blk.touched_pool_ids),
+                            &blk.pool_undo.block_delta,
+                            core::mem::take(&mut blk.pool_undo.aux_delta_rkyv),
+                        )
+                    }),
+                )?;
+                batch_warnings.extend(pub_outcome.warnings);
+
+                let old_working = core::mem::replace(&mut self.working_pools, next_pools_arc);
+                if Arc::strong_count(&old_working) == 1 {
+                    self.spare_pools = Some(old_working);
+                    for blk in staged_blocks {
+                        self.pending_spare_deltas.push(SparePoolCatchupEntry {
+                            block_delta: blk.pool_undo.block_delta,
+                            aux_delta: blk.aux_delta,
+                            next_header: blk.next_snapshot_header,
+                        });
+                    }
+                } else {
+                    self.spare_pools = None;
+                    self.pending_spare_deltas.clear();
+                }
+                let old_bridges = self
+                    .working_bridges
+                    .replace((bridge_epoch, next_bridges_arc));
+                self.spare_bridges = old_bridges.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+                let old_protocols = self
+                    .working_protocols
+                    .replace((protocol_epoch, next_protocols_arc));
+                self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+
+                let step = IndexerStepOutcome {
+                    finished_height_to_emit: Some(barrier.block_number()),
+                    finished_block_to_emit: Some((
+                        barrier.block_number(),
+                        barrier.block_hash_b256(),
+                    )),
+                    checkpoint: copy_checkpoint(&self.checkpoint),
+                    published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
+                    discovered_entities: batch_discovered_events,
+                    risk_signals: batch_risk_signals,
+                    warnings: batch_warnings,
+                    reorged_entity_keys: Vec::new(),
+                    ch3_traces_executed: batch_ch3_traces,
+                };
+                accumulate_step_outcome(&mut combined, step);
+            }
+
+            cursor = idx;
+            if let Some(struct_idx) = structural_stop_idx
+                && let Some(transition) = transitions.get(struct_idx)
+            {
+                let step = self.apply_committed_block_with_overlay(
+                    &transition.frame,
+                    &transition.diff,
+                    prior_overlay.as_ref(),
+                )?;
+                if struct_idx < last_idx {
+                    let block_delta = transition.diff.to_cow_state_delta();
+                    match prior_overlay.as_mut() {
+                        Some(acc) => acc.merge_owned(block_delta),
+                        None => prior_overlay = Some(block_delta),
+                    }
+                }
+                accumulate_step_outcome(&mut combined, step);
+                cursor = struct_idx.saturating_add(1);
+            }
         }
         Ok(combined)
     }
@@ -1167,53 +1765,24 @@ impl ExExIndexerEngine {
                 .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
         }
 
-        // 7. Activate in-memory readers + broadcast dual-lane IPC events strictly post-WAL commit.
-        //    Lane 0 (non-droppable): ProtocolRiskSignal alerts first!
-        let has_subs = self.publisher.has_subscribers();
-        if has_subs {
-            for sig in &risk_signals {
-                let _ = self
-                    .publisher
-                    .broadcast_event(&Arc::new(IndexerIpcEvent::ProtocolRiskSignal(sig.clone())));
-            }
-        }
-
-        //    Lane 1 (coalescing): D1-15 — Deliver EntityDiscovered + BlockDelta strictly BEFORE
-        //    SnapshotPublished so downstream HotExitCache observes the delta first and preserves
-        //    untouched cached plans fresh!
-        let mut pre_events: Vec<Arc<IndexerIpcEvent>> = Vec::new();
-        if has_subs || self.publisher.has_subscribers() {
-            for disc_ev in &discovery_outcome.events {
-                pre_events.push(Arc::new(IndexerIpcEvent::EntityDiscovered(disc_ev.clone())));
-            }
-
-            let block_delta_rkyv = rkyv::to_bytes::<RkyvError>(&pool_undo.block_delta)
-                .map_err(|err| {
-                    ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                        "serialize block_delta: {err}"
-                    ))
-                })?
-                .into_vec();
-            touched_pool_ids.sort_unstable();
-            touched_pool_ids.dedup();
-            let mut delta_header = BlockStateDeltaHeader {
-                chain_id: self.chain.chain_id().0,
+        // 7. Activate in-memory readers + broadcast dual-lane IPC events strictly post-WAL commit
+        //    (Lane 0 `ProtocolRiskSignal` first, then Lane 1 `EntityDiscovered` + `BlockDelta`
+        //    strictly before `SnapshotPublished`, `D1-15`).
+        let pub_outcome = activate_staged_with_ipc_events(
+            &self.publisher,
+            self.chain,
+            staged,
+            &risk_signals,
+            &discovery_outcome.events,
+            core::iter::once((
                 block_number,
-                block_hash: B256Bytes::from(frame.header.hash),
-                parent_hash: B256Bytes::from(frame.header.parent_hash),
-                generation: staged.header().generation,
+                B256Bytes::from(frame.header.hash),
+                B256Bytes::from(frame.header.parent_hash),
                 touched_pool_ids,
-                block_delta_rkyv,
-                aux_delta_rkyv: pool_undo.aux_delta_rkyv,
-                payload_blake3: B256Bytes::default(),
-            };
-            delta_header.payload_blake3 = delta_header.compute_payload_blake3();
-            pre_events.push(Arc::new(IndexerIpcEvent::BlockDelta(delta_header)));
-        }
-
-        let pub_outcome = self
-            .publisher
-            .activate_staged_with_pre_events(staged, &pre_events);
+                &pool_undo.block_delta,
+                pool_undo.aux_delta_rkyv,
+            )),
+        )?;
         warnings.extend(pub_outcome.warnings);
 
         // Swap double-buffered `working_*` <-> `spare_*` now that `publisher.activate_staged`
@@ -1415,6 +1984,72 @@ impl ExExIndexerEngine {
             pub_outcome.warnings,
         ))
     }
+}
+
+fn activate_staged_with_ipc_events<'a>(
+    publisher: &SnapshotPublisher,
+    chain: Chain,
+    staged: crate::publisher::StagedPublication,
+    risk_signals: &[ProtocolRiskSignal],
+    discovered_entities: &[DiscoveredEntityEvent],
+    deltas: impl IntoIterator<
+        Item = (
+            u64,
+            B256Bytes,
+            B256Bytes,
+            Vec<u32>,
+            &'a ReversibleBlockDelta,
+            Vec<u8>,
+        ),
+    >,
+) -> Result<crate::publisher::SnapshotPublicationOutcome, ExExIndexerError> {
+    if !publisher.has_subscribers() {
+        return Ok(publisher.activate_staged(staged));
+    }
+
+    for sig in risk_signals {
+        let _ =
+            publisher.broadcast_event(&Arc::new(IndexerIpcEvent::ProtocolRiskSignal(sig.clone())));
+    }
+
+    let generation = staged.header().generation;
+    let chain_id = chain.chain_id().0;
+    let mut pre_events: Vec<Arc<IndexerIpcEvent>> = Vec::new();
+    for disc_ev in discovered_entities {
+        pre_events.push(Arc::new(IndexerIpcEvent::EntityDiscovered(disc_ev.clone())));
+    }
+    for (
+        block_number,
+        block_hash,
+        parent_hash,
+        mut touched_pool_ids,
+        block_delta,
+        aux_delta_rkyv,
+    ) in deltas
+    {
+        let block_delta_rkyv = rkyv::to_bytes::<RkyvError>(block_delta)
+            .map_err(|err| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize block_delta: {err}"))
+            })?
+            .into_vec();
+        touched_pool_ids.sort_unstable();
+        touched_pool_ids.dedup();
+        let mut delta_header = BlockStateDeltaHeader {
+            chain_id,
+            block_number,
+            block_hash,
+            parent_hash,
+            generation,
+            touched_pool_ids,
+            block_delta_rkyv,
+            aux_delta_rkyv,
+            payload_blake3: B256Bytes::default(),
+        };
+        delta_header.payload_blake3 = delta_header.compute_payload_blake3();
+        pre_events.push(Arc::new(IndexerIpcEvent::BlockDelta(delta_header)));
+    }
+
+    Ok(publisher.activate_staged_with_pre_events(staged, &pre_events))
 }
 
 fn ensure_tier_b_session<'s, 'b, B: SimStateRead>(
@@ -1712,6 +2347,95 @@ fn seed_watch_sets_from_state(
     for addr in protocols.watched_morpho_singletons() {
         watch_sets.watched_morpho_singletons.insert(addr);
     }
+}
+
+#[derive(Clone, Copy)]
+enum WatchSetBucket {
+    Pool,
+    TransientSingleton,
+    Bridge,
+    ProtocolOrProxy,
+    Oracle,
+}
+
+fn watch_discovered_entity_recorded(
+    watch_sets: &mut ExtractionWatchSets,
+    entity: &DiscoveredEntityKind,
+    undo_log: &mut Vec<(WatchSetBucket, Address)>,
+) {
+    match entity {
+        DiscoveredEntityKind::AmmPool {
+            address,
+            singleton_pool_id,
+            ..
+        } => {
+            let addr = address.to_address();
+            if watch_sets.watched_pools.insert(addr) {
+                undo_log.push((WatchSetBucket::Pool, addr));
+            }
+            if singleton_pool_id.is_some() && watch_sets.transient_singletons.insert(addr) {
+                undo_log.push((WatchSetBucket::TransientSingleton, addr));
+            }
+        }
+        DiscoveredEntityKind::BridgeContract { address, .. } => {
+            let addr = address.to_address();
+            if watch_sets.watched_bridges.insert(addr) {
+                undo_log.push((WatchSetBucket::Bridge, addr));
+            }
+        }
+        DiscoveredEntityKind::LendingMarket { market_address, .. } => {
+            let addr = market_address.to_address();
+            if watch_sets.watched_protocols_and_proxies.insert(addr) {
+                undo_log.push((WatchSetBucket::ProtocolOrProxy, addr));
+            }
+        }
+        DiscoveredEntityKind::VaultContract { address, .. }
+        | DiscoveredEntityKind::GovernanceOrTimelock { address, .. } => {
+            let addr = address.to_address();
+            if watch_sets.watched_protocols_and_proxies.insert(addr) {
+                undo_log.push((WatchSetBucket::ProtocolOrProxy, addr));
+            }
+        }
+        DiscoveredEntityKind::OracleFeed { address, .. } => {
+            let addr = address.to_address();
+            if watch_sets.watched_oracles.insert(addr) {
+                undo_log.push((WatchSetBucket::Oracle, addr));
+            }
+        }
+    }
+}
+
+fn rollback_watch_set_insertions(
+    watch_sets: &mut ExtractionWatchSets,
+    undo_log: &[(WatchSetBucket, Address)],
+    from_mark: usize,
+) {
+    let Some(slice) = undo_log.get(from_mark..) else {
+        return;
+    };
+    if slice.is_empty() {
+        return;
+    }
+    for &(bucket, addr) in slice.iter().rev() {
+        match bucket {
+            WatchSetBucket::Pool => {
+                watch_sets.watched_pools.remove(&addr);
+            }
+            WatchSetBucket::TransientSingleton => {
+                watch_sets.transient_singletons.remove(&addr);
+            }
+            WatchSetBucket::Bridge => {
+                watch_sets.watched_bridges.remove(&addr);
+            }
+            WatchSetBucket::ProtocolOrProxy => {
+                watch_sets.watched_protocols_and_proxies.remove(&addr);
+            }
+            WatchSetBucket::Oracle => {
+                watch_sets.watched_oracles.remove(&addr);
+            }
+        }
+    }
+    watch_sets.rebuild_addr_flags();
 }
 
 fn watch_discovered_entity(watch_sets: &mut ExtractionWatchSets, entity: &DiscoveredEntityKind) {
@@ -3848,6 +4572,572 @@ mod tests {
             bulk_order,
             vec!["BlockDelta", "SnapshotPublished"],
             "BlockDelta MUST be delivered strictly before SnapshotPublished on lane_id = 1"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 8-block batched vs sequential parity and D1-03 partial tip revert test"
+    )]
+    fn batched_immediate_wal_matches_single_block_and_supports_d1_03_partial_reverts() {
+        let dir_batch = tempdir().expect("tempdir batch");
+        let dir_seq = tempdir().expect("tempdir seq");
+        let chain = Chain::Base;
+        let g_hash = B256::repeat_byte(0xa0);
+        let baseline = build_baseline_snapshot(chain, 100, g_hash);
+        let (db_batch, pool_codehash) = seed_univ2_witness();
+        let (db_seq, _) = seed_univ2_witness();
+
+        let mut cfg_batch = ExExIndexerConfig::new(chain, dir_batch.path());
+        cfg_batch.cross_verify_interval_blocks = 0;
+        cfg_batch.publisher.rkyv_checkpoint_cadence_blocks = 1_000;
+        cfg_batch.wal_durability_policy = WalDurabilityPolicy::Immediate;
+
+        let mut cfg_seq = ExExIndexerConfig::new(chain, dir_seq.path());
+        cfg_seq.cross_verify_interval_blocks = 0;
+        cfg_seq.publisher.rkyv_checkpoint_cadence_blocks = 1_000;
+        cfg_seq.wal_durability_policy = WalDurabilityPolicy::Immediate;
+
+        let mut eng_batch = ExExIndexerEngine::open(
+            cfg_batch,
+            baseline.clone(),
+            Some(CanonicalStateReader::InMemoryFixture(db_batch)),
+        )
+        .expect("open batch engine");
+        let mut eng_seq = ExExIndexerEngine::open(
+            cfg_seq,
+            baseline,
+            Some(CanonicalStateReader::InMemoryFixture(db_seq)),
+        )
+        .expect("open seq engine");
+
+        eng_batch.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+        eng_seq.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        let mut transitions = Vec::new();
+        let mut refs = Vec::new();
+        let mut prev_h = g_hash;
+        for step in 1u64..=8u64 {
+            let bn = 100u64.saturating_add(step);
+            let bh = B256::repeat_byte(u8::try_from(0xa0u64.saturating_add(step)).expect("u8"));
+            let ts = 1_750_000_000u64.saturating_add(step.saturating_mul(2));
+            let prev_ts = ts.saturating_sub(2);
+            let prev_r0 = 1_000_000u128
+                .saturating_add(u128::from(step.saturating_sub(1)).saturating_mul(10_000));
+            let prev_r1 = 2_000_000u128
+                .saturating_sub(u128::from(step.saturating_sub(1)).saturating_mul(5_000));
+            let next_r0 = 1_000_000u128.saturating_add(u128::from(step).saturating_mul(10_000));
+            let next_r1 = 2_000_000u128.saturating_sub(u128::from(step).saturating_mul(5_000));
+            let frame = mk_frame(chain, bn, prev_h, bh, ts);
+            refs.push(frame.header);
+            let diff = BundleDiffView {
+                first_block: bn,
+                storage_diffs: vec![StorageSlotDiff {
+                    address: UNIV2_POOL_ADDR,
+                    slot: U256::from(8u64),
+                    prev_value: crate::materialize::encode_univ2_slot8(
+                        prev_r0,
+                        prev_r1,
+                        u32::try_from(prev_ts & 0xFFFF_FFFF).expect("u32"),
+                    ),
+                    next_value: crate::materialize::encode_univ2_slot8(
+                        next_r0,
+                        next_r1,
+                        u32::try_from(ts & 0xFFFF_FFFF).expect("u32"),
+                    ),
+                }],
+                ..BundleDiffView::default()
+            };
+            transitions.push(CommittedBlockTransition {
+                frame,
+                diff: Arc::new(diff),
+            });
+            prev_h = bh;
+        }
+
+        // Attach a live subscriber to verify D1-15 IPC ordering (all 8 BlockDeltas strictly
+        // before SnapshotPublished) STILL runs cleanly on the batched Immediate WAL path!
+        let (_sub_id, mut batch_rx) = eng_batch.publisher().subscribe_events();
+
+        // Commit all 8 blocks in ONE batched Immediate WAL transaction vs 8 individual commits.
+        let batch_out = eng_batch
+            .process_committed_transitions(&transitions)
+            .expect("batch commit");
+        let mut batch_delta_heights = Vec::new();
+        let mut saw_snapshot_published = false;
+        while let Some(item) = batch_rx.try_recv() {
+            if let DualLaneItem::Bulk(ev) = item {
+                match ev.as_ref() {
+                    IndexerIpcEvent::BlockDelta(d) => {
+                        assert!(
+                            !saw_snapshot_published,
+                            "every BlockDelta MUST arrive strictly before SnapshotPublished"
+                        );
+                        assert_eq!(d.payload_blake3, d.compute_payload_blake3());
+                        batch_delta_heights.push(d.block_number);
+                    }
+                    IndexerIpcEvent::SnapshotPublished(h) => {
+                        assert_eq!(h.block_number, 108);
+                        saw_snapshot_published = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_snapshot_published);
+        assert_eq!(
+            batch_delta_heights,
+            vec![101, 102, 103, 104, 105, 106, 107, 108],
+            "batched Immediate WAL commit must broadcast all per-block BlockDeltas before SnapshotPublished"
+        );
+        let mut last_seq_out = None;
+        for t in &transitions {
+            last_seq_out = Some(
+                eng_seq
+                    .process_committed_transitions(core::slice::from_ref(t))
+                    .expect("seq commit"),
+            );
+        }
+        let seq_out = last_seq_out.expect("last seq out");
+
+        assert_eq!(batch_out.finished_height_to_emit, Some(108));
+        assert_eq!(
+            batch_out.finished_block_to_emit,
+            seq_out.finished_block_to_emit
+        );
+        assert_eq!(
+            eng_batch.checkpoint().block_number,
+            eng_seq.checkpoint().block_number
+        );
+        assert_eq!(
+            eng_batch.checkpoint().block_hash,
+            eng_seq.checkpoint().block_hash
+        );
+        assert_eq!(
+            eng_batch.checkpoint().finished_height,
+            eng_seq.checkpoint().finished_height
+        );
+        assert_eq!(
+            eng_batch.checkpoint().wal_generation,
+            eng_seq.checkpoint().wal_generation
+        );
+        assert_eq!(
+            eng_batch
+                .working_pools()
+                .to_rkyv_bytes()
+                .expect("batch rkyv")
+                .as_slice(),
+            eng_seq
+                .working_pools()
+                .to_rkyv_bytes()
+                .expect("seq rkyv")
+                .as_slice(),
+            "batched Immediate WAL PoolSnapshot must be bit-for-bit identical to single-block commits"
+        );
+
+        // Verify every intermediate timestamp mapping persisted identically in exex_ts_to_block.
+        for step in 1u64..=8u64 {
+            let ts = 1_750_000_000u64.saturating_add(step.saturating_mul(2));
+            let expected_h = 100u64.saturating_add(step);
+            assert_eq!(
+                eng_batch
+                    .wal()
+                    .block_at_or_before_timestamp(chain, ts)
+                    .expect("ts lookup"),
+                Some(expected_h)
+            );
+        }
+
+        // D1-03 partial tip revert: 108 -> 105 -> 102 restores exact intermediate reserves!
+        let ref_105 = refs.get(4).copied().expect("ref 105");
+        let reverted_106_108 = refs.get(5..8).expect("refs 106..108").to_vec();
+        eng_batch
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: reverted_106_108,
+                reverted_to: ref_105,
+            })
+            .expect("revert 108->105");
+        assert_eq!(eng_batch.checkpoint().block_number, 105);
+        assert_eq!(
+            eng_batch.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_050_000)
+        );
+        assert_eq!(
+            eng_batch.working_pools().uni_v2.reserve1.first().copied(),
+            Some(1_975_000)
+        );
+
+        let ref_102 = refs.get(1).copied().expect("ref 102");
+        let reverted_103_105 = refs.get(2..5).expect("refs 103..105").to_vec();
+        eng_batch
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: reverted_103_105,
+                reverted_to: ref_102,
+            })
+            .expect("revert 105->102");
+        assert_eq!(eng_batch.checkpoint().block_number, 102);
+        assert_eq!(
+            eng_batch.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_020_000)
+        );
+        assert_eq!(
+            eng_batch.working_pools().uni_v2.reserve1.first().copied(),
+            Some(1_990_000)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mid-batch failure rollback and surgical custom watchlist preservation test"
+    )]
+    fn batched_immediate_mid_batch_error_rolls_back_and_preserves_custom_watchlist() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let g_hash = B256::repeat_byte(0xb0);
+        let baseline = build_baseline_snapshot(chain, 100, g_hash);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 1_000;
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
+
+        let mut engine = ExExIndexerEngine::open(
+            cfg,
+            baseline,
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open engine");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        // Register custom watchlist entries via BOTH apply_watchlist_sync and watch_sets_mut!
+        let custom_pool = address!("0x6100000000000000000000000000000000000001");
+        let custom_oracle = address!("0x6100000000000000000000000000000000000002");
+        let custom_bridge = address!("0x6100000000000000000000000000000000000003");
+        let custom_protocol = address!("0x6100000000000000000000000000000000000004");
+        let _ = engine
+            .apply_watchlist_sync(&SentinelWatchlistSync {
+                chain_id: chain.chain_id().0,
+                watchlist_revision: 7,
+                watched_pools: vec![AddressBytes::from(custom_pool)],
+                watched_singleton_pool_ids: Vec::new(),
+                watched_protocols_and_proxies: vec![AddressBytes::from(custom_protocol)],
+                watched_oracles: vec![AddressBytes::from(custom_oracle)],
+                watched_bridges: vec![AddressBytes::from(custom_bridge)],
+                watched_custody_accounts: Vec::new(),
+            })
+            .expect("apply watchlist sync");
+
+        // Block 101 updates reserves AND discovers a new heuristic non-AMM/bridge/vault or oracle;
+        // Block 102 breaks parent_hash continuity -> entire uncommitted batch must roll back cleanly!
+        let h101 = B256::repeat_byte(0xb1);
+        let h102 = B256::repeat_byte(0xb2);
+        let bad_parent = B256::repeat_byte(0xff);
+        let d101 = BundleDiffView {
+            first_block: 101,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: crate::materialize::encode_univ2_slot8(
+                    1_000_000,
+                    2_000_000,
+                    1_750_000_000,
+                ),
+                next_value: crate::materialize::encode_univ2_slot8(
+                    1_333_000,
+                    1_667_000,
+                    1_750_000_002,
+                ),
+            }],
+            ..BundleDiffView::default()
+        };
+        let err = engine
+            .process_committed_transitions(&[
+                CommittedBlockTransition {
+                    frame: mk_frame(chain, 101, g_hash, h101, 1_750_000_002),
+                    diff: Arc::new(d101),
+                },
+                CommittedBlockTransition {
+                    frame: mk_frame(chain, 102, bad_parent, h102, 1_750_000_004),
+                    diff: Arc::new(BundleDiffView {
+                        first_block: 102,
+                        ..BundleDiffView::default()
+                    }),
+                },
+            ])
+            .expect_err("broken parent_hash mid-batch must fail closed");
+        assert!(matches!(
+            err,
+            ExExIndexerError::OverlayPinContinuityMismatch { .. }
+        ));
+
+        // Checkpoint & working pools must remain untouched at anchor 100!
+        assert_eq!(engine.checkpoint().block_number, 100);
+        assert_eq!(engine.checkpoint().block_hash, B256Bytes::from(g_hash));
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve1.first().copied(),
+            Some(2_000_000)
+        );
+
+        // Every custom watchlist entry MUST survive rollback intact!
+        assert!(engine.watch_sets().watched_pools.contains(&custom_pool));
+        assert!(engine.watch_sets().watched_oracles.contains(&custom_oracle));
+        assert!(engine.watch_sets().watched_bridges.contains(&custom_bridge));
+        assert!(
+            engine
+                .watch_sets()
+                .watched_protocols_and_proxies
+                .contains(&custom_protocol)
+        );
+
+        // Also verify surgical watch-set undo removes uncommitted mid-batch discoveries while
+        // keeping already-watched custom addresses intact even if re-discovered.
+        let transient_oracle = address!("0x6100000000000000000000000000000000000099");
+        let mut undo_log = Vec::new();
+        watch_discovered_entity_recorded(
+            engine.watch_sets_mut(),
+            &DiscoveredEntityKind::OracleFeed {
+                address: AddressBytes::from(custom_oracle),
+                feed_id: None,
+                base_asset: AddressBytes::from(TOKEN0),
+                quote_asset: AddressBytes::from(TOKEN1),
+            },
+            &mut undo_log,
+        );
+        watch_discovered_entity_recorded(
+            engine.watch_sets_mut(),
+            &DiscoveredEntityKind::OracleFeed {
+                address: AddressBytes::from(transient_oracle),
+                feed_id: None,
+                base_asset: AddressBytes::from(TOKEN0),
+                quote_asset: AddressBytes::from(TOKEN1),
+            },
+            &mut undo_log,
+        );
+        assert!(
+            engine
+                .watch_sets()
+                .watched_oracles
+                .contains(&transient_oracle)
+        );
+        rollback_watch_set_insertions(engine.watch_sets_mut(), &undo_log, 0);
+        assert!(
+            engine.watch_sets().watched_oracles.contains(&custom_oracle),
+            "pre-existing custom oracle must survive rollback even when re-discovered"
+        );
+        assert!(
+            !engine
+                .watch_sets()
+                .watched_oracles
+                .contains(&transient_oracle),
+            "uncommitted newly-discovered oracle must be removed on rollback"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end cadence checkpoint and mid-batch structural AMM admission split + revert test"
+    )]
+    fn batched_immediate_splits_cleanly_on_cadence_and_structural_amm_admission() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let g_hash = B256::repeat_byte(0xc0);
+        let baseline = build_baseline_snapshot(chain, 100, g_hash);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        // Cadence every 3 blocks -> blocks 102 and 105 trigger cadence disk writes!
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 3;
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
+
+        let mut engine = ExExIndexerEngine::open(
+            cfg,
+            baseline,
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open engine");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+        // Watch PROXY_ADDR so a silent EIP-1967 proxy upgrade on the structural AMM split block
+        // emits a ProtocolRiskSignal — verifying the split block does NOT duplicate signals!
+        let _ = engine
+            .apply_watchlist_sync(&SentinelWatchlistSync {
+                chain_id: chain.chain_id().0,
+                watchlist_revision: 3,
+                watched_pools: vec![AddressBytes::from(UNIV2_POOL_ADDR)],
+                watched_singleton_pool_ids: Vec::new(),
+                watched_protocols_and_proxies: vec![AddressBytes::from(PROXY_ADDR)],
+                watched_oracles: Vec::new(),
+                watched_bridges: Vec::new(),
+                watched_custody_accounts: Vec::new(),
+            })
+            .expect("watch proxy");
+        let eip1967_impl_slot = U256::from_be_bytes(
+            b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc").0,
+        );
+        let known_factory = *engine
+            .discovery()
+            .factories()
+            .keys()
+            .next()
+            .expect("seeded Base factory");
+
+        let mut transitions = Vec::new();
+        let mut refs = Vec::new();
+        let mut prev_h = g_hash;
+        for step in 1u64..=6u64 {
+            let bn = 100u64.saturating_add(step);
+            let bh = B256::repeat_byte(u8::try_from(0xc0u64.saturating_add(step)).expect("u8"));
+            let ts = 1_750_000_000u64.saturating_add(step.saturating_mul(2));
+            let prev_ts = ts.saturating_sub(2);
+            let prev_r0 = 1_000_000u128
+                .saturating_add(u128::from(step.saturating_sub(1)).saturating_mul(10_000));
+            let prev_r1 = 2_000_000u128
+                .saturating_sub(u128::from(step.saturating_sub(1)).saturating_mul(5_000));
+            let next_r0 = 1_000_000u128.saturating_add(u128::from(step).saturating_mul(10_000));
+            let next_r1 = 2_000_000u128.saturating_sub(u128::from(step).saturating_mul(5_000));
+
+            let mut logs = Vec::new();
+            let mut account_diffs = Vec::new();
+            let mut deployed_codes = Vec::new();
+            let mut storage_diffs = vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: crate::materialize::encode_univ2_slot8(
+                    prev_r0,
+                    prev_r1,
+                    u32::try_from(prev_ts & 0xFFFF_FFFF).expect("u32"),
+                ),
+                next_value: crate::materialize::encode_univ2_slot8(
+                    next_r0,
+                    next_r1,
+                    u32::try_from(ts & 0xFFFF_FFFF).expect("u32"),
+                ),
+            }];
+            // Structural AMM admission + silent proxy upgrade on block 104 (mid-batch between
+            // cadence 102 and 105!). Supply clean deployed bytecode so anti-honeypot passes and
+            // the new UniV2 pool is structurally admitted into `active_pools`!
+            if bn == 104 {
+                let new_pair = address!("7777777777777777777777777777777777777778");
+                let clean_code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+                let clean_hash = crate::discovery::bytecode_keccak256(&clean_code);
+                account_diffs.push(AccountDiff {
+                    address: new_pair,
+                    prev_balance: U256::ZERO,
+                    next_balance: U256::ZERO,
+                    prev_nonce: 0,
+                    next_nonce: 1,
+                    prev_codehash: alloy_primitives::KECCAK256_EMPTY,
+                    next_codehash: clean_hash,
+                    status: AccountTransitionKind::Created,
+                });
+                deployed_codes.push(DeployedCodeDiff {
+                    codehash: clean_hash,
+                    bytecode: clean_code,
+                });
+                let ev = PairCreated {
+                    token0: TOKEN0,
+                    token1: TOKEN1,
+                    pair: new_pair,
+                    allPairsLength: U256::from(1u64),
+                };
+                let log_data = ev.encode_log_data();
+                logs.push(CommittedReceiptLog {
+                    block_number: bn,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(0x77),
+                    log_index: 0,
+                    address: known_factory,
+                    topics: log_data.topics().iter().copied().collect(),
+                    data: log_data.data,
+                });
+                storage_diffs.push(StorageSlotDiff {
+                    address: PROXY_ADDR,
+                    slot: eip1967_impl_slot,
+                    prev_value: U256::from(1u64),
+                    next_value: U256::from(0xCAFEu64),
+                });
+            }
+
+            let frame = mk_frame(chain, bn, prev_h, bh, ts);
+            refs.push(frame.header);
+            transitions.push(CommittedBlockTransition {
+                frame,
+                diff: Arc::new(BundleDiffView {
+                    first_block: bn,
+                    account_diffs,
+                    storage_diffs,
+                    deployed_codes,
+                    receipt_logs: logs,
+                }),
+            });
+            prev_h = bh;
+        }
+
+        let out = engine
+            .process_committed_transitions(&transitions)
+            .expect("mixed cadence + structural batch commit");
+        assert_eq!(out.finished_height_to_emit, Some(106));
+        assert_eq!(engine.checkpoint().block_number, 106);
+        assert_eq!(engine.working_pools().bitmaps.active_pools.len(), 2);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_060_000)
+        );
+        let proxy_signal_count = out
+            .risk_signals
+            .iter()
+            .filter(|s| matches!(s.kind, ProtocolRiskKind::ProxyImplementationChanged { .. }))
+            .count();
+        assert_eq!(
+            proxy_signal_count, 1,
+            "structural split block must emit its ProxyImplementationChanged signal exactly once"
+        );
+
+        // Revert across the structural AMM admission block (106 -> 103) -> restores exact 1-pool state!
+        let ref_103 = refs.get(2).copied().expect("ref 103");
+        let reverted_104_106 = refs.get(3..6).expect("refs 104..106").to_vec();
+        engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: reverted_104_106,
+                reverted_to: ref_103,
+            })
+            .expect("revert across structural block 104");
+        assert_eq!(engine.checkpoint().block_number, 103);
+        assert_eq!(engine.working_pools().bitmaps.active_pools.len(), 1);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_030_000)
+        );
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve1.first().copied(),
+            Some(1_985_000)
         );
     }
 }
