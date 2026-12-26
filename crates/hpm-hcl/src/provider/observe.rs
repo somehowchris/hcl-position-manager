@@ -1,7 +1,7 @@
 //! Type-checks the observation side of a provider resource (`read`, `owned_ids`, `for_each`,
 //! `vars`, `present`, `state`, and `discover`; design §3.3, §5.1, PR-16, PR-37.1).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy_primitives::Address;
 use hpm_domain::{Chain, ContractId, DiagCode, Diagnostic, SourceSpan};
@@ -243,12 +243,207 @@ type ReadsAndVars = (
     BTreeSet<String>,
 );
 
-type VarDepEntry<'a> = (ExprId, SourceSpan, BTreeSet<&'a str>, BTreeSet<&'a str>);
+/// Compact reverse-dependency adjacency graph for Kahn's wave scheduling over `0..read_count`
+/// (canonical `BTreeMap` read-name order) and `read_count..(read_count + var_count)` (`var_defs`
+/// declaration order).
+struct ObserveDepGraph {
+    read_count: usize,
+    in_degree: Vec<usize>,
+    dep_head: Vec<usize>,
+    dep_edges: Vec<(usize, usize)>,
+}
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "topological dependency scheduler across interleaved observe reads and vars"
-)]
+impl ObserveDepGraph {
+    fn new(read_count: usize, var_count: usize) -> Self {
+        let total = read_count.saturating_add(var_count);
+        Self {
+            read_count,
+            in_degree: vec![0usize; total],
+            dep_head: vec![usize::MAX; total],
+            dep_edges: Vec::new(),
+        }
+    }
+
+    fn add_edge(&mut self, dependency: usize, dependent: usize) {
+        let edge_idx = self.dep_edges.len();
+        if let Some(head) = self.dep_head.get_mut(dependency) {
+            self.dep_edges.push((dependent, *head));
+            *head = edge_idx;
+        }
+        if let Some(deg) = self.in_degree.get_mut(dependent) {
+            *deg = deg.saturating_add(1);
+        }
+    }
+
+    fn unlock_dependents(
+        &mut self,
+        completed: usize,
+        ready_reads: &mut Vec<usize>,
+        ready_vars: &mut Vec<usize>,
+    ) {
+        let mut edge_idx = self.dep_head.get(completed).copied().unwrap_or(usize::MAX);
+        while let Some(&(dependent, next_edge)) = self.dep_edges.get(edge_idx) {
+            if let Some(deg) = self.in_degree.get_mut(dependent) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    if dependent < self.read_count {
+                        ready_reads.push(dependent);
+                    } else {
+                        ready_vars.push(dependent.saturating_sub(self.read_count));
+                    }
+                }
+            }
+            edge_idx = next_edge;
+        }
+    }
+
+    fn first_cycle_name<'a>(
+        &self,
+        read_entries: &[(&'a str, &BlockNode)],
+        var_defs: &[(&'a str, ExprId, SourceSpan)],
+    ) -> &'a str {
+        if let Some(name) = read_entries
+            .iter()
+            .enumerate()
+            .find_map(|(r_id, &(name, _))| {
+                self.in_degree
+                    .get(r_id)
+                    .is_some_and(|&deg| deg > 0)
+                    .then_some(name)
+            })
+        {
+            return name;
+        }
+        var_defs
+            .iter()
+            .enumerate()
+            .filter_map(|(v_id, &(name, _, _))| {
+                self.in_degree
+                    .get(self.read_count.saturating_add(v_id))
+                    .is_some_and(|&deg| deg > 0)
+                    .then_some(name)
+            })
+            .min()
+            .unwrap_or("unknown")
+    }
+}
+
+fn dedup_sorted(deps: &mut Vec<&str>) {
+    if deps.len() > 1 {
+        deps.sort_unstable();
+        deps.dedup();
+    }
+}
+
+fn build_observe_dep_graph<'a>(
+    arena: &'a AstArena,
+    env: &Env,
+    read_entries: &[(&'a str, &BlockNode)],
+    var_defs: &[(&'a str, ExprId, SourceSpan)],
+) -> Result<(ObserveDepGraph, Vec<usize>, Vec<usize>), Diagnostic> {
+    let read_count = read_entries.len();
+    let var_count = var_defs.len();
+    let mut read_lookup: HashMap<&'a str, usize> = HashMap::with_capacity(read_count);
+    for (r_id, &(name, _)) in read_entries.iter().enumerate() {
+        read_lookup.insert(name, r_id);
+    }
+    let mut var_lookup: HashMap<&'a str, usize> = HashMap::with_capacity(var_count);
+    for (v_id, &(name, _, _)) in var_defs.iter().enumerate() {
+        var_lookup.insert(name, v_id);
+    }
+
+    let mut graph = ObserveDepGraph::new(read_count, var_count);
+    let mut r_deps: Vec<&'a str> = Vec::new();
+    let mut v_deps: Vec<&'a str> = Vec::new();
+
+    for (r_id, &(name, block)) in read_entries.iter().enumerate() {
+        r_deps.clear();
+        v_deps.clear();
+        for attr in attributes(arena, block) {
+            collect_deps(arena, attr.value, &mut r_deps, &mut v_deps);
+        }
+        dedup_sorted(&mut r_deps);
+        dedup_sorted(&mut v_deps);
+        for &dep in &r_deps {
+            let Some(&dep_r_id) = read_lookup.get(dep) else {
+                return Err(error(
+                    DiagCode::E2110,
+                    block.ident_span,
+                    format!("read {name} refers to unknown read {dep}"),
+                ));
+            };
+            if !env.reads.contains_key(dep) {
+                graph.add_edge(dep_r_id, r_id);
+            }
+        }
+        for &dep in &v_deps {
+            let Some(&dep_v_id) = var_lookup.get(dep) else {
+                return Err(error(
+                    DiagCode::E2110,
+                    block.ident_span,
+                    format!("read {name} refers to unknown var {dep}"),
+                ));
+            };
+            if !env.vars.contains_key(dep) {
+                graph.add_edge(read_count.saturating_add(dep_v_id), r_id);
+            }
+        }
+    }
+
+    for (v_id, &(name, expr_id, var_span)) in var_defs.iter().enumerate() {
+        r_deps.clear();
+        v_deps.clear();
+        collect_deps(arena, expr_id, &mut r_deps, &mut v_deps);
+        dedup_sorted(&mut r_deps);
+        dedup_sorted(&mut v_deps);
+        let var_node = read_count.saturating_add(v_id);
+        for &dep in &r_deps {
+            let Some(&dep_r_id) = read_lookup.get(dep) else {
+                return Err(error(
+                    DiagCode::E2110,
+                    var_span,
+                    format!("var {name} refers to unknown read {dep}"),
+                ));
+            };
+            if !env.reads.contains_key(dep) {
+                graph.add_edge(dep_r_id, var_node);
+            }
+        }
+        for &dep in &v_deps {
+            let Some(&dep_v_id) = var_lookup.get(dep) else {
+                return Err(error(
+                    DiagCode::E2110,
+                    var_span,
+                    format!("var {name} refers to unknown var {dep}"),
+                ));
+            };
+            if !env.vars.contains_key(dep) {
+                graph.add_edge(read_count.saturating_add(dep_v_id), var_node);
+            }
+        }
+    }
+
+    let mut ready_reads = Vec::new();
+    for r_id in 0..read_count {
+        if graph.in_degree.get(r_id).copied() == Some(0) {
+            ready_reads.push(r_id);
+        }
+    }
+    let mut ready_vars = Vec::new();
+    for v_id in 0..var_count {
+        if graph
+            .in_degree
+            .get(read_count.saturating_add(v_id))
+            .copied()
+            == Some(0)
+        {
+            ready_vars.push(v_id);
+        }
+    }
+
+    Ok((graph, ready_reads, ready_vars))
+}
+
 fn compile_reads_and_vars(
     arena: &AstArena,
     span: SourceSpan,
@@ -258,84 +453,36 @@ fn compile_reads_and_vars(
     read_defs: &BTreeMap<&str, &BlockNode>,
     var_defs: &[(&str, ExprId, SourceSpan)],
 ) -> Result<ReadsAndVars, Diagnostic> {
-    let var_names: BTreeSet<&str> = var_defs.iter().map(|(n, _, _)| *n).collect();
-
-    // Collect read & var dependencies for every read and var, validating unknown references.
-    let mut pending_read_deps: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
-    for (&name, &block) in read_defs {
-        let mut r_deps = BTreeSet::new();
-        let mut v_deps = BTreeSet::new();
-        for attr in attributes(arena, block) {
-            collect_deps(arena, attr.value, &mut r_deps, &mut v_deps);
-        }
-        for dep in &r_deps {
-            if !read_defs.contains_key(dep) {
-                return Err(error(
-                    DiagCode::E2110,
-                    block.ident_span,
-                    format!("read {name} refers to unknown read {dep}"),
-                ));
-            }
-        }
-        for dep in &v_deps {
-            if !var_names.contains(dep) {
-                return Err(error(
-                    DiagCode::E2110,
-                    block.ident_span,
-                    format!("read {name} refers to unknown var {dep}"),
-                ));
-            }
-        }
-        pending_read_deps.insert(name, (r_deps, v_deps));
+    if read_defs.is_empty() && var_defs.is_empty() {
+        return Ok((Vec::new(), Vec::new(), BTreeSet::new(), BTreeSet::new()));
     }
 
-    let mut pending_var_deps: BTreeMap<&str, VarDepEntry<'_>> = BTreeMap::new();
-    for &(name, expr_id, var_span) in var_defs {
-        let mut r_deps = BTreeSet::new();
-        let mut v_deps = BTreeSet::new();
-        collect_deps(arena, expr_id, &mut r_deps, &mut v_deps);
-        for dep in &r_deps {
-            if !read_defs.contains_key(dep) {
-                return Err(error(
-                    DiagCode::E2110,
-                    var_span,
-                    format!("var {name} refers to unknown read {dep}"),
-                ));
-            }
-        }
-        for dep in &v_deps {
-            if !var_names.contains(dep) {
-                return Err(error(
-                    DiagCode::E2110,
-                    var_span,
-                    format!("var {name} refers to unknown var {dep}"),
-                ));
-            }
-        }
-        pending_var_deps.insert(name, (expr_id, var_span, r_deps, v_deps));
-    }
+    let read_entries: Vec<(&str, &BlockNode)> = read_defs
+        .iter()
+        .map(|(&name, &block)| (name, block))
+        .collect();
+    let read_count = read_entries.len();
+    let var_count = var_defs.len();
+    let (mut graph, mut ready_reads, mut ready_vars) =
+        build_observe_dep_graph(arena, env, &read_entries, var_defs)?;
 
-    let mut compiled_reads = Vec::with_capacity(read_defs.len());
-    let mut compiled_vars = Vec::with_capacity(var_defs.len());
+    let mut compiled_reads = Vec::with_capacity(read_count);
+    let mut compiled_vars = Vec::with_capacity(var_count);
     let mut reads_using_self_id: BTreeSet<String> = BTreeSet::new();
     let mut vars_using_self_id: BTreeSet<String> = BTreeSet::new();
+    let mut wave_reads: Vec<usize> = Vec::new();
+    let mut wave_vars: Vec<usize> = Vec::new();
 
-    while !pending_read_deps.is_empty() || !pending_var_deps.is_empty() {
-        let mut progressed = false;
-
-        // Compile all ready reads in canonical name order.
-        let ready_reads: Vec<&str> = pending_read_deps
-            .iter()
-            .filter(|(_, (r, v))| {
-                r.iter().all(|d| env.reads.contains_key(*d))
-                    && v.iter().all(|d| env.vars.contains_key(*d))
-            })
-            .map(|(&name, _)| name)
-            .collect();
-
-        for name in ready_reads {
-            pending_read_deps.remove(name);
-            let block = read_defs.get(name).ok_or_else(|| {
+    while !ready_reads.is_empty() || !ready_vars.is_empty() {
+        // Compile all currently ready reads in canonical name order; newly unlocked reads defer
+        // to the next wave while newly unlocked vars join step 2 of this wave.
+        wave_reads.clear();
+        std::mem::swap(&mut wave_reads, &mut ready_reads);
+        if wave_reads.len() > 1 {
+            wave_reads.sort_unstable();
+        }
+        for &r_id in &wave_reads {
+            let &(name, block) = read_entries.get(r_id).ok_or_else(|| {
                 error(
                     DiagCode::E0001,
                     span,
@@ -356,23 +503,18 @@ fn compile_reads_and_vars(
                 reads_using_self_id.insert(String::from(name));
             }
             compiled_reads.push(read);
-            progressed = true;
+            graph.unlock_dependents(r_id, &mut ready_reads, &mut ready_vars);
         }
 
-        // Compile all ready vars in declaration order.
-        let ready_vars: Vec<&str> = var_defs
-            .iter()
-            .map(|(n, _, _)| *n)
-            .filter(|name| {
-                pending_var_deps.get(name).is_some_and(|(_, _, r, v)| {
-                    r.iter().all(|d| env.reads.contains_key(*d))
-                        && v.iter().all(|d| env.vars.contains_key(*d))
-                })
-            })
-            .collect();
-
-        for name in ready_vars {
-            let Some((expr_id, _, _, _)) = pending_var_deps.remove(name) else {
+        // Compile all ready vars in declaration order (including vars unlocked by reads above);
+        // newly unlocked reads and vars defer to the next wave.
+        wave_vars.clear();
+        std::mem::swap(&mut wave_vars, &mut ready_vars);
+        if wave_vars.len() > 1 {
+            wave_vars.sort_unstable();
+        }
+        for &v_id in &wave_vars {
+            let Some(&(name, expr_id, _)) = var_defs.get(v_id) else {
                 continue;
             };
             let expr = recipe::typecheck(&recipe::lower(arena, expr_id)?, env)?;
@@ -384,22 +526,21 @@ fn compile_reads_and_vars(
             env.vars
                 .insert(String::from(name), copy_recipe_type(&expr.ty));
             compiled_vars.push((String::from(name), expr));
-            progressed = true;
+            graph.unlock_dependents(
+                read_count.saturating_add(v_id),
+                &mut ready_reads,
+                &mut ready_vars,
+            );
         }
+    }
 
-        if !progressed {
-            let cycle_name = pending_read_deps
-                .keys()
-                .next()
-                .or_else(|| pending_var_deps.keys().next())
-                .copied()
-                .unwrap_or("unknown");
-            return Err(error(
-                DiagCode::E4103,
-                span,
-                format!("read/vars dependency cycle involves `{cycle_name}`"),
-            ));
-        }
+    if compiled_reads.len() < read_count || compiled_vars.len() < var_count {
+        let cycle_name = graph.first_cycle_name(&read_entries, var_defs);
+        return Err(error(
+            DiagCode::E4103,
+            span,
+            format!("read/vars dependency cycle involves `{cycle_name}`"),
+        ));
     }
 
     Ok((
@@ -754,8 +895,8 @@ fn typed(
 fn collect_deps<'a>(
     arena: &'a AstArena,
     id: ExprId,
-    reads: &mut BTreeSet<&'a str>,
-    vars: &mut BTreeSet<&'a str>,
+    reads: &mut Vec<&'a str>,
+    vars: &mut Vec<&'a str>,
 ) {
     let Some(expr) = arena.get_expr(id) else {
         return;
@@ -771,9 +912,9 @@ fn collect_deps<'a>(
                 && let Some(name) = arena.resolve(field)
             {
                 if root_name == "read" {
-                    reads.insert(name);
+                    reads.push(name);
                 } else if root_name == "vars" {
-                    vars.insert(name);
+                    vars.push(name);
                 }
             } else {
                 collect_deps(arena, root, reads, vars);
@@ -834,5 +975,458 @@ fn collect_deps<'a>(
         | ExprKind::String(_)
         | ExprKind::TemplateString(_)
         | ExprKind::Var(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    use hpm_domain::{Chain, ContractId, DiagCode, FileId, SourceFile};
+    use hpm_registry::ContractRegistry;
+
+    use super::{
+        ObserveDepGraph, attributes, build_observe_dep_graph, children, collect_deps, label,
+    };
+    use crate::ast::{AstArena, BlockKind, BlockNode, ExprId};
+    use crate::parse_source;
+    use crate::provider::compile_provider;
+    use crate::recipe::{Env, Site};
+
+    fn registry() -> &'static ContractRegistry {
+        static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            let contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+            ContractRegistry::load_from_dir(&contracts).expect("canonical repository contracts")
+        })
+    }
+
+    fn pinned_weth_base() -> String {
+        let contract = registry()
+            .get_by_id(&ContractId::new("weth_base").expect("valid id"))
+            .expect("weth_base in manifest");
+        format!(
+            "contract \"wrapped\" {{\n  chain = \"base\"\n  address = \"{}\"\n  registry_ref = \"weth_base\"\n  verified_hash = \"{}\"\n}}",
+            contract.address.to_checksum(None),
+            contract.codehash,
+        )
+    }
+
+    type ParsedObserveDefs<'a> = (
+        BTreeMap<&'a str, &'a BlockNode>,
+        Vec<(&'a str, ExprId, hpm_domain::SourceSpan)>,
+    );
+
+    fn parse_observe_defs(arena: &AstArena) -> ParsedObserveDefs<'_> {
+        let resource = arena
+            .top_blocks
+            .iter()
+            .filter_map(|&id| arena.get_block(id))
+            .find(|b| b.kind == BlockKind::Resource)
+            .expect("resource block");
+        let observe = children(arena, resource)
+            .find(|b| b.kind == BlockKind::Observe)
+            .expect("observe block");
+        let mut read_defs = BTreeMap::new();
+        let mut var_defs = Vec::new();
+        for child in children(arena, observe) {
+            match child.kind {
+                BlockKind::ReadV2 => {
+                    let name = label(arena, child, 0).expect("read name");
+                    read_defs.insert(name, child);
+                }
+                BlockKind::Vars => {
+                    for attr in attributes(arena, child) {
+                        let name = arena.resolve(attr.key).expect("var name");
+                        var_defs.push((name, attr.value, attr.key_span));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (read_defs, var_defs)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum WaveOutcome {
+        Order {
+            reads: Vec<String>,
+            vars: Vec<String>,
+        },
+        Cycle(String),
+        Unknown(String),
+    }
+
+    /// Exact quadratic reference implementation of `e892d2de` wave scheduling.
+    fn reference_wave_schedule(
+        arena: &AstArena,
+        read_defs: &BTreeMap<&str, &BlockNode>,
+        var_defs: &[(&str, ExprId, hpm_domain::SourceSpan)],
+    ) -> WaveOutcome {
+        let var_names: BTreeSet<&str> = var_defs.iter().map(|(n, _, _)| *n).collect();
+        let mut pending_reads: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+        for (&name, &block) in read_defs {
+            let mut r_raw = Vec::new();
+            let mut v_raw = Vec::new();
+            for attr in attributes(arena, block) {
+                collect_deps(arena, attr.value, &mut r_raw, &mut v_raw);
+            }
+            let r_deps: BTreeSet<&str> = r_raw.into_iter().collect();
+            let v_deps: BTreeSet<&str> = v_raw.into_iter().collect();
+            for dep in &r_deps {
+                if !read_defs.contains_key(dep) {
+                    return WaveOutcome::Unknown(format!(
+                        "read {name} refers to unknown read {dep}"
+                    ));
+                }
+            }
+            for dep in &v_deps {
+                if !var_names.contains(dep) {
+                    return WaveOutcome::Unknown(format!(
+                        "read {name} refers to unknown var {dep}"
+                    ));
+                }
+            }
+            pending_reads.insert(name, (r_deps, v_deps));
+        }
+        let mut pending_vars: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+        for &(name, expr_id, _) in var_defs {
+            let mut r_raw = Vec::new();
+            let mut v_raw = Vec::new();
+            collect_deps(arena, expr_id, &mut r_raw, &mut v_raw);
+            let r_deps: BTreeSet<&str> = r_raw.into_iter().collect();
+            let v_deps: BTreeSet<&str> = v_raw.into_iter().collect();
+            for dep in &r_deps {
+                if !read_defs.contains_key(dep) {
+                    return WaveOutcome::Unknown(format!(
+                        "var {name} refers to unknown read {dep}"
+                    ));
+                }
+            }
+            for dep in &v_deps {
+                if !var_names.contains(dep) {
+                    return WaveOutcome::Unknown(format!("var {name} refers to unknown var {dep}"));
+                }
+            }
+            pending_vars.insert(name, (r_deps, v_deps));
+        }
+
+        let mut env_reads: BTreeSet<&str> = BTreeSet::new();
+        let mut env_vars: BTreeSet<&str> = BTreeSet::new();
+        let mut out_reads = Vec::new();
+        let mut out_vars = Vec::new();
+
+        while !pending_reads.is_empty() || !pending_vars.is_empty() {
+            let mut progressed = false;
+            let ready_reads: Vec<&str> = pending_reads
+                .iter()
+                .filter(|(_, (r, v))| {
+                    r.iter().all(|d| env_reads.contains(d))
+                        && v.iter().all(|d| env_vars.contains(d))
+                })
+                .map(|(&name, _)| name)
+                .collect();
+            for name in ready_reads {
+                pending_reads.remove(name);
+                env_reads.insert(name);
+                out_reads.push(String::from(name));
+                progressed = true;
+            }
+            let ready_vars: Vec<&str> = var_defs
+                .iter()
+                .map(|(n, _, _)| *n)
+                .filter(|name| {
+                    pending_vars.get(name).is_some_and(|(r, v)| {
+                        r.iter().all(|d| env_reads.contains(d))
+                            && v.iter().all(|d| env_vars.contains(d))
+                    })
+                })
+                .collect();
+            for name in ready_vars {
+                pending_vars.remove(name);
+                env_vars.insert(name);
+                out_vars.push(String::from(name));
+                progressed = true;
+            }
+            if !progressed {
+                let cycle_name = pending_reads
+                    .keys()
+                    .next()
+                    .or_else(|| pending_vars.keys().next())
+                    .copied()
+                    .unwrap_or("unknown");
+                return WaveOutcome::Cycle(String::from(cycle_name));
+            }
+        }
+        WaveOutcome::Order {
+            reads: out_reads,
+            vars: out_vars,
+        }
+    }
+
+    fn kahn_wave_schedule(
+        arena: &AstArena,
+        read_defs: &BTreeMap<&str, &BlockNode>,
+        var_defs: &[(&str, ExprId, hpm_domain::SourceSpan)],
+    ) -> WaveOutcome {
+        let read_entries: Vec<(&str, &BlockNode)> =
+            read_defs.iter().map(|(&n, &b)| (n, b)).collect();
+        let read_count = read_entries.len();
+        let var_count = var_defs.len();
+        let env = Env::new(Site::Observe);
+        let (mut graph, mut ready_reads, mut ready_vars): (
+            ObserveDepGraph,
+            Vec<usize>,
+            Vec<usize>,
+        ) = match build_observe_dep_graph(arena, &env, &read_entries, var_defs) {
+            Ok(built) => built,
+            Err(diag) => return WaveOutcome::Unknown(diag.message),
+        };
+        let mut out_reads = Vec::with_capacity(read_count);
+        let mut out_vars = Vec::with_capacity(var_count);
+        let mut wave_reads = Vec::new();
+        let mut wave_vars = Vec::new();
+        while !ready_reads.is_empty() || !ready_vars.is_empty() {
+            wave_reads.clear();
+            std::mem::swap(&mut wave_reads, &mut ready_reads);
+            if wave_reads.len() > 1 {
+                wave_reads.sort_unstable();
+            }
+            for &r_id in &wave_reads {
+                let name = read_entries.get(r_id).expect("read entry").0;
+                out_reads.push(String::from(name));
+                graph.unlock_dependents(r_id, &mut ready_reads, &mut ready_vars);
+            }
+            wave_vars.clear();
+            std::mem::swap(&mut wave_vars, &mut ready_vars);
+            if wave_vars.len() > 1 {
+                wave_vars.sort_unstable();
+            }
+            for &v_id in &wave_vars {
+                let name = var_defs.get(v_id).expect("var entry").0;
+                out_vars.push(String::from(name));
+                graph.unlock_dependents(
+                    read_count.saturating_add(v_id),
+                    &mut ready_reads,
+                    &mut ready_vars,
+                );
+            }
+        }
+        if out_reads.len() < read_count || out_vars.len() < var_count {
+            return WaveOutcome::Cycle(String::from(
+                graph.first_cycle_name(&read_entries, var_defs),
+            ));
+        }
+        WaveOutcome::Order {
+            reads: out_reads,
+            vars: out_vars,
+        }
+    }
+
+    fn build_provider_hcl(reads_hcl: &str, vars_hcl: &str, state_expr: &str) -> String {
+        let base = pinned_weth_base();
+        format!(
+            r#"
+{base}
+interface "token" {{ abi = "standards/ERC20" }}
+resource "vault" {{
+  identity = "derived"
+  fungible = true
+  chains = ["base"]
+  schema {{
+    token = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "token" }}
+  }}
+  observe {{
+{reads_hcl}
+{vars_hcl}
+    present = true
+    state {{
+      amount = {state_expr}
+    }}
+  }}
+}}
+"#
+        )
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test across interleaved DAGs, cycles, unknown deps, and 120x120 stress inputs"
+    )]
+    fn kahn_wave_scheduler_matches_reference_across_interleaved_cycles_and_stress() {
+        // 1. Interleaved read <-> var chain + diamonds with non-sorted var declaration order.
+        let mut stress_reads = String::new();
+        let mut stress_vars = String::from("    vars {\n");
+        let n = 120usize;
+        // Declare vars in reverse order to stress declaration-order preservation vs name order.
+        for i in (0..n).rev() {
+            if i == 0 {
+                let _ = writeln!(stress_vars, "      v_{i:03} = read.r_{i:03} + 1");
+            } else {
+                let prev = i.saturating_sub(1);
+                let _ = writeln!(
+                    stress_vars,
+                    "      v_{i:03} = read.r_{i:03} + vars.v_{prev:03}"
+                );
+            }
+        }
+        stress_vars.push_str("    }\n");
+        for i in 0..n {
+            if i == 0 {
+                let _ = writeln!(
+                    stress_reads,
+                    "    read \"r_{i:03}\" {{\n      call = token::balanceOf(self.account)\n      target = self.token\n      pin = manifest(contract.wrapped)\n    }}"
+                );
+            } else {
+                let prev = i.saturating_sub(1);
+                // Reference both prior var and prior read (and duplicate ref to test dedup).
+                let _ = writeln!(
+                    stress_reads,
+                    "    read \"r_{i:03}\" {{\n      call = token::balanceOf(self.account)\n      target = (vars.v_{prev:03} == vars.v_{prev:03} && read.r_{prev:03} >= 0) ? self.token : self.token\n      pin = manifest(contract.wrapped)\n    }}"
+                );
+            }
+        }
+
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "interleaved-dag",
+                build_provider_hcl(
+                    r#"
+    read "r_z" {
+      call = token::balanceOf(self.account)
+      target = self.token
+      pin = manifest(contract.wrapped)
+    }
+    read "r_a" {
+      call = token::balanceOf(self.account)
+      target = (vars.v_z > 0) ? self.token : self.token
+      pin = manifest(contract.wrapped)
+    }
+    read "r_m" {
+      call = token::balanceOf(self.account)
+      target = (read.r_z >= 0) ? self.token : self.token
+      pin = manifest(contract.wrapped)
+    }
+"#,
+                    r"
+    vars {
+      v_z = read.r_z + 1
+      v_a = vars.v_z + read.r_m
+      v_0 = 42
+    }
+",
+                    "vars.v_a + read.r_a",
+                ),
+            ),
+            (
+                "var-only-cycle-lex-min",
+                build_provider_hcl(
+                    "",
+                    r"
+    vars {
+      z_var = vars.a_var + 1
+      a_var = vars.z_var + 1
+    }
+",
+                    "0",
+                ),
+            ),
+            (
+                "read-var-mutual-cycle",
+                build_provider_hcl(
+                    r#"
+    read "r_beta" {
+      call = token::balanceOf(self.account)
+      target = (vars.a_var > 0) ? self.token : self.token
+      pin = manifest(contract.wrapped)
+    }
+"#,
+                    r"
+    vars {
+      a_var = read.r_beta + 1
+    }
+",
+                    "0",
+                ),
+            ),
+            (
+                "self-loop-var",
+                build_provider_hcl("", "    vars {\n      x = vars.x + 1\n    }\n", "0"),
+            ),
+            (
+                "unknown-var",
+                build_provider_hcl("", "    vars {\n      x = vars.missing + 1\n    }\n", "0"),
+            ),
+            (
+                "stress-120x120",
+                build_provider_hcl(&stress_reads, &stress_vars, "vars.v_119"),
+            ),
+        ];
+
+        for (label, text) in cases {
+            let src =
+                SourceFile::new(FileId(0), "protocols/test/provider.hcl", text).expect("source");
+            let parsed = parse_source(&src);
+            assert!(
+                !parsed.diagnostics.has_errors(),
+                "fixture `{label}` should parse cleanly"
+            );
+            let (read_defs, var_defs) = parse_observe_defs(&parsed.arena);
+            let expected = reference_wave_schedule(&parsed.arena, &read_defs, &var_defs);
+            let actual = kahn_wave_schedule(&parsed.arena, &read_defs, &var_defs);
+            assert_eq!(actual, expected, "wave schedule mismatch for `{label}`");
+
+            // Also verify end-to-end `compile_provider` produces the exact compiled order or E4103/E2110.
+            let compiled = compile_provider(&src, registry());
+            match expected {
+                WaveOutcome::Order { reads, vars } => {
+                    let provider = compiled.expect("valid provider compiles");
+                    let obs = provider
+                        .resources
+                        .get("vault")
+                        .expect("vault")
+                        .header
+                        .observations
+                        .get(&Chain::Base)
+                        .expect("base observation");
+                    let got_reads: Vec<String> = obs.reads.iter().map(|r| r.name.clone()).collect();
+                    let got_vars: Vec<String> = obs.vars.iter().map(|(n, _)| n.clone()).collect();
+                    assert_eq!(got_reads, reads, "compiled reads order for `{label}`");
+                    assert_eq!(got_vars, vars, "compiled vars order for `{label}`");
+                }
+                WaveOutcome::Cycle(cycle_name) => {
+                    let err = compiled.expect_err("cycle must fail with E4103");
+                    let diag = err.diagnostics.first().expect("diagnostic");
+                    assert_eq!(
+                        diag.code,
+                        DiagCode::E4103,
+                        "expected E4103 for `{label}`, got {diag:?}"
+                    );
+                    assert!(
+                        diag.message.contains(&format!("`{cycle_name}`")),
+                        "expected cycle name `{cycle_name}` in `{}` for `{label}`",
+                        diag.message
+                    );
+                }
+                WaveOutcome::Unknown(msg) => {
+                    let err = compiled.expect_err("unknown dep must fail with E2110");
+                    let diag = err.diagnostics.first().expect("diagnostic");
+                    assert_eq!(
+                        diag.code,
+                        DiagCode::E2110,
+                        "expected E2110 for `{label}`, got {diag:?}"
+                    );
+                    assert_eq!(
+                        diag.message, msg,
+                        "unknown dep message mismatch for `{label}`"
+                    );
+                }
+            }
+        }
     }
 }
