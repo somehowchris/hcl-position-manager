@@ -113,57 +113,55 @@ mkdir -p "$(dirname "${OUTPUT_MAP}")"
 RUN_ARTIFACTS_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}#artifacts"
 PR_DIR="pr-${PR_NUMBER}"
 
-emit_map() {
-  local mode="$1"
-  local reason="$2"
-  local commit_sha="$3"
-  local base_raw_url="$4"
-  local pruned_json="$5"
-  local files_json="$6"
-  python3 - "${OUTPUT_MAP}" "${mode}" "${reason}" "${BRANCH}" "${commit_sha}" \
-    "${PR_NUMBER}" "${RUN_ID}" "${base_raw_url}" "${RUN_ARTIFACTS_URL}" \
-    "${pruned_json}" "${files_json}" <<'PYEOF'
-import json, sys
-
-(out_path, mode, reason, branch, commit_sha, pr_num, run_id,
- base_raw_url, run_artifacts_url, pruned_raw, files_raw) = sys.argv[1:]
-
-payload = {
-    "schema_version": "1.0.0",
-    "mode": mode,
-    "reason": reason,
-    "branch": branch,
-    "commit_sha": commit_sha,
-    "pr_number": pr_num,
-    "run_id": run_id,
-    "base_raw_url": base_raw_url,
-    "run_artifacts_url": run_artifacts_url,
-    "pruned_entries": json.loads(pruned_raw),
-    "files": json.loads(files_raw),
-}
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2, sort_keys=True)
-    fh.write("\n")
-PYEOF
-}
-
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "${WORKDIR}"' EXIT
 
 VALIDATED_JSON="${WORKDIR}/validated-attachments.json"
 
-# Validate manifest schema, PNG magic bytes, SHA-256 digests, path safety, and byte budgets.
-python3 - "${MANIFEST}" "${VALIDATED_JSON}" "${MAX_FILE_BYTES}" "${MAX_TOTAL_BYTES}" <<'PYEOF'
+# Pass 1: validate manifest schema, streaming PNG magic bytes + SHA-256 (64 KiB chunks),
+# path safety, and byte budgets; emit published-urls.json directly for all fast-exit modes
+# (clean-no-upload, dry-run, fork/missing-token artifact-fallback) in a single Python process.
+python3 - "${MANIFEST}" "${VALIDATED_JSON}" "${MAX_FILE_BYTES}" "${MAX_TOTAL_BYTES}" \
+  "${OUTPUT_MAP}" "${BRANCH}" "${PR_NUMBER}" "${RUN_ID}" "${REPO}" "${RUN_ARTIFACTS_URL}" \
+  "${PR_DIR}" "${RAW_BASE_OVERRIDE}" "${DRY_RUN}" "${IS_FORK}" "${LOCAL_REMOTE}" <<'PYEOF'
 import hashlib, json, os, re, sys
 from pathlib import Path
 
-manifest_path = Path(sys.argv[1]).resolve()
-out_path = Path(sys.argv[2])
-max_file_bytes = int(sys.argv[3])
-max_total_bytes = int(sys.argv[4])
+(
+    manifest_arg, validated_arg, max_file_s, max_total_s,
+    out_map_arg, branch, pr_num, run_id, repo, run_artifacts_url,
+    pr_dir, raw_base_override, dry_run_s, is_fork, local_remote,
+) = sys.argv[1:]
+
+manifest_path = Path(manifest_arg).resolve()
+validated_path = Path(validated_arg)
+max_file_bytes = int(max_file_s)
+max_total_bytes = int(max_total_s)
+dry_run = dry_run_s == "1"
 
 PNG_MAGIC = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+CHUNK_SIZE = 65536
 SAFE_REL_RE = re.compile(r"^[A-Za-z0-9._/-]+\.png$")
+
+
+def emit_map(mode, reason, commit_sha, base_raw_url, pruned_entries, files):
+    payload = {
+        "schema_version": "1.0.0",
+        "mode": mode,
+        "reason": reason,
+        "branch": branch,
+        "commit_sha": commit_sha,
+        "pr_number": pr_num,
+        "run_id": run_id,
+        "base_raw_url": base_raw_url,
+        "run_artifacts_url": run_artifacts_url,
+        "pruned_entries": pruned_entries,
+        "files": files,
+    }
+    with open(out_map_arg, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
 
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 raw_attachments = manifest.get("attachments", [])
@@ -197,11 +195,19 @@ for idx, item in enumerate(raw_attachments):
     if size <= len(PNG_MAGIC) or size > max_file_bytes:
         raise SystemExit(f"ERROR: Attachment {src_file} size {size} out of bounds (max {max_file_bytes})")
 
-    data = src_file.read_bytes()
-    if not data.startswith(PNG_MAGIC):
-        raise SystemExit(f"ERROR: Attachment {src_file} does not have valid PNG signature")
+    hasher = hashlib.sha256()
+    with src_file.open("rb") as fh:
+        first = fh.read(CHUNK_SIZE)
+        if not first.startswith(PNG_MAGIC):
+            raise SystemExit(f"ERROR: Attachment {src_file} does not have valid PNG signature")
+        hasher.update(first)
+        while True:
+            chunk = fh.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
 
-    actual_sha = hashlib.sha256(data).hexdigest()
+    actual_sha = hasher.hexdigest()
     expected_sha = str(item.get("sha256", "")).strip().lower()
     if expected_sha and actual_sha != expected_sha:
         raise SystemExit(
@@ -225,10 +231,45 @@ for idx, item in enumerate(raw_attachments):
         "kind": str(item.get("kind", "")),
     })
 
-out_path.write_text(
+count = len(validated)
+
+if count == 0:
+    emit_map("clean-no-upload", "no-visual-diff-attachments", "", "", [], {})
+    print("No visual diff PNG attachments to publish (clean run).")
+    raise SystemExit(0)
+
+if dry_run:
+    dry_sha = "dryrun0000000000000000000000000000000000"
+    if raw_base_override:
+        base_url = f"{raw_base_override.rstrip('/')}/{dry_sha}/{pr_dir}/{run_id}"
+    else:
+        base_url = f"https://raw.githubusercontent.com/{repo}/{dry_sha}/{pr_dir}/{run_id}"
+    base_clean = base_url.rstrip("/")
+    files = {a["publish_rel_path"]: f"{base_clean}/{a['publish_rel_path']}" for a in validated}
+    emit_map("dry-run", "dry-run-requested", dry_sha, base_url, [], files)
+    print(f"[dry-run] Validated {count} PNG attachments ({total_bytes} bytes) -> {base_url}")
+    raise SystemExit(0)
+
+if is_fork == "true":
+    print(
+        "::notice title=Fork PR visual-diff fallback::"
+        "Fork PR detected; skipping orphan-branch image publish and linking workflow artifacts instead."
+    )
+    emit_map("artifact-fallback", "fork-pr-read-only", "", "", [], {})
+    raise SystemExit(0)
+
+if not local_remote and not os.environ.get("GITHUB_TOKEN", ""):
+    print(
+        "::notice title=Visual-diff fallback::"
+        "GITHUB_TOKEN is unset; skipping orphan-branch image publish and linking workflow artifacts instead."
+    )
+    emit_map("artifact-fallback", "missing-github-token", "", "", [], {})
+    raise SystemExit(0)
+
+validated_path.write_text(
     json.dumps({
         "visual_changes_detected": visual_changes,
-        "count": len(validated),
+        "count": count,
         "total_bytes": total_bytes,
         "attachments": validated,
     }, indent=2) + "\n",
@@ -236,45 +277,8 @@ out_path.write_text(
 )
 PYEOF
 
-ATTACHMENT_COUNT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["count"])' "${VALIDATED_JSON}")"
-TOTAL_BYTES="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["total_bytes"])' "${VALIDATED_JSON}")"
-
-if [[ "${ATTACHMENT_COUNT}" -eq 0 ]]; then
-  emit_map "clean-no-upload" "no-visual-diff-attachments" "" "" "[]" "{}"
-  echo "No visual diff PNG attachments to publish (clean run)."
-  exit 0
-fi
-
-# Dry-run mode: verify all files & build deterministic preview URL map without pushing.
-if [[ "${DRY_RUN}" -eq 1 ]]; then
-  DRY_SHA="dryrun0000000000000000000000000000000000"
-  if [[ -n "${RAW_BASE_OVERRIDE}" ]]; then
-    BASE_URL="${RAW_BASE_OVERRIDE%/}/${DRY_SHA}/${PR_DIR}/${RUN_ID}"
-  else
-    BASE_URL="https://raw.githubusercontent.com/${REPO}/${DRY_SHA}/${PR_DIR}/${RUN_ID}"
-  fi
-  FILES_JSON="$(python3 - "${VALIDATED_JSON}" "${BASE_URL}" <<'PYEOF'
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-base = sys.argv[2].rstrip("/")
-print(json.dumps({a["publish_rel_path"]: f"{base}/{a['publish_rel_path']}" for a in data["attachments"]}, sort_keys=True))
-PYEOF
-)"
-  emit_map "dry-run" "dry-run-requested" "${DRY_SHA}" "${BASE_URL}" "[]" "${FILES_JSON}"
-  echo "[dry-run] Validated ${ATTACHMENT_COUNT} PNG attachments (${TOTAL_BYTES} bytes) -> ${BASE_URL}"
-  exit 0
-fi
-
-# Fork PR or missing write credentials -> graceful artifact fallback (never fail CI).
-if [[ "${IS_FORK}" == "true" ]]; then
-  echo "::notice title=Fork PR visual-diff fallback::Fork PR detected; skipping orphan-branch image publish and linking workflow artifacts instead."
-  emit_map "artifact-fallback" "fork-pr-read-only" "" "" "[]" "{}"
-  exit 0
-fi
-
-if [[ -z "${LOCAL_REMOTE}" ]] && [[ -z "${GITHUB_TOKEN:-}" ]]; then
-  echo "::notice title=Visual-diff fallback::GITHUB_TOKEN is unset; skipping orphan-branch image publish and linking workflow artifacts instead."
-  emit_map "artifact-fallback" "missing-github-token" "" "" "[]" "{}"
+# Pass 1 handles all fast-exit modes without writing VALIDATED_JSON.
+if [[ ! -f "${VALIDATED_JSON}" ]]; then
   exit 0
 fi
 
@@ -303,15 +307,20 @@ fi
 rm -rf "${STAGE:?}/${PR_DIR}"
 mkdir -p "${STAGE}/${PR_DIR}/${RUN_ID}"
 
-# Copy validated PNG attachments and perform deterministic retention pruning.
-PRUNED_JSON="$(python3 - "${VALIDATED_JSON}" "${STAGE}" "${PR_DIR}" "${RUN_ID}" \
-  "${PR_NUMBER}" "${HEAD_SHA}" "${RETENTION_DAYS}" "${MAX_PRS}" <<'PYEOF'
-import json, shutil, sys, time
+# Pass 2: copy validated PNGs, prune retained previews, commit orphan snapshot, push, and emit map.
+python3 - "${VALIDATED_JSON}" "${STAGE}" "${PR_DIR}" "${RUN_ID}" \
+  "${PR_NUMBER}" "${HEAD_SHA}" "${RETENTION_DAYS}" "${MAX_PRS}" \
+  "${OUTPUT_MAP}" "${BRANCH}" "${REPO}" "${RUN_ARTIFACTS_URL}" \
+  "${RAW_BASE_OVERRIDE}" "${LOCAL_REMOTE}" "${REMOTE_URL}" <<'PYEOF'
+import base64, json, os, shutil, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
-(val_path, stage_str, pr_dir_name, run_id, pr_num, head_sha,
- retention_days_s, max_prs_s) = sys.argv[1:]
+(
+    val_path, stage_str, pr_dir_name, run_id, pr_num, head_sha,
+    retention_days_s, max_prs_s, out_map_arg, branch, repo,
+    run_artifacts_url, raw_base_override, local_remote, remote_url,
+) = sys.argv[1:]
 
 stage = Path(stage_str)
 target_run_dir = stage / pr_dir_name / run_id
@@ -382,43 +391,82 @@ if max_prs > 0 and len(survivors) > max_prs:
         shutil.rmtree(path, ignore_errors=True)
         pruned.append(name)
 
-print(json.dumps(sorted(pruned)))
-PYEOF
-)"
+pruned.sort()
+
+
+def emit_map(mode, reason, commit_sha, base_raw_url, files):
+    payload = {
+        "schema_version": "1.0.0",
+        "mode": mode,
+        "reason": reason,
+        "branch": branch,
+        "commit_sha": commit_sha,
+        "pr_number": pr_num,
+        "run_id": run_id,
+        "base_raw_url": base_raw_url,
+        "run_artifacts_url": run_artifacts_url,
+        "pruned_entries": pruned,
+        "files": files,
+    }
+    with open(out_map_arg, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
 
 # Build a single parentless orphan commit so binary PNG history stays O(1) commit forever.
-git -C "${STAGE}" add -A
-TREE_SHA="$(git -C "${STAGE}" write-tree)"
-COMMIT_SHA="$(
-  GIT_AUTHOR_NAME="hpm-native-ci[bot]" \
-  GIT_AUTHOR_EMAIL="hpm-native-ci[bot]@users.noreply.github.com" \
-  GIT_COMMITTER_NAME="hpm-native-ci[bot]" \
-  GIT_COMMITTER_EMAIL="hpm-native-ci[bot]@users.noreply.github.com" \
-  git -C "${STAGE}" commit-tree "${TREE_SHA}" \
-    -m "chore(native-ci): publish visual diffs for ${PR_DIR} (run ${RUN_ID}, sha ${HEAD_SHA:0:12})"
-)"
+subprocess.run(["git", "-C", stage_str, "add", "-A"], check=True)
+tree_sha = subprocess.check_output(
+    ["git", "-C", stage_str, "write-tree"], text=True
+).strip()
 
-if ! git -C "${STAGE}" "${GIT_AUTH_ARGS[@]}" push --force "${REMOTE_URL}" "${COMMIT_SHA}:refs/heads/${BRANCH}" >/dev/null 2>&1; then
-  echo "::notice title=Visual-diff push fallback::Push to refs/heads/${BRANCH} was declined (read-only token or branch protection); falling back to workflow artifact links."
-  emit_map "artifact-fallback" "push-declined-fallback" "" "" "${PRUNED_JSON}" "{}"
-  exit 0
-fi
+commit_env = os.environ.copy()
+commit_env.update({
+    "GIT_AUTHOR_NAME": "hpm-native-ci[bot]",
+    "GIT_AUTHOR_EMAIL": "hpm-native-ci[bot]@users.noreply.github.com",
+    "GIT_COMMITTER_NAME": "hpm-native-ci[bot]",
+    "GIT_COMMITTER_EMAIL": "hpm-native-ci[bot]@users.noreply.github.com",
+})
+commit_msg = f"chore(native-ci): publish visual diffs for {pr_dir_name} (run {run_id}, sha {head_sha[:12]})"
+commit_sha = subprocess.check_output(
+    ["git", "-C", stage_str, "commit-tree", tree_sha, "-m", commit_msg],
+    text=True,
+    env=commit_env,
+).strip()
 
-if [[ -n "${RAW_BASE_OVERRIDE}" ]]; then
-  BASE_RAW_URL="${RAW_BASE_OVERRIDE%/}/${COMMIT_SHA}/${PR_DIR}/${RUN_ID}"
-elif [[ -n "${LOCAL_REMOTE}" ]]; then
-  BASE_RAW_URL="file://${LOCAL_REMOTE}#${COMMIT_SHA}/${PR_DIR}/${RUN_ID}"
-else
-  BASE_RAW_URL="https://raw.githubusercontent.com/${REPO}/${COMMIT_SHA}/${PR_DIR}/${RUN_ID}"
-fi
+git_auth_args = []
+if not local_remote:
+    basic = base64.b64encode(
+        f"x-access-token:{os.environ.get('GITHUB_TOKEN', '')}".encode("utf-8")
+    ).decode("ascii")
+    git_auth_args = ["-c", f"http.extraheader=AUTHORIZATION: basic {basic}"]
 
-FILES_JSON="$(python3 - "${VALIDATED_JSON}" "${BASE_RAW_URL}" <<'PYEOF'
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-base = sys.argv[2].rstrip("/")
-print(json.dumps({a["publish_rel_path"]: f"{base}/{a['publish_rel_path']}" for a in data["attachments"]}, sort_keys=True))
+push_res = subprocess.run(
+    ["git", "-C", stage_str, *git_auth_args, "push", "--force", remote_url, f"{commit_sha}:refs/heads/{branch}"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    check=False,
+)
+if push_res.returncode != 0:
+    print(
+        "::notice title=Visual-diff push fallback::"
+        f"Push to refs/heads/{branch} was declined (read-only token or branch protection); "
+        "falling back to workflow artifact links."
+    )
+    emit_map("artifact-fallback", "push-declined-fallback", "", "", {})
+    raise SystemExit(0)
+
+if raw_base_override:
+    base_raw_url = f"{raw_base_override.rstrip('/')}/{commit_sha}/{pr_dir_name}/{run_id}"
+elif local_remote:
+    base_raw_url = f"file://{local_remote}#{commit_sha}/{pr_dir_name}/{run_id}"
+else:
+    base_raw_url = f"https://raw.githubusercontent.com/{repo}/{commit_sha}/{pr_dir_name}/{run_id}"
+
+base_clean = base_raw_url.rstrip("/")
+files = {a["publish_rel_path"]: f"{base_clean}/{a['publish_rel_path']}" for a in val["attachments"]}
+emit_map("published", "orphan-branch-published", commit_sha, base_raw_url, files)
+print(
+    f"Published {val['count']} visual diff PNGs ({val['total_bytes']} bytes) to "
+    f"{branch}@{commit_sha[:12]} (pruned={json.dumps(pruned)})."
+)
 PYEOF
-)"
-
-emit_map "published" "orphan-branch-published" "${COMMIT_SHA}" "${BASE_RAW_URL}" "${PRUNED_JSON}" "${FILES_JSON}"
-echo "Published ${ATTACHMENT_COUNT} visual diff PNGs (${TOTAL_BYTES} bytes) to ${BRANCH}@${COMMIT_SHA:0:12} (pruned=${PRUNED_JSON})."
