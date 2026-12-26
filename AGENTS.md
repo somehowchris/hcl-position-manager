@@ -24,6 +24,24 @@
 | Compiled Rust SDK examples | `examples/rust/src/lib.rs` | Embedded in `apps/docs/docs/pages/guides/rust-sdk.mdx` |
 | Formal proofs (Z3 / Creusot / TLA+) | `verification/smt/verify-z3.sh`, `verification/creusot/check-kernel-sync.py`, `verification/tla/CrossChainSagaProofs.tla` | CI gates in `.github/workflows/evm-security.yml` |
 
+### Optional Cargo warm start for a new worktree
+
+On Unix with Python 3.11+ and Cargo 1.100, use a **trusted, idle local build
+of this same workspace**. Cached build scripts and procedural macros are
+executable code. Skip this step for unfamiliar sources or cold measurements.
+
+Before your first build, run
+`python3 scripts/seed-cargo-target.py /path/to/other/target ./target`.
+Use the actual new target directory if you set `CARGO_TARGET_DIR`. It must
+not exist. For a custom source target, pass `--source-lockfile` with the
+original workspace's lockfile. Use `--profile release` for release builds.
+
+Run the usual locked Cargo command afterwards, even if the helper skips a
+busy or incompatible source. It checks the compiler, lockfile, native
+layout and flags before copying third-party dependencies. It reports copy
+size and requires at least 1 GiB of remaining space. Cargo validates
+freshness and rebuilds the local packages.
+
 ## 3. Standard Verification Commands
 
 For a focused check on a cold target, use `cargo policy check-signer-isolation`,
