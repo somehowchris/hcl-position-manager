@@ -144,31 +144,84 @@ impl TrayStatusModel {
     }
 }
 
+#[inline]
+fn is_currency_unit(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    matches!(
+        trimmed,
+        "USDC" | "USDT" | "DAI" | "ETH" | "WETH" | "cbBTC" | "WBTC" | "USD"
+    )
+}
+
 /// Redacts currency/token quantities (e.g. `$42,630.50`, `6,078.17 USDC`, `12.5 ETH`) in
 /// prose summaries when [`hpm_app_core::PrivacyMode::Redacted`] is active (`P1-12`).
 #[must_use]
 pub fn redact_monetary_tokens(raw: &str) -> String {
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut idx = 0_usize;
-    while let Some(&tok) = tokens.get(idx) {
-        let next_is_unit = tokens.get(idx + 1).is_some_and(|n| {
-            let trimmed = n.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            matches!(
-                trimmed,
-                "USDC" | "USDT" | "DAI" | "ETH" | "WETH" | "cbBTC" | "WBTC" | "USD"
-            )
-        });
+    let mut iter = raw.split_whitespace().peekable();
+    if iter.peek().is_none() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().saturating_add(24));
+    let mut first = true;
+    while let Some(tok) = iter.next() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
         let looks_like_currency = tok.starts_with('$')
             || tok.starts_with("-$")
             || tok.starts_with("\u{2212}$")
-            || (next_is_unit && tok.chars().any(|c| c.is_ascii_digit()));
+            || (tok.bytes().any(|b| b.is_ascii_digit())
+                && iter.peek().is_some_and(|next| is_currency_unit(next)));
         if looks_like_currency {
-            out.push("••••".to_owned());
+            out.push_str("••••");
         } else {
-            out.push(tok.to_owned());
+            out.push_str(tok);
         }
-        idx += 1;
     }
-    out.join(" ")
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TrayIconSeverity, TrayStatusModel, redact_monetary_tokens};
+
+    #[test]
+    fn redact_monetary_tokens_covers_all_currency_and_unit_forms() {
+        assert_eq!(redact_monetary_tokens(""), "");
+        assert_eq!(redact_monetary_tokens("   \t\n  "), "");
+        assert_eq!(redact_monetary_tokens("4 feeds nominal"), "4 feeds nominal");
+        assert_eq!(
+            redact_monetary_tokens("Ready to export · 42,630.50 USDC · 41 bps"),
+            "Ready to export · •••• USDC · 41 bps"
+        );
+        assert_eq!(
+            redact_monetary_tokens("-$18,400.00 and \u{2212}$410.00 and $5"),
+            "•••• and •••• and ••••"
+        );
+        assert_eq!(
+            redact_monetary_tokens("Swap 12.5 ETH -> (6,078.17 USDC,) via 0.25 cbBTC."),
+            "Swap •••• ETH -> •••• USDC,) via •••• cbBTC."
+        );
+        assert_eq!(
+            redact_monetary_tokens("Swap 12.5 ETH -> 6,078.17 USDC, via 0.25 WBTC!"),
+            "Swap •••• ETH -> •••• USDC, via •••• WBTC!"
+        );
+        // Non-digit word before a currency unit is preserved.
+        assert_eq!(redact_monetary_tokens("Hold USDC"), "Hold USDC");
+
+        let model = TrayStatusModel::build(
+            TrayIconSeverity::Caution,
+            "Drain $42,630.50 in 12.5 ETH",
+            "Across 6,078.17 USDC · 4/6",
+            "$42,630.50",
+            true,
+            None,
+            false,
+            "#24,891,104 · Base",
+        );
+        assert_eq!(model.sentinel_summary, "Drain •••• in •••• ETH");
+        assert_eq!(model.active_saga_summary, "Across •••• USDC · 4/6");
+        assert_eq!(model.net_realizable_display, "••••");
+    }
 }

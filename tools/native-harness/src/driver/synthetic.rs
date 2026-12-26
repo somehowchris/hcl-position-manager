@@ -5,6 +5,8 @@
 //! multi-frame animation pacing, perceptual visual diffing, semantic a11y/bounds auditing, HTML
 //! trace viewer, golden approval, and PR summaries — runs live on headless Linux CI today.
 
+use std::fmt::Write as _;
+
 use crate::a11y::{A11yNode, A11yRect, A11yState, A11yTree, ContrastSample};
 use crate::cli::{DriverKind, FaultInjection};
 use crate::driver::{DriverCapabilities, DriverObservation};
@@ -198,37 +200,7 @@ impl SyntheticDriver {
                 budget: _,
             } => {
                 let count = (*frames).max(2);
-                let mut captured = Vec::new();
-                let jank_enabled =
-                    matches!(self.fault, FaultInjection::FrameJank | FaultInjection::All);
-                let step_ms = if self.state.env.reduce_motion {
-                    16.0
-                } else {
-                    12.5
-                };
-                for idx in 0..count {
-                    let denom = f64::from(count.saturating_sub(1).max(1));
-                    let progress = f64::from(idx) / denom;
-                    self.state.saga_progress = progress;
-                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
-                        38.4
-                    } else if self.state.env.reduce_motion {
-                        6.2
-                    } else {
-                        8.1
-                    };
-                    let (img, _) = self.render_surface(scenario)?;
-                    captured.push(CapturedMotionFrame {
-                        sample: MotionFrameSample {
-                            frame_index: idx,
-                            timestamp_ms: f64::from(idx) * step_ms,
-                            frame_duration_ms,
-                            progress,
-                            inter_frame_diff_ratio: 0.0,
-                        },
-                        image: img,
-                    });
-                }
+                let captured = self.capture_motion_frames(scenario, count)?;
                 trace.push(format!(
                     "synthetic capture_motion trigger={trigger} frames={count}"
                 ));
@@ -236,7 +208,13 @@ impl SyntheticDriver {
             }
         }
 
-        let (screenshot, a11y) = self.render_surface(scenario)?;
+        let (screenshot, a11y) =
+            if let Some(last_frame) = motion_frames.as_deref().and_then(|frames| frames.last()) {
+                let a11y = self.build_surface_a11y(scenario);
+                (last_frame.image.clone(), a11y)
+            } else {
+                self.render_surface(scenario)?
+            };
         let since_diff = self
             .last_tree
             .as_ref()
@@ -252,13 +230,8 @@ impl SyntheticDriver {
         })
     }
 
-    fn render_surface(&mut self, scenario: &ScenarioSpec) -> HarnessResult<(RgbaImage, A11yTree)> {
-        self.snapshot_counter = self.snapshot_counter.saturating_add(1);
-        let snap_id = format!("s{:08x}", self.snapshot_counter);
-        let w = scenario.viewport.width;
-        let h = scenario.viewport.height;
+    const fn surface_style(&self) -> (Palette, u32) {
         let mut pal = Palette::for_theme(&self.state.env.theme);
-
         let shift_px: u32 = match self.fault {
             FaultInjection::VisualShift | FaultInjection::All => 14,
             _ => 0,
@@ -268,24 +241,192 @@ impl SyntheticDriver {
             pal.cta_bg = Rgba::rgb(42, 224, 96);
             pal.glacier_field = Rgba::rgb(30, 140, 80);
         }
+        (pal, shift_px)
+    }
+
+    fn next_snapshot_id(&mut self) -> String {
+        self.snapshot_counter = self.snapshot_counter.saturating_add(1);
+        format!("s{:08x}", self.snapshot_counter)
+    }
+
+    fn capture_motion_frames(
+        &mut self,
+        scenario: &ScenarioSpec,
+        count: u32,
+    ) -> HarnessResult<Vec<CapturedMotionFrame>> {
+        let w = scenario.viewport.width;
+        let h = scenario.viewport.height;
+        let (pal, shift_px) = self.surface_style();
+        let jank_enabled = matches!(self.fault, FaultInjection::FrameJank | FaultInjection::All);
+        let step_ms = if self.state.env.reduce_motion {
+            16.0
+        } else {
+            12.5
+        };
+        let denom = f64::from(count.saturating_sub(1).max(1));
+        let mut captured = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
 
         match scenario.surface.as_str() {
-            "dynamic-island-saga" => self.render_dynamic_island_saga(w, h, &snap_id, pal, shift_px),
-            "watchos-sentinel" => self.render_watchos_sentinel(w, h, &snap_id, pal, shift_px),
-            _ => self.render_review_desk(w, h, &snap_id, pal, shift_px),
+            "dynamic-island-saga" => {
+                let layout = self.dynamic_island_layout(w, h, shift_px);
+                let mut base = self.render_dynamic_island_base(w, h, pal, layout)?;
+                let mut progress_buf = String::with_capacity(48);
+                for idx in 0..count {
+                    let progress = f64::from(idx) / denom;
+                    self.state.saga_progress = progress;
+                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
+                        38.4
+                    } else if self.state.env.reduce_motion {
+                        6.2
+                    } else {
+                        8.1
+                    };
+                    let mut img = if idx.saturating_add(1) == count {
+                        std::mem::replace(&mut base, RgbaImage::new_filled(1, 1, pal.canvas)?)
+                    } else {
+                        base.clone()
+                    };
+                    paint_dynamic_island_overlay(
+                        &mut img,
+                        pal,
+                        layout,
+                        progress,
+                        &mut progress_buf,
+                    );
+                    captured.push(CapturedMotionFrame {
+                        sample: MotionFrameSample {
+                            frame_index: idx,
+                            timestamp_ms: f64::from(idx) * step_ms,
+                            frame_duration_ms,
+                            progress,
+                            inter_frame_diff_ratio: 0.0,
+                        },
+                        image: img,
+                    });
+                }
+            }
+            "watchos-sentinel" => {
+                let mut base = self.render_watchos_sentinel_image(w, h, pal, shift_px)?;
+                for idx in 0..count {
+                    let progress = f64::from(idx) / denom;
+                    self.state.saga_progress = progress;
+                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
+                        38.4
+                    } else if self.state.env.reduce_motion {
+                        6.2
+                    } else {
+                        8.1
+                    };
+                    let img = if idx.saturating_add(1) == count {
+                        std::mem::replace(&mut base, RgbaImage::new_filled(1, 1, pal.canvas)?)
+                    } else {
+                        base.clone()
+                    };
+                    captured.push(CapturedMotionFrame {
+                        sample: MotionFrameSample {
+                            frame_index: idx,
+                            timestamp_ms: f64::from(idx) * step_ms,
+                            frame_duration_ms,
+                            progress,
+                            inter_frame_diff_ratio: 0.0,
+                        },
+                        image: img,
+                    });
+                }
+            }
+            _ => {
+                let mut base = self.render_review_desk_image(w, h, pal, shift_px)?;
+                for idx in 0..count {
+                    let progress = f64::from(idx) / denom;
+                    self.state.saga_progress = progress;
+                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
+                        38.4
+                    } else if self.state.env.reduce_motion {
+                        6.2
+                    } else {
+                        8.1
+                    };
+                    let img = if idx.saturating_add(1) == count {
+                        std::mem::replace(&mut base, RgbaImage::new_filled(1, 1, pal.canvas)?)
+                    } else {
+                        base.clone()
+                    };
+                    captured.push(CapturedMotionFrame {
+                        sample: MotionFrameSample {
+                            frame_index: idx,
+                            timestamp_ms: f64::from(idx) * step_ms,
+                            frame_duration_ms,
+                            progress,
+                            inter_frame_diff_ratio: 0.0,
+                        },
+                        image: img,
+                    });
+                }
+            }
+        }
+
+        // Preserve exact `snapshot_counter` progression as if each frame had invoked `render_surface`.
+        self.snapshot_counter = self.snapshot_counter.saturating_add(count);
+        Ok(captured)
+    }
+
+    fn build_surface_a11y(&mut self, scenario: &ScenarioSpec) -> A11yTree {
+        let snap_id = self.next_snapshot_id();
+        let w = scenario.viewport.width;
+        let h = scenario.viewport.height;
+        let (pal, shift_px) = self.surface_style();
+        match scenario.surface.as_str() {
+            "dynamic-island-saga" => {
+                let layout = self.dynamic_island_layout(w, h, shift_px);
+                self.build_dynamic_island_a11y(w, h, &snap_id, pal, layout)
+            }
+            "watchos-sentinel" => self.build_watchos_sentinel_a11y(w, h, &snap_id, pal, shift_px),
+            _ => self.build_review_desk_a11y(w, h, &snap_id, pal, shift_px),
         }
     }
 
-    fn render_review_desk(
+    fn render_surface(&mut self, scenario: &ScenarioSpec) -> HarnessResult<(RgbaImage, A11yTree)> {
+        let snap_id = self.next_snapshot_id();
+        let w = scenario.viewport.width;
+        let h = scenario.viewport.height;
+        let (pal, shift_px) = self.surface_style();
+
+        match scenario.surface.as_str() {
+            "dynamic-island-saga" => {
+                let layout = self.dynamic_island_layout(w, h, shift_px);
+                let mut img = self.render_dynamic_island_base(w, h, pal, layout)?;
+                let mut progress_buf = String::with_capacity(48);
+                paint_dynamic_island_overlay(
+                    &mut img,
+                    pal,
+                    layout,
+                    self.state.saga_progress,
+                    &mut progress_buf,
+                );
+                let tree = self.build_dynamic_island_a11y(w, h, &snap_id, pal, layout);
+                Ok((img, tree))
+            }
+            "watchos-sentinel" => {
+                let img = self.render_watchos_sentinel_image(w, h, pal, shift_px)?;
+                let tree = self.build_watchos_sentinel_a11y(w, h, &snap_id, pal, shift_px);
+                Ok((img, tree))
+            }
+            _ => {
+                let img = self.render_review_desk_image(w, h, pal, shift_px)?;
+                let tree = self.build_review_desk_a11y(w, h, &snap_id, pal, shift_px);
+                Ok((img, tree))
+            }
+        }
+    }
+
+    fn render_review_desk_image(
         &self,
         w: u32,
         h: u32,
-        snap_id: &str,
         pal: Palette,
         shift_px: u32,
-    ) -> HarnessResult<(RgbaImage, A11yTree)> {
+    ) -> HarnessResult<RgbaImage> {
         let mut img = RgbaImage::new_filled(w, h, pal.canvas)?;
-        let mut nodes = Vec::new();
 
         // Top editorial header bar (0..44)
         img.fill_rect(PixelRect::new(0, 0, w, 44), pal.surface);
@@ -323,39 +464,6 @@ impl SyntheticDriver {
         img.draw_text(36, 78, verdict_title, 3, verdict_ink);
         img.draw_text(36, 118, verdict_sub, 1, verdict_ink);
 
-        let heading_label = if matches!(self.fault, FaultInjection::A11yLabel | FaultInjection::All)
-        {
-            "MUTATED REGRESSION HEADING".to_owned()
-        } else {
-            verdict_title.to_owned()
-        };
-
-        nodes.push(A11yNode {
-            element_token: format!("{snap_id}:1"),
-            identifier: Some("hpm.review.verdict-heading".to_owned()),
-            role: "heading".to_owned(),
-            label: heading_label,
-            value: Some(verdict_sub.to_owned()),
-            parent_token: None,
-            depth: 1,
-            bounds: A11yRect::new(
-                f64::from(band_rect.x),
-                f64::from(band_rect.y),
-                f64::from(band_rect.width),
-                f64::from(band_rect.height),
-            ),
-            state: A11yState {
-                enabled: true,
-                focused: false,
-                interactive: false,
-            },
-            contrast: Some(ContrastSample {
-                foreground_hex: verdict_ink.to_hex(),
-                background_hex: verdict_fill.to_hex(),
-                is_large_or_non_text: true,
-            }),
-        });
-
         // Ghost vs Solid liquidity card (left)
         let card_rect = PixelRect::new(20, 170, w.saturating_sub(40), 120);
         img.fill_rounded_rect(card_rect, 8, pal.surface);
@@ -369,28 +477,6 @@ impl SyntheticDriver {
             PixelRect::new(36, 260, w.saturating_sub(116), 10),
             pal.lagoon,
         );
-
-        nodes.push(A11yNode {
-            element_token: format!("{snap_id}:2"),
-            identifier: Some("hpm.review.dual-valuation".to_owned()),
-            role: "region".to_owned(),
-            label: "Dual Valuation Ghost and Solid".to_owned(),
-            value: Some("$48,912.40 / $48,690.15".to_owned()),
-            parent_token: None,
-            depth: 1,
-            bounds: A11yRect::new(
-                f64::from(card_rect.x),
-                f64::from(card_rect.y),
-                f64::from(card_rect.width),
-                f64::from(card_rect.height),
-            ),
-            state: A11yState::default(),
-            contrast: Some(ContrastSample {
-                foreground_hex: pal.ink.to_hex(),
-                background_hex: pal.surface.to_hex(),
-                is_large_or_non_text: false,
-            }),
-        });
 
         // Action rail at bottom: Primary CTA + Inspect Hazard toggle
         let cta_h: u32 = if matches!(
@@ -432,6 +518,104 @@ impl SyntheticDriver {
             2,
             pal.ink,
         );
+
+        Ok(img)
+    }
+
+    fn build_review_desk_a11y(
+        &self,
+        w: u32,
+        h: u32,
+        snap_id: &str,
+        pal: Palette,
+        shift_px: u32,
+    ) -> A11yTree {
+        let mut nodes = Vec::with_capacity(4);
+        let band_rect = PixelRect::new(20, 60, w.saturating_sub(40), 92);
+        let (verdict_fill, verdict_ink, verdict_title, verdict_sub) = if self.state.hazard_active {
+            (
+                pal.garnet_wash,
+                pal.garnet_mark,
+                "DO NOT SIGN.",
+                "CRITICAL: UNLIMITED APPROVAL DETECTED — SIGNING BLOCKED",
+            )
+        } else {
+            (
+                pal.glacier_field,
+                pal.on_glacier,
+                "VERIFIED TO SIGN",
+                "REVM SIMULATION & GUARD V2 POST-CONDITIONS GREEN",
+            )
+        };
+        let heading_label = if matches!(self.fault, FaultInjection::A11yLabel | FaultInjection::All)
+        {
+            "MUTATED REGRESSION HEADING".to_owned()
+        } else {
+            verdict_title.to_owned()
+        };
+
+        nodes.push(A11yNode {
+            element_token: format!("{snap_id}:1"),
+            identifier: Some("hpm.review.verdict-heading".to_owned()),
+            role: "heading".to_owned(),
+            label: heading_label,
+            value: Some(verdict_sub.to_owned()),
+            parent_token: None,
+            depth: 1,
+            bounds: A11yRect::new(
+                f64::from(band_rect.x),
+                f64::from(band_rect.y),
+                f64::from(band_rect.width),
+                f64::from(band_rect.height),
+            ),
+            state: A11yState {
+                enabled: true,
+                focused: false,
+                interactive: false,
+            },
+            contrast: Some(ContrastSample {
+                foreground_hex: verdict_ink.to_hex(),
+                background_hex: verdict_fill.to_hex(),
+                is_large_or_non_text: true,
+            }),
+        });
+
+        let card_rect = PixelRect::new(20, 170, w.saturating_sub(40), 120);
+        nodes.push(A11yNode {
+            element_token: format!("{snap_id}:2"),
+            identifier: Some("hpm.review.dual-valuation".to_owned()),
+            role: "region".to_owned(),
+            label: "Dual Valuation Ghost and Solid".to_owned(),
+            value: Some("$48,912.40 / $48,690.15".to_owned()),
+            parent_token: None,
+            depth: 1,
+            bounds: A11yRect::new(
+                f64::from(card_rect.x),
+                f64::from(card_rect.y),
+                f64::from(card_rect.width),
+                f64::from(card_rect.height),
+            ),
+            state: A11yState::default(),
+            contrast: Some(ContrastSample {
+                foreground_hex: pal.ink.to_hex(),
+                background_hex: pal.surface.to_hex(),
+                is_large_or_non_text: false,
+            }),
+        });
+
+        let cta_h: u32 = if matches!(
+            self.fault,
+            FaultInjection::A11yTargetSize | FaultInjection::All
+        ) {
+            16
+        } else {
+            44
+        };
+        let cta_rect = PixelRect::new(20_u32.saturating_add(shift_px), 316, 290, cta_h);
+        let sign_enabled = !self.state.hazard_active;
+        let cta_fill = if sign_enabled { pal.cta_bg } else { pal.well };
+        let cta_ink = if sign_enabled { pal.cta_fg } else { pal.ink_2 };
+        let inspect_rect = PixelRect::new(330, 316, 220, 44);
 
         nodes.push(A11yNode {
             element_token: format!("{snap_id}:3"),
@@ -485,95 +669,29 @@ impl SyntheticDriver {
             }),
         });
 
-        let tree = A11yTree {
+        A11yTree {
             snapshot_id: snap_id.to_owned(),
             platform: "synthetic".to_owned(),
             viewport_width: f64::from(w),
             viewport_height: f64::from(h),
             nodes,
-        };
-        Ok((img, tree))
+        }
     }
 
-    fn render_dynamic_island_saga(
-        &self,
-        w: u32,
-        h: u32,
-        snap_id: &str,
-        pal: Palette,
-        shift_px: u32,
-    ) -> HarnessResult<(RgbaImage, A11yTree)> {
-        let mut img = RgbaImage::new_filled(w, h, pal.canvas)?;
-        let mut nodes = Vec::new();
-
-        // Status bar (0..36)
-        img.draw_text(20, 12, &self.state.env.frozen_clock, 2, pal.ink);
-        img.draw_text(w.saturating_sub(78), 12, "5G 100%", 1, pal.ink_2);
-
-        // Dynamic Island Expanded Live Activity Pill
+    const fn dynamic_island_layout(&self, w: u32, h: u32, shift_px: u32) -> DynamicIslandLayout {
         let island_rect = PixelRect::new(
             20_u32.saturating_add(shift_px),
             44,
             w.saturating_sub(40),
             132,
         );
-        img.fill_rounded_rect(island_rect, 24, Rgba::rgb(16, 13, 20));
-        img.stroke_rect(island_rect, 1, Rgba::rgb(72, 60, 82));
-
-        let pct_int = (0_u32..=100_u32)
-            .take_while(|v| f64::from(*v) <= self.state.saga_progress * 100.0 + 0.5)
-            .last()
-            .unwrap_or(0);
-
-        let stage_text = if pct_int >= 100 {
-            "WAVE 1 READY ON BASE"
-        } else if pct_int >= 50 {
-            "ACROSS BRIDGE IN TRANSIT"
-        } else {
-            "WAVE 0 CONFIRMED ON ARB"
-        };
-
-        img.draw_text(
-            island_rect.x.saturating_add(20),
-            island_rect.y.saturating_add(22),
-            "HPM CROSS-CHAIN SAGA",
-            2,
-            Rgba::rgb(251, 247, 241),
-        );
-        img.draw_text(
-            island_rect.x.saturating_add(20),
-            island_rect.y.saturating_add(50),
-            stage_text,
-            2,
-            pal.signal_core,
-        );
-
-        // Animated progress bar inside Dynamic Island
         let track_w = island_rect.width.saturating_sub(40);
-        let fill_w = (track_w.saturating_mul(pct_int)) / 100;
         let track_rect = PixelRect::new(
             island_rect.x.saturating_add(20),
             island_rect.y.saturating_add(84),
             track_w,
             14,
         );
-        img.fill_rounded_rect(track_rect, 7, Rgba::rgb(46, 38, 54));
-        if fill_w > 0 {
-            img.fill_rounded_rect(
-                PixelRect::new(track_rect.x, track_rect.y, fill_w.max(8), 14),
-                7,
-                pal.lagoon,
-            );
-        }
-        img.draw_text(
-            island_rect.x.saturating_add(20),
-            island_rect.y.saturating_add(108),
-            &format!("PROGRESS {pct_int}%  |  ZERO-KEY WATCH MODE"),
-            1,
-            Rgba::rgb(198, 188, 206),
-        );
-
-        // Bottom primary action (iOS 44pt+ compliant)
         let btn_h: u32 = if matches!(
             self.fault,
             FaultInjection::A11yTargetSize | FaultInjection::All
@@ -583,84 +701,126 @@ impl SyntheticDriver {
             48
         };
         let btn_rect = PixelRect::new(20, h.saturating_sub(74), w.saturating_sub(40), btn_h);
-        img.fill_rounded_rect(btn_rect, 12, pal.cta_bg);
-        img.draw_text(
-            btn_rect.x.saturating_add(20),
-            btn_rect.y.saturating_add(btn_h / 2).saturating_sub(5),
-            "OPEN PHASE B APPROVAL",
-            2,
-            pal.cta_fg,
-        );
-
-        nodes.push(A11yNode {
-            element_token: format!("{snap_id}:1"),
-            identifier: Some("hpm.island.saga-activity".to_owned()),
-            role: "region".to_owned(),
-            label: "Cross-Chain Bridge Saga Live Activity".to_owned(),
-            value: Some(format!("{pct_int}% {stage_text}")),
-            parent_token: None,
-            depth: 1,
-            bounds: A11yRect::new(
-                f64::from(island_rect.x),
-                f64::from(island_rect.y),
-                f64::from(island_rect.width),
-                f64::from(island_rect.height),
-            ),
-            state: A11yState::default(),
-            contrast: Some(ContrastSample {
-                foreground_hex: "#FBF7F1".to_owned(),
-                background_hex: "#100D14".to_owned(),
-                is_large_or_non_text: false,
-            }),
-        });
-        nodes.push(A11yNode {
-            element_token: format!("{snap_id}:2"),
-            identifier: Some("hpm.island.open-phase-b-btn".to_owned()),
-            role: "button".to_owned(),
-            label: "Open Phase B Approval".to_owned(),
-            value: None,
-            parent_token: None,
-            depth: 1,
-            bounds: A11yRect::new(
-                f64::from(btn_rect.x),
-                f64::from(btn_rect.y),
-                f64::from(btn_rect.width),
-                f64::from(btn_rect.height),
-            ),
-            state: A11yState {
-                enabled: true,
-                focused: false,
-                interactive: true,
-            },
-            contrast: Some(ContrastSample {
-                foreground_hex: pal.cta_fg.to_hex(),
-                background_hex: pal.cta_bg.to_hex(),
-                is_large_or_non_text: false,
-            }),
-        });
-
-        Ok((
-            img,
-            A11yTree {
-                snapshot_id: snap_id.to_owned(),
-                platform: "synthetic".to_owned(),
-                viewport_width: f64::from(w),
-                viewport_height: f64::from(h),
-                nodes,
-            },
-        ))
+        let btn_disjoint = btn_rect.y >= island_rect.y.saturating_add(island_rect.height);
+        DynamicIslandLayout {
+            island_rect,
+            track_rect,
+            btn_rect,
+            btn_h,
+            btn_disjoint,
+        }
     }
 
-    fn render_watchos_sentinel(
+    fn render_dynamic_island_base(
+        &self,
+        w: u32,
+        h: u32,
+        pal: Palette,
+        layout: DynamicIslandLayout,
+    ) -> HarnessResult<RgbaImage> {
+        let mut img = RgbaImage::new_filled(w, h, pal.canvas)?;
+
+        // Status bar (0..36)
+        img.draw_text(20, 12, &self.state.env.frozen_clock, 2, pal.ink);
+        img.draw_text(w.saturating_sub(78), 12, "5G 100%", 1, pal.ink_2);
+
+        // Dynamic Island Expanded Live Activity Pill static shell
+        img.fill_rounded_rect(layout.island_rect, 24, Rgba::rgb(16, 13, 20));
+        img.stroke_rect(layout.island_rect, 1, Rgba::rgb(72, 60, 82));
+        img.draw_text(
+            layout.island_rect.x.saturating_add(20),
+            layout.island_rect.y.saturating_add(22),
+            "HPM CROSS-CHAIN SAGA",
+            2,
+            Rgba::rgb(251, 247, 241),
+        );
+        // Static track background under animated fill
+        img.fill_rounded_rect(layout.track_rect, 7, Rgba::rgb(46, 38, 54));
+
+        // Bottom primary action (iOS 44pt+ compliant) when disjoint from island pill
+        if layout.btn_disjoint {
+            paint_dynamic_island_cta(&mut img, pal, layout);
+        }
+
+        Ok(img)
+    }
+
+    fn build_dynamic_island_a11y(
         &self,
         w: u32,
         h: u32,
         snap_id: &str,
         pal: Palette,
+        layout: DynamicIslandLayout,
+    ) -> A11yTree {
+        let pct_int = progress_percent(self.state.saga_progress);
+        let stage_text = saga_stage_text(pct_int);
+        let nodes = vec![
+            A11yNode {
+                element_token: format!("{snap_id}:1"),
+                identifier: Some("hpm.island.saga-activity".to_owned()),
+                role: "region".to_owned(),
+                label: "Cross-Chain Bridge Saga Live Activity".to_owned(),
+                value: Some(format!("{pct_int}% {stage_text}")),
+                parent_token: None,
+                depth: 1,
+                bounds: A11yRect::new(
+                    f64::from(layout.island_rect.x),
+                    f64::from(layout.island_rect.y),
+                    f64::from(layout.island_rect.width),
+                    f64::from(layout.island_rect.height),
+                ),
+                state: A11yState::default(),
+                contrast: Some(ContrastSample {
+                    foreground_hex: "#FBF7F1".to_owned(),
+                    background_hex: "#100D14".to_owned(),
+                    is_large_or_non_text: false,
+                }),
+            },
+            A11yNode {
+                element_token: format!("{snap_id}:2"),
+                identifier: Some("hpm.island.open-phase-b-btn".to_owned()),
+                role: "button".to_owned(),
+                label: "Open Phase B Approval".to_owned(),
+                value: None,
+                parent_token: None,
+                depth: 1,
+                bounds: A11yRect::new(
+                    f64::from(layout.btn_rect.x),
+                    f64::from(layout.btn_rect.y),
+                    f64::from(layout.btn_rect.width),
+                    f64::from(layout.btn_rect.height),
+                ),
+                state: A11yState {
+                    enabled: true,
+                    focused: false,
+                    interactive: true,
+                },
+                contrast: Some(ContrastSample {
+                    foreground_hex: pal.cta_fg.to_hex(),
+                    background_hex: pal.cta_bg.to_hex(),
+                    is_large_or_non_text: false,
+                }),
+            },
+        ];
+
+        A11yTree {
+            snapshot_id: snap_id.to_owned(),
+            platform: "synthetic".to_owned(),
+            viewport_width: f64::from(w),
+            viewport_height: f64::from(h),
+            nodes,
+        }
+    }
+
+    fn render_watchos_sentinel_image(
+        &self,
+        w: u32,
+        h: u32,
+        pal: Palette,
         shift_px: u32,
-    ) -> HarnessResult<(RgbaImage, A11yTree)> {
+    ) -> HarnessResult<RgbaImage> {
         let mut img = RgbaImage::new_filled(w, h, Rgba::rgb(0, 0, 0))?;
-        let mut nodes = Vec::new();
 
         // Watch bezel hairline
         img.stroke_rect(
@@ -726,61 +886,290 @@ impl SyntheticDriver {
             pal.cta_fg,
         );
 
-        nodes.push(A11yNode {
-            element_token: format!("{snap_id}:1"),
-            identifier: Some("hpm.watch.health-gauge".to_owned()),
-            role: "static_text".to_owned(),
-            label: "Position Health Factor".to_owned(),
-            value: Some("1.84x".to_owned()),
-            parent_token: None,
-            depth: 1,
-            bounds: A11yRect::new(f64::from(cx.saturating_sub(42)), 70.0, 84.0, 84.0),
-            state: A11yState::default(),
-            contrast: Some(ContrastSample {
-                foreground_hex: "#F6F1EA".to_owned(),
-                background_hex: "#000000".to_owned(),
-                is_large_or_non_text: false,
-            }),
-        });
-        nodes.push(A11yNode {
-            element_token: format!("{snap_id}:2"),
-            identifier: Some("hpm.watch.triage-btn".to_owned()),
-            role: "button".to_owned(),
-            label: if self.state.sentinel_acknowledged {
-                "Handoff to iPhone".to_owned()
-            } else {
-                "Acknowledge Alert".to_owned()
-            },
-            value: None,
-            parent_token: None,
-            depth: 1,
-            bounds: A11yRect::new(
-                f64::from(btn_rect.x),
-                f64::from(btn_rect.y),
-                f64::from(btn_rect.width),
-                f64::from(btn_rect.height),
-            ),
-            state: A11yState {
-                enabled: true,
-                focused: true,
-                interactive: true,
-            },
-            contrast: Some(ContrastSample {
-                foreground_hex: pal.cta_fg.to_hex(),
-                background_hex: pal.cta_bg.to_hex(),
-                is_large_or_non_text: false,
-            }),
-        });
+        Ok(img)
+    }
 
-        Ok((
-            img,
-            A11yTree {
-                snapshot_id: snap_id.to_owned(),
-                platform: "watchos".to_owned(),
-                viewport_width: f64::from(w),
-                viewport_height: f64::from(h),
-                nodes,
+    fn build_watchos_sentinel_a11y(
+        &self,
+        w: u32,
+        h: u32,
+        snap_id: &str,
+        pal: Palette,
+        shift_px: u32,
+    ) -> A11yTree {
+        let cx = w / 2;
+        let btn_h: u32 = if matches!(
+            self.fault,
+            FaultInjection::A11yTargetSize | FaultInjection::All
+        ) {
+            24
+        } else {
+            46
+        };
+        let btn_rect = PixelRect::new(
+            16_u32.saturating_add(shift_px),
+            h.saturating_sub(62),
+            w.saturating_sub(32),
+            btn_h,
+        );
+
+        let nodes = vec![
+            A11yNode {
+                element_token: format!("{snap_id}:1"),
+                identifier: Some("hpm.watch.health-gauge".to_owned()),
+                role: "static_text".to_owned(),
+                label: "Position Health Factor".to_owned(),
+                value: Some("1.84x".to_owned()),
+                parent_token: None,
+                depth: 1,
+                bounds: A11yRect::new(f64::from(cx.saturating_sub(42)), 70.0, 84.0, 84.0),
+                state: A11yState::default(),
+                contrast: Some(ContrastSample {
+                    foreground_hex: "#F6F1EA".to_owned(),
+                    background_hex: "#000000".to_owned(),
+                    is_large_or_non_text: false,
+                }),
             },
-        ))
+            A11yNode {
+                element_token: format!("{snap_id}:2"),
+                identifier: Some("hpm.watch.triage-btn".to_owned()),
+                role: "button".to_owned(),
+                label: if self.state.sentinel_acknowledged {
+                    "Handoff to iPhone".to_owned()
+                } else {
+                    "Acknowledge Alert".to_owned()
+                },
+                value: None,
+                parent_token: None,
+                depth: 1,
+                bounds: A11yRect::new(
+                    f64::from(btn_rect.x),
+                    f64::from(btn_rect.y),
+                    f64::from(btn_rect.width),
+                    f64::from(btn_rect.height),
+                ),
+                state: A11yState {
+                    enabled: true,
+                    focused: true,
+                    interactive: true,
+                },
+                contrast: Some(ContrastSample {
+                    foreground_hex: pal.cta_fg.to_hex(),
+                    background_hex: pal.cta_bg.to_hex(),
+                    is_large_or_non_text: false,
+                }),
+            },
+        ];
+
+        A11yTree {
+            snapshot_id: snap_id.to_owned(),
+            platform: "watchos".to_owned(),
+            viewport_width: f64::from(w),
+            viewport_height: f64::from(h),
+            nodes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicIslandLayout {
+    island_rect: PixelRect,
+    track_rect: PixelRect,
+    btn_rect: PixelRect,
+    btn_h: u32,
+    btn_disjoint: bool,
+}
+
+fn progress_percent(saga_progress: f64) -> u32 {
+    let threshold = saga_progress * 100.0 + 0.5;
+    if threshold.is_nan() || threshold < 0.0 {
+        return 0;
+    }
+    let mut lo = 0_u32;
+    let mut hi = 100_u32;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if f64::from(mid) <= threshold {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    lo
+}
+
+const fn saga_stage_text(pct_int: u32) -> &'static str {
+    if pct_int >= 100 {
+        "WAVE 1 READY ON BASE"
+    } else if pct_int >= 50 {
+        "ACROSS BRIDGE IN TRANSIT"
+    } else {
+        "WAVE 0 CONFIRMED ON ARB"
+    }
+}
+
+fn paint_dynamic_island_cta(img: &mut RgbaImage, pal: Palette, layout: DynamicIslandLayout) {
+    img.fill_rounded_rect(layout.btn_rect, 12, pal.cta_bg);
+    img.draw_text(
+        layout.btn_rect.x.saturating_add(20),
+        layout
+            .btn_rect
+            .y
+            .saturating_add(layout.btn_h / 2)
+            .saturating_sub(5),
+        "OPEN PHASE B APPROVAL",
+        2,
+        pal.cta_fg,
+    );
+}
+
+fn paint_dynamic_island_overlay(
+    img: &mut RgbaImage,
+    pal: Palette,
+    layout: DynamicIslandLayout,
+    saga_progress: f64,
+    progress_buf: &mut String,
+) {
+    let pct_int = progress_percent(saga_progress);
+    let stage_text = saga_stage_text(pct_int);
+    img.draw_text(
+        layout.island_rect.x.saturating_add(20),
+        layout.island_rect.y.saturating_add(50),
+        stage_text,
+        2,
+        pal.signal_core,
+    );
+
+    let fill_w = (layout.track_rect.width.saturating_mul(pct_int)) / 100;
+    if fill_w > 0 {
+        img.fill_rounded_rect(
+            PixelRect::new(layout.track_rect.x, layout.track_rect.y, fill_w.max(8), 14),
+            7,
+            pal.lagoon,
+        );
+    }
+
+    progress_buf.clear();
+    let _ = write!(progress_buf, "PROGRESS {pct_int}%  |  ZERO-KEY WATCH MODE");
+    img.draw_text(
+        layout.island_rect.x.saturating_add(20),
+        layout.island_rect.y.saturating_add(108),
+        progress_buf,
+        1,
+        Rgba::rgb(198, 188, 206),
+    );
+
+    if !layout.btn_disjoint {
+        paint_dynamic_island_cta(img, pal, layout);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SyntheticDriver, progress_percent};
+    use crate::cli::FaultInjection;
+    use crate::motion::MotionBudget;
+    use crate::scenario::{DeterministicEnv, ScenarioSpec, StepAction, ThemeMode, ViewportSpec};
+
+    fn test_scenario(surface: &str, width: u32, height: u32, theme: ThemeMode) -> ScenarioSpec {
+        ScenarioSpec {
+            id: format!("test-{surface}"),
+            name: "Test".to_owned(),
+            surface: surface.to_owned(),
+            app_target: None,
+            viewport: ViewportSpec {
+                width,
+                height,
+                scale_factor: 1.0,
+            },
+            env: DeterministicEnv {
+                theme,
+                ..DeterministicEnv::default()
+            },
+            steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn progress_percent_matches_linear_reference() {
+        let linear = |p: f64| -> u32 {
+            (0_u32..=100_u32)
+                .take_while(|v| f64::from(*v) <= p * 100.0 + 0.5)
+                .last()
+                .unwrap_or(0)
+        };
+        for p in [
+            -1.0,
+            -0.01,
+            -0.005,
+            0.0,
+            0.0049,
+            0.005,
+            0.5,
+            0.995,
+            1.0,
+            2.0,
+            f64::NAN,
+        ] {
+            assert_eq!(progress_percent(p), linear(p));
+        }
+        for count in 2_u32..=60 {
+            let denom = f64::from(count.saturating_sub(1));
+            for idx in 0..count {
+                let p = f64::from(idx) / denom;
+                assert_eq!(progress_percent(p), linear(p));
+            }
+        }
+    }
+
+    #[test]
+    fn capture_motion_preserves_pixel_parity_and_snapshot_counter() {
+        let cases = [
+            ("dynamic-island-saga", 390, 844, ThemeMode::Dark, 8_u32),
+            ("dynamic-island-saga", 390, 200, ThemeMode::Light, 4_u32),
+            ("review-desk", 800, 520, ThemeMode::Light, 4_u32),
+            ("watchos-sentinel", 198, 242, ThemeMode::Dark, 4_u32),
+        ];
+
+        for (surface, w, h, theme, frames) in cases {
+            let scen = test_scenario(surface, w, h, theme);
+            let mut drv = SyntheticDriver::new(FaultInjection::None);
+            let _ = drv.prepare_scenario(&scen);
+            let action = StepAction::CaptureMotion {
+                trigger: "test".to_owned(),
+                frames,
+                budget: MotionBudget::default(),
+            };
+            let obs_res = drv.execute_step(&scen, &action);
+            assert!(
+                obs_res.is_ok(),
+                "capture motion should succeed for {surface}"
+            );
+            if let Ok(obs) = obs_res {
+                let expected_snap = format!("s{:08x}", frames.saturating_add(1));
+                assert_eq!(obs.a11y.snapshot_id, expected_snap);
+
+                let captured = obs.motion_frames.as_deref().unwrap_or(&[]);
+                assert_eq!(captured.len(), usize::try_from(frames).unwrap_or(0));
+
+                // Final screenshot must match the last motion frame pixel-for-pixel.
+                assert_eq!(
+                    captured.last().map(|f| f.image.pixel_sha256()),
+                    Some(obs.screenshot.pixel_sha256())
+                );
+
+                // Every motion frame must match a fresh single-frame render at the exact same progress.
+                let mut ref_drv = SyntheticDriver::new(FaultInjection::None);
+                let _ = ref_drv.prepare_scenario(&scen);
+                for frame in captured {
+                    ref_drv.state.saga_progress = frame.sample.progress;
+                    let ref_res = ref_drv.render_surface(&scen);
+                    assert!(ref_res.is_ok(), "reference render should succeed");
+                    if let Ok((ref_img, _)) = ref_res {
+                        assert_eq!(frame.image.pixel_sha256(), ref_img.pixel_sha256());
+                    }
+                }
+            }
+        }
     }
 }

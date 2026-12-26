@@ -19,6 +19,7 @@ use hpm_execution_ir::guard_artifact::{
 use hpm_registry::manifest::DeploymentStatus;
 use hpm_registry::registry::Create2Deployment;
 use hpm_registry::{ContractRegistry, ProxyKind, VerifiedContract};
+use hpm_rpc::SnapshotHeader;
 
 use crate::accounts::{ProofRole, admit_account};
 use crate::error::ForkProofError;
@@ -230,11 +231,12 @@ pub async fn ensure_guard(
     let chain = harness.chain();
     let pin =
         guard_pin(registry, chain.chain_id()).map_err(|refusal| refused_pin(chain, refusal))?;
-    let factory_code = code_at(harness, DETERMINISTIC_DEPLOYMENT_PROXY).await?;
+    let head = harness.latest_header().await?;
+    let factory_code = code_at_head(harness, &head, DETERMINISTIC_DEPLOYMENT_PROXY).await?;
     verify_code(pin.factory, &factory_code)?;
 
     let address = pin.guard.address;
-    let existing = code_at(harness, address).await?;
+    let existing = code_at_head(harness, &head, address).await?;
     let (code, provenance) = if existing.is_empty() {
         let provenance = deploy_guard(harness).await?;
         (code_at(harness, address).await?, provenance)
@@ -289,9 +291,18 @@ async fn code_at(
     address: Address,
 ) -> Result<Bytes, ForkProofError> {
     let header = harness.latest_header().await?;
+    code_at_head(harness, &header, address).await
+}
+
+/// The runtime code at `address` pinned to `header` (uncached).
+async fn code_at_head(
+    harness: &EphemeralAnvilHarness,
+    header: &SnapshotHeader,
+    address: Address,
+) -> Result<Bytes, ForkProofError> {
     Ok(harness
         .erpc()
-        .get_code_pinned_uncached(&header, address)
+        .get_code_pinned_uncached(header, address)
         .await?)
 }
 
