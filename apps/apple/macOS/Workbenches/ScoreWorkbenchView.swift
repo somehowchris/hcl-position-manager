@@ -237,25 +237,24 @@ struct ScoreWorkbenchView: View {
 }
 
 /// Monochrome-by-weight Glacier Ink HCL renderer (SPEC-16 §4.4 — upright comments, zero italics, zero rainbow).
+/// Uses `GlacierHclDocumentCache` for O(1) focus-move reuse, incremental line re-highlighting,
+/// coalesced run styling, and O(1) `[Int: HclDiagnosticItem]` lookup.
 private struct HclMonochromeSyntaxView: View {
     @Environment(\.glacierTheme) private var theme
     let source: String
     let focusLine: Int?
     let diagnostics: [HclDiagnosticItem]
 
-    private static let keywords: Set<String> = [
-        "workspace", "module", "provider", "strategy", "recipe", "intent", "guard",
-        "protect", "return_allocation", "for_each", "invariants", "locals", "policy",
-        "position", "action", "read", "use", "discovery", "true", "false", "null",
-    ]
+    @State private var cache = GlacierHclDocumentCache()
 
     var body: some View {
-        let lines = source.components(separatedBy: "\n")
+        let highlightedLines = cache.highlightedLines(for: source, theme: theme)
+        let diagByLine = cache.diagnosticsByLine(for: diagnostics)
         LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+            ForEach(0..<highlightedLines.count, id: \.self) { idx in
                 let lineNo = idx + 1
                 let isFocused = focusLine == lineNo
-                let diag = diagnostics.first(where: { $0.line == lineNo })
+                let diag = diagByLine[lineNo]
                 let rowBg: Color = {
                     if isFocused { return theme.focusLineWash }
                     if let diag { return diag.severity == .error ? theme.emberWash.opacity(0.6) : theme.saffronWash.opacity(0.45) }
@@ -269,7 +268,7 @@ private struct HclMonochromeSyntaxView: View {
                         .foregroundStyle(isFocused ? theme.ink : theme.ink3)
                         .frame(width: 28, alignment: .trailing)
 
-                    Text(highlight(line: line))
+                    Text(highlightedLines[idx])
                         .font(.system(size: 13, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -286,82 +285,5 @@ private struct HclMonochromeSyntaxView: View {
             }
         }
         .padding(.vertical, GlacierSpacing.xs)
-    }
-
-    private func highlight(line: String) -> AttributedString {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("#") || trimmed.hasPrefix("//") {
-            var attr = AttributedString(line)
-            attr.foregroundColor = theme.ink3
-            return attr
-        }
-
-        var output = AttributedString()
-        var current = ""
-        var inString = false
-
-        func flushWord(_ word: String) {
-            guard !word.isEmpty else { return }
-            var piece = AttributedString(word)
-            if Self.keywords.contains(word) {
-                // Uses `hclKeyword`: luminous mauve (`#eccde2`) in Dark, dusk plum (`#4a1d3e`) in Light.
-                piece.foregroundColor = theme.hclKeyword
-                piece.font = .system(size: 13, weight: .medium, design: .monospaced)
-            } else if word.allSatisfy({ $0.isNumber || $0 == "_" || $0 == "." }) && word.contains(where: \.isNumber) {
-                piece.foregroundColor = theme.ink
-            } else {
-                piece.foregroundColor = theme.ink
-            }
-            output.append(piece)
-        }
-
-        for ch in line {
-            if ch == "\"" {
-                if inString {
-                    current.append(ch)
-                    var piece = AttributedString(current)
-                    piece.foregroundColor = stringColor(for: current)
-                    output.append(piece)
-                    current = ""
-                    inString = false
-                } else {
-                    flushWord(current)
-                    current = "\""
-                    inString = true
-                }
-            } else if inString {
-                current.append(ch)
-            } else if ch.isLetter || ch.isNumber || ch == "_" {
-                current.append(ch)
-            } else {
-                flushWord(current)
-                current = ""
-                var punct = AttributedString(String(ch))
-                punct.foregroundColor = theme.ink2
-                output.append(punct)
-            }
-        }
-        if inString {
-            var piece = AttributedString(current)
-            piece.foregroundColor = stringColor(for: current)
-            output.append(piece)
-        } else {
-            flushWord(current)
-        }
-        return output
-    }
-
-    /// Reserves `lagoonInk` strictly for verified `sha256:` pins (>= 32 lowercase hex chars);
-    /// unverified `sha256:` strings render in calm `ink2` (Fable 5.2 Sample 1 P2).
-    private func stringColor(for literal: String) -> Color {
-        let inner = literal.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-        if inner.hasPrefix("sha256:") {
-            let hex = String(inner.dropFirst("sha256:".count))
-            let isVerifiedHex = hex.count >= 32 && hex.unicodeScalars.allSatisfy {
-                ("0"..."9").contains($0) || ("a"..."f").contains($0)
-            }
-            return isVerifiedHex ? theme.lagoonInk : theme.ink2
-        }
-        return theme.lagoonInk
     }
 }

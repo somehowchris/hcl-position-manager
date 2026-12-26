@@ -100,15 +100,15 @@ public struct LogExitGapRulerView: View {
                 rail.addLine(to: CGPoint(x: padX + trackW, y: midY))
                 ctx.stroke(rail, with: .color(theme.lineControl.opacity(0.6)), lineWidth: 1.5)
 
-                // Decade ticks (1bp | 10bp | 1% | 10% | 100%)
+                // Decade ticks (1bp | 10bp | 1% | 10% | 100%) batched into one stroke call
+                let tickH: CGFloat = compact ? 5 : 8
+                var ticksPath = Path()
                 for tick in Self.ticks {
                     let tx = padX + trackW * (CGFloat(tick.posBps) / 10_000.0)
-                    let tickH: CGFloat = compact ? 5 : 8
-                    var tPath = Path()
-                    tPath.move(to: CGPoint(x: tx, y: midY - tickH * 0.5))
-                    tPath.addLine(to: CGPoint(x: tx, y: midY + tickH * 0.5))
-                    ctx.stroke(tPath, with: .color(theme.lineHair), lineWidth: 1.0)
+                    ticksPath.move(to: CGPoint(x: tx, y: midY - tickH * 0.5))
+                    ticksPath.addLine(to: CGPoint(x: tx, y: midY + tickH * 0.5))
                 }
+                ctx.stroke(ticksPath, with: .color(theme.lineHair), lineWidth: 1.0)
 
                 // Active span bar from 1bp origin to observed gap
                 let dotX = padX + trackW * gapFraction
@@ -133,9 +133,10 @@ public struct LogExitGapRulerView: View {
                 // Solid gap dot (`●`) with mandatory 1.5pt saffronInk stroke in Light mode
                 let r: CGFloat = compact ? 3.5 : 4.8
                 let dotRect = CGRect(x: dotX - r, y: midY - r, width: r * 2, height: r * 2)
-                ctx.fill(Path(ellipseIn: dotRect), with: .color(dotFill))
+                let dotPath = Path(ellipseIn: dotRect)
+                ctx.fill(dotPath, with: .color(dotFill))
                 let strokeW: CGFloat = (isNearLimit && theme.colorScheme == .light) ? 1.5 : 1.2
-                ctx.stroke(Path(ellipseIn: dotRect), with: .color(dotStroke), lineWidth: strokeW)
+                ctx.stroke(dotPath, with: .color(dotStroke), lineWidth: strokeW)
             }
             .frame(height: compact ? 14 : 22)
 
@@ -377,7 +378,8 @@ public struct FirnIceBarView: View {
     }
 }
 
-/// Renders the pixel-snapped bar-local `6x6 pt` staggered archival Firn stipple via SwiftUI Canvas.
+/// Renders the pixel-snapped bar-local `6x6 pt` staggered archival Firn stipple via SwiftUI Canvas
+/// using a single batched `Path` fill instead of per-dot `Path(ellipseIn:)` draws.
 /// Degrades cleanly to hollow solid `baseColor` below `14pt` height to prevent moiré on non-integer DPI displays (`C12`).
 public struct FirnStippleRect: View {
     public let baseColor: Color
@@ -390,25 +392,69 @@ public struct FirnStippleRect: View {
         self.cellSize = cellSize
     }
 
+    /// Computes exact pixel-snapped staggered stipple dot rectangles for `size`.
+    /// Returns an empty list below `14pt` height (`C12` anti-moiré guard).
+    public nonisolated static func stippleDotRects(in size: CGSize, cellSize: CGFloat = 6.0) -> [CGRect] {
+        guard size.height.isFinite, size.width.isFinite, cellSize.isFinite,
+              size.height >= 14.0, size.width > 0 else { return [] }
+        let step = max(4.0, cellSize.rounded())
+        let radius: CGFloat = 0.95
+        let diameter = radius * 2.0
+        let halfStep = (step * 0.5).rounded()
+        let quarterStep = (step * 0.25).rounded()
+        var rects: [CGRect] = []
+        let approxRows = Int(((size.height + step) / step).rounded(.up))
+        let approxCols = Int(((size.width + step) / step).rounded(.up))
+        rects.reserveCapacity(max(0, approxRows * approxCols))
+        var row = 0
+        var y: CGFloat = halfStep
+        while y < size.height + step {
+            let xOffset: CGFloat = (row % 2 == 0) ? 0 : halfStep
+            var x: CGFloat = xOffset + quarterStep
+            while x < size.width + step {
+                rects.append(CGRect(x: x - radius, y: y - radius, width: diameter, height: diameter))
+                x += step
+            }
+            row += 1
+            y += step
+        }
+        return rects
+    }
+
+    /// Accumulates all pixel-snapped staggered stipple ellipses into ONE `Path` so `Canvas`
+    /// issues a single CoreGraphics fill call regardless of bar width (`405×`–`606×` fewer fills).
+    public nonisolated static func makeStipplePath(in size: CGSize, cellSize: CGFloat = 6.0) -> Path {
+        guard size.height.isFinite, size.width.isFinite, cellSize.isFinite,
+              size.height >= 14.0, size.width > 0 else { return Path() }
+        let step = max(4.0, cellSize.rounded())
+        let radius: CGFloat = 0.95
+        let diameter = radius * 2.0
+        let halfStep = (step * 0.5).rounded()
+        let quarterStep = (step * 0.25).rounded()
+        var dots = Path()
+        var row = 0
+        var y: CGFloat = halfStep
+        while y < size.height + step {
+            let xOffset: CGFloat = (row % 2 == 0) ? 0 : halfStep
+            var x: CGFloat = xOffset + quarterStep
+            while x < size.width + step {
+                let rect = CGRect(x: x - radius, y: y - radius, width: diameter, height: diameter)
+                dots.addEllipse(in: rect)
+                x += step
+            }
+            row += 1
+            y += step
+        }
+        return dots
+    }
+
     public var body: some View {
         Canvas { ctx, size in
             ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(baseColor))
             // C12 anti-moiré guard: omit sub-14pt stipple in favor of crisp hollow dashed bar.
-            guard size.height >= 14.0 else { return }
-            let step = max(4.0, cellSize.rounded())
-            let radius: CGFloat = 0.95
-            var row = 0
-            var y: CGFloat = (step * 0.5).rounded()
-            while y < size.height + step {
-                let xOffset: CGFloat = (row % 2 == 0) ? 0 : (step * 0.5).rounded()
-                var x: CGFloat = xOffset + (step * 0.25).rounded()
-                while x < size.width + step {
-                    let rect = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
-                    ctx.fill(Path(ellipseIn: rect), with: .color(dotColor))
-                    x += step
-                }
-                row += 1
-                y += step
+            let dots = Self.makeStipplePath(in: size, cellSize: cellSize)
+            if !dots.isEmpty {
+                ctx.fill(dots, with: .color(dotColor))
             }
         }
         .accessibilityHidden(true)

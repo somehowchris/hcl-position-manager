@@ -11,7 +11,7 @@ struct IOSSagasScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.md) {
                 ForEach(store.sagas.activeSagas) { saga in
                     VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
                         HStack(alignment: .top) {
