@@ -20,12 +20,16 @@ pub const DEFAULT_ERPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default per-request HTTP timeout applied to hardened `erpc` HTTP clients.
 pub const DEFAULT_ERPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum number of `(tokio_runtime_id, connect_timeout, request_timeout)` `reqwest::Client`
-/// pools retained process-wide (bounded LRU eviction prevents unbounded memory growth under
-/// arbitrary caller timeouts or short-lived Tokio runtimes).
+/// Maximum number of `(tokio_runtime_id, connect_timeout, request_timeout, skip_cache_read)`
+/// `reqwest::Client` pools retained process-wide (bounded LRU eviction prevents unbounded memory
+/// growth under arbitrary caller timeouts or short-lived Tokio runtimes).
 const MAX_CACHED_HTTP_CLIENTS: usize = 16;
 
-type CacheKey = (RuntimeId, Duration, Duration);
+/// eRPC HTTP directive header instructing the gateway to bypass its read cache and query live
+/// upstreams directly (`X-ERPC-Skip-Cache-Read: true`).
+pub(crate) const ERPC_SKIP_CACHE_READ_HEADER: &str = "x-erpc-skip-cache-read";
+
+type CacheKey = (RuntimeId, Duration, Duration, bool);
 
 struct CachedHttpClient {
     last_used: AtomicU64,
@@ -87,8 +91,9 @@ impl ClientCache {
         runtime_id: RuntimeId,
         connect_timeout: Duration,
         request_timeout: Duration,
+        skip_cache_read: bool,
     ) -> Result<reqwest::Client, RpcError> {
-        let key = (runtime_id, connect_timeout, request_timeout);
+        let key = (runtime_id, connect_timeout, request_timeout, skip_cache_read);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         if let Some(handle) = self.entries.read_sync(&key, |_, entry| {
             entry.last_used.store(seq, Ordering::Relaxed);
@@ -98,7 +103,8 @@ impl ClientCache {
         }
 
         // Construct outside any map bucket lock so TLS root-store init never blocks readers.
-        let built = construct_strict_erpc_http_client(connect_timeout, request_timeout)?;
+        let built =
+            construct_strict_erpc_http_client(connect_timeout, request_timeout, skip_cache_read)?;
         let handle = share_client_handle(&built);
         match self.entries.insert_sync(
             key,
@@ -130,17 +136,50 @@ impl ClientCache {
 fn construct_strict_erpc_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
+    skip_cache_read: bool,
 ) -> Result<reqwest::Client, RpcError> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .tcp_nodelay(true)
         .pool_max_idle_per_host(64)
         .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
+        .timeout(request_timeout);
+    if skip_cache_read {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let _ = headers.insert(
+            reqwest::header::HeaderName::from_static(ERPC_SKIP_CACHE_READ_HEADER),
+            reqwest::header::HeaderValue::from_static("true"),
+        );
+        builder = builder.default_headers(headers);
+    }
+    builder
         .build()
         .map_err(|e| RpcError::TransportBuild(e.to_string()))
+}
+
+fn build_strict_erpc_http_client_inner(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    skip_cache_read: bool,
+) -> Result<reqwest::Client, RpcError> {
+    if connect_timeout.is_zero() || request_timeout.is_zero() {
+        return Err(RpcError::TransportBuild(
+            "eRPC connect and request timeouts must be non-zero".to_owned(),
+        ));
+    }
+    if let Ok(handle) = Handle::try_current()
+        && handle.runtime_flavor() == RuntimeFlavor::MultiThread
+    {
+        return STRICT_ERPC_HTTP_CLIENT_CACHE.get_or_build(
+            handle.id(),
+            connect_timeout,
+            request_timeout,
+            skip_cache_read,
+        );
+    }
+    construct_strict_erpc_http_client(connect_timeout, request_timeout, skip_cache_read)
 }
 
 /// Builds (or returns a runtime-scoped cached handle to) a hardened `reqwest::Client` for `erpc`
@@ -168,11 +207,12 @@ pub fn build_strict_erpc_http_client() -> Result<reqwest::Client, RpcError> {
 /// transports with explicit connect and request timeouts (`Policy::none()`, `.no_proxy()`).
 ///
 /// When called on a multi-threaded Tokio runtime, returns a handle from a bounded 16-entry
-/// lock-free LRU cache keyed by `(tokio::runtime::Id, connect_timeout, request_timeout)` so
-/// arbitrary caller timeouts or short-lived runtimes can never leak unbounded memory. When called
-/// on a `current_thread` runtime (where synchronous callers such as `ErpcForkDb` may block the
-/// sole reactor thread while another OS thread performs HTTP I/O) or outside Tokio, constructs a
-/// fresh isolated client so Hyper keep-alive connections are never shared across runtimes.
+/// lock-free LRU cache keyed by
+/// `(tokio::runtime::Id, connect_timeout, request_timeout, skip_cache_read)` so arbitrary caller
+/// timeouts or short-lived runtimes can never leak unbounded memory. When called on a
+/// `current_thread` runtime (where synchronous callers such as `ErpcForkDb` may block the sole
+/// reactor thread while another OS thread performs HTTP I/O) or outside Tokio, constructs a fresh
+/// isolated client so Hyper keep-alive connections are never shared across runtimes.
 ///
 /// # Errors
 ///
@@ -181,21 +221,21 @@ pub fn build_strict_erpc_http_client_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, RpcError> {
-    if connect_timeout.is_zero() || request_timeout.is_zero() {
-        return Err(RpcError::TransportBuild(
-            "eRPC connect and request timeouts must be non-zero".to_owned(),
-        ));
-    }
-    if let Ok(handle) = Handle::try_current()
-        && handle.runtime_flavor() == RuntimeFlavor::MultiThread
-    {
-        return STRICT_ERPC_HTTP_CLIENT_CACHE.get_or_build(
-            handle.id(),
-            connect_timeout,
-            request_timeout,
-        );
-    }
-    construct_strict_erpc_http_client(connect_timeout, request_timeout)
+    build_strict_erpc_http_client_inner(connect_timeout, request_timeout, false)
+}
+
+/// Builds (or returns a runtime-scoped cached handle to) a hardened `reqwest::Client` identical to
+/// [`build_strict_erpc_http_client_with_timeouts`] that attaches `X-ERPC-Skip-Cache-Read: true`
+/// on every request so live-canonicality and uncached evidence paths always bypass eRPC cache hits.
+///
+/// # Errors
+///
+/// Returns [`RpcError::TransportBuild`] if either timeout is zero or client initialization fails.
+pub(crate) fn build_strict_erpc_http_client_skip_cache_read(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, RpcError> {
+    build_strict_erpc_http_client_inner(connect_timeout, request_timeout, true)
 }
 
 /// Default local `erpc` base URL (`http://127.0.0.1:4000`).
@@ -760,7 +800,7 @@ mod tests {
                 for step in 0u64..8 {
                     let conn = Duration::from_millis(1_100 + tid * 50 + step * 7);
                     let req = Duration::from_millis(5_100 + tid * 50 + step * 11);
-                    let client = cache.get_or_build(rt_id, conn, req).unwrap();
+                    let client = cache.get_or_build(rt_id, conn, req, step % 2 == 1).unwrap();
                     std::hint::black_box(client);
                 }
             }));
