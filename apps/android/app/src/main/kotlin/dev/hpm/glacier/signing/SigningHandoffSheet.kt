@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,6 +65,13 @@ import dev.hpm.glacier.design.TtlMeter
 import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
 
+private val SIGNING_TRANSPORTS: List<SigningTransportKind> = listOf(
+    SigningTransportKind.WALLET_INTENT,
+    SigningTransportKind.WALLET_CONNECT_V2,
+    SigningTransportKind.ERC4527_AIRGAP_QR,
+    SigningTransportKind.PASSKEY_SAFE_COSIGNER,
+)
+
 /**
  * External-Wallet Signing Handoff Detent Sheet (`SPEC-17 §2.3`, `NAT-004`, `NAT-005`).
  *
@@ -75,14 +83,51 @@ import dev.hpm.glacier.design.glacierTestTag
  * - Zero fabricated reconciliation buttons: single honest `"Check wallet status"` CTA dispatches
  *   `RequestSigningReconciliation` -> real on-chain eRPC query (`P0-04`).
  * - Renders real ISO/IEC 18004 [IsoQrCodeMatrix] ONLY after durable journal commit (`P0-09`).
- * - Strictly zero private keys, mnemonics, or seed phrases (`INV-CLI-06`).
+ * - Strictly zero private keys, mnemonics, or secrets (`INV-CLI-06`).
+ */
+@Composable
+fun SigningHandoffSheet(
+    review: ReviewSlice,
+    handoff: SigningHandoffSlice,
+    nowUnixMs: Long,
+    privacyRedacted: Boolean,
+    onSelectWallet: (ExternalWalletKind, SigningTransportKind) -> Unit,
+    onUpdateDigestInput: (String) -> Unit,
+    onInitiateHandoff: (ExternalWalletKind, SigningTransportKind) -> Unit,
+    onRequestReconciliation: (String) -> Unit,
+    onReplaceAtSameNonce: (String) -> Unit,
+    onShareCoSignerBrief: (CoSignerBrief) -> Unit,
+    onClearIntent: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val nowUnixMsState = rememberUpdatedState(nowUnixMs)
+    val nowUnixMsProvider = remember(nowUnixMsState) { { nowUnixMsState.value } }
+    SigningHandoffSheet(
+        review = review,
+        handoff = handoff,
+        nowUnixMsProvider = nowUnixMsProvider,
+        privacyRedacted = privacyRedacted,
+        onSelectWallet = onSelectWallet,
+        onUpdateDigestInput = onUpdateDigestInput,
+        onInitiateHandoff = onInitiateHandoff,
+        onRequestReconciliation = onRequestReconciliation,
+        onReplaceAtSameNonce = onReplaceAtSameNonce,
+        onShareCoSignerBrief = onShareCoSignerBrief,
+        onClearIntent = onClearIntent,
+        onDismiss = onDismiss,
+    )
+}
+
+/**
+ * Provider-isolated overload of [SigningHandoffSheet] that restricts 1Hz clock reads to the
+ * multi-sig [MultiSigShelfLifePips] leaf, avoiding full-sheet recomposition on every tick.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SigningHandoffSheet(
     review: ReviewSlice,
     handoff: SigningHandoffSlice,
-    nowUnixMs: Long,
+    nowUnixMsProvider: () -> Long,
     privacyRedacted: Boolean,
     onSelectWallet: (ExternalWalletKind, SigningTransportKind) -> Unit,
     onUpdateDigestInput: (String) -> Unit,
@@ -276,7 +321,7 @@ fun SigningHandoffSheet(
                     signerChips = handoff.signerChips,
                     briefCopied = briefCopiedNotice,
                     privacyRedacted = privacyRedacted,
-                    nowUnixMs = nowUnixMs,
+                    nowUnixMsProvider = nowUnixMsProvider,
                     onRequestReconciliation = onRequestReconciliation,
                     onCopyBrief = { brief ->
                         clipboard.setText(AnnotatedString(brief.toShareableText()))
@@ -309,13 +354,7 @@ fun SigningHandoffSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val transports = listOf(
-                        SigningTransportKind.WALLET_INTENT,
-                        SigningTransportKind.WALLET_CONNECT_V2,
-                        SigningTransportKind.ERC4527_AIRGAP_QR,
-                        SigningTransportKind.PASSKEY_SAFE_COSIGNER,
-                    )
-                    transports.forEach { transport ->
+                    SIGNING_TRANSPORTS.forEach { transport ->
                         val selected = handoff.selectedTransport == transport
                         val shape = RoundedCornerShape(8.dp)
                         Box(
@@ -532,7 +571,7 @@ private fun ActiveIntentReconciliationCard(
     signerChips: List<SignerSignatureChip>,
     briefCopied: Boolean,
     privacyRedacted: Boolean,
-    nowUnixMs: Long,
+    nowUnixMsProvider: () -> Long,
     onRequestReconciliation: (String) -> Unit,
     onCopyBrief: (CoSignerBrief) -> Unit,
     onShareBrief: (CoSignerBrief) -> Unit,
@@ -606,11 +645,11 @@ private fun ActiveIntentReconciliationCard(
         }
 
         if (intent.signatureThreshold > 1 || intent.isMultiSigCollecting) {
-            val shelfRemSecs = intent.shelfLifeUnixMs?.let { ((it - nowUnixMs).coerceAtLeast(0L)) / 1_000L } ?: 0L
-            MultiSigSignaturePips(
+            MultiSigShelfLifePips(
                 signedCount = intent.signedCount,
                 threshold = intent.signatureThreshold.coerceAtLeast(2),
-                shelfLifeRemainingSeconds = shelfRemSecs,
+                shelfLifeUnixMs = intent.shelfLifeUnixMs,
+                nowUnixMsProvider = nowUnixMsProvider,
             )
             if (signerChips.isNotEmpty()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -744,6 +783,22 @@ private fun CoSignerBriefPanel(
             }
         }
     }
+}
+
+@Composable
+private fun MultiSigShelfLifePips(
+    signedCount: Int,
+    threshold: Int,
+    shelfLifeUnixMs: Long?,
+    nowUnixMsProvider: () -> Long,
+) {
+    val nowUnixMs = nowUnixMsProvider()
+    val shelfRemSecs = shelfLifeUnixMs?.let { ((it - nowUnixMs).coerceAtLeast(0L)) / 1_000L } ?: 0L
+    MultiSigSignaturePips(
+        signedCount = signedCount,
+        threshold = threshold,
+        shelfLifeRemainingSeconds = shelfRemSecs,
+    )
 }
 
 @Composable
