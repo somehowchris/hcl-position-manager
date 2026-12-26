@@ -16,21 +16,28 @@ final class GlacierPerformanceParityTests: XCTestCase {
         let base = GlacierQrCodeView.cacheKey(payload: "hpm:intent:1", scale: 10, correctionLevel: "M")
         let diffPayload = GlacierQrCodeView.cacheKey(payload: "hpm:intent:2", scale: 10, correctionLevel: "M")
         let diffScale = GlacierQrCodeView.cacheKey(payload: "hpm:intent:1", scale: 8, correctionLevel: "M")
+        let nearbyFractionalScale = GlacierQrCodeView.cacheKey(payload: "hpm:intent:1", scale: 10.004, correctionLevel: "M")
         let diffLevel = GlacierQrCodeView.cacheKey(payload: "hpm:intent:1", scale: 10, correctionLevel: "Q")
         let delimiterCheckA = GlacierQrCodeView.cacheKey(payload: "a|b", scale: 10, correctionLevel: "M")
         let delimiterCheckB = GlacierQrCodeView.cacheKey(payload: "a", scale: 10, correctionLevel: "M")
+        let posZero = GlacierQrCodeView.cacheKey(payload: "p", scale: 0.0, correctionLevel: "M")
+        let negZero = GlacierQrCodeView.cacheKey(payload: "p", scale: -0.0, correctionLevel: "M")
 
         XCTAssertNotEqual(base, diffPayload)
         XCTAssertNotEqual(base, diffScale)
+        XCTAssertNotEqual(base, nearbyFractionalScale)
         XCTAssertNotEqual(base, diffLevel)
         XCTAssertNotEqual(delimiterCheckA, delimiterCheckB)
+        XCTAssertEqual(posZero, negZero)
     }
 
     #if canImport(CoreImage)
     func testQrImageCacheHitsEvictionResetAndBitExactPixels() throws {
-        let localCache = GlacierQrImageCache(countLimit: 2, totalCostLimit: 4 * 1024 * 1024)
+        let localCache = GlacierQrImageCache(countLimit: 4, totalCostLimit: 4 * 1024 * 1024)
         XCTAssertNil(localCache.image(for: ""))
         XCTAssertNil(localCache.image(for: "hpm:payload", scale: 0))
+        XCTAssertNil(localCache.image(for: "hpm:payload", scale: .infinity))
+        XCTAssertNil(localCache.image(for: "hpm:payload", scale: .nan))
 
         let payload = #"{"v":1,"execution_id":"exec_8a12","approval_digest":"0x39b4f2"}"#
         let first = try XCTUnwrap(localCache.image(for: payload))
@@ -44,6 +51,19 @@ final class GlacierPerformanceParityTests: XCTestCase {
         let smaller = try XCTUnwrap(localCache.image(for: payload, scale: 5, correctionLevel: "M"))
         XCTAssertLessThan(smaller.width, first.width)
         XCTAssertEqual(localCache.stats().misses, 2)
+
+        // Nearby fractional scale (10 vs 10.004) must miss and match uncached rasterization bit-for-bit.
+        let fractional = try XCTUnwrap(localCache.image(for: payload, scale: 10.004, correctionLevel: "M"))
+        XCTAssertFalse(first === fractional, "10.004 scale must not collide with 10.0 cache entry")
+        XCTAssertEqual(localCache.stats().misses, 3)
+        let uncachedFractional = try XCTUnwrap(
+            localCache.generateUncached(from: payload, scale: 10.004, correctionLevel: "M")
+        )
+        XCTAssertEqual(fractional.width, uncachedFractional.width)
+        XCTAssertEqual(fractional.height, uncachedFractional.height)
+        let fracCachedData = try XCTUnwrap(fractional.dataProvider?.data.map { Data(referencing: $0 as NSData) })
+        let fracUncachedData = try XCTUnwrap(uncachedFractional.dataProvider?.data.map { Data(referencing: $0 as NSData) })
+        XCTAssertEqual(fracCachedData, fracUncachedData)
 
         // Bit-exact pixel parity against uncached CoreImage render.
         let uncached = try XCTUnwrap(localCache.generateUncached(from: payload, scale: 10, correctionLevel: "M"))

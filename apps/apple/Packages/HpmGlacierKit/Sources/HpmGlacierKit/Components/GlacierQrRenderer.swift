@@ -46,7 +46,7 @@ final class GlacierQrImageCache: @unchecked Sendable {
         scale: CGFloat = 10,
         correctionLevel: String = "M"
     ) -> CGImage? {
-        guard !payload.isEmpty, scale > 0 else {
+        guard !payload.isEmpty, scale.isFinite, scale > 0 else {
             return nil
         }
         let key = GlacierQrCodeView.cacheKey(
@@ -80,7 +80,7 @@ final class GlacierQrImageCache: @unchecked Sendable {
         scale: CGFloat = 10,
         correctionLevel: String = "M"
     ) -> CGImage? {
-        guard !payload.isEmpty, scale > 0, let data = payload.data(using: .utf8) else {
+        guard !payload.isEmpty, scale.isFinite, scale > 0, let data = payload.data(using: .utf8) else {
             return nil
         }
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
@@ -172,15 +172,17 @@ public struct GlacierQrCodeView: View {
         }
     }
 
-    /// Deterministic cache key incorporating error-correction level, quantized scale, UTF-8 byte length,
-    /// and exact payload to eliminate any key collision across distinct payloads or render scales.
+    /// Deterministic cache key incorporating error-correction level, exact canonical IEEE-754
+    /// scale bit pattern (normalizing `-0.0` to `+0.0`), UTF-8 byte length, and exact payload so
+    /// nearby fractional scales (e.g. `10.0` vs `10.004`) never collide and results never depend on
+    /// request order.
     public nonisolated static func cacheKey(
         payload: String,
         scale: CGFloat = 10,
         correctionLevel: String = "M"
     ) -> String {
-        let quantizedScale = Int((scale * 100).rounded())
-        return "\(correctionLevel)|\(quantizedScale)|\(payload.utf8.count)|\(payload)"
+        let canonicalScale = scale == 0 ? 0.0 : Double(scale)
+        return "\(correctionLevel)|\(canonicalScale.bitPattern)|\(payload.utf8.count)|\(payload)"
     }
 
     /// Generates (or retrieves from the bounded `NSCache`) an exact scannable `CGImage` using
