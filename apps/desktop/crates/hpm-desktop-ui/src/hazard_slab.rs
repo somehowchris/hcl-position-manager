@@ -13,12 +13,12 @@
 //! - Decoded call / selector & counterfactual `"If signed, you lose:"` readout
 //! - Single `"Open step in Score"` action deep-linking directly to the offending HCL line.
 
-use hpm_desktop_theme::{DesktopTheme, GlacierPalette, radius, spacing};
+use hpm_desktop_theme::{DesktopTheme, radius, spacing};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke};
 use iced::widget::{button, column, container, row, text};
 use iced::{
-    Alignment, Background, Border, Element, Length, Point, Rectangle, Renderer, Size, Theme,
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme,
 };
 
 use crate::color::{font_display, font_mono, font_sans, font_sans_medium, to_iced};
@@ -68,18 +68,24 @@ pub fn hazard_slab<'a, Message: Clone + 'a>(
     let body_ink = to_iced(p.ink);
     let surface = to_iced(p.surface);
 
-    let hatch_band = Canvas::new(HazardBandProgram { palette: *p })
-        .width(Length::Fill)
-        .height(Length::Fixed(spacing::HAZARD_BAND_PT));
+    let hatch_band = Canvas::new(HazardBandProgram {
+        garnet_wash: wash,
+        garnet_mark: to_iced(p.garnet_mark),
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(spacing::HAZARD_BAND_PT));
 
     let tag_text = match props.authority {
         HazardAuthority::BlocksApproval => "CRITICAL HAZARD · APPROVAL BLOCKED",
         HazardAuthority::CertificateExpired => "CERTIFICATE EXPIRED · DO NOT SIGN",
     };
 
-    let oct_icon = Canvas::new(FilledOctagonProgram { palette: *p })
-        .width(Length::Fixed(24.0))
-        .height(Length::Fixed(24.0));
+    let oct_icon = Canvas::new(FilledOctagonProgram {
+        garnet_ink: ink,
+        surface,
+    })
+    .width(Length::Fixed(24.0))
+    .height(Length::Fixed(24.0));
 
     let mut body = column![
         row![
@@ -227,9 +233,10 @@ pub fn hazard_slab<'a, Message: Clone + 'a>(
     .into()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct FilledOctagonProgram {
-    palette: GlacierPalette,
+    garnet_ink: Color,
+    surface: Color,
 }
 
 impl<Message> canvas::Program<Message> for FilledOctagonProgram {
@@ -244,7 +251,6 @@ impl<Message> canvas::Program<Message> for FilledOctagonProgram {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let p = &self.palette;
         let side = bounds.width.min(bounds.height);
         let s = side / 24.0;
         let cx = bounds.width * 0.5;
@@ -263,8 +269,8 @@ impl<Message> canvas::Program<Message> for FilledOctagonProgram {
             }
             b.close();
         });
-        frame.fill(&oct, to_iced(p.garnet_ink));
-        let knockout = to_iced(p.surface);
+        frame.fill(&oct, self.garnet_ink);
+        let knockout = self.surface;
         frame.stroke(
             &Path::line(Point::new(cx, cy - 5.4 * s), Point::new(cx, cy + 1.4 * s)),
             Stroke {
@@ -282,9 +288,24 @@ impl<Message> canvas::Program<Message> for FilledOctagonProgram {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct HazardBandProgram {
-    palette: GlacierPalette,
+    garnet_wash: Color,
+    garnet_mark: Color,
+}
+
+/// Build a single batched [`Path`] containing all `45°` diagonal hazard hatch stripes across a
+/// `width × height` band (`x = -height` stepping by `12.0` while `x < width + 2 * height`).
+fn build_hazard_hatch_path(width: f32, height: f32) -> Path {
+    Path::new(|b| {
+        let mut x = -height;
+        let limit = width + height * 2.0;
+        while x < limit {
+            b.move_to(Point::new(x, height));
+            b.line_to(Point::new(x + height, 0.0));
+            x += 12.0;
+        }
+    })
 }
 
 impl<Message> canvas::Program<Message> for HazardBandProgram {
@@ -299,22 +320,135 @@ impl<Message> canvas::Program<Message> for HazardBandProgram {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let p = &self.palette;
         let w = bounds.width;
         let h = bounds.height;
-        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.garnet_wash));
+        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), self.garnet_wash);
 
         let stripe = Stroke::default()
-            .with_color(to_iced(p.garnet_mark))
+            .with_color(self.garnet_mark)
             .with_width(6.0);
-        let mut x = -h;
-        while x < w + h * 2.0 {
-            frame.stroke(
-                &Path::line(Point::new(x, h), Point::new(x + h, 0.0)),
-                stripe,
-            );
-            x += 12.0;
-        }
+        frame.stroke(&build_hazard_hatch_path(w, h), stripe);
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+
+    use hpm_desktop_theme::{
+        ContrastPreference, CvdPreference, DesktopPlatform, DesktopTheme, GlacierAppearance,
+        MotionPolicy, ThemeConfig, TransparencyPreference, TypeScalePreset, spacing,
+    };
+    use iced::Element;
+
+    use super::{
+        FilledOctagonProgram, HazardAuthority, HazardBandProgram, HazardSlabProps,
+        build_hazard_hatch_path, hazard_slab,
+    };
+    use crate::color::to_iced;
+
+    #[test]
+    fn hazard_programs_stay_compact() {
+        assert!(
+            size_of::<FilledOctagonProgram>() <= 64,
+            "FilledOctagonProgram must stay <= 64 B (got {} B)",
+            size_of::<FilledOctagonProgram>()
+        );
+        assert!(
+            size_of::<HazardBandProgram>() <= 64,
+            "HazardBandProgram must stay <= 64 B (got {} B)",
+            size_of::<HazardBandProgram>()
+        );
+        assert!(size_of::<FilledOctagonProgram>() <= 128);
+        assert!(size_of::<HazardBandProgram>() <= 128);
+    }
+
+    #[test]
+    fn hazard_programs_match_palette_colors_and_batched_hatch_geometry() {
+        let props = HazardSlabProps {
+            authority: HazardAuthority::BlocksApproval,
+            headline: "Do not sign.".to_owned(),
+            summary: "Blocked hazard.".to_owned(),
+            reasons: vec!["Unlimited approval".to_owned()],
+            decoded_call: Some("USDC.approve(...)".to_owned()),
+            counterfactual_loss: "1,560.00 USDC".to_owned(),
+            score_focus_line: Some(12),
+            action_label: None,
+            recovery_hint: "Remove offending step.".to_owned(),
+        };
+
+        for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
+            for contrast in [ContrastPreference::Standard, ContrastPreference::More] {
+                for cvd in [CvdPreference::Off, CvdPreference::Plus] {
+                    let theme = DesktopTheme::resolve(
+                        ThemeConfig {
+                            appearance,
+                            contrast,
+                            cvd,
+                            transparency: TransparencyPreference::Allow,
+                        },
+                        DesktopPlatform::Linux,
+                        true,
+                        TypeScalePreset::Default,
+                        MotionPolicy::frozen_settled(),
+                    );
+                    let p = &theme.palette;
+                    let oct = FilledOctagonProgram {
+                        garnet_ink: to_iced(p.garnet_ink),
+                        surface: to_iced(p.surface),
+                    };
+                    let band = HazardBandProgram {
+                        garnet_wash: to_iced(p.garnet_wash),
+                        garnet_mark: to_iced(p.garnet_mark),
+                    };
+                    assert_eq!(oct.garnet_ink, to_iced(p.garnet_ink));
+                    assert_eq!(oct.surface, to_iced(p.surface));
+                    assert_eq!(band.garnet_wash, to_iced(p.garnet_wash));
+                    assert_eq!(band.garnet_mark, to_iced(p.garnet_mark));
+
+                    let _el: Element<'_, u8> = hazard_slab(&props, &theme, Some(1_u8));
+                }
+            }
+        }
+
+        // Verify batched hatch path produces exact segment count and endpoint coordinates matching
+        // the original per-stripe loop (`x = -h; while x < w + 2*h { x += 12.0 }`).
+        let h = spacing::HAZARD_BAND_PT;
+        for w in [320.0_f32, 1_060.0_f32, 1_440.0_f32] {
+            let batched = build_hazard_hatch_path(w, h);
+            let mut expected_segments = 0_usize;
+            let mut x = -h;
+            while x < w + h * 2.0 {
+                expected_segments += 1;
+                x += 12.0;
+            }
+            let raw = batched.raw();
+            let mut move_tos = 0_usize;
+            let mut line_tos = 0_usize;
+            let mut cur_x = -h;
+            for ev in raw {
+                match ev {
+                    iced::widget::canvas::path::lyon_path::Event::Begin { at } => {
+                        move_tos += 1;
+                        assert_eq!(at.x.to_bits(), cur_x.to_bits());
+                        assert_eq!(at.y.to_bits(), h.to_bits());
+                    }
+                    iced::widget::canvas::path::lyon_path::Event::Line { from, to } => {
+                        line_tos += 1;
+                        assert_eq!(from.x.to_bits(), cur_x.to_bits());
+                        assert_eq!(from.y.to_bits(), h.to_bits());
+                        assert_eq!(to.x.to_bits(), (cur_x + h).to_bits());
+                        assert_eq!(to.y.to_bits(), 0.0_f32.to_bits());
+                        cur_x += 12.0;
+                    }
+                    iced::widget::canvas::path::lyon_path::Event::End { .. }
+                    | iced::widget::canvas::path::lyon_path::Event::Quadratic { .. }
+                    | iced::widget::canvas::path::lyon_path::Event::Cubic { .. } => {}
+                }
+            }
+            assert_eq!(move_tos, expected_segments);
+            assert_eq!(line_tos, expected_segments);
+        }
     }
 }

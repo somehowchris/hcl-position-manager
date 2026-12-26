@@ -55,6 +55,56 @@ pub struct DesktopTheme {
     pub motion: MotionPolicy,
 }
 
+const RESOLVED_LIGHT_PALETTE: GlacierPalette = GlacierPalette::resolve(ThemeConfig::LIGHT);
+const RESOLVED_DARK_PALETTE: GlacierPalette = GlacierPalette::resolve(ThemeConfig::DARK);
+
+const HC_CVD_LIGHT_CONFIG: ThemeConfig = ThemeConfig {
+    appearance: GlacierAppearance::Light,
+    contrast: ContrastPreference::More,
+    cvd: CvdPreference::Plus,
+    transparency: TransparencyPreference::Reduce,
+};
+
+const HC_CVD_DARK_CONFIG: ThemeConfig = ThemeConfig {
+    appearance: GlacierAppearance::Dark,
+    contrast: ContrastPreference::More,
+    cvd: CvdPreference::Plus,
+    transparency: TransparencyPreference::Reduce,
+};
+
+const HC_CVD_LIGHT_PALETTE: GlacierPalette = GlacierPalette::resolve(HC_CVD_LIGHT_CONFIG);
+const HC_CVD_DARK_PALETTE: GlacierPalette = GlacierPalette::resolve(HC_CVD_DARK_CONFIG);
+const HC_CVD_LIGHT_THEME: GlacierTheme = GlacierTheme::from_config(HC_CVD_LIGHT_CONFIG);
+const HC_CVD_DARK_THEME: GlacierTheme = GlacierTheme::from_config(HC_CVD_DARK_CONFIG);
+
+/// Return the pre-resolved `.rodata` `(GlacierPalette, GlacierTheme)` pair for any
+/// `(appearance, contrast, cvd)` triple without recomputing `GlacierPalette::resolve`
+/// or copying 100 `Hsla` fields twice per frame.
+const fn resolved_pair(config: ThemeConfig) -> (&'static GlacierPalette, &'static GlacierTheme) {
+    let is_dark = matches!(config.appearance, GlacierAppearance::Dark);
+    let is_hc = matches!(config.contrast, ContrastPreference::More);
+    let is_cvd = matches!(config.cvd, CvdPreference::Plus);
+    match (is_dark, is_hc, is_cvd) {
+        (false, false, false) => (&RESOLVED_LIGHT_PALETTE, &GlacierTheme::LIGHT),
+        (true, false, false) => (&RESOLVED_DARK_PALETTE, &GlacierTheme::DARK),
+        (false, true, false) => (
+            &GlacierPalette::HIGH_CONTRAST_LIGHT,
+            &GlacierTheme::HIGH_CONTRAST_LIGHT,
+        ),
+        (true, true, false) => (
+            &GlacierPalette::HIGH_CONTRAST_DARK,
+            &GlacierTheme::HIGH_CONTRAST_DARK,
+        ),
+        (false, false, true) => (
+            &GlacierPalette::CVD_PLUS_LIGHT,
+            &GlacierTheme::CVD_PLUS_LIGHT,
+        ),
+        (true, false, true) => (&GlacierPalette::CVD_PLUS_DARK, &GlacierTheme::CVD_PLUS_DARK),
+        (false, true, true) => (&HC_CVD_LIGHT_PALETTE, &HC_CVD_LIGHT_THEME),
+        (true, true, true) => (&HC_CVD_DARK_PALETTE, &HC_CVD_DARK_THEME),
+    }
+}
+
 impl DesktopTheme {
     /// Resolve a complete [`DesktopTheme`] from generated [`ThemeConfig`], platform, blur support,
     /// Dynamic Type zoom preset, and motion policy.
@@ -66,8 +116,11 @@ impl DesktopTheme {
         type_preset: TypeScalePreset,
         motion: MotionPolicy,
     ) -> Self {
-        let palette = GlacierPalette::resolve(config);
-        let theme = GlacierTheme::from_config(config);
+        let (base_palette, base_theme) = resolved_pair(config);
+        let mut palette = *base_palette;
+        palette.config = config;
+        let mut theme = *base_theme;
+        theme.config = config;
         let materials = DesktopMaterialSpec::resolve(&palette, platform, compositor_supports_blur);
         let type_scale = TypeScale::for_preset(type_preset);
         Self {
@@ -330,5 +383,77 @@ mod tests {
             format_tabular_isolated("-142.50 USDC"),
             "\u{2066}\u{2212}142.50 USDC\u{2069}"
         );
+    }
+
+    #[test]
+    fn resolved_theme_matches_direct_palette_and_theme_across_all_mode_combinations() {
+        let appearances = [GlacierAppearance::Light, GlacierAppearance::Dark];
+        let contrasts = [ContrastPreference::Standard, ContrastPreference::More];
+        let cvds = [CvdPreference::Off, CvdPreference::Plus];
+        let transparencies = [
+            TransparencyPreference::Allow,
+            TransparencyPreference::Reduce,
+        ];
+        let platforms = [
+            DesktopPlatform::Linux,
+            DesktopPlatform::Windows,
+            DesktopPlatform::Other,
+        ];
+        let type_presets = [
+            TypeScalePreset::XSmall,
+            TypeScalePreset::Default,
+            TypeScalePreset::Ax3,
+            TypeScalePreset::Ax5,
+        ];
+        let motions = [
+            MotionPolicy::default(),
+            MotionPolicy::frozen_settled(),
+            MotionPolicy {
+                disable_motion: true,
+                forced_phase: Some(0.5),
+            },
+        ];
+
+        for appearance in appearances {
+            for contrast in contrasts {
+                for cvd in cvds {
+                    for transparency in transparencies {
+                        let config = ThemeConfig {
+                            appearance,
+                            contrast,
+                            cvd,
+                            transparency,
+                        };
+                        let expected_palette = GlacierPalette::resolve(config);
+                        let expected_theme = GlacierTheme::from_config(config);
+                        for platform in platforms {
+                            for blur in [false, true] {
+                                let expected_materials =
+                                    DesktopMaterialSpec::resolve(&expected_palette, platform, blur);
+                                for preset in type_presets {
+                                    let expected_scale = TypeScale::for_preset(preset);
+                                    for motion in motions {
+                                        let resolved = DesktopTheme::resolve(
+                                            config, platform, blur, preset, motion,
+                                        );
+                                        assert_eq!(resolved.palette, expected_palette);
+                                        assert_eq!(resolved.theme, expected_theme);
+                                        assert_eq!(resolved.materials, expected_materials);
+                                        assert_eq!(resolved.type_scale, expected_scale);
+                                        assert_eq!(resolved.motion, motion);
+                                        assert_eq!(resolved.palette.config, config);
+                                        assert_eq!(resolved.theme.config, config);
+                                        assert_eq!(
+                                            resolved.palette.semantic_tokens(),
+                                            expected_palette.semantic_tokens()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
