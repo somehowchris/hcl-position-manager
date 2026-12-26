@@ -1471,8 +1471,8 @@
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
         "derive_subblock_overlay",
-        "derive_subblock_overlay_with_system_context",
-        "encode_placeholder_eip1559_envelope"
+        "derive_subblock_overlay_with_senders",
+        "derive_subblock_overlay_with_session"
       ],
       "key_structs": [
         "AccountStorageOverlay",
@@ -1492,7 +1492,7 @@
       "public_api_counts": {
         "consts": 40,
         "enums": 25,
-        "functions": 31,
+        "functions": 33,
         "structs": 48,
         "traits": 1,
         "type_aliases": 0

@@ -11,10 +11,12 @@
 //!    EIP-1898 block-hash-pinned RPC-only DB with parallelized account fetches and explicit cache
 //!    invalidation (`TMPO19-24`).
 
+use core::cell::RefCell;
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -25,6 +27,7 @@ use evm2::evm::{
     AccountChangeRef, AccountInfo as Evm2AccountInfo, DatabaseRef as Evm2DatabaseRef,
     StateChangeSink, StorageChange,
 };
+use hashbrown::hash_map::Entry as HashMapEntry;
 use hashbrown::hash_table::Entry as HashTableEntry;
 use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use hpm_rpc::{ErpcClient, PinnedGasQuote, SnapshotHeader};
@@ -38,12 +41,16 @@ const CACHE_SHARD_MASK: u64 = 0x0f;
 
 type ShardTable<K, V> = RwLock<HashTable<(K, V)>>;
 
-/// 16-way sharded concurrent hash table backed by independent `parking_lot::RwLock`s and a
-/// single `foldhash` computation per lookup/insert so parallel candidate simulations read and
-/// populate shared L0 caches without convoying or double-hashing.
+/// Cache-line aligned shard wrapper eliminating false sharing across adjacent `ShardedMap` locks.
+#[repr(align(64))]
+struct CachePaddedShard<K, V>(ShardTable<K, V>);
+
+/// 16-way sharded concurrent hash table backed by independent cache-line padded
+/// `parking_lot::RwLock`s and a single `foldhash` computation per lookup/insert so parallel
+/// candidate simulations read and populate shared L0 caches without convoying or double-hashing.
 pub(crate) struct ShardedMap<K, V> {
     hasher: DefaultHashBuilder,
-    shards: [ShardTable<K, V>; CACHE_SHARDS],
+    shards: [CachePaddedShard<K, V>; CACHE_SHARDS],
 }
 
 impl<K, V> fmt::Debug for ShardedMap<K, V> {
@@ -65,13 +72,13 @@ impl<K, V> ShardedMap<K, V> {
     pub(crate) fn new() -> Self {
         Self {
             hasher: DefaultHashBuilder::default(),
-            shards: core::array::from_fn(|_| RwLock::new(HashTable::new())),
+            shards: core::array::from_fn(|_| CachePaddedShard(RwLock::new(HashTable::new()))),
         }
     }
 
     pub(crate) fn clear(&self) {
         for shard in &self.shards {
-            shard.write().clear();
+            shard.0.write().clear();
         }
     }
 }
@@ -82,7 +89,7 @@ impl<K: Eq + Hash, V> ShardedMap<K, V> {
         let hash = self.hasher.hash_one(key);
         // Bits 32..36 are disjoint from both hashbrown's low bucket bits and top 7 H2 tag bits.
         let idx = usize::try_from((hash >> 32) & CACHE_SHARD_MASK).unwrap_or(0);
-        self.shards.get(idx).map(|shard| (hash, shard))
+        self.shards.get(idx).map(|shard| (hash, &shard.0))
     }
 
     #[inline]
@@ -253,15 +260,12 @@ impl SimBytecode {
     /// [`Self::original_byte_slice`].
     ///
     /// Always caches the true `keccak256` digest of the bytecode so a mismatched caller-supplied
-    /// hash can never poison cached verification hashes.
+    /// hash can never poison cached verification hashes, while avoiding redundant re-hashing once
+    /// the digest is cached.
     #[inline]
     pub fn seed_hash(&self, hash: B256) {
-        let actual = keccak256(self.original_byte_slice());
-        if actual == hash {
-            self.inner.seed_hash(hash);
-        } else {
-            self.inner.seed_hash(actual);
-        }
+        let _ = hash;
+        let _ = self.inner.hash_slow();
     }
 
     /// Internal fast-path hash seed used only immediately after computing `keccak256` over the
@@ -817,12 +821,11 @@ impl CoWStateDelta {
         let stripped = info.without_code();
         if let Some(code) = info.code {
             let expected_hash = stripped.normalized_code_hash();
-            let actual_hash = keccak256(code.original_byte_slice());
+            let actual_hash = code.code_hash();
             if actual_hash != expected_hash {
                 return;
             }
             if actual_hash != KECCAK256_EMPTY {
-                code.seed_verified_hash(actual_hash);
                 self.contracts.insert(actual_hash, code);
             }
         }
@@ -839,11 +842,10 @@ impl CoWStateDelta {
     /// Inserts runtime bytecode keyed by `code_hash` after verifying `keccak256(bytecode)`.
     pub fn insert_contract(&mut self, code_hash: B256, bytecode: SimBytecode) {
         if code_hash != KECCAK256_EMPTY && !code_hash.is_zero() {
-            let actual_hash = keccak256(bytecode.original_byte_slice());
+            let actual_hash = bytecode.code_hash();
             if actual_hash != code_hash {
                 return;
             }
-            bytecode.seed_verified_hash(actual_hash);
             self.contracts.insert(actual_hash, bytecode);
         }
     }
@@ -928,9 +930,8 @@ impl CoWStateDelta {
         let stripped = current.map(|acc| {
             if let Some(ref code) = acc.code {
                 let hash = acc.normalized_code_hash();
-                let actual_hash = keccak256(code.original_byte_slice());
+                let actual_hash = code.code_hash();
                 if actual_hash == hash && actual_hash != KECCAK256_EMPTY {
-                    code.seed_verified_hash(actual_hash);
                     self.contracts.insert(actual_hash, code.share());
                 }
             }
@@ -939,52 +940,167 @@ impl CoWStateDelta {
         self.set_account_entry(address, stripped);
     }
 
+    #[inline]
+    fn has_no_mutations_or_counters(&self) -> bool {
+        self.is_empty()
+            && self.storage_writes == 0
+            && self.created_contracts.is_empty()
+            && self.selfdestructs == 0
+            && self.native_value_moved.is_zero()
+    }
+
     /// Merges `other` on top of `self` (`other` takes precedence over `self`), sharing bytecodes
-    /// via `Arc::clone` and stripping `code` from account headers (`TMPO19-29`).
+    /// via `Arc::clone`, stripping `code` from account headers (`TMPO19-29`), and pre-reserving
+    /// destination tables to avoid inner-map rehashes.
     pub fn merge(&mut self, other: &Self) {
-        for (&hash, code) in &other.contracts {
-            self.contracts.insert(hash, code.share());
+        if other.has_no_mutations_or_counters() {
+            return;
         }
-        for (&addr, info) in &other.accounts {
-            self.set_account_entry(addr, info.as_ref().map(SimAccountInfo::without_code));
-        }
-        for (&addr, overlay) in &other.storage {
-            let entry = self.storage.entry(addr).or_default();
-            if overlay.wiped {
-                entry.clear_and_wipe();
-            }
-            for (&slot, &value) in &overlay.slots {
-                entry.slots.insert(slot, value);
+        if !other.contracts.is_empty() {
+            self.contracts.reserve(other.contracts.len());
+            for (&hash, code) in &other.contracts {
+                self.contracts.insert(hash, code.share());
             }
         }
-        for (&number, &hash) in &other.block_hashes {
-            self.block_hashes.insert(number, hash);
+        if !other.accounts.is_empty() {
+            self.accounts.reserve(other.accounts.len());
+            for (&addr, info) in &other.accounts {
+                self.set_account_entry(addr, info.as_ref().map(SimAccountInfo::without_code));
+            }
+        }
+        if !other.storage.is_empty() {
+            self.storage.reserve(other.storage.len());
+            for (&addr, overlay) in &other.storage {
+                match self.storage.entry(addr) {
+                    HashMapEntry::Vacant(vac) => {
+                        let mut slots = HashMap::with_capacity(overlay.slots.len());
+                        for (&slot, &value) in &overlay.slots {
+                            slots.insert(slot, value);
+                        }
+                        vac.insert(AccountStorageOverlay {
+                            wiped: overlay.wiped,
+                            slots,
+                        });
+                    }
+                    HashMapEntry::Occupied(mut occ) => {
+                        let entry = occ.get_mut();
+                        if overlay.wiped {
+                            entry.clear_and_wipe();
+                        }
+                        if !overlay.slots.is_empty() {
+                            entry.slots.reserve(overlay.slots.len());
+                            for (&slot, &value) in &overlay.slots {
+                                entry.slots.insert(slot, value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !other.block_hashes.is_empty() {
+            self.block_hashes.reserve(other.block_hashes.len());
+            for (&number, &hash) in &other.block_hashes {
+                self.block_hashes.insert(number, hash);
+            }
         }
         self.storage_writes = self.storage_writes.saturating_add(other.storage_writes);
-        self.created_contracts
-            .extend(other.created_contracts.iter().copied());
+        if !other.created_contracts.is_empty() {
+            self.created_contracts
+                .reserve(other.created_contracts.len());
+            self.created_contracts
+                .extend(other.created_contracts.iter().copied());
+        }
         self.selfdestructs = self.selfdestructs.saturating_add(other.selfdestructs);
         self.native_value_moved = self
             .native_value_moved
             .saturating_add(other.native_value_moved);
     }
 
-    /// Consumes and merges `other` on top of `self` with zero bytecode/account copying.
-    pub fn merge_owned(&mut self, other: Self) {
-        self.contracts.extend(other.contracts);
-        for (addr, info) in other.accounts {
-            self.set_account_entry(addr, info);
+    /// Consumes and merges `other` on top of `self` with `O(1)` swap when `self` is empty,
+    /// zero-copy vacant-account storage moves, and pre-reserved occupied merges.
+    pub fn merge_owned(&mut self, mut other: Self) {
+        if other.has_no_mutations_or_counters() {
+            return;
         }
-        for (addr, overlay) in other.storage {
-            let entry = self.storage.entry(addr).or_default();
-            if overlay.wiped {
-                entry.clear_and_wipe();
+        if self.is_empty() {
+            other.storage_writes = self.storage_writes.saturating_add(other.storage_writes);
+            if !self.created_contracts.is_empty() {
+                self.created_contracts
+                    .reserve(other.created_contracts.len());
+                self.created_contracts.extend(other.created_contracts);
+                other.created_contracts = core::mem::take(&mut self.created_contracts);
             }
-            entry.slots.extend(overlay.slots);
+            other.selfdestructs = self.selfdestructs.saturating_add(other.selfdestructs);
+            other.native_value_moved = self
+                .native_value_moved
+                .saturating_add(other.native_value_moved);
+            core::mem::swap(self, &mut other);
+            return;
         }
-        self.block_hashes.extend(other.block_hashes);
+        if !other.contracts.is_empty() {
+            if self.contracts.is_empty() {
+                self.contracts = other.contracts;
+            } else {
+                self.contracts.reserve(other.contracts.len());
+                self.contracts.extend(other.contracts);
+            }
+        }
+        if !other.accounts.is_empty() {
+            if self.accounts.is_empty() {
+                self.accounts = other.accounts;
+                self.deleted_accounts = other.deleted_accounts;
+            } else {
+                self.accounts.reserve(other.accounts.len());
+                for (addr, info) in other.accounts {
+                    self.set_account_entry(addr, info);
+                }
+            }
+        }
+        if !other.storage.is_empty() {
+            if self.storage.is_empty() {
+                self.storage = other.storage;
+            } else {
+                self.storage.reserve(other.storage.len());
+                for (addr, overlay) in other.storage {
+                    match self.storage.entry(addr) {
+                        HashMapEntry::Vacant(vac) => {
+                            vac.insert(overlay);
+                        }
+                        HashMapEntry::Occupied(mut occ) => {
+                            let entry = occ.get_mut();
+                            if overlay.wiped {
+                                *entry = overlay;
+                            } else if !overlay.slots.is_empty() {
+                                if entry.slots.is_empty() {
+                                    entry.slots = overlay.slots;
+                                } else {
+                                    entry.slots.reserve(overlay.slots.len());
+                                    entry.slots.extend(overlay.slots);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !other.block_hashes.is_empty() {
+            if self.block_hashes.is_empty() {
+                self.block_hashes = other.block_hashes;
+            } else {
+                self.block_hashes.reserve(other.block_hashes.len());
+                self.block_hashes.extend(other.block_hashes);
+            }
+        }
         self.storage_writes = self.storage_writes.saturating_add(other.storage_writes);
-        self.created_contracts.extend(other.created_contracts);
+        if !other.created_contracts.is_empty() {
+            if self.created_contracts.is_empty() {
+                self.created_contracts = other.created_contracts;
+            } else {
+                self.created_contracts
+                    .reserve(other.created_contracts.len());
+                self.created_contracts.extend(other.created_contracts);
+            }
+        }
         self.selfdestructs = self.selfdestructs.saturating_add(other.selfdestructs);
         self.native_value_moved = self
             .native_value_moved
@@ -1589,29 +1705,369 @@ impl Evm2DatabaseRef for OfflineWitnessDb {
     }
 }
 
+static NEXT_FORK_DB_ID: AtomicU64 = AtomicU64::new(1);
+
+const FORK_L1_MAX_ACCOUNTS: usize = 1_024;
+const FORK_L1_MAX_STORAGE: usize = 4_096;
+const FORK_L1_MAX_CODES: usize = 256;
+const FORK_L1_MAX_BLOCK_HASHES: usize = 256;
+
+/// Odd epoch sentinel indicating mutable L1 tables have not yet synchronized with an even epoch.
+const UNSYNCED_L1_EPOCH: u64 = u64::MAX;
+
+const FX_L1_SEED_MUL: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Lightweight Fx-style hasher for the bounded per-worker thread-local L1 cache.
+#[derive(Default)]
+struct FastL1Hasher(u64);
+
+impl FastL1Hasher {
+    #[inline]
+    const fn add_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_L1_SEED_MUL);
+    }
+}
+
+impl Hasher for FastL1Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &arr in chunks {
+            self.add_word(u64::from_ne_bytes(arr));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            if let Some(dst) = tail.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.add_word(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(u64::try_from(i).unwrap_or(0));
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastL1BuildHasher;
+
+impl BuildHasher for FastL1BuildHasher {
+    type Hasher = FastL1Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastL1Hasher(0)
+    }
+}
+
+type FastL1Map<K, V> = HashMap<K, V, FastL1BuildHasher>;
+
+/// Cache-line padded `AtomicU64` epoch preventing false sharing between concurrent L1 readers and
+/// surrounding `ForkStateCache` fields.
+#[repr(align(64))]
+#[derive(Debug)]
+struct AlignedEpoch(AtomicU64);
+
+/// Bounded per-DB thread-local L1 read cache slot storing immutable pinned block state for one
+/// `(db_id, epoch)` pair (`TMPO19-24` sound via `AtomicU64` epoch validation on every read).
+struct ForkDbL1Slot {
+    db_id: u64,
+    epoch: u64,
+    accounts: FastL1Map<Address, Option<SimAccountInfo>>,
+    storage: FastL1Map<(Address, U256), U256>,
+    code_by_hash: FastL1Map<B256, SimBytecode>,
+    block_hashes: FastL1Map<u64, B256>,
+}
+
+impl ForkDbL1Slot {
+    const fn new() -> Self {
+        Self {
+            db_id: 0,
+            epoch: UNSYNCED_L1_EPOCH,
+            accounts: FastL1Map::with_hasher(FastL1BuildHasher),
+            storage: FastL1Map::with_hasher(FastL1BuildHasher),
+            code_by_hash: FastL1Map::with_hasher(FastL1BuildHasher),
+            block_hashes: FastL1Map::with_hasher(FastL1BuildHasher),
+        }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.accounts.clear();
+            self.storage.clear();
+            self.block_hashes.clear();
+            // Retain verified content-addressed `code_by_hash` across `clear_cache()` epochs for
+            // the same `db_id`, matching `ForkStateCache::clear`.
+            self.epoch = epoch;
+        }
+    }
+
+    fn reset_for_db(&mut self, db_id: u64, epoch: u64) {
+        self.accounts.clear();
+        self.storage.clear();
+        self.code_by_hash.clear();
+        self.block_hashes.clear();
+        self.db_id = db_id;
+        self.epoch = epoch;
+    }
+}
+
+/// 2-way MRU/LRU thread-local L1 cache avoiding thrashing when a worker alternates between two
+/// pinned [`ErpcForkDb`] instances while keeping zero allocation on unused secondary slots.
+struct ThreadLocalForkL1 {
+    primary: ForkDbL1Slot,
+    secondary: ForkDbL1Slot,
+}
+
+impl ThreadLocalForkL1 {
+    const fn new() -> Self {
+        Self {
+            primary: ForkDbL1Slot::new(),
+            secondary: ForkDbL1Slot::new(),
+        }
+    }
+
+    fn slot_for_mut(&mut self, db_id: u64, epoch: u64) -> &mut ForkDbL1Slot {
+        if self.primary.db_id == db_id {
+            self.primary.sync_epoch(epoch);
+            return &mut self.primary;
+        }
+        if self.secondary.db_id == db_id {
+            core::mem::swap(&mut self.primary, &mut self.secondary);
+            self.primary.sync_epoch(epoch);
+            return &mut self.primary;
+        }
+        core::mem::swap(&mut self.primary, &mut self.secondary);
+        self.primary.reset_for_db(db_id, epoch);
+        &mut self.primary
+    }
+
+    fn slot_for_code_mut(&mut self, db_id: u64) -> &mut ForkDbL1Slot {
+        if self.primary.db_id == db_id {
+            return &mut self.primary;
+        }
+        if self.secondary.db_id == db_id {
+            core::mem::swap(&mut self.primary, &mut self.secondary);
+            return &mut self.primary;
+        }
+        core::mem::swap(&mut self.primary, &mut self.secondary);
+        self.primary.reset_for_db(db_id, UNSYNCED_L1_EPOCH);
+        &mut self.primary
+    }
+}
+
+thread_local! {
+    static FORK_DB_L1: RefCell<ThreadLocalForkL1> = const { RefCell::new(ThreadLocalForkL1::new()) };
+}
+
+enum L1AccountLookup {
+    Hit(Option<SimAccountInfo>),
+    Miss,
+}
+
+#[inline]
+fn l1_get_account(db_id: u64, epoch: u64, address: Address) -> L1AccountLookup {
+    FORK_DB_L1.with(|cell| {
+        let Ok(l1) = cell.try_borrow() else {
+            return L1AccountLookup::Miss;
+        };
+        if l1.primary.db_id == db_id && l1.primary.epoch == epoch {
+            return l1
+                .primary
+                .accounts
+                .get(&address)
+                .map_or(L1AccountLookup::Miss, |entry| {
+                    L1AccountLookup::Hit(entry.as_ref().map(SimAccountInfo::without_code))
+                });
+        }
+        if l1.secondary.db_id == db_id && l1.secondary.epoch == epoch {
+            return l1
+                .secondary
+                .accounts
+                .get(&address)
+                .map_or(L1AccountLookup::Miss, |entry| {
+                    L1AccountLookup::Hit(entry.as_ref().map(SimAccountInfo::without_code))
+                });
+        }
+        L1AccountLookup::Miss
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn l1_insert_account(db_id: u64, epoch: u64, address: Address, info: Option<SimAccountInfo>) {
+    FORK_DB_L1.with(|cell| {
+        if let Ok(mut l1) = cell.try_borrow_mut() {
+            let slot = l1.slot_for_mut(db_id, epoch);
+            if slot.accounts.len() >= FORK_L1_MAX_ACCOUNTS {
+                slot.accounts.clear();
+            }
+            slot.accounts.insert(address, info);
+        }
+    });
+}
+
+#[inline]
+fn l1_get_storage(db_id: u64, epoch: u64, address: Address, key: U256) -> Option<U256> {
+    FORK_DB_L1.with(|cell| {
+        let l1 = cell.try_borrow().ok()?;
+        if l1.primary.db_id == db_id && l1.primary.epoch == epoch {
+            return l1.primary.storage.get(&(address, key)).copied();
+        }
+        if l1.secondary.db_id == db_id && l1.secondary.epoch == epoch {
+            return l1.secondary.storage.get(&(address, key)).copied();
+        }
+        None
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn l1_insert_storage(db_id: u64, epoch: u64, address: Address, key: U256, val: U256) {
+    FORK_DB_L1.with(|cell| {
+        if let Ok(mut l1) = cell.try_borrow_mut() {
+            let slot = l1.slot_for_mut(db_id, epoch);
+            if slot.storage.len() >= FORK_L1_MAX_STORAGE {
+                slot.storage.clear();
+            }
+            slot.storage.insert((address, key), val);
+        }
+    });
+}
+
+#[inline]
+fn l1_get_code(db_id: u64, code_hash: B256) -> Option<SimBytecode> {
+    FORK_DB_L1.with(|cell| {
+        let l1 = cell.try_borrow().ok()?;
+        if l1.primary.db_id == db_id {
+            return l1
+                .primary
+                .code_by_hash
+                .get(&code_hash)
+                .map(SimBytecode::share);
+        }
+        if l1.secondary.db_id == db_id {
+            return l1
+                .secondary
+                .code_by_hash
+                .get(&code_hash)
+                .map(SimBytecode::share);
+        }
+        None
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn l1_insert_code(db_id: u64, code_hash: B256, code: SimBytecode) {
+    FORK_DB_L1.with(|cell| {
+        if let Ok(mut l1) = cell.try_borrow_mut() {
+            let slot = l1.slot_for_code_mut(db_id);
+            if slot.code_by_hash.len() >= FORK_L1_MAX_CODES {
+                slot.code_by_hash.clear();
+            }
+            slot.code_by_hash.insert(code_hash, code);
+        }
+    });
+}
+
+#[inline]
+fn l1_get_block_hash(db_id: u64, epoch: u64, number: u64) -> Option<B256> {
+    FORK_DB_L1.with(|cell| {
+        let l1 = cell.try_borrow().ok()?;
+        if l1.primary.db_id == db_id && l1.primary.epoch == epoch {
+            return l1.primary.block_hashes.get(&number).copied();
+        }
+        if l1.secondary.db_id == db_id && l1.secondary.epoch == epoch {
+            return l1.secondary.block_hashes.get(&number).copied();
+        }
+        None
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn l1_insert_block_hash(db_id: u64, epoch: u64, number: u64, hash: B256) {
+    FORK_DB_L1.with(|cell| {
+        if let Ok(mut l1) = cell.try_borrow_mut() {
+            let slot = l1.slot_for_mut(db_id, epoch);
+            if slot.block_hashes.len() >= FORK_L1_MAX_BLOCK_HASHES {
+                slot.block_hashes.clear();
+            }
+            slot.block_hashes.insert(number, hash);
+        }
+    });
+}
+
 /// Snapshot-keyed sharded concurrent cache for [`ErpcForkDb`].
 ///
 /// Uses four independent 16-way sharded maps (`accounts`, `code_by_hash`, `storage`,
-/// `block_hashes`) so parallel finalists never convoy on cache-miss writes.
+/// `block_hashes`) backed by an epoch-tagged (`AtomicU64`) per-worker thread-local L1 read cache
+/// so parallel finalists never bounce shared `RwLock` cache lines on hot reads while preserving
+/// exact `TMPO19-24` invalidation on [`Self::clear`] and seed updates.
 ///
 /// Obeys `TMPO19-13`/`19` (negative lookups cached as `None`, never `Some(empty)`) and
 /// `TMPO19-29` (`accounts` entries carry `code: None`, bytecode lives solely in `code_by_hash`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ForkStateCache {
+    id: u64,
+    /// Seqlock-style monotonic epoch: even = stable readable epoch, odd = clear/seed in progress.
+    epoch: AlignedEpoch,
+    clear_lock: Mutex<()>,
     accounts: ShardedMap<Address, Option<SimAccountInfo>>,
     code_by_hash: ShardedMap<B256, SimBytecode>,
     storage: ShardedMap<(Address, U256), U256>,
     block_hashes: ShardedMap<u64, B256>,
 }
 
+impl Default for ForkStateCache {
+    fn default() -> Self {
+        Self {
+            id: NEXT_FORK_DB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            epoch: AlignedEpoch(AtomicU64::new(0)),
+            clear_lock: Mutex::new(()),
+            accounts: ShardedMap::new(),
+            code_by_hash: ShardedMap::new(),
+            storage: ShardedMap::new(),
+            block_hashes: ShardedMap::new(),
+        }
+    }
+}
+
 impl ForkStateCache {
+    #[inline]
+    fn load_epoch(&self) -> u64 {
+        self.epoch.0.load(AtomicOrdering::Acquire)
+    }
+
     fn clear(&self) {
+        let _guard = self.clear_lock.lock();
+        self.epoch.0.fetch_add(1, AtomicOrdering::SeqCst);
         self.accounts.clear();
         // Retain verified content-addressed `code_by_hash` across cache clears: bytecode keyed
         // by `keccak256(bytes)` is immutable, so keeping it guarantees a concurrent fetch or
         // `basic_account` -> `code_by_hash` sequence never observes missing code after a clear.
         self.storage.clear();
         self.block_hashes.clear();
+        self.epoch.0.fetch_add(1, AtomicOrdering::SeqCst);
     }
 }
 
@@ -2237,9 +2693,9 @@ impl ErpcForkDb {
     /// publishing anything to the shared cache.
     pub fn try_seed_account(&self, address: Address, info: SimAccountInfo) -> Result<(), SimError> {
         let stripped = info.without_code();
-        if let Some(code) = info.code {
+        let verified_code = if let Some(code) = info.code {
             let expected_hash = stripped.normalized_code_hash();
-            let actual_hash = keccak256(code.original_byte_slice());
+            let actual_hash = code.code_hash();
             if actual_hash != expected_hash {
                 return Err(SimError::VerificationFailed {
                     code: hpm_domain::DiagCode::E3031,
@@ -2249,14 +2705,31 @@ impl ErpcForkDb {
                     ),
                 });
             }
-            if actual_hash != KECCAK256_EMPTY {
-                code.seed_verified_hash(actual_hash);
-                // Publish bytecode BEFORE the account entry so concurrent readers never observe
-                // a non-empty `code_hash` before `code_by_hash` is populated.
-                self.inner.cache.code_by_hash.insert(actual_hash, code);
+            if actual_hash == KECCAK256_EMPTY {
+                None
+            } else {
+                Some((actual_hash, code))
             }
+        } else {
+            None
+        };
+        let _guard = self.inner.cache.clear_lock.lock();
+        self.inner
+            .cache
+            .epoch
+            .0
+            .fetch_add(1, AtomicOrdering::SeqCst);
+        if let Some((actual_hash, code)) = verified_code {
+            // Publish bytecode BEFORE the account entry so concurrent readers never observe
+            // a non-empty `code_hash` before `code_by_hash` is populated.
+            self.inner.cache.code_by_hash.insert(actual_hash, code);
         }
         self.inner.cache.accounts.insert(address, Some(stripped));
+        self.inner
+            .cache
+            .epoch
+            .0
+            .fetch_add(1, AtomicOrdering::SeqCst);
         Ok(())
     }
 
@@ -2271,15 +2744,42 @@ impl ErpcForkDb {
 
     /// Pre-warms a pinned storage slot into the snapshot cache.
     pub fn seed_storage(&self, address: Address, slot: U256, value: U256) {
+        let _guard = self.inner.cache.clear_lock.lock();
+        self.inner
+            .cache
+            .epoch
+            .0
+            .fetch_add(1, AtomicOrdering::SeqCst);
         self.inner.cache.storage.insert((address, slot), value);
+        self.inner
+            .cache
+            .epoch
+            .0
+            .fetch_add(1, AtomicOrdering::SeqCst);
     }
 }
 
 impl SimStateRead for ErpcForkDb {
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        let db_id = self.inner.cache.id;
+        let epoch = self.inner.cache.load_epoch();
+        if (epoch & 1) == 0
+            && let L1AccountLookup::Hit(cached) = l1_get_account(db_id, epoch, address)
+        {
+            return Ok(cached);
+        }
+
         if let Some(cached) = self.inner.cache.accounts.get_with(&address, |entry| {
             entry.as_ref().map(SimAccountInfo::without_code)
         }) {
+            if (epoch & 1) == 0 && self.inner.cache.load_epoch() == epoch {
+                l1_insert_account(
+                    db_id,
+                    epoch,
+                    address,
+                    cached.as_ref().map(SimAccountInfo::without_code),
+                );
+            }
             return Ok(cached);
         }
 
@@ -2297,29 +2797,61 @@ impl SimStateRead for ErpcForkDb {
                 reason: format!("eRPC bridge channel closed: {e}"),
             })?;
 
-        reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+        let fetched = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
             chain: self.inner.header.chain,
             block_hash: self.inner.header.block_hash,
             reason: format!("eRPC bridge reply dropped: {e}"),
-        })?
+        })??;
+        if (epoch & 1) == 0 && self.inner.cache.load_epoch() == epoch {
+            l1_insert_account(
+                db_id,
+                epoch,
+                address,
+                fetched.as_ref().map(SimAccountInfo::without_code),
+            );
+        }
+        Ok(fetched)
     }
 
     fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
         if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
             return Ok(SimBytecode::empty());
         }
+        let db_id = self.inner.cache.id;
+        if let Some(cached) = l1_get_code(db_id, code_hash) {
+            return Ok(cached);
+        }
         let cached = self
             .inner
             .cache
             .code_by_hash
             .get_with(&code_hash, SimBytecode::share);
-        cached.ok_or_else(|| SimError::MissingWitness {
-            key: format!("erpc_code_hash:{code_hash}"),
-        })
+        cached.map_or_else(
+            || {
+                Err(SimError::MissingWitness {
+                    key: format!("erpc_code_hash:{code_hash}"),
+                })
+            },
+            |code| {
+                l1_insert_code(db_id, code_hash, code.share());
+                Ok(code)
+            },
+        )
     }
 
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        let db_id = self.inner.cache.id;
+        let epoch = self.inner.cache.load_epoch();
+        if (epoch & 1) == 0
+            && let Some(val) = l1_get_storage(db_id, epoch, address, slot)
+        {
+            return Ok(val);
+        }
+
         if let Some(val) = self.inner.cache.storage.get_copied(&(address, slot)) {
+            if (epoch & 1) == 0 && self.inner.cache.load_epoch() == epoch {
+                l1_insert_storage(db_id, epoch, address, slot, val);
+            }
             return Ok(val);
         }
 
@@ -2338,11 +2870,15 @@ impl SimStateRead for ErpcForkDb {
                 reason: format!("eRPC bridge channel closed: {e}"),
             })?;
 
-        reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+        let val = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
             chain: self.inner.header.chain,
             block_hash: self.inner.header.block_hash,
             reason: format!("eRPC bridge reply dropped: {e}"),
-        })?
+        })??;
+        if (epoch & 1) == 0 && self.inner.cache.load_epoch() == epoch {
+            l1_insert_storage(db_id, epoch, address, slot, val);
+        }
+        Ok(val)
     }
 
     fn block_hash(&self, number: u64) -> Result<B256, SimError> {
@@ -2359,7 +2895,17 @@ impl SimStateRead for ErpcForkDb {
         {
             return Ok(B256::ZERO);
         }
+        let db_id = self.inner.cache.id;
+        let epoch = self.inner.cache.load_epoch();
+        if (epoch & 1) == 0
+            && let Some(hash) = l1_get_block_hash(db_id, epoch, number)
+        {
+            return Ok(hash);
+        }
         if let Some(hash) = self.inner.cache.block_hashes.get_copied(&number) {
+            if (epoch & 1) == 0 && self.inner.cache.load_epoch() == epoch {
+                l1_insert_block_hash(db_id, epoch, number, hash);
+            }
             return Ok(hash);
         }
 
@@ -2377,11 +2923,15 @@ impl SimStateRead for ErpcForkDb {
                 reason: format!("eRPC bridge channel closed: {e}"),
             })?;
 
-        reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+        let hash = reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
             chain: self.inner.header.chain,
             block_hash: self.inner.header.block_hash,
             reason: format!("eRPC bridge reply dropped: {e}"),
-        })?
+        })??;
+        if (epoch & 1) == 0 && self.inner.cache.load_epoch() == epoch {
+            l1_insert_block_hash(db_id, epoch, number, hash);
+        }
+        Ok(hash)
     }
 }
 
@@ -2971,5 +3521,179 @@ mod tests {
                 .is_none(),
             "storage cache must be cleared"
         );
+    }
+
+    #[test]
+    fn cow_state_delta_merge_and_merge_owned_preserve_semantics_across_all_cases() {
+        let a1 = Address::repeat_byte(0x01);
+        let a2 = Address::repeat_byte(0x02);
+        let a3 = Address::repeat_byte(0x03);
+        let s0 = U256::ZERO;
+        let s1 = U256::from(1u64);
+        let s2 = U256::from(2u64);
+        let code_bytes = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let code = SimBytecode::from_stored(code_bytes);
+        let code_hash = code.code_hash();
+
+        let mut base = CoWStateDelta::new();
+        base.insert_account(
+            a1,
+            SimAccountInfo::new(U256::from(100u64), 1, code_hash, Some(code.share())),
+        );
+        base.insert_storage(a1, s0, U256::from(10u64));
+        base.insert_storage(a1, s1, U256::from(20u64));
+        base.insert_block_hash(50, B256::repeat_byte(0x50));
+        base.delete_account(a2);
+
+        // 1. Empty-target merge & merge_owned must match identically.
+        let mut from_ref = CoWStateDelta::new();
+        from_ref.merge(&base);
+        let mut from_owned = CoWStateDelta::new();
+        from_owned.merge_owned(base.clone());
+        assert_eq!(from_ref, base);
+        assert_eq!(from_owned, base);
+        assert_eq!(from_ref.deleted_accounts, 1);
+        assert_eq!(from_owned.deleted_accounts, 1);
+
+        // 2. Overlapping + disjoint + wipe merge & merge_owned must match identically.
+        let mut patch = CoWStateDelta::new();
+        patch.insert_account(a2, SimAccountInfo::from_balance(U256::from(250u64)));
+        patch.wipe_storage(a1);
+        patch.insert_storage(a1, s2, U256::from(30u64));
+        patch.insert_account(a3, SimAccountInfo::from_balance(U256::from(300u64)));
+        patch.insert_storage(a3, s0, U256::from(99u64));
+        patch.insert_block_hash(51, B256::repeat_byte(0x51));
+
+        from_ref.merge(&patch);
+        from_owned.merge_owned(patch);
+        assert_eq!(from_ref, from_owned);
+        assert_eq!(from_owned.deleted_accounts, 0);
+        let a1_overlay = from_owned.storage.get(&a1).expect("a1 storage");
+        assert!(a1_overlay.wiped, "wiped flag must survive merge_owned");
+        assert!(!a1_overlay.slots.contains_key(&s0));
+        assert_eq!(a1_overlay.slots.get(&s2), Some(&U256::from(30u64)));
+        assert_eq!(
+            from_owned
+                .storage
+                .get(&a3)
+                .and_then(|s| s.slots.get(&s0))
+                .copied(),
+            Some(U256::from(99u64))
+        );
+
+        // 3. Non-wiped patch merged onto wiped-empty account preserves `wiped = true`.
+        let mut wiped_only = CoWStateDelta::new();
+        wiped_only.wipe_storage(a1);
+        let mut add_slot = CoWStateDelta::new();
+        add_slot.insert_storage(a1, s1, U256::from(77u64));
+        wiped_only.merge_owned(add_slot);
+        let merged_a1 = wiped_only.storage.get(&a1).expect("wiped a1");
+        assert!(merged_a1.wiped);
+        assert_eq!(merged_a1.slots.get(&s1), Some(&U256::from(77u64)));
+    }
+
+    #[test]
+    fn erpc_fork_db_l1_cache_enforces_epoch_invalidation_and_instance_isolation() {
+        let db_a = dummy_erpc_fork_db();
+        let db_b = dummy_erpc_fork_db();
+        let addr = Address::repeat_byte(0x77);
+        let slot = U256::from(3u64);
+        let raw_code = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0xf3]);
+        let code = SimBytecode::from_stored(raw_code);
+        let code_hash = code.code_hash();
+
+        db_a.try_seed_account(
+            addr,
+            SimAccountInfo::new(U256::from(100u64), 1, code_hash, Some(code)),
+        )
+        .expect("seed db_a");
+        db_a.seed_storage(addr, slot, U256::from(42u64));
+
+        db_b.seed_account(addr, SimAccountInfo::from_balance(U256::from(200u64)));
+        db_b.seed_storage(addr, slot, U256::from(84u64));
+
+        // Cross-instance isolation on the same thread (both accounts, storage, and code_by_hash).
+        assert_eq!(
+            db_a.basic_account(addr)
+                .expect("a acct")
+                .expect("a")
+                .balance,
+            U256::from(100u64)
+        );
+        assert_eq!(
+            db_b.basic_account(addr)
+                .expect("b acct")
+                .expect("b")
+                .balance,
+            U256::from(200u64)
+        );
+        assert_eq!(
+            db_a.storage_at(addr, slot).expect("a slot"),
+            U256::from(42u64)
+        );
+        assert_eq!(
+            db_b.storage_at(addr, slot).expect("b slot"),
+            U256::from(84u64)
+        );
+        assert_eq!(
+            db_a.code_by_hash(code_hash).expect("a code").code_hash(),
+            code_hash
+        );
+        assert!(
+            matches!(
+                db_b.code_by_hash(code_hash),
+                Err(SimError::MissingWitness { .. })
+            ),
+            "L1 code_by_hash must stay isolated per ErpcForkDb instance"
+        );
+
+        // Seed overwrite invalidates L1 on the same thread immediately.
+        db_a.seed_storage(addr, slot, U256::from(777u64));
+        assert_eq!(
+            db_a.storage_at(addr, slot).expect("updated slot"),
+            U256::from(777u64)
+        );
+
+        // Multi-thread TMPO19-24 clear_cache() epoch invalidation.
+        let b1 = Arc::new(std::sync::Barrier::new(5));
+        let b2 = Arc::new(std::sync::Barrier::new(5));
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let db = db_a.share();
+                let b1 = Arc::clone(&b1);
+                let b2 = Arc::clone(&b2);
+                scope.spawn(move || {
+                    assert_eq!(
+                        db.storage_at(addr, slot).expect("pre-clear"),
+                        U256::from(777u64)
+                    );
+                    assert_eq!(
+                        db.basic_account(addr)
+                            .expect("pre-clear acct")
+                            .expect("acct")
+                            .balance,
+                        U256::from(100u64)
+                    );
+                    b1.wait();
+                    b2.wait();
+                    assert_eq!(
+                        db.storage_at(addr, slot).expect("post-clear"),
+                        U256::from(999u64)
+                    );
+                    assert_eq!(
+                        db.basic_account(addr)
+                            .expect("post-clear acct")
+                            .expect("acct")
+                            .balance,
+                        U256::from(555u64)
+                    );
+                });
+            }
+            b1.wait();
+            db_a.clear_cache();
+            db_a.seed_account(addr, SimAccountInfo::from_balance(U256::from(555u64)));
+            db_a.seed_storage(addr, slot, U256::from(999u64));
+            b2.wait();
+        });
     }
 }

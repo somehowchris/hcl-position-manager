@@ -351,8 +351,8 @@ impl Simulator {
                     .iter()
                     .map(|(bundle, _, _)| bundle.transactions.len().max(1))
                     .sum();
-                if items.len() >= 16 && total_txs >= 32 {
-                    (total_txs / 16).clamp(1, items.len().min(max_workers))
+                if items.len() >= 4 && total_txs >= 8 {
+                    (total_txs / 2).clamp(1, items.len().min(max_workers))
                 } else {
                     1
                 }
@@ -989,5 +989,146 @@ mod base_differential_parity_tests {
             U256::from(1_000_000u64),
             Bytes::new(),
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs minimal OfflineWitness fixture and validates batch_worker_count across tiny and multi-hop finalist sizes"
+    )]
+    fn batch_worker_count_parallelizes_multi_hop_finalists_and_keeps_tiny_batches_serial() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use hpm_domain::{
+            AssetId, BorrowAuthority, Bps, ExecutionTarget, HealthBand, MandateMode,
+            MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
+        };
+        use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
+
+        use super::{
+            AssetBasePrice, PostConditionEnforcement, RegistryEnforcement, SimulationRequest,
+            Simulator,
+        };
+
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 25_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xA9),
+            state_root: B256::repeat_byte(0xAB),
+            timestamp: 1_800_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x11)),
+        };
+        let sim = Simulator::new(SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(header),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        )));
+
+        let health = HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden).expect("hb");
+        let mandate = RiskMandate {
+            name: String::from("worker-count-test"),
+            chains: BTreeSet::from([Chain::EthereumMainnet]),
+            protocols: BTreeSet::from([ProtocolId::Weth]),
+            max_slippage_bps: Bps::new(100).expect("bps"),
+            max_drain_bps: Bps::new(1_000).expect("bps"),
+            health,
+            mode: MandateMode::Passive,
+            raw_calldata: RawCalldataPolicy::Allowed,
+            metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+        };
+        let req = SimulationRequest {
+            plan_id: PlanId(B256::repeat_byte(0x51)),
+            header,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary: COINBASE,
+            prevrandao: B256::repeat_byte(0x11),
+            base_l1_fee_config: BaseL1FeeConfig::zero(header.timestamp),
+            mandate: mandate.clone(),
+            base_currency: AssetId::native(Chain::EthereumMainnet),
+            expected_execution_id: None,
+            postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+            registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
+            registry: None,
+            contract_checks: Vec::new(),
+            tracked_balances: Vec::new(),
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients: BTreeSet::new(),
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices: BTreeMap::from([(
+                AssetId::native(Chain::EthereumMainnet),
+                AssetBasePrice::one(),
+            )]),
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: 256,
+        };
+
+        let make_bundle = |n_txs: usize| LoweredBundle {
+            bundle_id: 1,
+            program_id: ProgramId(B256::repeat_byte(0x01)),
+            wave: 0,
+            chain: Chain::EthereumMainnet,
+            target: ExecutionTarget::RawCalldata,
+            sender: SENDER,
+            executor: SENDER,
+            target_address: RECEIVER,
+            native_value: U256::ZERO,
+            nonce: 0,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            gas_limit: 500_000,
+            block_ref: header.to_block_ref(),
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash: mandate.canonical_hash(),
+            expires_at_unix_secs: header.timestamp + 600,
+            transactions: (0..n_txs)
+                .map(|i| SealedTxEnvelope {
+                    to: RECEIVER,
+                    value: U256::ZERO,
+                    nonce: u64::try_from(i).unwrap_or(0),
+                    data: bytes::Bytes::new(),
+                })
+                .collect(),
+            required_boundaries: Vec::new(),
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: None,
+            payload: LoweredPayload::RawCalldata {
+                txs: (0..n_txs)
+                    .map(|_| RawCallTx {
+                        to: RECEIVER,
+                        value: U256::ZERO,
+                        call_data: bytes::Bytes::new(),
+                    })
+                    .collect(),
+            },
+        };
+
+        let single_tx_bundle = make_bundle(1);
+        let two_tx_bundle = make_bundle(2);
+
+        // Tiny batches (1..3 items or < 8 total txs) stay serial to avoid thread-spawn overhead.
+        let tiny_3 = vec![(&two_tx_bundle, &req, None); 3];
+        assert_eq!(sim.batch_worker_count(&tiny_3), 1);
+        let four_1tx = vec![(&single_tx_bundle, &req, None); 4];
+        assert_eq!(sim.batch_worker_count(&four_1tx), 1);
+
+        // Multi-hop Top-5 / Top-10 / Top-15 finalists parallelize when > 1 core is available.
+        let max_workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(super::DEFAULT_SIM_CPU_WORKERS);
+        let batch_five = vec![(&two_tx_bundle, &req, None); 5];
+        assert_eq!(sim.batch_worker_count(&batch_five), 5.min(max_workers));
+        let batch_ten = vec![(&two_tx_bundle, &req, None); 10];
+        assert_eq!(sim.batch_worker_count(&batch_ten), 10.min(max_workers));
+        let batch_fifteen = vec![(&two_tx_bundle, &req, None); 15];
+        assert_eq!(sim.batch_worker_count(&batch_fifteen), 15.min(max_workers));
     }
 }
