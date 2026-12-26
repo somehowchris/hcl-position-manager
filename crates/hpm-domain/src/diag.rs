@@ -1518,11 +1518,42 @@ impl DiagCode {
 
     /// Numeric part of the code (`E2103` → `2103`): the order of
     /// [`DiagnosticEnvelope::sort_canonical`] (`SPEC-01 §1`).
-    fn number(self) -> u16 {
-        self.as_str()
-            .get(1..)
-            .and_then(|digits| digits.parse().ok())
-            .unwrap_or(u16::MAX)
+    #[inline]
+    const fn number(self) -> u16 {
+        let &[_, b0, b1, b2, b3] = self.as_str().as_bytes() else {
+            return u16::MAX;
+        };
+        let d0 = b0.wrapping_sub(b'0');
+        let d1 = b1.wrapping_sub(b'0');
+        let d2 = b2.wrapping_sub(b'0');
+        let d3 = b3.wrapping_sub(b'0');
+        if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+            return u16::MAX;
+        }
+        let n0 = u16::from_le_bytes([d0, 0]);
+        let n1 = u16::from_le_bytes([d1, 0]);
+        let n2 = u16::from_le_bytes([d2, 0]);
+        let n3 = u16::from_le_bytes([d3, 0]);
+        n0.wrapping_mul(1000)
+            .wrapping_add(n1.wrapping_mul(100))
+            .wrapping_add(n2.wrapping_mul(10))
+            .wrapping_add(n3)
+    }
+
+    #[inline]
+    fn cmp_canonical(self, other: Self) -> core::cmp::Ordering {
+        if self == other {
+            return core::cmp::Ordering::Equal;
+        }
+        self.number().cmp(&other.number()).then_with(|| {
+            let a_str = self.as_str();
+            let b_str = other.as_str();
+            a_str
+                .as_bytes()
+                .first()
+                .cmp(&b_str.as_bytes().first())
+                .then_with(|| a_str.cmp(b_str))
+        })
     }
 }
 
@@ -1706,8 +1737,7 @@ impl DiagnosticEnvelope {
             let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
             key_a
                 .cmp(&key_b)
-                .then_with(|| a.code.number().cmp(&b.code.number()))
-                .then_with(|| a.code.as_str().cmp(b.code.as_str()))
+                .then_with(|| a.code.cmp_canonical(b.code))
                 .then_with(|| a.message.cmp(&b.message))
         });
     }
@@ -2025,5 +2055,84 @@ mod tests {
             let back: DiagCode = serde_json::from_str(&text).expect("deserialises");
             assert_eq!(back, code);
         }
+    }
+
+    #[test]
+    fn diag_code_const_number_matches_str_parse_for_every_variant() {
+        const CONST_E0001: u16 = DiagCode::E0001.number();
+        const CONST_E2103: u16 = DiagCode::E2103.number();
+        const CONST_W9253: u16 = DiagCode::W9253.number();
+        assert_eq!(CONST_E0001, 1, "const evaluation of E0001");
+        assert_eq!(CONST_E2103, 2103, "const evaluation of E2103");
+        assert_eq!(CONST_W9253, 9253, "const evaluation of W9253");
+
+        for &code in DiagCode::ALL {
+            let parsed = code
+                .as_str()
+                .get(1..)
+                .and_then(|digits| digits.parse::<u16>().ok())
+                .expect("every DiagCode ends with 4 ASCII decimal digits");
+            assert_eq!(
+                code.number(),
+                parsed,
+                "const DiagCode::number() must match str::parse::<u16>() for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn diag_sort_canonical_matches_reference_comparator_for_all_codes() {
+        let span_a = SourceSpan {
+            file_id: crate::source::FileId(0),
+            start: 10,
+            end: 20,
+        };
+        let span_b = SourceSpan {
+            file_id: crate::source::FileId(1),
+            start: 0,
+            end: 5,
+        };
+
+        let mut env = DiagnosticEnvelope::new();
+        for (idx, &code) in DiagCode::ALL.iter().rev().enumerate() {
+            let d1 = Diagnostic::new(code, format!("msg-b-{idx}"));
+            let d2 = Diagnostic::new(code, format!("msg-a-{idx}")).with_span(span_a);
+            let d3 = Diagnostic::new(code, format!("msg-c-{idx}")).with_span(span_b);
+            env.push(d3);
+            env.push(d2);
+            env.push(d1);
+        }
+        // Add duplicate codes on the exact same span to exercise `a.code == b.code` fast path.
+        env.push(Diagnostic::new(DiagCode::E2103, "zeta").with_span(span_a));
+        env.push(Diagnostic::new(DiagCode::E2103, "alpha").with_span(span_a));
+
+        let mut reference = env.clone();
+        reference.diagnostics.sort_by(|a, b| {
+            let key_a = a.primary_span.map(|s| (s.file_id.0, s.start, s.end));
+            let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
+            let num_a = a
+                .code
+                .as_str()
+                .get(1..)
+                .and_then(|d| d.parse::<u16>().ok())
+                .unwrap_or(u16::MAX);
+            let num_b = b
+                .code
+                .as_str()
+                .get(1..)
+                .and_then(|d| d.parse::<u16>().ok())
+                .unwrap_or(u16::MAX);
+            key_a
+                .cmp(&key_b)
+                .then_with(|| num_a.cmp(&num_b))
+                .then_with(|| a.code.as_str().cmp(b.code.as_str()))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+
+        env.sort_canonical();
+        assert_eq!(
+            env.diagnostics, reference.diagnostics,
+            "sort_canonical must match reference str::parse comparator bit-for-bit"
+        );
     }
 }

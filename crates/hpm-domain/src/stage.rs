@@ -4,6 +4,7 @@
 //! Guarantees `Known::and_then` monotonically preserves `Known::Stale` without silently promoting
 //! stale observations into `Known::Known`.
 
+use core::cmp::Ordering;
 use core::marker::PhantomData;
 
 use alloy_primitives::B256;
@@ -206,16 +207,14 @@ impl AvailabilityProvenance {
     /// Adds a required [`BoundaryId`], maintaining canonical sorted-deduplicated order.
     #[must_use]
     pub fn with_boundary(mut self, boundary: BoundaryId) -> Self {
-        self.boundary_ids.push(boundary);
-        self.normalize();
+        insert_sorted_unique(&mut self.boundary_ids, boundary);
         self
     }
 
     /// Adds a required [`SnapshotId`], maintaining canonical sorted-deduplicated order.
     #[must_use]
     pub fn with_snapshot(mut self, snapshot: SnapshotId) -> Self {
-        self.snapshot_ids.push(snapshot);
-        self.normalize();
+        insert_sorted_unique(&mut self.snapshot_ids, snapshot);
         self
     }
 
@@ -288,29 +287,11 @@ impl AvailabilityProvenance {
             (None, None) => None,
         };
 
-        let mut snapshot_ids = Vec::with_capacity(
-            self.snapshot_ids
-                .len()
-                .saturating_add(other.snapshot_ids.len()),
-        );
-        snapshot_ids.extend_from_slice(&self.snapshot_ids);
-        snapshot_ids.extend_from_slice(&other.snapshot_ids);
-
-        let mut boundary_ids = Vec::with_capacity(
-            self.boundary_ids
-                .len()
-                .saturating_add(other.boundary_ids.len()),
-        );
-        boundary_ids.extend_from_slice(&self.boundary_ids);
-        boundary_ids.extend_from_slice(&other.boundary_ids);
-
-        let mut joined = Self {
-            snapshot_ids,
+        Ok(Self {
+            snapshot_ids: merge_sorted_unique(&self.snapshot_ids, &other.snapshot_ids),
             in_tx_batch,
-            boundary_ids,
-        };
-        joined.normalize();
-        Ok(joined)
+            boundary_ids: merge_sorted_unique(&self.boundary_ids, &other.boundary_ids),
+        })
     }
 
     /// Merges `other` into `self` in place without mutating `self` on error.
@@ -326,12 +307,19 @@ impl AvailabilityProvenance {
 
     /// Writes the normalized, order-independent canonical encoding of this provenance set into `w`.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
-        let norm = self.normalized();
-        w.write_u32(u32::try_from(norm.snapshot_ids.len()).unwrap_or(u32::MAX));
-        for &sid in &norm.snapshot_ids {
-            w.write_b256(sid.0);
+        if is_strictly_sorted(&self.snapshot_ids) {
+            w.write_u32(u32::try_from(self.snapshot_ids.len()).unwrap_or(u32::MAX));
+            for &sid in &self.snapshot_ids {
+                w.write_b256(sid.0);
+            }
+        } else {
+            let sorted = copy_sorted_unique(&self.snapshot_ids);
+            w.write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
+            for &sid in &sorted {
+                w.write_b256(sid.0);
+            }
         }
-        match norm.in_tx_batch {
+        match self.in_tx_batch {
             None => {
                 w.write_u8(0);
             }
@@ -339,11 +327,136 @@ impl AvailabilityProvenance {
                 w.write_u8(1).write_u32(batch.0);
             }
         }
-        w.write_u32(u32::try_from(norm.boundary_ids.len()).unwrap_or(u32::MAX));
-        for &bid in &norm.boundary_ids {
-            w.write_u32(bid.0);
+        if is_strictly_sorted(&self.boundary_ids) {
+            w.write_u32(u32::try_from(self.boundary_ids.len()).unwrap_or(u32::MAX));
+            for &bid in &self.boundary_ids {
+                w.write_u32(bid.0);
+            }
+        } else {
+            let sorted = copy_sorted_unique(&self.boundary_ids);
+            w.write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
+            for &bid in &sorted {
+                w.write_u32(bid.0);
+            }
         }
     }
+}
+
+fn is_strictly_sorted<T: Ord>(items: &[T]) -> bool {
+    let Some((mut prev, rest)) = items.split_first() else {
+        return true;
+    };
+    for item in rest {
+        if prev >= item {
+            return false;
+        }
+        prev = item;
+    }
+    true
+}
+
+fn insert_sorted_unique<T: Ord>(items: &mut Vec<T>, value: T) {
+    if !is_strictly_sorted(items) {
+        items.push(value);
+        items.sort_unstable();
+        items.dedup();
+        return;
+    }
+    match items.last() {
+        None => items.push(value),
+        Some(last) => match value.cmp(last) {
+            Ordering::Greater => items.push(value),
+            Ordering::Equal => {}
+            Ordering::Less => {
+                if let Err(pos) = items.binary_search(&value) {
+                    items.insert(pos, value);
+                }
+            }
+        },
+    }
+}
+
+fn copy_sorted_unique<T: Copy + Ord>(items: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    out.extend_from_slice(items);
+    if !is_strictly_sorted(&out) {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn merge_unsorted_fallback<T: Copy + Ord>(mut out: Vec<T>, rem_l: &[T], rem_r: &[T]) -> Vec<T> {
+    out.extend_from_slice(rem_l);
+    out.extend_from_slice(rem_r);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[inline]
+fn merge_sorted_unique<T: Copy + Ord>(lhs: &[T], rhs: &[T]) -> Vec<T> {
+    if lhs.is_empty() {
+        return if rhs.is_empty() {
+            Vec::new()
+        } else {
+            copy_sorted_unique(rhs)
+        };
+    }
+    if rhs.is_empty() {
+        return copy_sorted_unique(lhs);
+    }
+    if let ([a], [b]) = (lhs, rhs) {
+        return match a.cmp(b) {
+            Ordering::Equal => vec![*a],
+            Ordering::Less => vec![*a, *b],
+            Ordering::Greater => vec![*b, *a],
+        };
+    }
+    let mut out = Vec::with_capacity(lhs.len().saturating_add(rhs.len()));
+    let mut l = lhs;
+    let mut r = rhs;
+    let mut prev: Option<T> = None;
+    while let (Some((&lv, l_rest)), Some((&rv, r_rest))) = (l.split_first(), r.split_first()) {
+        let next = match lv.cmp(&rv) {
+            Ordering::Less => {
+                l = l_rest;
+                lv
+            }
+            Ordering::Greater => {
+                r = r_rest;
+                rv
+            }
+            Ordering::Equal => {
+                l = l_rest;
+                r = r_rest;
+                lv
+            }
+        };
+        if let Some(last) = prev
+            && next <= last
+        {
+            out.push(next);
+            return merge_unsorted_fallback(out, l, r);
+        }
+        out.push(next);
+        prev = Some(next);
+    }
+    let tail = if l.is_empty() { r } else { l };
+    let mut rem = tail;
+    while let Some((&item, rest)) = rem.split_first() {
+        if let Some(last) = prev
+            && item <= last
+        {
+            return merge_unsorted_fallback(out, rem, &[]);
+        }
+        out.push(item);
+        prev = Some(item);
+        rem = rest;
+    }
+    out
 }
 
 impl From<Availability> for AvailabilityProvenance {
@@ -703,5 +816,238 @@ impl<T> Known<T> {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(n: u32) -> SnapshotId {
+        let mut bytes = [0u8; 32];
+        if let Some(tail) = bytes.get_mut(28..32) {
+            tail.copy_from_slice(&n.to_be_bytes());
+        }
+        SnapshotId(B256::from(bytes))
+    }
+
+    fn canonical_digest(p: &AvailabilityProvenance) -> B256 {
+        let mut w = CanonicalWriter::new("test.stage.provenance");
+        p.write_canonical(&mut w);
+        w.finalize()
+    }
+
+    #[test]
+    fn write_canonical_and_join_handle_unsorted_duplicate_deserialized_provenance() {
+        let raw_lhs = format!(
+            r#"{{"snapshot_ids":["{}","{}","{}"],"in_tx_batch":7,"boundary_ids":[9,3,9,1,3]}}"#,
+            snap(30),
+            snap(10),
+            snap(30)
+        );
+        let raw_rhs = format!(
+            r#"{{"snapshot_ids":["{}","{}"],"in_tx_batch":7,"boundary_ids":[5,1,5]}}"#,
+            snap(20),
+            snap(10)
+        );
+        let lhs: AvailabilityProvenance = serde_json::from_str(&raw_lhs).expect("lhs JSON");
+        let rhs: AvailabilityProvenance = serde_json::from_str(&raw_rhs).expect("rhs JSON");
+
+        assert_eq!(
+            canonical_digest(&lhs),
+            canonical_digest(&lhs.normalized()),
+            "unsorted/duplicate provenance must produce identical canonical digest to normalized copy"
+        );
+        assert_eq!(
+            canonical_digest(&rhs),
+            canonical_digest(&rhs.normalized()),
+            "rhs canonical digest must match normalized copy"
+        );
+
+        let joined_ab = lhs.join(&rhs).expect("same batch joins cleanly");
+        let joined_ba = rhs.join(&lhs).expect("join is commutative");
+        assert_eq!(joined_ab, joined_ba, "join must be commutative");
+        assert_eq!(
+            joined_ab.snapshot_ids,
+            vec![snap(10), snap(20), snap(30)],
+            "joined snapshots must be strictly sorted & deduplicated"
+        );
+        assert_eq!(
+            joined_ab.boundary_ids,
+            vec![BoundaryId(1), BoundaryId(3), BoundaryId(5), BoundaryId(9)],
+            "joined boundaries must be strictly sorted & deduplicated"
+        );
+
+        // Partial unsorted: sorted snapshots with unsorted boundaries and vice versa.
+        let half_unsorted = AvailabilityProvenance {
+            snapshot_ids: vec![snap(1), snap(2)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(4), BoundaryId(2), BoundaryId(4)],
+        };
+        assert_eq!(
+            canonical_digest(&half_unsorted),
+            canonical_digest(&half_unsorted.normalized()),
+            "partially unsorted provenance must match normalized digest"
+        );
+
+        // Disorder appearing only in the trailing tail after the shorter slice is exhausted.
+        let short_sorted = AvailabilityProvenance {
+            snapshot_ids: vec![snap(1)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(1)],
+        };
+        let tail_unsorted = AvailabilityProvenance {
+            snapshot_ids: vec![snap(2), snap(5), snap(5), snap(3)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(2), BoundaryId(8), BoundaryId(4), BoundaryId(8)],
+        };
+        let tail_joined = short_sorted.join(&tail_unsorted).expect("tail join");
+        assert_eq!(
+            tail_joined.snapshot_ids,
+            vec![snap(1), snap(2), snap(3), snap(5)],
+            "tail disorder fallback must sort and deduplicate snapshots"
+        );
+        assert_eq!(
+            tail_joined.boundary_ids,
+            vec![BoundaryId(1), BoundaryId(2), BoundaryId(4), BoundaryId(8)],
+            "tail disorder fallback must sort and deduplicate boundaries"
+        );
+    }
+
+    #[test]
+    fn join_covers_empty_singleton_and_64_plus_64_merges() {
+        let empty = AvailabilityProvenance::const_empty();
+        let single_a = AvailabilityProvenance::snapshot(snap(5)).with_boundary(BoundaryId(2));
+        let single_b = AvailabilityProvenance::snapshot(snap(9)).with_boundary(BoundaryId(1));
+
+        assert_eq!(
+            empty.join(&empty),
+            Ok(empty.clone()),
+            "empty + empty is empty"
+        );
+        assert_eq!(
+            empty.join(&single_a),
+            Ok(single_a.clone()),
+            "empty + single preserves single"
+        );
+        assert_eq!(
+            single_a.join(&empty),
+            Ok(single_a.clone()),
+            "single + empty preserves single"
+        );
+        assert_eq!(
+            single_a.join(&single_a),
+            Ok(single_a.clone()),
+            "singleton self-join deduplicates to 1 element"
+        );
+        let pair_ab = single_a.join(&single_b).expect("singleton merge");
+        let pair_ba = single_b.join(&single_a).expect("singleton merge reversed");
+        assert_eq!(pair_ab, pair_ba, "singleton merge is commutative");
+        assert_eq!(
+            pair_ab.snapshot_ids,
+            vec![snap(5), snap(9)],
+            "singleton snapshots ordered"
+        );
+        assert_eq!(
+            pair_ab.boundary_ids,
+            vec![BoundaryId(1), BoundaryId(2)],
+            "singleton boundaries ordered"
+        );
+
+        // 64+64 interleaved merge with overlap on multiples of 6.
+        let mut lhs = AvailabilityProvenance::const_empty();
+        let mut rhs = AvailabilityProvenance::const_empty();
+        for i in 0u32..64 {
+            lhs.snapshot_ids.push(snap(i.saturating_mul(2)));
+            lhs.boundary_ids.push(BoundaryId(i.saturating_mul(2)));
+            let r_val = if i % 3 == 0 {
+                i.saturating_mul(2)
+            } else {
+                i.saturating_mul(2).saturating_add(1)
+            };
+            rhs.snapshot_ids.push(snap(r_val));
+            rhs.boundary_ids.push(BoundaryId(r_val));
+        }
+        let merged_ab = lhs.join(&rhs).expect("64+64 merge");
+        let merged_ba = rhs.join(&lhs).expect("64+64 merge reversed");
+        assert_eq!(merged_ab, merged_ba, "64+64 merge is commutative");
+        assert!(
+            is_strictly_sorted(&merged_ab.snapshot_ids)
+                && is_strictly_sorted(&merged_ab.boundary_ids),
+            "64+64 merge output must be strictly sorted & unique"
+        );
+        // Reference check via naive concat + sort + dedup
+        let mut ref_snaps = lhs.snapshot_ids.clone();
+        ref_snaps.extend_from_slice(&rhs.snapshot_ids);
+        ref_snaps.sort_unstable();
+        ref_snaps.dedup();
+        assert_eq!(
+            merged_ab.snapshot_ids, ref_snaps,
+            "64+64 snapshot merge must match naive sort+dedup"
+        );
+
+        // Equal 64+64 self-join
+        assert_eq!(
+            lhs.join(&lhs),
+            Ok(lhs.clone()),
+            "64+64 self-join is idempotent"
+        );
+
+        // Conflicting InTx batches still fail closed in canonical order.
+        let batch_hi = AvailabilityProvenance::in_tx(BatchId(9));
+        let batch_lo = AvailabilityProvenance::in_tx(BatchId(2));
+        assert_eq!(
+            batch_hi.join(&batch_lo),
+            Err(AvailabilityJoinError::ConflictingInTxBatches {
+                first: BatchId(2),
+                second: BatchId(9),
+            }),
+            "conflicting batches return canonical (first, second)"
+        );
+    }
+
+    #[test]
+    fn with_boundary_and_with_snapshot_handle_out_of_order_and_duplicate_insertions() {
+        let p = AvailabilityProvenance::const_empty()
+            .with_boundary(BoundaryId(10))
+            .with_boundary(BoundaryId(2))
+            .with_boundary(BoundaryId(10))
+            .with_boundary(BoundaryId(7))
+            .with_boundary(BoundaryId(2))
+            .with_boundary(BoundaryId(15))
+            .with_snapshot(snap(30))
+            .with_snapshot(snap(10))
+            .with_snapshot(snap(20))
+            .with_snapshot(snap(10))
+            .with_snapshot(snap(30));
+
+        assert_eq!(
+            p.boundary_ids,
+            vec![BoundaryId(2), BoundaryId(7), BoundaryId(10), BoundaryId(15)],
+            "with_boundary maintains strict sorted-dedup order"
+        );
+        assert_eq!(
+            p.snapshot_ids,
+            vec![snap(10), snap(20), snap(30)],
+            "with_snapshot maintains strict sorted-dedup order"
+        );
+        assert_eq!(
+            canonical_digest(&p),
+            canonical_digest(&p.normalized()),
+            "canonical digest matches normalized"
+        );
+
+        // Calling with_boundary on a manually constructed unsorted/duplicate struct recovers order.
+        let unsorted = AvailabilityProvenance {
+            snapshot_ids: vec![snap(5), snap(1)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(8), BoundaryId(4), BoundaryId(8)],
+        };
+        let fixed = unsorted.with_boundary(BoundaryId(6));
+        assert_eq!(
+            fixed.boundary_ids,
+            vec![BoundaryId(4), BoundaryId(6), BoundaryId(8)],
+            "with_boundary normalizes unsorted boundary_ids"
+        );
     }
 }
