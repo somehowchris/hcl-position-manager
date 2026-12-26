@@ -51,6 +51,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use alloy_primitives::{Address, U256, address, b256};
 use alloy_sol_types::SolCall;
@@ -63,6 +64,8 @@ use hpm_indexer::{
     TickHydrationMode, TokenSeed,
 };
 use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// The calls this proof makes, declared next to their assertions.
 mod iface {
@@ -297,36 +300,45 @@ impl Ledger {
     }
 }
 
+/// Bound on concurrent read-only RPCs per parallel wave.
+const MAX_CONCURRENT_READS: usize = 16;
+
 /// The harness's typed reads, failing loudly.
-struct Fork<'a> {
-    harness: &'a EphemeralAnvilHarness,
+struct Fork {
+    harness: Arc<EphemeralAnvilHarness>,
 }
 
-impl Fork<'_> {
+impl Fork {
     async fn read<C: SolCall + Sync>(&self, to: Address, call: &C) -> C::Return {
         self.harness
             .read(to, call)
             .await
             .expect("a pinned view read returns")
     }
-
-    async fn reverts<C: SolCall + Sync>(&self, to: Address, call: &C) -> bool {
-        let outcome = self
-            .harness
-            .call(Address::ZERO, to, call.abi_encode().into(), U256::ZERO)
-            .await
-            .expect("the node answers the call");
-        matches!(outcome, CallOutcome::Reverted(_))
-    }
 }
 
-async fn check_pins(fork: &Fork<'_>, ledger: &mut Ledger) {
+async fn check_pins(fork: &Fork, ledger: &mut Ledger) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+    let mut set = JoinSet::new();
     let pools = POOLS.iter().map(|pool| pool.pin);
-    for pinned in pools.chain(TOKENS).chain(FEE_READ_CONTRACTS) {
-        pinned
-            .check_live(fork.harness)
+    for (idx, pinned) in pools.chain(TOKENS).chain(FEE_READ_CONTRACTS).enumerate() {
+        let permit = Arc::clone(&sem)
+            .acquire_owned()
             .await
-            .expect("the pinned contract's code is the pin");
+            .expect("semaphore open");
+        let harness = Arc::clone(&fork.harness);
+        set.spawn(async move {
+            let _permit = permit;
+            (idx, pinned.check_live(&harness).await)
+        });
+    }
+    let mut results = BTreeMap::new();
+    while let Some(joined) = set.join_next().await {
+        let (idx, res) = joined.expect("pin check task joins");
+        results.insert(idx, res);
+    }
+    for (_, res) in results {
+        res.expect("the pinned contract's code is the pin");
     }
     ledger.ok("every pool, token and fee-read contract has its pinned code");
 }
@@ -347,52 +359,164 @@ fn v2_pools() -> impl Iterator<Item = PinnedContract> {
     })
 }
 
+struct ClWave1 {
+    reverted: BTreeMap<usize, bool>,
+    factories: BTreeMap<usize, Address>,
+    configs: BTreeMap<usize, IDynamicSwapFeeHook::dynamicFeeConfigReturn>,
+    max_fee_cap: U256,
+    module: Address,
+}
+
+async fn fetch_cl_wave1(
+    fork: &Fork,
+    cl_list: &[PinnedContract],
+    hook: Address,
+    sem: &Arc<Semaphore>,
+) -> ClWave1 {
+    let mut set = JoinSet::new();
+    for (idx, &pool) in cl_list.iter().enumerate() {
+        let harness = Arc::clone(&fork.harness);
+        let permit = Arc::clone(sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        set.spawn(async move {
+            let _permit = permit;
+            let config_call = IDynamicSwapFeeHook::dynamicFeeConfigCall { pool: pool.address };
+            let (outcome, factory, config) = tokio::join!(
+                harness.call(
+                    Address::ZERO,
+                    pool.address,
+                    IClPool::feeCapCall {}.abi_encode().into(),
+                    U256::ZERO,
+                ),
+                harness.read(pool.address, &IClPool::factoryCall {}),
+                harness.read(hook, &config_call),
+            );
+            let did_revert = matches!(
+                outcome.expect("the node answers the call"),
+                CallOutcome::Reverted(_)
+            );
+            let factory = factory.expect("a pinned view read returns");
+            let config = config.expect("a pinned view read returns");
+            (idx, did_revert, factory, config)
+        });
+    }
+
+    let (max_fee_cap, module) = tokio::join!(
+        fork.read(hook, &IDynamicSwapFeeHook::MAX_FEE_CAPCall {}),
+        fork.read(hook, &IDynamicSwapFeeHook::mevTaxModuleCall {}),
+    );
+
+    let mut reverted = BTreeMap::new();
+    let mut factories = BTreeMap::new();
+    let mut configs = BTreeMap::new();
+    while let Some(joined) = set.join_next().await {
+        let (idx, did_revert, factory, config) = joined.expect("CL wave 1 task joins");
+        reverted.insert(idx, did_revert);
+        factories.insert(idx, factory);
+        configs.insert(idx, config);
+    }
+    ClWave1 {
+        reverted,
+        factories,
+        configs,
+        max_fee_cap,
+        module,
+    }
+}
+
+async fn fetch_cl_wave2(
+    fork: &Fork,
+    cl_list: &[PinnedContract],
+    module: Address,
+    sem: &Arc<Semaphore>,
+) -> (BTreeMap<usize, Address>, u64) {
+    let mut hook_set = JoinSet::new();
+    for (idx, &pool) in cl_list.iter().enumerate() {
+        let harness = Arc::clone(&fork.harness);
+        let permit = Arc::clone(sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        hook_set.spawn(async move {
+            let _permit = permit;
+            let pool_hook = harness
+                .read(
+                    CL_FACTORY.address,
+                    &IClFactory::getPoolSwapHookCall { pool: pool.address },
+                )
+                .await
+                .expect("a pinned view read returns");
+            (idx, pool_hook)
+        });
+    }
+    let multiplier = fork
+        .read(
+            module,
+            &IPriorityFeeMevTaxModule::priorityFeeMultiplierCall {},
+        )
+        .await;
+    let mut pool_hooks = BTreeMap::new();
+    while let Some(joined) = hook_set.join_next().await {
+        let (idx, pool_hook) = joined.expect("swap hook read joins");
+        pool_hooks.insert(idx, pool_hook);
+    }
+    (pool_hooks, multiplier)
+}
+
 /// Each CL pool's cap through its hook's `dynamicFeeConfig(pool)`, the `aero_cl` read.
-async fn read_cl_caps(fork: &Fork<'_>, ledger: &mut Ledger) -> BTreeMap<Address, u32> {
-    for (pool, _) in cl_pools() {
+async fn read_cl_caps(fork: &Fork, ledger: &mut Ledger) -> BTreeMap<Address, u32> {
+    let cl_list: Vec<PinnedContract> = cl_pools().map(|(pool, _)| pool).collect();
+    let hook = CL_SWAP_FEE_HOOK.address;
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+
+    let wave1 = fetch_cl_wave1(fork, &cl_list, hook, &sem).await;
+    for (idx, pool) in cl_list.iter().enumerate() {
         assert!(
-            fork.reverts(pool.address, &IClPool::feeCapCall {}).await,
+            wave1.reverted.get(&idx).copied().unwrap_or(false),
             "{} has no feeCap() getter",
             pool.name
         );
     }
     ledger.ok("the design's placeholder feeCap() reverts on all six CL pools");
 
-    for (pool, _) in cl_pools() {
-        let factory = fork.read(pool.address, &IClPool::factoryCall {}).await;
+    for (idx, pool) in cl_list.iter().enumerate() {
+        let factory = wave1
+            .factories
+            .get(&idx)
+            .copied()
+            .expect("factory read present");
         assert_eq!(
             factory, CL_FACTORY.address,
             "{} is a CL factory pool",
             pool.name
         );
-        let hook = fork
-            .read(
-                factory,
-                &IClFactory::getPoolSwapHookCall { pool: pool.address },
-            )
-            .await;
+    }
+    assert_eq!(
+        wave1.module, CL_MEV_TAX_MODULE.address,
+        "the hook's MEV tax module"
+    );
+
+    let (pool_hooks, multiplier) = fetch_cl_wave2(fork, &cl_list, wave1.module, &sem).await;
+    for (idx, pool) in cl_list.iter().enumerate() {
+        let pool_hook = pool_hooks
+            .get(&idx)
+            .copied()
+            .expect("swap hook read present");
         assert_eq!(
-            hook, CL_SWAP_FEE_HOOK.address,
+            pool_hook, CL_SWAP_FEE_HOOK.address,
             "{}'s swap hook is the pinned hook",
             pool.name
         );
     }
     ledger.ok("the CL factory names the pinned dynamic-fee hook as every CL pool's swap hook");
 
-    let hook = CL_SWAP_FEE_HOOK.address;
-    let max_fee_cap = fork
-        .read(hook, &IDynamicSwapFeeHook::MAX_FEE_CAPCall {})
-        .await;
-    let max_fee_cap_ppm = u32::try_from(max_fee_cap).expect("MAX_FEE_CAP fits in ppm");
+    let max_fee_cap_ppm = u32::try_from(wave1.max_fee_cap).expect("MAX_FEE_CAP fits in ppm");
     let mut caps = BTreeMap::new();
-    for (pool, _) in cl_pools() {
-        let config = fork
-            .read(
-                hook,
-                &IDynamicSwapFeeHook::dynamicFeeConfigCall { pool: pool.address },
-            )
-            .await;
-        let cap = cl_fee_cap_ppm(&config, max_fee_cap_ppm);
+    for (idx, pool) in cl_list.iter().enumerate() {
+        let config = wave1.configs.get(&idx).expect("dynamicFeeConfig present");
+        let cap = cl_fee_cap_ppm(config, max_fee_cap_ppm);
         assert!(
             cap.is_ok(),
             "{}'s feeCap is not in force: {cap:?}",
@@ -408,43 +532,119 @@ async fn read_cl_caps(fork: &Fork<'_>, ledger: &mut Ledger) -> BTreeMap<Address,
     ledger
         .ok("every CL pool's own feeCap is in force: scaling factor set, no initial-fee override");
 
-    let module = fork
-        .read(hook, &IDynamicSwapFeeHook::mevTaxModuleCall {})
-        .await;
-    assert_eq!(
-        module, CL_MEV_TAX_MODULE.address,
-        "the hook's MEV tax module"
-    );
-    let multiplier = fork
-        .read(
-            module,
-            &IPriorityFeeMevTaxModule::priorityFeeMultiplierCall {},
-        )
-        .await;
     assert_eq!(multiplier, 0, "the CL MEV tax is zero for any priority fee");
     ledger.ok("the CL MEV tax is zero at the pin, so feeCap is the most a CL swap pays");
     caps
 }
 
-/// Each V2 pool's cap through its factory's `getBaseFee`, the `aero_v2` read.
-async fn read_v2_caps(fork: &Fork<'_>, ledger: &mut Ledger) -> BTreeMap<Address, u32> {
-    for pool in v2_pools() {
-        let factory = fork.read(pool.address, &IV2Pool::factoryCall {}).await;
+async fn read_v2_pool_cap(
+    fork: &Fork,
+    factory: Address,
+    pool: PinnedContract,
+    max_base_fee: U256,
+) -> u32 {
+    let base_fee =
+        |caller: Address, amounts: [U256; 2], reserves: [U256; 2]| IV2PoolFactory::getBaseFeeCall {
+            pool: pool.address,
+            caller,
+            amount0In: amounts[0],
+            amount1In: amounts[1],
+            reserve0: reserves[0],
+            reserve1: reserves[1],
+        };
+    let none = [U256::ZERO; 2];
+    let fee_router_call = base_fee(base::METAROUTER.address, none, none);
+    let fee_nobody_call = base_fee(Address::ZERO, none, none);
+    let (reserves, by_router, by_nobody) = tokio::join!(
+        fork.read(pool.address, &IV2Pool::getReservesCall {}),
+        fork.read(factory, &fee_router_call),
+        fork.read(factory, &fee_nobody_call),
+    );
+    assert_eq!(
+        by_router, by_nobody,
+        "{}'s base fee is caller-independent",
+        pool.name
+    );
+    let live = [reserves.reserve0, reserves.reserve1];
+    let fee_zero_call = base_fee(base::METAROUTER.address, none, live);
+    let fee_in0_call = base_fee(
+        base::METAROUTER.address,
+        [reserves.reserve0 / U256::from(2_u8), U256::ZERO],
+        live,
+    );
+    let fee_in1_call = base_fee(
+        base::METAROUTER.address,
+        [U256::ZERO, reserves.reserve1 / U256::from(2_u8)],
+        live,
+    );
+    let fees: [U256; 3] = tokio::join!(
+        fork.read(factory, &fee_zero_call),
+        fork.read(factory, &fee_in0_call),
+        fork.read(factory, &fee_in1_call),
+    )
+    .into();
+    for fee in fees {
         assert_eq!(
-            factory, V2_VOLATILE_POOL_FACTORY.address,
-            "{}'s factory",
+            fee, by_router,
+            "{}'s base fee does not depend on the swap's amounts or the reserves",
             pool.name
         );
-        let module = fork
-            .read(factory, &IV2PoolFactory::mevTaxModuleCall {})
-            .await;
+    }
+    assert!(
+        by_router <= max_base_fee,
+        "{}'s base fee is within the factory's MAX_BASE_FEE",
+        pool.name
+    );
+    let cap = v2_fee_cap_ppm(by_router).expect("a V2 base fee below 100 %");
+    println!(
+        "   {}: getBaseFee {by_router} bps (MAX_BASE_FEE {max_base_fee} bps), cap {cap} ppm",
+        pool.name
+    );
+    cap
+}
+
+/// Each V2 pool's cap through its factory's `getBaseFee`, the `aero_v2` read.
+async fn read_v2_caps(fork: &Fork, ledger: &mut Ledger) -> BTreeMap<Address, u32> {
+    let factory = V2_VOLATILE_POOL_FACTORY.address;
+    let v2_list: Vec<PinnedContract> = v2_pools().collect();
+
+    // Wave 1: pool factory checks + factory module/max reads in parallel.
+    let (pool_factories, module, fee_module, max_base_fee) = tokio::join!(
+        async {
+            let mut set = JoinSet::new();
+            for (idx, pool) in v2_list.iter().copied().enumerate() {
+                let harness = Arc::clone(&fork.harness);
+                set.spawn(async move {
+                    let found = harness
+                        .read(pool.address, &IV2Pool::factoryCall {})
+                        .await
+                        .expect("a pinned view read returns");
+                    (idx, found)
+                });
+            }
+            let mut out = BTreeMap::new();
+            while let Some(joined) = set.join_next().await {
+                let (idx, found) = joined.expect("V2 factory read joins");
+                out.insert(idx, found);
+            }
+            out
+        },
+        fork.read(factory, &IV2PoolFactory::mevTaxModuleCall {}),
+        fork.read(factory, &IV2PoolFactory::feeModuleCall {}),
+        fork.read(factory, &IV2PoolFactory::MAX_BASE_FEECall {}),
+    );
+    for (idx, pool) in v2_list.iter().enumerate() {
+        let found = pool_factories
+            .get(&idx)
+            .copied()
+            .expect("V2 factory read present");
+        assert_eq!(found, factory, "{}'s factory", pool.name);
         assert_eq!(
             module,
             Address::ZERO,
             "no MEV tax on {}'s factory",
             pool.name
         );
-        let fee_module = fork.read(factory, &IV2PoolFactory::feeModuleCall {}).await;
         assert_eq!(
             fee_module, V2_VOLATILE_CUSTOM_FEE_MODULE.address,
             "{}'s factory prices swaps through the pinned custom fee module",
@@ -456,59 +656,8 @@ async fn read_v2_caps(fork: &Fork<'_>, ledger: &mut Ledger) -> BTreeMap<Address,
     );
 
     let mut caps = BTreeMap::new();
-    for pool in v2_pools() {
-        let factory = V2_VOLATILE_POOL_FACTORY.address;
-        let reserves = fork.read(pool.address, &IV2Pool::getReservesCall {}).await;
-        let base_fee = |caller: Address, amounts: [U256; 2], reserves: [U256; 2]| {
-            IV2PoolFactory::getBaseFeeCall {
-                pool: pool.address,
-                caller,
-                amount0In: amounts[0],
-                amount1In: amounts[1],
-                reserve0: reserves[0],
-                reserve1: reserves[1],
-            }
-        };
-        let none = [U256::ZERO; 2];
-        let by_router = fork
-            .read(factory, &base_fee(base::METAROUTER.address, none, none))
-            .await;
-        let by_nobody = fork
-            .read(factory, &base_fee(Address::ZERO, none, none))
-            .await;
-        assert_eq!(
-            by_router, by_nobody,
-            "{}'s base fee is caller-independent",
-            pool.name
-        );
-        let live = [reserves.reserve0, reserves.reserve1];
-        for amounts in [
-            none,
-            [reserves.reserve0 / U256::from(2_u8), U256::ZERO],
-            [U256::ZERO, reserves.reserve1 / U256::from(2_u8)],
-        ] {
-            let fee = fork
-                .read(factory, &base_fee(base::METAROUTER.address, amounts, live))
-                .await;
-            assert_eq!(
-                fee, by_router,
-                "{}'s base fee does not depend on the swap's amounts or the reserves",
-                pool.name
-            );
-        }
-        let max_base_fee = fork
-            .read(factory, &IV2PoolFactory::MAX_BASE_FEECall {})
-            .await;
-        assert!(
-            by_router <= max_base_fee,
-            "{}'s base fee is within the factory's MAX_BASE_FEE",
-            pool.name
-        );
-        let cap = v2_fee_cap_ppm(by_router).expect("a V2 base fee below 100 %");
-        println!(
-            "   {}: getBaseFee {by_router} bps (MAX_BASE_FEE {max_base_fee} bps), cap {cap} ppm",
-            pool.name
-        );
+    for pool in v2_list {
+        let cap = read_v2_pool_cap(fork, factory, pool, max_base_fee).await;
         caps.insert(pool.address, cap);
     }
     ledger.ok(
@@ -529,12 +678,35 @@ fn by_serde_name<T: DeserializeOwned>(name: &str) -> T {
     clippy::default_trait_access,
     reason = "`TokenFlags` cannot be named without an `hpm-pool-state` dev-dependency"
 )]
-async fn token_seeds(fork: &Fork<'_>) -> Vec<TokenSeed> {
+async fn token_seeds(fork: &Fork) -> Vec<TokenSeed> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+    let mut set = JoinSet::new();
+    for (idx, token) in TOKENS.into_iter().enumerate() {
+        let permit = Arc::clone(&sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        let harness = Arc::clone(&fork.harness);
+        set.spawn(async move {
+            let _permit = permit;
+            let decimals = harness
+                .read(token.address, &IErc20Metadata::decimalsCall {})
+                .await
+                .expect("a pinned view read returns");
+            (idx, decimals)
+        });
+    }
+    let mut decimals_by_idx = BTreeMap::new();
+    while let Some(joined) = set.join_next().await {
+        let (idx, decimals) = joined.expect("decimals read joins");
+        decimals_by_idx.insert(idx, decimals);
+    }
     let mut seeds = Vec::with_capacity(TOKENS.len());
-    for token in TOKENS {
-        let decimals = fork
-            .read(token.address, &IErc20Metadata::decimalsCall {})
-            .await;
+    for (idx, token) in TOKENS.into_iter().enumerate() {
+        let decimals = decimals_by_idx
+            .get(&idx)
+            .copied()
+            .expect("decimals read present");
         let hub_class = if HUB_TOKENS.contains(&token.address) {
             HubTokenClass::Hub
         } else {
@@ -554,15 +726,68 @@ async fn token_seeds(fork: &Fork<'_>) -> Vec<TokenSeed> {
 
 /// Pool seeds for [`POOLS`], their tokens read at the pin. The fallbacks are deliberately wrong (a
 /// zero fee and tick spacing, the stable curve for a volatile pool): `FailClosed` never uses them.
-async fn pool_seeds(fork: &Fork<'_>) -> Vec<PoolSeed> {
-    let mut seeds = Vec::with_capacity(POOLS.len());
-    for pool in POOLS {
+async fn pool_seeds(fork: &Fork) -> Vec<PoolSeed> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+    let mut set = JoinSet::new();
+    for (idx, pool) in POOLS.into_iter().enumerate() {
         let address = pool.pin.address;
+        let permit = Arc::clone(&sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        let harness = Arc::clone(&fork.harness);
+        set.spawn(async move {
+            let _permit = permit;
+            let (token0, token1) = match pool.kind {
+                ProofKind::Cl { .. } => tokio::join!(
+                    async {
+                        harness
+                            .read(address, &IClPool::token0Call {})
+                            .await
+                            .expect("a pinned view read returns")
+                    },
+                    async {
+                        harness
+                            .read(address, &IClPool::token1Call {})
+                            .await
+                            .expect("a pinned view read returns")
+                    },
+                ),
+                ProofKind::V2Volatile => tokio::join!(
+                    async {
+                        harness
+                            .read(address, &IV2Pool::token0Call {})
+                            .await
+                            .expect("a pinned view read returns")
+                    },
+                    async {
+                        harness
+                            .read(address, &IV2Pool::token1Call {})
+                            .await
+                            .expect("a pinned view read returns")
+                    },
+                ),
+            };
+            (idx, token0, token1)
+        });
+    }
+    let mut tokens_by_idx = BTreeMap::new();
+    while let Some(joined) = set.join_next().await {
+        let (idx, token0, token1) = joined.expect("pool tokens read joins");
+        tokens_by_idx.insert(idx, (token0, token1));
+    }
+    let mut seeds = Vec::with_capacity(POOLS.len());
+    for (idx, pool) in POOLS.into_iter().enumerate() {
+        let address = pool.pin.address;
+        let (token0, token1) = tokens_by_idx
+            .get(&idx)
+            .copied()
+            .expect("pool tokens present");
         let seed = match pool.kind {
             ProofKind::Cl { .. } => PoolSeed::AeroCl {
                 address,
-                token0: fork.read(address, &IClPool::token0Call {}).await,
-                token1: fork.read(address, &IClPool::token1Call {}).await,
+                token0,
+                token1,
                 fee_ppm: 0,
                 tick_spacing: 0,
                 tick_window_words: TICK_WINDOW_WORDS,
@@ -570,8 +795,8 @@ async fn pool_seeds(fork: &Fork<'_>) -> Vec<PoolSeed> {
             },
             ProofKind::V2Volatile => PoolSeed::AeroV2 {
                 address,
-                token0: fork.read(address, &IV2Pool::token0Call {}).await,
-                token1: fork.read(address, &IV2Pool::token1Call {}).await,
+                token0,
+                token1,
                 curve_kind: by_serde_name("stable"),
                 fee_ppm: 0,
                 expected_codehash: Some(pool.pin.codehash),
@@ -584,7 +809,7 @@ async fn pool_seeds(fork: &Fork<'_>) -> Vec<PoolSeed> {
 
 /// Hydration as desired-state runs it: `FailClosed`, the active tick window, every pool pinned.
 async fn hydrate(
-    fork: &Fork<'_>,
+    fork: &Fork,
     tokens: &[TokenSeed],
     pools: &[PoolSeed],
     fee_caps: &BTreeMap<Address, u32>,
@@ -612,31 +837,52 @@ async fn hydrate(
         .expect("hydration completes")
 }
 
-/// The initialized ticks in `words` of `pool`'s `tickBitmap`, counted from direct reads.
-async fn initialized_ticks(fork: &Fork<'_>, pool: Address, (first, last): (i32, i32)) -> u32 {
-    let mut count = 0_u32;
-    for word in first..=last {
-        let word_position = i16::try_from(word).expect("a tickBitmap word position");
-        let bits = fork
-            .read(
-                pool,
-                &IClPool::tickBitmapCall {
-                    wordPosition: word_position,
-                },
-            )
-            .await;
-        count = count
-            .checked_add(bits.count_ones().try_into().expect("at most 256 bits"))
-            .expect("a tick count");
+async fn count_cl_bitmap_ticks(
+    fork: &Fork,
+    windows: &[(PinnedContract, u32, (i32, i32))],
+) -> Vec<u32> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+    let mut set = JoinSet::new();
+    for (pool_idx, &(pool, _, (first, last))) in windows.iter().enumerate() {
+        for word in first..=last {
+            let word_position = i16::try_from(word).expect("a tickBitmap word position");
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .expect("semaphore open");
+            let harness = Arc::clone(&fork.harness);
+            set.spawn(async move {
+                let _permit = permit;
+                let bits = harness
+                    .read(
+                        pool.address,
+                        &IClPool::tickBitmapCall {
+                            wordPosition: word_position,
+                        },
+                    )
+                    .await
+                    .expect("a pinned view read returns");
+                let ones: u32 = bits.count_ones().try_into().expect("at most 256 bits");
+                (pool_idx, ones)
+            });
+        }
     }
-    count
+    let mut expected_by_pool = vec![0_u32; windows.len()];
+    while let Some(joined) = set.join_next().await {
+        let (pool_idx, ones) = joined.expect("tickBitmap read joins");
+        let slot = expected_by_pool
+            .get_mut(pool_idx)
+            .expect("pool index within bounds");
+        *slot = slot.checked_add(ones).expect("a tick count");
+    }
+    expected_by_pool
 }
 
 /// The CL rows: each pool hydrated with its read fee at most its cap, its read tick spacing and
 /// its cap recorded; and each pool's tick pages hold exactly the initialized ticks of its hydrated
 /// window, counted from direct `tickBitmap` reads.
 async fn check_cl_rows(
-    fork: &Fork<'_>,
+    fork: &Fork,
     report: &HydrationReport,
     caps: &BTreeMap<Address, u32>,
     ledger: &mut Ledger,
@@ -696,8 +942,13 @@ async fn check_cl_rows(
         windows.push((pool, ticks, words));
     }
     ledger.ok("each CL row holds its read fee, at most its cap, its read tick spacing and its cap");
-    for (pool, ticks, words) in windows {
-        let expected = initialized_ticks(fork, pool.address, words).await;
+
+    let expected_by_pool = count_cl_bitmap_ticks(fork, &windows).await;
+    for (pool_idx, (pool, ticks, _)) in windows.into_iter().enumerate() {
+        let expected = expected_by_pool
+            .get(pool_idx)
+            .copied()
+            .expect("pool count present");
         assert!(ticks > 0, "{}'s window holds initialized ticks", pool.name);
         assert_eq!(
             ticks, expected,
@@ -755,7 +1006,7 @@ fn check_v2_rows(report: &HydrationReport, caps: &BTreeMap<Address, u32>, ledger
 
 /// Without caps nothing hydrates under `FailClosed`, and a cap below a pool's fee is refused.
 async fn check_refusals(
-    fork: &Fork<'_>,
+    fork: &Fork,
     tokens: &[TokenSeed],
     pools: &[PoolSeed],
     ledger: &mut Ledger,
@@ -798,11 +1049,14 @@ async fn fact_pools_hydrate_fail_closed_with_caps_read_through_the_venue_reads()
     // forks the same pin, where the pools below were proven.
     let scenario = ForkScenario::Ds3AeroClFacts;
     assert_eq!(scenario.block(), BASE_DENIM_PIN);
-    let harness =
+    let harness = Arc::new(
         EphemeralAnvilHarness::spawn(scenario.launch_config().expect("a base-anvil build"))
             .await
-            .expect("the pinned base-anvil fork starts and serves its pin");
-    let fork = Fork { harness: &harness };
+            .expect("the pinned base-anvil fork starts and serves its pin"),
+    );
+    let fork = Fork {
+        harness: Arc::clone(&harness),
+    };
     let mut ledger = Ledger::default();
 
     let pin = harness.latest_header().await.expect("the pin header");
@@ -817,8 +1071,7 @@ async fn fact_pools_hydrate_fail_closed_with_caps_read_through_the_venue_reads()
     let mut caps = read_cl_caps(&fork, &mut ledger).await;
     caps.extend(read_v2_caps(&fork, &mut ledger).await);
 
-    let tokens = token_seeds(&fork).await;
-    let pools = pool_seeds(&fork).await;
+    let (tokens, pools) = tokio::join!(token_seeds(&fork), pool_seeds(&fork));
     let report = hydrate(&fork, &tokens, &pools, &caps).await;
     assert_eq!(
         (report.header.block_number, report.header.block_hash),

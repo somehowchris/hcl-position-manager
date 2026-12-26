@@ -2998,7 +2998,7 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = AnvilLaunchConfig::local_mainnet();
         cfg.node = AnvilNode::Stock { bin };
-        cfg.startup_timeout = Duration::from_secs(2);
+        cfg.startup_timeout = Duration::from_millis(250);
         (dir, cfg)
     }
 
