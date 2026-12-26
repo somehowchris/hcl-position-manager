@@ -26,6 +26,20 @@ const TIER_B_FRAME_CALLDATA_LEN: usize = 256;
 const TIER_B_FRAME_META_LEN: usize = 16;
 const TIER_B_STATE_DIFF_LEN: usize = 64;
 
+const TIER_A_EXPECTED_SHAPES: [(&str, &[usize]); 3] = [
+    ("calldata_tokens", &[1, TIER_A_CALLDATA_LEN]),
+    ("target_code_tokens", &[1, TIER_A_CODE_LEN]),
+    ("tier_a_meta", &[1, TIER_A_META_LEN]),
+];
+const TIER_B_EXPECTED_SHAPES: [(&str, &[usize]); 3] = [
+    (
+        "frame_calldata_tokens",
+        &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
+    ),
+    ("frame_meta", &[1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN]),
+    ("state_diff_features", &[1, TIER_B_STATE_DIFF_LEN]),
+];
+
 const CANONICAL_CLASS_LABELS: [&str; NUM_CLASSES] = [
     "benign",
     "flashloan_drain",
@@ -143,14 +157,66 @@ struct GoldenCounts {
 }
 
 #[derive(Default)]
+struct SharedArtifactCache {
+    entries: Vec<(PathBuf, [u8; 32], Vec<u8>)>,
+    #[cfg(test)]
+    disk_reads: usize,
+}
+
+impl SharedArtifactCache {
+    fn verify_pinned_cached(
+        &mut self,
+        workspace_root: &Path,
+        model_id: &str,
+        field: &str,
+        rel_path: &str,
+        expected_hex: &str,
+    ) -> Result<usize, String> {
+        let expected = parse_pinned_sha256(model_id, field, expected_hex)?;
+        let full_path = workspace_root.join(rel_path);
+        if let Some((idx, (_, cached_sha, _))) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, (p, _, _))| p == &full_path)
+        {
+            if *cached_sha != expected {
+                return Err(format!(
+                    "{model_id}: SHA-256 mismatch for '{rel_path}' (expected {expected_hex}, actual {})",
+                    hex::encode(cached_sha)
+                ));
+            }
+            return Ok(idx);
+        }
+        let bytes = verify_pinned_file(workspace_root, model_id, field, rel_path, expected_hex)?;
+        #[cfg(test)]
+        {
+            self.disk_reads = self.disk_reads.saturating_add(1);
+        }
+        let idx = self.entries.len();
+        self.entries.push((full_path, expected, bytes));
+        Ok(idx)
+    }
+
+    fn bytes_at(&self, idx: usize) -> Option<&[u8]> {
+        self.entries.get(idx).map(|(_, _, b)| b.as_slice())
+    }
+
+    fn take_bytes(&mut self, idx: usize) -> Option<Vec<u8>> {
+        self.entries.get_mut(idx).map(|(_, _, b)| std::mem::take(b))
+    }
+}
+
+#[derive(Default)]
 struct EntryAccumulator {
     seen_ids: BTreeSet<String>,
     seen_tier_a: bool,
     seen_tier_b: bool,
     referenced_files: BTreeSet<String>,
     verified_models: BTreeMap<String, (String, u32, u16, u16)>,
-    golden_bytes_pin: Option<(String, Vec<u8>)>,
-    calib_bytes_pin: Option<(String, Vec<u8>)>,
+    shared_cache: SharedArtifactCache,
+    golden_pin: Option<(String, usize)>,
+    calib_pin: Option<(String, usize)>,
 }
 
 #[expect(
@@ -229,12 +295,21 @@ fn verify_manifest_entries(
         ));
     }
 
-    let (_, golden_bytes) = acc
-        .golden_bytes_pin
+    let (_, golden_idx) = acc
+        .golden_pin
         .ok_or_else(|| format!("{MANIFEST_REL_PATH}: missing verified golden_vectors"))?;
-    let (_, calib_bytes) = acc
-        .calib_bytes_pin
+    let (_, calib_idx) = acc
+        .calib_pin
         .ok_or_else(|| format!("{MANIFEST_REL_PATH}: missing verified calibration_corpus"))?;
+
+    let golden_bytes = acc
+        .shared_cache
+        .take_bytes(golden_idx)
+        .ok_or_else(|| format!("{MANIFEST_REL_PATH}: missing cached golden_vectors"))?;
+    let calib_bytes = acc
+        .shared_cache
+        .take_bytes(calib_idx)
+        .ok_or_else(|| format!("{MANIFEST_REL_PATH}: missing cached calibration_corpus"))?;
 
     Ok(VerifiedEntries {
         referenced_files: acc.referenced_files,
@@ -302,7 +377,7 @@ fn verify_single_entry(
         "calibration_corpus_path",
         &entry.calibration_corpus_path,
     )?;
-    let calib_bytes = verify_pinned_file(
+    let calib_idx = acc.shared_cache.verify_pinned_cached(
         workspace_root,
         &entry.model_id,
         "calibration_corpus_path",
@@ -311,11 +386,12 @@ fn verify_single_entry(
     )?;
     acc.referenced_files.insert(calib_rel.clone());
     pin_shared_artifact(
-        &mut acc.calib_bytes_pin,
+        &mut acc.calib_pin,
+        &acc.shared_cache,
         &entry.model_id,
         "calibration_corpus",
         calib_rel,
-        calib_bytes,
+        calib_idx,
     )?;
 
     let golden_rel = validate_models_rel_path(
@@ -323,7 +399,7 @@ fn verify_single_entry(
         "golden_vectors_path",
         &entry.golden_vectors_path,
     )?;
-    let golden_bytes = verify_pinned_file(
+    let golden_idx = acc.shared_cache.verify_pinned_cached(
         workspace_root,
         &entry.model_id,
         "golden_vectors_path",
@@ -332,11 +408,12 @@ fn verify_single_entry(
     )?;
     acc.referenced_files.insert(golden_rel.clone());
     pin_shared_artifact(
-        &mut acc.golden_bytes_pin,
+        &mut acc.golden_pin,
+        &acc.shared_cache,
         &entry.model_id,
         "golden_vectors",
         golden_rel,
-        golden_bytes,
+        golden_idx,
     )?;
 
     acc.verified_models.insert(
@@ -352,22 +429,33 @@ fn verify_single_entry(
 }
 
 fn pin_shared_artifact(
-    slot: &mut Option<(String, Vec<u8>)>,
+    slot: &mut Option<(String, usize)>,
+    cache: &SharedArtifactCache,
     model_id: &str,
     label: &str,
     rel: String,
-    bytes: Vec<u8>,
+    idx: usize,
 ) -> Result<(), String> {
-    if let Some((prev_path, prev_bytes)) = slot {
-        if prev_path != &rel || prev_bytes != &bytes {
+    if let Some((prev_path, prev_idx)) = slot {
+        if prev_path != &rel
+            || (*prev_idx != idx && cache.bytes_at(*prev_idx) != cache.bytes_at(idx))
+        {
             return Err(format!(
                 "{model_id}: {label} differs across model tiers ({prev_path} vs {rel})"
             ));
         }
     } else {
-        *slot = Some((rel, bytes));
+        *slot = Some((rel, idx));
     }
     Ok(())
+}
+
+fn has_canonical_class_labels(labels: &[String]) -> bool {
+    labels.len() == CANONICAL_CLASS_LABELS.len()
+        && labels
+            .iter()
+            .zip(CANONICAL_CLASS_LABELS.iter())
+            .all(|(actual, expected)| actual.as_str() == *expected)
 }
 
 fn validate_entry_metadata(entry: &ModelManifestEntry) -> Result<(), String> {
@@ -402,31 +490,16 @@ fn validate_entry_metadata(entry: &ModelManifestEntry) -> Result<(), String> {
         RolloutMode::Shadow | RolloutMode::AlertOnly | RolloutMode::PolicyAssisted => {}
     }
 
-    let actual_labels: Vec<&str> = entry.class_labels.iter().map(String::as_str).collect();
-    if actual_labels.as_slice() != CANONICAL_CLASS_LABELS {
+    if !has_canonical_class_labels(&entry.class_labels) {
         return Err(format!(
-            "{}: class_labels mismatch (expected {CANONICAL_CLASS_LABELS:?}, got {actual_labels:?})",
-            entry.model_id
+            "{}: class_labels mismatch (expected {CANONICAL_CLASS_LABELS:?}, got {:?})",
+            entry.model_id, entry.class_labels
         ));
     }
 
-    let expected_shapes: BTreeMap<&str, Vec<usize>> = match entry.tier {
-        ModelTier::TierA => BTreeMap::from([
-            ("calldata_tokens", vec![1, TIER_A_CALLDATA_LEN]),
-            ("target_code_tokens", vec![1, TIER_A_CODE_LEN]),
-            ("tier_a_meta", vec![1, TIER_A_META_LEN]),
-        ]),
-        ModelTier::TierB => BTreeMap::from([
-            (
-                "frame_calldata_tokens",
-                vec![1, TIER_B_MAX_FRAMES, TIER_B_FRAME_CALLDATA_LEN],
-            ),
-            (
-                "frame_meta",
-                vec![1, TIER_B_MAX_FRAMES, TIER_B_FRAME_META_LEN],
-            ),
-            ("state_diff_features", vec![1, TIER_B_STATE_DIFF_LEN]),
-        ]),
+    let expected_shapes: &[(&str, &[usize])] = match entry.tier {
+        ModelTier::TierA => &TIER_A_EXPECTED_SHAPES,
+        ModelTier::TierB => &TIER_B_EXPECTED_SHAPES,
     };
 
     if entry.input_shapes.len() != expected_shapes.len() {
@@ -437,9 +510,9 @@ fn validate_entry_metadata(entry: &ModelManifestEntry) -> Result<(), String> {
             entry.input_shapes.len()
         ));
     }
-    for (name, exp_shape) in expected_shapes {
+    for &(name, exp_shape) in expected_shapes {
         match entry.input_shapes.get(name) {
-            Some(actual_shape) if actual_shape == &exp_shape => {}
+            Some(actual_shape) if actual_shape.as_slice() == exp_shape => {}
             other => {
                 return Err(format!(
                     "{}: input '{name}' shape mismatch (expected {exp_shape:?}, got {other:?})",
@@ -553,10 +626,10 @@ fn validate_golden_vectors(
             suite.schema_version
         ));
     }
-    let labels: Vec<&str> = suite.class_labels.iter().map(String::as_str).collect();
-    if labels.as_slice() != CANONICAL_CLASS_LABELS {
+    if !has_canonical_class_labels(&suite.class_labels) {
         return Err(format!(
-            "golden_vectors.json: class_labels mismatch (expected {CANONICAL_CLASS_LABELS:?}, got {labels:?})"
+            "golden_vectors.json: class_labels mismatch (expected {CANONICAL_CLASS_LABELS:?}, got {:?})",
+            suite.class_labels
         ));
     }
     if suite.tier_a.is_empty() || suite.tier_b.is_empty() {
@@ -919,5 +992,37 @@ mod tests {
         fs::write(&manifest_path, orig.replacen("opset = 21", "opset = 18", 1)).unwrap();
         let err = run(scratch.root()).unwrap_err();
         assert!(err.contains("opset 18 outside permitted range"), "{err}");
+    }
+
+    #[test]
+    fn verify_models_shared_artifact_cache_dedups_and_rejects_mismatched_tier_digest() {
+        let scratch = Scratch::new("verify-models-shared-cache");
+        copy_models_into(&scratch);
+        let root = scratch.root();
+
+        let raw = fs::read_to_string(root.join("models/manifest.toml")).unwrap();
+        let manifest: super::ModelManifestFile = toml::from_str(&raw).unwrap();
+        let mut acc = super::EntryAccumulator::default();
+        for entry in &manifest.models {
+            super::verify_single_entry(root, entry, &mut acc).unwrap();
+        }
+        // Calibration corpus + golden vectors are shared by Tier A and Tier B -> 2 disk reads total!
+        assert_eq!(acc.shared_cache.disk_reads, 2);
+
+        // Tampering Tier B's pinned golden_vectors_sha256 on the SAME cached path MUST fail closed!
+        let mut tampered_manifest: super::ModelManifestFile = toml::from_str(&raw).unwrap();
+        if let Some(tier_b) = tampered_manifest.models.get_mut(1) {
+            tier_b.golden_vectors_sha256 = "f".repeat(64);
+        }
+        let mut acc2 = super::EntryAccumulator::default();
+        assert_eq!(tampered_manifest.models.len(), 2);
+        if let [tier_a, tier_b] = tampered_manifest.models.as_slice() {
+            super::verify_single_entry(root, tier_a, &mut acc2).unwrap();
+            let err = super::verify_single_entry(root, tier_b, &mut acc2)
+                .expect_err("divergent SHA-256 on shared cached path must fail closed");
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
+        }
+        // Must reject directly from cached digest without re-reading disk!
+        assert_eq!(acc2.shared_cache.disk_reads, 2);
     }
 }

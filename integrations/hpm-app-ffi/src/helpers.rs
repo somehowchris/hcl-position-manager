@@ -1,12 +1,14 @@
 //! Top-level exported `UniFFI` helper functions wrapping `hpm_app_core` modules with zero logic.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use hpm_app_core::{
-    AmountFormatSpec, HeartbeatSilenceStage, LinkSharedKey, Locale, OvernightHandledEvent,
-    OvernightSummary, PrivacyMode, SignDisplay, SigningHandoffPayload, TruncateMode,
-    WATCH_SNAPSHOT_MAX_BYTES, WatchSnapshotV1, analyze_hcl_offline, classify_live_activity_horizon,
-    derive_visual_sas, evaluate_pipeline_heartbeat, format_amount_i128, is_valid_evm_address,
+    AmountFormatSpec, FormattedAmount, HeartbeatSilenceStage, LinkSharedKey, Locale,
+    OvernightHandledEvent, OvernightSummary, PrivacyMode, SignDisplay, SigningHandoffPayload,
+    TruncateMode, WATCH_SNAPSHOT_MAX_BYTES, WatchSnapshotV1, analyze_hcl_offline,
+    classify_live_activity_horizon, derive_visual_sas, evaluate_pipeline_heartbeat,
+    format_amount_i128, is_valid_evm_address,
     log_exit_gap_position_bps as core_log_exit_gap_position_bps, seal_envelope,
     validate_zero_pii_json, verify_envelope_and_digest,
 };
@@ -233,10 +235,7 @@ pub fn evaluate_pipeline_heartbeat_json(
             if trimmed.is_empty() || trimmed == "null" {
                 None
             } else {
-                Some(
-                    serde_json::from_str::<HeartbeatSilenceStage>(trimmed)
-                        .map_err(|err| HpmFfiError::from_serde(&err))?,
-                )
+                Some(parse_heartbeat_stage_json(trimmed)?)
             }
         }
     };
@@ -295,12 +294,9 @@ pub fn format_monetary_amount_json(
             .map_err(|err| HpmFfiError::InvalidArgument {
                 detail: format!("invalid i128 monetary amount `{raw_signed_str}`: {err}"),
             })?;
-    let locale: Locale =
-        serde_json::from_str(&locale_json).map_err(|err| HpmFfiError::from_serde(&err))?;
-    let sign: SignDisplay =
-        serde_json::from_str(&sign_display_json).map_err(|err| HpmFfiError::from_serde(&err))?;
-    let privacy: PrivacyMode =
-        serde_json::from_str(&privacy_mode_json).map_err(|err| HpmFfiError::from_serde(&err))?;
+    let locale = parse_locale_json(&locale_json)?;
+    let sign = parse_sign_display_json(&sign_display_json)?;
+    let privacy = parse_privacy_mode_json(&privacy_mode_json)?;
     let formatted = format_amount_i128(
         raw,
         AmountFormatSpec {
@@ -313,5 +309,273 @@ pub fn format_monetary_amount_json(
             unit: unit.as_str(),
         },
     );
-    serde_json::to_string(&formatted).map_err(|err| HpmFfiError::from_serde(&err))
+    encode_formatted_amount_json(&formatted)
+}
+
+/// Trims strictly RFC 8259 JSON whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`) so fast-path literal
+/// matching preserves 100% identical error behavior with `serde_json::from_str` on non-JSON
+/// Unicode whitespace.
+fn trim_json_ws(raw: &str) -> &str {
+    raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
+fn parse_locale_json(raw: &str) -> Result<Locale, HpmFfiError> {
+    match trim_json_ws(raw) {
+        "\"en-US\"" => Ok(Locale::EnUs),
+        "\"de-CH\"" => Ok(Locale::DeCh),
+        "\"pseudo\"" => Ok(Locale::Pseudo),
+        _ => serde_json::from_str(raw).map_err(|err| HpmFfiError::from_serde(&err)),
+    }
+}
+
+fn parse_sign_display_json(raw: &str) -> Result<SignDisplay, HpmFfiError> {
+    match trim_json_ws(raw) {
+        "\"standard\"" => Ok(SignDisplay::Standard),
+        "\"explicit_plus\"" => Ok(SignDisplay::ExplicitPlus),
+        _ => serde_json::from_str(raw).map_err(|err| HpmFfiError::from_serde(&err)),
+    }
+}
+
+fn parse_privacy_mode_json(raw: &str) -> Result<PrivacyMode, HpmFfiError> {
+    match trim_json_ws(raw) {
+        "\"visible\"" => Ok(PrivacyMode::Visible),
+        "\"redacted\"" => Ok(PrivacyMode::Redacted),
+        _ => serde_json::from_str(raw).map_err(|err| HpmFfiError::from_serde(&err)),
+    }
+}
+
+fn parse_heartbeat_stage_json(trimmed: &str) -> Result<HeartbeatSilenceStage, HpmFfiError> {
+    match trimmed {
+        "\"ten_minutes\"" => Ok(HeartbeatSilenceStage::TenMinutes),
+        "\"twenty_four_hours\"" => Ok(HeartbeatSilenceStage::TwentyFourHours),
+        _ => serde_json::from_str(trimmed).map_err(|err| HpmFfiError::from_serde(&err)),
+    }
+}
+
+fn needs_json_escape(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+const fn locale_json_token(locale: Locale) -> &'static str {
+    match locale {
+        Locale::EnUs => "en-US",
+        Locale::DeCh => "de-CH",
+        Locale::Pseudo => "pseudo",
+    }
+}
+
+const fn privacy_json_token(privacy: PrivacyMode) -> &'static str {
+    match privacy {
+        PrivacyMode::Visible => "visible",
+        PrivacyMode::Redacted => "redacted",
+    }
+}
+
+fn encode_formatted_amount_json(formatted: &FormattedAmount) -> Result<String, HpmFfiError> {
+    if needs_json_escape(&formatted.raw_signed)
+        || needs_json_escape(&formatted.display)
+        || needs_json_escape(&formatted.unit)
+    {
+        return serde_json::to_string(formatted).map_err(|err| HpmFfiError::from_serde(&err));
+    }
+
+    let locale_str = locale_json_token(formatted.locale);
+    let privacy_str = privacy_json_token(formatted.privacy);
+    // Exact upper bound: 76 static JSON bytes + up to 3 decimal digits + field byte lengths.
+    let cap = 79usize
+        .saturating_add(formatted.raw_signed.len())
+        .saturating_add(formatted.display.len())
+        .saturating_add(formatted.unit.len())
+        .saturating_add(locale_str.len())
+        .saturating_add(privacy_str.len());
+    let mut out = String::with_capacity(cap);
+    out.push_str(r#"{"raw_signed":""#);
+    out.push_str(&formatted.raw_signed);
+    out.push_str(r#"","display":""#);
+    out.push_str(&formatted.display);
+    out.push_str(r#"","unit":""#);
+    out.push_str(&formatted.unit);
+    out.push_str(r#"","decimals":"#);
+    let _ = write!(out, "{}", formatted.decimals);
+    out.push_str(r#","locale":""#);
+    out.push_str(locale_str);
+    out.push_str(r#"","privacy":""#);
+    out.push_str(privacy_str);
+    out.push_str(r#""}"#);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_fast_path_parsers_match_serde_json_on_canonical_escaped_and_invalid_inputs() {
+        let locale_cases: [(&str, Option<Locale>); 8] = [
+            (r#""en-US""#, Some(Locale::EnUs)),
+            (r#"  "de-CH"  "#, Some(Locale::DeCh)),
+            ("\t\"pseudo\"\n", Some(Locale::Pseudo)),
+            (r#""en\u002dUS""#, Some(Locale::EnUs)),
+            (r#""fr-FR""#, None),
+            ("en-US", None),
+            ("", None),
+            ("null", None),
+        ];
+        for (raw, expected) in locale_cases {
+            let fast = parse_locale_json(raw);
+            let reference =
+                serde_json::from_str::<Locale>(raw).map_err(|err| HpmFfiError::from_serde(&err));
+            assert_eq!(fast.as_ref().ok().copied(), expected);
+            assert_eq!(fast, reference, "locale parity mismatch for {raw:?}");
+        }
+
+        // Non-JSON Unicode whitespace (NBSP) must reject identically to serde_json.
+        if let Some(nbsp) = char::from_u32(0x00A0) {
+            let nbsp_locale = format!(r#"{nbsp}"en-US""#);
+            let fast = parse_locale_json(&nbsp_locale);
+            let reference = serde_json::from_str::<Locale>(&nbsp_locale)
+                .map_err(|err| HpmFfiError::from_serde(&err));
+            assert!(fast.is_err());
+            assert_eq!(fast, reference);
+        }
+
+        let sign_cases: [(&str, Option<SignDisplay>); 5] = [
+            (r#""standard""#, Some(SignDisplay::Standard)),
+            (r#" "explicit_plus" "#, Some(SignDisplay::ExplicitPlus)),
+            (r#""explicit\u005fplus""#, Some(SignDisplay::ExplicitPlus)),
+            (r#""always""#, None),
+            ("123", None),
+        ];
+        for (raw, expected) in sign_cases {
+            let fast = parse_sign_display_json(raw);
+            let reference = serde_json::from_str::<SignDisplay>(raw)
+                .map_err(|err| HpmFfiError::from_serde(&err));
+            assert_eq!(fast.as_ref().ok().copied(), expected);
+            assert_eq!(fast, reference, "sign parity mismatch for {raw:?}");
+        }
+
+        let privacy_cases: [(&str, Option<PrivacyMode>); 5] = [
+            (r#""visible""#, Some(PrivacyMode::Visible)),
+            (r#""redacted""#, Some(PrivacyMode::Redacted)),
+            (r#""vis\u0069ble""#, Some(PrivacyMode::Visible)),
+            (r#""hidden""#, None),
+            ("true", None),
+        ];
+        for (raw, expected) in privacy_cases {
+            let fast = parse_privacy_mode_json(raw);
+            let reference = serde_json::from_str::<PrivacyMode>(raw)
+                .map_err(|err| HpmFfiError::from_serde(&err));
+            assert_eq!(fast.as_ref().ok().copied(), expected);
+            assert_eq!(fast, reference, "privacy parity mismatch for {raw:?}");
+        }
+
+        let stage_cases: [(&str, Option<HeartbeatSilenceStage>); 5] = [
+            (r#""ten_minutes""#, Some(HeartbeatSilenceStage::TenMinutes)),
+            (
+                r#""twenty_four_hours""#,
+                Some(HeartbeatSilenceStage::TwentyFourHours),
+            ),
+            (
+                r#""ten\u005fminutes""#,
+                Some(HeartbeatSilenceStage::TenMinutes),
+            ),
+            (r#""one_hour""#, None),
+            ("{}", None),
+        ];
+        for (raw, expected) in stage_cases {
+            let fast = parse_heartbeat_stage_json(raw);
+            let reference = serde_json::from_str::<HeartbeatSilenceStage>(raw)
+                .map_err(|err| HpmFfiError::from_serde(&err));
+            assert_eq!(fast.as_ref().ok().copied(), expected);
+            assert_eq!(
+                fast, reference,
+                "heartbeat stage parity mismatch for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatted_amount_json_matches_serde_json_byte_for_byte_across_locales_and_escapes() {
+        let amounts: [(&str, i128); 4] = [
+            ("-1234567890123", -1_234_567_890_123),
+            ("0", 0),
+            ("42", 42),
+            ("987654321000000000000", 987_654_321_000_000_000_000),
+        ];
+        let units = ["USDC", "ETH", "", r#"W"ETH"#, r"A\B", "line\nunit"];
+        let locales = [
+            (r#""en-US""#, Locale::EnUs),
+            (r#""de-CH""#, Locale::DeCh),
+            (r#""pseudo""#, Locale::Pseudo),
+        ];
+        let signs = [
+            (r#""standard""#, SignDisplay::Standard),
+            (r#""explicit_plus""#, SignDisplay::ExplicitPlus),
+        ];
+        let privacies = [
+            (r#""visible""#, PrivacyMode::Visible),
+            (r#""redacted""#, PrivacyMode::Redacted),
+        ];
+
+        for &(raw_str, raw_val) in &amounts {
+            for &unit in &units {
+                for &(loc_json, loc) in &locales {
+                    for &(sign_json, sign) in &signs {
+                        for &(priv_json, priv_mode) in &privacies {
+                            let fast_json = format_monetary_amount_json(
+                                String::from(raw_str),
+                                6,
+                                2,
+                                String::from(unit),
+                                String::from(loc_json),
+                                String::from(sign_json),
+                                String::from(priv_json),
+                            );
+                            let formatted = format_amount_i128(
+                                raw_val,
+                                AmountFormatSpec {
+                                    raw_decimals: 6,
+                                    display_decimals: 2,
+                                    locale: loc,
+                                    sign,
+                                    privacy: priv_mode,
+                                    rounding: TruncateMode::TowardZero,
+                                    unit,
+                                },
+                            );
+                            let serde_ref = serde_json::to_string(&formatted)
+                                .map_err(|err| HpmFfiError::from_serde(&err));
+                            assert!(fast_json.is_ok());
+                            assert_eq!(
+                                fast_json, serde_ref,
+                                "FormattedAmount JSON mismatch for raw={raw_str} unit={unit:?} loc={loc_json}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_pipeline_heartbeat_json_fast_path_matches_all_stages() {
+        let base_ms = 1_700_000_000_000_u64;
+        for prior in [
+            None,
+            Some(String::new()),
+            Some(String::from("null")),
+            Some(String::from(r#""ten_minutes""#)),
+            Some(String::from(r#""twenty_four_hours""#)),
+        ] {
+            let res =
+                evaluate_pipeline_heartbeat_json(base_ms, base_ms.saturating_add(900_000), prior);
+            assert!(matches!(res, Ok(ref s) if s.starts_with('{') && s.ends_with('}')));
+        }
+        let bad = evaluate_pipeline_heartbeat_json(
+            base_ms,
+            base_ms.saturating_add(900_000),
+            Some(String::from(r#""bogus_stage""#)),
+        );
+        assert!(bad.is_err());
+    }
 }
