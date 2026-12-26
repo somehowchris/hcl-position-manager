@@ -159,6 +159,23 @@ impl RedbJournal {
     /// Returns [`PoolStateError::Journal`] on database creation or table initialization failure.
     pub fn open(path: &Path) -> Result<Self, PoolStateError> {
         let db = Database::create(path).map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Self::init_tables(db)
+    }
+
+    /// Opens an ephemeral in-memory `redb` journal backed by [`redb::backends::InMemoryBackend`],
+    /// creating zero filesystem entries and performing zero `fsync` syscalls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on database creation or table initialization failure.
+    pub fn open_in_memory() -> Result<Self, PoolStateError> {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Self::init_tables(db)
+    }
+
+    fn init_tables(db: Database) -> Result<Self, PoolStateError> {
         let write_txn = db
             .begin_write()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
@@ -1584,4 +1601,54 @@ pub fn apply_reverse_deltas(
     snapshot.aero_cl = staged_aero;
     snapshot.uni_v4.clmm = staged_v4;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_memory_matches_on_disk_journal_headers_and_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = RedbJournal::open(&dir.path().join("index.redb")).unwrap();
+        let mem = RedbJournal::open_in_memory().unwrap();
+
+        let h1 = BlockHeaderRecord {
+            block_number: 100,
+            block_hash: B256Bytes([0x11; 32]),
+            parent_hash: B256Bytes([0x10; 32]),
+            state_root: B256Bytes([0xAA; 32]),
+            timestamp: 1_700_000_200,
+            base_fee_per_gas: 1_000_000,
+        };
+        let d1 = ReversibleBlockDelta {
+            block_number: 100,
+            block_hash: h1.block_hash,
+            parent_hash: h1.parent_hash,
+            uni_v2_deltas: vec![UniV2Delta {
+                row_index: 0,
+                prev_reserve0: 10,
+                prev_reserve1: 20,
+                next_reserve0: 15,
+                next_reserve1: 25,
+            }],
+            clmm_deltas: Vec::new(),
+        };
+
+        disk.append_block_delta(Chain::Base, h1, &d1).unwrap();
+        mem.append_block_delta(Chain::Base, h1, &d1).unwrap();
+
+        assert_eq!(
+            disk.block_header(Chain::Base, 100).unwrap(),
+            mem.block_header(Chain::Base, 100).unwrap()
+        );
+        assert_eq!(
+            disk.latest_block(Chain::Base).unwrap(),
+            mem.latest_block(Chain::Base).unwrap()
+        );
+        assert_eq!(
+            disk.current_generation(Chain::Base).unwrap(),
+            mem.current_generation(Chain::Base).unwrap()
+        );
+    }
 }

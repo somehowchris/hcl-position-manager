@@ -2431,22 +2431,39 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
     let from_ts = 1_795_000_000u64 + 100 * 12;
     let to_ts = 1_795_000_000u64 + 120 * 12;
 
+    let count_analyze_temp_dirs = || -> usize {
+        std::fs::read_dir(std::env::temp_dir()).map_or(0, |rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("hpm-api-analyze-"))
+                })
+                .count()
+        })
+    };
+    let temp_dirs_before = count_analyze_temp_dirs();
+
+    let payload = serde_json::json!({
+        "address": SYNTH_WALLET.to_checksum(None),
+        "chain": "base",
+        "from_unix_secs": from_ts,
+        "to_unix_secs": to_ts,
+        "search_low_block": 95,
+        "search_high_block": 125,
+        "interval": "interval:120",
+        "cost_basis_method": "fifo",
+        "base_currency": "USDC",
+        "rpc_url": format!("http://127.0.0.1:{port}")
+    });
+
     let resp = app
-        .oneshot(authed_post(
-            "/v1/analyze",
-            serde_json::json!({
-                "address": SYNTH_WALLET.to_checksum(None),
-                "chain": "base",
-                "from_unix_secs": from_ts,
-                "to_unix_secs": to_ts,
-                "search_low_block": 95,
-                "search_high_block": 125,
-                "interval": "interval:120",
-                "cost_basis_method": "fifo",
-                "base_currency": "USDC",
-                "rpc_url": format!("http://127.0.0.1:{port}")
-            }),
-        ))
+        .clone()
+        .oneshot(authed_post("/v1/analyze", payload.clone()))
+        .await
+        .unwrap();
+    let resp_second = app
+        .oneshot(authed_post("/v1/analyze", payload))
         .await
         .unwrap();
 
@@ -2460,6 +2477,17 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
         StatusCode::OK,
         "POST /v1/analyze failed: {}",
         String::from_utf8_lossy(&body)
+    );
+    assert_eq!(resp_second.status(), StatusCode::OK);
+    let body_second = read_body_bytes(resp_second).await;
+    assert_eq!(
+        body, body_second,
+        "ephemeral in-memory POST /v1/analyze must produce byte-identical output across repeated calls"
+    );
+    assert_eq!(
+        count_analyze_temp_dirs(),
+        temp_dirs_before,
+        "in-memory POST /v1/analyze must create zero hpm-api-analyze-* temp directories"
     );
     let analyzed: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
     // `#436` Major 1: MUST expose real open TaxLot relieved by partial disposal (NOT journal events
