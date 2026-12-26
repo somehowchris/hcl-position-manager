@@ -19,10 +19,10 @@ HCL Position Manager, or `hpm`, treats DeFi portfolio management like infrastruc
 
 Clone the [repository](https://github.com/somehowchris/hcl-position-manager) and run every command on this page from its root. You need Rust 1.100+, plus Foundry 1.10+ for contract tests and Node 22+ for the web UI.
 
-The first command builds the CLI. The two `xtask` commands are repository checks for the contract and protocol registries.
+The first command builds the CLI. A release build takes longer to compile than a debug build, but `check` and `serve` compile requests run several times faster. The two `xtask` commands are repository checks for the contract and protocol registries.
 
 ```bash
-cargo build -p hpm-cli --bin hpm
+cargo build --release -p hpm-cli --bin hpm
 
 # Verify the contract and protocol registries offline
 cargo run --locked -p xtask -- verify-contracts
@@ -39,10 +39,10 @@ Steps 1 to 3 run offline, with no RPC endpoint or wallet.
 
 ```bash
 # Create a new project with hpm.toml and a starter strategy
-target/debug/hpm init ./my-desk --chain base --backend weiroll
+target/release/hpm init ./my-desk --chain base --backend weiroll
 
 # Or check one of the bundled Base examples
-target/debug/hpm --color never check --strict examples/01-aave-v3-lending.hcl
+target/release/hpm --color never check --strict examples/01-aave-v3-lending.hcl
 ```
 
 ### 2. Verify the protocol modules
@@ -50,7 +50,7 @@ target/debug/hpm --color never check --strict examples/01-aave-v3-lending.hcl
 `hpm protocols --verify` lists the protocol modules, checks their SHA-256 digests, and compiles every module.
 
 ```bash
-target/debug/hpm protocols --verify
+target/release/hpm protocols --verify
 ```
 
 ### 3. Plan a strategy
@@ -58,7 +58,7 @@ target/debug/hpm protocols --verify
 `hpm plan` compiles the strategy and prints the flow graph of actions it would run. See [Real-world strategy examples](/guides/hcl#real-world-strategy-examples) for the full progression across Base, Ethereum Mainnet, Arbitrum One, and Optimism.
 
 ```bash
-target/debug/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
+target/release/hpm --color never plan examples/03-base-stablecoin-portfolio.hcl \
   --var total_capital_usdc=100000
 ```
 
@@ -70,18 +70,18 @@ For live fork rehearsal and unsigned EIP-1559 export (for signing on a hardware 
 
 ```bash
 # 1. Offline local REVM simulation only (zero RPC, no signing/export handoff)
-target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
+target/release/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
 # 2. Optional read-only live fork rehearsal against an RPC endpoint + deployed guard
 #    Export GUARD_ADDRESS="0x..." before running commands 2 and 3.
-target/debug/hpm simulate strategy.hcl \
+target/release/hpm simulate strategy.hcl \
   --backend multicall3 \
   --rpc-url http://127.0.0.1:8545 \
   --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 
 # 3. Interactive live fork simulation + unsigned EIP-1559 export in one invocation
 #    (re-simulates live on REVM and prompts for that invocation's 6-hex approval digest suffix)
-target/debug/hpm execute strategy.hcl \
+target/release/hpm execute strategy.hcl \
   --backend multicall3 \
   --rpc-url http://127.0.0.1:8545 \
   --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}" \
@@ -98,7 +98,7 @@ openssl rand -hex 32
 
 # Terminal 1: start the API server
 export HPM_SESSION_TOKEN="<token>"
-target/debug/hpm serve --bind 127.0.0.1:8787
+target/release/hpm serve --bind 127.0.0.1:8787
 
 # Terminal 2: start the Glacier Ledger web UI
 export HPM_SESSION_TOKEN="<token>"

@@ -68,10 +68,10 @@ These three declarative desired-state strategies (ADR-028) declare **what** port
 
 ## Quickstart CLI Walkthrough
 
-Build the CLI from the workspace root (or invoke `cargo run -p hpm-cli -- ...`):
+Build the CLI from the workspace root (or invoke `cargo run --release -p hpm-cli -- ...`). A release build takes longer to compile than a debug build, but `check` and `serve` compile requests run several times faster.
 
 ```bash
-cargo build -p hpm-cli --bin hpm
+cargo build --release -p hpm-cli --bin hpm
 ```
 
 ### 1. Strict Static Check Across All Schema `1.0.0` Examples
@@ -79,11 +79,11 @@ cargo build -p hpm-cli --bin hpm
 ```bash
 # Check every top-level schema-1.0.0 strategy (0 errors, 0 warnings)
 for f in examples/[0-1][0-9]-*.hcl; do
-  target/debug/hpm check --strict "$f" || exit 1
+  target/release/hpm check --strict "$f" || exit 1
 done
 
 # Machine-readable JSON output for CI / automation
-target/debug/hpm check --strict --json examples/01-aave-v3-lending.hcl
+target/release/hpm check --strict --json examples/01-aave-v3-lending.hcl
 ```
 
 ### 2. Turnkey Local REVM 43 Simulation (`06-base-weth-concrete-revm-call.hcl`)
@@ -92,18 +92,18 @@ HPM enforces fail-closed transaction provenance (`INV-CLI-07`): `hpm simulate` e
 
 ```bash
 # Offline REVM 43 witness simulation (zero RPC required) — prints 6-Zone Safety Screen & approval_digest
-target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
+target/release/hpm simulate examples/06-base-weth-concrete-revm-call.hcl
 
 # Non-round ETH amount (exact wei delivery to owner, zero stranded Multicall3 balance)
-target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
+target/release/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
   --var total_eth=3.333333333333333333
 
 # Guard check: total_eth <= gas_reserve_eth -> should_wrap=false, 0-node plan
-target/debug/hpm plan examples/06-base-weth-concrete-revm-call.hcl \
+target/release/hpm plan examples/06-base-weth-concrete-revm-call.hcl \
   --var total_eth=0.005
 
 # Live EIP-1898 fork simulation (set GUARD_ADDRESS to a deployed HpmPostConditionGuard)
-target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
+target/release/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
   --rpc-url "${BASE_RPC_URL:-https://base-rpc.publicnode.com}" \
   --guard-address "${GUARD_ADDRESS:?set deployed HpmPostConditionGuard address}"
 ```
@@ -114,19 +114,19 @@ target/debug/hpm simulate examples/06-base-weth-concrete-revm-call.hcl \
 
 ```bash
 # 01: Base Aave v3 USDC lending with 5% idle liquidity reserve
-target/debug/hpm plan examples/01-aave-v3-lending.hcl \
+target/release/hpm plan examples/01-aave-v3-lending.hcl \
   --var supply_usdc=25000 --var reserve_buffer_bps=500 --var expected_supply_apr_bps=520
 
 # 05: Ethereum Mainnet Lido wstETH staking with 10% liquid WETH buffer
-target/debug/hpm plan examples/05-mainnet-lido-eth-staking.hcl \
+target/release/hpm plan examples/05-mainnet-lido-eth-staking.hcl \
   --var total_eth=10 --var weth_liquidity_bps=1000
 
 # 07: Optimism Velodrome v2 (`sAMMV2-USDC/DOLA`) — L1 DA gas check, live/historical gauge replay, and dust zero-action guard
-target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
+target/release/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
   --var accrued_velo_usdc=30 --var op_l1_da_gas_usdc=0.45 --var max_gas_drag_bps=100
-target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
+target/release/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
   --var gauge_is_alive=true
-target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
+target/release/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
   --var total_capital_usdc=0.000002 --var existing_staked_lp_usdc=0
 ```
 
@@ -134,34 +134,34 @@ target/debug/hpm plan examples/07-optimism-velodrome-v2-lp.hcl \
 
 ```bash
 # 02: Aerodrome CL auto-compounding — marginal-gas `on_execution` piggybacking vs L1 DA stress
-target/debug/hpm plan examples/02-aerodrome-cl-autocompound.hcl \
+target/release/hpm plan examples/02-aerodrome-cl-autocompound.hcl \
   --var trigger_mode=on_execution --var marginal_gas_usdc=0.04 --var accrued_aero_usdc=45
 
 # 03: Base 4-protocol portfolio — exact dust-free conservation on non-round capital + highest_apy sweep
-target/debug/hpm plan examples/03-base-stablecoin-portfolio.hcl \
+target/release/hpm plan examples/03-base-stablecoin-portfolio.hcl \
   --var total_capital_usdc=33333.33 --var compound_mode=highest_apy --var reward_pool_usdc=500
 
 # 08: Mainnet wstETH/Aave carry — opt-in ETH eMode (9500 bps LT cap) vs negative-carry shutoff
-target/debug/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
+target/release/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
   --var eth_emode_verified=true
-target/debug/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
+target/release/hpm plan examples/08-mainnet-wsteth-aave-borrow-carry.hcl \
   --var weth_borrow_apr_bps=350
 
 # 09: Arbitrum Pendle barbell (`PT/YT-sUSDai-25FEB2027`, pinned expiry 1803513600) — roll-guard deferral + sUSDai->USDai->USDC peg-adjusted cash-flow stress
-target/debug/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
+target/release/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
   --var observed_unix_secs=1802217600 --var min_roll_days=30
-target/debug/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
+target/release/hpm plan examples/09-arbitrum-pendle-fixed-yield-ladder.hcl \
   --var susdai_to_usdai_exit_bps=9900 --var usdai_to_usdc_bps=9900
 
 # 10: Base WETH-USDC Beefy CLM vs self-managed CL50 (`0x4A7a...366c`) crossover + misaligned tick guard (`invalid_ticks` -> 0 actions)
-target/debug/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
+target/release/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
   --var principal_usdc=200 --var self_gas_cost_usdc=5 \
   --var beefy_amortized_gas_usdc=0 --var execution_mode=auto
-target/debug/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
+target/release/hpm plan examples/10-base-beefy-clm-nested-wrapper.hcl \
   --var execution_mode=self_managed --var tick_lower=-203351
 
 # 11: 3-chain Circle CCTP v2 DAO treasury routing (Mainnet -> Base + Arbitrum AsyncBoundaries)
-target/debug/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
+target/release/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
   --var total_treasury_usdc=250000 --var mainnet_reserve_bps=1000
 ```
 
@@ -169,21 +169,21 @@ target/debug/hpm plan examples/11-multichain-cctp-treasury-bridge.hcl \
 
 ```bash
 # 12: Arbitrum 4-DEX + Spectra desk — opt-in pre-maturity Spectra replay (`observed_unix_secs=1777593600`, 90d before pinned maturity 1785369611)
-target/debug/hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl \
+target/release/hpm plan examples/12-arbitrum-curve-balancer-spectra-yield.hcl \
   --var regime=yield_max --var observed_unix_secs=1777593600
 
 # 13: 4-chain, 6-protocol institutional liquidity ladder (9 AsyncBoundary checkpoints under default underweight_rebalance, 10 under highest_apy, 11 under per_position, 8 when reward_pool_usdc=0)
-target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
+target/release/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
   --var total_treasury_usdc=1000000 --var compound_mode=underweight_rebalance --var max_compound_legs=3
-target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
+target/release/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
   --var compound_mode=highest_apy
-target/debug/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
+target/release/hpm plan examples/13-multichain-4chain-institutional-treasury.hcl \
   --var compound_mode=per_position
 
 # 14: Mainnet ETH/WBTC delta-hedged Uniswap v4 desk (5 bps / fee=500, pool_id & swap min_amount_out bound in IR) — 4-hop MetaMorpho deleverage (`withdraw -> swap WBTC->ETH -> WETH9 wrap -> repay`) + full-range WAD IL (42/62 bps)
-target/debug/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+target/release/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var observed_health_bps=15000
-target/debug/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
+target/release/hpm plan examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl \
   --var v4_tick_lower=-887270 --var v4_tick_upper=887270
 ```
 
