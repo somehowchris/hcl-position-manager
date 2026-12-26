@@ -8,6 +8,7 @@
 //! 5. **Post-Condition Guard Pins & State Diff Summary**
 //! 6. **Cryptographic Approval Gate (`execution_id` + `approval_digest`)**
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use hpm_domain::{
@@ -18,9 +19,14 @@ use hpm_execution_ir::LoweredBundle;
 
 use crate::lowering_bridge::{GuardVerificationStatus, LiveBroadcastVerdict, SimulationMode};
 use crate::output::{
-    TerminalStyle, UNICODE_MINUS, format_scaled_signed_denom, format_scaled_unsigned_denom, glyphs,
-    render_bar,
+    TerminalStyle, format_scaled_signed_denom, format_scaled_unsigned_denom, glyphs, render_bar,
 };
+
+/// Static UTF-8 minus sign (`U+2212`) matching [`crate::output::UNICODE_MINUS`] without per-row
+/// heap allocation.
+const UNICODE_MINUS_STR: &str = "−";
+const DIR_OUT_LABEL: &str = "[−] OUT";
+const DIR_IN_LABEL: &str = "[+] IN ";
 use crate::render_dag::{execution_target_label, short_hex};
 use crate::workspace::{ResolvedBaseCurrency, chain_slug};
 
@@ -154,17 +160,13 @@ pub fn render_safety_screen(
         );
         for delta in &report.token_deltas {
             let is_neg = delta.delta_raw_signed.trim().starts_with('-');
-            let dir_str = if is_neg {
-                format!("[{UNICODE_MINUS}] OUT")
-            } else {
-                String::from("[+] IN ")
-            };
+            let dir_str = if is_neg { DIR_OUT_LABEL } else { DIR_IN_LABEL };
             let acct_short = short_hex(&format!("{:#x}", delta.account));
             let asset_label = format_asset_id_short(&delta.asset);
-            let formatted_delta = if is_neg {
-                delta.display.replace('-', &String::from(UNICODE_MINUS))
+            let formatted_delta: Cow<'_, str> = if is_neg && delta.display.contains('-') {
+                Cow::Owned(delta.display.replace('-', UNICODE_MINUS_STR))
             } else {
-                String::from(delta.display.as_str())
+                Cow::Borrowed(delta.display.as_str())
             };
             let _ = writeln!(
                 out,
@@ -436,15 +438,22 @@ pub fn digest_suffix_6(approval_hex: &str) -> String {
         .strip_prefix("0x")
         .or_else(|| approval_hex.strip_prefix("0X"))
         .unwrap_or(approval_hex);
-    let suffix: String = stripped
-        .chars()
+    if stripped.is_ascii() {
+        let tail = stripped
+            .get(stripped.len().saturating_sub(6)..)
+            .unwrap_or("");
+        let mut out = String::with_capacity(tail.len());
+        for b in tail.bytes() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+        return out;
+    }
+    let start = stripped
+        .char_indices()
         .rev()
-        .take(6)
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    suffix.to_ascii_lowercase()
+        .nth(5)
+        .map_or(0, |(idx, _)| idx);
+    stripped.get(start..).unwrap_or("").to_ascii_lowercase()
 }
 
 const fn outcome_label(outcome: ValuationOutcome) -> &'static str {
@@ -834,5 +843,61 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    fn reference_digest_suffix_6(approval_hex: &str) -> String {
+        let stripped = approval_hex
+            .strip_prefix("0x")
+            .or_else(|| approval_hex.strip_prefix("0X"))
+            .unwrap_or(approval_hex);
+        let suffix: String = stripped
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        suffix.to_ascii_lowercase()
+    }
+
+    #[test]
+    fn digest_suffix_6_and_unicode_minus_match_reference() {
+        assert_eq!(
+            super::UNICODE_MINUS_STR,
+            crate::output::UNICODE_MINUS.to_string(),
+            "static UNICODE_MINUS_STR must match output::UNICODE_MINUS"
+        );
+        assert_eq!(
+            super::DIR_OUT_LABEL,
+            format!("[{}] OUT", crate::output::UNICODE_MINUS),
+            "static DIR_OUT_LABEL must match formatted UNICODE_MINUS"
+        );
+
+        let accented = char::from_u32(0x00E9).unwrap_or('e');
+        let emoji = char::from_u32(0x1F680).unwrap_or('r');
+        let utf8_case = format!("0xABCD{accented}12{emoji}EF");
+        let utf8_short = format!("0X{accented}{emoji}A");
+
+        let cases = [
+            "",
+            "0x",
+            "0X",
+            "0xABC",
+            "0xABCDEF",
+            "0X1234567890ABCDEF",
+            "0x4220675e03a583ad014db5250be3cd005ffb583ee188d2664d75a149f8e6c76b",
+            "DEADBEEF",
+            utf8_case.as_str(),
+            utf8_short.as_str(),
+        ];
+
+        for input in cases {
+            assert_eq!(
+                super::digest_suffix_6(input),
+                reference_digest_suffix_6(input),
+                "digest_suffix_6 parity mismatch on `{input}`"
+            );
+        }
     }
 }
