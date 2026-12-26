@@ -149,15 +149,26 @@ impl ApiConfig {
         if candidate.is_empty() {
             return false;
         }
-        let exact_match = self.matches_configured_root_token(candidate);
-        let scoped_match = if let Some((prefix, caller_sid)) = candidate.split_once(':') {
-            let prefix_ok = self.matches_configured_root_token(prefix);
-            let sid_ok = is_valid_caller_sid(caller_sid);
-            prefix_ok && sid_ok
+        let Some((prefix, caller_sid)) = candidate.split_once(':') else {
+            return self.matches_configured_root_token(candidate);
+        };
+        let exact_match = if self.has_colon_in_configured_root_token() {
+            self.matches_configured_root_token(candidate)
         } else {
             false
         };
-        exact_match || scoped_match
+        let prefix_ok = self.matches_configured_root_token(prefix);
+        let sid_ok = is_valid_caller_sid(caller_sid);
+        exact_match || (prefix_ok && sid_ok)
+    }
+
+    #[inline]
+    fn has_colon_in_configured_root_token(&self) -> bool {
+        self.session_token.as_bytes().contains(&b':')
+            || self
+                .additional_session_tokens
+                .iter()
+                .any(|extra| extra.as_bytes().contains(&b':'))
     }
 
     fn matches_configured_root_token(&self, token: &str) -> bool {
@@ -217,17 +228,24 @@ pub fn is_valid_caller_sid(sid: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() || b == b'_' || b == b'-')
 }
 
+#[inline]
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
-    let mut acc = ab.len() ^ bb.len();
-    let max_len = ab.len().max(bb.len());
-    for i in 0..max_len {
-        let x = ab.get(i).copied().unwrap_or(0);
-        let y = bb.get(i).copied().unwrap_or(0);
-        acc |= usize::from(x ^ y);
+    let mut diff = ab.len() ^ bb.len();
+    let mut byte_diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        byte_diff |= x ^ y;
     }
-    acc == 0
+    let common = ab.len().min(bb.len());
+    for &x in ab.get(common..).unwrap_or(&[]) {
+        byte_diff |= x;
+    }
+    for &y in bb.get(common..).unwrap_or(&[]) {
+        byte_diff |= y;
+    }
+    diff |= usize::from(byte_diff);
+    std::hint::black_box(diff) == 0
 }
 
 /// Default localhost CORS allowlist for Glacier Ledger UI (`3000`) and local API (`8787`).
@@ -239,4 +257,270 @@ pub fn default_allowed_origins() -> Vec<String> {
         String::from("http://127.0.0.1:8787"),
         String::from("http://localhost:8787"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::middleware;
+    use axum::routing::get;
+    use hpm_protocols::ProtocolModuleRegistry;
+    use hpm_registry::ContractRegistry;
+    use hpm_runtime::{HpmRuntime, RuntimeConfig};
+    use http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    use super::{ApiConfig, constant_time_str_eq};
+    use crate::state::{ApiState, default_base_usdc};
+    use crate::telemetry::{
+        AuthenticatedSession, REQUEST_ID_HEADER, TRACE_ID_HEADER, TRACEPARENT_HEADER,
+        trace_and_metrics_middleware,
+    };
+
+    fn reference_is_valid_session_token(cfg: &ApiConfig, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        let matches_root = |tok: &str| {
+            !tok.is_empty()
+                && (cfg.session_token == tok
+                    || cfg
+                        .additional_session_tokens
+                        .iter()
+                        .any(|extra| !extra.is_empty() && extra == tok))
+        };
+        let exact = matches_root(candidate);
+        let scoped = candidate
+            .split_once(':')
+            .is_some_and(|(p, sid)| matches_root(p) && super::is_valid_caller_sid(sid));
+        exact || scoped
+    }
+
+    #[test]
+    fn constant_time_str_eq_matches_standard_equality_across_lengths_and_positions() {
+        let pairs = [
+            ("", "", true),
+            ("", "a", false),
+            ("a", "", false),
+            ("abcdef", "abcdef", true),
+            ("abcdef", "abcdeg", false),
+            ("abcdef", "bbcdef", false),
+            ("abcdef", "abcde", false),
+            ("abcde", "abcdef", false),
+            ("000000", "0000000", false),
+            ("a\0b", "a\0b", true),
+            ("a\0b", "a\0c", false),
+        ];
+        for (a, b, expected) in pairs {
+            assert_eq!(
+                constant_time_str_eq(a, b),
+                expected,
+                "constant_time_str_eq({a:?}, {b:?}) mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn session_token_validation_preserves_exact_scoped_colon_and_long_token_edge_cases() {
+        let root_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let extra_64 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let sid_16 = "0123456789abcdef";
+        let sid_64 = "0123456789abcdef_0123456789ABCDEF-0123456789abcdef_0123456789abc";
+        let long_root = "a".repeat(200);
+
+        let mut cfg = ApiConfig {
+            session_token: String::from(root_64),
+            additional_session_tokens: vec![String::from(extra_64), long_root.clone()],
+            ..ApiConfig::default()
+        };
+
+        let standard_candidates = [
+            String::new(),
+            String::from(root_64),
+            String::from(extra_64),
+            format!("{root_64}:{sid_16}"),
+            format!("{root_64}:{sid_64}"),
+            format!("{extra_64}:{sid_16}"),
+            format!("{long_root}:{sid_16}"),
+            format!("{root_64}:short_15_chars!"),
+            format!("{root_64}:0123456789abcde"),
+            format!("{root_64}:{sid_64}0"),
+            format!("{root_64}:0123456789abcdef:extra"),
+            format!("wrong:{sid_16}"),
+            format!("{root_64}:"),
+            format!(":{sid_16}"),
+        ];
+        for cand in &standard_candidates {
+            assert_eq!(
+                cfg.is_valid_session_token(cand),
+                reference_is_valid_session_token(&cfg, cand),
+                "standard token validation mismatch for `{cand}`"
+            );
+        }
+        assert!(cfg.is_valid_session_token(root_64));
+        assert!(cfg.is_valid_session_token(&format!("{root_64}:{sid_16}")));
+        assert!(cfg.is_valid_session_token(&format!("{long_root}:{sid_16}")));
+        assert!(!cfg.is_valid_session_token(&format!("{root_64}:0123456789abcde")));
+
+        // Colon-in-root-token edge cases (both primary and additional).
+        cfg.additional_session_tokens
+            .push(String::from("tenant:colon_root"));
+        let colon_cases = [
+            String::from("tenant:colon_root"),
+            format!("tenant:colon_root:{sid_16}"),
+            format!("{root_64}:{sid_16}"),
+            String::from("tenant:wrong"),
+        ];
+        for cand in &colon_cases {
+            assert_eq!(
+                cfg.is_valid_session_token(cand),
+                reference_is_valid_session_token(&cfg, cand),
+                "colon-in-additional-root mismatch for `{cand}`"
+            );
+        }
+        assert!(cfg.is_valid_session_token("tenant:colon_root"));
+        assert!(!cfg.is_valid_session_token(&format!("tenant:colon_root:{sid_16}")));
+
+        let primary_colon_cfg = ApiConfig {
+            session_token: String::from("primary:with:colon"),
+            additional_session_tokens: vec![String::from(root_64)],
+            ..ApiConfig::default()
+        };
+        for cand in [
+            String::from("primary:with:colon"),
+            format!("primary:with:colon:{sid_16}"),
+            String::from(root_64),
+            format!("{root_64}:{sid_16}"),
+        ] {
+            assert_eq!(
+                primary_colon_cfg.is_valid_session_token(&cand),
+                reference_is_valid_session_token(&primary_colon_cfg, &cand),
+                "colon-in-primary-root mismatch for `{cand}`"
+            );
+        }
+        assert!(primary_colon_cfg.is_valid_session_token("primary:with:colon"));
+        assert!(primary_colon_cfg.is_valid_session_token(&format!("{root_64}:{sid_16}")));
+    }
+
+    #[test]
+    fn authenticated_session_blake3_key_matches_streaming_hasher_across_stack_boundary() {
+        let tokens = [
+            String::new(),
+            String::from("short-token"),
+            "a".repeat(64),
+            format!("{}:{}", "b".repeat(64), "c".repeat(64)),
+            "d".repeat(135),
+            "e".repeat(136), // Exact 160-byte stack buffer boundary (24 + 136 == 160)
+            "f".repeat(137), // First byte taking streaming Hasher fallback
+            "g".repeat(300),
+        ];
+        for token in &tokens {
+            let mut hasher = blake3::Hasher::new();
+            let _ = hasher.update(b"hpm.api.session.slot.v1:");
+            let _ = hasher.update(token.as_bytes());
+            let expected = hex::encode(hasher.finalize().as_bytes());
+
+            let actual = AuthenticatedSession::from_token(token).session_key;
+            assert_eq!(
+                actual,
+                expected,
+                "BLAKE3 session_key parity mismatch for token len={}",
+                token.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_and_metrics_middleware_shared_bytes_response_headers_match_w3c_spec() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let contracts =
+            Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).expect("contracts"));
+        let protocols = ProtocolModuleRegistry::load_from_workspace(&root).expect("protocols");
+        let runtime = HpmRuntime::new(
+            RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config"),
+            contracts,
+        );
+        let state = ApiState::new(ApiConfig::default(), runtime, protocols);
+
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                state.share(),
+                trace_and_metrics_middleware,
+            ))
+            .with_state(state);
+
+        // 1. Fresh trace context generation: traceparent == 00-<x-trace-id>-<16hex>-01.
+        let req_fresh = Request::builder()
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("fresh request");
+        let resp_fresh = app
+            .clone()
+            .oneshot(req_fresh)
+            .await
+            .expect("fresh response");
+        assert_eq!(resp_fresh.status(), StatusCode::OK);
+        let tp = resp_fresh
+            .headers()
+            .get(&TRACEPARENT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("traceparent header");
+        let tid = resp_fresh
+            .headers()
+            .get(&TRACE_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("x-trace-id header");
+        let rid = resp_fresh
+            .headers()
+            .get(&REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id header");
+        assert_eq!(tid.len(), 32);
+        assert_eq!(tid, rid);
+        assert_eq!(tp.len(), 55);
+        assert!(tp.starts_with(&format!("00-{tid}-")));
+        assert!(tp.ends_with("-01"));
+
+        // 2. Inbound W3C traceparent propagation with uppercase hex & `"00"` trace flags.
+        let inbound = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-00";
+        let req_prop = Request::builder()
+            .uri("/healthz")
+            .header(TRACEPARENT_HEADER, inbound)
+            .body(Body::empty())
+            .expect("propagated request");
+        let resp_prop = app.oneshot(req_prop).await.expect("propagated response");
+        assert_eq!(resp_prop.status(), StatusCode::OK);
+        let tp2 = resp_prop
+            .headers()
+            .get(&TRACEPARENT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("propagated traceparent");
+        let tid2 = resp_prop
+            .headers()
+            .get(&TRACE_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("propagated x-trace-id");
+        let rid2 = resp_prop
+            .headers()
+            .get(&REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("propagated x-request-id");
+        assert_eq!(tid2, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(rid2, tid2);
+        assert!(tp2.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(tp2.ends_with("-00"));
+        assert_ne!(
+            tp2.get(36..52),
+            Some("00f067aa0ba902b7"),
+            "middleware must mint a fresh child span_id while preserving trace_id and flags"
+        );
+    }
 }
