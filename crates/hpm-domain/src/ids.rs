@@ -1,13 +1,10 @@
 //! Canonical identifiers, string interning, strict EIP-55 `AssetId`, and Top-50 `ProtocolId`.
 
-use alloc_or_std::BTreeMap;
 use core::cell::RefCell;
 use core::fmt;
-use std::collections as alloc_or_std;
 
 use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
-use smallvec::SmallVec;
 
 use crate::chain::Chain;
 use crate::error::DomainError;
@@ -17,14 +14,31 @@ use crate::error::DomainError;
 #[serde(transparent)]
 pub struct Sym(pub u32);
 
-/// Single-buffer string interner with deterministic O(1) lookup and zero duplicate `String`
-/// allocations.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// Sentinel value marking an unoccupied slot in [`StringPool::slots`].
+///
+/// Valid symbols are strictly `< u32::MAX`, so `(hash_tag << 32) | u64::from(sym)` can never
+/// equal `u64::MAX`.
+const STRING_POOL_EMPTY_SLOT: u64 = u64::MAX;
+
+/// Initial power-of-2 capacity of [`StringPool::slots`] on first insertion.
+const STRING_POOL_INITIAL_SLOTS: usize = 16;
+
+/// Single-buffer string interner with deterministic O(1) lookup, flat open-addressed linear
+/// probing, and zero duplicate `String` allocations.
+#[derive(Clone, Debug, Default)]
 pub struct StringPool {
     buf: String,
     spans: Vec<(u32, u32)>,
-    index: BTreeMap<u64, SmallVec<[Sym; 2]>>,
+    slots: Vec<u64>,
 }
+
+impl PartialEq for StringPool {
+    fn eq(&self, other: &Self) -> bool {
+        self.buf == other.buf && self.spans == other.spans
+    }
+}
+
+impl Eq for StringPool {}
 
 impl StringPool {
     /// Creates an empty [`StringPool`].
@@ -50,28 +64,32 @@ impl StringPool {
     /// # Errors
     ///
     /// Returns [`DomainError::CapacityExceeded`] if the buffer length or symbol count exceeds
-    /// `u32::MAX`.
+    /// capacity (`u32::MAX - 1` symbols or `u32::MAX` bytes).
     pub fn intern(&mut self, s: &str) -> Result<Sym, DomainError> {
         let hash = fnv1a_64(s.as_bytes());
-        if let Some(bucket) = self.index.get(&hash) {
-            for &sym in bucket {
-                if self.resolve(sym) == Some(s) {
-                    return Ok(sym);
-                }
-            }
+        let hash_tag = hash & 0xffff_ffff_0000_0000;
+
+        if let Some(existing) = self.find_in_slots(hash, hash_tag, s) {
+            return Ok(existing);
         }
 
         let start = u32::try_from(self.buf.len()).map_err(|_| DomainError::CapacityExceeded)?;
         let len = u32::try_from(s.len()).map_err(|_| DomainError::CapacityExceeded)?;
         let idx = u32::try_from(self.spans.len()).map_err(|_| DomainError::CapacityExceeded)?;
+        if idx == u32::MAX {
+            return Err(DomainError::CapacityExceeded);
+        }
         let _end_check = start
             .checked_add(len)
             .ok_or(DomainError::CapacityExceeded)?;
 
+        self.ensure_slot_capacity()?;
+
         self.buf.push_str(s);
         self.spans.push((start, len));
         let sym = Sym(idx);
-        self.index.entry(hash).or_default().push(sym);
+        let packed = pack_pool_entry(hash_tag, idx);
+        self.insert_packed(hash, packed);
         Ok(sym)
     }
 
@@ -84,6 +102,114 @@ impl StringPool {
         let len_us = usize::try_from(len).ok()?;
         let end_us = start_us.checked_add(len_us)?;
         self.buf.get(start_us..end_us)
+    }
+
+    #[inline]
+    fn find_in_slots(&self, hash: u64, hash_tag: u64, s: &str) -> Option<Sym> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap.wrapping_sub(1);
+        let mut pos = slot_start_index(hash, mask);
+        for _ in 0..cap {
+            let entry = self
+                .slots
+                .get(pos)
+                .copied()
+                .unwrap_or(STRING_POOL_EMPTY_SLOT);
+            if entry == STRING_POOL_EMPTY_SLOT {
+                return None;
+            }
+            if (entry & 0xffff_ffff_0000_0000) == hash_tag {
+                let sym = Sym(u32::try_from(entry & 0xffff_ffff).unwrap_or(u32::MAX));
+                if self.resolve(sym) == Some(s) {
+                    return Some(sym);
+                }
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn ensure_slot_capacity(&mut self) -> Result<(), DomainError> {
+        let cap = self.slots.len();
+        let next_len = self
+            .spans
+            .len()
+            .checked_add(1)
+            .ok_or(DomainError::CapacityExceeded)?;
+        let load_lhs = next_len
+            .checked_mul(10)
+            .ok_or(DomainError::CapacityExceeded)?;
+        let load_rhs = cap.checked_mul(7).ok_or(DomainError::CapacityExceeded)?;
+        if cap != 0 && load_lhs <= load_rhs {
+            return Ok(());
+        }
+
+        let new_cap = if cap == 0 {
+            STRING_POOL_INITIAL_SLOTS
+        } else {
+            cap.checked_mul(2).ok_or(DomainError::CapacityExceeded)?
+        };
+        let new_mask = new_cap.wrapping_sub(1);
+        let mut new_slots = vec![STRING_POOL_EMPTY_SLOT; new_cap];
+
+        for (sym_usize, &(start, len)) in self.spans.iter().enumerate() {
+            let Ok(sym_u32) = u32::try_from(sym_usize) else {
+                return Err(DomainError::CapacityExceeded);
+            };
+            let Some(start_us) = usize::try_from(start).ok() else {
+                continue;
+            };
+            let Some(len_us) = usize::try_from(len).ok() else {
+                continue;
+            };
+            let Some(end_us) = start_us.checked_add(len_us) else {
+                continue;
+            };
+            let Some(slice) = self.buf.get(start_us..end_us) else {
+                continue;
+            };
+            let h = fnv1a_64(slice.as_bytes());
+            let packed = pack_pool_entry(h & 0xffff_ffff_0000_0000, sym_u32);
+            insert_into_table(&mut new_slots, new_mask, h, packed);
+        }
+
+        self.slots = new_slots;
+        Ok(())
+    }
+
+    #[inline]
+    fn insert_packed(&mut self, hash: u64, packed: u64) {
+        let mask = self.slots.len().wrapping_sub(1);
+        insert_into_table(&mut self.slots, mask, hash, packed);
+    }
+}
+
+#[inline]
+fn pack_pool_entry(hash_tag: u64, sym: u32) -> u64 {
+    hash_tag | u64::from(sym)
+}
+
+#[inline]
+fn slot_start_index(hash: u64, mask: usize) -> usize {
+    let mask_u64 = u64::try_from(mask).unwrap_or(0);
+    usize::try_from(hash & mask_u64).unwrap_or(0)
+}
+
+#[inline]
+fn insert_into_table(slots: &mut [u64], mask: usize, hash: u64, packed: u64) {
+    let cap = slots.len();
+    let mut pos = slot_start_index(hash, mask);
+    for _ in 0..cap {
+        if let Some(cell) = slots.get_mut(pos)
+            && *cell == STRING_POOL_EMPTY_SLOT
+        {
+            *cell = packed;
+            return;
+        }
+        pos = pos.wrapping_add(1) & mask;
     }
 }
 
@@ -285,10 +411,32 @@ impl fmt::Display for AbiId {
     }
 }
 
+type Eip55ParseCacheSlot = Option<([u8; 42], Address)>;
+type Eip55ParseCacheTable = [Eip55ParseCacheSlot; 128];
+
+thread_local! {
+    static EIP55_PARSE_CACHE: RefCell<Eip55ParseCacheTable> = const { RefCell::new([None; 128]) };
+}
+
+#[inline]
+fn eip55_parse_cache_bucket(raw: &[u8; 42]) -> usize {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h: u64 = 0;
+    let (chunks, _) = raw.get(2..42).unwrap_or(&[]).as_chunks::<8>();
+    for &bytes in chunks {
+        h = (h ^ u64::from_le_bytes(bytes)).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    usize::try_from((h >> 59) & 31).unwrap_or(0)
+}
+
 /// Strictly parses an EIP-55 checksummed EVM address (`0x` + 40 hex chars).
 ///
 /// Rejects missing `0x`, wrong lengths, non-hex digits, and invalid EIP-55 casing (e.g., all-lower
-/// or all-upper addresses whose checksum differs).
+/// or all-upper addresses whose checksum differs). Validated addresses are memoized in a bounded
+/// 128-slot (32×4-way set-associative) thread-local cache keyed on the exact 42-byte ASCII input;
+/// errors are never cached.
 ///
 /// # Errors
 ///
@@ -297,8 +445,39 @@ pub fn parse_eip55_address(raw: &str) -> Result<Address, DomainError> {
     if raw.len() != 42 || !raw.starts_with("0x") {
         return Err(DomainError::InvalidAddress(raw.to_owned()));
     }
+    let Ok(raw_bytes) = <[u8; 42]>::try_from(raw.as_bytes()) else {
+        return Err(DomainError::InvalidAddress(raw.to_owned()));
+    };
+    let base = eip55_parse_cache_bucket(&raw_bytes).wrapping_mul(4);
+    let end = base.wrapping_add(4);
+
+    if let Ok(Some(cached)) = EIP55_PARSE_CACHE.try_with(|cache| {
+        cache.try_borrow().ok().and_then(|entries| {
+            let bucket = entries.get(base..end)?;
+            for entry in bucket.iter().flatten() {
+                if entry.0 == raw_bytes {
+                    return Some(entry.1);
+                }
+            }
+            None
+        })
+    }) {
+        return Ok(cached);
+    }
+
     let addr = Address::parse_checksummed(raw, None)
         .map_err(|_| DomainError::InvalidAddress(raw.to_owned()))?;
+    let _ = EIP55_PARSE_CACHE.try_with(|cache| {
+        if let Ok(mut entries) = cache.try_borrow_mut()
+            && let Some(bucket) = entries.get_mut(base..end)
+        {
+            // Shift bucket right by 1 (MRU at index 0, LRU evicted from index 3).
+            bucket.rotate_right(1);
+            if let Some(first) = bucket.first_mut() {
+                *first = Some((raw_bytes, addr));
+            }
+        }
+    });
     Ok(addr)
 }
 
@@ -2079,5 +2258,203 @@ mod tests {
             serde_json::from_str::<AssetId>(bad_lower).is_err(),
             "non-checksummed lowercase address must be rejected"
         );
+    }
+
+    #[test]
+    fn string_pool_growth_collisions_partial_eq_and_clone_isolation() {
+        use super::{STRING_POOL_EMPTY_SLOT, StringPool, Sym, fnv1a_64, slot_start_index};
+
+        let mut pool = StringPool::new();
+        assert!(pool.is_empty(), "new pool must start empty");
+        assert_eq!(pool.resolve(Sym(0)), None);
+        assert_eq!(pool.resolve(Sym(u32::MAX)), None);
+
+        // Empty string & duplicate interning preserve stable handles.
+        let empty_sym = pool.intern("").unwrap();
+        assert_eq!(empty_sym, Sym(0));
+        assert_eq!(pool.resolve(empty_sym), Some(""));
+        assert_eq!(pool.intern("").unwrap(), empty_sym);
+        assert_eq!(pool.len(), 1);
+
+        // Force multiple bucket collisions modulo 16 (initial table capacity) including
+        // wrap-around across slot 15 -> 0 before any rehash.
+        let mut bucket15_keys: Vec<String> = Vec::new();
+        let mut probe: u32 = 0;
+        while bucket15_keys.len() < 5 {
+            let candidate = format!("collide_{probe}");
+            if slot_start_index(fnv1a_64(candidate.as_bytes()), 15) == 15 {
+                bucket15_keys.push(candidate);
+            }
+            probe = probe.saturating_add(1);
+        }
+        let mut collide_syms = Vec::new();
+        for key in &bucket15_keys {
+            collide_syms.push(pool.intern(key).unwrap());
+        }
+        for (key, &sym) in bucket15_keys.iter().zip(collide_syms.iter()) {
+            assert_eq!(pool.intern(key).unwrap(), sym);
+            assert_eq!(pool.resolve(sym), Some(key.as_str()));
+        }
+
+        // Grow and rehash across 2,500+ unique symbols through multiple power-of-2 doublings.
+        let mut expected_syms: Vec<(String, Sym)> = Vec::with_capacity(2_500);
+        for i in 0_u32..2_500 {
+            let s = format!("protocol.base.pool_{i:04}.action_{}", i.rem_euclid(19));
+            let sym = pool.intern(&s).unwrap();
+            expected_syms.push((s, sym));
+        }
+        assert!(
+            pool.slots.len().is_power_of_two() && pool.slots.len() >= 4_096,
+            "slot table must stay a power of two at <=70% load"
+        );
+        for (s, sym) in &expected_syms {
+            assert_eq!(pool.resolve(*sym), Some(s.as_str()));
+            assert_eq!(pool.intern(s).unwrap(), *sym);
+        }
+        // Re-interning duplicates must not increase length.
+        assert_eq!(pool.len(), 2_506);
+
+        // PartialEq depends strictly on (buf, spans), independent of internal slot-table capacity.
+        let mut smaller_cap = StringPool::new();
+        let mut larger_cap = StringPool::new();
+        for i in 0_u32..10 {
+            let s = format!("eq_sym_{i}");
+            assert_eq!(
+                smaller_cap.intern(&s).unwrap(),
+                larger_cap.intern(&s).unwrap()
+            );
+        }
+        larger_cap.slots = vec![STRING_POOL_EMPTY_SLOT; 64];
+        assert_ne!(smaller_cap.slots.len(), larger_cap.slots.len());
+        assert_eq!(
+            smaller_cap, larger_cap,
+            "StringPool PartialEq must ignore internal hash-table capacity"
+        );
+
+        // Clone bit-exact parity and mutation isolation.
+        let mut cloned = pool.clone();
+        assert_eq!(cloned, pool);
+        let new_in_clone = cloned.intern("post_clone_only_symbol").unwrap();
+        assert_eq!(cloned.resolve(new_in_clone), Some("post_clone_only_symbol"));
+        assert_eq!(
+            pool.resolve(new_in_clone),
+            None,
+            "mutating cloned StringPool must not affect original"
+        );
+        assert_ne!(cloned, pool);
+        // Existing symbols remain intact in both pools.
+        for (s, sym) in expected_syms.iter().take(32) {
+            assert_eq!(pool.resolve(*sym), Some(s.as_str()));
+            assert_eq!(cloned.resolve(*sym), Some(s.as_str()));
+        }
+    }
+
+    #[test]
+    fn asset_id_parse_eip55_cache_eviction_and_fail_closed_invalid_checksums() {
+        use alloy_primitives::Address;
+
+        use super::{AssetId, AssetKind, eip55_parse_cache_bucket, parse_eip55_address};
+        use crate::Chain;
+
+        // 1. Cache hit, miss, and full wrap-around eviction across 300 distinct addresses (> 2x 128 slots).
+        let mut valid_samples: Vec<(Address, String, String)> = Vec::with_capacity(300);
+        for i in 0_u16..300 {
+            let mut raw = [0_u8; 20];
+            let hi = u8::try_from(i >> 8).unwrap_or(0);
+            let lo = u8::try_from(i & 0xff).unwrap_or(0);
+            raw[0] = lo.wrapping_mul(37).wrapping_add(11);
+            raw[10] = lo.wrapping_mul(73).wrapping_add(5);
+            raw[18] = hi;
+            raw[19] = lo;
+            let addr = Address::from(raw);
+            let checksum = addr.to_checksum(None);
+            let asset_str = format!("8453:{checksum}");
+            valid_samples.push((addr, checksum, asset_str));
+        }
+
+        // Pass 1 (populates + evicts slots) and Pass 2 (exercises re-population + cache hits).
+        for _pass in 0_u8..2 {
+            for (addr, checksum, asset_str) in &valid_samples {
+                let expected = Address::parse_checksummed(checksum, None).unwrap();
+                assert_eq!(expected, *addr);
+                assert_eq!(parse_eip55_address(checksum).unwrap(), expected);
+                assert_eq!(parse_eip55_address(checksum).unwrap(), expected);
+                assert_eq!(
+                    AssetId::parse(asset_str).unwrap(),
+                    AssetId::erc20(Chain::Base, expected)
+                );
+            }
+        }
+
+        // 2. Explicit same-bucket 5-way collision in the 32x4-way cache must evict cleanly and never alias.
+        let (addr_a, checksum_a, _) = valid_samples.first().expect("non-empty sample list");
+        let bucket_a =
+            eip55_parse_cache_bucket(<&[u8; 42]>::try_from(checksum_a.as_bytes()).unwrap());
+        let same_bucket: Vec<&(Address, String, String)> = valid_samples
+            .iter()
+            .skip(1)
+            .filter(|(_, cs, _)| {
+                eip55_parse_cache_bucket(<&[u8; 42]>::try_from(cs.as_bytes()).unwrap()) == bucket_a
+            })
+            .take(5)
+            .collect();
+        assert!(
+            same_bucket.len() >= 4,
+            "300 distinct addresses must produce >=4 same-bucket collisions in 32 buckets"
+        );
+        assert_eq!(parse_eip55_address(checksum_a).unwrap(), *addr_a);
+        for (other_addr, other_cs, _) in &same_bucket {
+            assert_ne!(*addr_a, *other_addr);
+            assert_eq!(parse_eip55_address(other_cs).unwrap(), *other_addr);
+        }
+        assert_eq!(parse_eip55_address(checksum_a).unwrap(), *addr_a);
+
+        // 3. Invalid checksum variants (lowercase, uppercase, single-char case flip on an
+        //    already-cached valid address) MUST be rejected and NEVER cached.
+        let target_cs = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+        let target_addr = Address::parse_checksummed(target_cs, None).unwrap();
+        assert_eq!(parse_eip55_address(target_cs).unwrap(), target_addr);
+
+        let all_lower = target_cs.to_ascii_lowercase();
+        let hex_body = target_cs.strip_prefix("0x").expect("0x prefix");
+        let all_upper = format!("0x{}", hex_body.to_ascii_uppercase());
+        let mut flipped = target_cs.as_bytes().to_vec();
+        // Flip first alphabetic hex char ('f' -> 'F') to break EIP-55 checksum by 1 bit.
+        let alpha_pos = flipped
+            .iter()
+            .enumerate()
+            .skip(2)
+            .find(|&(_, b)| b.is_ascii_alphabetic())
+            .map(|(idx, _)| idx)
+            .expect("target address contains alphabetic hex char");
+        if let Some(byte) = flipped.get_mut(alpha_pos) {
+            *byte ^= 0x20;
+        }
+        let single_flip = String::from_utf8(flipped).unwrap();
+
+        let invalid_cases = [
+            all_lower.as_str(),
+            all_upper.as_str(),
+            single_flip.as_str(),
+            "",
+            "0x",
+            "833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // missing 0x
+            "0X833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // uppercase 0X
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291", // 41 chars
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA029130", // 43 chars
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291g", // non-hex char
+        ];
+
+        for bad in invalid_cases {
+            assert!(Address::parse_checksummed(bad, None).is_err(), "ref {bad}");
+            assert!(parse_eip55_address(bad).is_err(), "1st reject {bad}");
+            assert!(parse_eip55_address(bad).is_err(), "2nd reject {bad}");
+            let bad_asset = format!("8453:{bad}");
+            assert!(AssetId::parse(&bad_asset).is_err(), "asset {bad_asset}");
+        }
+
+        // Valid cached entry must remain unaffected after failed invalid attempts.
+        let parsed = AssetId::parse(&format!("8453:{target_cs}")).unwrap();
+        assert_eq!(parsed.kind, AssetKind::Erc20(target_addr));
     }
 }

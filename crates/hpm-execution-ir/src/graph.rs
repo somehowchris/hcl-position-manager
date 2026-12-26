@@ -92,34 +92,13 @@ pub enum IrError {
 
 /// Flat contiguous arena storing all SSA nodes, typed values, edges, ABI output aliases, and
 /// interned symbols (zero `Box` per node, zero unchecked indexing, zero `.clone()` in traversal).
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActionGraph {
     nodes: Vec<IrNode>,
     values: Vec<IrValue>,
     edges: Vec<IrEdge>,
     output_aliases: BTreeMap<(NodeId, String), ValueId>,
     strings: StringPool,
-}
-
-impl Clone for ActionGraph {
-    fn clone(&self) -> Self {
-        // StringPool is intentionally reconstructed only on explicit ActionGraph clone.
-        let mut strings = StringPool::new();
-        for idx in 0..self.strings.len() {
-            if let Ok(sym_u32) = u32::try_from(idx)
-                && let Some(s) = self.strings.resolve(hpm_domain::Sym(sym_u32))
-            {
-                let _ = strings.intern(s);
-            }
-        }
-        Self {
-            nodes: self.nodes.clone(),
-            values: self.values.clone(),
-            edges: self.edges.clone(),
-            output_aliases: self.output_aliases.clone(),
-            strings,
-        }
-    }
 }
 
 impl ActionGraph {
@@ -1257,5 +1236,46 @@ mod tests {
             .write_str(&usdc_base.to_string())
             .write_u8(0);
         assert_eq!(actual_ent.finalize(), expected_ent.finalize());
+    }
+
+    #[test]
+    fn action_graph_clone_preserves_bit_exact_strings_and_isolates_mutations() {
+        let mut graph = ActionGraph::new();
+        let mut expected_syms = Vec::with_capacity(2_048);
+        for i in 0_u32..2_048 {
+            let label = format!("base.pool_{i:04}.op_{}", i % 23);
+            let sym = graph.strings_mut().intern(&label).expect("intern");
+            expected_syms.push((label, sym));
+        }
+
+        let mut cloned = graph.clone();
+        assert_eq!(
+            cloned, graph,
+            "derived ActionGraph::clone must produce an equal graph"
+        );
+        for (label, sym) in &expected_syms {
+            assert_eq!(cloned.strings().resolve(*sym), Some(label.as_str()));
+            assert_eq!(
+                cloned.strings_mut().intern(label).expect("re-intern"),
+                *sym,
+                "cloned ActionGraph StringPool must keep identical Sym lookup table"
+            );
+        }
+
+        // Mutating the clone must never corrupt the original graph or its string pool.
+        let extra = cloned
+            .strings_mut()
+            .intern("only_in_cloned_graph")
+            .expect("intern extra");
+        assert_eq!(
+            cloned.strings().resolve(extra),
+            Some("only_in_cloned_graph")
+        );
+        assert_eq!(
+            graph.strings().resolve(extra),
+            None,
+            "original ActionGraph must remain untouched after clone mutation"
+        );
+        assert_ne!(cloned, graph);
     }
 }
