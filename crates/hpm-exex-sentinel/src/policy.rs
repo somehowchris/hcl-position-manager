@@ -5311,45 +5311,56 @@ skipped_block "with_comments" {{
 
         // P2 #2 regression: decomposed Unicode identifiers (combining marks Mn/Mc, connector
         // punctuation Pc, non-ASCII digits Nd) in both skipped blocks and protect references.
-        let unicode_ident_hcl = concat!(
-            "skipped_cafe\u{0301} \"label\" {\n",
-            "  combining_mn\u{0301}\u{0308} = 1\n",
-            "  combining_mc_\u{0903} = 2\n",
-            "  connector_pc\u{203F}end = 3\n",
-            "  digit_nd_\u{0660} = 4\n",
-            "  for\u{0301} = 5\n",
-            "}\n",
-            "policy \"protect\" \"cafe\u{0301}_shield\" {\n",
-            "  version      = \"1.0.0\"\n",
-            "  risk_mandate = risk_mandate.guard_cafe\u{0301}\n",
-            "  scope {\n",
-            "    positions       = [position.vault_cafe\u{0301}, position.pool\u{203F}\u{0660}]\n",
-            "    base_currency   = asset.usdc_cafe\u{0301}\n",
-            "    exit_sink_asset = asset.usdc_cafe\u{0301}\n",
-            "    exit_recipient  = \"holder\"\n",
-            "  }\n",
-            "  triggers {\n",
-            "    pool_reserve_drain {\n",
-            "      max_reserve_drain_bps = bps(1500)\n",
-            "    }\n",
-            "  }\n",
-            "}\n",
+        let mn_acute = char::from_u32(0x0301).expect("combining acute accent");
+        let mn_diaeresis = char::from_u32(0x0308).expect("combining diaeresis");
+        let mc_visarga = char::from_u32(0x0903).expect("devanagari visarga");
+        let pc_undertie = char::from_u32(0x203F).expect("undertie connector");
+        let nd_zero = char::from_u32(0x0660).expect("arabic-indic digit zero");
+        let cafe = format!("cafe{mn_acute}");
+        let pool_id = format!("pool{pc_undertie}{nd_zero}");
+        let unicode_ident_hcl = format!(
+            r#"skipped_{cafe} "label" {{
+  combining_mn{mn_acute}{mn_diaeresis} = 1
+  combining_mc_{mc_visarga} = 2
+  connector_pc{pc_undertie}end = 3
+  digit_nd_{nd_zero} = 4
+  for{mn_acute} = 5
+}}
+policy "protect" "{cafe}_shield" {{
+  version      = "1.0.0"
+  risk_mandate = risk_mandate.guard_{cafe}
+  scope {{
+    positions       = [position.vault_{cafe}, position.{pool_id}]
+    base_currency   = asset.usdc_{cafe}
+    exit_sink_asset = asset.usdc_{cafe}
+    exit_recipient  = "holder"
+  }}
+  triggers {{
+    pool_reserve_drain {{
+      max_reserve_drain_bps = bps(1500)
+    }}
+  }}
+}}
+"#
         );
-        assert_differential_parity("unicode_combining_and_connector_idents", unicode_ident_hcl);
-        let parsed = parse_protect_policies_hcl(unicode_ident_hcl)
+        assert_differential_parity("unicode_combining_and_connector_idents", &unicode_ident_hcl);
+        let parsed = parse_protect_policies_hcl(&unicode_ident_hcl)
             .expect("decomposed Unicode identifiers must parse");
         let policy = parsed.first().expect("one policy");
-        assert_eq!(policy.risk_mandate_ref, "risk_mandate.guard_cafe\u{0301}");
+        assert_eq!(
+            policy.risk_mandate_ref,
+            format!("risk_mandate.guard_{cafe}")
+        );
         assert_eq!(
             policy.scope.positions,
             vec![
-                "position.vault_cafe\u{0301}".to_owned(),
-                "position.pool\u{203F}\u{0660}".to_owned(),
+                format!("position.vault_{cafe}"),
+                format!("position.{pool_id}"),
             ]
         );
 
         // Combining mark at identifier start is NOT valid XID_Start -> must fail E9100 matching hcl-edit.
-        let invalid_start = format!("\u{0301}bad = 1\n{SAMPLE_POLICY_HCL}");
+        let invalid_start = format!("{mn_acute}bad = 1\n{SAMPLE_POLICY_HCL}");
         assert_differential_parity("combining_mark_at_ident_start", &invalid_start);
         assert_eq!(
             parse_protect_policies_hcl(&invalid_start)
@@ -5404,22 +5415,22 @@ skipped_block "with_comments" {{
         }
 
         // Spot-check tricky Unicode classes directly through `hcl_edit::parser::parse_body`.
-        for (ch, expect_start, expect_continue) in [
-            ('\u{0301}', false, true),   // Mn combining acute accent
-            ('\u{0903}', false, true),   // Mc Devanagari visarga
-            ('\u{203F}', false, true),   // Pc undertie connector punctuation
-            ('\u{0660}', false, true),   // Nd Arabic-Indic digit zero
-            ('\u{03B1}', true, true),    // Ll Greek alpha
-            ('\u{00A0}', false, false),  // Zs non-breaking space
-            ('\u{2014}', false, false),  // Pd em-dash
-            ('\u{1F680}', false, false), // So rocket emoji
+        for (scalar, expect_start, expect_continue) in [
+            (0x0301_u32, false, true),   // Mn combining acute accent
+            (0x0903_u32, false, true),   // Mc Devanagari visarga
+            (0x203F_u32, false, true),   // Pc undertie connector punctuation
+            (0x0660_u32, false, true),   // Nd Arabic-Indic digit zero
+            (0x03B1_u32, true, true),    // Ll Greek alpha
+            (0x00A0_u32, false, false),  // Zs non-breaking space
+            (0x2014_u32, false, false),  // Pd em-dash
+            (0x1F680_u32, false, false), // So rocket emoji
         ] {
+            let ch = char::from_u32(scalar).expect("valid Unicode scalar");
             let start_doc = format!("{ch}x = 1\n");
             assert_eq!(
                 hcl_edit::parser::parse_body(&start_doc).is_ok(),
                 expect_start,
-                "parse_body start parity for U+{:04X}",
-                u32::from(ch)
+                "parse_body start parity for U+{scalar:04X}"
             );
             assert_eq!(is_unicode_ident_start(ch), expect_start);
 
@@ -5427,8 +5438,7 @@ skipped_block "with_comments" {{
             assert_eq!(
                 hcl_edit::parser::parse_body(&cont_doc).is_ok(),
                 expect_continue,
-                "parse_body continue parity for U+{:04X}",
-                u32::from(ch)
+                "parse_body continue parity for U+{scalar:04X}"
             );
             assert_eq!(is_unicode_ident_continue(ch), expect_continue);
         }
