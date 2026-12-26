@@ -110,6 +110,14 @@ pub async fn hydrate_discovered_route_pools(
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
 
+/// Initial concurrent wave size when walking backwards for a reorg common ancestor so shallow
+/// `1..=8`-block reorgs never over-fetch canonical headers.
+const REORG_ANCESTOR_INITIAL_WAVE: usize = 8;
+
+/// Subsequent concurrent wave size for deep reorg ancestor discovery once the initial shallow
+/// wave misses.
+const REORG_ANCESTOR_DEEP_WAVE: usize = 32;
+
 /// Default block interval between crash-atomic `.rkyv` disk checkpoints during RPC delta sync.
 ///
 /// Every block still commits atomically to `RedbJournal` immediately, and startup/reopen
@@ -893,6 +901,58 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(Some(report))
     }
 
+    async fn find_common_ancestor_in_journal(
+        &self,
+        chain: Chain,
+        local_tip: u64,
+        min_search: u64,
+    ) -> Result<Option<(u64, B256)>, IndexerError> {
+        // Load every journaled header in `[min_search..=local_tip]` in ONE `redb` range scan and
+        // inspect strictly in descending block order (skipping missing journal heights identically
+        // to per-block `block_header` lookups).
+        let mut local_headers = self
+            .store
+            .journal()
+            .block_headers_range(chain, min_search, local_tip)?;
+        local_headers.reverse();
+
+        let mut offset = 0_usize;
+        while offset < local_headers.len() {
+            let wave_len = if offset == 0 {
+                REORG_ANCESTOR_INITIAL_WAVE
+            } else {
+                REORG_ANCESTOR_DEEP_WAVE
+            };
+            let end = offset.saturating_add(wave_len).min(local_headers.len());
+            let Some(wave) = local_headers.get(offset..end) else {
+                break;
+            };
+            let heights: Vec<u64> = wave.iter().map(|hdr| hdr.block_number).collect();
+            let remote_headers = self
+                .client
+                .fetch_snapshot_headers_by_number(chain, &heights)
+                .await
+                .map_err(IndexerError::Rpc)?;
+
+            // Enforce exact descending precedence: a match on a higher block returns immediately
+            // before inspecting errors on lower blocks, while an error on a higher block fails
+            // closed before considering lower blocks.
+            for (local_hdr, remote_res) in wave.iter().zip(remote_headers) {
+                match remote_res {
+                    Ok(Some(canonical_hdr)) => {
+                        if canonical_hdr.block_hash == local_hdr.block_hash.to_b256() {
+                            return Ok(Some((local_hdr.block_number, canonical_hdr.block_hash)));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(IndexerError::Rpc(err)),
+                }
+            }
+            offset = end;
+        }
+        Ok(None)
+    }
+
     async fn rollback_to_common_ancestor(
         &self,
         chain: Chain,
@@ -900,31 +960,9 @@ impl<'a> DeltaSyncEngine<'a> {
     ) -> Result<ReorgRecoveryReport, IndexerError> {
         let local_tip = working.header.block_number;
         let min_search = local_tip.saturating_sub(self.config.max_reorg_depth);
-        let mut cursor = local_tip;
-
-        let mut found_ancestor: Option<(u64, B256)> = None;
-        loop {
-            if let Some(journal_hdr) = self.store.journal().block_header(chain, cursor)? {
-                match self
-                    .client
-                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(cursor))
-                    .await
-                {
-                    Ok(canonical_hdr) => {
-                        if canonical_hdr.block_hash == journal_hdr.block_hash.to_b256() {
-                            found_ancestor = Some((cursor, canonical_hdr.block_hash));
-                            break;
-                        }
-                    }
-                    Err(hpm_rpc::RpcError::BlockNotFound { .. }) => {}
-                    Err(err) => return Err(IndexerError::Rpc(err)),
-                }
-            }
-            if cursor <= min_search || cursor == 0 {
-                break;
-            }
-            cursor = cursor.saturating_sub(1);
-        }
+        let found_ancestor = self
+            .find_common_ancestor_in_journal(chain, local_tip, min_search)
+            .await?;
 
         let Some((ancestor_block, ancestor_hash)) = found_ancestor else {
             return Err(IndexerError::DeepReorgBeyondJournal {
@@ -8824,6 +8862,460 @@ mod pipeline_batch_tests {
         assert!(
             !(aux_with_tick.clmm_tick_net_deltas.is_empty()
                 && aux_with_tick.extended_pool_deltas.is_empty())
+        );
+    }
+}
+
+#[cfg(test)]
+mod reorg_rollback_concurrent_tests {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use parking_lot::Mutex;
+    use redb::TableDefinition;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::*;
+    use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshotHeader};
+
+    fn fork_hash(fork: u8, height: u64) -> B256 {
+        let mut raw = [0_u8; 32];
+        raw[0] = fork;
+        let bytes = height.to_be_bytes();
+        let mut idx = 0_usize;
+        while idx < bytes.len() {
+            if let (Some(dst), Some(src)) = (raw.get_mut(24 + idx), bytes.get(idx)) {
+                *dst = *src;
+            }
+            idx += 1;
+        }
+        B256::from(raw)
+    }
+
+    struct ReorgMockControls {
+        ancestor: AtomicU64,
+        not_found_above: AtomicU64,
+        fail_block: AtomicU64,
+        delay_ms: AtomicU64,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        total_calls: AtomicUsize,
+        probed_heights: Mutex<Vec<u64>>,
+        record_probes: AtomicBool,
+    }
+
+    impl ReorgMockControls {
+        fn new(ancestor: u64) -> Self {
+            Self {
+                ancestor: AtomicU64::new(ancestor),
+                not_found_above: AtomicU64::new(u64::MAX),
+                fail_block: AtomicU64::new(u64::MAX),
+                delay_ms: AtomicU64::new(0),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                total_calls: AtomicUsize::new(0),
+                probed_heights: Mutex::new(Vec::new()),
+                record_probes: AtomicBool::new(true),
+            }
+        }
+
+        fn reset_metrics(&self) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+            self.total_calls.store(0, Ordering::SeqCst);
+            self.probed_heights.lock().clear();
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process HTTP/1.1 mock JSON-RPC server supporting reorg, BlockNotFound, and error injection"
+    )]
+    async fn spawn_reorg_mock(chain: Chain, controls: Arc<ReorgMockControls>) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let controls = Arc::clone(&controls);
+                tokio::spawn(async move {
+                    let mut read = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    while let Ok(size) = read.read_line(&mut line).await {
+                        if size == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse::<usize>().ok();
+                        }
+                        line.clear();
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if read.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let hex_num = req
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("0x0");
+                    let height =
+                        u64::from_str_radix(hex_num.trim_start_matches("0x"), 16).unwrap_or(0);
+
+                    controls.total_calls.fetch_add(1, Ordering::SeqCst);
+                    if controls.record_probes.load(Ordering::SeqCst) {
+                        controls.probed_heights.lock().push(height);
+                    }
+                    let delay = controls.delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        let active = controls.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        controls.max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        controls.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+
+                    let resp = if height == controls.fail_block.load(Ordering::SeqCst) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "injected canonicality failure" }
+                        })
+                    } else if height > controls.not_found_above.load(Ordering::SeqCst) {
+                        json!({"jsonrpc": "2.0", "id": id, "result": null})
+                    } else {
+                        let anc = controls.ancestor.load(Ordering::SeqCst);
+                        let (hash, parent) = if height <= anc {
+                            (
+                                fork_hash(0xaa, height),
+                                fork_hash(0xaa, height.saturating_sub(1)),
+                            )
+                        } else if height == anc + 1 {
+                            (fork_hash(0xbb, height), fork_hash(0xaa, anc))
+                        } else {
+                            (fork_hash(0xbb, height), fork_hash(0xbb, height - 1))
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "number": format!("0x{height:x}"),
+                                "hash": hash,
+                                "parentHash": parent,
+                                "nonce": "0x0000000000000000",
+                                "sha3Uncles": B256::ZERO,
+                                "logsBloom": format!("0x{}", "00".repeat(256)),
+                                "transactionsRoot": B256::ZERO,
+                                "stateRoot": B256::repeat_byte(0x22),
+                                "receiptsRoot": B256::ZERO,
+                                "miner": Address::ZERO,
+                                "difficulty": "0x0",
+                                "extraData": "0x",
+                                "gasLimit": "0x1c9c380",
+                                "gasUsed": "0x0",
+                                "timestamp": format!("0x{:x}", 1_700_000_000 + height * 12),
+                                "baseFeePerGas": "0x3b9aca00",
+                                "mixHash": B256::repeat_byte(0x33),
+                                "transactions": [],
+                                "uncles": []
+                            }
+                        })
+                    };
+                    let body_str = resp.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            chain.chain_id().0
+        ))
+        .unwrap()
+    }
+
+    fn seed_fork_a_journal(
+        dir: &std::path::Path,
+        chain: Chain,
+        base_blk: u64,
+        tip_blk: u64,
+    ) -> (IndexerStore, PoolSnapshot) {
+        let store = IndexerStore::open(dir).unwrap();
+        let make_snap = |blk: u64| {
+            PoolSnapshot::new(
+                PoolSnapshotHeader {
+                    chain_id: chain.chain_id().0,
+                    block_number: blk,
+                    block_hash: B256Bytes::from(fork_hash(0xaa, blk)),
+                    parent_hash: B256Bytes::from(fork_hash(0xaa, blk.saturating_sub(1))),
+                    state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                    timestamp: 1_700_000_000 + blk * 12,
+                },
+                Vec::new(),
+                PoolGraphCsr::build(0, &[], Vec::new()).unwrap(),
+                PoolBitmaps::default(),
+            )
+        };
+        let _ = store.publish_snapshot(chain, make_snap(base_blk)).unwrap();
+
+        for blk in base_blk..=tip_blk {
+            let h = fork_hash(0xaa, blk);
+            let p = fork_hash(0xaa, blk.saturating_sub(1));
+            let hdr = BlockHeaderRecord {
+                block_number: blk,
+                block_hash: B256Bytes::from(h),
+                parent_hash: B256Bytes::from(p),
+                state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                timestamp: 1_700_000_000 + blk * 12,
+                base_fee_per_gas: 1_000_000_000,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: blk,
+                block_hash: B256Bytes::from(h),
+                parent_hash: B256Bytes::from(p),
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let aux = ReversibleAuxiliaryDelta {
+                block_number: blk,
+                block_hash: B256Bytes::from(h),
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
+                structural_swap: None,
+            };
+            store
+                .append_block_delta_atomic(chain, hdr, &delta, &aux)
+                .unwrap();
+        }
+        let tip_snap = make_snap(tip_blk);
+        let _ = store.publish_snapshot(chain, tip_snap.clone()).unwrap();
+        (store, tip_snap)
+    }
+
+    fn test_rpc_client(chain: Chain, url: Url) -> ErpcClient {
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(chain, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        ErpcClient::new(cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_shallow_caps_initial_wave_to_eight_rpcs() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_059));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // 65 journaled blocks (1_000..=1_064), shallow reorg of depth 5 -> ancestor = 1_059.
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, mut working) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_064);
+        let engine = DeltaSyncEngine::new(
+            &client,
+            &store,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        controls.reset_metrics();
+        let report = engine
+            .rollback_to_common_ancestor(chain, &mut working)
+            .await
+            .unwrap();
+        assert_eq!(report.rolled_back_from_block, 1_064);
+        assert_eq!(report.common_ancestor_block, 1_059);
+        assert_eq!(report.common_ancestor_hash, fork_hash(0xaa, 1_059));
+        assert_eq!(report.unwound_blocks, 5);
+        assert_eq!(working.header.block_number, 1_059);
+        assert!(
+            controls.total_calls.load(Ordering::SeqCst) <= 8,
+            "shallow rollback (D<=8) must issue <= 8 RPCs, observed {}",
+            controls.total_calls.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_deep_reorg_64_blocks_uses_concurrent_waves() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_016));
+        controls.delay_ms.store(6, Ordering::SeqCst);
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // 81 journaled blocks (1_000..=1_080), deep reorg of depth 64 -> ancestor = 1_016.
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, mut working) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_080);
+        let engine = DeltaSyncEngine::new(
+            &client,
+            &store,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        controls.reset_metrics();
+        let report = engine
+            .rollback_to_common_ancestor(chain, &mut working)
+            .await
+            .unwrap();
+        assert_eq!(report.rolled_back_from_block, 1_080);
+        assert_eq!(report.common_ancestor_block, 1_016);
+        assert_eq!(report.common_ancestor_hash, fork_hash(0xaa, 1_016));
+        assert_eq!(report.unwound_blocks, 64);
+        assert_eq!(working.header.block_number, 1_016);
+        assert!(
+            controls.max_in_flight.load(Ordering::SeqCst) >= 4,
+            "deep rollback must issue concurrent waves (>= 4 in flight), observed {}",
+            controls.max_in_flight.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_preserves_error_precedence_and_block_not_found() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_018));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // Case 1: Higher block (1_018) matches while lower block (1_015) in the SAME 8-block wave
+        //         returns an RPC error -> match MUST win (serial parity)!
+        let tmp1 = tempfile::tempdir().unwrap();
+        let (store1, mut working1) = seed_fork_a_journal(tmp1.path(), chain, 1_000, 1_020);
+        let engine1 = DeltaSyncEngine::new(
+            &client,
+            &store1,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+        controls.fail_block.store(1_015, Ordering::SeqCst);
+        let report = engine1
+            .rollback_to_common_ancestor(chain, &mut working1)
+            .await
+            .unwrap();
+        assert_eq!(report.common_ancestor_block, 1_018);
+        assert_eq!(report.unwound_blocks, 2);
+
+        // Case 2: Strictly higher block (1_019) returns an RPC error while lower block (1_018)
+        //         matches -> MUST fail closed with IndexerError::Rpc (never skip higher error)!
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (store2, mut working2) = seed_fork_a_journal(tmp2.path(), chain, 1_000, 1_020);
+        let engine2 = DeltaSyncEngine::new(
+            &client,
+            &store2,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+        controls.fail_block.store(1_019, Ordering::SeqCst);
+        let err = engine2
+            .rollback_to_common_ancestor(chain, &mut working2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed { .. })
+            ),
+            "error on higher block must fail closed, got {err:?}"
+        );
+
+        // Case 3: Shorter canonical fork (blocks 1_020 & 1_019 return BlockNotFound/null) skips
+        //         missing canonical tips and still rolls back cleanly to 1_018.
+        controls.fail_block.store(u64::MAX, Ordering::SeqCst);
+        controls.not_found_above.store(1_018, Ordering::SeqCst);
+        let report_short = engine2
+            .rollback_to_common_ancestor(chain, &mut working2)
+            .await
+            .unwrap();
+        assert_eq!(report_short.common_ancestor_block, 1_018);
+        assert_eq!(report_short.unwound_blocks, 2);
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_skips_missing_journal_header_gaps_with_zero_rpcs() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_004));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // Seed blocks 1_000..=1_006, close store, delete block 1_002 from `blocks` table to create
+        // an interior journal gap inside `[min_search=878..=1_006]`, and reopen store!
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let (_store, _snap) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_006);
+        }
+        {
+            let db = redb::Database::open(tmp.path().join("index.redb")).unwrap();
+            let blocks_table: TableDefinition<'static, (u64, u64), &'static [u8]> =
+                TableDefinition::new("blocks");
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut table = wtxn.open_table(blocks_table).unwrap();
+                let _ = table.remove((chain.chain_id().0, 1_002)).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let reopened = IndexerStore::open(tmp.path()).unwrap();
+        let mut working = PoolSnapshot::clone(reopened.active_snapshot(chain).unwrap().as_ref());
+        let engine = DeltaSyncEngine::new(
+            &client,
+            &reopened,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        controls.reset_metrics();
+        let report = engine
+            .rollback_to_common_ancestor(chain, &mut working)
+            .await
+            .unwrap();
+        assert_eq!(report.common_ancestor_block, 1_004);
+        assert_eq!(report.unwound_blocks, 2);
+
+        let probed = controls.probed_heights.lock().clone();
+        assert!(
+            !probed.contains(&1_002),
+            "missing interior journal height 1_002 must never be probed via RPC: {probed:?}"
+        );
+        assert!(
+            probed.iter().all(|&h| h >= 1_000),
+            "missing heights below earliest journaled block must never be probed: {probed:?}"
         );
     }
 }

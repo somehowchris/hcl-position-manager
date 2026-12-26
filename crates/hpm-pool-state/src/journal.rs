@@ -246,6 +246,64 @@ impl RedbJournal {
         Ok(Some(header))
     }
 
+    /// Loads all journaled [`BlockHeaderRecord`] entries for `chain` within the inclusive range
+    /// `from_block..=to_block` in ascending block-number order using a single `redb` read
+    /// transaction.
+    ///
+    /// Returns an empty vector immediately without scanning when `from_block > to_block`. Any
+    /// missing heights (gaps) inside `from_block..=to_block` are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`], [`PoolStateError::Archive`], or
+    /// [`PoolStateError::JournalIntegrity`] if a stored entry violates chain/height bounds or its
+    /// archived `block_number` disagrees with its table key.
+    pub fn block_headers_range(
+        &self,
+        chain: Chain,
+        from_block: u64,
+        to_block: u64,
+    ) -> Result<Vec<BlockHeaderRecord>, PoolStateError> {
+        if from_block > to_block {
+            return Ok(Vec::new());
+        }
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let table = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+
+        let cap = usize::try_from(to_block.saturating_sub(from_block).saturating_add(1))
+            .unwrap_or(256)
+            .min(256);
+        let mut headers = Vec::with_capacity(cap);
+        let range = table
+            .range((cid, from_block)..=(cid, to_block))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+
+        for entry_res in range {
+            let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let (stored_cid, stored_height) = k.value();
+            if stored_cid != cid || stored_height < from_block || stored_height > to_block {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "block_headers_range key ({stored_cid}, {stored_height}) outside ({cid}, {from_block}..={to_block})"
+                )));
+            }
+            let header = decode_header(v.value())?;
+            if header.block_number != stored_height {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "stored header block_number {} != key {stored_height}",
+                    header.block_number
+                )));
+            }
+            headers.push(header);
+        }
+        Ok(headers)
+    }
+
     /// Returns the latest journaled [`BlockHeaderRecord`] for `chain`, if any.
     ///
     /// # Errors
@@ -1584,4 +1642,175 @@ pub fn apply_reverse_deltas(
     snapshot.aero_cl = staged_aero;
     snapshot.uni_v4.clmm = staged_v4;
     Ok(())
+}
+
+#[cfg(test)]
+mod block_headers_range_tests {
+    use alloy_primitives::B256;
+
+    use super::*;
+
+    fn test_hash(tag: u8, height: u64) -> B256Bytes {
+        let mut raw = [0_u8; 32];
+        raw[0] = tag;
+        let bytes = height.to_be_bytes();
+        let mut idx = 0_usize;
+        while idx < bytes.len() {
+            if let (Some(dst), Some(src)) = (raw.get_mut(24 + idx), bytes.get(idx)) {
+                *dst = *src;
+            }
+            idx += 1;
+        }
+        B256Bytes::from(B256::from(raw))
+    }
+
+    fn append_chain_headers(journal: &RedbJournal, chain: Chain, tag: u8, start: u64, end: u64) {
+        for blk in start..=end {
+            let hash = test_hash(tag, blk);
+            let parent = test_hash(tag, blk.saturating_sub(1));
+            let hdr = BlockHeaderRecord {
+                block_number: blk,
+                block_hash: hash,
+                parent_hash: parent,
+                state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                timestamp: 1_700_000_000 + blk * 12,
+                base_fee_per_gas: 1_000_000_000,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: blk,
+                block_hash: hash,
+                parent_hash: parent,
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            journal.append_block_delta(chain, hdr, &delta).unwrap();
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test verifying multi-chain isolation, empty/inverted bounds, gaps, and integrity failures"
+    )]
+    fn block_headers_range_enforces_multichain_isolation_bounds_and_gaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = RedbJournal::open(&tmp.path().join("range.redb")).unwrap();
+
+        // Empty journal & inverted bounds return empty cleanly.
+        assert!(
+            journal
+                .block_headers_range(Chain::EthereumMainnet, 0, 100)
+                .unwrap()
+                .is_empty(),
+            "empty journal must return empty range"
+        );
+        assert!(
+            journal
+                .block_headers_range(Chain::EthereumMainnet, 50, 49)
+                .unwrap()
+                .is_empty(),
+            "inverted bounds must return empty range"
+        );
+
+        // Populate all four chains across overlapping heights to verify strict chain_id boundaries.
+        append_chain_headers(&journal, Chain::EthereumMainnet, 0x01, 100, 110);
+        append_chain_headers(&journal, Chain::Optimism, 0x0a, 95, 115);
+        append_chain_headers(&journal, Chain::Base, 0x84, 100, 105);
+        append_chain_headers(&journal, Chain::ArbitrumOne, 0xa4, 102, 108);
+
+        // Inverted bounds still return empty even when rows exist.
+        assert!(
+            journal
+                .block_headers_range(Chain::EthereumMainnet, 108, 102)
+                .unwrap()
+                .is_empty(),
+            "inverted bounds on populated journal must return empty"
+        );
+
+        // Full-range scan (0..=u64::MAX) must never bleed adjacent chain_ids in.
+        let eth_all = journal
+            .block_headers_range(Chain::EthereumMainnet, 0, u64::MAX)
+            .unwrap();
+        assert_eq!(eth_all.len(), 11);
+        assert_eq!(
+            eth_all.iter().map(|h| h.block_number).collect::<Vec<_>>(),
+            (100_u64..=110).collect::<Vec<_>>()
+        );
+        for hdr in &eth_all {
+            assert_eq!(hdr.block_hash, test_hash(0x01, hdr.block_number));
+        }
+
+        let base_slice = journal.block_headers_range(Chain::Base, 101, 104).unwrap();
+        assert_eq!(
+            base_slice
+                .iter()
+                .map(|h| h.block_number)
+                .collect::<Vec<_>>(),
+            vec![101, 102, 103, 104]
+        );
+        for hdr in &base_slice {
+            assert_eq!(hdr.block_hash, test_hash(0x84, hdr.block_number));
+        }
+
+        // Exact single-block range & out-of-bounds range.
+        let single = journal
+            .block_headers_range(Chain::ArbitrumOne, 105, 105)
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.first().map(|h| h.block_number), Some(105));
+        assert!(
+            journal
+                .block_headers_range(Chain::ArbitrumOne, 200, 300)
+                .unwrap()
+                .is_empty(),
+            "disjoint range must return empty"
+        );
+
+        // Introduce an explicit interior gap (remove block 104 and 107 from EthereumMainnet).
+        {
+            let wtxn = journal.db.begin_write().unwrap();
+            {
+                let mut blocks = wtxn.open_table(BLOCKS_TABLE).unwrap();
+                let cid = Chain::EthereumMainnet.chain_id().0;
+                let _ = blocks.remove((cid, 104)).unwrap();
+                let _ = blocks.remove((cid, 107)).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        let with_gaps = journal
+            .block_headers_range(Chain::EthereumMainnet, 102, 109)
+            .unwrap();
+        assert_eq!(
+            with_gaps.iter().map(|h| h.block_number).collect::<Vec<_>>(),
+            vec![102, 103, 105, 106, 108, 109]
+        );
+
+        // Corrupt a stored header's internal block_number -> must fail closed with JournalIntegrity.
+        {
+            let corrupt = BlockHeaderRecord {
+                block_number: 999,
+                block_hash: test_hash(0x01, 106),
+                parent_hash: test_hash(0x01, 105),
+                state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                timestamp: 1_700_000_000,
+                base_fee_per_gas: 1_000_000_000,
+            };
+            let raw = rkyv::to_bytes::<RkyvError>(&corrupt).unwrap();
+            let wtxn = journal.db.begin_write().unwrap();
+            {
+                let mut blocks = wtxn.open_table(BLOCKS_TABLE).unwrap();
+                let _ = blocks
+                    .insert((Chain::EthereumMainnet.chain_id().0, 106), raw.as_slice())
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        let err = journal
+            .block_headers_range(Chain::EthereumMainnet, 105, 108)
+            .unwrap_err();
+        assert!(
+            matches!(err, PoolStateError::JournalIntegrity(_)),
+            "mismatched archived block_number must return JournalIntegrity, got {err:?}"
+        );
+    }
 }

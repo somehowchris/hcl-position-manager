@@ -390,6 +390,62 @@ impl ErpcClient {
         Ok(snapshot_header(chain, &blk.header))
     }
 
+    /// Fetches block headers for every height in `heights` concurrently via bounded single-call
+    /// `eth_getBlockByNumber(height, false)` requests, preserving exact input order.
+    ///
+    /// Each slot resolves independently: missing blocks ([`RpcError::BlockNotFound`]) map to
+    /// `Ok(None)`, while transport or RPC failures stay isolated in that slot's `Err` rather than
+    /// aborting earlier slots so callers can enforce exact priority-order error precedence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`] if `chain` is not configured on this client.
+    /// Per-height upstream errors are returned inside the corresponding output slot.
+    pub async fn fetch_snapshot_headers_by_number(
+        &self,
+        chain: Chain,
+        heights: &[u64],
+    ) -> Result<Vec<Result<Option<SnapshotHeader>, RpcError>>, RpcError> {
+        let _ = self.client_for(chain)?;
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let [only] = heights {
+            let outcome = match self
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(*only))
+                .await
+            {
+                Ok(header) => Ok(Some(header)),
+                Err(RpcError::BlockNotFound { .. }) => Ok(None),
+                Err(err) => Err(err),
+            };
+            return Ok(vec![outcome]);
+        }
+
+        let mut ordered: Vec<Result<Option<SnapshotHeader>, RpcError>> =
+            (0..heights.len()).map(|_| Ok(None)).collect();
+        let mut fetches = stream::iter(heights.iter().copied().enumerate())
+            .map(|(idx, height)| async move {
+                let outcome = match self
+                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(height))
+                    .await
+                {
+                    Ok(header) => Ok(Some(header)),
+                    Err(RpcError::BlockNotFound { .. }) => Ok(None),
+                    Err(err) => Err(err),
+                };
+                (idx, outcome)
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some((idx, outcome)) = fetches.next().await {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = outcome;
+            }
+        }
+        Ok(ordered)
+    }
+
     /// Quotes execution gas and rollup DA inputs for `header` using chain RPC.
     ///
     /// The base fee and rollup data inputs are tied to the supplied hash. The node's live
@@ -3416,5 +3472,221 @@ mod tests {
                 "hot entry {hot} must survive bounded 25% partial eviction"
             );
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test covering concurrent order preservation, BlockNotFound->None mapping, and per-slot error isolation"
+    )]
+    async fn fetch_snapshot_headers_by_number_preserves_order_maps_missing_and_isolates_errors() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::types::RpcError;
+
+        let chain = Chain::Base;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight_c = Arc::clone(&in_flight);
+        let max_in_flight_c = Arc::clone(&max_in_flight);
+        let calls_c = Arc::clone(&calls);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let in_flight = Arc::clone(&in_flight_c);
+                let max_in_flight = Arc::clone(&max_in_flight_c);
+                let calls = Arc::clone(&calls_c);
+                tokio::spawn(async move {
+                    let mut read = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    while let Ok(size) = read.read_line(&mut line).await {
+                        if size == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse::<usize>().ok();
+                        }
+                        line.clear();
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if read.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let hex_num = req
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("0x0");
+                    let height =
+                        u64::from_str_radix(hex_num.trim_start_matches("0x"), 16).unwrap_or(0);
+
+                    // Reverse-stagger delays so later heights finish BEFORE earlier heights.
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    let delay_ms = match height {
+                        205 => 25,
+                        204 => 20,
+                        203 => 15,
+                        202 => 10,
+                        _ => 5,
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let resp = match height {
+                        // Missing block (null result) -> maps to Ok(None).
+                        203 => json!({"jsonrpc": "2.0", "id": id, "result": null}),
+                        // Upstream RPC error -> stays isolated in Err slot.
+                        201 => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "isolated slot error" }
+                        }),
+                        _ => {
+                            let mut hash_raw = [0_u8; 32];
+                            hash_raw[0] = 0x5c;
+                            let bytes = height.to_be_bytes();
+                            let mut i = 0_usize;
+                            while i < bytes.len() {
+                                if let (Some(dst), Some(src)) =
+                                    (hash_raw.get_mut(24 + i), bytes.get(i))
+                                {
+                                    *dst = *src;
+                                }
+                                i += 1;
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": format!("0x{height:x}"),
+                                    "hash": B256::from(hash_raw),
+                                    "parentHash": B256::repeat_byte(0x11),
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": B256::ZERO,
+                                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                                    "transactionsRoot": B256::ZERO,
+                                    "stateRoot": B256::repeat_byte(0x22),
+                                    "receiptsRoot": B256::ZERO,
+                                    "miner": Address::ZERO,
+                                    "difficulty": "0x0",
+                                    "extraData": "0x",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x0",
+                                    "timestamp": format!("0x{:x}", 1_700_000_000 + height),
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "mixHash": B256::repeat_byte(0x33),
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                        }
+                    };
+                    let body_str = resp.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            chain.chain_id().0
+        ))
+        .unwrap();
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(chain, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let client = ErpcClient::new(config).unwrap();
+
+        // Empty input issues zero RPC calls; unconfigured chain fails closed.
+        let empty = client
+            .fetch_snapshot_headers_by_number(chain, &[])
+            .await
+            .unwrap();
+        assert!(empty.is_empty(), "empty heights must return empty vec");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(
+                client
+                    .fetch_snapshot_headers_by_number(Chain::ArbitrumOne, &[200])
+                    .await,
+                Err(RpcError::UnconfiguredChain(Chain::ArbitrumOne))
+            ),
+            "unconfigured chain must return UnconfiguredChain"
+        );
+
+        // Descending mixed heights: [205 (ok), 204 (ok), 203 (null->None), 202 (ok), 201 (err), 200 (ok)].
+        let heights = [205_u64, 204, 203, 202, 201, 200];
+        let results = client
+            .fetch_snapshot_headers_by_number(chain, &heights)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), heights.len());
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 3,
+            "expected concurrent header fan-out >= 3, observed {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+
+        let mut iter = results.into_iter();
+        assert_eq!(
+            iter.next().unwrap().unwrap().map(|h| h.block_number),
+            Some(205)
+        );
+        assert_eq!(
+            iter.next().unwrap().unwrap().map(|h| h.block_number),
+            Some(204)
+        );
+        assert!(
+            iter.next().unwrap().unwrap().is_none(),
+            "BlockNotFound at height 203 must map to Ok(None)"
+        );
+        assert_eq!(
+            iter.next().unwrap().unwrap().map(|h| h.block_number),
+            Some(202)
+        );
+        assert!(
+            matches!(
+                iter.next().unwrap(),
+                Err(RpcError::RpcCallFailed {
+                    method: "eth_getBlockByNumber",
+                    ..
+                })
+            ),
+            "RPC error at height 201 must remain isolated in slot 4"
+        );
+        assert_eq!(
+            iter.next().unwrap().unwrap().map(|h| h.block_number),
+            Some(200)
+        );
     }
 }
