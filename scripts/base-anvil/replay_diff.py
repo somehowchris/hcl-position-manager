@@ -39,9 +39,8 @@ class _KeepAlivePool:
     """Thread-local persistent HTTP/HTTPS keep-alive connection pool (stdlib only).
 
     Preserves environment/system proxy discovery (`http_proxy`, `https_proxy`, `all_proxy`,
-    `no_proxy` / `NO_PROXY`, proxy credentials, and HTTPS CONNECT tunneling) by delegating
-    proxied targets to `urllib.request` while keeping direct/bypassed targets on persistent
-    keep-alive `http.client` connections.
+    `no_proxy` / `NO_PROXY`, `Proxy-Authorization` basic auth, and HTTPS `CONNECT` tunneling)
+    while maintaining persistent keep-alive connections across both direct and proxied targets.
     """
 
     def __init__(self, timeout=60):
@@ -75,7 +74,14 @@ class _KeepAlivePool:
             self._local.conns = conns
         return conns
 
-    def _proxy_opener_for(self, scheme, hostport):
+    @staticmethod
+    def _basic_auth_header(username, password):
+        user = urllib.parse.unquote(username or "")
+        pwd = urllib.parse.unquote(password or "")
+        creds = f"{user}:{pwd}".encode()
+        return "Basic " + base64.b64encode(creds).decode("ascii")
+
+    def _resolve_proxy(self, scheme, host, hostport):
         if not self._proxies:
             return None
         proxy_url = self._proxies.get(scheme)
@@ -86,20 +92,54 @@ class _KeepAlivePool:
                 or urllib.parse.urlsplit(all_proxy).scheme.lower() in ("http", "https")
             ):
                 proxy_url = all_proxy
-        if not proxy_url or urllib.request.proxy_bypass(hostport):
+        if not proxy_url:
             return None
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({scheme: proxy_url}),
-            urllib.request.HTTPSHandler(context=self._ssl_ctx),
-        )
+        if urllib.request.proxy_bypass(hostport) or (
+            ":" in host and urllib.request.proxy_bypass(host)
+        ):
+            return None
+        normalized = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+        parsed = urllib.parse.urlsplit(normalized)
+        proxy_scheme = parsed.scheme.lower()
+        if proxy_scheme not in ("http", "https"):
+            raise ValueError(f"unsupported proxy URL scheme: {proxy_scheme!r}")
+        proxy_host = parsed.hostname
+        if not proxy_host:
+            raise ValueError(f"missing hostname in proxy URL: {proxy_url!r}")
+        proxy_port = parsed.port or (443 if proxy_scheme == "https" else 80)
+        proxy_auth = None
+        if parsed.username is not None or parsed.password is not None:
+            proxy_auth = self._basic_auth_header(parsed.username, parsed.password)
+        return (proxy_scheme, proxy_host, proxy_port, proxy_auth)
 
-    def _open_conn(self, scheme, host, port):
-        if scheme == "http":
-            conn = http.client.HTTPConnection(host, port, timeout=self._timeout)
-        elif scheme == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=self._timeout, context=self._ssl_ctx)
+    def _open_conn(self, scheme, host, port, proxy=None):
+        if proxy is None:
+            if scheme == "http":
+                conn = http.client.HTTPConnection(host, port, timeout=self._timeout)
+            elif scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=self._timeout, context=self._ssl_ctx)
+            else:
+                raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
         else:
-            raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
+            proxy_scheme, proxy_host, proxy_port, proxy_auth = proxy
+            if scheme == "http":
+                if proxy_scheme == "https":
+                    conn = http.client.HTTPSConnection(
+                        proxy_host, proxy_port, timeout=self._timeout, context=self._ssl_ctx
+                    )
+                else:
+                    conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=self._timeout)
+            elif scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    proxy_host, proxy_port, timeout=self._timeout, context=self._ssl_ctx
+                )
+                fmt_host = f"[{host}]" if ":" in host else host
+                tunnel_headers = {"Host": f"{fmt_host}:{port}"}
+                if proxy_auth is not None:
+                    tunnel_headers["Proxy-Authorization"] = proxy_auth
+                conn.set_tunnel(host, port, headers=tunnel_headers)
+            else:
+                raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
         with self._lock:
             self._all_conns.append(conn)
         return conn
@@ -113,27 +153,36 @@ class _KeepAlivePool:
         if scheme not in ("http", "https"):
             raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
         hostport = parsed.netloc.rsplit("@", 1)[-1]
-        proxy_opener = self._proxy_opener_for(scheme, hostport)
-        if proxy_opener is not None:
-            req = urllib.request.Request(url, data=body, headers=headers)
-            with proxy_opener.open(req, timeout=self._timeout) as resp:
-                return json.loads(resp.read())
-
         port = parsed.port or (443 if scheme == "https" else 80)
-        target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        req_headers = dict(headers)
-        req_headers.setdefault("connection", "keep-alive")
-        if parsed.username is not None or parsed.password is not None:
-            creds = f"{parsed.username or ''}:{parsed.password or ''}".encode()
-            req_headers.setdefault("authorization", "Basic " + base64.b64encode(creds).decode("ascii"))
+        path_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        proxy = self._resolve_proxy(scheme, host, hostport)
 
-        key = (scheme, host, port)
+        req_headers = dict(headers)
+        lower_keys = {k.lower() for k in req_headers}
+        if "connection" not in lower_keys:
+            req_headers["connection"] = "keep-alive"
+        if (parsed.username is not None or parsed.password is not None) and "authorization" not in lower_keys:
+            req_headers["authorization"] = self._basic_auth_header(parsed.username, parsed.password)
+
+        if proxy is not None and scheme == "http":
+            fmt_host = f"[{host}]" if ":" in host else host
+            authority = fmt_host if parsed.port is None else f"{fmt_host}:{parsed.port}"
+            target = f"http://{authority}{path_query}"
+            if "proxy-connection" not in lower_keys:
+                req_headers["proxy-connection"] = "keep-alive"
+            proxy_auth = proxy[3]
+            if proxy_auth is not None and "proxy-authorization" not in lower_keys:
+                req_headers["proxy-authorization"] = proxy_auth
+        else:
+            target = path_query
+
+        key = (scheme, host, port, proxy)
         conns = self._get_thread_conns()
         for retry in range(2):
             conn = conns.get(key)
             reused = conn is not None
             if conn is None:
-                conn = self._open_conn(scheme, host, port)
+                conn = self._open_conn(scheme, host, port, proxy)
                 conns[key] = conn
             try:
                 conn.request("POST", target, body=body, headers=req_headers)
