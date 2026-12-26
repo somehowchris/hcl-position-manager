@@ -30,7 +30,7 @@ pub mod eoa;
 pub mod swap_batch;
 pub mod v2;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, sol};
@@ -43,6 +43,7 @@ use hpm_execution_ir::{
 };
 use hpm_registry::ProxyKind;
 
+use crate::guard::{DecodedGuardLookup, GUARD_INDEX_THRESHOLD};
 use crate::makina::{abi_padded_len, lower_makina, write_abi_bytes_padded, write_abi_usize};
 use crate::multicall3::{encode_static_calldata, lower_multicall3};
 use crate::raw::lower_raw_calldata;
@@ -769,6 +770,64 @@ fn binding_matches_canonical_call(derived: &DerivedCallTarget, target: GuardBoun
     }
 }
 
+/// Adaptive lookup over `guard.slot_bindings`: zero-allocation slice scan for small slices,
+/// `O(1)` first-match hash map for large slices.
+enum SlotBindingLookup<'a> {
+    Direct(&'a [MutableSlotGuardBinding]),
+    Indexed(HashMap<(usize, usize), GuardBoundTarget>),
+}
+
+impl<'a> SlotBindingLookup<'a> {
+    fn adaptive(bindings: &'a [MutableSlotGuardBinding]) -> Self {
+        if bindings.len() > GUARD_INDEX_THRESHOLD {
+            let mut map = HashMap::with_capacity(bindings.len());
+            for b in bindings {
+                // Preserve first-match semantics of `bindings.iter().find(...)`.
+                map.entry((b.call_index, b.arg_index)).or_insert(b.target);
+            }
+            Self::Indexed(map)
+        } else {
+            Self::Direct(bindings)
+        }
+    }
+
+    fn find(&self, call_index: usize, arg_index: usize) -> Option<GuardBoundTarget> {
+        match self {
+            Self::Direct(bindings) => bindings
+                .iter()
+                .find(|b| b.call_index == call_index && b.arg_index == arg_index)
+                .map(|b| b.target),
+            Self::Indexed(map) => map.get(&(call_index, arg_index)).copied(),
+        }
+    }
+}
+
+/// Returns `true` iff `calls` (excluding `guard_call`) contains at least two mutable or runtime
+/// arguments, justifying `O(G)` / `O(B)` index construction over a single linear scan.
+fn has_multiple_unpinned_slots(calls: &[LoweringCall], guard_call: &LoweringCall) -> bool {
+    let mut count = 0usize;
+    for call in calls {
+        if call == guard_call {
+            continue;
+        }
+        for arg in &call.args {
+            if matches!(
+                arg,
+                CallArg::StaticWord {
+                    mutability: ArgMutability::MutableBounded { .. },
+                    ..
+                } | CallArg::RuntimeReturn { .. }
+            ) {
+                count = count.saturating_add(1);
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Enforces `M2` call-derived per-slot bound matching: EVERY unpinned `MutableBounded` or numeric
 /// `RuntimeReturn` argument MUST match an economic target derived directly from `call` itself AND
 /// be enforced by a matching non-vacuous decoded `HpmPostConditionGuard` check.
@@ -778,6 +837,18 @@ fn verify_mutable_and_runtime_slot_bindings(
     guard: &PostConditionGuardSpec,
     decoded: &DecodedGuardDetails,
 ) -> Result<(), LoweringError> {
+    let use_indexes = has_multiple_unpinned_slots(&request.calls, &guard.guard_call);
+    let guard_lookup = if use_indexes {
+        DecodedGuardLookup::adaptive(decoded)
+    } else {
+        DecodedGuardLookup::Direct(decoded)
+    };
+    let slot_lookup = if use_indexes {
+        SlotBindingLookup::adaptive(&guard.slot_bindings)
+    } else {
+        SlotBindingLookup::Direct(&guard.slot_bindings)
+    };
+
     for (call_idx, call) in request.calls.iter().enumerate() {
         if call == &guard.guard_call {
             continue;
@@ -788,11 +859,25 @@ fn verify_mutable_and_runtime_slot_bindings(
                     mutability: ArgMutability::MutableBounded { min, max },
                     ..
                 } => verify_mutable_slot_binding(
-                    request, policy, guard, decoded, call_idx, arg_idx, call, *min, *max,
+                    request,
+                    policy,
+                    &slot_lookup,
+                    &guard_lookup,
+                    call_idx,
+                    arg_idx,
+                    call,
+                    *min,
+                    *max,
                 )?,
                 CallArg::RuntimeReturn { .. } => {
                     verify_runtime_return_binding(
-                        request, policy, guard, decoded, call_idx, arg_idx, call,
+                        request,
+                        policy,
+                        &slot_lookup,
+                        &guard_lookup,
+                        call_idx,
+                        arg_idx,
+                        call,
                     )?;
                 }
                 _ => {}
@@ -809,8 +894,8 @@ fn verify_mutable_and_runtime_slot_bindings(
 fn verify_mutable_slot_binding(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
-    guard: &PostConditionGuardSpec,
-    decoded: &DecodedGuardDetails,
+    slot_lookup: &SlotBindingLookup<'_>,
+    decoded: &DecodedGuardLookup<'_>,
     call_idx: usize,
     arg_idx: usize,
     call: &LoweringCall,
@@ -826,12 +911,8 @@ fn verify_mutable_slot_binding(
         });
     };
 
-    if let Some(binding) = guard
-        .slot_bindings
-        .iter()
-        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
-    {
-        let bound_matches_interval = match binding.target {
+    if let Some(target) = slot_lookup.find(call_idx, arg_idx) {
+        let bound_matches_interval = match target {
             GuardBoundTarget::OutputFloorOrDelta { min_bound, .. } => {
                 !min_bound.is_zero() && min_bound >= min
             }
@@ -846,9 +927,9 @@ fn verify_mutable_slot_binding(
                 ..
             } => !min_health_or_liquidity.is_zero(),
         };
-        if binding_matches_derived_call(&derived, binding.target)
+        if binding_matches_derived_call(&derived, target)
             && bound_matches_interval
-            && decoded.satisfies_bound_target(binding.target)
+            && decoded.satisfies_bound_target(target)
             && verify_derived_transfer_bounds(&derived, decoded, min, max)
         {
             return Ok(());
@@ -856,8 +937,7 @@ fn verify_mutable_slot_binding(
         return Err(LoweringError::PolicyViolation {
             code: DiagCode::E5005,
             detail: format!(
-                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
-                binding.target
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} MutableBounded[{min}, {max}] binding {target:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check"
             ),
         });
     }
@@ -877,8 +957,8 @@ fn verify_mutable_slot_binding(
 fn verify_runtime_return_binding(
     request: &LoweringRequest,
     policy: &LoweringPolicy,
-    guard: &PostConditionGuardSpec,
-    decoded: &DecodedGuardDetails,
+    slot_lookup: &SlotBindingLookup<'_>,
+    decoded: &DecodedGuardLookup<'_>,
     call_idx: usize,
     arg_idx: usize,
     call: &LoweringCall,
@@ -892,21 +972,15 @@ fn verify_runtime_return_binding(
         });
     };
 
-    if let Some(binding) = guard
-        .slot_bindings
-        .iter()
-        .find(|b| b.call_index == call_idx && b.arg_index == arg_idx)
-    {
-        if binding_matches_derived_call(&derived, binding.target)
-            && decoded.satisfies_bound_target(binding.target)
+    if let Some(target) = slot_lookup.find(call_idx, arg_idx) {
+        if binding_matches_derived_call(&derived, target) && decoded.satisfies_bound_target(target)
         {
             return Ok(());
         }
         return Err(LoweringError::PolicyViolation {
             code: DiagCode::E5005,
             detail: format!(
-                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check",
-                binding.target
+                "FC-03 / M2 violation: call #{call_idx} arg #{arg_idx} RuntimeReturn binding {target:?} does not match the call-derived economic target or lacks a non-vacuous HpmPostConditionGuard check"
             ),
         });
     }
@@ -925,7 +999,7 @@ fn verify_runtime_return_binding(
 
 fn verify_derived_transfer_bounds(
     derived: &DerivedCallTarget,
-    decoded: &DecodedGuardDetails,
+    decoded: &DecodedGuardLookup<'_>,
     min: U256,
     max: U256,
 ) -> bool {
@@ -973,7 +1047,7 @@ fn extract_pinned_address_arg(call: &LoweringCall, idx: usize) -> Option<Address
 
 fn verify_derived_canonical_mutable(
     derived: &DerivedCallTarget,
-    decoded: &DecodedGuardDetails,
+    decoded: &DecodedGuardLookup<'_>,
     min: U256,
     max: U256,
 ) -> bool {
@@ -1060,7 +1134,7 @@ fn verify_derived_canonical_mutable(
 
 fn verify_derived_canonical_runtime(
     derived: &DerivedCallTarget,
-    decoded: &DecodedGuardDetails,
+    decoded: &DecodedGuardLookup<'_>,
 ) -> bool {
     let max_non_vacuous = U256::MAX.saturating_sub(U256::from(1u64));
     let any_spend = |token: Address, account: Address| -> bool {
@@ -1595,5 +1669,245 @@ mod weiroll_envelope_parity_tests {
             sol.as_slice(),
             "single-alloc encode_weiroll_envelope must match executeCall::abi_encode"
         );
+    }
+
+    const fn test_guard_addr(tag: u8, id: u16) -> alloy_primitives::Address {
+        let [hi, lo] = id.to_be_bytes();
+        alloy_primitives::Address::new([
+            tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo,
+        ])
+    }
+
+    fn build_mutable_transfer_call(
+        token: alloy_primitives::Address,
+        recipient: alloy_primitives::Address,
+        min_val: alloy_primitives::U256,
+        max_val: alloy_primitives::U256,
+    ) -> crate::LoweringCall {
+        use alloy_primitives::U256;
+
+        use crate::{
+            ArgMutability, CallArg, CallArgRole, CallFailureMode, CallKind,
+            CallerContextRequirement, ERC20_TRANSFER_SELECTOR, LoweringCall, ReturnCaptureMode,
+        };
+
+        LoweringCall {
+            target: token,
+            selector: Some(ERC20_TRANSFER_SELECTOR),
+            raw_calldata_override: None,
+            call_kind: CallKind::Call,
+            native_value: U256::ZERO,
+            args: vec![
+                CallArg::pinned_address(recipient, CallArgRole::Recipient),
+                CallArg::u256(
+                    U256::from(500u64),
+                    CallArgRole::BoundedAmount,
+                    ArgMutability::bounded(min_val, max_val),
+                ),
+            ],
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        }
+    }
+
+    fn build_large_multicall3_mutable_fixture(
+        count: usize,
+    ) -> (crate::LoweringRequest, crate::PostConditionGuardSpec) {
+        use std::collections::BTreeMap;
+
+        use alloy_primitives::U256;
+        use hpm_domain::{BlockRef, Chain, ExecutionTarget, ProgramId};
+
+        use crate::{
+            AtomicityRequirement, BalanceFloorCheck, CodehashCheck, GuardBoundTarget,
+            LoweringRequest, MaxSpendCheck, MutableSlotGuardBinding, PostConditionBundle,
+            build_post_condition_guard_spec,
+        };
+
+        let (sender, executor, recipient, guard_addr) = (
+            test_guard_addr(0x01, 1),
+            test_guard_addr(0x02, 1),
+            test_guard_addr(0x03, 1),
+            test_guard_addr(0x04, 1),
+        );
+        let (min_val, max_val) = (U256::from(100u64), U256::from(1_000u64));
+        let mut calls = Vec::with_capacity(count);
+        let mut max_spends = Vec::with_capacity(count);
+        let mut balance_floors = Vec::with_capacity(count);
+        let mut slot_bindings = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let token = test_guard_addr(0x50, u16::try_from(i.saturating_add(1)).expect("id"));
+            calls.push(build_mutable_transfer_call(
+                token, recipient, min_val, max_val,
+            ));
+            max_spends.push(MaxSpendCheck {
+                token,
+                account: executor,
+                preBalance: U256::from(10_000u64),
+                maxSpend: max_val,
+            });
+            balance_floors.push(BalanceFloorCheck {
+                token,
+                account: recipient,
+                minPostBal: min_val,
+            });
+            slot_bindings.push(MutableSlotGuardBinding {
+                call_index: i,
+                arg_index: 1,
+                target: GuardBoundTarget::MaxSpend {
+                    token,
+                    account: executor,
+                    max_bound: max_val,
+                },
+            });
+        }
+
+        let mut guard = build_post_condition_guard_spec(
+            guard_addr,
+            &PostConditionBundle {
+                deadline: U256::from(1_800_000_000u64),
+                codeChecks: vec![CodehashCheck {
+                    target: test_guard_addr(0x50, 1),
+                    expectedHash: B256::repeat_byte(0xAA),
+                }],
+                balanceFloors: balance_floors,
+                maxSpends: max_spends,
+                ..PostConditionBundle::default()
+            },
+        );
+        guard.slot_bindings = slot_bindings;
+
+        let req = LoweringRequest {
+            bundle_id: 7,
+            program_id: ProgramId(B256::repeat_byte(0xBB)),
+            wave: 0,
+            required_boundaries: Vec::new(),
+            chain: Chain::EthereumMainnet,
+            target: ExecutionTarget::Multicall3,
+            sender,
+            executor,
+            target_address: executor,
+            native_value: U256::ZERO,
+            nonce: 1,
+            max_fee_per_gas: 25_000_000_000,
+            max_priority_fee_per_gas: 1_500_000_000,
+            gas_limit: 10_000_000,
+            block_ref: BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: 26_514_793,
+                hash: B256::repeat_byte(0x01),
+                parent_hash: B256::repeat_byte(0x02),
+                state_root: B256::repeat_byte(0x03),
+                timestamp: 1_795_000_000,
+            },
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            sealed_code_pins: Vec::new(),
+            mandate_hash: B256::repeat_byte(0xCC),
+            expires_at_unix_secs: 1_800_000_000,
+            atomicity: AtomicityRequirement::AtomicSingleTx,
+            calls,
+            post_condition_guard: Some(guard.clone()),
+            makina: None,
+        };
+        (req, guard)
+    }
+
+    #[test]
+    fn large_multicall3_mutable_guard_indexed_matches_direct_verification() {
+        use alloy_primitives::U256;
+
+        use crate::guard::{DecodedGuardIndex, DecodedGuardLookup};
+        use crate::{
+            GuardBoundTarget, LoweringPolicy, MutableSlotGuardBinding, SafeErc20ReturnPolicy,
+            SlotBindingLookup, lower_bundle, validate_post_condition_guard_spec,
+            verify_mutable_slot_binding,
+        };
+
+        let (req, guard) = build_large_multicall3_mutable_fixture(96);
+        let policy = LoweringPolicy {
+            erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+            ..LoweringPolicy::default()
+        };
+
+        let sealed_with_bindings =
+            lower_bundle(&req, &policy).expect("large bundle with slot_bindings must lower");
+        let mut req_canonical = req.clone();
+        if let Some(g) = req_canonical.post_condition_guard.as_mut() {
+            g.slot_bindings.clear();
+        }
+        let sealed_canonical =
+            lower_bundle(&req_canonical, &policy).expect("large canonical bundle must lower");
+        assert_eq!(
+            sealed_with_bindings.execution_id, sealed_canonical.execution_id,
+            "execution_id must be byte-identical"
+        );
+        assert_eq!(
+            sealed_with_bindings.encoded_envelope, sealed_canonical.encoded_envelope,
+            "encoded_envelope must be byte-identical"
+        );
+
+        let mut dup_guard = guard;
+        dup_guard.slot_bindings.insert(
+            0,
+            MutableSlotGuardBinding {
+                call_index: 50,
+                arg_index: 1,
+                target: GuardBoundTarget::MaxSpend {
+                    token: test_guard_addr(0x50, 999),
+                    account: req.executor,
+                    max_bound: U256::from(1_000u64),
+                },
+            },
+        );
+        let (decoded, _) =
+            validate_post_condition_guard_spec(&dup_guard).expect("guard spec decodes");
+        let direct_slots = SlotBindingLookup::Direct(&dup_guard.slot_bindings);
+        let indexed_slots = SlotBindingLookup::adaptive(&dup_guard.slot_bindings);
+        let direct_guard = DecodedGuardLookup::Direct(&decoded);
+        let indexed_guard =
+            DecodedGuardLookup::Indexed(Box::new(DecodedGuardIndex::from_details(&decoded)));
+
+        for (call_idx, call) in req.calls.iter().enumerate() {
+            let direct_res = verify_mutable_slot_binding(
+                &req,
+                &policy,
+                &direct_slots,
+                &direct_guard,
+                call_idx,
+                1,
+                call,
+                U256::from(100u64),
+                U256::from(1_000u64),
+            );
+            let indexed_res = verify_mutable_slot_binding(
+                &req,
+                &policy,
+                &indexed_slots,
+                &indexed_guard,
+                call_idx,
+                1,
+                call,
+                U256::from(100u64),
+                U256::from(1_000u64),
+            );
+            assert_eq!(
+                indexed_res, direct_res,
+                "indexed vs direct guard verification diverged at call #{call_idx}"
+            );
+            if call_idx == 50 {
+                assert!(
+                    indexed_res.is_err(),
+                    "duplicate slot_binding must preserve first-match refusal at call #50"
+                );
+            } else {
+                assert!(
+                    indexed_res.is_ok(),
+                    "valid call #{call_idx} must pass both indexed and direct verification"
+                );
+            }
+        }
     }
 }

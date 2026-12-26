@@ -4,6 +4,8 @@
 //! Guarantees that lowering seals ONLY allowlisted `HpmPostConditionGuard` view selectors whose
 //! concrete ABI-decoded checks match `PostConditionCommitment` counts 1:1.
 
+use std::collections::{HashMap, HashSet};
+
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
@@ -543,6 +545,260 @@ impl DecodedGuardDetails {
         self.zero_allowances
             .iter()
             .any(|c| c.token == token && c.owner == owner && c.spender == spender)
+    }
+
+    /// Total number of decoded per-check entries across all guard check vectors.
+    pub(crate) const fn total_check_entries(&self) -> usize {
+        self.balance_floors
+            .len()
+            .saturating_add(self.max_spends.len())
+            .saturating_add(self.balance_deltas.len())
+            .saturating_add(self.zero_allowances.len())
+            .saturating_add(self.aave_health_checks.len())
+            .saturating_add(self.compound_liquidity_checks.len())
+            .saturating_add(self.debt_token_caps.len())
+    }
+}
+
+/// Minimum decoded check entries before building `O(1)` hash indexes for repeated queries.
+pub(crate) const GUARD_INDEX_THRESHOLD: usize = 32;
+
+/// Pre-indexed `O(1)` view over [`DecodedGuardDetails`] eliminating `O(C * G)` repeated scans.
+#[derive(Debug)]
+pub(crate) struct DecodedGuardIndex {
+    /// Maximum non-zero `minPostBal` or `minIncrease` per `(token, account)`.
+    max_output_floor_or_delta: HashMap<(Address, Address), U256>,
+    /// Minimum strict (`< U256::MAX`) `maxSpend` or `maxDecrease` per `(token, account)`.
+    min_max_spend: HashMap<(Address, Address), U256>,
+    /// Minimum strict (`< U256::MAX`) `maxDebtBalance` per `(debt_token, account)`.
+    min_debt_cap: HashMap<(Address, Address), U256>,
+    /// Maximum non-zero `minHealthFactor` or `minLiquidity` per `(market, account)`.
+    max_health_target: HashMap<(Address, Address), U256>,
+    /// Present `(token, owner, spender)` zero-allowance assertions.
+    zero_allowances: HashSet<(Address, Address, Address)>,
+}
+
+fn record_max_nonzero(
+    map: &mut HashMap<(Address, Address), U256>,
+    key: (Address, Address),
+    v: U256,
+) {
+    if v.is_zero() {
+        return;
+    }
+    map.entry(key)
+        .and_modify(|cur| {
+            if v > *cur {
+                *cur = v;
+            }
+        })
+        .or_insert(v);
+}
+
+fn record_min_bounded(
+    map: &mut HashMap<(Address, Address), U256>,
+    key: (Address, Address),
+    v: U256,
+) {
+    if v == U256::MAX {
+        return;
+    }
+    map.entry(key)
+        .and_modify(|cur| {
+            if v < *cur {
+                *cur = v;
+            }
+        })
+        .or_insert(v);
+}
+
+impl DecodedGuardIndex {
+    /// Builds `O(1)` hash indexes over all non-vacuous checks in `details` in `O(G)` time.
+    pub(crate) fn from_details(details: &DecodedGuardDetails) -> Self {
+        let floor_cap = details
+            .balance_floors
+            .len()
+            .saturating_add(details.balance_deltas.len());
+        let mut max_output_floor_or_delta = HashMap::with_capacity(floor_cap);
+        for c in &details.balance_floors {
+            record_max_nonzero(
+                &mut max_output_floor_or_delta,
+                (c.token, c.account),
+                c.minPostBal,
+            );
+        }
+        for c in &details.balance_deltas {
+            record_max_nonzero(
+                &mut max_output_floor_or_delta,
+                (c.token, c.account),
+                c.minIncrease,
+            );
+        }
+
+        let spend_cap = details
+            .max_spends
+            .len()
+            .saturating_add(details.balance_deltas.len());
+        let mut min_max_spend = HashMap::with_capacity(spend_cap);
+        for c in &details.max_spends {
+            record_min_bounded(&mut min_max_spend, (c.token, c.account), c.maxSpend);
+        }
+        for c in &details.balance_deltas {
+            record_min_bounded(&mut min_max_spend, (c.token, c.account), c.maxDecrease);
+        }
+
+        let mut min_debt_cap = HashMap::with_capacity(details.debt_token_caps.len());
+        for c in &details.debt_token_caps {
+            record_min_bounded(
+                &mut min_debt_cap,
+                (c.debtToken, c.account),
+                c.maxDebtBalance,
+            );
+        }
+
+        let health_cap = details
+            .aave_health_checks
+            .len()
+            .saturating_add(details.compound_liquidity_checks.len());
+        let mut max_health_target = HashMap::with_capacity(health_cap);
+        for c in &details.aave_health_checks {
+            record_max_nonzero(
+                &mut max_health_target,
+                (c.pool, c.account),
+                c.minHealthFactor,
+            );
+        }
+        for c in &details.compound_liquidity_checks {
+            record_max_nonzero(
+                &mut max_health_target,
+                (c.comptroller, c.account),
+                c.minLiquidity,
+            );
+        }
+
+        let mut zero_allowances = HashSet::with_capacity(details.zero_allowances.len());
+        for c in &details.zero_allowances {
+            zero_allowances.insert((c.token, c.owner, c.spender));
+        }
+
+        Self {
+            max_output_floor_or_delta,
+            min_max_spend,
+            min_debt_cap,
+            max_health_target,
+            zero_allowances,
+        }
+    }
+
+    /// `O(1)` equivalent of [`DecodedGuardDetails::satisfies_bound_target`].
+    #[must_use]
+    pub(crate) fn satisfies_bound_target(&self, target: GuardBoundTarget) -> bool {
+        match target {
+            GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound,
+            } => {
+                !account.is_zero()
+                    && !min_bound.is_zero()
+                    && self
+                        .max_output_floor_or_delta
+                        .get(&(token, account))
+                        .is_some_and(|&best| best >= min_bound)
+            }
+            GuardBoundTarget::MaxSpend {
+                token,
+                account,
+                max_bound,
+            } => {
+                !account.is_zero()
+                    && max_bound < U256::MAX
+                    && self
+                        .min_max_spend
+                        .get(&(token, account))
+                        .is_some_and(|&best| best <= max_bound)
+            }
+            GuardBoundTarget::DebtCap {
+                debt_token,
+                account,
+                max_debt_bound,
+            } => {
+                !debt_token.is_zero()
+                    && !account.is_zero()
+                    && max_debt_bound < U256::MAX
+                    && self
+                        .min_debt_cap
+                        .get(&(debt_token, account))
+                        .is_some_and(|&best| best <= max_debt_bound)
+            }
+            GuardBoundTarget::HealthTarget {
+                market,
+                account,
+                min_health_or_liquidity,
+            } => {
+                !market.is_zero()
+                    && !account.is_zero()
+                    && !min_health_or_liquidity.is_zero()
+                    && self
+                        .max_health_target
+                        .get(&(market, account))
+                        .is_some_and(|&best| best >= min_health_or_liquidity)
+            }
+        }
+    }
+
+    /// `O(1)` equivalent of [`DecodedGuardDetails::has_zero_allowance_check`].
+    #[must_use]
+    pub(crate) fn has_zero_allowance_check(
+        &self,
+        token: Address,
+        owner: Address,
+        spender: Address,
+    ) -> bool {
+        self.zero_allowances.contains(&(token, owner, spender))
+    }
+}
+
+/// Adaptive lookup over [`DecodedGuardDetails`]: zero-allocation slice scan for small guards,
+/// `O(1)` indexed lookup for large guards.
+#[derive(Debug)]
+pub(crate) enum DecodedGuardLookup<'a> {
+    /// Direct slice scan (zero heap allocations).
+    Direct(&'a DecodedGuardDetails),
+    /// Pre-indexed `O(1)` lookup tables.
+    Indexed(Box<DecodedGuardIndex>),
+}
+
+impl<'a> DecodedGuardLookup<'a> {
+    /// Returns an indexed lookup when `details` exceeds [`GUARD_INDEX_THRESHOLD`], else a
+    /// zero-allocation direct view.
+    pub(crate) fn adaptive(details: &'a DecodedGuardDetails) -> Self {
+        if details.total_check_entries() > GUARD_INDEX_THRESHOLD {
+            Self::Indexed(Box::new(DecodedGuardIndex::from_details(details)))
+        } else {
+            Self::Direct(details)
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn satisfies_bound_target(&self, target: GuardBoundTarget) -> bool {
+        match self {
+            Self::Direct(details) => details.satisfies_bound_target(target),
+            Self::Indexed(index) => index.satisfies_bound_target(target),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn has_zero_allowance_check(
+        &self,
+        token: Address,
+        owner: Address,
+        spender: Address,
+    ) -> bool {
+        match self {
+            Self::Direct(details) => details.has_zero_allowance_check(token, owner, spender),
+            Self::Indexed(index) => index.has_zero_allowance_check(token, owner, spender),
+        }
     }
 }
 
@@ -1488,5 +1744,226 @@ mod v2_tests {
             Some(expected_lending.as_slice()),
             "single-alloc build_assert_lending_invariants_call must match SolCall::abi_encode"
         );
+    }
+
+    const fn test_guard_addr(tag: u8, id: u16) -> Address {
+        let [hi, lo] = id.to_be_bytes();
+        Address::new([
+            tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo,
+        ])
+    }
+
+    fn build_dense_guard_details() -> DecodedGuardDetails {
+        let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
+            selector: assertPostConditionsCall::SELECTOR,
+            min_output_checks: 0,
+            health_checks: 0,
+            codehash_pins: 0,
+            zero_allowance_checks: 0,
+            deadline: Some(U256::from(1_800_000_000u64)),
+        });
+
+        for i in 0u16..64 {
+            let token = if i == 0 {
+                Address::ZERO
+            } else {
+                test_guard_addr(0x10, i)
+            };
+            let account = test_guard_addr(0x20, i % 8);
+            let spender = test_guard_addr(0x30, i % 4);
+            let market = test_guard_addr(0x40, i % 16);
+
+            details.balance_floors.push(BalanceFloorCheck {
+                token,
+                account,
+                minPostBal: U256::from(100u64.saturating_add(u64::from(i))),
+            });
+            details.balance_floors.push(BalanceFloorCheck {
+                token,
+                account,
+                minPostBal: U256::from(200u64.saturating_add(u64::from(i))),
+            });
+            details.max_spends.push(MaxSpendCheck {
+                token,
+                account,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(500u64.saturating_add(u64::from(i))),
+            });
+            details.max_spends.push(MaxSpendCheck {
+                token,
+                account,
+                preBalance: U256::from(10_000u64),
+                maxSpend: U256::from(300u64.saturating_add(u64::from(i))),
+            });
+            details.balance_deltas.push(BalanceDeltaCheck {
+                token,
+                account,
+                preBalance: U256::from(10_000u64),
+                minIncrease: if i % 2 == 0 {
+                    U256::from(250u64.saturating_add(u64::from(i)))
+                } else {
+                    U256::ZERO
+                },
+                maxDecrease: if i % 2 == 1 {
+                    U256::from(250u64.saturating_add(u64::from(i)))
+                } else {
+                    U256::MAX
+                },
+            });
+            details.debt_token_caps.push(DebtTokenCapCheck {
+                debtToken: test_guard_addr(0x50, i.saturating_add(1)),
+                account,
+                maxDebtBalance: U256::from(1_000u64.saturating_add(u64::from(i))),
+            });
+            details.aave_health_checks.push(AaveHealthCheck {
+                pool: market,
+                account,
+                minHealthFactor: U256::from(1_500u64.saturating_add(u64::from(i))),
+                maxTotalDebtBase: U256::MAX,
+            });
+            details
+                .compound_liquidity_checks
+                .push(CompoundLiquidityCheck {
+                    comptroller: market,
+                    account,
+                    minLiquidity: U256::from(1_600u64.saturating_add(u64::from(i))),
+                    maxShortfall: U256::ZERO,
+                });
+            details.zero_allowances.push(ZeroAllowanceCheck {
+                token: test_guard_addr(0x10, i.saturating_add(1)),
+                owner: account,
+                spender,
+            });
+        }
+        details
+    }
+
+    fn probe_targets_for(i: u16) -> [GuardBoundTarget; 14] {
+        let token = if i == 0 {
+            Address::ZERO
+        } else {
+            test_guard_addr(0x10, i)
+        };
+        let account = if i == 69 {
+            Address::ZERO
+        } else {
+            test_guard_addr(0x20, i % 8)
+        };
+        let market = if i == 68 {
+            Address::ZERO
+        } else {
+            test_guard_addr(0x40, i % 16)
+        };
+        let debt_token = if i == 67 {
+            Address::ZERO
+        } else {
+            test_guard_addr(0x50, i.saturating_add(1))
+        };
+        let off = u64::from(i);
+        let u = |base: u64| U256::from(base.saturating_add(off));
+        [
+            GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound: U256::ZERO,
+            },
+            GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound: u(200),
+            },
+            GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound: u(250),
+            },
+            GuardBoundTarget::OutputFloorOrDelta {
+                token,
+                account,
+                min_bound: u(251),
+            },
+            GuardBoundTarget::MaxSpend {
+                token,
+                account,
+                max_bound: U256::MAX,
+            },
+            GuardBoundTarget::MaxSpend {
+                token,
+                account,
+                max_bound: u(250),
+            },
+            GuardBoundTarget::MaxSpend {
+                token,
+                account,
+                max_bound: u(299),
+            },
+            GuardBoundTarget::MaxSpend {
+                token,
+                account,
+                max_bound: u(300),
+            },
+            GuardBoundTarget::DebtCap {
+                debt_token,
+                account,
+                max_debt_bound: U256::MAX,
+            },
+            GuardBoundTarget::DebtCap {
+                debt_token,
+                account,
+                max_debt_bound: u(999),
+            },
+            GuardBoundTarget::DebtCap {
+                debt_token,
+                account,
+                max_debt_bound: u(1_000),
+            },
+            GuardBoundTarget::HealthTarget {
+                market,
+                account,
+                min_health_or_liquidity: U256::ZERO,
+            },
+            GuardBoundTarget::HealthTarget {
+                market,
+                account,
+                min_health_or_liquidity: u(1_600),
+            },
+            GuardBoundTarget::HealthTarget {
+                market,
+                account,
+                min_health_or_liquidity: u(1_700),
+            },
+        ]
+    }
+
+    #[test]
+    fn decoded_guard_index_matches_linear_scan_across_all_targets() {
+        let details = build_dense_guard_details();
+        let indexed = DecodedGuardIndex::from_details(&details);
+
+        for i in 0u16..70 {
+            for target in probe_targets_for(i) {
+                assert_eq!(
+                    indexed.satisfies_bound_target(target),
+                    details.satisfies_bound_target(target),
+                    "DecodedGuardIndex mismatch for target {target:?}"
+                );
+            }
+            let token = if i == 0 {
+                Address::ZERO
+            } else {
+                test_guard_addr(0x10, i)
+            };
+            let account = if i == 69 {
+                Address::ZERO
+            } else {
+                test_guard_addr(0x20, i % 8)
+            };
+            let spender = test_guard_addr(0x30, i % 5);
+            assert_eq!(
+                indexed.has_zero_allowance_check(token, account, spender),
+                details.has_zero_allowance_check(token, account, spender),
+                "DecodedGuardIndex zero-allowance mismatch at {i}"
+            );
+        }
     }
 }
