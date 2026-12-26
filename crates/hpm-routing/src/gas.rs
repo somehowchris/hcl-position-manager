@@ -3627,34 +3627,110 @@ fn quote_native_gas_in_token(
     }
 }
 
+type GasPoolRank = (bool, u64, std::cmp::Reverse<u32>);
+
+#[inline]
+fn consider_verified_gas_pool(
+    snapshot: &PoolSnapshot,
+    pid: PoolId,
+    best: &mut Option<(GasPoolRank, PoolId)>,
+) {
+    if !snapshot.bitmaps.active_pools.contains(pid.0)
+        || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
+    {
+        return;
+    }
+    let Some(loc) = snapshot.csr.locator(pid) else {
+        return;
+    };
+    if !loc.flags.contains(PoolFlags::ACTIVE)
+        || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+        || !loc.flags.contains(PoolFlags::HOOK_SAFE)
+        || loc.flags.contains(PoolFlags::PAUSED)
+    {
+        return;
+    }
+    let depth = fast_pool_depth_score(snapshot, pid);
+    if depth == 0 {
+        return;
+    }
+    let rank = (
+        snapshot.bitmaps.liquid_tier_pools.contains(pid.0),
+        depth,
+        std::cmp::Reverse(pid.0),
+    );
+    if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+        *best = Some((rank, pid));
+    }
+}
+
 fn select_deepest_verified_gas_pool(
     snapshot: &PoolSnapshot,
     native_tid: TokenId,
     target_token: TokenId,
 ) -> Option<PoolId> {
-    type PoolRank = (bool, u64, std::cmp::Reverse<u32>);
+    const STACK_WORDS: usize = 1_024;
+    const STACK_MAX_POOLS: usize = STACK_WORDS * 64;
+
     let native_pools = snapshot.pools_for_token(native_tid)?;
     let target_pools = snapshot.pools_for_token(target_token)?;
-    // Iterate the smaller adjacency list so non-hub targets never scan 2,000+ WETH pools.
-    let (scan_pools, other_token) = if target_pools.len() < native_pools.len() {
-        (target_pools, native_tid)
+    let (scan_pools, other_pools, other_token) = if target_pools.len() < native_pools.len() {
+        (target_pools, native_pools, native_tid)
     } else {
-        (native_pools, target_token)
+        (native_pools, target_pools, target_token)
     };
-    let mut best: Option<(PoolRank, PoolId)> = None;
+    if scan_pools.is_empty() || other_pools.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(GasPoolRank, PoolId)> = None;
+
+    // Fast path for dense hub pairs: build a stack-resident bitset over `scan_pools` (up to
+    // 65,536 pools = 8 KiB on stack, zero heap allocation, zero branch mispredictions, works even
+    // on unsorted CSRs) and probe `other_pools` in a single pass so 99%+ of non-pair pools skip
+    // Roaring bitmap, CSR locator, and `tokens_for_pool` random reads completely. Falls back
+    // seamlessly if universe size or any encountered `PoolId` exceeds stack bitset capacity.
+    let pool_universe = snapshot
+        .csr
+        .pool_locator
+        .len()
+        .max(usize::try_from(snapshot.csr.num_pools).unwrap_or(usize::MAX));
+    if scan_pools.len() > 32
+        && scan_pools.len().saturating_mul(4) >= other_pools.len()
+        && pool_universe <= STACK_MAX_POOLS
+    {
+        let word_len = pool_universe.saturating_add(63) >> 6;
+        let mut words = [0u64; STACK_WORDS];
+        if let Some(active_words) = words.get_mut(..word_len) {
+            let mut overflowed = false;
+            for &pid in scan_pools {
+                if let Ok(idx) = usize::try_from(pid.0)
+                    && let Some(word) = active_words.get_mut(idx >> 6)
+                {
+                    *word |= 1u64 << (pid.0 & 63);
+                } else {
+                    overflowed = true;
+                    break;
+                }
+            }
+            if !overflowed {
+                for &pid in other_pools {
+                    if let Ok(idx) = usize::try_from(pid.0)
+                        && let Some(&word) = active_words.get(idx >> 6)
+                        && (word & (1u64 << (pid.0 & 63))) != 0
+                    {
+                        consider_verified_gas_pool(snapshot, pid, &mut best);
+                    }
+                }
+                return best.map(|(_, pid)| pid);
+            }
+        }
+    }
+
+    // Skewed or large-universe fallback: iterate the smaller adjacency list directly.
     for &pid in scan_pools {
         if !snapshot.bitmaps.active_pools.contains(pid.0)
             || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
-        {
-            continue;
-        }
-        let Some(loc) = snapshot.csr.locator(pid) else {
-            continue;
-        };
-        if !loc.flags.contains(PoolFlags::ACTIVE)
-            || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH)
-            || !loc.flags.contains(PoolFlags::HOOK_SAFE)
-            || loc.flags.contains(PoolFlags::PAUSED)
         {
             continue;
         }
@@ -3665,20 +3741,252 @@ fn select_deepest_verified_gas_pool(
         {
             continue;
         }
-        let depth = fast_pool_depth_score(snapshot, pid);
-        if depth == 0 {
-            continue;
-        }
-        let rank = (
-            snapshot.bitmaps.liquid_tier_pools.contains(pid.0),
-            depth,
-            std::cmp::Reverse(pid.0),
-        );
-        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
-            best = Some((rank, pid));
-        }
+        consider_verified_gas_pool(snapshot, pid, &mut best);
     }
     best.map(|(_, pid)| pid)
+}
+
+#[cfg(test)]
+mod gas_pool_stack_bitset_tests {
+    use super::*;
+    use alloy_primitives::{Address, B256};
+    use hpm_domain::BlockRef;
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolKindTag, PoolLocator,
+        PoolSnapshotHeader, TokenFlags, TokenMeta,
+    };
+
+    fn reference_select_deepest_verified_gas_pool(
+        snapshot: &PoolSnapshot,
+        native_tid: TokenId,
+        target_token: TokenId,
+    ) -> Option<PoolId> {
+        let native_pools = snapshot.pools_for_token(native_tid)?;
+        let target_pools = snapshot.pools_for_token(target_token)?;
+        let (scan_pools, other_token) = if target_pools.len() < native_pools.len() {
+            (target_pools, native_tid)
+        } else {
+            (native_pools, target_token)
+        };
+        let mut best: Option<(GasPoolRank, PoolId)> = None;
+        for &pid in scan_pools {
+            if !snapshot.bitmaps.active_pools.contains(pid.0)
+                || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
+            {
+                continue;
+            }
+            if !snapshot
+                .csr
+                .tokens_for_pool(pid)
+                .is_some_and(|toks| toks.contains(&other_token))
+            {
+                continue;
+            }
+            consider_verified_gas_pool(snapshot, pid, &mut best);
+        }
+        best.map(|(_, pid)| pid)
+    }
+
+    fn make_gas_test_snapshot(
+        pool_pairs: &[(TokenId, TokenId, u128, bool, bool)],
+        num_tokens: usize,
+    ) -> PoolSnapshot {
+        let mut tokens = Vec::with_capacity(num_tokens);
+        for t in 0..num_tokens {
+            let mut raw = [0u8; 20];
+            let t_u32 = u32::try_from(t).expect("fits u32");
+            if let Some(tail) = raw.get_mut(16..) {
+                tail.copy_from_slice(&t_u32.to_be_bytes());
+            }
+            tokens.push(TokenMeta {
+                address: AddressBytes::from(Address::from(raw)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            });
+        }
+
+        let pairs_vec: Vec<[TokenId; 2]> =
+            pool_pairs.iter().map(|&(a, b, _, _, _)| [a, b]).collect();
+        let pair_slices: Vec<&[TokenId]> = pairs_vec.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let mut locators = Vec::with_capacity(pool_pairs.len());
+        for (idx, &(_, _, _, active_verified, _)) in pool_pairs.iter().enumerate() {
+            let flags = if active_verified {
+                PoolFlags::new(
+                    PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                )
+            } else {
+                PoolFlags::new(PoolFlags::PAUSED)
+            };
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: u32::try_from(idx).expect("idx fits u32"),
+            });
+        }
+        let csr = PoolGraphCsr::build(
+            u32::try_from(num_tokens).expect("fits u32"),
+            &pair_slices,
+            locators,
+        )
+        .expect("build csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        for (idx, &(_, _, _, _, is_liquid)) in pool_pairs.iter().enumerate() {
+            if is_liquid {
+                bitmaps
+                    .liquid_tier_pools
+                    .insert(u32::try_from(idx).expect("fits u32"));
+            }
+        }
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x22),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snapshot = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snapshot.uni_v2.pool_ids.reserve(pool_pairs.len());
+        snapshot.uni_v2.addresses.reserve(pool_pairs.len());
+        snapshot.uni_v2.reserve0.reserve(pool_pairs.len());
+        snapshot.uni_v2.reserve1.reserve(pool_pairs.len());
+        snapshot.uni_v2.fee_bps.reserve(pool_pairs.len());
+        for (idx, &(_, _, reserve, _, _)) in pool_pairs.iter().enumerate() {
+            let pid_u32 = u32::try_from(idx).expect("idx fits u32");
+            let mut raw = [0u8; 20];
+            if let Some(tail) = raw.get_mut(16..) {
+                tail.copy_from_slice(&pid_u32.to_be_bytes());
+            }
+            snapshot.uni_v2.pool_ids.push(PoolId(pid_u32));
+            snapshot
+                .uni_v2
+                .addresses
+                .push(AddressBytes::from(Address::from(raw)));
+            snapshot.uni_v2.reserve0.push(reserve);
+            snapshot.uni_v2.reserve1.push(reserve);
+            snapshot.uni_v2.fee_bps.push(30);
+        }
+        snapshot
+    }
+
+    #[test]
+    fn stack_bitset_dense_hub_tie_breaking_and_empty_intersection_parity() {
+        let native = TokenId(0);
+        let target = TokenId(1);
+        let mut specs = Vec::new();
+        // 80 native-only pools (token 0 <-> token 2) and 80 target-only pools (token 1 <-> token 3).
+        for _ in 0..80 {
+            specs.push((native, TokenId(2), 1_000_000u128, true, true));
+            specs.push((target, TokenId(3), 1_000_000u128, true, true));
+        }
+
+        // 1. Empty intersection on dense hubs.
+        let empty_snap = make_gas_test_snapshot(&specs, 4);
+        assert_eq!(
+            select_deepest_verified_gas_pool(&empty_snap, native, target),
+            None
+        );
+        assert_eq!(
+            select_deepest_verified_gas_pool(&empty_snap, native, target),
+            reference_select_deepest_verified_gas_pool(&empty_snap, native, target)
+        );
+
+        // 2. Shared pools testing paused filtering, liquid_tier priority, depth, and lowest PoolId tie-break.
+        let pid_paused = u32::try_from(specs.len()).expect("fits u32");
+        specs.push((native, target, 999_999_999_999u128, false, true)); // paused, must be skipped
+        let pid_non_liquid_deep = u32::try_from(specs.len()).expect("fits u32");
+        specs.push((native, target, 50_000_000_000u128, true, false)); // deeper, but not liquid_tier
+        let pid_liquid_tie_low = u32::try_from(specs.len()).expect("fits u32");
+        specs.push((native, target, 10_000_000u128, true, true)); // liquid_tier + lowest PoolId wins tie
+        let pid_liquid_tie_high = u32::try_from(specs.len()).expect("fits u32");
+        specs.push((native, target, 10_000_000u128, true, true)); // equal depth, higher PoolId loses
+
+        let snap = make_gas_test_snapshot(&specs, 4);
+        let fast = select_deepest_verified_gas_pool(&snap, native, target);
+        let reference = reference_select_deepest_verified_gas_pool(&snap, native, target);
+        assert_eq!(fast, Some(PoolId(pid_liquid_tie_low)));
+        assert_eq!(fast, reference);
+        assert_ne!(fast, Some(PoolId(pid_paused)));
+        assert_ne!(fast, Some(PoolId(pid_non_liquid_deep)));
+        assert_ne!(fast, Some(PoolId(pid_liquid_tie_high)));
+    }
+
+    #[test]
+    fn stack_bitset_skewed_and_overflow_above_65536_fallback_parity() {
+        let native = TokenId(0);
+        let target = TokenId(1);
+
+        // 1. Skewed lists (200 native pools vs 5 target pools -> direct fallback).
+        let mut skewed_specs = Vec::new();
+        for _ in 0..200 {
+            skewed_specs.push((native, TokenId(2), 500_000u128, true, true));
+        }
+        for _ in 0..4 {
+            skewed_specs.push((target, TokenId(3), 500_000u128, true, true));
+        }
+        let skewed_winner = u32::try_from(skewed_specs.len()).expect("fits u32");
+        skewed_specs.push((native, target, 2_000_000u128, true, true));
+        let skewed_snap = make_gas_test_snapshot(&skewed_specs, 4);
+        assert_eq!(
+            select_deepest_verified_gas_pool(&skewed_snap, native, target),
+            Some(PoolId(skewed_winner))
+        );
+        assert_eq!(
+            select_deepest_verified_gas_pool(&skewed_snap, native, target),
+            reference_select_deepest_verified_gas_pool(&skewed_snap, native, target)
+        );
+
+        // 2. Pool universe > 65,536 with the deepest shared pool at PoolId >= 65,536.
+        let mut big_specs = Vec::with_capacity(66_000);
+        for i in 0..65_900usize {
+            if i < 60 {
+                big_specs.push((native, TokenId(2), 1_000u128, true, false));
+            } else if i < 120 {
+                big_specs.push((target, TokenId(3), 1_000u128, true, false));
+            } else {
+                big_specs.push((TokenId(2), TokenId(3), 1_000u128, false, false));
+            }
+        }
+        let low_shared = u32::try_from(big_specs.len()).expect("fits u32");
+        big_specs.push((native, target, 5_000_000u128, true, true));
+        let high_winner = u32::try_from(big_specs.len()).expect("fits u32");
+        assert!(high_winner >= 65_536);
+        big_specs.push((native, target, 50_000_000u128, true, true));
+
+        let big_snap = make_gas_test_snapshot(&big_specs, 4);
+        let fast = select_deepest_verified_gas_pool(&big_snap, native, target);
+        let reference = reference_select_deepest_verified_gas_pool(&big_snap, native, target);
+        assert_eq!(fast, Some(PoolId(high_winner)));
+        assert_ne!(fast, Some(PoolId(low_shared)));
+        assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn stack_bitset_inconsistent_out_of_range_pid_triggers_overflow_fallback_without_truncation() {
+        let native = TokenId(0);
+        let target = TokenId(1);
+        let mut specs = Vec::new();
+        for _ in 0..40 {
+            specs.push((native, TokenId(2), 1_000u128, true, false));
+            specs.push((target, TokenId(3), 1_000u128, true, false));
+        }
+        let valid_winner = u32::try_from(specs.len()).expect("fits u32");
+        specs.push((native, target, 9_000_000u128, true, true));
+        let mut snap = make_gas_test_snapshot(&specs, 4);
+
+        // Inject an adversarial out-of-range PoolId(70_000) into native's CSR adjacency list while
+        // num_pools remains < 65,536, proving the fast path falls back cleanly without panicking or
+        // dropping valid intersections.
+        if let Some(slot) = snap.csr.token_pool_indices.first_mut() {
+            *slot = PoolId(70_000);
+        }
+        let fast = select_deepest_verified_gas_pool(&snap, native, target);
+        let reference = reference_select_deepest_verified_gas_pool(&snap, native, target);
+        assert_eq!(fast, Some(PoolId(valid_winner)));
+        assert_eq!(fast, reference);
+    }
 }
 
 #[cfg(test)]
