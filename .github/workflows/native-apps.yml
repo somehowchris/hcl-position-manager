@@ -75,42 +75,47 @@ env:
   HPM_HARNESS_GOLDENS: tools/native-harness/fixtures/goldens
 
 jobs:
+  native-scope:
+    name: Check native PR inputs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      linux_only: ${{ steps.scope.outputs.linux_only }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Test native platform selection
+        run: python3 scripts/native-ci/test_pr_scope.py
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/native-ci/pr_scope.py
+
   # ================================================================================================
   # Job 1 — Harness Build, Unit Tests & Live Visual-Diff Self-Test (Linux, macOS, Windows)
   # ================================================================================================
   harness-desktop-matrix:
-    name: Native Harness & Desktop (${{ matrix.platform_label }})
+    name: Native Harness & Desktop (${{ matrix.platform_key }}-desktop)
+    needs: native-scope
     if: >-
+      !cancelled() &&
       !startsWith(github.ref, 'refs/tags/native-v') &&
       (github.event_name != 'workflow_dispatch' ||
        inputs.platform_filter == 'all' ||
        inputs.platform_filter == 'linux' ||
        inputs.platform_filter == 'macos' ||
        inputs.platform_filter == 'windows')
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform_key == 'macos' && 'macos-15' || matrix.platform_key == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    env:
+      APP_DIR: ${{ matrix.platform_key == 'macos' && 'apps/apple' || 'apps/desktop' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform_key: linux
-            os: ubuntu-latest
-            platform_label: linux-desktop
-            doctor_platform: linux
-            native_driver: linux
-            app_dir: apps/desktop
-          - platform_key: macos
-            os: macos-15
-            platform_label: macos-desktop
-            doctor_platform: macos
-            native_driver: macos
-            app_dir: apps/apple
-          - platform_key: windows
-            os: windows-latest
-            platform_label: windows-desktop
-            doctor_platform: windows
-            native_driver: windows
-            app_dir: apps/desktop
+        platform_key: ${{ fromJSON(needs.native-scope.outputs.linux_only == 'true' && '["linux"]' || '["linux","macos","windows"]') }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
@@ -196,9 +201,9 @@ jobs:
           EXT=""
           [[ "${RUNNER_OS}" == "Windows" ]] && EXT=".exe"
           HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness${EXT}"
-          OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}"
+          OUT_DIR="native-ci-artifacts/${{ matrix.platform_key }}-desktop"
           mkdir -p "${OUT_DIR}"
-          "${HARNESS_BIN}" doctor --format json --platform "${{ matrix.doctor_platform }}" \
+          "${HARNESS_BIN}" doctor --format json --platform "${{ matrix.platform_key }}" \
             | tee "${OUT_DIR}/doctor.json"
 
       - name: Detect & Build Native Desktop App Target (if present)
@@ -206,7 +211,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP_DIR="${{ matrix.app_dir }}"
           if [[ "${{ matrix.platform_key }}" == "macos" ]] && [[ -d "${APP_DIR}" ]] && \
              { compgen -G "${APP_DIR}/*.xcodeproj" >/dev/null || compgen -G "${APP_DIR}/*.xcworkspace" >/dev/null || [[ -f "${APP_DIR}/project.yml" ]] || [[ -f "${APP_DIR}/Packages/HpmGlacierKit/Package.swift" ]]; }; then
             echo "app_present=true" >> "${GITHUB_OUTPUT}"
@@ -237,7 +241,7 @@ jobs:
             cargo build --manifest-path "${APP_DIR}/Cargo.toml" --locked
             cargo test --manifest-path "${APP_DIR}/Cargo.toml" --workspace --locked
             if [[ "${{ matrix.platform_key }}" == "linux" ]]; then
-              OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}/desktop-shots"
+              OUT_DIR="native-ci-artifacts/${{ matrix.platform_key }}-desktop/desktop-shots"
               mkdir -p "${OUT_DIR}"
               HPM_TEST_FIXTURE_MODE=1 "${APP_DIR}/target/debug/hpm-desktop" --headless-snapshot "${OUT_DIR}"
             fi
@@ -257,22 +261,22 @@ jobs:
           EXT=""
           [[ "${RUNNER_OS}" == "Windows" ]] && EXT=".exe"
           HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness${EXT}"
-          OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}"
+          OUT_DIR="native-ci-artifacts/${{ matrix.platform_key }}-desktop"
           mkdir -p "${OUT_DIR}"
 
           DRIVER="synthetic"
           SUITE="${HPM_HARNESS_SUITE}"
           if [[ "${{ steps.detect-app.outputs.app_present }}" == "true" ]] && \
-             [[ -f "${{ matrix.app_dir }}/tests/native-suite.toml" ]]; then
-            DRIVER="${{ matrix.native_driver }}"
-            SUITE="${{ matrix.app_dir }}/tests/native-suite.toml"
+             [[ -f "${APP_DIR}/tests/native-suite.toml" ]]; then
+            DRIVER="${{ matrix.platform_key }}"
+            SUITE="${APP_DIR}/tests/native-suite.toml"
           fi
 
           set +e
           "${HARNESS_BIN}" run \
             --suite "${SUITE}" \
             --driver "${DRIVER}" \
-            --platform-label "${{ matrix.platform_label }}" \
+            --platform-label "${{ matrix.platform_key }}-desktop" \
             --goldens "${HPM_HARNESS_GOLDENS}" \
             --out "${OUT_DIR}" \
             --inject-fault "${INJECT_FAULT}" \
@@ -295,14 +299,14 @@ jobs:
           EXT=""
           [[ "${RUNNER_OS}" == "Windows" ]] && EXT=".exe"
           HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness${EXT}"
-          SELF_OUT="native-ci-selftest/${{ matrix.platform_label }}"
+          SELF_OUT="native-ci-selftest/${{ matrix.platform_key }}-desktop"
           mkdir -p "${SELF_OUT}"
 
           set +e
           "${HARNESS_BIN}" run \
             --suite "${HPM_HARNESS_SUITE}" \
             --driver synthetic \
-            --platform-label "${{ matrix.platform_label }}-selftest" \
+            --platform-label "${{ matrix.platform_key }}-desktop-selftest" \
             --goldens "${HPM_HARNESS_GOLDENS}" \
             --out "${SELF_OUT}" \
             --inject-fault all \
@@ -378,8 +382,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
         with:
-          name: native-report-${{ matrix.platform_label }}
-          path: native-ci-artifacts/${{ matrix.platform_label }}
+          name: native-report-${{ matrix.platform_key }}-desktop
+          path: native-ci-artifacts/${{ matrix.platform_key }}-desktop
           retention-days: 14
           if-no-files-found: warn
 
@@ -392,7 +396,7 @@ jobs:
         if: steps.harness-suite.outputs.suite_exit != '0'
         shell: bash
         run: |
-          echo "::error title=Native visual/a11y regression (${{ matrix.platform_label }})::hpm-native-harness exited with code ${{ steps.harness-suite.outputs.suite_exit }}. Inspect the uploaded HTML trace artifact and PR visual summary."
+          echo "::error title=Native visual/a11y regression (${{ matrix.platform_key }}-desktop)::hpm-native-harness exited with code ${{ steps.harness-suite.outputs.suite_exit }}. Inspect the uploaded HTML trace artifact and PR visual summary."
           exit "${{ steps.harness-suite.outputs.suite_exit }}"
 
   # ================================================================================================
@@ -400,7 +404,9 @@ jobs:
   # ================================================================================================
   mobile-apple-simulators:
     name: Mobile & Watch Simulators (iOS + watchOS on macos-15)
+    needs: native-scope
     if: >-
+      !cancelled() && needs.native-scope.outputs.linux_only != 'true' &&
       !startsWith(github.ref, 'refs/tags/native-v') &&
       (github.event_name != 'workflow_dispatch' ||
        inputs.platform_filter == 'all' ||
@@ -596,7 +602,9 @@ jobs:
   # ================================================================================================
   mobile-android-emulator:
     name: Mobile Emulator (Android on ubuntu-latest)
+    needs: native-scope
     if: >-
+      !cancelled() && needs.native-scope.outputs.linux_only != 'true' &&
       !startsWith(github.ref, 'refs/tags/native-v') &&
       (github.event_name != 'workflow_dispatch' ||
        inputs.platform_filter == 'all' ||
@@ -734,6 +742,7 @@ jobs:
   visual-diff-summary:
     name: Visual Diff Aggregator & PR Preview Publisher
     needs:
+      - native-scope
       - harness-desktop-matrix
       - mobile-apple-simulators
       - mobile-android-emulator
@@ -875,12 +884,26 @@ jobs:
       - name: Enforce Aggregated Visual, A11y & Matrix Gate
         shell: bash
         env:
+          SCOPE_RESULT: ${{ needs.native-scope.result }}
+          LINUX_ONLY: ${{ needs.native-scope.outputs.linux_only }}
           DESKTOP_RESULT: ${{ needs.harness-desktop-matrix.result }}
           APPLE_RESULT: ${{ needs.mobile-apple-simulators.result }}
           ANDROID_RESULT: ${{ needs.mobile-android-emulator.result }}
           ANY_REGRESSION: ${{ steps.aggregate.outputs.any_regression }}
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            test "${SCOPE_RESULT}" = success
+            test "${DESKTOP_RESULT}" = success
+            if [[ "${LINUX_ONLY}" == true ]]; then
+              test "${APPLE_RESULT}" = skipped
+              test "${ANDROID_RESULT}" = skipped
+              echo "Only Linux was requested for this non-native PR." >> "${GITHUB_STEP_SUMMARY}"
+            else
+              test "${APPLE_RESULT}" = success
+              test "${ANDROID_RESULT}" = success
+            fi
+          fi
           if [[ "${ANY_REGRESSION}" == "true" ]]; then
             echo "::error title=Native visual/a11y regressions detected::One or more native checks reported unapproved visual, accessibility, or motion regressions. Review the sticky PR comment and HTML trace artifacts."
             exit 2
