@@ -29,8 +29,105 @@ import {
   computeNodeRelations,
   formatCategoryCode,
   formatChainDisplayName,
+  type RelationGraph,
+  type RoutedEdge,
 } from "./graphLayout";
 import "./score-graph.css";
+
+const DENSE_EDGE_THRESHOLD = 300;
+const DENSE_SELECTED_EDGE_CAP = 250;
+const DENSE_REPEATED_LABEL_CAP = 8;
+
+export interface VisibleGraphEdge {
+  readonly routed: RoutedEdge;
+  readonly relation: "inbound" | "outbound" | "context";
+  readonly showLabel: boolean;
+}
+
+/**
+ * Deduplicates redundant Cartesian visual edge overlays when a dense graph
+ * (>300 edges) arrives, while preserving 100% of structural dependency edges
+ * (`position_parent`, `order`, `async_bridge`, `guard`), every node's primary
+ * incoming/outgoing asset/data flows, and active selection traces.
+ */
+export function selectVisualEdges(
+  edges: readonly RoutedEdge[],
+  relations: RelationGraph | null,
+  hasBoundaries: boolean,
+): readonly VisibleGraphEdge[] {
+  if (edges.length <= DENSE_EDGE_THRESHOLD) {
+    return edges.map((routed) => ({
+      routed,
+      relation: relations?.edgeRelations.get(routed.edge.id) ?? "context",
+      showLabel:
+        Boolean(routed.edge.label) &&
+        !(routed.edge.kind === "async_bridge" && hasBoundaries),
+    }));
+  }
+
+  const labelCounts = new Map<string, number>();
+  for (const re of edges) {
+    const lbl = re.edge.label;
+    if (lbl) labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
+  }
+
+  const seenEndpointKind = new Set<string>();
+  const seenOutgoingAsset = new Set<string>();
+  const seenIncomingAsset = new Set<string>();
+  let selectedKept = 0;
+  const kept: VisibleGraphEdge[] = [];
+
+  for (const routed of edges) {
+    const { edge } = routed;
+    const relation = relations?.edgeRelations.get(edge.id) ?? "context";
+    const endpointKey = `${edge.from}\0${edge.to}\0${edge.kind}`;
+    if (seenEndpointKind.has(endpointKey)) continue;
+
+    const isStructural =
+      edge.kind === "position_parent" ||
+      edge.kind === "order" ||
+      edge.kind === "async_bridge" ||
+      edge.kind === "guard";
+    const isHighlighted = relation === "inbound" || relation === "outbound";
+
+    let include = false;
+    if (isStructural) {
+      include = true;
+    } else if (isHighlighted && selectedKept < DENSE_SELECTED_EDGE_CAP) {
+      include = true;
+      selectedKept += 1;
+    } else {
+      const lblKey = edge.label ?? "";
+      const outKey = `${edge.from}\0${edge.kind}\0${lblKey}`;
+      const inKey = `${edge.to}\0${edge.kind}\0${lblKey}`;
+      const needOut = !seenOutgoingAsset.has(outKey);
+      const needIn = !seenIncomingAsset.has(inKey);
+      if (needOut || needIn) {
+        include = true;
+        seenOutgoingAsset.add(outKey);
+        seenIncomingAsset.add(inKey);
+      }
+    }
+
+    if (!include) continue;
+    seenEndpointKind.add(endpointKey);
+
+    const lbl = edge.label;
+    const isRepeatedNoise =
+      !isHighlighted &&
+      lbl !== null &&
+      lbl !== "" &&
+      (labelCounts.get(lbl) ?? 0) > DENSE_REPEATED_LABEL_CAP;
+    const showLabel =
+      Boolean(lbl) &&
+      !isRepeatedNoise &&
+      !(edge.kind === "async_bridge" && hasBoundaries);
+
+    kept.push({ routed, relation, showLabel });
+  }
+
+  return kept;
+}
 
 export interface LiveDependencyGraphProps {
   readonly graph: LiveGraphDto | null;
@@ -89,7 +186,7 @@ function markerIdForEdge(prefix: string, kind: LiveGraphEdgeKind): string {
   }
 }
 
-export function LiveDependencyGraph({
+export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   graph,
   engineMode,
   activeNodeId,
@@ -146,6 +243,14 @@ export function LiveDependencyGraph({
   const relations = useMemo(
     () => (graph ? computeNodeRelations(graph, effectiveSelectedId) : null),
     [graph, effectiveSelectedId],
+  );
+
+  const visibleEdges = useMemo(
+    () =>
+      layout
+        ? selectVisualEdges(layout.edges, relations, layout.boundaries.length > 0)
+        : [],
+    [layout, relations],
   );
 
   const viewport = useRailViewport({
@@ -518,6 +623,7 @@ export function LiveDependencyGraph({
           {...viewport.bindContainer}
         >
           <div
+            ref={viewport.worldRef}
             className="score-graph-world"
             style={{
               minWidth: "100%",
@@ -676,36 +782,32 @@ export function LiveDependencyGraph({
               })}
 
               {/* CVD+ Separable Edges */}
-              {layout.edges.map((re) => {
-                const edgeRel = relations?.edgeRelations.get(re.edge.id) ?? "context";
-                return (
-                  <g
-                    key={re.edge.id}
-                    data-edge-kind={re.edge.kind}
-                    data-relation={edgeRel}
-                    className="score-graph-edge"
-                  >
-                    <path
-                      d={re.path}
-                      fill="none"
-                      stroke="currentColor"
-                      markerEnd={markerIdForEdge(markerPrefix, re.edge.kind)}
-                      className="score-graph-edge-path"
-                    />
-                    {re.edge.label &&
-                      !(re.edge.kind === "async_bridge" && layout.boundaries.length > 0) && (
-                        <text
-                          x={re.labelX}
-                          y={re.labelY}
-                          textAnchor="middle"
-                          className="score-graph-edge-label"
-                        >
-                          {re.edge.label}
-                        </text>
-                      )}
-                  </g>
-                );
-              })}
+              {visibleEdges.map(({ routed: re, relation: edgeRel, showLabel }) => (
+                <g
+                  key={re.edge.id}
+                  data-edge-kind={re.edge.kind}
+                  data-relation={edgeRel}
+                  className="score-graph-edge"
+                >
+                  <path
+                    d={re.path}
+                    fill="none"
+                    stroke="currentColor"
+                    markerEnd={markerIdForEdge(markerPrefix, re.edge.kind)}
+                    className="score-graph-edge-path"
+                  />
+                  {showLabel && re.edge.label && (
+                    <text
+                      x={re.labelX}
+                      y={re.labelY}
+                      textAnchor="middle"
+                      className="score-graph-edge-label"
+                    >
+                      {re.edge.label}
+                    </text>
+                  )}
+                </g>
+              ))}
             </svg>
 
             {/* 4. Async Bridge Diamond Checkpoints */}
@@ -838,4 +940,4 @@ export function LiveDependencyGraph({
       )}
     </section>
   );
-}
+});

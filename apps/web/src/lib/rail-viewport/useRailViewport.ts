@@ -5,9 +5,23 @@
  *
  * The map owns mouse dragging and horizontal touch dragging. Page scrolling and
  * browser pinch zoom retain their native behavior.
+ *
+ * When a consumer attaches `worldRef` to the transformed world container, active
+ * pan gestures update the element directly via GPU-composited
+ * `translate3d(...) scale(...)` coalesced on `requestAnimationFrame` — triggering
+ * 0 React re-renders and 0 layout passes per drag frame. React state only syncs
+ * when zoom changes (for zoom readout / semantic zoom tiers). Consumers that omit
+ * `worldRef` continue to receive reactive `state` / `transform` updates.
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   createViewport,
   type ViewportBounds,
@@ -24,8 +38,34 @@ export function classifyZoomTier(zoom: number): SemanticZoomTier {
   return "full";
 }
 
+export function formatViewportTransform(state: ViewportState): string {
+  return `translate3d(${state.x.toFixed(2)}px, ${state.y.toFixed(2)}px, 0) scale(${state.zoom.toFixed(4)})`;
+}
+
+export interface UseRailViewportOptions extends ViewportOptions {
+  /**
+   * Optional imperative frame callback invoked whenever the live GPU transform
+   * updates (coalesced via `requestAnimationFrame` during pointer drag, immediate
+   * on gesture end / zoom / programmatic moves). Allows consumers to update
+   * compositor-only overlays (e.g. sticky lane labels) with zero React re-renders.
+   */
+  readonly onLiveTransform?: (state: ViewportState) => void;
+  /**
+   * Optional callback invoked once a drag gesture ends or a non-drag viewport
+   * transition settles (zoom, reset, fitBounds, revealBounds, keyboard pan).
+   * Ideal for deferred secondary overlay alignment (e.g. SVG bundle labels)
+   * without touching the SVG DOM during active drag frames.
+   */
+  readonly onTransformSettle?: (state: ViewportState) => void;
+}
+
 export interface UseRailViewportResult {
   readonly containerRef: React.RefObject<HTMLDivElement | null>;
+  /**
+   * Attach to the transformed world container to enable zero-re-render GPU
+   * composited pan/zoom via `translate3d(...) scale(...)`.
+   */
+  readonly worldRef: (node: HTMLDivElement | null) => void;
   readonly state: ViewportState;
   readonly zoomPercent: number;
   readonly zoomTier: SemanticZoomTier;
@@ -56,9 +96,14 @@ function revealOffset(start: number, end: number, size: number, padding: number)
   return 0;
 }
 
-export function useRailViewport(options: ViewportOptions = {}): UseRailViewportResult {
+export function useRailViewport(options: UseRailViewportOptions = {}): UseRailViewportResult {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const worldNodeRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<ViewportController | null>(null);
+  const onLiveTransformRef = useRef(options.onLiveTransform);
+  onLiveTransformRef.current = options.onLiveTransform;
+  const onTransformSettleRef = useRef(options.onTransformSettle);
+  onTransformSettleRef.current = options.onTransformSettle;
 
   if (!controllerRef.current) {
     controllerRef.current = createViewport(options);
@@ -69,19 +114,101 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
   );
   const [isDragging, setIsDragging] = useState(false);
 
+  const lastReactZoomRef = useRef(state.zoom);
+  const liveRafRef = useRef<number | null>(null);
+  const toggledGrabClassRef = useRef(false);
   const pointer = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
+
+  const applyLiveTransform = useCallback(() => {
+    if (liveRafRef.current !== null && typeof cancelAnimationFrame !== "undefined") {
+      cancelAnimationFrame(liveRafRef.current);
+      liveRafRef.current = null;
+    }
+    const ctrl = controllerRef.current;
+    const world = worldNodeRef.current;
+    if (!ctrl || !world) return;
+    const cur = ctrl.getState();
+    world.style.transform = formatViewportTransform(cur);
+    onLiveTransformRef.current?.(cur);
+  }, []);
+
+  const scheduleLiveTransform = useCallback(() => {
+    if (liveRafRef.current !== null) return;
+    if (typeof requestAnimationFrame === "undefined") {
+      applyLiveTransform();
+      return;
+    }
+    liveRafRef.current = requestAnimationFrame(() => {
+      liveRafRef.current = null;
+      const ctrl = controllerRef.current;
+      const world = worldNodeRef.current;
+      if (!ctrl || !world) return;
+      const cur = ctrl.getState();
+      world.style.transform = formatViewportTransform(cur);
+      onLiveTransformRef.current?.(cur);
+    });
+  }, [applyLiveTransform]);
+
+  const worldRef = useCallback((node: HTMLDivElement | null) => {
+    worldNodeRef.current = node;
+    if (node && controllerRef.current) {
+      const cur = controllerRef.current.getState();
+      node.style.transform = formatViewportTransform(cur);
+      onLiveTransformRef.current?.(cur);
+      onTransformSettleRef.current?.(cur);
+    }
+  }, []);
 
   useEffect(() => {
     const ctrl = controllerRef.current;
     if (!ctrl) return;
     const unsub = ctrl.subscribe((detail) => {
-      setState(detail.state);
+      if (worldNodeRef.current) {
+        if (pointer.current?.dragging) {
+          scheduleLiveTransform();
+        } else {
+          applyLiveTransform();
+          onTransformSettleRef.current?.(detail.state);
+        }
+        if (detail.state.zoom !== lastReactZoomRef.current) {
+          lastReactZoomRef.current = detail.state.zoom;
+          setState(detail.state);
+        }
+      } else {
+        lastReactZoomRef.current = detail.state.zoom;
+        setState(detail.state);
+      }
     });
     return () => {
       unsub();
+      if (liveRafRef.current !== null && typeof cancelAnimationFrame !== "undefined") {
+        cancelAnimationFrame(liveRafRef.current);
+        liveRafRef.current = null;
+      }
       ctrl.destroy();
     };
-  }, []);
+  }, [applyLiveTransform, scheduleLiveTransform]);
+
+  // Keep live DOM transform & drag chrome in sync whenever React commits a zoom/mount update.
+  useLayoutEffect(() => {
+    const ctrl = controllerRef.current;
+    const world = worldNodeRef.current;
+    if (ctrl && world) {
+      const cur = ctrl.getState();
+      world.style.transform = formatViewportTransform(cur);
+      onLiveTransformRef.current?.(cur);
+      if (!pointer.current?.dragging) {
+        onTransformSettleRef.current?.(cur);
+      }
+    }
+    if (pointer.current?.dragging && world && containerRef.current) {
+      containerRef.current.dataset.dragging = "true";
+      if (toggledGrabClassRef.current) {
+        containerRef.current.classList.remove("cursor-grab");
+        containerRef.current.classList.add("cursor-grabbing");
+      }
+    }
+  }, [state]);
 
   const getContainerCenter = useCallback(() => {
     const el = containerRef.current;
@@ -128,13 +255,38 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
 
   const cancelGesture = useCallback(() => {
     const active = pointer.current;
+    const wasDragging = Boolean(active?.dragging);
     pointer.current = null;
-    setIsDragging(false);
-    const container = containerRef.current;
-    if (active && container?.hasPointerCapture(active.id)) {
-      container.releasePointerCapture(active.id);
+
+    if (worldNodeRef.current) {
+      if (wasDragging) {
+        applyLiveTransform();
+        if (controllerRef.current) {
+          onTransformSettleRef.current?.(controllerRef.current.getState());
+        }
+      }
+      const container = containerRef.current;
+      if (container) {
+        if (wasDragging) {
+          container.dataset.dragging = "false";
+        }
+        if (toggledGrabClassRef.current) {
+          container.classList.remove("cursor-grabbing");
+          container.classList.add("cursor-grab");
+          toggledGrabClassRef.current = false;
+        }
+        if (active && container.hasPointerCapture(active.id)) {
+          container.releasePointerCapture(active.id);
+        }
+      }
+    } else {
+      setIsDragging(false);
+      const container = containerRef.current;
+      if (active && container?.hasPointerCapture(active.id)) {
+        container.releasePointerCapture(active.id);
+      }
     }
-  }, []);
+  }, [applyLiveTransform]);
 
   useEffect(() => {
     window.addEventListener("blur", cancelGesture);
@@ -165,7 +317,19 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
       const distance = isTouch ? Math.abs(dx) : Math.hypot(dx, dy);
       if (distance < 6 || (isTouch && Math.abs(dy) >= Math.abs(dx))) return;
       active.dragging = true;
-      setIsDragging(true);
+      if (worldNodeRef.current) {
+        const container = containerRef.current;
+        if (container) {
+          container.dataset.dragging = "true";
+          if (container.classList.contains("cursor-grab")) {
+            container.classList.remove("cursor-grab");
+            container.classList.add("cursor-grabbing");
+            toggledGrabClassRef.current = true;
+          }
+        }
+      } else {
+        setIsDragging(true);
+      }
     }
 
     controllerRef.current?.panBy(dx, isTouch ? 0 : dy, isTouch ? "touch" : "mouse");
@@ -217,13 +381,11 @@ export function useRailViewport(options: ViewportOptions = {}): UseRailViewportR
     [cancelGesture, zoomIn, zoomOut, reset, panBy],
   );
 
-  const transform = useMemo(() => {
-    const z = state.zoom.toFixed(4);
-    return `matrix(${z}, 0, 0, ${z}, ${state.x.toFixed(2)}, ${state.y.toFixed(2)})`;
-  }, [state]);
+  const transform = useMemo(() => formatViewportTransform(state), [state]);
 
   return {
     containerRef,
+    worldRef,
     state,
     zoomPercent: Math.round(state.zoom * 100),
     zoomTier: classifyZoomTier(state.zoom),
