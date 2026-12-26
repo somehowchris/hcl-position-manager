@@ -1351,10 +1351,6 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fetches logs for newly created pools in parallel topic/unfiltered batches and verifies canonical block hashes"
-    )]
     async fn fetch_and_merge_new_pool_logs(
         &self,
         chain: Chain,
@@ -1427,46 +1423,7 @@ impl<'a> DeltaSyncEngine<'a> {
         };
 
         self.client.verify_header_canonical(last_hdr).await?;
-        let mut expected_hash_by_block: HashMap<u64, B256> =
-            HashMap::with_capacity(remaining_headers.len());
-        for h in remaining_headers {
-            expected_hash_by_block.insert(h.block_number, h.block_hash);
-        }
-
-        let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
-        for log in raw_logs {
-            if log.removed {
-                continue;
-            }
-            let Some(blk) = log.block_number else {
-                continue;
-            };
-            let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
-                continue;
-            };
-            if log.block_hash != Some(expected_hash) {
-                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
-                    chain,
-                    expected: expected_hash,
-                    observed: log.block_hash.unwrap_or(B256::ZERO),
-                }));
-            }
-            let entry = logs_by_block.entry(blk).or_default();
-            let dup = entry.iter().any(|existing| {
-                existing.transaction_hash == log.transaction_hash
-                    && existing.log_index == log.log_index
-            });
-            if !dup {
-                entry.push(log);
-                touched_blocks.insert(blk);
-            }
-        }
-        for blk in touched_blocks {
-            if let Some(block_logs) = logs_by_block.get_mut(&blk) {
-                block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
-            }
-        }
-        Ok(())
+        merge_verified_new_pool_logs(chain, remaining_headers, raw_logs, logs_by_block)
     }
 
     #[expect(
@@ -8825,5 +8782,563 @@ mod pipeline_batch_tests {
             !(aux_with_tick.clmm_tick_net_deltas.is_empty()
                 && aux_with_tick.extended_pool_deltas.is_empty())
         );
+    }
+}
+
+/// Threshold above which [`merge_verified_new_pool_logs`] switches from zero-allocation linear
+/// scan to an `O(1)` amortized `hashbrown::HashSet` index.
+const POOL_LOG_HASH_DEDUP_THRESHOLD: usize = 16;
+
+/// Verifies incoming newly discovered pool logs against pinned canonical block headers,
+/// deduplicates `(block_number, transaction_hash, log_index)` preserving exact first-seen entries,
+/// and re-sorts only blocks that received at least one new log by `(transaction_index, log_index)`.
+fn merge_verified_new_pool_logs(
+    chain: Chain,
+    remaining_headers: &[SnapshotHeader],
+    raw_logs: Vec<Log>,
+    logs_by_block: &mut BTreeMap<u64, Vec<Log>>,
+) -> Result<(), IndexerError> {
+    if raw_logs.is_empty() {
+        return Ok(());
+    }
+
+    let mut expected_hash_by_block: HashMap<u64, B256> =
+        HashMap::with_capacity(remaining_headers.len());
+    for h in remaining_headers {
+        expected_hash_by_block.insert(h.block_number, h.block_hash);
+    }
+
+    let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
+    let use_hash_dedup = raw_logs.len() > POOL_LOG_HASH_DEDUP_THRESHOLD;
+    let mut seen_logs: HashSet<(u64, Option<B256>, Option<u64>)> = if use_hash_dedup {
+        HashSet::with_capacity(raw_logs.len())
+    } else {
+        HashSet::new()
+    };
+    let mut seeded_blocks: HashSet<u64> = if use_hash_dedup {
+        HashSet::with_capacity(remaining_headers.len())
+    } else {
+        HashSet::new()
+    };
+
+    for log in raw_logs {
+        if log.removed {
+            continue;
+        }
+        let Some(blk) = log.block_number else {
+            continue;
+        };
+        let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
+            continue;
+        };
+        if log.block_hash != Some(expected_hash) {
+            return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                chain,
+                expected: expected_hash,
+                observed: log.block_hash.unwrap_or(B256::ZERO),
+            }));
+        }
+        let entry = logs_by_block.entry(blk).or_default();
+        let is_new = if use_hash_dedup || entry.len() >= POOL_LOG_HASH_DEDUP_THRESHOLD {
+            if seeded_blocks.insert(blk) {
+                for existing in entry.iter() {
+                    seen_logs.insert((blk, existing.transaction_hash, existing.log_index));
+                }
+            }
+            seen_logs.insert((blk, log.transaction_hash, log.log_index))
+        } else {
+            !entry.iter().any(|existing| {
+                existing.transaction_hash == log.transaction_hash
+                    && existing.log_index == log.log_index
+            })
+        };
+        if is_new {
+            entry.push(log);
+            touched_blocks.insert(blk);
+        }
+    }
+    for blk in touched_blocks {
+        if let Some(block_logs) = logs_by_block.get_mut(&blk) {
+            block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pool_log_merge_tests {
+    use alloy_primitives::LogData;
+
+    use super::*;
+
+    fn test_header(block_number: u64, hash_byte: u8) -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::Base,
+            block_number,
+            block_hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::repeat_byte(hash_byte.wrapping_sub(1)),
+            state_root: B256::repeat_byte(0x55),
+            timestamp: 1_795_000_000_u64.saturating_add(block_number.saturating_mul(2)),
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x22)),
+        }
+    }
+
+    fn test_addr(seed: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0xAA;
+        bytes[16..20].copy_from_slice(&seed.to_be_bytes());
+        Address::new(bytes)
+    }
+
+    fn make_log(
+        block_number: Option<u64>,
+        block_hash: Option<B256>,
+        tx_hash: Option<B256>,
+        tx_index: Option<u64>,
+        log_index: Option<u64>,
+        tag: u8,
+    ) -> Log {
+        Log {
+            inner: alloy_primitives::Log {
+                address: test_addr(u32::from(tag)),
+                data: LogData::new_unchecked(
+                    vec![B256::repeat_byte(tag)],
+                    alloy_primitives::Bytes::from(vec![tag, tag.wrapping_add(1)]),
+                ),
+            },
+            block_hash,
+            block_number,
+            block_timestamp: Some(1_795_000_000),
+            transaction_hash: tx_hash,
+            transaction_index: tx_index,
+            log_index,
+            removed: false,
+        }
+    }
+
+    fn make_removed_log(
+        block_number: Option<u64>,
+        block_hash: Option<B256>,
+        tx_hash: Option<B256>,
+        tx_index: Option<u64>,
+        log_index: Option<u64>,
+        tag: u8,
+    ) -> Log {
+        let mut log = make_log(block_number, block_hash, tx_hash, tx_index, log_index, tag);
+        log.removed = true;
+        log
+    }
+
+    /// Exact quadratic reference implementation from `d22c2c8f` for differential parity tests.
+    fn merge_verified_new_pool_logs_reference(
+        chain: Chain,
+        remaining_headers: &[SnapshotHeader],
+        raw_logs: Vec<Log>,
+        logs_by_block: &mut BTreeMap<u64, Vec<Log>>,
+    ) -> Result<(), IndexerError> {
+        let mut expected_hash_by_block: HashMap<u64, B256> =
+            HashMap::with_capacity(remaining_headers.len());
+        for h in remaining_headers {
+            expected_hash_by_block.insert(h.block_number, h.block_hash);
+        }
+
+        let mut touched_blocks: BTreeSet<u64> = BTreeSet::new();
+        for log in raw_logs {
+            if log.removed {
+                continue;
+            }
+            let Some(blk) = log.block_number else {
+                continue;
+            };
+            let Some(&expected_hash) = expected_hash_by_block.get(&blk) else {
+                continue;
+            };
+            if log.block_hash != Some(expected_hash) {
+                return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain,
+                    expected: expected_hash,
+                    observed: log.block_hash.unwrap_or(B256::ZERO),
+                }));
+            }
+            let entry = logs_by_block.entry(blk).or_default();
+            let dup = entry.iter().any(|existing| {
+                existing.transaction_hash == log.transaction_hash
+                    && existing.log_index == log.log_index
+            });
+            if !dup {
+                entry.push(log);
+                touched_blocks.insert(blk);
+            }
+        }
+        for blk in touched_blocks {
+            if let Some(block_logs) = logs_by_block.get_mut(&blk) {
+                block_logs.sort_unstable_by_key(|l| (l.transaction_index, l.log_index));
+            }
+        }
+        Ok(())
+    }
+
+    fn hash_logs_map(map: &BTreeMap<u64, Vec<Log>>) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&u64::try_from(map.len()).unwrap_or(0).to_le_bytes());
+        for (&blk, logs) in map {
+            hasher.update(&blk.to_le_bytes());
+            hasher.update(&u64::try_from(logs.len()).unwrap_or(0).to_le_bytes());
+            for log in logs {
+                hasher.update(log.inner.address.as_slice());
+                hasher.update(log.inner.data.data.as_ref());
+                hasher.update(log.block_hash.unwrap_or(B256::ZERO).as_slice());
+                hasher.update(log.transaction_hash.unwrap_or(B256::ZERO).as_slice());
+                hasher.update(&log.transaction_index.unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(&log.log_index.unwrap_or(u64::MAX).to_le_bytes());
+            }
+        }
+        hasher.finalize()
+    }
+
+    fn make_stress_dataset(blocks: u64, per_block: u64) -> (Vec<SnapshotHeader>, Vec<Log>) {
+        let mut headers = Vec::with_capacity(usize::try_from(blocks).unwrap_or(0));
+        let mut raw_logs =
+            Vec::with_capacity(usize::try_from(blocks.saturating_mul(per_block)).unwrap_or(0));
+        for b in 0..blocks {
+            let blk = 40_000_000_u64.saturating_add(b);
+            let hash_byte = u8::try_from(b % 250).unwrap_or(0).wrapping_add(1);
+            let hdr = test_header(blk, hash_byte);
+            let bhash = hdr.block_hash;
+            headers.push(hdr);
+            for i in 0..per_block {
+                // Deliberately interleave reverse order and ~10% duplicates.
+                let rev_i = per_block.saturating_sub(1).saturating_sub(i);
+                let log_idx = if rev_i % 10 == 9 {
+                    rev_i.saturating_sub(1)
+                } else {
+                    rev_i
+                };
+                let tx_idx = log_idx / 4;
+                let mut txh = [0u8; 32];
+                txh[..8].copy_from_slice(&blk.to_be_bytes());
+                txh[8..16].copy_from_slice(&tx_idx.to_be_bytes());
+                let tag = u8::try_from(i % 251).unwrap_or(0);
+                raw_logs.push(make_log(
+                    Some(blk),
+                    Some(bhash),
+                    Some(B256::from(txh)),
+                    Some(tx_idx),
+                    Some(log_idx),
+                    tag,
+                ));
+            }
+        }
+        (headers, raw_logs)
+    }
+
+    fn block_logs_slice(map: &BTreeMap<u64, Vec<Log>>, blk: u64) -> &[Log] {
+        map.get(&blk).map_or(&[], Vec::as_slice)
+    }
+
+    #[test]
+    fn empty_and_small_linear_fast_path_match_reference() {
+        let hdr100 = test_header(100, 0x11);
+        let hdr101 = test_header(101, 0x12);
+        let h100 = hdr100.block_hash;
+        let h101 = hdr101.block_hash;
+        let headers = vec![hdr100, hdr101];
+
+        let mut fast: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        let mut ref_map: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        merge_verified_new_pool_logs(Chain::Base, &headers, Vec::new(), &mut fast).expect("empty");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, Vec::new(), &mut ref_map)
+            .expect("empty ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert!(fast.is_empty());
+
+        let batch = vec![
+            make_log(
+                Some(100),
+                Some(h100),
+                Some(B256::repeat_byte(1)),
+                Some(2),
+                Some(5),
+                10,
+            ),
+            make_log(
+                Some(100),
+                Some(h100),
+                Some(B256::repeat_byte(1)),
+                Some(2),
+                Some(5),
+                99,
+            ),
+            make_log(
+                Some(100),
+                Some(h100),
+                Some(B256::repeat_byte(2)),
+                Some(1),
+                Some(1),
+                11,
+            ),
+            make_removed_log(
+                Some(100),
+                Some(B256::repeat_byte(0xff)),
+                Some(B256::repeat_byte(3)),
+                Some(0),
+                Some(0),
+                12,
+            ),
+            make_log(
+                None,
+                Some(h100),
+                Some(B256::repeat_byte(4)),
+                Some(0),
+                Some(0),
+                13,
+            ),
+            make_log(
+                Some(999),
+                Some(B256::repeat_byte(0xee)),
+                Some(B256::repeat_byte(5)),
+                Some(0),
+                Some(0),
+                14,
+            ),
+            make_log(
+                Some(101),
+                Some(h101),
+                Some(B256::repeat_byte(6)),
+                Some(0),
+                Some(0),
+                15,
+            ),
+        ];
+        merge_verified_new_pool_logs(Chain::Base, &headers, batch.clone(), &mut fast)
+            .expect("small merge");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, batch, &mut ref_map)
+            .expect("small merge ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        let blk100 = block_logs_slice(&fast, 100);
+        assert_eq!(blk100.len(), 2);
+        assert_eq!(blk100.first().map(|l| l.inner.address), Some(test_addr(11)));
+        assert_eq!(blk100.get(1).map(|l| l.inner.address), Some(test_addr(10)));
+    }
+
+    #[test]
+    fn reorg_block_hash_mismatch_fails_closed_on_both_paths() {
+        let hdr200 = test_header(200, 0x21);
+        let expected_hash = hdr200.block_hash;
+        let headers = vec![hdr200];
+        let bad_hash = B256::repeat_byte(0xfe);
+
+        let small = vec![make_log(
+            Some(200),
+            Some(bad_hash),
+            Some(B256::repeat_byte(1)),
+            Some(0),
+            Some(0),
+            1,
+        )];
+        let mut map = BTreeMap::new();
+        let err = merge_verified_new_pool_logs(Chain::Base, &headers, small, &mut map)
+            .expect_err("reorg must fail closed");
+        assert!(matches!(
+            err,
+            IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { expected, observed, .. })
+                if expected == expected_hash && observed == bad_hash
+        ));
+
+        let mut large: Vec<Log> = (0..20_u64)
+            .map(|i| {
+                make_log(
+                    Some(200),
+                    Some(expected_hash),
+                    Some(B256::with_last_byte(u8::try_from(i).unwrap_or(0))),
+                    Some(i),
+                    Some(i),
+                    1,
+                )
+            })
+            .collect();
+        large.push(make_log(
+            Some(200),
+            Some(bad_hash),
+            Some(B256::repeat_byte(0xaa)),
+            Some(20),
+            Some(20),
+            2,
+        ));
+        let mut map2 = BTreeMap::new();
+        let err2 = merge_verified_new_pool_logs(Chain::Base, &headers, large, &mut map2)
+            .expect_err("large batch reorg must fail closed");
+        assert!(matches!(
+            err2,
+            IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { expected, observed, .. })
+                if expected == expected_hash && observed == bad_hash
+        ));
+    }
+
+    fn make_indexed_log(blk: u64, block_hash: B256, idx: u64, tag: u8) -> Log {
+        let idx_u8 = u8::try_from(idx).unwrap_or(0);
+        make_log(
+            Some(blk),
+            Some(block_hash),
+            Some(B256::with_last_byte(idx_u8)),
+            Some(idx),
+            Some(idx),
+            tag,
+        )
+    }
+
+    #[test]
+    fn prepopulated_logs_across_threshold_and_repeated_merges_preserve_dedup() {
+        let hdr300 = test_header(300, 0x31);
+        let hdr301 = test_header(301, 0x32);
+        let h300 = hdr300.block_hash;
+        let h301 = hdr301.block_hash;
+        let headers = vec![hdr300, hdr301];
+
+        let mut fast: BTreeMap<u64, Vec<Log>> = BTreeMap::new();
+        let seed_logs: Vec<Log> = (0..14_u64)
+            .map(|i| make_indexed_log(300, h300, i, u8::try_from(i).unwrap_or(0)))
+            .collect();
+        fast.insert(300, seed_logs);
+        let mut ref_map = fast.clone();
+
+        // Wave 1: small batch (<= 16) that crosses entry.len() >= 16 mid-loop and repeats both
+        // pre-existing (index 3) and newly added (index 14, 16) entries.
+        let wave1 = vec![
+            make_indexed_log(300, h300, 14, 14),
+            make_indexed_log(300, h300, 15, 15),
+            make_indexed_log(300, h300, 3, 200),
+            make_indexed_log(300, h300, 14, 201),
+            make_indexed_log(300, h300, 16, 16),
+            make_indexed_log(300, h300, 16, 202),
+        ];
+        merge_verified_new_pool_logs(Chain::Base, &headers, wave1.clone(), &mut fast)
+            .expect("wave1 fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, wave1, &mut ref_map)
+            .expect("wave1 ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert_eq!(block_logs_slice(&fast, 300).len(), 17);
+
+        // Wave 2: large batch (> 16) merging into pre-populated block 300 + fresh block 301.
+        let mut wave2 = Vec::with_capacity(50);
+        for i in 10..35_u64 {
+            let idx_u8 = u8::try_from(i).unwrap_or(0);
+            wave2.push(make_indexed_log(300, h300, i, idx_u8.wrapping_add(100)));
+            wave2.push(make_indexed_log(301, h301, i, idx_u8));
+        }
+        merge_verified_new_pool_logs(Chain::Base, &headers, wave2.clone(), &mut fast)
+            .expect("wave2 fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, wave2, &mut ref_map)
+            .expect("wave2 ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert_eq!(block_logs_slice(&fast, 300).len(), 35);
+        assert_eq!(block_logs_slice(&fast, 301).len(), 25);
+    }
+
+    #[test]
+    fn none_tx_hash_and_log_index_preserve_first_seen_on_linear_and_hash_paths() {
+        let hdr400 = test_header(400, 0x41);
+        let h400 = hdr400.block_hash;
+        let headers = vec![hdr400];
+
+        let small = vec![
+            make_log(Some(400), Some(h400), None, None, None, 1),
+            make_log(Some(400), Some(h400), None, None, None, 2),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(7)),
+                Some(1),
+                None,
+                3,
+            ),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(7)),
+                Some(1),
+                None,
+                4,
+            ),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 5),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 6),
+        ];
+        let mut fast = BTreeMap::new();
+        let mut ref_map = BTreeMap::new();
+        merge_verified_new_pool_logs(Chain::Base, &headers, small.clone(), &mut fast)
+            .expect("small none fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, small, &mut ref_map)
+            .expect("small none ref");
+        assert_eq!(hash_logs_map(&fast), hash_logs_map(&ref_map));
+        assert_eq!(block_logs_slice(&fast, 400).len(), 3);
+
+        let mut large = vec![
+            make_log(Some(400), Some(h400), None, None, None, 10),
+            make_log(Some(400), Some(h400), None, None, None, 11),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(8)),
+                Some(1),
+                None,
+                12,
+            ),
+            make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::repeat_byte(8)),
+                Some(1),
+                None,
+                13,
+            ),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 14),
+            make_log(Some(400), Some(h400), None, Some(2), Some(9), 15),
+        ];
+        for i in 0..20_u64 {
+            let idx_u8 = u8::try_from(i.saturating_add(20)).unwrap_or(0);
+            large.push(make_log(
+                Some(400),
+                Some(h400),
+                Some(B256::with_last_byte(idx_u8)),
+                Some(i.saturating_add(3)),
+                Some(i.saturating_add(10)),
+                idx_u8,
+            ));
+        }
+        let mut fast_lg = BTreeMap::new();
+        let mut ref_lg = BTreeMap::new();
+        merge_verified_new_pool_logs(Chain::Base, &headers, large.clone(), &mut fast_lg)
+            .expect("large none fast");
+        merge_verified_new_pool_logs_reference(Chain::Base, &headers, large, &mut ref_lg)
+            .expect("large none ref");
+        assert_eq!(hash_logs_map(&fast_lg), hash_logs_map(&ref_lg));
+        assert_eq!(block_logs_slice(&fast_lg, 400).len(), 23);
+    }
+
+    #[test]
+    fn blake3_differential_parity_stress_4x4000_and_1x10000() {
+        for (blocks, per_block) in [(4_u64, 4_000_u64), (1_u64, 10_000_u64)] {
+            let (headers, raw_logs) = make_stress_dataset(blocks, per_block);
+            let mut fast = BTreeMap::new();
+            let mut ref_map = BTreeMap::new();
+            merge_verified_new_pool_logs(Chain::Base, &headers, raw_logs.clone(), &mut fast)
+                .expect("stress fast");
+            merge_verified_new_pool_logs_reference(Chain::Base, &headers, raw_logs, &mut ref_map)
+                .expect("stress ref");
+            assert_eq!(
+                hash_logs_map(&fast),
+                hash_logs_map(&ref_map),
+                "BLAKE3 parity mismatch on {blocks}x{per_block}"
+            );
+            let expected_per_block = usize::try_from(per_block - per_block / 10).unwrap_or(0);
+            for hdr in &headers {
+                assert_eq!(
+                    block_logs_slice(&fast, hdr.block_number).len(),
+                    expected_per_block
+                );
+            }
+        }
     }
 }
