@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import os from "node:os";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import {
   ALL_ROUTES,
   attachRuntimeObservers,
@@ -39,8 +40,9 @@ async function applyPreferences(
     cvd: "off" | "plus";
     locale: "en-US" | "de-CH" | "pseudo";
   },
+  baseUrlOverride?: string,
 ): Promise<void> {
-  const baseUrl = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3000";
+  const baseUrl = baseUrlOverride ?? process.env.E2E_BASE_URL ?? "http://127.0.0.1:3000";
   const url = new URL(baseUrl);
   await page.context().clearCookies();
   await page.context().addCookies([
@@ -61,6 +63,55 @@ async function applyPreferences(
       path: "/",
     },
   ]);
+}
+
+type MatrixRoute = (typeof ALL_ROUTES)[number];
+
+interface Gate4MatrixJob {
+  readonly orderIndex: number;
+  readonly kind: "theme" | "locale" | "mobile";
+  readonly route: MatrixRoute;
+  readonly label: string;
+  readonly scheme: "light" | "dark";
+  readonly cvd: "off" | "plus";
+  readonly locale: "en-US" | "de-CH" | "pseudo";
+  readonly expectedLang: string;
+  readonly viewport: { readonly width: number; readonly height: number };
+  readonly viewportLabel: string;
+  readonly axeLabel: string;
+  readonly keyboardSteps: number;
+  readonly assertDesktopKeyboard: boolean;
+  readonly assertSchemeAndCvd: boolean;
+  readonly assertLang: boolean;
+  readonly assertStepStrip: boolean;
+  readonly assertExternalFonts: boolean;
+  readonly lptWeight: number;
+}
+
+const ROUTE_LPT_WEIGHT: Record<string, number> = {
+  "ledger-wall": 6,
+  strata: 5,
+  "score-editor": 4,
+  "review-desk": 3,
+  "rail-map": 2,
+  "historical-analytics": 1,
+};
+
+function resolveGate4Concurrency(jobCount: number): number {
+  const raw = process.env.GATE4_CONCURRENCY?.trim();
+  if (raw !== undefined && raw.length > 0) {
+    if (!/^[1-9]\d*$/.test(raw)) {
+      throw new Error(
+        `Invalid GATE4_CONCURRENCY="${raw}": expected a positive integer`,
+      );
+    }
+    const parsed = Number.parseInt(raw, 10);
+    return Math.min(jobCount, Math.max(1, Math.min(16, parsed)));
+  }
+  return Math.min(
+    jobCount,
+    Math.min(8, Math.max(2, os.availableParallelism())),
+  );
 }
 
 function fixtureKindForRoute(routePath: string): {
@@ -121,7 +172,9 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
     });
   });
 
-  // 1. All 6 routes x (Light, Dark, CVD+) at 1440x900
+  // 1-3. All 36 independent matrix cells (6 routes x [light, dark, cvd-plus, de-CH, pseudo, mobile 390x844])
+  // executed in an LPT-scheduled bounded parallel pool of fresh isolated BrowserContexts,
+  // writing into pre-allocated `orderedResults[job.orderIndex]` for bit-exact deterministic JSON parity.
   const THEME_MATRIX: ReadonlyArray<{
     label: string;
     scheme: "light" | "dark";
@@ -132,91 +185,6 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
     { label: "cvd-plus", scheme: "light", cvd: "plus" },
   ];
 
-  for (const route of ALL_ROUTES) {
-    for (const theme of THEME_MATRIX) {
-      test(`axe + keyboard + overflow: ${route.key} [${theme.label}, en-US, 1440x900]`, async ({
-        page,
-      }) => {
-        await page.setViewportSize({ width: 1440, height: 900 });
-        await page.clock.install({ time: new Date(FROZEN_ISO) });
-        await applyPreferences(page, {
-          scheme: theme.scheme,
-          cvd: theme.cvd,
-          locale: "en-US",
-        });
-        await installFixtureRoutes(page, {
-          reviewKind: "clean",
-          ...fixtureKindForRoute(route.path),
-        });
-        if (route.path === "/score") {
-          await installCatalogFixture(page);
-        }
-        const diag = attachRuntimeObservers(page);
-
-        await page.goto(route.path, { waitUntil: "domcontentloaded" });
-        await page.locator('[data-app-ready="true"]').waitFor();
-        await waitForStableRender(page);
-
-        await expect(page.locator("html")).toHaveAttribute(
-          "data-scheme",
-          theme.scheme,
-        );
-        await expect(page.locator("html")).toHaveAttribute(
-          "data-cvd",
-          theme.cvd,
-        );
-        await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
-
-        if (route.path === "/") {
-          await assertStepStripA11y(page, 1);
-        }
-
-        const axe = await runAxeAudit(
-          page,
-          `${route.path}:${theme.label}:en-US:1440x900`,
-        );
-        const overflow = await checkHorizontalOverflow(page);
-        const keyboard = await auditKeyboardNavigation(page, 10);
-
-        gate4Records.push({
-          route: route.path,
-          state: "clean",
-          scheme: theme.scheme,
-          cvd: theme.cvd,
-          locale: "en-US",
-          viewport: "1440x900",
-          axe,
-          overflowPx: overflow.overflowPx,
-          tabStepsMoved: keyboard.tabStepsMoved,
-          visibleFocusSteps: keyboard.visibleFocusSteps,
-          occludedFocusElements: keyboard.occludedFocusElements,
-          consoleErrors: diag.consoleErrors.length,
-          hydrationWarnings: diag.hydrationWarnings.length,
-          pageErrors: diag.pageErrors.length,
-          failedResponses: diag.failedResponses.length,
-          externalFontRequests: diag.externalFontRequests.length,
-        });
-
-        expect(
-          axe.violations.filter(
-            (v) => v.impact === "critical" || v.impact === "serious",
-          ),
-          `WCAG critical/serious violations on ${route.path} (${theme.label}): ${JSON.stringify(axe.violations)}`,
-        ).toEqual([]);
-        expect(overflow.overflowPx).toBeLessThanOrEqual(1);
-        expect(keyboard.skipLinkPresent).toBe(true);
-        expect(keyboard.tabStepsMoved).toBeGreaterThanOrEqual(5);
-        expect(keyboard.occludedFocusElements).toEqual([]);
-        expect(diag.consoleErrors).toEqual([]);
-        expect(diag.hydrationWarnings).toEqual([]);
-        expect(diag.pageErrors).toEqual([]);
-        expect(diag.failedResponses).toEqual([]);
-        expect(diag.externalFontRequests).toEqual([]);
-      });
-    }
-  }
-
-  // 2. All 6 routes x (de-CH, pseudo) i18n stress tests at 1440x900
   const LOCALE_MATRIX: ReadonlyArray<{
     locale: "de-CH" | "pseudo";
     expectedLang: string;
@@ -225,142 +193,270 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
     { locale: "pseudo", expectedLang: "en-XA" },
   ];
 
-  for (const route of ALL_ROUTES) {
-    for (const loc of LOCALE_MATRIX) {
-      test(`axe + i18n + overflow: ${route.key} [light, ${loc.locale}, 1440x900]`, async ({
-        page,
-      }) => {
-        await page.setViewportSize({ width: 1440, height: 900 });
-        await page.clock.install({ time: new Date(FROZEN_ISO) });
-        await applyPreferences(page, {
+  test("axe + keyboard + overflow + i18n + mobile 36-cell matrix (parallel isolated contexts)", async ({
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(120_000);
+    const effectiveBaseUrl =
+      baseURL ?? process.env.E2E_BASE_URL ?? "http://127.0.0.1:3000";
+
+    const jobs: Gate4MatrixJob[] = [];
+    let orderIndex = 0;
+
+    // Preserve exact original record ordering:
+    //   0..17  = 6 routes x (light, dark, cvd-plus) @ 1440x900
+    //   18..29 = 6 routes x (de-CH, pseudo)         @ 1440x900
+    //   30..35 = 6 routes @ mobile 390x844
+    for (const route of ALL_ROUTES) {
+      const routeWeight = ROUTE_LPT_WEIGHT[route.key] ?? 1;
+      for (const theme of THEME_MATRIX) {
+        jobs.push({
+          orderIndex: orderIndex++,
+          kind: "theme",
+          route,
+          label: `${route.key} [${theme.label}, en-US, 1440x900]`,
+          scheme: theme.scheme,
+          cvd: theme.cvd,
+          locale: "en-US",
+          expectedLang: "en-US",
+          viewport: { width: 1440, height: 900 },
+          viewportLabel: "1440x900",
+          axeLabel: `${route.path}:${theme.label}:en-US:1440x900`,
+          keyboardSteps: 10,
+          assertDesktopKeyboard: true,
+          assertSchemeAndCvd: true,
+          assertLang: true,
+          assertStepStrip: route.path === "/",
+          assertExternalFonts: true,
+          lptWeight: routeWeight * 10 + 3,
+        });
+      }
+    }
+
+    for (const route of ALL_ROUTES) {
+      const routeWeight = ROUTE_LPT_WEIGHT[route.key] ?? 1;
+      for (const loc of LOCALE_MATRIX) {
+        jobs.push({
+          orderIndex: orderIndex++,
+          kind: "locale",
+          route,
+          label: `${route.key} [light, ${loc.locale}, 1440x900]`,
           scheme: "light",
           cvd: "off",
           locale: loc.locale,
+          expectedLang: loc.expectedLang,
+          viewport: { width: 1440, height: 900 },
+          viewportLabel: "1440x900",
+          axeLabel: `${route.path}:light:${loc.locale}:1440x900`,
+          keyboardSteps: 0,
+          assertDesktopKeyboard: false,
+          assertSchemeAndCvd: false,
+          assertLang: true,
+          assertStepStrip: false,
+          assertExternalFonts: true,
+          lptWeight: routeWeight * 10 + 1,
         });
+      }
+    }
+
+    for (const route of ALL_ROUTES) {
+      const routeWeight = ROUTE_LPT_WEIGHT[route.key] ?? 1;
+      jobs.push({
+        orderIndex: orderIndex++,
+        kind: "mobile",
+        route,
+        label: `${route.key} [light, en-US, 390x844]`,
+        scheme: "light",
+        cvd: "off",
+        locale: "en-US",
+        expectedLang: "en-US",
+        viewport: { width: 390, height: 844 },
+        viewportLabel: "390x844",
+        axeLabel: `${route.path}:light:en-US:390x844`,
+        keyboardSteps: 8,
+        assertDesktopKeyboard: false,
+        assertSchemeAndCvd: false,
+        assertLang: false,
+        assertStepStrip: false,
+        assertExternalFonts: false,
+        lptWeight: routeWeight * 10 + 2,
+      });
+    }
+
+    const orderedResults: Array<Gate4Record | undefined> = Array.from({
+      length: jobs.length,
+    });
+    const scheduledJobs = [...jobs].sort(
+      (a, b) => b.lptWeight - a.lptWeight || a.orderIndex - b.orderIndex,
+    );
+    const concurrency = resolveGate4Concurrency(scheduledJobs.length);
+    let nextJobCursor = 0;
+    let firstError: unknown = null;
+
+    const runMatrixCell = async (job: Gate4MatrixJob): Promise<Gate4Record> => {
+      const context: BrowserContext = await browser.newContext({
+        baseURL: effectiveBaseUrl,
+        viewport: { width: job.viewport.width, height: job.viewport.height },
+        deviceScaleFactor: 2,
+        locale: "en-US",
+        timezoneId: "UTC",
+        reducedMotion: "no-preference",
+      });
+      try {
+        const page = await context.newPage();
+        await page.clock.install({ time: new Date(FROZEN_ISO) });
+        await applyPreferences(
+          page,
+          {
+            scheme: job.scheme,
+            cvd: job.cvd,
+            locale: job.locale,
+          },
+          effectiveBaseUrl,
+        );
         await installFixtureRoutes(page, {
           reviewKind: "clean",
-          ...fixtureKindForRoute(route.path),
+          ...fixtureKindForRoute(job.route.path),
         });
-        if (route.path === "/score") {
+        if (job.route.path === "/score") {
           await installCatalogFixture(page);
         }
         const diag = attachRuntimeObservers(page);
 
-        await page.goto(route.path, { waitUntil: "domcontentloaded" });
+        await page.goto(job.route.path, { waitUntil: "domcontentloaded" });
         await page.locator('[data-app-ready="true"]').waitFor();
         await waitForStableRender(page);
 
-        await expect(page.locator("html")).toHaveAttribute(
-          "lang",
-          loc.expectedLang,
-        );
+        if (job.assertSchemeAndCvd) {
+          await expect(page.locator("html")).toHaveAttribute(
+            "data-scheme",
+            job.scheme,
+          );
+          await expect(page.locator("html")).toHaveAttribute(
+            "data-cvd",
+            job.cvd,
+          );
+        }
+        if (job.assertLang) {
+          await expect(page.locator("html")).toHaveAttribute(
+            "lang",
+            job.expectedLang,
+          );
+        }
+        if (job.assertStepStrip) {
+          await assertStepStripA11y(page, 1);
+        }
 
-        const axe = await runAxeAudit(
-          page,
-          `${route.path}:light:${loc.locale}:1440x900`,
-        );
+        const axe = await runAxeAudit(page, job.axeLabel);
         const overflow = await checkHorizontalOverflow(page);
+        const keyboard =
+          job.keyboardSteps > 0
+            ? await auditKeyboardNavigation(page, job.keyboardSteps)
+            : null;
 
-        gate4Records.push({
-          route: route.path,
+        const record: Gate4Record = {
+          route: job.route.path,
           state: "clean",
-          scheme: "light",
-          cvd: "off",
-          locale: loc.locale,
-          viewport: "1440x900",
+          scheme: job.scheme,
+          cvd: job.cvd,
+          locale: job.locale,
+          viewport: job.viewportLabel,
           axe,
           overflowPx: overflow.overflowPx,
-          tabStepsMoved: 0,
-          visibleFocusSteps: 0,
-          occludedFocusElements: [],
+          tabStepsMoved: keyboard?.tabStepsMoved ?? 0,
+          visibleFocusSteps: keyboard?.visibleFocusSteps ?? 0,
+          occludedFocusElements: keyboard?.occludedFocusElements ?? [],
           consoleErrors: diag.consoleErrors.length,
           hydrationWarnings: diag.hydrationWarnings.length,
           pageErrors: diag.pageErrors.length,
           failedResponses: diag.failedResponses.length,
           externalFontRequests: diag.externalFontRequests.length,
-        });
+        };
 
         expect(
           axe.violations.filter(
             (v) => v.impact === "critical" || v.impact === "serious",
           ),
-          `WCAG critical/serious violations on ${route.path} (${loc.locale}): ${JSON.stringify(axe.violations)}`,
+          `WCAG critical/serious violations on ${job.label}: ${JSON.stringify(axe.violations)}`,
         ).toEqual([]);
-        expect(overflow.overflowPx).toBeLessThanOrEqual(1);
-        expect(diag.consoleErrors).toEqual([]);
-        expect(diag.hydrationWarnings).toEqual([]);
-        expect(diag.pageErrors).toEqual([]);
-        expect(diag.failedResponses).toEqual([]);
-        expect(diag.externalFontRequests).toEqual([]);
-      });
-    }
-  }
+        expect(
+          overflow.overflowPx,
+          `Horizontal overflow on ${job.label}`,
+        ).toBeLessThanOrEqual(1);
+        if (keyboard !== null) {
+          if (job.assertDesktopKeyboard) {
+            expect(
+              keyboard.skipLinkPresent,
+              `Skip link missing on ${job.label}`,
+            ).toBe(true);
+            expect(
+              keyboard.tabStepsMoved,
+              `Insufficient keyboard tab steps on ${job.label}`,
+            ).toBeGreaterThanOrEqual(5);
+          }
+          expect(
+            keyboard.occludedFocusElements,
+            `Occluded focus elements on ${job.label}`,
+          ).toEqual([]);
+        }
+        expect(diag.consoleErrors, `Console errors on ${job.label}`).toEqual(
+          [],
+        );
+        expect(
+          diag.hydrationWarnings,
+          `Hydration warnings on ${job.label}`,
+        ).toEqual([]);
+        expect(diag.pageErrors, `Page errors on ${job.label}`).toEqual([]);
+        expect(
+          diag.failedResponses,
+          `Failed HTTP responses on ${job.label}`,
+        ).toEqual([]);
+        if (job.assertExternalFonts) {
+          expect(
+            diag.externalFontRequests,
+            `External font requests on ${job.label}`,
+          ).toEqual([]);
+        }
 
-  // 3. All 6 routes at Mobile 390x844 (overflow + axe + keyboard focus non-occlusion)
-  for (const route of ALL_ROUTES) {
-    test(`mobile reflow + axe + keyboard: ${route.key} [light, en-US, 390x844]`, async ({
-      page,
-    }) => {
-      await page.setViewportSize({ width: 390, height: 844 });
-      await page.clock.install({ time: new Date(FROZEN_ISO) });
-      await applyPreferences(page, {
-        scheme: "light",
-        cvd: "off",
-        locale: "en-US",
-      });
-      await installFixtureRoutes(page, {
-        reviewKind: "clean",
-        ...fixtureKindForRoute(route.path),
-      });
-      if (route.path === "/score") {
-        await installCatalogFixture(page);
+        return record;
+      } finally {
+        await context.close();
       }
-      const diag = attachRuntimeObservers(page);
+    };
 
-      await page.goto(route.path, { waitUntil: "domcontentloaded" });
-      await page.locator('[data-app-ready="true"]').waitFor();
-      await waitForStableRender(page);
+    const worker = async (): Promise<void> => {
+      while (firstError === null) {
+        const currentIndex = nextJobCursor++;
+        if (currentIndex >= scheduledJobs.length) return;
+        const job = scheduledJobs[currentIndex]!;
+        try {
+          orderedResults[job.orderIndex] = await runMatrixCell(job);
+        } catch (err) {
+          if (firstError === null) {
+            firstError = err;
+          }
+          return;
+        }
+      }
+    };
 
-      const axe = await runAxeAudit(
-        page,
-        `${route.path}:light:en-US:390x844`,
-      );
-      const overflow = await checkHorizontalOverflow(page);
-      const keyboard = await auditKeyboardNavigation(page, 8);
+    await Promise.all(
+      Array.from({ length: concurrency }, () => worker()),
+    );
 
-      gate4Records.push({
-        route: route.path,
-        state: "clean",
-        scheme: "light",
-        cvd: "off",
-        locale: "en-US",
-        viewport: "390x844",
-        axe,
-        overflowPx: overflow.overflowPx,
-        tabStepsMoved: keyboard.tabStepsMoved,
-        visibleFocusSteps: keyboard.visibleFocusSteps,
-        occludedFocusElements: keyboard.occludedFocusElements,
-        consoleErrors: diag.consoleErrors.length,
-        hydrationWarnings: diag.hydrationWarnings.length,
-        pageErrors: diag.pageErrors.length,
-        failedResponses: diag.failedResponses.length,
-        externalFontRequests: diag.externalFontRequests.length,
-      });
+    if (firstError !== null) {
+      throw firstError;
+    }
 
-      expect(
-        axe.violations.filter(
-          (v) => v.impact === "critical" || v.impact === "serious",
-        ),
-        `WCAG critical/serious violations on ${route.path} (390x844): ${JSON.stringify(axe.violations)}`,
-      ).toEqual([]);
-      expect(overflow.overflowPx).toBeLessThanOrEqual(1);
-      expect(keyboard.occludedFocusElements).toEqual([]);
-      expect(diag.consoleErrors).toEqual([]);
-      expect(diag.hydrationWarnings).toEqual([]);
-      expect(diag.pageErrors).toEqual([]);
-      expect(diag.failedResponses).toEqual([]);
-    });
-  }
+    for (let i = 0; i < orderedResults.length; i++) {
+      const record = orderedResults[i];
+      if (!record) {
+        throw new Error(`Missing Gate 4 matrix record at orderIndex=${i}`);
+      }
+      gate4Records.push(record);
+    }
+  });
 
   // 4. CVD+ Caution & Critical HazardSlab axe verification + interactive controls + forced-colors + 320px reflow
   test("CVD+ Caution & HazardSlab axe + interactive theme/CVD+/locale + reduced-motion + forced-colors + 320px reflow", async ({
