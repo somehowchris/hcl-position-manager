@@ -4,12 +4,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use hpm_app_core::{
-    AppCommand, AppCore, ContrastMode, CvdMode, DynamicTypeSize, Locale, MotionMode,
-    PauseCapabilityKey, PolicyPauseVerifier, TestHarnessConfig, ThemeMode,
+    AppCommand, AppCore, ContrastMode, CvdMode, DirtySlices, DynamicTypeSize, FleetSlice,
+    HistorySlice, Locale, MotionMode, PauseCapabilityKey, PolicyPauseVerifier, RailMapSlice,
+    ReviewSlice, SagaSlice, ScoreSlice, SentinelSlice, ShellSlice, SigningHandoffSlice,
+    SliceRevisions, StrataSlice, TestHarnessConfig, ThemeMode, ViewModelSnapshot,
     WATCH_SNAPSHOT_MAX_BYTES,
 };
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{HpmFfiError, usize_to_u64};
 use crate::types::{FfiDispatchResult, FfiRevisionEvent, RevisionListener};
@@ -76,6 +78,101 @@ fn parse_fixture_config(config_json: &str) -> Result<TestHarnessConfig, HpmFfiEr
         cfg.fixture_mode = fixture_mode;
     }
     Ok(cfg)
+}
+
+/// Zero-copy borrowed subset of dirty [`ViewModelSnapshot`] slices serialized in a single FFI call.
+#[derive(Serialize)]
+struct DirtySlicesMap<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<&'a ReviewSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rail_map: Option<&'a RailMapSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strata: Option<&'a StrataSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet: Option<&'a FleetSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<&'a HistorySlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<&'a ScoreSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sentinel: Option<&'a SentinelSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saga: Option<&'a SagaSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_handoff: Option<&'a SigningHandoffSlice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell: Option<&'a ShellSlice>,
+}
+
+/// Atomic incremental snapshot delta combining global `revision`, `slice_revs`, and dirty slices.
+#[derive(Serialize)]
+struct DirtySlicesPayload<'a> {
+    revision: u64,
+    slice_revs: &'a SliceRevisions,
+    slices: DirtySlicesMap<'a>,
+}
+
+fn serialize_dirty_slices_payload(
+    snap: &ViewModelSnapshot,
+    dirty: DirtySlices,
+) -> Result<String, HpmFfiError> {
+    let payload = DirtySlicesPayload {
+        revision: snap.revision,
+        slice_revs: &snap.slice_revs,
+        slices: DirtySlicesMap {
+            review: dirty.contains(DirtySlices::REVIEW).then_some(&snap.review),
+            rail_map: dirty
+                .contains(DirtySlices::RAIL_MAP)
+                .then_some(&snap.rail_map),
+            strata: dirty.contains(DirtySlices::STRATA).then_some(&snap.strata),
+            fleet: dirty.contains(DirtySlices::FLEET).then_some(&snap.fleet),
+            history: dirty
+                .contains(DirtySlices::HISTORY)
+                .then_some(&snap.history),
+            score: dirty.contains(DirtySlices::SCORE).then_some(&snap.score),
+            sentinel: dirty
+                .contains(DirtySlices::SENTINEL)
+                .then_some(&snap.sentinel),
+            saga: dirty.contains(DirtySlices::SAGA).then_some(&snap.saga),
+            signing_handoff: dirty
+                .contains(DirtySlices::SIGNING_HANDOFF)
+                .then_some(&snap.signing_handoff),
+            shell: dirty.contains(DirtySlices::SHELL).then_some(&snap.shell),
+        },
+    };
+    serde_json::to_string(&payload).map_err(|err| HpmFfiError::from_serde(&err))
+}
+
+fn diff_slice_revisions_mask(prev: &SliceRevisions, curr: &SliceRevisions) -> DirtySlices {
+    let pairs: [(u64, u64, u16); 10] = [
+        (prev.review_rev, curr.review_rev, DirtySlices::REVIEW),
+        (prev.rail_map_rev, curr.rail_map_rev, DirtySlices::RAIL_MAP),
+        (prev.strata_rev, curr.strata_rev, DirtySlices::STRATA),
+        (prev.fleet_rev, curr.fleet_rev, DirtySlices::FLEET),
+        (prev.history_rev, curr.history_rev, DirtySlices::HISTORY),
+        (prev.score_rev, curr.score_rev, DirtySlices::SCORE),
+        (prev.sentinel_rev, curr.sentinel_rev, DirtySlices::SENTINEL),
+        (prev.saga_rev, curr.saga_rev, DirtySlices::SAGA),
+        (
+            prev.handoff_rev,
+            curr.handoff_rev,
+            DirtySlices::SIGNING_HANDOFF,
+        ),
+        (prev.shell_rev, curr.shell_rev, DirtySlices::SHELL),
+    ];
+    let mut dirty = DirtySlices::empty();
+    for (old_rev, new_rev, bit) in pairs {
+        if new_rev < old_rev {
+            return DirtySlices {
+                mask: DirtySlices::ALL,
+            };
+        }
+        if new_rev != old_rev {
+            dirty.mark(bit);
+        }
+    }
+    dirty
 }
 
 /// Thread-safe opaque `UniFFI` handle owning a single sans-IO `hpm_app_core::AppCore` instance.
@@ -308,6 +405,58 @@ impl HpmCoreHandle {
             Some(Err(err)) => Err(HpmFfiError::from_serde(&err)),
             None => Err(HpmFfiError::UnknownSlice { slice_name }),
         }
+    }
+
+    /// Atomically serializes `revision`, `slice_revs`, and ONLY the coarse slices selected by
+    /// `dirty_mask` in a single lock acquisition and single FFI round-trip, avoiding full-snapshot
+    /// serialization of unchanged slices (such as large `fleet` tables) on high-frequency ticks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::Serialization`] if JSON serialization fails.
+    pub fn dirty_slices_payload_json(&self, dirty_mask: u16) -> Result<String, HpmFfiError> {
+        let guard = self.core.lock();
+        let dirty = DirtySlices {
+            mask: dirty_mask & DirtySlices::ALL,
+        };
+        serialize_dirty_slices_payload(guard.snapshot(), dirty)
+    }
+
+    /// Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
+    /// `Some(json)` containing `revision`, `slice_revs`, and ONLY slices whose per-slice revision
+    /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::InvalidArgument`] if `since_slice_revs_json` fails `SliceRevisions`
+    /// deserialization, or [`HpmFfiError::Serialization`] on JSON encoding failure.
+    pub fn dirty_slices_if_changed_json(
+        &self,
+        since_revision: u64,
+        since_slice_revs_json: String,
+    ) -> Result<Option<String>, HpmFfiError> {
+        let guard = self.core.lock();
+        let snap = guard.snapshot();
+        if snap.revision == since_revision {
+            return Ok(None);
+        }
+        if snap.revision < since_revision {
+            return serialize_dirty_slices_payload(
+                snap,
+                DirtySlices {
+                    mask: DirtySlices::ALL,
+                },
+            )
+            .map(Some);
+        }
+        let known: SliceRevisions =
+            serde_json::from_str(&since_slice_revs_json).map_err(|err| {
+                HpmFfiError::InvalidArgument {
+                    detail: format!("invalid since_slice_revs_json: {err}"),
+                }
+            })?;
+        let dirty = diff_slice_revisions_mask(&known, &snap.slice_revs);
+        serialize_dirty_slices_payload(snap, dirty).map(Some)
     }
 
     /// Serializes the single authoritative fail-closed `SignGateState` as compact JSON.

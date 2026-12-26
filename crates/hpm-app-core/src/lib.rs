@@ -9,6 +9,7 @@ pub mod link;
 pub mod model;
 pub mod notify;
 pub mod saga;
+pub mod serde_int128;
 pub mod signing_journal;
 pub mod test_hooks;
 pub mod watch;
@@ -21,10 +22,10 @@ pub use engine::{
 pub use format::{
     AmountFormatSpec, DE_CH_GROUP_SEP, DEFAULT_MICROBAR_MIN_SLIVER_BPS, EN_US_GROUP_SEP,
     FormattedAmount, REDACTED_MASK, SignDisplay, StrataMicrobar, TruncateMode, UNICODE_MINUS,
-    abbreviate_hex_id, align_tabular_right, canonical_approval_digest_tail, format_amount_i128,
-    format_bps, format_grouped_u128, format_health_factor_bps, format_ttl_clock,
-    is_valid_canonical_b256_hex, is_valid_evm_address, log_exit_gap_position_bps, redact_if_needed,
-    short_approval_digest_tail,
+    abbreviate_hex_id, align_tabular_right, canonical_approval_digest_tail,
+    format_amount_display_i128, format_amount_i128, format_bps, format_grouped_u128,
+    format_health_factor_bps, format_ttl_clock, is_valid_canonical_b256_hex, is_valid_evm_address,
+    log_exit_gap_position_bps, redact_if_needed, short_approval_digest_tail,
 };
 pub use intel::{
     HclAnalysis, HclCompletionItem, HclDiagSeverity, HclDiagnostic, HclFlowSummary, HclIntelCache,

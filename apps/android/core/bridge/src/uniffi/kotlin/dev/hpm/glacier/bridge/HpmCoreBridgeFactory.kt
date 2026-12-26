@@ -74,6 +74,15 @@ private class DirectUniFfiCoreBridge(
 
     override fun sliceJson(sliceName: String): String = handle.sliceJson(sliceName)
 
+    override fun dirtySlicesPayloadJson(dirtyMask: Int): String =
+        handle.dirtySlicesPayloadJson(dirtyMask.coerceIn(0, 0xFFFF).toUShort())
+
+    override fun dirtySlicesIfChangedJson(sinceRevision: Long, sinceSliceRevsJson: String): String? =
+        handle.dirtySlicesIfChangedJson(
+            sinceRevision.coerceAtLeast(0L).toULong(),
+            sinceSliceRevsJson,
+        )
+
     override fun signGateJson(): String = handle.signGateJson()
 
     override fun analyzeHclJson(source: String): String = handle.analyzeHclJson(source)

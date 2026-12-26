@@ -174,7 +174,7 @@
       "public_api_counts": {
         "consts": 78,
         "enums": 70,
-        "functions": 46,
+        "functions": 49,
         "structs": 91,
         "traits": 0,
         "type_aliases": 2

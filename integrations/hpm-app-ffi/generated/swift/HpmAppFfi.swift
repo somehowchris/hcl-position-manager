@@ -610,6 +610,29 @@ public protocol HpmCoreHandleProtocol: AnyObject, Sendable {
     func currentRevision()  -> UInt64
     
     /**
+     * Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
+     * `Some(json)` containing `revision`, `slice_revs`, and ONLY slices whose per-slice revision
+     * advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `since_slice_revs_json` fails `SliceRevisions`
+     * deserialization, or [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+    func dirtySlicesIfChangedJson(sinceRevision: UInt64, sinceSliceRevsJson: String) throws  -> String?
+    
+    /**
+     * Atomically serializes `revision`, `slice_revs`, and ONLY the coarse slices selected by
+     * `dirty_mask` in a single lock acquisition and single FFI round-trip, avoiding full-snapshot
+     * serialization of unchanged slices (such as large `fleet` tables) on high-frequency ticks.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] if JSON serialization fails.
+     */
+    func dirtySlicesPayloadJson(dirtyMask: UInt16) throws  -> String
+    
+    /**
      * Parses and dispatches a tagged `AppCommand` JSON payload (`{"cmd":"...", ...}`).
      *
      * Notifies registered [`RevisionListener`] observers after dropping all internal locks whenever
@@ -848,6 +871,44 @@ open func currentRevision() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
     uniffi_hpm_app_ffi_fn_method_hpmcorehandle_current_revision(
             self.uniffiCloneHandle(),$0
+    )
+})
+}
+    
+    /**
+     * Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
+     * `Some(json)` containing `revision`, `slice_revs`, and ONLY slices whose per-slice revision
+     * advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `since_slice_revs_json` fails `SliceRevisions`
+     * deserialization, or [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+open func dirtySlicesIfChangedJson(sinceRevision: UInt64, sinceSliceRevsJson: String)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dirty_slices_if_changed_json(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(sinceRevision),
+        FfiConverterString.lower(sinceSliceRevsJson),$0
+    )
+})
+}
+    
+    /**
+     * Atomically serializes `revision`, `slice_revs`, and ONLY the coarse slices selected by
+     * `dirty_mask` in a single lock acquisition and single FFI round-trip, avoiding full-snapshot
+     * serialization of unchanged slices (such as large `fleet` tables) on high-frequency ticks.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] if JSON serialization fails.
+     */
+open func dirtySlicesPayloadJson(dirtyMask: UInt16)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dirty_slices_payload_json(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt16.lower(dirtyMask),$0
     )
 })
 }
@@ -2592,6 +2653,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_current_revision() != 55568) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dirty_slices_if_changed_json() != 3022) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dirty_slices_payload_json() != 31274) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dispatch_json() != 42355) {
