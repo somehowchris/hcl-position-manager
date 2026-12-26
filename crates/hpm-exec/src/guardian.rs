@@ -4042,325 +4042,809 @@ fn read_live_runtime_codehash<S: SimStateRead>(
 // Sealed Code-Pin & EIP-7702 Delegate Revalidation (`C2-07`)
 // ============================================================================
 
-fn verify_sealed_code_pins<S: SimStateRead>(
-    live_state: &S,
+/// Maximum verified `(ExecutableId, code_pins_digest)` entries retained per immutable canonical
+/// pin (`C2-07`).
+const MAX_CACHED_VERIFIED_PLANS_PER_PIN: usize = 256;
+
+/// Maximum verified per-address codehash, bytecode digest, and static view target entries
+/// retained per immutable canonical pin (`C2-07`).
+const MAX_CACHED_VERIFIED_ENTRIES_PER_PIN: usize = 1_024;
+
+/// Cache key for static view target resolution: `(target, fn_selector, arg_selector_or_zero)`.
+type ViewTargetKey = (Address, [u8; 4], [u8; 4]);
+
+/// Strictly immutable canonical block pin key eligible for single-pin code verification caching.
+///
+/// Preconfirmation pins (`preconf_index.is_some()`) and pins with a zero `canonical_block_hash`
+/// or zero `canonical_state_root` are NEVER cacheable (`C2-07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CanonicalPinKey {
     chain: Chain,
-    exe: &SealedExecutable,
-) -> Result<(), GuardianError> {
-    for pin in &exe.code_pins {
-        verify_single_sealed_code_pin(live_state, chain, pin)?;
-    }
-    Ok(())
+    canonical_block_number: u64,
+    canonical_block_hash: B256,
+    canonical_state_root: B256,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive verification of all 8 SealedProxyExpectation variants against live replay state"
-)]
-fn verify_single_sealed_code_pin<S: SimStateRead>(
-    live_state: &S,
-    chain: Chain,
-    pin: &SealedCodePin,
-) -> Result<(), GuardianError> {
-    if pin.address.is_zero() || is_empty_or_zero_codehash(pin.expected_runtime_codehash) {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: "sealed code pin has zero address or empty expected_runtime_codehash"
-                .to_owned(),
-        }));
-    }
-    let Some(account) = live_state.basic_account(pin.address)? else {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: "sealed code pin target has no deployed account in bound replay state"
-                .to_owned(),
-        }));
-    };
-    let live_code_hash = account.normalized_code_hash();
-    if is_empty_or_zero_codehash(live_code_hash) {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: "sealed code pin target has empty runtime code in bound replay state"
-                .to_owned(),
-        }));
-    }
-    let live_bytecode = live_state.code_by_hash(live_code_hash)?;
-    let raw_bytes = live_bytecode.original_byte_slice();
-    let computed_hash = keccak256(raw_bytes);
-    if computed_hash != live_code_hash || computed_hash != pin.expected_runtime_codehash {
-        if matches!(
-            pin.proxy,
-            SealedProxyExpectation::Eip7702DelegatedEoa { .. }
-        ) {
-            return Err(GuardianError::Eip7702Unpinned(format!(
-                "EIP-7702 account {} live designator codehash {computed_hash} != sealed {} (E7107)",
-                pin.address, pin.expected_runtime_codehash
-            )));
+impl CanonicalPinKey {
+    fn from_overlay_pin(pin: &OverlayPin) -> Option<Self> {
+        if pin.preconf_index.is_some()
+            || pin.canonical_block_hash.is_zero()
+            || pin.canonical_state_root.is_zero()
+        {
+            return None;
         }
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3031,
-            address: pin.address,
-            detail: format!(
-                "sealed runtime codehash drifted: live={computed_hash}, expected={}",
-                pin.expected_runtime_codehash
-            ),
-        }));
+        Some(Self {
+            chain: pin.chain,
+            canonical_block_number: pin.canonical_block_number,
+            canonical_block_hash: pin.canonical_block_hash,
+            canonical_state_root: pin.canonical_state_root,
+        })
+    }
+}
+
+/// Bounded single-pin code-pin verification cache owned by [`GuardianDaemon`] (`C2-07`).
+///
+/// Security invariants:
+/// 1. Active ONLY for immutable canonical pins (`preconf_index.is_none() &&
+///    !canonical_block_hash.is_zero() && !canonical_state_root.is_zero()`).
+/// 2. Cleared immediately whenever the active pin changes or a non-canonical pin arrives.
+/// 3. Never caches failed verifications (entries are committed strictly after `Ok(())`).
+/// 4. Verified plan keys bind `(exe.id, hash_sealed_code_pins(&exe.code_pins))`, preventing a
+///    mutated executable reusing an `ExecutableId` from hitting an untampered cache entry.
+/// 5. Bounded to `<= 256` plans and `<= 1,024` per-pin address/digest/view entries.
+#[derive(Debug, Default)]
+struct PinCodeVerificationCache {
+    active_pin: Option<CanonicalPinKey>,
+    verified_plans: BTreeSet<(ExecutableId, B256)>,
+    verified_addr_codehash: BTreeMap<Address, B256>,
+    verified_codehashes: BTreeSet<B256>,
+    verified_view_targets: BTreeMap<ViewTargetKey, Address>,
+}
+
+impl PinCodeVerificationCache {
+    fn clear(&mut self) {
+        self.active_pin = None;
+        self.verified_plans.clear();
+        self.verified_addr_codehash.clear();
+        self.verified_codehashes.clear();
+        self.verified_view_targets.clear();
     }
 
-    match &pin.proxy {
-        SealedProxyExpectation::None => Ok(()),
-        SealedProxyExpectation::Eip1967 {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let word = live_state.storage_at(
-                pin.address,
-                U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
-            )?;
-            let impl_addr = address_from_storage_word(word, "EIP-1967 implementation")?;
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
+    fn prepare_for_pin(&mut self, pin: &OverlayPin) -> Option<CanonicalPinKey> {
+        let Some(key) = CanonicalPinKey::from_overlay_pin(pin) else {
+            self.clear();
+            return None;
+        };
+        if self.active_pin != Some(key) {
+            self.clear();
+            self.active_pin = Some(key);
         }
-        SealedProxyExpectation::Eip1967Beacon {
-            expected_beacon_address,
-            expected_beacon_codehash,
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let Some(exp_beacon) = *expected_beacon_address else {
+        Some(key)
+    }
+
+    fn commit_verified(
+        &mut self,
+        pin_key: CanonicalPinKey,
+        plan_key: (ExecutableId, B256),
+        facts: VerifiedPinFacts,
+    ) {
+        if self.active_pin != Some(pin_key) {
+            return;
+        }
+        if self.verified_plans.len() < MAX_CACHED_VERIFIED_PLANS_PER_PIN {
+            self.verified_plans.insert(plan_key);
+        }
+        for (addr, hash) in facts.addr_codehash {
+            if self.verified_addr_codehash.len() >= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN {
+                break;
+            }
+            self.verified_addr_codehash.insert(addr, hash);
+        }
+        for hash in facts.codehashes {
+            if self.verified_codehashes.len() >= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN {
+                break;
+            }
+            self.verified_codehashes.insert(hash);
+        }
+        for (view_key, addr) in facts.view_targets {
+            if self.verified_view_targets.len() >= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN {
+                break;
+            }
+            self.verified_view_targets.insert(view_key, addr);
+        }
+    }
+}
+
+struct VerifiedPinFacts {
+    addr_codehash: BTreeMap<Address, B256>,
+    codehashes: BTreeSet<B256>,
+    view_targets: BTreeMap<ViewTargetKey, Address>,
+}
+
+fn feed_opt_address(hasher: &mut Keccak256, addr: Option<Address>) {
+    match addr {
+        Some(a) => {
+            hasher.update([1u8]);
+            hasher.update(a.as_slice());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn feed_opt_b256(hasher: &mut Keccak256, value: Option<B256>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.as_slice());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// Zero-allocation domain-tagged `keccak256` commitment over every field of `pins`.
+fn hash_sealed_code_pins(pins: &[SealedCodePin]) -> B256 {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"hpm.guardian.sealed_code_pins.v1");
+    hasher.update(u64::try_from(pins.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for pin in pins {
+        hasher.update(pin.address.as_slice());
+        hasher.update(pin.expected_runtime_codehash.as_slice());
+        hasher.update(
+            u64::try_from(pin.invoked_selectors.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        for sel in &pin.invoked_selectors {
+            hasher.update(sel);
+        }
+        match &pin.proxy {
+            SealedProxyExpectation::None => hasher.update([0u8]),
+            SealedProxyExpectation::Eip1967 {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([1u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip1967Beacon {
+                expected_beacon_address,
+                expected_beacon_codehash,
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([2u8]);
+                feed_opt_address(&mut hasher, *expected_beacon_address);
+                feed_opt_b256(&mut hasher, *expected_beacon_codehash);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip1167Clone {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([3u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+                hasher.update([4u8]);
+                hasher.update(
+                    u64::try_from(selector_facets.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for facet in selector_facets {
+                    hasher.update(facet.selector);
+                    hasher.update(facet.expected_facet_address.as_slice());
+                    hasher.update(facet.expected_facet_codehash.as_slice());
+                }
+            }
+            SealedProxyExpectation::CompoundMTokenDelegator {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([5u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::CompoundUnitroller {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                hasher.update([6u8]);
+                feed_opt_address(&mut hasher, *expected_impl_address);
+                hasher.update(expected_impl_codehash.as_slice());
+            }
+            SealedProxyExpectation::Eip7702DelegatedEoa {
+                expected_delegate_address,
+                expected_delegate_codehash,
+            } => {
+                hasher.update([7u8]);
+                hasher.update(expected_delegate_address.as_slice());
+                hasher.update(expected_delegate_codehash.as_slice());
+            }
+        }
+    }
+    hasher.finalize()
+}
+
+/// Reusable per-trigger verifier for sealed `code_pins` that lazily creates at most ONE
+/// [`Evm2ReplaySession`] across all Diamond/Beacon/Compound/Unitroller static view calls and
+/// deduplicates `(Address -> B256)`, `B256` bytecode `keccak256` checks, and static view targets.
+struct SealedPinVerifier<'a, S: SimStateRead> {
+    live_state: &'a S,
+    chain: Chain,
+    shared_cache: Option<&'a PinCodeVerificationCache>,
+    view_session: Option<Evm2ReplaySession<'a, S>>,
+    local_addr_codehash: BTreeMap<Address, B256>,
+    local_codehashes: BTreeSet<B256>,
+    local_view_targets: BTreeMap<ViewTargetKey, Address>,
+}
+
+impl<'a, S: SimStateRead> SealedPinVerifier<'a, S> {
+    const fn new(
+        live_state: &'a S,
+        chain: Chain,
+        shared_cache: Option<&'a PinCodeVerificationCache>,
+    ) -> Self {
+        Self {
+            live_state,
+            chain,
+            shared_cache,
+            view_session: None,
+            local_addr_codehash: BTreeMap::new(),
+            local_codehashes: BTreeSet::new(),
+            local_view_targets: BTreeMap::new(),
+        }
+    }
+
+    fn verify_executable(&mut self, exe: &SealedExecutable) -> Result<(), GuardianError> {
+        for pin in &exe.code_pins {
+            self.verify_single_pin(pin)?;
+        }
+        Ok(())
+    }
+
+    fn is_codehash_verified(&self, code_hash: B256) -> bool {
+        self.local_codehashes.contains(&code_hash)
+            || self
+                .shared_cache
+                .is_some_and(|cache| cache.verified_codehashes.contains(&code_hash))
+    }
+
+    fn cached_addr_codehash(&self, address: Address) -> Option<B256> {
+        self.local_addr_codehash.get(&address).copied().or_else(|| {
+            self.shared_cache
+                .and_then(|cache| cache.verified_addr_codehash.get(&address).copied())
+        })
+    }
+
+    fn cached_view_target(&self, key: ViewTargetKey) -> Option<Address> {
+        self.local_view_targets.get(&key).copied().or_else(|| {
+            self.shared_cache
+                .and_then(|cache| cache.verified_view_targets.get(&key).copied())
+        })
+    }
+
+    fn read_pin_target_codehash(&mut self, address: Address) -> Result<B256, GuardianError> {
+        if let Some(hash) = self.cached_addr_codehash(address) {
+            return Ok(hash);
+        }
+        let Some(account) = self.live_state.basic_account(address)? else {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address,
+                detail: "sealed code pin target has no deployed account in bound replay state"
+                    .to_owned(),
+            }));
+        };
+        let live_code_hash = account.normalized_code_hash();
+        if is_empty_or_zero_codehash(live_code_hash) {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address,
+                detail: "sealed code pin target has empty runtime code in bound replay state"
+                    .to_owned(),
+            }));
+        }
+        if !self.is_codehash_verified(live_code_hash) {
+            let live_bytecode = self.live_state.code_by_hash(live_code_hash)?;
+            let raw_bytes = live_bytecode.original_byte_slice();
+            let computed_hash = keccak256(raw_bytes);
+            if computed_hash != live_code_hash {
                 return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: "EIP-1967 beacon pin is missing expected_beacon_address".to_owned(),
-                }));
-            };
-            let word =
-                live_state.storage_at(pin.address, U256::from_be_bytes(EIP1967_BEACON_SLOT.0))?;
-            let live_beacon = address_from_storage_word(word, "EIP-1967 beacon")?;
-            if live_beacon != exp_beacon {
-                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
+                    code: DiagCode::E3031,
+                    address,
                     detail: format!(
-                        "EIP-1967 beacon drifted: live={live_beacon}, expected={exp_beacon}"
+                        "sealed runtime codehash drifted: live={computed_hash}, expected={live_code_hash}"
                     ),
                 }));
             }
-            if let Some(exp_beacon_hash) = *expected_beacon_codehash {
-                let live_beacon_hash = read_live_runtime_codehash(live_state, live_beacon)
+            self.local_codehashes.insert(live_code_hash);
+        }
+        self.local_addr_codehash.insert(address, live_code_hash);
+        Ok(live_code_hash)
+    }
+
+    fn read_live_runtime_codehash(&mut self, address: Address) -> Result<B256, GuardianError> {
+        if let Some(hash) = self.cached_addr_codehash(address) {
+            return Ok(hash);
+        }
+        let account = self
+            .live_state
+            .basic_account(address)
+            .map_err(|err| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "failed reading live account {address}: {err} (E7106)"
+                ))
+            })?
+            .ok_or_else(|| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "contract {address} has no deployed account in live pinned state (E7106)"
+                ))
+            })?;
+        let code_hash = account.normalized_code_hash();
+        if is_empty_or_zero_codehash(code_hash) {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "contract {address} has empty runtime code in live pinned state (E7106)"
+            )));
+        }
+        if !self.is_codehash_verified(code_hash) {
+            let bytecode = self.live_state.code_by_hash(code_hash).map_err(|err| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "failed reading live bytecode for {address} (codehash {code_hash}): {err} (E7106)"
+                ))
+            })?;
+            let raw_bytes = bytecode.original_byte_slice();
+            if raw_bytes.is_empty() {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "contract {address} resolved empty runtime bytecode (E7106)"
+                )));
+            }
+            let computed = keccak256(raw_bytes);
+            if computed != code_hash {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "contract {address} live bytecode keccak {computed} != account code_hash {code_hash} (E7106)"
+                )));
+            }
+            self.local_codehashes.insert(code_hash);
+        }
+        self.local_addr_codehash.insert(address, code_hash);
+        Ok(code_hash)
+    }
+
+    fn static_call_returns_address(
+        &mut self,
+        target: Address,
+        fn_selector: [u8; 4],
+        arg_selector: [u8; 4],
+        calldata: &[u8],
+        context: &str,
+    ) -> Result<Address, GuardianError> {
+        let cache_key = (target, fn_selector, arg_selector);
+        if let Some(addr) = self.cached_view_target(cache_key) {
+            return Ok(addr);
+        }
+        if self.view_session.is_none() {
+            let view_sim = build_view_chain_simulator_for_chain(self.chain)?;
+            self.view_session = Some(Evm2ReplaySession::new(view_sim, self.live_state));
+        }
+        let Some(session) = self.view_session.as_mut() else {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "static view session unavailable for {context} on {target} (E7106)"
+            )));
+        };
+        let output = session.static_view_bytes(target, calldata).map_err(|err| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "static view call failed for {context} on {target}: {err} (E7106)"
+            ))
+        })?;
+        if output.len() != 32 {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "static view call for {context} on {target} returned {} bytes (expected 32; E7106)",
+                output.len()
+            )));
+        }
+        let word = U256::from_be_slice(output.as_ref());
+        let addr = address_from_storage_word(word, context)?;
+        self.local_view_targets.insert(cache_key, addr);
+        Ok(addr)
+    }
+
+    fn verify_impl_target(
+        &mut self,
+        proxy_address: Address,
+        expected_impl_address: Option<Address>,
+        live_impl_address: Address,
+        expected_impl_codehash: B256,
+    ) -> Result<(), GuardianError> {
+        if live_impl_address.is_zero() || is_empty_or_zero_codehash(expected_impl_codehash) {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: proxy_address,
+                detail: "proxy resolved zero live implementation or empty expected impl codehash"
+                    .to_owned(),
+            }));
+        }
+        if let Some(exp_addr) = expected_impl_address
+            && live_impl_address != exp_addr
+        {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: proxy_address,
+                detail: format!(
+                    "proxy implementation address drifted: live={live_impl_address}, expected={exp_addr}"
+                ),
+            }));
+        }
+        let live_impl_hash = self
+            .read_live_runtime_codehash(live_impl_address)
+            .map_err(|err| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: live_impl_address,
+                detail: err.to_string(),
+            })?;
+        if live_impl_hash != expected_impl_codehash {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: live_impl_address,
+                detail: format!(
+                    "proxy implementation codehash drifted: live={live_impl_hash}, expected={expected_impl_codehash}"
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive verification of all 8 SealedProxyExpectation variants against live replay state"
+    )]
+    fn verify_single_pin(&mut self, pin: &SealedCodePin) -> Result<(), GuardianError> {
+        if pin.address.is_zero() || is_empty_or_zero_codehash(pin.expected_runtime_codehash) {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: pin.address,
+                detail: "sealed code pin has zero address or empty expected_runtime_codehash"
+                    .to_owned(),
+            }));
+        }
+
+        // Only EIP-1167 minimal clones and EIP-7702 delegated EOAs inspect the raw bytecode of
+        // `pin.address` directly; all other 6 variants only need its verified runtime codehash.
+        if matches!(
+            pin.proxy,
+            SealedProxyExpectation::Eip1167Clone { .. }
+                | SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+        ) {
+            let Some(account) = self.live_state.basic_account(pin.address)? else {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: pin.address,
+                    detail: "sealed code pin target has no deployed account in bound replay state"
+                        .to_owned(),
+                }));
+            };
+            let live_code_hash = account.normalized_code_hash();
+            if is_empty_or_zero_codehash(live_code_hash) {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: pin.address,
+                    detail: "sealed code pin target has empty runtime code in bound replay state"
+                        .to_owned(),
+                }));
+            }
+            let live_bytecode = self.live_state.code_by_hash(live_code_hash)?;
+            let raw_bytes = live_bytecode.original_byte_slice();
+            let computed_hash = keccak256(raw_bytes);
+            if computed_hash != live_code_hash || computed_hash != pin.expected_runtime_codehash {
+                if matches!(
+                    pin.proxy,
+                    SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+                ) {
+                    return Err(GuardianError::Eip7702Unpinned(format!(
+                        "EIP-7702 account {} live designator codehash {computed_hash} != sealed {} (E7107)",
+                        pin.address, pin.expected_runtime_codehash
+                    )));
+                }
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: pin.address,
+                    detail: format!(
+                        "sealed runtime codehash drifted: live={computed_hash}, expected={}",
+                        pin.expected_runtime_codehash
+                    ),
+                }));
+            }
+            self.local_codehashes.insert(live_code_hash);
+            self.local_addr_codehash.insert(pin.address, live_code_hash);
+            return match &pin.proxy {
+                SealedProxyExpectation::Eip1167Clone {
+                    expected_impl_address,
+                    expected_impl_codehash,
+                } => {
+                    let Some(impl_addr) = extract_eip1167_clone_target(raw_bytes) else {
+                        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                            code: DiagCode::E3032,
+                            address: pin.address,
+                            detail: "EIP-1167 clone bytecode invalid in bound replay state"
+                                .to_owned(),
+                        }));
+                    };
+                    self.verify_impl_target(
+                        pin.address,
+                        *expected_impl_address,
+                        impl_addr,
+                        *expected_impl_codehash,
+                    )
+                }
+                SealedProxyExpectation::Eip7702DelegatedEoa {
+                    expected_delegate_address,
+                    expected_delegate_codehash,
+                } => {
+                    if is_empty_or_zero_codehash(*expected_delegate_codehash) {
+                        return Err(GuardianError::Eip7702Unpinned(format!(
+                            "EIP-7702 EOA {} sealed pin has empty expected_delegate_codehash (E7107)",
+                            pin.address
+                        )));
+                    }
+                    let verified_designator_hash = verify_eip7702_designator_bytes(
+                        pin.address,
+                        raw_bytes,
+                        *expected_delegate_address,
+                    )
+                    .map_err(|err| GuardianError::Eip7702Unpinned(format!("{err} (E7107)")))?;
+                    let expected_designator_hash =
+                        eip7702_designator_codehash(*expected_delegate_address);
+                    if verified_designator_hash != expected_designator_hash {
+                        return Err(GuardianError::Eip7702Unpinned(format!(
+                            "EIP-7702 EOA {} designator hash mismatch (E7107)",
+                            pin.address
+                        )));
+                    }
+                    let live_delegate_hash = self
+                        .read_live_runtime_codehash(*expected_delegate_address)
+                        .map_err(|err| {
+                            GuardianError::Eip7702Unpinned(format!(
+                                "EIP-7702 delegate {expected_delegate_address} for EOA {} failed live code check: {err} (E7107)",
+                                pin.address
+                            ))
+                        })?;
+                    if live_delegate_hash != *expected_delegate_codehash {
+                        return Err(GuardianError::Eip7702Unpinned(format!(
+                            "EIP-7702 delegate {expected_delegate_address} for EOA {} runtime codehash {live_delegate_hash} != pinned {expected_delegate_codehash} (E7107)",
+                            pin.address
+                        )));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+        }
+
+        let live_code_hash = self.read_pin_target_codehash(pin.address)?;
+        if live_code_hash != pin.expected_runtime_codehash {
+            return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                code: DiagCode::E3031,
+                address: pin.address,
+                detail: format!(
+                    "sealed runtime codehash drifted: live={live_code_hash}, expected={}",
+                    pin.expected_runtime_codehash
+                ),
+            }));
+        }
+
+        match &pin.proxy {
+            SealedProxyExpectation::Eip1967 {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let word = self.live_state.storage_at(
+                    pin.address,
+                    U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+                )?;
+                let impl_addr = address_from_storage_word(word, "EIP-1967 implementation")?;
+                self.verify_impl_target(
+                    pin.address,
+                    *expected_impl_address,
+                    impl_addr,
+                    *expected_impl_codehash,
+                )
+            }
+            SealedProxyExpectation::Eip1967Beacon {
+                expected_beacon_address,
+                expected_beacon_codehash,
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let Some(exp_beacon) = *expected_beacon_address else {
+                    return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: "EIP-1967 beacon pin is missing expected_beacon_address".to_owned(),
+                    }));
+                };
+                let word = self
+                    .live_state
+                    .storage_at(pin.address, U256::from_be_bytes(EIP1967_BEACON_SLOT.0))?;
+                let live_beacon = address_from_storage_word(word, "EIP-1967 beacon")?;
+                if live_beacon != exp_beacon {
+                    return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: format!(
+                            "EIP-1967 beacon drifted: live={live_beacon}, expected={exp_beacon}"
+                        ),
+                    }));
+                }
+                if let Some(exp_beacon_hash) = *expected_beacon_codehash {
+                    let live_beacon_hash =
+                        self.read_live_runtime_codehash(live_beacon)
+                            .map_err(|err| RegistryError::VerificationFailed {
+                                code: DiagCode::E3032,
+                                address: live_beacon,
+                                detail: err.to_string(),
+                            })?;
+                    if live_beacon_hash != exp_beacon_hash {
+                        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                            code: DiagCode::E3032,
+                            address: live_beacon,
+                            detail: format!(
+                                "EIP-1967 beacon codehash drifted: live={live_beacon_hash}, expected={exp_beacon_hash}"
+                            ),
+                        }));
+                    }
+                }
+                let impl_addr = self
+                    .static_call_returns_address(
+                        live_beacon,
+                        IMPLEMENTATION_SELECTOR,
+                        [0u8; 4],
+                        &IMPLEMENTATION_SELECTOR,
+                        "EIP-1967 beacon implementation()",
+                    )
                     .map_err(|err| RegistryError::VerificationFailed {
                         code: DiagCode::E3032,
                         address: live_beacon,
                         detail: err.to_string(),
                     })?;
-                if live_beacon_hash != exp_beacon_hash {
+                self.verify_impl_target(
+                    pin.address,
+                    *expected_impl_address,
+                    impl_addr,
+                    *expected_impl_codehash,
+                )
+            }
+            SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+                for facet_pin in selector_facets {
+                    let mut calldata = [0u8; 36];
+                    if let Some(dst) = calldata.get_mut(0..4) {
+                        dst.copy_from_slice(&FACET_ADDRESS_SELECTOR);
+                    }
+                    if let Some(dst) = calldata.get_mut(4..8) {
+                        dst.copy_from_slice(&facet_pin.selector);
+                    }
+                    let live_facet = self
+                        .static_call_returns_address(
+                            pin.address,
+                            FACET_ADDRESS_SELECTOR,
+                            facet_pin.selector,
+                            &calldata,
+                            "EIP-2535 facetAddress(bytes4)",
+                        )
+                        .map_err(|err| RegistryError::VerificationFailed {
+                            code: DiagCode::E3032,
+                            address: pin.address,
+                            detail: err.to_string(),
+                        })?;
+                    self.verify_impl_target(
+                        pin.address,
+                        Some(facet_pin.expected_facet_address),
+                        live_facet,
+                        facet_pin.expected_facet_codehash,
+                    )?;
+                }
+                Ok(())
+            }
+            SealedProxyExpectation::CompoundMTokenDelegator {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let impl_addr = self
+                    .static_call_returns_address(
+                        pin.address,
+                        IMPLEMENTATION_SELECTOR,
+                        [0u8; 4],
+                        &IMPLEMENTATION_SELECTOR,
+                        "Compound MErc20Delegator implementation()",
+                    )
+                    .map_err(|err| RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: err.to_string(),
+                    })?;
+                self.verify_impl_target(
+                    pin.address,
+                    *expected_impl_address,
+                    impl_addr,
+                    *expected_impl_codehash,
+                )
+            }
+            SealedProxyExpectation::CompoundUnitroller {
+                expected_impl_address,
+                expected_impl_codehash,
+            } => {
+                let slot_word = self.live_state.storage_at(
+                    pin.address,
+                    U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
+                )?;
+                let slot_impl =
+                    address_from_storage_word(slot_word, "Compound Unitroller slot 2 impl")?;
+                let view_impl = self
+                    .static_call_returns_address(
+                        pin.address,
+                        COMPTROLLER_IMPL_SELECTOR,
+                        [0u8; 4],
+                        &COMPTROLLER_IMPL_SELECTOR,
+                        "Compound Unitroller comptrollerImplementation()",
+                    )
+                    .map_err(|err| RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: pin.address,
+                        detail: err.to_string(),
+                    })?;
+                if slot_impl != view_impl {
                     return Err(GuardianError::Registry(RegistryError::VerificationFailed {
                         code: DiagCode::E3032,
-                        address: live_beacon,
+                        address: pin.address,
                         detail: format!(
-                            "EIP-1967 beacon codehash drifted: live={live_beacon_hash}, expected={exp_beacon_hash}"
+                            "Unitroller slot 2 ({slot_impl}) disagrees with comptrollerImplementation() ({view_impl})"
                         ),
                     }));
                 }
-            }
-            let impl_addr = static_call_returns_address(
-                live_state,
-                chain,
-                live_beacon,
-                &IMPLEMENTATION_SELECTOR,
-                "EIP-1967 beacon implementation()",
-            )
-            .map_err(|err| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: live_beacon,
-                detail: err.to_string(),
-            })?;
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
-        }
-        SealedProxyExpectation::Eip1167Clone {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let Some(impl_addr) = extract_eip1167_clone_target(raw_bytes) else {
-                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: "EIP-1167 clone bytecode invalid in bound replay state".to_owned(),
-                }));
-            };
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
-        }
-        SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
-            for facet_pin in selector_facets {
-                let mut calldata = [0u8; 36];
-                if let Some(dst) = calldata.get_mut(0..4) {
-                    dst.copy_from_slice(&FACET_ADDRESS_SELECTOR);
-                }
-                if let Some(dst) = calldata.get_mut(4..8) {
-                    dst.copy_from_slice(&facet_pin.selector);
-                }
-                let live_facet = static_call_returns_address(
-                    live_state,
-                    chain,
+                self.verify_impl_target(
                     pin.address,
-                    &calldata,
-                    "EIP-2535 facetAddress(bytes4)",
+                    *expected_impl_address,
+                    view_impl,
+                    *expected_impl_codehash,
                 )
-                .map_err(|err| RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: err.to_string(),
-                })?;
-                verify_sealed_impl_target(
-                    live_state,
-                    pin.address,
-                    Some(facet_pin.expected_facet_address),
-                    live_facet,
-                    facet_pin.expected_facet_codehash,
-                )?;
             }
-            Ok(())
+            SealedProxyExpectation::None
+            | SealedProxyExpectation::Eip1167Clone { .. }
+            | SealedProxyExpectation::Eip7702DelegatedEoa { .. } => Ok(()),
         }
-        SealedProxyExpectation::CompoundMTokenDelegator {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let impl_addr = static_call_returns_address(
-                live_state,
-                chain,
-                pin.address,
-                &IMPLEMENTATION_SELECTOR,
-                "Compound MErc20Delegator implementation()",
-            )
-            .map_err(|err| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: pin.address,
-                detail: err.to_string(),
-            })?;
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                impl_addr,
-                *expected_impl_codehash,
-            )
+    }
+    fn into_verified_facts(self) -> VerifiedPinFacts {
+        VerifiedPinFacts {
+            addr_codehash: self.local_addr_codehash,
+            codehashes: self.local_codehashes,
+            view_targets: self.local_view_targets,
         }
-        SealedProxyExpectation::CompoundUnitroller {
-            expected_impl_address,
-            expected_impl_codehash,
-        } => {
-            let slot_word = live_state.storage_at(
-                pin.address,
-                U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
-            )?;
-            let slot_impl =
-                address_from_storage_word(slot_word, "Compound Unitroller slot 2 impl")?;
-            let view_impl = static_call_returns_address(
-                live_state,
-                chain,
-                pin.address,
-                &COMPTROLLER_IMPL_SELECTOR,
-                "Compound Unitroller comptrollerImplementation()",
-            )
-            .map_err(|err| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: pin.address,
-                detail: err.to_string(),
-            })?;
-            if slot_impl != view_impl {
-                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: pin.address,
-                    detail: format!(
-                        "Unitroller slot 2 ({slot_impl}) disagrees with comptrollerImplementation() ({view_impl})"
-                    ),
-                }));
-            }
-            verify_sealed_impl_target(
-                live_state,
-                pin.address,
-                *expected_impl_address,
-                view_impl,
-                *expected_impl_codehash,
-            )
-        }
-        SealedProxyExpectation::Eip7702DelegatedEoa {
-            expected_delegate_address,
-            expected_delegate_codehash,
-        } => verify_eip7702_designator_and_delegate_runtime(
-            live_state,
-            pin.address,
-            raw_bytes,
-            *expected_delegate_address,
-            *expected_delegate_codehash,
-        ),
     }
 }
 
-fn verify_sealed_impl_target<S: SimStateRead>(
+fn verify_sealed_code_pins_with_cache<S: SimStateRead>(
     live_state: &S,
-    proxy_address: Address,
-    expected_impl_address: Option<Address>,
-    live_impl_address: Address,
-    expected_impl_codehash: B256,
+    pin: &OverlayPin,
+    chain: Chain,
+    exe: &SealedExecutable,
+    cache: &mut PinCodeVerificationCache,
 ) -> Result<(), GuardianError> {
-    if live_impl_address.is_zero() || is_empty_or_zero_codehash(expected_impl_codehash) {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: proxy_address,
-            detail: "proxy resolved zero live implementation or empty expected impl codehash"
-                .to_owned(),
-        }));
+    if let Some(pin_key) = cache.prepare_for_pin(pin) {
+        let plan_key = (exe.id, hash_sealed_code_pins(&exe.code_pins));
+        if cache.verified_plans.contains(&plan_key) {
+            return Ok(());
+        }
+        let mut verifier = SealedPinVerifier::new(live_state, chain, Some(cache));
+        verifier.verify_executable(exe)?;
+        let facts = verifier.into_verified_facts();
+        cache.commit_verified(pin_key, plan_key, facts);
+        Ok(())
+    } else {
+        let mut verifier = SealedPinVerifier::new(live_state, chain, None);
+        verifier.verify_executable(exe)
     }
-    if let Some(exp_addr) = expected_impl_address
-        && live_impl_address != exp_addr
-    {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: proxy_address,
-            detail: format!(
-                "proxy implementation address drifted: live={live_impl_address}, expected={exp_addr}"
-            ),
-        }));
-    }
-    let live_impl_hash =
-        read_live_runtime_codehash(live_state, live_impl_address).map_err(|err| {
-            RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: live_impl_address,
-                detail: err.to_string(),
-            }
-        })?;
-    if live_impl_hash != expected_impl_codehash {
-        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
-            code: DiagCode::E3032,
-            address: live_impl_address,
-            detail: format!(
-                "proxy implementation codehash drifted: live={live_impl_hash}, expected={expected_impl_codehash}"
-            ),
-        }));
-    }
-    Ok(())
 }
 
 fn verify_eip7702_designator_and_delegate_runtime<S: SimStateRead>(
@@ -6645,6 +7129,7 @@ pub struct GuardianDaemon<S: GuardianReplayState> {
     broadcaster: Arc<GuardianBroadcaster>,
     plans: BTreeMap<(B256, B256), RegisteredExitPlan>,
     threat_txs: BTreeMap<B256, Bytes>,
+    pin_code_cache: PinCodeVerificationCache,
     clock: BroadcastClock,
     last_unsigned_export: Option<UnsignedProtectionExport>,
 }
@@ -6697,6 +7182,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             broadcaster: Arc::new(broadcaster),
             plans: BTreeMap::new(),
             threat_txs: BTreeMap::new(),
+            pin_code_cache: PinCodeVerificationCache::default(),
             clock: BroadcastClock::SystemWallClock,
             last_unsigned_export: None,
         })
@@ -7338,8 +7824,16 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         // `C2-20`, `C2-22`) BEFORE touching any signer or RPC.
         self.verify_custody_policy_for_plan(plan, &bound_db, now_unix_secs)?;
 
-        // 5. `C2-07`: Revalidate ALL sealed `code_pins` against the bound replay state.
-        verify_sealed_code_pins(&bound_db, plan.chain, &plan.outer_executable)?;
+        // 5. `C2-07`: Revalidate ALL sealed `code_pins` against the bound replay state (reusing
+        // a single Evm2ReplaySession and bounded canonical-pin cache while staying strictly live
+        // on preconf/zero-root pins and clearing immediately on any pin change).
+        verify_sealed_code_pins_with_cache(
+            &bound_db,
+            &pin,
+            plan.chain,
+            &plan.outer_executable,
+            &mut self.pin_code_cache,
+        )?;
 
         // 6. Tier 0 fast-path: independent unsigned evm2 replay + JSON export (ZERO signer touch!).
         if matches!(self.policy, GuardianCustodyPolicy::UnsignedOnly { .. }) {
@@ -8990,6 +9484,341 @@ mod tests {
         assert!(
             max_seen.load(Ordering::SeqCst) <= 3,
             "concurrency must stay <= max_in_flight (3)"
+        );
+    }
+
+    fn test_addr_to_word(addr: Address) -> U256 {
+        let mut word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(addr.as_slice());
+        }
+        U256::from_be_bytes(word)
+    }
+
+    fn test_beacon_runtime_code(impl_addr: Address) -> Vec<u8> {
+        let mut code = Vec::with_capacity(29);
+        code.push(0x73);
+        code.extend_from_slice(impl_addr.as_slice());
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        code
+    }
+
+    fn test_canonical_pin(block_number: u64, hash_byte: u8, root_byte: u8) -> OverlayPin {
+        OverlayPin {
+            chain: Chain::Base,
+            canonical_block_number: block_number,
+            canonical_block_hash: B256::repeat_byte(hash_byte),
+            canonical_parent_hash: B256::repeat_byte(0x99),
+            canonical_state_root: B256::repeat_byte(root_byte),
+            preconf_index: None,
+            effective_timestamp: BASE_DENIM_TIMESTAMP.saturating_add(600),
+            effective_timestamp_ms: Some(
+                BASE_DENIM_TIMESTAMP
+                    .saturating_add(600)
+                    .saturating_mul(1_000),
+            ),
+            effective_base_fee_wei: 1_000_000_000,
+            prevrandao: B256::repeat_byte(0xCC),
+            reorg_epoch: 1,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FacetFixtureState {
+        Clean,
+        Tampered,
+    }
+
+    fn build_diamond_and_beacon_fixture(
+        state: FacetFixtureState,
+    ) -> (OfflineWitnessDb, SealedExecutable) {
+        use hpm_execution_ir::SealedDiamondFacetPin;
+        use hpm_sim::{OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        // Diamond runtime: slot = CALLDATALOAD(4); RETURN(SLOAD(slot))
+        let diamond_code: &[u8] = &[
+            0x60, 0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let proxy_stub: &[u8] = &[0x60, 0x01, 0x50, 0x00];
+        let diamond_addr = address!("0x7777777777777777777777777777777777777777");
+        let primary_facet = address!("0xf100000000000000000000000000000000000001");
+        let secondary_facet = address!("0xf100000000000000000000000000000000000002");
+        let primary_code = [0x60, 0x0a, 0x50, 0x00];
+        let secondary_code = [0x60, 0x0b, 0x50, 0x00];
+        let tampered_code = [0x60, 0xff, 0x50, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::new();
+        let _ = snap.insert_contract(diamond_addr, diamond_code, U256::ZERO, 1);
+        let _ = snap.insert_contract(
+            primary_facet,
+            match state {
+                FacetFixtureState::Clean => &primary_code,
+                FacetFixtureState::Tampered => &tampered_code,
+            },
+            U256::ZERO,
+            1,
+        );
+        let _ = snap.insert_contract(secondary_facet, &secondary_code, U256::ZERO, 1);
+
+        let mut selector_facets = Vec::new();
+        for idx in 0u8..8u8 {
+            let sel = [0xaa, 0xbb, 0x00, idx.saturating_add(1)];
+            let mut slot = [0u8; 32];
+            if let Some(dst) = slot.get_mut(0..4) {
+                dst.copy_from_slice(&sel);
+            }
+            let (f_addr, f_hash) = if idx % 2 == 0 {
+                (primary_facet, keccak256(primary_code))
+            } else {
+                (secondary_facet, keccak256(secondary_code))
+            };
+            snap.insert_storage(
+                diamond_addr,
+                U256::from_be_bytes(slot),
+                test_addr_to_word(f_addr),
+            );
+            selector_facets.push(SealedDiamondFacetPin {
+                selector: sel,
+                expected_facet_address: f_addr,
+                expected_facet_codehash: f_hash,
+            });
+        }
+
+        let mut code_pins = vec![SealedCodePin {
+            address: diamond_addr,
+            expected_runtime_codehash: keccak256(diamond_code),
+            invoked_selectors: selector_facets.iter().map(|f| f.selector).collect(),
+            proxy: SealedProxyExpectation::Eip2535Diamond { selector_facets },
+        }];
+
+        for b in 1u8..=2u8 {
+            let proxy_addr = Address::new([
+                0xb0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b,
+            ]);
+            let beacon_addr = Address::new([
+                0xb1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b,
+            ]);
+            let impl_addr = Address::new([
+                0xb2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b,
+            ]);
+
+            let impl_code = [0x60, 0x20u8.saturating_add(b), 0x50, 0x00];
+            let beacon_code = test_beacon_runtime_code(impl_addr);
+            let _ = snap.insert_contract(proxy_addr, proxy_stub, U256::ZERO, 1);
+            snap.insert_storage(
+                proxy_addr,
+                U256::from_be_bytes(EIP1967_BEACON_SLOT.0),
+                test_addr_to_word(beacon_addr),
+            );
+            let _ = snap.insert_contract(beacon_addr, &beacon_code, U256::ZERO, 1);
+            let _ = snap.insert_contract(impl_addr, &impl_code, U256::ZERO, 1);
+
+            code_pins.push(SealedCodePin {
+                address: proxy_addr,
+                expected_runtime_codehash: keccak256(proxy_stub),
+                invoked_selectors: Vec::new(),
+                proxy: SealedProxyExpectation::Eip1967Beacon {
+                    expected_beacon_address: Some(beacon_addr),
+                    expected_beacon_codehash: Some(keccak256(&beacon_code)),
+                    expected_impl_address: Some(impl_addr),
+                    expected_impl_codehash: keccak256(impl_code),
+                },
+            });
+        }
+
+        let mut exe = crate::signer::tests::eoa_executable(
+            address!("0x2222222222222222222222222222222222222222"),
+            0,
+            1,
+        );
+        exe.code_pins = code_pins;
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        (db, exe)
+    }
+
+    #[test]
+    fn sealed_pin_verifier_cold_and_warm_diamond_and_beacon_parity() {
+        let (db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Clean);
+        let pin = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        let mut cache = PinCodeVerificationCache::default();
+
+        // Cold verification populates cache after full verification succeeds.
+        verify_sealed_code_pins_with_cache(&db, &pin, Chain::Base, &exe, &mut cache)
+            .expect("cold Diamond+Beacon verification succeeds");
+        assert_eq!(cache.verified_plans.len(), 1);
+        assert!(cache.verified_addr_codehash.len() >= 7);
+        assert!(cache.verified_view_targets.len() >= 10);
+
+        // Warm verification hits verified_plans on the same canonical pin.
+        verify_sealed_code_pins_with_cache(&db, &pin, Chain::Base, &exe, &mut cache)
+            .expect("warm Diamond+Beacon verification succeeds");
+        assert_eq!(cache.verified_plans.len(), 1);
+
+        // A second distinct executable sharing the same Diamond+Beacons on the same canonical pin
+        // reuses cached address/view facts and commits cleanly.
+        let mut exe_two = exe.clone();
+        exe_two.id = ExecutableId(B256::repeat_byte(0x42));
+        verify_sealed_code_pins_with_cache(&db, &pin, Chain::Base, &exe_two, &mut cache)
+            .expect("second executable on same canonical pin succeeds");
+        assert_eq!(cache.verified_plans.len(), 2);
+    }
+
+    #[test]
+    fn pin_code_cache_rejects_tampered_bytecode_and_never_poisons_cache() {
+        let (tampered_db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Tampered);
+        let pin = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        let mut cache = PinCodeVerificationCache::default();
+
+        let err =
+            verify_sealed_code_pins_with_cache(&tampered_db, &pin, Chain::Base, &exe, &mut cache)
+                .expect_err("tampered facet bytecode must fail closed");
+        assert_eq!(err.diag_code(), DiagCode::E3032);
+        assert!(
+            cache.verified_plans.is_empty(),
+            "failed verification must never populate verified_plans"
+        );
+        assert!(
+            cache.verified_addr_codehash.is_empty(),
+            "failed verification must never populate verified_addr_codehash"
+        );
+        assert!(
+            cache.verified_codehashes.is_empty(),
+            "failed verification must never populate verified_codehashes"
+        );
+        assert!(
+            cache.verified_view_targets.is_empty(),
+            "failed verification must never populate verified_view_targets"
+        );
+    }
+
+    #[test]
+    fn pin_code_cache_invalidates_on_pin_change_and_never_caches_preconf_or_zero_roots() {
+        let (good_db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Clean);
+        let (tampered_db, _) = build_diamond_and_beacon_fixture(FacetFixtureState::Tampered);
+        let mut cache = PinCodeVerificationCache::default();
+
+        // Populate cache on canonical pin A.
+        let pin_a = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        verify_sealed_code_pins_with_cache(&good_db, &pin_a, Chain::Base, &exe, &mut cache)
+            .expect("pin A succeeds");
+        assert_eq!(cache.verified_plans.len(), 1);
+
+        // Changing canonical_block_hash invalidates cache immediately and fails closed on tampered DB.
+        let pin_diff_hash = test_canonical_pin(25_000_100, 0xAC, 0xBB);
+        assert!(
+            verify_sealed_code_pins_with_cache(
+                &tampered_db,
+                &pin_diff_hash,
+                Chain::Base,
+                &exe,
+                &mut cache,
+            )
+            .is_err(),
+            "changed block_hash must invalidate cache and fail closed"
+        );
+        assert!(cache.verified_plans.is_empty());
+
+        // Repopulate on pin A, then change canonical_state_root -> invalidates immediately.
+        verify_sealed_code_pins_with_cache(&good_db, &pin_a, Chain::Base, &exe, &mut cache)
+            .expect("repopulate pin A");
+        let pin_diff_root = test_canonical_pin(25_000_100, 0xAA, 0xBC);
+        assert!(
+            verify_sealed_code_pins_with_cache(
+                &tampered_db,
+                &pin_diff_root,
+                Chain::Base,
+                &exe,
+                &mut cache,
+            )
+            .is_err(),
+            "changed state_root must invalidate cache and fail closed"
+        );
+        assert!(cache.verified_plans.is_empty());
+
+        // Preconfirmation pin (`preconf_index.is_some()`), zero block_hash, and zero state_root
+        // must NEVER populate or read cache.
+        let mut preconf_pin = pin_a;
+        preconf_pin.preconf_index = Some(7);
+        let mut zero_hash_pin = pin_a;
+        zero_hash_pin.canonical_block_hash = B256::ZERO;
+        let mut zero_root_pin = pin_a;
+        zero_root_pin.canonical_state_root = B256::ZERO;
+
+        for non_cacheable in [preconf_pin, zero_hash_pin, zero_root_pin] {
+            verify_sealed_code_pins_with_cache(
+                &good_db,
+                &non_cacheable,
+                Chain::Base,
+                &exe,
+                &mut cache,
+            )
+            .expect("valid non-cacheable pin succeeds live");
+            assert!(
+                cache.active_pin.is_none(),
+                "non-cacheable pin must not set active_pin"
+            );
+            assert!(
+                cache.verified_plans.is_empty(),
+                "non-cacheable pin must not cache plans"
+            );
+            assert!(
+                verify_sealed_code_pins_with_cache(
+                    &tampered_db,
+                    &non_cacheable,
+                    Chain::Base,
+                    &exe,
+                    &mut cache,
+                )
+                .is_err(),
+                "non-cacheable pin must re-verify live and reject tampered state"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_code_cache_rejects_mutated_executable_with_same_id_and_enforces_bounds() {
+        let (good_db, exe) = build_diamond_and_beacon_fixture(FacetFixtureState::Clean);
+        let pin = test_canonical_pin(25_000_100, 0xAA, 0xBB);
+        let mut cache = PinCodeVerificationCache::default();
+
+        verify_sealed_code_pins_with_cache(&good_db, &pin, Chain::Base, &exe, &mut cache)
+            .expect("untampered executable succeeds");
+
+        // Mutate a single facet's expected_facet_codehash while preserving the exact same `exe.id`!
+        let mut mutated = exe.clone();
+        if let Some(first_pin) = mutated.code_pins.first_mut()
+            && let SealedProxyExpectation::Eip2535Diamond { selector_facets } = &mut first_pin.proxy
+            && let Some(first_facet) = selector_facets.first_mut()
+        {
+            first_facet.expected_facet_codehash = B256::repeat_byte(0xFE);
+        }
+        assert_eq!(mutated.id, exe.id);
+        assert!(
+            verify_sealed_code_pins_with_cache(&good_db, &pin, Chain::Base, &mutated, &mut cache)
+                .is_err(),
+            "mutated code_pins reusing the same ExecutableId must miss cache and fail closed"
+        );
+
+        // Strict bound check: verifying > MAX_CACHED_VERIFIED_PLANS_PER_PIN plans stays bounded.
+        for idx in 0u32..300u32 {
+            let mut distinct = exe.clone();
+            let mut id_bytes = [0u8; 32];
+            if let Some(dst) = id_bytes.get_mut(28..32) {
+                dst.copy_from_slice(&idx.to_be_bytes());
+            }
+            distinct.id = ExecutableId(B256::from(id_bytes));
+            verify_sealed_code_pins_with_cache(&good_db, &pin, Chain::Base, &distinct, &mut cache)
+                .expect("distinct plan verifies");
+        }
+        assert!(
+            cache.verified_plans.len() <= MAX_CACHED_VERIFIED_PLANS_PER_PIN,
+            "verified_plans exceeded cap: {}",
+            cache.verified_plans.len()
+        );
+        assert!(
+            cache.verified_addr_codehash.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
+                && cache.verified_codehashes.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
+                && cache.verified_view_targets.len() <= MAX_CACHED_VERIFIED_ENTRIES_PER_PIN
         );
     }
 }
