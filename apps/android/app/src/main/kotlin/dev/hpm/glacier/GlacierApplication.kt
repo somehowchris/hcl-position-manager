@@ -10,6 +10,7 @@ import dev.hpm.glacier.widgets.WidgetRefreshWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
@@ -39,7 +40,10 @@ class GlacierApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         LiveProgressNotifier.ensureChannels(this)
-        WidgetRefreshWorker.schedulePeriodic(this)
+        val appContext = this
+        appScope.launch(Dispatchers.IO) {
+            WidgetRefreshWorker.schedulePeriodic(appContext)
+        }
     }
 
     /**

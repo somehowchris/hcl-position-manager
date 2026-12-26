@@ -26,6 +26,10 @@ android {
         jvmTarget = "17"
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     sourceSets {
         getByName("main") {
             val generatedKotlin = rootProject.file("../../integrations/hpm-app-ffi/generated/kotlin")
@@ -52,8 +56,10 @@ dependencies {
     api(libs.kotlinx.coroutines.android)
     api(libs.kotlinx.serialization.json)
 
-    // JNA runtime required by UniFFI Kotlin bindings (dev.hpm.glacier.ffi)
-    implementation("${libs.jna.get().group}:${libs.jna.get().name}:${libs.jna.get().version}@aar")
+    // JNA runtime required only when UniFFI Kotlin bindings are enabled (dev.hpm.glacier.ffi)
+    if (enableUniFfiNative) {
+        implementation("${libs.jna.get().group}:${libs.jna.get().name}:${libs.jna.get().version}@aar")
+    }
 
     // Pick up prebuilt hpm-app-ffi.aar when staged by integrations/hpm-app-ffi/scripts/build-android-aar.sh
     val localAar = file("libs/hpm-app-ffi.aar")
