@@ -35,6 +35,7 @@
 //!   `revertingTxHashes`/`droppingTxHashes`, `eth_cancelBundle` on `ProtectionIntentCancel`) and
 //!   direct L2 sequencer `eth_sendRawTransaction` (Base, Optimism, Arbitrum One PGA / FCFS).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -45,7 +46,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -94,10 +95,12 @@ use hpm_rpc::{ErpcClient, RollupDaModel, SnapshotHeader};
 use hpm_sim::{
     BASE_DENIM_TIMESTAMP, BaseL1FeeConfig, ChainSimulator, CoWStateDelta,
     DEFAULT_SIM_MEMORY_LIMIT_BYTES, ErpcForkDb, Evm2ReplaySession, MAINNET_BPO2_TIMESTAMP,
-    OfflineWitnessDb, ReplayOptions, ReplayTxOutcome, ReplayTxRequest, SimAccountInfo, SimBytecode,
-    SimError, SimStateRead, SimulationBlockMode,
+    OfflineWitnessDb, ReplayOptions, ReplayTxOutcome, ReplayTxRequest, SimAccountInfo,
+    SimBackendDb, SimBytecode, SimError, SimStateRead, SimulationBlockMode,
 };
-use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{
+    Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError, WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -869,6 +872,42 @@ fn init_guardian_tables(
     Ok(persisted)
 }
 
+fn persist_last_accepted_seq_in_txn(
+    write_txn: &WriteTransaction,
+    chain_id: u64,
+    intent_seq: u64,
+) -> Result<(), GuardianError> {
+    let mut chain_seq_table = write_txn
+        .open_table(GUARDIAN_CHAIN_SEQ_TABLE)
+        .map_err(|e| {
+            GuardianError::Storage(format!("open guardian_chain_seq_state failed: {e}"))
+        })?;
+    let legacy_seq_table = write_txn
+        .open_table(GUARDIAN_SEQ_TABLE)
+        .map_err(|e| GuardianError::Storage(format!("open guardian_seq_state failed: {e}")))?;
+    let prev = match chain_seq_table
+        .get(chain_id)
+        .map_err(|e| GuardianError::Storage(format!("read per-chain seq failed: {e}")))?
+    {
+        Some(guard) => Some(guard.value()),
+        None => legacy_seq_table
+            .get(LAST_ACCEPTED_SEQ_KEY)
+            .map_err(|e| GuardianError::Storage(format!("read legacy seq failed: {e}")))?
+            .map(|guard| guard.value()),
+    };
+    if let Some(prev_val) = prev
+        && intent_seq <= prev_val
+    {
+        return Err(GuardianError::IntentReplay(format!(
+            "persisted last_accepted_seq {prev_val} for chain_id={chain_id} >= incoming intent_seq {intent_seq}"
+        )));
+    }
+    let _ = chain_seq_table
+        .insert(chain_id, intent_seq)
+        .map_err(|e| GuardianError::Storage(format!("write per-chain seq failed: {e}")))?;
+    Ok(())
+}
+
 fn persist_last_accepted_seq(
     journal: &ExecutionJournal,
     chain_id: u64,
@@ -881,42 +920,42 @@ fn persist_last_accepted_seq(
     write_txn
         .set_durability(Durability::Immediate)
         .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
-    {
-        let mut chain_seq_table = write_txn
-            .open_table(GUARDIAN_CHAIN_SEQ_TABLE)
-            .map_err(|e| {
-                GuardianError::Storage(format!("open guardian_chain_seq_state failed: {e}"))
-            })?;
-        let legacy_seq_table = write_txn
-            .open_table(GUARDIAN_SEQ_TABLE)
-            .map_err(|e| GuardianError::Storage(format!("open guardian_seq_state failed: {e}")))?;
-        let prev = match chain_seq_table
-            .get(chain_id)
-            .map_err(|e| GuardianError::Storage(format!("read per-chain seq failed: {e}")))?
-        {
-            Some(guard) => Some(guard.value()),
-            None => legacy_seq_table
-                .get(LAST_ACCEPTED_SEQ_KEY)
-                .map_err(|e| GuardianError::Storage(format!("read legacy seq failed: {e}")))?
-                .map(|guard| guard.value()),
-        };
-        if let Some(prev_val) = prev
-            && intent_seq <= prev_val
-        {
-            return Err(GuardianError::IntentReplay(format!(
-                "persisted last_accepted_seq {prev_val} for chain_id={chain_id} >= incoming intent_seq {intent_seq}"
-            )));
-        }
-        let _ = chain_seq_table
-            .insert(chain_id, intent_seq)
-            .map_err(|e| GuardianError::Storage(format!("write per-chain seq failed: {e}")))?;
-    }
+    persist_last_accepted_seq_in_txn(&write_txn, chain_id, intent_seq)?;
     write_txn
         .commit()
         .map_err(|e| GuardianError::Storage(format!("commit per-chain seq failed: {e}")))?;
     Ok(())
 }
 
+fn persist_min_reorg_epoch_in_txn(
+    write_txn: &WriteTransaction,
+    chain_id: u64,
+    reorg_epoch: u64,
+) -> Result<(), GuardianError> {
+    let mut table = write_txn
+        .open_table(GUARDIAN_REORG_EPOCH_TABLE)
+        .map_err(|e| {
+            GuardianError::Storage(format!("open guardian_reorg_epoch_state failed: {e}"))
+        })?;
+    let current = table
+        .get(chain_id)
+        .map_err(|e| GuardianError::Storage(format!("read reorg_epoch failed: {e}")))?
+        .map_or(0, |g| g.value());
+    if reorg_epoch > current {
+        let _ = table
+            .insert(chain_id, reorg_epoch)
+            .map_err(|e| GuardianError::Storage(format!("write reorg_epoch failed: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained for backwards compatibility alongside atomic persist_seq_and_min_reorg_epoch"
+    )
+)]
 fn persist_min_reorg_epoch(
     journal: &ExecutionJournal,
     chain_id: u64,
@@ -929,25 +968,87 @@ fn persist_min_reorg_epoch(
     write_txn
         .set_durability(Durability::Immediate)
         .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
-    {
-        let mut table = write_txn
-            .open_table(GUARDIAN_REORG_EPOCH_TABLE)
-            .map_err(|e| {
-                GuardianError::Storage(format!("open guardian_reorg_epoch_state failed: {e}"))
-            })?;
-        let current = table
-            .get(chain_id)
-            .map_err(|e| GuardianError::Storage(format!("read reorg_epoch failed: {e}")))?
-            .map_or(0, |g| g.value());
-        if reorg_epoch > current {
-            let _ = table
-                .insert(chain_id, reorg_epoch)
-                .map_err(|e| GuardianError::Storage(format!("write reorg_epoch failed: {e}")))?;
-        }
-    }
+    persist_min_reorg_epoch_in_txn(&write_txn, chain_id, reorg_epoch)?;
     write_txn
         .commit()
         .map_err(|e| GuardianError::Storage(format!("commit reorg_epoch failed: {e}")))?;
+    Ok(())
+}
+
+/// Atomically persists both per-chain `last_accepted_seq` and `min_reorg_epoch` in a SINGLE
+/// `Durability::Immediate` transaction for `ProtectionIntentCancel` (`C2-02`, `C2-03`).
+fn persist_seq_and_min_reorg_epoch(
+    journal: &ExecutionJournal,
+    chain_id: u64,
+    intent_seq: u64,
+    reorg_epoch: u64,
+) -> Result<(), GuardianError> {
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    persist_last_accepted_seq_in_txn(&write_txn, chain_id, intent_seq)?;
+    persist_min_reorg_epoch_in_txn(&write_txn, chain_id, reorg_epoch)?;
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!("commit cancel seq and reorg_epoch failed: {e}"))
+    })?;
+    Ok(())
+}
+
+fn persist_active_bundle_encoded_in_txn(
+    write_txn: &WriteTransaction,
+    record: &ActiveBundleRecord,
+    encoded: &[u8],
+) -> Result<(), GuardianError> {
+    let mut table = write_txn
+        .open_table(GUARDIAN_BUNDLES_TABLE)
+        .map_err(|e| GuardianError::Storage(format!("open guardian_active_bundles failed: {e}")))?;
+    let mut by_block = write_txn
+        .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+        .map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+        })?;
+    let old_idx_key = {
+        if let Some(existing) = table
+            .get(&record.replacement_uuid)
+            .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
+        {
+            let prev: ActiveBundleRecord =
+                serde_json::from_slice(existing.value()).map_err(|e| {
+                    GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                })?;
+            if prev.chain != record.chain || prev.pinned_block_hash != record.pinned_block_hash {
+                Some(encode_bundle_block_key(
+                    prev.chain,
+                    prev.pinned_block_hash,
+                    prev.replacement_uuid,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(stale_key) = old_idx_key {
+        let _ = by_block.remove(&stale_key).map_err(|e| {
+            GuardianError::Storage(format!("remove stale active bundle index failed: {e}"))
+        })?;
+    }
+    let _ = table
+        .insert(&record.replacement_uuid, encoded)
+        .map_err(|e| GuardianError::Storage(format!("insert active bundle failed: {e}")))?;
+    let new_idx_key = encode_bundle_block_key(
+        record.chain,
+        record.pinned_block_hash,
+        record.replacement_uuid,
+    );
+    let _ = by_block.insert(&new_idx_key, ()).map_err(|e| {
+        GuardianError::Storage(format!("insert active bundle block index failed: {e}"))
+    })?;
     Ok(())
 }
 
@@ -964,55 +1065,7 @@ fn persist_active_bundle(
     write_txn
         .set_durability(Durability::Immediate)
         .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
-    {
-        let mut table = write_txn.open_table(GUARDIAN_BUNDLES_TABLE).map_err(|e| {
-            GuardianError::Storage(format!("open guardian_active_bundles failed: {e}"))
-        })?;
-        let mut by_block = write_txn
-            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
-            .map_err(|e| {
-                GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
-            })?;
-        let old_idx_key = {
-            if let Some(existing) = table
-                .get(&record.replacement_uuid)
-                .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
-            {
-                let prev: ActiveBundleRecord =
-                    serde_json::from_slice(existing.value()).map_err(|e| {
-                        GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
-                    })?;
-                if prev.chain != record.chain || prev.pinned_block_hash != record.pinned_block_hash
-                {
-                    Some(encode_bundle_block_key(
-                        prev.chain,
-                        prev.pinned_block_hash,
-                        prev.replacement_uuid,
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(stale_key) = old_idx_key {
-            let _ = by_block.remove(&stale_key).map_err(|e| {
-                GuardianError::Storage(format!("remove stale active bundle index failed: {e}"))
-            })?;
-        }
-        let _ = table
-            .insert(&record.replacement_uuid, encoded.as_slice())
-            .map_err(|e| GuardianError::Storage(format!("insert active bundle failed: {e}")))?;
-        let new_idx_key = encode_bundle_block_key(
-            record.chain,
-            record.pinned_block_hash,
-            record.replacement_uuid,
-        );
-        let _ = by_block.insert(&new_idx_key, ()).map_err(|e| {
-            GuardianError::Storage(format!("insert active bundle block index failed: {e}"))
-        })?;
-    }
+    persist_active_bundle_encoded_in_txn(&write_txn, record, encoded.as_slice())?;
     write_txn
         .commit()
         .map_err(|e| GuardianError::Storage(format!("commit active bundle failed: {e}")))?;
@@ -1146,13 +1199,34 @@ fn remove_active_bundles(
     Ok(())
 }
 
+fn persist_active_l2_exit_encoded_in_txn(
+    write_txn: &WriteTransaction,
+    record: &ActiveL2ExitRecord,
+    encoded: &[u8],
+) -> Result<(), GuardianError> {
+    let key = encode_l2_exit_key(record.chain, record.pinned_block_hash, record.executable_id);
+    let mut table = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+        GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+    })?;
+    let _ = table
+        .insert(&key, encoded)
+        .map_err(|e| GuardianError::Storage(format!("insert active l2 exit failed: {e}")))?;
+    Ok(())
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained for backwards compatibility alongside commit_trigger_reservation_atomic"
+    )
+)]
 fn persist_active_l2_exit(
     journal: &ExecutionJournal,
     record: &ActiveL2ExitRecord,
 ) -> Result<(), GuardianError> {
     let encoded = serde_json::to_vec(record)
         .map_err(|e| GuardianError::Storage(format!("serialize ActiveL2ExitRecord failed: {e}")))?;
-    let key = encode_l2_exit_key(record.chain, record.pinned_block_hash, record.executable_id);
     let db = journal.database();
     let mut write_txn = db
         .begin_write()
@@ -1160,17 +1234,80 @@ fn persist_active_l2_exit(
     write_txn
         .set_durability(Durability::Immediate)
         .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
-    {
-        let mut table = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
-            GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
-        })?;
-        let _ = table
-            .insert(&key, encoded.as_slice())
-            .map_err(|e| GuardianError::Storage(format!("insert active l2 exit failed: {e}")))?;
-    }
+    persist_active_l2_exit_encoded_in_txn(&write_txn, record, encoded.as_slice())?;
     write_txn
         .commit()
         .map_err(|e| GuardianError::Storage(format!("commit active l2 exit failed: {e}")))?;
+    Ok(())
+}
+
+/// Optional active-exit WAL payload coalesced into the single pre-broadcast ACID `redb`
+/// transaction alongside `last_accepted_seq` and `reserve_attempt` (`NAT-004`).
+enum ActiveExitWalRecord {
+    None,
+    L1Bundle(ActiveBundleRecord),
+    L2Exit(ActiveL2ExitRecord),
+}
+
+enum EncodedActiveExitWal<'a> {
+    None,
+    L1Bundle(&'a ActiveBundleRecord, Vec<u8>),
+    L2Exit(&'a ActiveL2ExitRecord, Vec<u8>),
+}
+
+/// Atomically persists `(last_accepted_seq, nonce_lease + journal_entry, active_bundle/l2_exit)`
+/// inside ONE single `Durability::Immediate` `redb` write transaction BEFORE any network broadcast
+/// (`NAT-004`, `C2-03`, `C2-11`, `C2-12`, `C2-14`).
+///
+/// Eliminates all partial-write crash windows between sequence advancement, nonce leasing, and
+/// active cancellation WAL persistence while reducing pre-broadcast `fdatasync` calls from 3 to 1.
+fn commit_trigger_reservation_atomic(
+    journal: &ExecutionJournal,
+    chain_id: u64,
+    intent_seq: u64,
+    reservation: ExecutableReservation<'_>,
+    active_wal: &ActiveExitWalRecord,
+) -> Result<(), GuardianError> {
+    // Pre-serialize WAL JSON BEFORE acquiring the exclusive redb write lock.
+    let encoded_wal = match active_wal {
+        ActiveExitWalRecord::None => EncodedActiveExitWal::None,
+        ActiveExitWalRecord::L1Bundle(rec) => {
+            let encoded = serde_json::to_vec(rec).map_err(|e| {
+                GuardianError::Storage(format!("serialize ActiveBundleRecord failed: {e}"))
+            })?;
+            EncodedActiveExitWal::L1Bundle(rec, encoded)
+        }
+        ActiveExitWalRecord::L2Exit(rec) => {
+            let encoded = serde_json::to_vec(rec).map_err(|e| {
+                GuardianError::Storage(format!("serialize ActiveL2ExitRecord failed: {e}"))
+            })?;
+            EncodedActiveExitWal::L2Exit(rec, encoded)
+        }
+    };
+
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+
+    persist_last_accepted_seq_in_txn(&write_txn, chain_id, intent_seq)?;
+    let _ = ExecutionJournal::reserve_attempt_in_write_txn(&write_txn, reservation)?;
+    match &encoded_wal {
+        EncodedActiveExitWal::None => {}
+        EncodedActiveExitWal::L1Bundle(rec, encoded) => {
+            persist_active_bundle_encoded_in_txn(&write_txn, rec, encoded.as_slice())?;
+        }
+        EncodedActiveExitWal::L2Exit(rec, encoded) => {
+            persist_active_l2_exit_encoded_in_txn(&write_txn, rec, encoded.as_slice())?;
+        }
+    }
+
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!("atomic trigger reservation commit failed: {e}"))
+    })?;
     Ok(())
 }
 
@@ -1274,6 +1411,281 @@ fn commit_replaced_l2_exits_atomic(
 // Overlay-Pin-Bound Replay State Abstraction (Zero-`dyn`, `FC-08`, `C2-02`)
 // ============================================================================
 
+/// Opaque `O(1)` shared replay-state handle for warm [`Evm2ReplaySession`] reuse.
+///
+/// Yielded by [`GuardianWarmSimDb`] and [`GuardianReplayState::share_warm_base`] via refcount-only
+/// `Arc` sharing so [`GuardianDaemon`] retains warm EVM pools across triggers and consecutive
+/// blocks while preserving strict per-pin cache isolation (`C2-02`, `TMPO19-24`).
+#[derive(Debug)]
+pub struct WarmGuardianBase(WarmGuardianBaseInner);
+
+#[derive(Debug)]
+enum WarmGuardianBaseInner {
+    Empty,
+    OfflineWitness(OfflineWitnessDb),
+    ErpcFork(ErpcForkDb),
+}
+
+impl WarmGuardianBase {
+    #[inline]
+    const fn offline_witness(db: OfflineWitnessDb) -> Self {
+        Self(WarmGuardianBaseInner::OfflineWitness(db))
+    }
+
+    #[inline]
+    const fn erpc_fork(db: ErpcForkDb) -> Self {
+        Self(WarmGuardianBaseInner::ErpcFork(db))
+    }
+
+    #[inline]
+    fn identity(&self) -> usize {
+        match &self.0 {
+            WarmGuardianBaseInner::Empty => 0,
+            WarmGuardianBaseInner::OfflineWitness(db) => std::ptr::from_ref(db.snapshot()).addr(),
+            WarmGuardianBaseInner::ErpcFork(db) => std::ptr::from_ref(db.header()).addr(),
+        }
+    }
+}
+
+/// Static-dispatch capability for [`SimStateRead`] backends that can expose an `O(1)` shared
+/// handle for [`GuardianDaemon`]'s warm [`Evm2ReplaySession`] pool (zero `dyn`, zero `unsafe`).
+pub trait GuardianWarmSimDb: SimStateRead + Send + Sync {
+    /// Returns an `O(1)` shared handle for warm session reuse, or `None` to fall back to a
+    /// fresh scoped [`Evm2ReplaySession`].
+    fn share_warm_guardian_base(&self) -> Option<WarmGuardianBase> {
+        None
+    }
+}
+
+impl GuardianWarmSimDb for OfflineWitnessDb {
+    #[inline]
+    fn share_warm_guardian_base(&self) -> Option<WarmGuardianBase> {
+        Some(WarmGuardianBase::offline_witness(self.share()))
+    }
+}
+
+impl GuardianWarmSimDb for ErpcForkDb {
+    #[inline]
+    fn share_warm_guardian_base(&self) -> Option<WarmGuardianBase> {
+        Some(WarmGuardianBase::erpc_fork(self.share()))
+    }
+}
+
+impl GuardianWarmSimDb for SimBackendDb {
+    #[inline]
+    fn share_warm_guardian_base(&self) -> Option<WarmGuardianBase> {
+        match self {
+            Self::OfflineWitness(db) => Some(WarmGuardianBase::offline_witness(db.share())),
+            Self::ErpcFork(db) => Some(WarmGuardianBase::erpc_fork(db.share())),
+        }
+    }
+}
+
+impl<T: GuardianWarmSimDb> GuardianWarmSimDb for Arc<T> {
+    #[inline]
+    fn share_warm_guardian_base(&self) -> Option<WarmGuardianBase> {
+        self.as_ref().share_warm_guardian_base()
+    }
+}
+
+struct WarmGuardianBaseSlot {
+    inner: RefCell<WarmGuardianBaseInner>,
+}
+
+impl WarmGuardianBaseSlot {
+    const fn empty() -> Self {
+        Self {
+            inner: RefCell::new(WarmGuardianBaseInner::Empty),
+        }
+    }
+
+    fn bind(&self, base: WarmGuardianBase) -> Result<(), GuardianError> {
+        let mut guard = self.inner.try_borrow_mut().map_err(|_| {
+            GuardianError::Sim(SimError::ContextMismatch(
+                "warm guardian replay session base state concurrently borrowed".to_owned(),
+            ))
+        })?;
+        *guard = base.0;
+        Ok(())
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.inner.try_borrow_mut() {
+            *guard = WarmGuardianBaseInner::Empty;
+        }
+    }
+}
+
+impl SimStateRead for WarmGuardianBaseSlot {
+    #[inline]
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        let guard = self.inner.try_borrow().map_err(|_| {
+            SimError::ContextMismatch(
+                "warm guardian replay session base state concurrently borrowed".to_owned(),
+            )
+        })?;
+        match &*guard {
+            WarmGuardianBaseInner::Empty => Err(SimError::ContextMismatch(
+                "warm guardian replay session is not bound to an active OverlayPin".to_owned(),
+            )),
+            WarmGuardianBaseInner::OfflineWitness(db) => db.basic_account(address),
+            WarmGuardianBaseInner::ErpcFork(db) => db.basic_account(address),
+        }
+    }
+
+    #[inline]
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        let guard = self.inner.try_borrow().map_err(|_| {
+            SimError::ContextMismatch(
+                "warm guardian replay session base state concurrently borrowed".to_owned(),
+            )
+        })?;
+        match &*guard {
+            WarmGuardianBaseInner::Empty => Err(SimError::ContextMismatch(
+                "warm guardian replay session is not bound to an active OverlayPin".to_owned(),
+            )),
+            WarmGuardianBaseInner::OfflineWitness(db) => db.code_by_hash(code_hash),
+            WarmGuardianBaseInner::ErpcFork(db) => db.code_by_hash(code_hash),
+        }
+    }
+
+    #[inline]
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        let guard = self.inner.try_borrow().map_err(|_| {
+            SimError::ContextMismatch(
+                "warm guardian replay session base state concurrently borrowed".to_owned(),
+            )
+        })?;
+        match &*guard {
+            WarmGuardianBaseInner::Empty => Err(SimError::ContextMismatch(
+                "warm guardian replay session is not bound to an active OverlayPin".to_owned(),
+            )),
+            WarmGuardianBaseInner::OfflineWitness(db) => db.storage_at(address, slot),
+            WarmGuardianBaseInner::ErpcFork(db) => db.storage_at(address, slot),
+        }
+    }
+
+    #[inline]
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        let guard = self.inner.try_borrow().map_err(|_| {
+            SimError::ContextMismatch(
+                "warm guardian replay session base state concurrently borrowed".to_owned(),
+            )
+        })?;
+        match &*guard {
+            WarmGuardianBaseInner::Empty => Err(SimError::ContextMismatch(
+                "warm guardian replay session is not bound to an active OverlayPin".to_owned(),
+            )),
+            WarmGuardianBaseInner::OfflineWitness(db) => db.block_hash(number),
+            WarmGuardianBaseInner::ErpcFork(db) => db.block_hash(number),
+        }
+    }
+}
+
+struct WarmGuardianSessionSlot {
+    daemon_id: u64,
+    last_pin: OverlayPin,
+    last_base_id: usize,
+    base_slot: Arc<WarmGuardianBaseSlot>,
+    session: Evm2ReplaySession<'static, WarmGuardianBaseSlot>,
+}
+
+struct WarmSessionScopeGuard<'a> {
+    slot: &'a mut WarmGuardianSessionSlot,
+}
+
+impl Drop for WarmSessionScopeGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.session.reset_candidate_overlay();
+        self.slot.base_slot.clear();
+    }
+}
+
+static NEXT_GUARDIAN_DAEMON_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static WARM_GUARDIAN_REPLAY_SESSION: RefCell<Option<WarmGuardianSessionSlot>> =
+        const { RefCell::new(None) };
+}
+
+fn clear_warm_guardian_session_for_daemon(daemon_id: u64) {
+    let _ = WARM_GUARDIAN_REPLAY_SESSION.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && guard
+                .as_ref()
+                .is_some_and(|slot| slot.daemon_id == daemon_id)
+        {
+            *guard = None;
+        }
+    });
+}
+
+/// Runs `op` on the thread-local warm [`Evm2ReplaySession`] when `warm_base` is `Some`,
+/// guaranteeing strict per-`(daemon_id, pin, base_id)` cache invalidation and RAII overlay +
+/// base-handle cleanup on exit (even on simulation revert or error).
+///
+/// Returns `Ok(Some(res))` when executed on the warm session, or `Ok(None)` when TLS is
+/// unavailable so the caller can cleanly fall back to a fresh scoped `Evm2ReplaySession::new`.
+fn try_run_on_warm_guardian_session<F, R>(
+    daemon_id: u64,
+    pin: &OverlayPin,
+    chain_sim: &ChainSimulator,
+    warm_base: WarmGuardianBase,
+    op: F,
+) -> Option<Result<R, GuardianError>>
+where
+    F: FnOnce(&mut Evm2ReplaySession<'static, WarmGuardianBaseSlot>) -> Result<R, GuardianError>,
+{
+    let base_id = warm_base.identity();
+    WARM_GUARDIAN_REPLAY_SESSION
+        .try_with(|cell| {
+            let Ok(mut slot_opt) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let slot = if let Some(existing) = slot_opt.as_mut() {
+                let state_changed = existing.daemon_id != daemon_id
+                    || existing.last_pin != *pin
+                    || existing.last_base_id != base_id;
+                if let Err(err) = existing.base_slot.bind(warm_base) {
+                    return Some(Err(err));
+                }
+                existing.daemon_id = daemon_id;
+                existing.last_pin = *pin;
+                existing.last_base_id = base_id;
+                existing.session.reset_for_chain_sim(chain_sim.share());
+                if state_changed {
+                    // Flush all mutable L0 reads (`accounts`, `storage`, `block_hashes`, OP/Base
+                    // L1 cache) whenever daemon, OverlayPin (including preconf_index/reorg_epoch),
+                    // or backing DB handle changes while retaining warm pools & `cache.contracts`.
+                    existing.session.invalidate_cached_reads();
+                }
+                existing
+            } else {
+                #[expect(
+                    clippy::arc_with_non_send_sync,
+                    reason = "Evm2ReplaySession::new_owned requires Arc<B> while this slot lives strictly inside thread_local!"
+                )]
+                let base_slot = Arc::new(WarmGuardianBaseSlot::empty());
+                if let Err(err) = base_slot.bind(warm_base) {
+                    return Some(Err(err));
+                }
+                let session =
+                    Evm2ReplaySession::new_owned(chain_sim.share(), Arc::clone(&base_slot));
+                slot_opt.insert(WarmGuardianSessionSlot {
+                    daemon_id,
+                    last_pin: *pin,
+                    last_base_id: base_id,
+                    base_slot,
+                    session,
+                })
+            };
+            let guard = WarmSessionScopeGuard { slot };
+            Some(op(&mut guard.slot.session))
+        })
+        .ok()
+        .flatten()
+}
+
 /// Static-dispatch replay-state provider strictly bound to each requested [`OverlayPin`]
 /// (zero `dyn`, zero stale-state reuse; `FC-08`, `C2-02`).
 pub trait GuardianReplayState: Send + Sync {
@@ -1292,6 +1704,13 @@ pub trait GuardianReplayState: Send + Sync {
     /// Returns [`GuardianError::Sim`] (`SimError::ReorgDetected` or `SimError::ContextMismatch`)
     /// if the backend is unpinned, disagrees with `pin`, or cannot verify canonicality.
     fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError>;
+
+    /// Optional cheap `O(1)` shared handle extraction from an already-resolved [`Self::BoundDb`]
+    /// enabling warm [`Evm2ReplaySession`] reuse across intents and consecutive blocks without
+    /// re-running `resolve_for_pin` (`C2-02`).
+    fn share_warm_base(_bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        None
+    }
 }
 
 fn verify_snapshot_header_matches_overlay_pin(
@@ -1404,7 +1823,7 @@ impl<S: SimStateRead> PinnedReplayDb<S> {
     }
 }
 
-impl<S: SimStateRead + Send + Sync> GuardianReplayState for PinnedReplayDb<S> {
+impl<S: GuardianWarmSimDb> GuardianReplayState for PinnedReplayDb<S> {
     type BoundDb<'a>
         = &'a S
     where
@@ -1413,6 +1832,11 @@ impl<S: SimStateRead + Send + Sync> GuardianReplayState for PinnedReplayDb<S> {
     fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
         verify_exact_overlay_pin_match(&self.pin, pin)?;
         Ok(&self.db)
+    }
+
+    #[inline]
+    fn share_warm_base(bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        bound.share_warm_guardian_base()
     }
 }
 
@@ -1446,7 +1870,7 @@ impl<S: SimStateRead> MultiPinReplayDb<S> {
     }
 }
 
-impl<S: SimStateRead + Send + Sync> GuardianReplayState for MultiPinReplayDb<S> {
+impl<S: GuardianWarmSimDb> GuardianReplayState for MultiPinReplayDb<S> {
     type BoundDb<'a>
         = &'a S
     where
@@ -1468,6 +1892,11 @@ impl<S: SimStateRead + Send + Sync> GuardianReplayState for MultiPinReplayDb<S> 
             pin.reorg_epoch
         ))))
     }
+
+    #[inline]
+    fn share_warm_base(bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        bound.share_warm_guardian_base()
+    }
 }
 
 impl GuardianReplayState for OfflineWitnessDb {
@@ -1482,6 +1911,11 @@ impl GuardianReplayState for OfflineWitnessDb {
         };
         verify_snapshot_header_matches_overlay_pin(hdr, pin, "OfflineWitnessDb")?;
         Ok(self)
+    }
+
+    #[inline]
+    fn share_warm_base(bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        Some(WarmGuardianBase::offline_witness(bound.share()))
     }
 }
 
@@ -1498,6 +1932,11 @@ impl GuardianReplayState for ErpcForkDb {
         verify_snapshot_header_matches_overlay_pin(self.header(), pin, "ErpcForkDb")?;
         self.verify_header_canonical()?;
         Ok(self)
+    }
+
+    #[inline]
+    fn share_warm_base(bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        Some(WarmGuardianBase::erpc_fork(bound.share()))
     }
 }
 
@@ -1643,6 +2082,11 @@ impl GuardianReplayState for ErpcReplayStateProvider {
         fork_db.verify_header_canonical()?;
         Ok(self.insert_warm_db(key, &expected_header, fork_db))
     }
+
+    #[inline]
+    fn share_warm_base(bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        Some(WarmGuardianBase::erpc_fork(bound.share()))
+    }
 }
 
 /// Concrete bound database handle yielded by [`GuardianReplayBackend`] (zero `dyn`).
@@ -1712,6 +2156,16 @@ impl GuardianReplayState for GuardianReplayBackend {
             Self::PinnedWitness(pinned) => Ok(GuardianBoundReplayDb::Witness(
                 pinned.as_ref().resolve_for_pin(pin)?,
             )),
+        }
+    }
+
+    #[inline]
+    fn share_warm_base(bound: &Self::BoundDb<'_>) -> Option<WarmGuardianBase> {
+        match bound {
+            GuardianBoundReplayDb::Erpc(db) => Some(WarmGuardianBase::erpc_fork(db.share())),
+            GuardianBoundReplayDb::Witness(db) => {
+                Some(WarmGuardianBase::offline_witness(db.share()))
+            }
         }
     }
 }
@@ -6386,7 +6840,9 @@ async fn execute_prepared_broadcast(
                 }
                 if outstanding.is_empty() {
                     remove_active_bundles(&task.journal, &[uuid])?;
-                } else if load_active_bundle_record(&task.journal, &uuid)?.is_some() {
+                } else if let Some(existing) = load_active_bundle_record(&task.journal, &uuid)?
+                    && existing.outstanding_builders != outstanding
+                {
                     update_active_bundle_builders(
                         &task.journal,
                         &uuid,
@@ -6739,6 +7195,7 @@ async fn serve_peer_io(
 /// sealed code-pin revalidation, independent local `evm2` re-simulation,
 /// `verify_executable_gate_with_pbs_policy`, Journal-Before-Broadcast, and crash-safe WAL.
 pub struct GuardianDaemon<S: GuardianReplayState> {
+    daemon_id: u64,
     config: GuardianDaemonConfig,
     hmac_key: GuardianHmacKey,
     journal: Arc<ExecutionJournal>,
@@ -6753,6 +7210,12 @@ pub struct GuardianDaemon<S: GuardianReplayState> {
     threat_txs: BTreeMap<B256, Bytes>,
     clock: BroadcastClock,
     last_unsigned_export: Option<UnsignedProtectionExport>,
+}
+
+impl<S: GuardianReplayState> Drop for GuardianDaemon<S> {
+    fn drop(&mut self) {
+        clear_warm_guardian_session_for_daemon(self.daemon_id);
+    }
 }
 
 impl<S: GuardianReplayState> fmt::Debug for GuardianDaemon<S> {
@@ -6788,6 +7251,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
     ) -> Result<Self, GuardianError> {
         let persisted = init_guardian_tables(&journal)?;
         Ok(Self {
+            daemon_id: NEXT_GUARDIAN_DAEMON_ID.fetch_add(1, Ordering::Relaxed),
             config,
             hmac_key,
             journal: Arc::new(journal),
@@ -7030,7 +7494,9 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             }
             if outstanding.is_empty() {
                 remove_active_bundles(&self.journal, &[uuid])?;
-            } else if load_active_bundle_record(&self.journal, &uuid)?.is_some() {
+            } else if let Some(existing) = load_active_bundle_record(&self.journal, &uuid)?
+                && existing.outstanding_builders != outstanding
+            {
                 update_active_bundle_builders(
                     &self.journal,
                     &uuid,
@@ -7376,13 +7842,14 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         let now_unix_secs = self.clock.now_unix_secs()?;
 
         // 1. Authenticate HMAC-SHA256, per-chain monotonic intent_seq, and +12s TTL (`C2-03`).
+        // Durable sequence persistence is deferred into the single atomic `Durability::Immediate`
+        // commit below (eliminating partial-write crash windows and saving 2 pre-broadcast
+        // `fdatasync` calls on custody tiers; `NAT-004`).
         let verified_seq = self.seq_tracker.verify_trigger_intent(
             self.hmac_key.as_bytes(),
             intent,
             now_unix_secs,
         )?;
-        persist_last_accepted_seq(&self.journal, verified_seq.chain_id(), verified_seq.seq())?;
-        self.seq_tracker.advance_verified_seq(verified_seq)?;
 
         // 2. Resolve registered exit plan strictly by (policy_id, exit_plan_digest).
         let policy_id = intent.policy_id.to_b256();
@@ -7480,6 +7947,8 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             };
             let plan_chain = plan.chain;
             drop(bound_db);
+            persist_last_accepted_seq(&self.journal, verified_seq.chain_id(), verified_seq.seq())?;
+            self.seq_tracker.advance_verified_seq(verified_seq)?;
             self.last_unsigned_export = Some(UnsignedProtectionExport {
                 intent_seq: intent.intent_seq,
                 chain: plan_chain,
@@ -7578,10 +8047,12 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         }
 
         // `C2-10` & `C2-16`: Independent local evm2 replay in the EXACT requested L1 bundle order
-        // (or single L2 tx under genuine ChainSimulator::ArbitrumOne / Base / Optimism).
+        // (or single L2 tx under genuine ChainSimulator::ArbitrumOne / Base / Optimism), reusing
+        // the pin-isolated warm `Evm2ReplaySession`.
         let chain_sim = self.build_chain_simulator(&pin)?;
         let outcome = self.simulate_signed_bundle_or_tx(
             &bound_db,
+            &pin,
             chain_sim,
             plan.chain,
             intent.bundle_conditioning,
@@ -7627,27 +8098,9 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             SubmissionRail::PublicRpc
         };
 
-        let (exec_id, tx_idx) = executable_row(plan.outer_executable.id);
-        let is_pbs_resume = plan.chain == Chain::EthereumMainnet
-            && self.journal.load_entry(exec_id, tx_idx)?.is_some_and(|e| {
-                e.state == TxJournalState::ReservedPendingBroadcast
-                    && e.submission_rail.is_private_pbs()
-            });
-        let reservation = ExecutableReservation {
-            attempt: auth.attempt(),
-            signed: &signed,
-            now_unix_secs: gate_now,
-            submission_rail,
-        };
-        if is_pbs_resume {
-            self.journal.resume_pending_pbs_attempt(reservation)?;
-        } else {
-            self.journal.reserve_attempt(reservation)?;
-        }
-
-        // `C2-12`, `C2-13`, `C2-14`: Crash-safe WAL persistence BEFORE contacting ANY builder or
-        // sequencer RPC!
-        match plan.chain {
+        // Resolve active cancellation WAL payload BEFORE opening the single atomic write txn so
+        // missing L2 cancel fee ceilings fail cleanly with zero partial writes (`NAT-004`).
+        let active_wal = match plan.chain {
             Chain::EthereumMainnet => {
                 if let Some(uuid) = intent.replacement_uuid {
                     let outstanding_builders: Vec<String> = self
@@ -7657,18 +8110,17 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                         .iter()
                         .map(|url| url.as_str().to_owned())
                         .collect();
-                    persist_active_bundle(
-                        &self.journal,
-                        &ActiveBundleRecord {
-                            replacement_uuid: uuid,
-                            chain: plan.chain,
-                            pinned_block_hash: pin.canonical_block_hash,
-                            tx_hash: signed.tx_hash(),
-                            executable_id: plan.outer_executable.id,
-                            intent_seq: intent.intent_seq,
-                            outstanding_builders,
-                        },
-                    )?;
+                    ActiveExitWalRecord::L1Bundle(ActiveBundleRecord {
+                        replacement_uuid: uuid,
+                        chain: plan.chain,
+                        pinned_block_hash: pin.canonical_block_hash,
+                        tx_hash: signed.tx_hash(),
+                        executable_id: plan.outer_executable.id,
+                        intent_seq: intent.intent_seq,
+                        outstanding_builders,
+                    })
+                } else {
+                    ActiveExitWalRecord::None
                 }
             }
             Chain::Base | Chain::Optimism | Chain::ArbitrumOne => {
@@ -7684,23 +8136,43 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                             plan.chain
                         ))
                     })?;
-                persist_active_l2_exit(
-                    &self.journal,
-                    &ActiveL2ExitRecord {
-                        chain: plan.chain,
-                        pinned_block_hash: pin.canonical_block_hash,
-                        executable_id: plan.outer_executable.id,
-                        sender: outer_tx.from,
-                        nonce: outer_tx.nonce,
-                        tx_hash: signed.tx_hash(),
-                        max_fee_per_gas: fees.max_fee_per_gas,
-                        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
-                        cancel_fee_ceiling,
-                        intent_seq: intent.intent_seq,
-                    },
-                )?;
+                ActiveExitWalRecord::L2Exit(ActiveL2ExitRecord {
+                    chain: plan.chain,
+                    pinned_block_hash: pin.canonical_block_hash,
+                    executable_id: plan.outer_executable.id,
+                    sender: outer_tx.from,
+                    nonce: outer_tx.nonce,
+                    tx_hash: signed.tx_hash(),
+                    max_fee_per_gas: fees.max_fee_per_gas,
+                    max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+                    cancel_fee_ceiling,
+                    intent_seq: intent.intent_seq,
+                })
             }
-        }
+        };
+
+        let reservation = ExecutableReservation {
+            attempt: auth.attempt(),
+            signed: &signed,
+            now_unix_secs: gate_now,
+            submission_rail,
+        };
+        let plan_chain = plan.chain;
+        let executable_id = plan.outer_executable.id;
+        let executable_deadline = plan.outer_executable.deadline;
+        drop(bound_db);
+
+        // `NAT-004`, `C2-03`, `C2-11`, `C2-12`, `C2-14`: Single atomic `Durability::Immediate`
+        // `redb` commit persisting `(last_accepted_seq, nonce_lease + journal_entry,
+        // active_bundle/l2_exit)` BEFORE contacting ANY builder or sequencer RPC!
+        commit_trigger_reservation_atomic(
+            &self.journal,
+            verified_seq.chain_id(),
+            verified_seq.seq(),
+            reservation,
+            &active_wal,
+        )?;
+        self.seq_tracker.advance_verified_seq(verified_seq)?;
 
         Ok(PreparedTriggerAction::NetworkBroadcast(Box::new(
             PreparedBroadcastTask {
@@ -7709,8 +8181,8 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                 clock: share_broadcast_clock(&self.clock),
                 intent_seq: intent.intent_seq,
                 chain_id: intent.chain_id,
-                plan_chain: plan.chain,
-                executable_id: plan.outer_executable.id,
+                plan_chain,
+                executable_id,
                 pinned_block_hash: pin.canonical_block_hash,
                 signed,
                 conditioning: intent.bundle_conditioning,
@@ -7718,7 +8190,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                 target_block,
                 replacement_uuid: intent.replacement_uuid,
                 intent_expires_at_unix: intent.expires_at_unix_secs,
-                executable_deadline: plan.outer_executable.deadline,
+                executable_deadline,
             },
         )))
     }
@@ -7738,15 +8210,19 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             cancel,
             now_unix_secs,
         )?;
-        persist_last_accepted_seq(&self.journal, verified_seq.chain_id(), verified_seq.seq())?;
-        self.seq_tracker.advance_verified_seq(verified_seq)?;
-
         let chain = Chain::from_chain_id(cancel.chain_id)
             .map_err(|err| GuardianError::IntentMismatch(err.to_string()))?;
 
-        // Advance durable per-chain minimum reorg epoch so stale pre-reorg trigger pins are
-        // rejected fail-closed (`C2-02`).
-        persist_min_reorg_epoch(&self.journal, cancel.chain_id, cancel.reorg_epoch)?;
+        // Atomically persist per-chain anti-replay `last_accepted_seq` AND minimum reorg epoch in
+        // a single `Durability::Immediate` transaction so stale pre-reorg trigger pins are
+        // rejected fail-closed (`C2-02`, `C2-03`).
+        persist_seq_and_min_reorg_epoch(
+            &self.journal,
+            verified_seq.chain_id(),
+            verified_seq.seq(),
+            cancel.reorg_epoch,
+        )?;
+        self.seq_tracker.advance_verified_seq(verified_seq)?;
         let current_epoch = self
             .min_reorg_epoch_by_chain
             .get(&cancel.chain_id)
@@ -8012,96 +8488,63 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
     }
 
     /// Independently replays an L1 bundle in its exact requested transaction order (`C2-10`) or a
-    /// single L2 transaction (`C2-16`) inside one sequential `evm2` session.
-    fn simulate_signed_bundle_or_tx<B: SimStateRead>(
+    /// single L2 transaction (`C2-16`) inside one sequential `evm2` session, reusing the
+    /// pin-isolated warm [`Evm2ReplaySession`] whenever `S::share_warm_base` yields a shared DB.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes verified pin, simulator, bundle mode, signed tx, and optional threat tx to warm replay"
+    )]
+    fn simulate_signed_bundle_or_tx(
         &self,
-        bound_db: &B,
+        bound_db: &S::BoundDb<'_>,
+        pin: &OverlayPin,
         chain_sim: ChainSimulator,
         chain: Chain,
         conditioning: BundleConditioningMode,
         signed: &SignedEnvelope,
         threat_raw_eip2718: Option<&[u8]>,
     ) -> Result<ReplayTxOutcome, GuardianError> {
-        let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
         let opts = ReplayOptions::full_certification(
             self.config.max_call_frames,
             self.config.memory_limit_bytes,
         );
-        if chain == Chain::EthereumMainnet {
-            match conditioning {
-                BundleConditioningMode::L1AtomicBackrun => {
-                    let Some(threat_raw) = threat_raw_eip2718 else {
-                        return Err(GuardianError::IndependentSimFailed {
-                            detail: "L1AtomicBackrun replay requires raw T_threat bytes".to_owned(),
-                        });
-                    };
-                    let threat_outcome = session
-                        .execute_raw_eip2718_tx(threat_raw, None, opts)
-                        .map_err(|err| GuardianError::IndependentSimFailed {
-                            detail: format!("L1AtomicBackrun threat tx replay failed: {err}"),
-                        })?;
-                    if !threat_outcome.is_success() {
-                        return Err(GuardianError::IndependentSimFailed {
-                            detail: format!(
-                                "L1AtomicBackrun threat tx did not succeed (stop_reason={:?})",
-                                threat_outcome.stop_reason
-                            ),
-                        });
-                    }
-                    let exit_outcome = session.execute_raw_eip2718_tx(
-                        signed.raw_eip2718().as_ref(),
-                        None,
+        if let Some(warm_base) = S::share_warm_base(bound_db)
+            && let Some(res) = try_run_on_warm_guardian_session(
+                self.daemon_id,
+                pin,
+                &chain_sim,
+                warm_base,
+                |session| {
+                    execute_signed_bundle_or_tx_on_session(
+                        session,
+                        chain,
+                        conditioning,
+                        signed,
+                        threat_raw_eip2718,
                         opts,
-                    )?;
-                    validate_replay_outcome(&exit_outcome)?;
-                    return Ok(exit_outcome);
-                }
-                BundleConditioningMode::L1AtomicFrontrunIfPreserving => {
-                    let Some(threat_raw) = threat_raw_eip2718 else {
-                        return Err(GuardianError::IndependentSimFailed {
-                            detail:
-                                "L1AtomicFrontrunIfPreserving replay requires raw T_threat bytes"
-                                    .to_owned(),
-                        });
-                    };
-                    let exit_outcome = session.execute_raw_eip2718_tx(
-                        signed.raw_eip2718().as_ref(),
-                        None,
-                        opts,
-                    )?;
-                    validate_replay_outcome(&exit_outcome)?;
-                    let threat_outcome = session
-                        .execute_raw_eip2718_tx(threat_raw, None, opts)
-                        .map_err(|err| GuardianError::IndependentSimFailed {
-                            detail: format!(
-                                "L1AtomicFrontrunIfPreserving post-exit threat tx failed: {err}"
-                            ),
-                        })?;
-                    if !threat_outcome.is_success() {
-                        return Err(GuardianError::IndependentSimFailed {
-                            detail: format!(
-                                "L1AtomicFrontrunIfPreserving exit broke subsequent threat tx (stop_reason={:?})",
-                                threat_outcome.stop_reason
-                            ),
-                        });
-                    }
-                    return Ok(exit_outcome);
-                }
-                BundleConditioningMode::L1PrivateStandaloneCredible
-                | BundleConditioningMode::L2SequencerPga => {}
-            }
+                    )
+                },
+            )
+        {
+            return res;
         }
-        let outcome = session.execute_raw_eip2718_tx(signed.raw_eip2718().as_ref(), None, opts)?;
-        validate_replay_outcome(&outcome)?;
-        Ok(outcome)
+        let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
+        execute_signed_bundle_or_tx_on_session(
+            &mut session,
+            chain,
+            conditioning,
+            signed,
+            threat_raw_eip2718,
+            opts,
+        )
     }
 
     /// Independently replays an unsigned Tier 0 executable on `bound_db`, routing Safe envelopes
     /// through the Safe (`execTransaction` or ephemeral `DELEGATECALL` trampoline) with the
     /// submitter's real nonce so balances & allowances belong to the Safe (`C2-18`, `C2-19`).
-    fn simulate_unsigned_executable<B: SimStateRead>(
+    fn simulate_unsigned_executable(
         &self,
-        bound_db: &B,
+        bound_db: &S::BoundDb<'_>,
         pin: &OverlayPin,
         plan: &RegisteredExitPlan,
     ) -> Result<ReplayTxOutcome, GuardianError> {
@@ -8118,7 +8561,6 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         match &plan.outer_executable.envelope {
             Envelope::Eoa(tx) => {
                 let chain_sim = self.build_chain_simulator(pin)?;
-                let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
                 let req = ReplayTxRequest::eip1559_call(
                     tx.from,
                     tx.to,
@@ -8129,6 +8571,22 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                     max_fee,
                     max_priority,
                 );
+                if let Some(warm_base) = S::share_warm_base(bound_db)
+                    && let Some(res) = try_run_on_warm_guardian_session(
+                        self.daemon_id,
+                        pin,
+                        &chain_sim,
+                        warm_base,
+                        |session| {
+                            let outcome = session.execute_tx(&req, opts)?;
+                            validate_replay_outcome(&outcome)?;
+                            Ok(outcome)
+                        },
+                    )
+                {
+                    return res;
+                }
+                let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
                 let outcome = session.execute_tx(&req, opts)?;
                 validate_replay_outcome(&outcome)?;
                 Ok(outcome)
@@ -8147,12 +8605,11 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "explicit Safe Tier-0 replay via live execTransaction or ephemeral DELEGATECALL trampoline"
     )]
-    fn simulate_unsigned_safe_executable<B: SimStateRead>(
+    fn simulate_unsigned_safe_executable(
         &self,
-        bound_db: &B,
+        bound_db: &S::BoundDb<'_>,
         pin: &OverlayPin,
         safe_exec: &SafeExecutable,
         gas_limit: u64,
@@ -8195,108 +8652,185 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             .basic_account(safe_exec.submitter)?
             .map_or(0, |acc| acc.nonce);
 
-        // Probe whether the deployed Safe implements full Gnosis Safe `getThreshold()` + `nonce()`.
-        let probe_sim = self.build_chain_simulator(pin)?;
-        let mut probe_session = Evm2ReplaySession::new(probe_sim, bound_db);
-        let live_threshold = probe_session
-            .static_view_bytes(safe_exec.safe.address, &getThresholdCall {}.abi_encode())
-            .ok()
-            .filter(|out| out.len() == 32)
-            .and_then(|out| usize::try_from(U256::from_be_slice(out.as_ref())).ok());
-        let live_nonce = probe_session
-            .static_view_bytes(safe_exec.safe.address, &nonceCall {}.abi_encode())
-            .ok()
-            .filter(|out| out.len() == 32)
-            .map(|out| U256::from_be_slice(out.as_ref()));
-
-        if let (Some(threshold), Some(onchain_nonce)) = (live_threshold, live_nonce)
-            && threshold >= 1
-            && onchain_nonce == safe_exec.safe.nonce
-            && safe_exec.safe.owners.len() >= threshold
+        let chain_sim = self.build_chain_simulator(pin)?;
+        if let Some(warm_base) = S::share_warm_base(bound_db)
+            && let Some(res) = try_run_on_warm_guardian_session(
+                self.daemon_id,
+                pin,
+                &chain_sim,
+                warm_base,
+                |session| {
+                    execute_unsigned_safe_on_session(
+                        session,
+                        pin,
+                        safe_exec,
+                        *multisend,
+                        multisend_data,
+                        &safe_account,
+                        submitter_nonce,
+                        gas_limit,
+                        max_fee,
+                        max_priority,
+                        opts,
+                    )
+                },
+            )
         {
-            // Real Gnosis Safe detected: seed `approvedHashes[owner][safe_tx_hash] = 1` (slot 8)
-            // inside an ephemeral CoWStateDelta overlay and replay the real `execTransaction`.
-            let expected_hash =
-                compute_safe_eip712_tx_hash(pin.chain, &safe_exec.safe, &safe_exec.tx);
-            let mut overlay = CoWStateDelta::new();
-            let mut prevalidated_sigs = Vec::with_capacity(threshold.saturating_mul(65));
-            for &owner in safe_exec.safe.owners.keys().take(threshold) {
-                let slot = safe_approved_hash_storage_slot(owner, expected_hash);
-                overlay.insert_storage(safe_exec.safe.address, slot, U256::from(1u64));
-                prevalidated_sigs.extend_from_slice(&[0u8; 12]);
-                prevalidated_sigs.extend_from_slice(owner.as_slice());
-                prevalidated_sigs.extend_from_slice(&[0u8; 32]);
-                prevalidated_sigs.push(1u8); // Safe v=1 pre-validated approvedHash signature
-            }
-            let exec_calldata = execTransactionCall {
-                to: *multisend,
-                value: U256::ZERO,
-                data: AlloyBytes::from(Bytes::clone(&multisend_data.0)),
-                operation: 1u8, // DELEGATECALL
-                safeTxGas: U256::ZERO,
-                baseGas: U256::ZERO,
-                gasPrice: U256::ZERO,
-                gasToken: Address::ZERO,
-                refundReceiver: Address::ZERO,
-                signatures: AlloyBytes::from(prevalidated_sigs),
-            }
-            .abi_encode();
-            let exec_sim = self.build_chain_simulator(pin)?;
-            let mut session =
-                Evm2ReplaySession::new(exec_sim, bound_db).with_initial_overlay(&overlay);
-            let req = ReplayTxRequest::eip1559_call(
-                safe_exec.submitter,
-                safe_exec.safe.address,
-                U256::ZERO,
-                AlloyBytes::from(exec_calldata),
-                submitter_nonce,
-                gas_limit,
-                max_fee,
-                max_priority,
-            );
-            let outcome = session.execute_tx(&req, opts)?;
-            validate_replay_outcome(&outcome)?;
-            let emitted_success = outcome.logs.iter().any(|log| {
-                log.address == safe_exec.safe.address
-                    && log.topics().first() == Some(&SAFE_EXECUTION_SUCCESS_TOPIC)
-            });
-            let returned_true = outcome.output.len() == 32
-                && U256::from_be_slice(outcome.output.as_ref()) == U256::from(1u64);
-            if !emitted_success && !returned_true {
-                return Err(GuardianError::IndependentSimFailed {
-                    detail:
-                        "Safe execTransaction replay did not emit ExecutionSuccess or return true"
-                            .to_owned(),
-                });
-            }
-            return Ok(outcome);
+            return res;
         }
+        let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
+        execute_unsigned_safe_on_session(
+            &mut session,
+            pin,
+            safe_exec,
+            *multisend,
+            multisend_data,
+            &safe_account,
+            submitter_nonce,
+            gas_limit,
+            max_fee,
+            max_priority,
+            opts,
+        )
+    }
+}
 
-        // Fallback for minimal/mock Safe deployments in offline witnesses: install an ephemeral
-        // 54-byte `DELEGATECALL(gas, multisend, 0, calldatasize, 0, 0)` trampoline at
-        // `safe.address` in a `CoWStateDelta` (preserving Safe's exact balance, nonce, and storage)
-        // so inner calls execute with `msg.sender == safe.address` on the Safe's balances!
-        let trampoline_bytes = build_safe_delegatecall_trampoline(*multisend);
-        let trampoline_hash = keccak256(trampoline_bytes);
-        let trampoline_code = SimBytecode::from_raw_checked(AlloyBytes::from(trampoline_bytes))?;
+fn execute_signed_bundle_or_tx_on_session<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    chain: Chain,
+    conditioning: BundleConditioningMode,
+    signed: &SignedEnvelope,
+    threat_raw_eip2718: Option<&[u8]>,
+    opts: ReplayOptions,
+) -> Result<ReplayTxOutcome, GuardianError> {
+    if chain == Chain::EthereumMainnet {
+        match conditioning {
+            BundleConditioningMode::L1AtomicBackrun => {
+                let Some(threat_raw) = threat_raw_eip2718 else {
+                    return Err(GuardianError::IndependentSimFailed {
+                        detail: "L1AtomicBackrun replay requires raw T_threat bytes".to_owned(),
+                    });
+                };
+                let threat_outcome = session
+                    .execute_raw_eip2718_tx(threat_raw, None, opts)
+                    .map_err(|err| GuardianError::IndependentSimFailed {
+                        detail: format!("L1AtomicBackrun threat tx replay failed: {err}"),
+                    })?;
+                if !threat_outcome.is_success() {
+                    return Err(GuardianError::IndependentSimFailed {
+                        detail: format!(
+                            "L1AtomicBackrun threat tx did not succeed (stop_reason={:?})",
+                            threat_outcome.stop_reason
+                        ),
+                    });
+                }
+                let exit_outcome =
+                    session.execute_raw_eip2718_tx(signed.raw_eip2718().as_ref(), None, opts)?;
+                validate_replay_outcome(&exit_outcome)?;
+                return Ok(exit_outcome);
+            }
+            BundleConditioningMode::L1AtomicFrontrunIfPreserving => {
+                let Some(threat_raw) = threat_raw_eip2718 else {
+                    return Err(GuardianError::IndependentSimFailed {
+                        detail: "L1AtomicFrontrunIfPreserving replay requires raw T_threat bytes"
+                            .to_owned(),
+                    });
+                };
+                let exit_outcome =
+                    session.execute_raw_eip2718_tx(signed.raw_eip2718().as_ref(), None, opts)?;
+                validate_replay_outcome(&exit_outcome)?;
+                let threat_outcome = session
+                    .execute_raw_eip2718_tx(threat_raw, None, opts)
+                    .map_err(|err| GuardianError::IndependentSimFailed {
+                        detail: format!(
+                            "L1AtomicFrontrunIfPreserving post-exit threat tx failed: {err}"
+                        ),
+                    })?;
+                if !threat_outcome.is_success() {
+                    return Err(GuardianError::IndependentSimFailed {
+                        detail: format!(
+                            "L1AtomicFrontrunIfPreserving exit broke subsequent threat tx (stop_reason={:?})",
+                            threat_outcome.stop_reason
+                        ),
+                    });
+                }
+                return Ok(exit_outcome);
+            }
+            BundleConditioningMode::L1PrivateStandaloneCredible
+            | BundleConditioningMode::L2SequencerPga => {}
+        }
+    }
+    let outcome = session.execute_raw_eip2718_tx(signed.raw_eip2718().as_ref(), None, opts)?;
+    validate_replay_outcome(&outcome)?;
+    Ok(outcome)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "probes Gnosis Safe and replays either execTransaction or DELEGATECALL trampoline on one session"
+)]
+fn execute_unsigned_safe_on_session<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pin: &OverlayPin,
+    safe_exec: &SafeExecutable,
+    multisend: Address,
+    multisend_data: &AlloyBytes,
+    safe_account: &SimAccountInfo,
+    submitter_nonce: u64,
+    gas_limit: u64,
+    max_fee: u128,
+    max_priority: u128,
+    opts: ReplayOptions,
+) -> Result<ReplayTxOutcome, GuardianError> {
+    // Probe whether the deployed Safe implements full Gnosis Safe `getThreshold()` + `nonce()`.
+    let live_threshold = session
+        .static_view_bytes(safe_exec.safe.address, &getThresholdCall {}.abi_encode())
+        .ok()
+        .filter(|out| out.len() == 32)
+        .and_then(|out| usize::try_from(U256::from_be_slice(out.as_ref())).ok());
+    let live_nonce = session
+        .static_view_bytes(safe_exec.safe.address, &nonceCall {}.abi_encode())
+        .ok()
+        .filter(|out| out.len() == 32)
+        .map(|out| U256::from_be_slice(out.as_ref()));
+
+    if let (Some(threshold), Some(onchain_nonce)) = (live_threshold, live_nonce)
+        && threshold >= 1
+        && onchain_nonce == safe_exec.safe.nonce
+        && safe_exec.safe.owners.len() >= threshold
+    {
+        // Real Gnosis Safe detected: seed `approvedHashes[owner][safe_tx_hash] = 1` (slot 8)
+        // inside an ephemeral CoWStateDelta overlay and replay the real `execTransaction`.
+        let expected_hash = compute_safe_eip712_tx_hash(pin.chain, &safe_exec.safe, &safe_exec.tx);
         let mut overlay = CoWStateDelta::new();
-        overlay.insert_account(
-            safe_exec.safe.address,
-            SimAccountInfo::new(
-                safe_account.balance,
-                safe_account.nonce,
-                trampoline_hash,
-                Some(trampoline_code),
-            ),
-        );
-        let trampoline_sim = self.build_chain_simulator(pin)?;
-        let mut session =
-            Evm2ReplaySession::new(trampoline_sim, bound_db).with_initial_overlay(&overlay);
+        let mut prevalidated_sigs = Vec::with_capacity(threshold.saturating_mul(65));
+        for &owner in safe_exec.safe.owners.keys().take(threshold) {
+            let slot = safe_approved_hash_storage_slot(owner, expected_hash);
+            overlay.insert_storage(safe_exec.safe.address, slot, U256::from(1u64));
+            prevalidated_sigs.extend_from_slice(&[0u8; 12]);
+            prevalidated_sigs.extend_from_slice(owner.as_slice());
+            prevalidated_sigs.extend_from_slice(&[0u8; 32]);
+            prevalidated_sigs.push(1u8); // Safe v=1 pre-validated approvedHash signature
+        }
+        let exec_calldata = execTransactionCall {
+            to: multisend,
+            value: U256::ZERO,
+            data: AlloyBytes::from(Bytes::clone(&multisend_data.0)),
+            operation: 1u8, // DELEGATECALL
+            safeTxGas: U256::ZERO,
+            baseGas: U256::ZERO,
+            gasPrice: U256::ZERO,
+            gasToken: Address::ZERO,
+            refundReceiver: Address::ZERO,
+            signatures: AlloyBytes::from(prevalidated_sigs),
+        }
+        .abi_encode();
+        session.apply_overlay_delta(&overlay);
         let req = ReplayTxRequest::eip1559_call(
             safe_exec.submitter,
             safe_exec.safe.address,
             U256::ZERO,
-            AlloyBytes::from(Bytes::clone(&multisend_data.0)),
+            AlloyBytes::from(exec_calldata),
             submitter_nonce,
             gas_limit,
             max_fee,
@@ -8304,8 +8838,52 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         );
         let outcome = session.execute_tx(&req, opts)?;
         validate_replay_outcome(&outcome)?;
-        Ok(outcome)
+        let emitted_success = outcome.logs.iter().any(|log| {
+            log.address == safe_exec.safe.address
+                && log.topics().first() == Some(&SAFE_EXECUTION_SUCCESS_TOPIC)
+        });
+        let returned_true = outcome.output.len() == 32
+            && U256::from_be_slice(outcome.output.as_ref()) == U256::from(1u64);
+        if !emitted_success && !returned_true {
+            return Err(GuardianError::IndependentSimFailed {
+                detail: "Safe execTransaction replay did not emit ExecutionSuccess or return true"
+                    .to_owned(),
+            });
+        }
+        return Ok(outcome);
     }
+
+    // Fallback for minimal/mock Safe deployments in offline witnesses: install an ephemeral
+    // 54-byte `DELEGATECALL(gas, multisend, 0, calldatasize, 0, 0)` trampoline at `safe.address`
+    // in a `CoWStateDelta` (preserving Safe's exact balance, nonce, and storage) so inner calls
+    // execute with `msg.sender == safe.address` on the Safe's balances!
+    let trampoline_bytes = build_safe_delegatecall_trampoline(multisend);
+    let trampoline_hash = keccak256(trampoline_bytes);
+    let trampoline_code = SimBytecode::from_raw_checked(AlloyBytes::from(trampoline_bytes))?;
+    let mut overlay = CoWStateDelta::new();
+    overlay.insert_account(
+        safe_exec.safe.address,
+        SimAccountInfo::new(
+            safe_account.balance,
+            safe_account.nonce,
+            trampoline_hash,
+            Some(trampoline_code),
+        ),
+    );
+    session.apply_overlay_delta(&overlay);
+    let req = ReplayTxRequest::eip1559_call(
+        safe_exec.submitter,
+        safe_exec.safe.address,
+        U256::ZERO,
+        AlloyBytes::from(Bytes::clone(&multisend_data.0)),
+        submitter_nonce,
+        gas_limit,
+        max_fee,
+        max_priority,
+    );
+    let outcome = session.execute_tx(&req, opts)?;
+    validate_replay_outcome(&outcome)?;
+    Ok(outcome)
 }
 
 enum PreparedTriggerAction {
@@ -9097,5 +9675,746 @@ mod tests {
             max_seen.load(Ordering::SeqCst) <= 3,
             "concurrency must stay <= max_in_flight (3)"
         );
+    }
+
+    fn test_exact_input_calldata(holder: Address, deadline: u64, amount_in: U256) -> AlloyBytes {
+        let token_in = address!("0x7777777777777777777777777777777777777777");
+        let token_out = address!("0x7878787878787878787878787878787878787878");
+        let mut out = Vec::with_capacity(4 + 8 * 32);
+        out.extend_from_slice(&[0x41, 0x4b, 0xf3, 0x89]);
+        let mut word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(token_in.as_slice());
+        }
+        out.extend_from_slice(&word);
+        word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(token_out.as_slice());
+        }
+        out.extend_from_slice(&word);
+        out.extend_from_slice(&U256::from(3_000u64).to_be_bytes::<32>());
+        word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(holder.as_slice());
+        }
+        out.extend_from_slice(&word);
+        out.extend_from_slice(&U256::from(deadline).to_be_bytes::<32>());
+        out.extend_from_slice(&amount_in.to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(1_000_000u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        AlloyBytes::from(out)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deterministic unit-test plan fixture"
+    )]
+    fn make_unit_exit_plan(
+        chain: Chain,
+        now: u64,
+        holder: Address,
+        target: Address,
+        nonce: u64,
+        amount_in: U256,
+        intent_tag: u8,
+    ) -> RegisteredExitPlan {
+        let token_out = address!("0x7878787878787878787878787878787878787878");
+        let deadline = now.saturating_add(600);
+        let plan_block = BlockRef {
+            chain,
+            number: 25_000_050,
+            hash: B256::repeat_byte(0xA0),
+            parent_hash: B256::repeat_byte(0x90),
+            state_root: B256::repeat_byte(0xB0),
+            timestamp: now.saturating_sub(20),
+        };
+        let bounds = vec![
+            StepBound {
+                bound: BoundKind::MinReceived {
+                    asset: hpm_domain::AssetId::erc20(chain, token_out),
+                    amount: U256::from(1_000_000u64),
+                    class: YieldClass::Market,
+                },
+                mode: EnforcementMode::NativeArg {
+                    call: 0,
+                    path: ArgPath::new("params.amountOutMinimum").expect("path"),
+                },
+            },
+            StepBound {
+                bound: BoundKind::Recipient { address: holder },
+                mode: EnforcementMode::NativeArg {
+                    call: 0,
+                    path: ArgPath::new("params.recipient").expect("path"),
+                },
+            },
+            StepBound {
+                bound: BoundKind::Deadline { unix: deadline },
+                mode: EnforcementMode::NativeArg {
+                    call: 0,
+                    path: ArgPath::new("params.deadline").expect("path"),
+                },
+            },
+        ];
+        let outer_executable = SealedExecutable {
+            id: ExecutableId(B256::ZERO),
+            step: 0,
+            chain,
+            envelope: Envelope::Eoa(hpm_execution_ir::model::EoaTx {
+                from: holder,
+                nonce,
+                to: target,
+                value: U256::ZERO,
+                data: test_exact_input_calldata(holder, deadline, amount_in),
+            }),
+            bounds,
+            code_pins: Vec::new(),
+            gas_ceiling: 250_000,
+            deadline,
+            verify: Vec::new(),
+            intents: Vec::new(),
+        };
+        let approval = PlanApproval {
+            intent_id: hpm_domain::IntentId(B256::repeat_byte(intent_tag)),
+            executables: vec![hpm_execution_ir::model::ApprovedExecutable {
+                id: ExecutableId(B256::ZERO),
+                gas_ceiling: 250_000,
+            }],
+            fee_ceilings: BTreeMap::from([(
+                chain,
+                FeeCeiling {
+                    max_fee_per_gas: 50_000_000_000,
+                    max_priority_fee_per_gas: 10_000_000_000,
+                },
+            )]),
+            cancel_fee_ceilings: BTreeMap::from([(
+                chain,
+                FeeCeiling {
+                    max_fee_per_gas: 100_000_000_000,
+                    max_priority_fee_per_gas: 20_000_000_000,
+                },
+            )]),
+            expires_at_unix: deadline,
+            digest: RunId(B256::ZERO),
+        };
+        let base_simulation_certificate = SimulationCertificate {
+            execution_id: B256::ZERO,
+            approval_digest: B256::ZERO,
+            block_ref: plan_block,
+            mandate_hash: B256::repeat_byte(0x3A),
+            expires_at_unix_secs: deadline,
+            simulation_outcome_digest: B256::repeat_byte(0x55),
+        };
+        let mut plan = RegisteredExitPlan {
+            policy_id: B256::repeat_byte(0x11),
+            exit_plan_digest: B256::ZERO,
+            holder,
+            chain,
+            plan_block,
+            outer_executable,
+            approval,
+            base_simulation_certificate,
+            custody_artifact: CustodyExitArtifact::EoaNativeArg,
+            default_gas_limit: 120_000,
+            default_max_fee_per_gas: 10_000_000_000,
+            default_max_priority_fee_per_gas: 2_000_000_000,
+            hot_exit_commitment: None,
+        };
+        plan.outer_executable.id =
+            compute_sealed_executable_id(&plan.outer_executable, &plan.plan_block);
+        if let Some(slot) = plan.approval.executables.first_mut() {
+            slot.id = plan.outer_executable.id;
+            slot.gas_ceiling = plan.outer_executable.gas_ceiling;
+        }
+        plan.approval.digest = compute_plan_approval_digest(&plan.approval);
+        plan.base_simulation_certificate.execution_id = plan.outer_executable.id.0;
+        plan.base_simulation_certificate.approval_digest = plan.approval.digest.0;
+        plan.exit_plan_digest = compute_registered_exit_plan_digest(&plan);
+        plan
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies crash/reopen atomicity and duplicate-nonce rollback end-to-end"
+    )]
+    fn atomic_trigger_commit_crash_reopen_and_duplicate_nonce_rollback() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("atomic-crash.redb");
+        let hmac_raw = [0x42u8; 32];
+        let mk_hmac = || {
+            let mut b = hmac_raw.to_vec();
+            GuardianHmacKey::from_zeroized_bytes(&mut b).expect("hmac")
+        };
+
+        let signer_a = LocalPrivateKeySigner::random_ephemeral().expect("signer");
+        let holder = signer_a.address();
+        let target = address!("0x5555555555555555555555555555555555555555");
+        let now = MAINNET_BPO2_TIMESTAMP.saturating_add(600);
+        let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+        let pin = OverlayPin {
+            chain: Chain::EthereumMainnet,
+            canonical_block_number: 25_000_100,
+            canonical_block_hash: B256::repeat_byte(0xAA),
+            canonical_parent_hash: B256::repeat_byte(0x99),
+            canonical_state_root: B256::repeat_byte(0xBB),
+            preconf_index: None,
+            effective_timestamp: now,
+            effective_timestamp_ms: Some(now.saturating_mul(1_000)),
+            effective_base_fee_wei: 1_000_000_000,
+            prevrandao: B256::repeat_byte(0xCC),
+            reorg_epoch: 1,
+        };
+        let mk_db = || {
+            let mut snap = hpm_sim::OfflineWitnessSnapshot::new();
+            snap.insert_eoa(holder, U256::from(10_000_000_000_000_000_000_u128), 0);
+            let _ = snap.insert_contract(target, &[0x00], U256::ZERO, 1);
+            PinnedReplayDb::new(
+                pin,
+                OfflineWitnessDb::new(snap, hpm_sim::WitnessMissPolicy::AllowEmptyAccountLookup),
+            )
+        };
+        let bc_cfg = || GuardianBroadcasterConfig {
+            ethereum_builders: vec![Url::parse("http://127.0.0.1:18545/").expect("url")],
+            ethereum_bundle_method: L1BuilderMethod::EthSendBundle,
+            ..GuardianBroadcasterConfig::default()
+        };
+
+        let plan_a = make_unit_exit_plan(
+            Chain::EthereumMainnet,
+            now,
+            holder,
+            target,
+            0,
+            U256::from(2_000_000u64),
+            0xD1,
+        );
+        let plan_b = make_unit_exit_plan(
+            Chain::EthereumMainnet,
+            now,
+            holder,
+            target,
+            0, // Same nonce=0, distinct executable_id -> MUST collide on NonceLeaseConflict!
+            U256::from(2_000_000u64),
+            0xD2,
+        );
+        let uuid_a = [0xA1u8; 16];
+        let uuid_b = [0xB2u8; 16];
+
+        // 1. Prepare Intent A (pre-broadcast atomic commit), then simulate immediate hard crash
+        //    by dropping daemon + journal WITHOUT executing HTTP broadcast!
+        let mut daemon1 = GuardianDaemon::new(
+            GuardianDaemonConfig::default(),
+            mk_hmac(),
+            ExecutionJournal::open(&db_path).expect("open"),
+            GuardianCustodyPolicy::EoaNativeArgOnly,
+            mk_db(),
+            GuardianBroadcaster::new(bc_cfg()).expect("bc"),
+        )
+        .expect("daemon1")
+        .with_signer(ExecutionSigner::LocalPrivateKey(signer_a))
+        .with_clock(clock.clone());
+        daemon1.register_exit_plan(plan_a.clone()).expect("reg a");
+
+        let mut intent_a = ProtectionTriggerIntent {
+            intent_seq: 1,
+            chain_id: Chain::EthereumMainnet.chain_id().0,
+            overlay_pin: hpm_exex_core::OverlayPinWire::from(pin),
+            policy_id: B256Bytes::from(plan_a.policy_id),
+            holder: hpm_pool_state::AddressBytes::from(holder),
+            position_key: B256Bytes::from(B256::repeat_byte(0x33)),
+            confirmation_tier: hpm_exex_core::GuardianConfirmationTier::Tier2CanonicalBlock,
+            custody_tier: GuardianCustodyTier::Tier2EoaGuardian,
+            trigger_evidence_blake3: B256Bytes::from(B256::repeat_byte(0x44)),
+            threat_tx_hash: None,
+            exit_plan_digest: B256Bytes::from(plan_a.exit_plan_digest),
+            unwind_pct_bps: 10_000,
+            c_bribe_max_wei: 500_000_000_000_000,
+            expires_at_unix_secs: now.saturating_add(10),
+            bundle_conditioning: BundleConditioningMode::L1PrivateStandaloneCredible,
+            replacement_uuid: Some(uuid_a),
+            ipc_auth_hmac: [0u8; 32],
+        };
+        hpm_exex_core::sign_trigger_intent(&hmac_raw, &mut intent_a).expect("sign a");
+        let prepared = daemon1
+            .prepare_trigger_intent(&intent_a)
+            .expect("prepare_trigger_intent A must commit atomically");
+        assert!(matches!(
+            prepared,
+            PreparedTriggerAction::NetworkBroadcast(_)
+        ));
+        // Drop without calling execute_prepared_broadcast -> simulates crash before network I/O!
+        drop(prepared);
+        drop(daemon1);
+
+        // 2. Reopen fresh journal + daemon from disk and verify ALL THREE records persisted
+        //    atomically together: (last_accepted_seq, nonce_lease + journal row, active_bundle).
+        let signer_reopen = LocalPrivateKeySigner::random_ephemeral().expect("signer");
+        let journal2 = ExecutionJournal::open(&db_path).expect("reopen journal");
+        let (exec_id_a, tx_idx_a) = executable_row(plan_a.outer_executable.id);
+        let lease_a = journal2
+            .load_nonce_lease(Chain::EthereumMainnet, holder, 0)
+            .expect("load lease")
+            .expect("active lease must survive crash");
+        assert_eq!(lease_a.status, crate::journal::LeaseStatus::Active);
+        assert_eq!(lease_a.execution_id, exec_id_a);
+        let row_a = journal2
+            .load_entry(exec_id_a, tx_idx_a)
+            .expect("load row")
+            .expect("ReservedPendingBroadcast row must survive crash");
+        assert_eq!(row_a.state, TxJournalState::ReservedPendingBroadcast);
+        assert!(row_a.submission_rail.is_private_pbs());
+        let bundle_a = load_active_bundle_record(&journal2, &uuid_a)
+            .expect("load bundle")
+            .expect("ActiveBundleRecord must survive crash");
+        assert_eq!(bundle_a.intent_seq, 1);
+        assert_eq!(
+            collect_active_bundles_for_block(
+                &journal2,
+                Chain::EthereumMainnet,
+                pin.canonical_block_hash,
+            )
+            .expect("collect"),
+            vec![uuid_a]
+        );
+
+        // 3. Reopen daemon with same holder key? Build an identical atomic conflict test via
+        //    `commit_trigger_reservation_atomic` directly against a conflicting plan_b (nonce=0)
+        //    to verify ALL-OR-NOTHING rollback of (seq=2, lease, uuid_b)!
+        let signed_b = sign_eoa_executable(
+            &ExecutionSigner::LocalPrivateKey(signer_reopen),
+            &plan_b.outer_executable,
+            &TxFees {
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 2_000_000_000,
+            },
+            120_000,
+        );
+        // Note: signer_reopen has a different address than holder, so test directly using
+        // commit_trigger_reservation_atomic with a fresh journal & holder key below!
+        assert!(signed_b.is_err());
+
+        let daemon2 = GuardianDaemon::new(
+            GuardianDaemonConfig::default(),
+            mk_hmac(),
+            journal2,
+            GuardianCustodyPolicy::EoaNativeArgOnly,
+            mk_db(),
+            GuardianBroadcaster::new(bc_cfg()).expect("bc"),
+        )
+        .expect("daemon2")
+        .with_clock(clock.clone());
+        assert_eq!(daemon2.last_accepted_seq_for_chain(1), Some(1));
+        drop(daemon2);
+
+        // 4. Duplicate-nonce atomic rollback check with the SAME holder key across two plans:
+        let db_path_dup = dir.path().join("atomic-dup.redb");
+        let raw_key = [0x77u8; 32];
+        let mk_holder_signer = || {
+            let mut key_copy = raw_key;
+            ExecutionSigner::LocalPrivateKey(
+                LocalPrivateKeySigner::from_zeroized_bytes(&mut key_copy).expect("signer"),
+            )
+        };
+        let dup_holder = mk_holder_signer().address();
+        let dup_plan_a = make_unit_exit_plan(
+            Chain::EthereumMainnet,
+            now,
+            dup_holder,
+            target,
+            0,
+            U256::from(2_000_000u64),
+            0xE1,
+        );
+        let dup_plan_b = make_unit_exit_plan(
+            Chain::EthereumMainnet,
+            now.saturating_add(1), // Distinct deadline -> distinct calldata & ExecutableId at nonce=0!
+            dup_holder,
+            target,
+            0,
+            U256::from(2_000_000u64),
+            0xE2,
+        );
+        assert_ne!(
+            dup_plan_a.outer_executable.id, dup_plan_b.outer_executable.id,
+            "dup plans must have distinct executable IDs sharing nonce=0"
+        );
+        let mk_dup_db = || {
+            let mut snap = hpm_sim::OfflineWitnessSnapshot::new();
+            snap.insert_eoa(dup_holder, U256::from(10_000_000_000_000_000_000_u128), 0);
+            let _ = snap.insert_contract(target, &[0x00], U256::ZERO, 1);
+            PinnedReplayDb::new(
+                pin,
+                OfflineWitnessDb::new(snap, hpm_sim::WitnessMissPolicy::AllowEmptyAccountLookup),
+            )
+        };
+        let mut dup_daemon = GuardianDaemon::new(
+            GuardianDaemonConfig::default(),
+            mk_hmac(),
+            ExecutionJournal::open(&db_path_dup).expect("open dup"),
+            GuardianCustodyPolicy::EoaNativeArgOnly,
+            mk_dup_db(),
+            GuardianBroadcaster::new(bc_cfg()).expect("bc"),
+        )
+        .expect("dup daemon")
+        .with_signer(mk_holder_signer())
+        .with_clock(clock.clone());
+        dup_daemon
+            .register_exit_plan(dup_plan_a.clone())
+            .expect("reg dup a");
+        dup_daemon
+            .register_exit_plan(dup_plan_b.clone())
+            .expect("reg dup b");
+
+        let mut dup_intent_a = ProtectionTriggerIntent {
+            intent_seq: 1,
+            chain_id: Chain::EthereumMainnet.chain_id().0,
+            overlay_pin: hpm_exex_core::OverlayPinWire::from(pin),
+            policy_id: B256Bytes::from(dup_plan_a.policy_id),
+            holder: hpm_pool_state::AddressBytes::from(dup_holder),
+            position_key: B256Bytes::from(B256::repeat_byte(0x33)),
+            confirmation_tier: hpm_exex_core::GuardianConfirmationTier::Tier2CanonicalBlock,
+            custody_tier: GuardianCustodyTier::Tier2EoaGuardian,
+            trigger_evidence_blake3: B256Bytes::from(B256::repeat_byte(0x44)),
+            threat_tx_hash: None,
+            exit_plan_digest: B256Bytes::from(dup_plan_a.exit_plan_digest),
+            unwind_pct_bps: 10_000,
+            c_bribe_max_wei: 500_000_000_000_000,
+            expires_at_unix_secs: now.saturating_add(10),
+            bundle_conditioning: BundleConditioningMode::L1PrivateStandaloneCredible,
+            replacement_uuid: Some(uuid_a),
+            ipc_auth_hmac: [0u8; 32],
+        };
+        hpm_exex_core::sign_trigger_intent(&hmac_raw, &mut dup_intent_a).expect("sign dup a");
+        let _ = dup_daemon
+            .prepare_trigger_intent(&dup_intent_a)
+            .expect("dup_intent_a succeeds");
+
+        let mut dup_intent_b = ProtectionTriggerIntent {
+            intent_seq: 2,
+            chain_id: Chain::EthereumMainnet.chain_id().0,
+            overlay_pin: hpm_exex_core::OverlayPinWire::from(pin),
+            policy_id: B256Bytes::from(dup_plan_b.policy_id),
+            holder: hpm_pool_state::AddressBytes::from(dup_holder),
+            position_key: B256Bytes::from(B256::repeat_byte(0x33)),
+            confirmation_tier: hpm_exex_core::GuardianConfirmationTier::Tier2CanonicalBlock,
+            custody_tier: GuardianCustodyTier::Tier2EoaGuardian,
+            trigger_evidence_blake3: B256Bytes::from(B256::repeat_byte(0x44)),
+            threat_tx_hash: None,
+            exit_plan_digest: B256Bytes::from(dup_plan_b.exit_plan_digest),
+            unwind_pct_bps: 10_000,
+            c_bribe_max_wei: 500_000_000_000_000,
+            expires_at_unix_secs: now.saturating_add(10),
+            bundle_conditioning: BundleConditioningMode::L1PrivateStandaloneCredible,
+            replacement_uuid: Some(uuid_b),
+            ipc_auth_hmac: [0u8; 32],
+        };
+        hpm_exex_core::sign_trigger_intent(&hmac_raw, &mut dup_intent_b).expect("sign dup b");
+        let conflict_err = dup_daemon
+            .prepare_trigger_intent(&dup_intent_b)
+            .err()
+            .expect("duplicate nonce MUST fail closed");
+        assert!(
+            matches!(
+                conflict_err,
+                GuardianError::Exec(ExecError::NonceLeaseConflict {
+                    requested_nonce: 0,
+                    ..
+                })
+            ),
+            "expected NonceLeaseConflict, got {conflict_err:?}"
+        );
+        assert_eq!(
+            dup_daemon.last_accepted_seq_for_chain(1),
+            Some(1),
+            "in-memory seq MUST NOT advance when atomic commit aborts"
+        );
+        drop(dup_daemon);
+
+        // Reopen from disk to prove ZERO partial persistence of seq=2 or uuid_b!
+        let reopened_journal = ExecutionJournal::open(&db_path_dup).expect("reopen dup");
+        assert!(
+            load_active_bundle_record(&reopened_journal, &uuid_b)
+                .expect("load b")
+                .is_none(),
+            "aborted atomic commit must NOT persist uuid_b"
+        );
+        assert_eq!(
+            collect_active_bundles_for_block(
+                &reopened_journal,
+                Chain::EthereumMainnet,
+                pin.canonical_block_hash,
+            )
+            .expect("collect dup"),
+            vec![uuid_a],
+            "only committed uuid_a may exist in block index"
+        );
+        // Exercise backwards-compat standalone helpers too.
+        persist_min_reorg_epoch(&reopened_journal, 1, 7).expect("persist_min_reorg_epoch");
+        persist_active_l2_exit(
+            &reopened_journal,
+            &ActiveL2ExitRecord {
+                chain: Chain::Base,
+                pinned_block_hash: B256::repeat_byte(0xCC),
+                executable_id: dup_plan_a.outer_executable.id,
+                sender: dup_holder,
+                nonce: 0,
+                tx_hash: B256::repeat_byte(0x99),
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 2_000_000_000,
+                cancel_fee_ceiling: FeeCeiling {
+                    max_fee_per_gas: 100_000_000_000,
+                    max_priority_fee_per_gas: 20_000_000_000,
+                },
+                intent_seq: 1,
+            },
+        )
+        .expect("persist_active_l2_exit");
+        let reopened_daemon = GuardianDaemon::new(
+            GuardianDaemonConfig::default(),
+            mk_hmac(),
+            reopened_journal,
+            GuardianCustodyPolicy::EoaNativeArgOnly,
+            mk_dup_db(),
+            GuardianBroadcaster::new(bc_cfg()).expect("bc"),
+        )
+        .expect("reopen dup daemon")
+        .with_clock(clock);
+        assert_eq!(
+            reopened_daemon.last_accepted_seq_for_chain(1),
+            Some(1),
+            "persisted seq must remain 1 after rolled-back NonceLeaseConflict"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies warm session isolation across same-pin overlay, consecutive blocks, revert, and preconf_index"
+    )]
+    fn warm_replay_session_isolates_same_pin_overlay_consecutive_blocks_and_preconf_subblocks() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("warm-isolation.redb");
+        let hmac_raw = [0x55u8; 32];
+        let mut hmac_buf = hmac_raw.to_vec();
+        let hmac_key = GuardianHmacKey::from_zeroized_bytes(&mut hmac_buf).expect("hmac");
+
+        let signer = LocalPrivateKeySigner::random_ephemeral().expect("signer");
+        let holder = signer.address();
+        let target = address!("0x5555555555555555555555555555555555555555");
+        let now = BASE_DENIM_TIMESTAMP.saturating_add(600);
+        let clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now)));
+
+        // Bytecode that asserts `SLOAD(0) == CALLDATALOAD(164)` (exactInputSingle.amountIn),
+        // reverts on mismatch, and intentionally overwrites `SSTORE(0, 0xDEAD)` on success so
+        // ANY leaked overlay or stale L0 read immediately causes the next intent to REVERT!
+        let mut code = vec![
+            0x60, 0x00, // PUSH1 0
+            0x54, // SLOAD
+            0x60, 0xa4, // PUSH1 164 (offset of amountIn in exactInputSingle)
+            0x35, // CALLDATALOAD
+            0x14, // EQ
+            0x60, 0x0f, // PUSH1 15 (ok_pc)
+            0x57, // JUMPI
+            0x60, 0x00, // PUSH1 0
+            0x60, 0x00, // PUSH1 0
+            0xfd, // REVERT
+            0x5b, // JUMPDEST (pc = 15)
+            0x61, 0xde, 0xad, // PUSH2 0xDEAD
+            0x60, 0x00, // PUSH1 0
+            0x55, // SSTORE
+            0x00, // STOP
+        ];
+        // Sanity check JUMPDEST offset == 15.
+        assert_eq!(code.get(15), Some(&0x5b));
+
+        let mk_pin = |blk: u64, preconf: Option<u32>| OverlayPin {
+            chain: Chain::Base,
+            canonical_block_number: blk,
+            canonical_block_hash: keccak256([b"blk", blk.to_be_bytes().as_slice()].concat()),
+            canonical_parent_hash: keccak256([b"par", blk.to_be_bytes().as_slice()].concat()),
+            canonical_state_root: keccak256([b"st_", blk.to_be_bytes().as_slice()].concat()),
+            preconf_index: preconf,
+            effective_timestamp: now,
+            effective_timestamp_ms: Some(now.saturating_mul(1_000)),
+            effective_base_fee_wei: 1_000_000_000,
+            prevrandao: B256::repeat_byte(0xCC),
+            reorg_epoch: 1,
+        };
+        let mk_witness = |nonce: u64, slot0: u64| {
+            let mut snap = hpm_sim::OfflineWitnessSnapshot::new();
+            snap.insert_eoa(holder, U256::from(10_000_000_000_000_000_000_u128), nonce);
+            let _ = snap.insert_contract(target, &code, U256::ZERO, 1);
+            snap.insert_storage(target, U256::ZERO, U256::from(slot0));
+            OfflineWitnessDb::new(snap, hpm_sim::WitnessMissPolicy::AllowEmptyAccountLookup)
+        };
+
+        let pin_100 = mk_pin(25_000_100, None);
+        let pin_101 = mk_pin(25_000_101, None);
+        let pin_102 = mk_pin(25_000_102, None);
+        // Same canonical block header as pin_100, distinct preconf_index!
+        let pin_100_preconf1 = mk_pin(25_000_100, Some(1));
+
+        let mut multi_db = MultiPinReplayDb::new();
+        multi_db.insert(pin_100, mk_witness(0, 100));
+        multi_db.insert(pin_101, mk_witness(2, 101));
+        multi_db.insert(pin_102, mk_witness(3, 999)); // mismatches amountIn=102 -> MUST revert!
+        multi_db.insert(pin_100_preconf1, mk_witness(4, 777));
+
+        let mut daemon = GuardianDaemon::new(
+            GuardianDaemonConfig {
+                base_l1_fee_override: Some(BaseL1FeeConfig::zero(25_000_100)),
+                ..GuardianDaemonConfig::default()
+            },
+            hmac_key,
+            ExecutionJournal::open(&db_path).expect("open"),
+            GuardianCustodyPolicy::EoaNativeArgOnly,
+            multi_db,
+            GuardianBroadcaster::new(GuardianBroadcasterConfig {
+                sequencer_rpcs: BTreeMap::from([(
+                    Chain::Base,
+                    Url::parse("http://127.0.0.1:18546/").expect("url"),
+                )]),
+                ..GuardianBroadcasterConfig::default()
+            })
+            .expect("bc"),
+        )
+        .expect("daemon")
+        .with_signer(ExecutionSigner::LocalPrivateKey(signer))
+        .with_clock(clock);
+
+        let plan_same_pin_dup = make_unit_exit_plan(
+            Chain::Base,
+            now.saturating_add(1), // Distinct deadline -> distinct ExecutableId at same nonce=0 & amount_in=100!
+            holder,
+            target,
+            0,
+            U256::from(100u64),
+            0x12,
+        );
+
+        let plans = [
+            make_unit_exit_plan(
+                Chain::Base,
+                now,
+                holder,
+                target,
+                0,
+                U256::from(100u64),
+                0x11,
+            ),
+            plan_same_pin_dup,
+            make_unit_exit_plan(
+                Chain::Base,
+                now,
+                holder,
+                target,
+                2,
+                U256::from(101u64),
+                0x13,
+            ),
+            make_unit_exit_plan(
+                Chain::Base,
+                now,
+                holder,
+                target,
+                3,
+                U256::from(102u64),
+                0x14,
+            ),
+            make_unit_exit_plan(
+                Chain::Base,
+                now,
+                holder,
+                target,
+                4,
+                U256::from(777u64),
+                0x15,
+            ),
+        ];
+        for p in &plans {
+            daemon.register_exit_plan(p.clone()).expect("reg plan");
+        }
+
+        let mk_intent = |seq: u64, pin: OverlayPin, plan: &RegisteredExitPlan| {
+            let mut intent = ProtectionTriggerIntent {
+                intent_seq: seq,
+                chain_id: Chain::Base.chain_id().0,
+                overlay_pin: hpm_exex_core::OverlayPinWire::from(pin),
+                policy_id: B256Bytes::from(plan.policy_id),
+                holder: hpm_pool_state::AddressBytes::from(holder),
+                position_key: B256Bytes::from(B256::repeat_byte(0x33)),
+                confirmation_tier: hpm_exex_core::GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: GuardianCustodyTier::Tier2EoaGuardian,
+                trigger_evidence_blake3: B256Bytes::from(B256::repeat_byte(0x44)),
+                threat_tx_hash: None,
+                exit_plan_digest: B256Bytes::from(plan.exit_plan_digest),
+                unwind_pct_bps: 10_000,
+                c_bribe_max_wei: 500_000_000_000_000,
+                expires_at_unix_secs: now.saturating_add(10),
+                bundle_conditioning: BundleConditioningMode::L2SequencerPga,
+                replacement_uuid: None,
+                ipc_auth_hmac: [0u8; 32],
+            };
+            hpm_exex_core::sign_trigger_intent(&hmac_raw, &mut intent).expect("sign");
+            intent
+        };
+
+        // 1. Block #100 (storage[0]=100) succeeds and writes storage[0]=0xDEAD in overlay.
+        let p0 = plans.first().expect("p0");
+        assert!(
+            daemon
+                .prepare_trigger_intent(&mk_intent(1, pin_100, p0))
+                .is_ok(),
+            "block #100 intent 1 must succeed"
+        );
+
+        // 2. Same pin_100 replayed via plan 2 (same nonce=0 hits NonceLeaseConflict AFTER evm2
+        //    replay!): MUST pass evm2 replay (proving 0xDEAD did NOT leak!) and fail ONLY at
+        //    NonceLeaseConflict, NOT IndependentSimFailed!
+        let p1 = plans.get(1).expect("p1");
+        let err_same_pin = daemon
+            .prepare_trigger_intent(&mk_intent(2, pin_100, p1))
+            .err()
+            .expect("same nonce fails at journal, after evm2");
+        assert!(
+            matches!(
+                err_same_pin,
+                GuardianError::Exec(ExecError::NonceLeaseConflict { .. })
+            ),
+            "warm session must reset 0xDEAD overlay so evm2 passes and only journal rejects duplicate nonce; got {err_same_pin:?}"
+        );
+
+        // 3. Consecutive Block #101 (storage[0]=101) MUST observe fresh storage[0]=101 (not 100!).
+        let p2 = plans.get(2).expect("p2");
+        assert!(
+            daemon
+                .prepare_trigger_intent(&mk_intent(2, pin_101, p2))
+                .is_ok(),
+            "consecutive block #101 must observe fresh storage[0]=101 without stale block #100 reads"
+        );
+
+        // 4. Block #102 (storage[0]=999 != amountIn=102) MUST revert fail-closed (E7001).
+        let p3 = plans.get(3).expect("p3");
+        let err_rev = daemon
+            .prepare_trigger_intent(&mk_intent(3, pin_102, p3))
+            .err()
+            .expect("mismatched storage must revert");
+        assert!(
+            matches!(err_rev, GuardianError::IndependentSimFailed { .. }),
+            "expected IndependentSimFailed on block #102, got {err_rev:?}"
+        );
+
+        // 5. Same canonical header as Block #100, distinct `preconf_index: Some(1)` with
+        //    storage[0]=777 MUST flush L0 cache even though SnapshotHeader matches pin_100!
+        let p4 = plans.get(4).expect("p4");
+        assert!(
+            daemon
+                .prepare_trigger_intent(&mk_intent(3, pin_100_preconf1, p4))
+                .is_ok(),
+            "preconf_index change on same canonical block header must flush cached L0 reads"
+        );
+
+        // Silence unused mut warning cleanly while keeping code clear.
+        code.clear();
     }
 }

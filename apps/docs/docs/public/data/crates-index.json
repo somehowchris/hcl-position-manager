@@ -417,8 +417,8 @@
         "consts": 7,
         "enums": 28,
         "functions": 42,
-        "structs": 55,
-        "traits": 1,
+        "structs": 56,
+        "traits": 2,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_exec/index.html",
@@ -1554,6 +1554,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 6,
+  "first_party_pub_traits": 7,
   "schema_version": "1.0.0"
 }
