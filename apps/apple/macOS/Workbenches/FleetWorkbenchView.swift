@@ -17,24 +17,19 @@ struct FleetWorkbenchView: View {
     ]
     @State private var stillWater = StillWaterController()
 
-    private var liveSortedRows: [FleetPositionRow] {
-        store.fleet.filteredRows.sorted(using: sortOrder)
-    }
-
-    private var displayedRows: [FleetPositionRow] {
-        stillWater.stabilizedRows(liveSortedRows)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let sortedRows = store.fleet.filteredRows.sorted(using: sortOrder)
+        let displayedRows = stillWater.stabilizedRows(sortedRows)
+        let needsYou = store.fleet.needsYouRows
+
+        return VStack(alignment: .leading, spacing: 0) {
             // Calm dark `glacierField` header matching `fleet-1440.png`
             HStack(alignment: .center, spacing: GlacierSpacing.xl) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Portfolio Fleet")
                         .glacierText(.pageTitle)
                         .foregroundStyle(theme.onGlacierField)
-                    let chainCount = Set(store.fleet.rows.map(\.chainName)).count
-                    Text("\(store.fleet.rows.count) positions on \(chainCount) chains · \(store.shell.operatingMode.badgeLabel)")
+                    Text("\(store.fleet.rows.count) positions on \(store.fleet.distinctChainCount) chains · \(store.shell.operatingMode.badgeLabel)")
                         .glacierText(.body)
                         .foregroundStyle(theme.onGlacierField.opacity(0.76))
                 }
@@ -181,10 +176,10 @@ struct FleetWorkbenchView: View {
             .accessibilityIdentifier("hpm.fleet.kpi-strip")
 
             // "Needs your review" exception queue (`hpm.fleet.needs-you-queue`)
-            if !store.fleet.needsYouRows.isEmpty {
+            if !needsYou.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: GlacierSpacing.sm) {
-                        ForEach(store.fleet.needsYouRows) { item in
+                        ForEach(needsYou) { item in
                             HStack(spacing: GlacierSpacing.xs) {
                                 GlacierStatusGlyphView(item.statusSymbol, size: 14)
                                 VStack(alignment: .leading, spacing: 1) {
@@ -364,7 +359,7 @@ struct FleetWorkbenchView: View {
                 }
                 .width(min: 106, ideal: 124)
             }
-            .glacierStillWater(controller: stillWater, rowIds: liveSortedRows.map(\.id))
+            .glacierStillWater(controller: stillWater, rowIds: sortedRows.map(\.id))
             .accessibilityIdentifier("hpm.fleet.table")
             .padding(.horizontal, GlacierSpacing.lg)
 

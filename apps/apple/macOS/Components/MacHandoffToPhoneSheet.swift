@@ -113,9 +113,6 @@ struct MacHandoffToPhoneSheet: View {
                 if let intent = store.handoff.activeIntent,
                    let brief = intent.coSignerBrief,
                    intent.signatureThreshold > 1 {
-                    let shelfRem = intent.shelfLifeUnixMs > store.shell.nowUnixMs
-                        ? Int((intent.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
-                        : 0
                     #if DEBUG || HPM_ALLOW_TEST_HARNESS
                     let simulateCoSignAction: (() -> Void)? = {
                         store.dispatch(.recordMultiSigSignature)
@@ -123,15 +120,11 @@ struct MacHandoffToPhoneSheet: View {
                     #else
                     let simulateCoSignAction: (() -> Void)? = nil
                     #endif
-                    CollectingSignaturesView(
-                        signedCount: intent.signedCount,
-                        threshold: intent.signatureThreshold,
-                        totalOwners: max(intent.signatureThreshold, intent.signers.count),
-                        shelfLifeRemainingSecs: shelfRem,
-                        signers: intent.signers,
+                    LiveCollectingSignaturesView(
+                        store: store,
+                        intent: intent,
                         brief: brief,
                         canShareBrief: exportAuth.canShareCosignerBrief,
-                        canReplace: intent.canReplace,
                         onCopyBrief: { text in
                             guard exportAuth.canShareCosignerBrief else { return }
                             NSPasteboard.general.clearContents()

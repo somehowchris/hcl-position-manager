@@ -72,14 +72,7 @@ struct IOSReviewScreen: View {
                 }
 
                 VStack(alignment: .leading, spacing: GlacierSpacing.md) {
-                    SnapshotPinPill(
-                        chainLabel: store.shell.pinnedChainLabel,
-                        blockNumber: store.shell.pinnedBlock,
-                        ageSeconds: store.shell.pinnedBlockAgeSecs,
-                        connectivity: store.shell.connectivity,
-                        isRefreshing: store.shell.isRefreshing,
-                        locale: store.shell.locale
-                    )
+                    LiveSnapshotPinPill(store: store)
 
                     // Inline Certificate TTL & single authoritative Hold-to-Arm CTA (`hpm.review.sign-rail`)
                     VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
@@ -129,23 +122,16 @@ struct IOSReviewScreen: View {
                     if let intent = store.handoff.activeIntent,
                        let brief = intent.coSignerBrief,
                        intent.signatureThreshold > 1 {
-                        let shelfRem = intent.shelfLifeUnixMs > store.shell.nowUnixMs
-                            ? Int((intent.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
-                            : 0
                         #if DEBUG || HPM_ALLOW_TEST_HARNESS
                         let debugCoSign: (() -> Void)? = { store.dispatch(.recordMultiSigSignature) }
                         #else
                         let debugCoSign: (() -> Void)? = nil
                         #endif
-                        CollectingSignaturesView(
-                            signedCount: intent.signedCount,
-                            threshold: intent.signatureThreshold,
-                            totalOwners: max(intent.signatureThreshold, intent.signers.count),
-                            shelfLifeRemainingSecs: shelfRem,
-                            signers: intent.signers,
+                        LiveCollectingSignaturesView(
+                            store: store,
+                            intent: intent,
                             brief: brief,
                             canShareBrief: store.review.exportAuthorization.canShareCosignerBrief,
-                            canReplace: intent.canReplace,
                             onCopyBrief: { text in
                                 guard store.review.exportAuthorization.canShareCosignerBrief else { return }
                                 UIPasteboard.general.string = text

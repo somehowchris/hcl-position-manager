@@ -1,5 +1,42 @@
 import SwiftUI
 
+/// Resolved Rail Map edge pairing an edge directly with its O(1)-indexed visible endpoint nodes.
+public struct RailMapResolvedEdge: Equatable, Sendable {
+    public let edge: RailMapEdge
+    public let fromNode: RailMapNode
+    public let toNode: RailMapNode
+
+    public init(edge: RailMapEdge, fromNode: RailMapNode, toNode: RailMapNode) {
+        self.edge = edge
+        self.fromNode = fromNode
+        self.toNode = toNode
+    }
+}
+
+/// Precomputed O(N + E) visible DAG lookup bundle built once outside the `Canvas` edge loop
+/// (eliminates O(E * N) per-edge `visibleNodes.first(where:)` re-filtering at 120 Hz).
+public struct RailMapVisibleGraph: Equatable, Sendable {
+    public let visibleNodes: [RailMapNode]
+    public let nodesById: [String: RailMapNode]
+    public let visibleBundleIds: Set<String>
+    public let resolvedEdges: [RailMapResolvedEdge]
+    public let maxColumnIndex: Int
+
+    public init(
+        visibleNodes: [RailMapNode],
+        nodesById: [String: RailMapNode],
+        visibleBundleIds: Set<String>,
+        resolvedEdges: [RailMapResolvedEdge],
+        maxColumnIndex: Int
+    ) {
+        self.visibleNodes = visibleNodes
+        self.nodesById = nodesById
+        self.visibleBundleIds = visibleBundleIds
+        self.resolvedEdges = resolvedEdges
+        self.maxColumnIndex = maxColumnIndex
+    }
+}
+
 /// Hardware-accelerated 120Hz Lonser Rail Map DAG (`SwiftUI Canvas` pan/zoom) + synchronized
 /// accessible Steps Grid (SPEC-16 §5.3 #5).
 /// - Whisper-tinted chain swimlanes (`laneTintA` / `laneTintB`).
@@ -46,13 +83,56 @@ public struct RailMapCanvasView: View {
         )
     }
 
-    private var visibleNodes: [RailMapNode] {
-        if slice.chainFilter == "All" { return slice.nodes }
-        return slice.nodes.filter { $0.chainName.caseInsensitiveCompare(slice.chainFilter) == .orderedSame }
+    /// Precomputes visible nodes, `nodesById` dictionary, visible bundles, and O(1)-resolved edges
+    /// in a single O(N + E) pass outside the 120 Hz `Canvas` draw loop.
+    public nonisolated static func resolveVisibleGraph(for slice: RailMapSlice) -> RailMapVisibleGraph {
+        let visible: [RailMapNode]
+        if slice.chainFilter == "All" {
+            visible = slice.nodes
+        } else {
+            visible = slice.nodes.filter { $0.chainName.caseInsensitiveCompare(slice.chainFilter) == .orderedSame }
+        }
+
+        var maxCol = 2
+        for node in slice.nodes where node.columnIndex > maxCol {
+            maxCol = node.columnIndex
+        }
+
+        var nodesById: [String: RailMapNode] = [:]
+        nodesById.reserveCapacity(visible.count)
+        var visibleBundleIds: Set<String> = []
+        for node in visible {
+            if nodesById[node.id] == nil {
+                nodesById[node.id] = node
+            }
+            if let bid = node.bundleId {
+                visibleBundleIds.insert(bid)
+            }
+        }
+
+        var resolvedEdges: [RailMapResolvedEdge] = []
+        resolvedEdges.reserveCapacity(slice.edges.count)
+        for edge in slice.edges {
+            guard let fromNode = nodesById[edge.fromNodeId],
+                  let toNode = nodesById[edge.toNodeId] else {
+                continue
+            }
+            resolvedEdges.append(RailMapResolvedEdge(edge: edge, fromNode: fromNode, toNode: toNode))
+        }
+
+        return RailMapVisibleGraph(
+            visibleNodes: visible,
+            nodesById: nodesById,
+            visibleBundleIds: visibleBundleIds,
+            resolvedEdges: resolvedEdges,
+            maxColumnIndex: maxCol
+        )
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+        let graph = Self.resolveVisibleGraph(for: slice)
+
+        return VStack(alignment: .leading, spacing: GlacierSpacing.md) {
             // Zoom & layout provenance toolbar
             HStack(spacing: GlacierSpacing.xs) {
                 Text("Ordering: \(slice.orderingMode)")
@@ -90,7 +170,7 @@ public struct RailMapCanvasView: View {
                     ctx.translateBy(x: panOffset.width, y: panOffset.height)
                     ctx.scaleBy(x: zoomScale, y: zoomScale)
 
-                    let totalWidth = max(size.width / zoomScale + 200, CGFloat(max(3, slice.nodes.map(\.columnIndex).max() ?? 2) + 1) * columnSpacing + 180)
+                    let totalWidth = max(size.width / zoomScale + 200, CGFloat(max(3, graph.maxColumnIndex) + 1) * columnSpacing + 180)
 
                     // 1. Chain swimlanes
                     for (idx, laneName) in slice.lanes.enumerated() {
@@ -112,8 +192,7 @@ public struct RailMapCanvasView: View {
                     }
 
                     // 2. Atomic bundle corner-tick brackets (filtered to visible nodes)
-                    let visibleIds = Set(visibleNodes.map(\.id))
-                    let visibleBundleIds = Set(visibleNodes.compactMap(\.bundleId))
+                    let visibleBundleIds = graph.visibleBundleIds
                     for bundle in slice.bundles where slice.chainFilter == "All" || visibleBundleIds.contains(bundle.id) {
                         let x0 = originX + CGFloat(bundle.startColumn) * columnSpacing - 12
                         let x1 = originX + CGFloat(bundle.endColumn) * columnSpacing + nodeWidth + 12
@@ -142,14 +221,15 @@ public struct RailMapCanvasView: View {
                         }
                     }
 
-                    // 3. Orthogonal 90/45 edges + circular port dots (filtered to visible endpoints)
-                    for edge in slice.edges where visibleIds.contains(edge.fromNodeId) && visibleIds.contains(edge.toNodeId) {
-                        guard let fromNode = visibleNodes.first(where: { $0.id == edge.fromNodeId }),
-                              let toNode = visibleNodes.first(where: { $0.id == edge.toNodeId }) else {
-                            continue
-                        }
-                        let p1 = CGPoint(x: center(for: fromNode).x + (fromNode.isAsyncBoundary ? 24 : nodeWidth * 0.5), y: center(for: fromNode).y)
-                        let p2 = CGPoint(x: center(for: toNode).x - (toNode.isAsyncBoundary ? 24 : nodeWidth * 0.5), y: center(for: toNode).y)
+                    // 3. Orthogonal 90/45 edges + circular port dots (O(1) pre-indexed endpoints)
+                    for resolved in graph.resolvedEdges {
+                        let edge = resolved.edge
+                        let fromNode = resolved.fromNode
+                        let toNode = resolved.toNode
+                        let fromCenter = center(for: fromNode)
+                        let toCenter = center(for: toNode)
+                        let p1 = CGPoint(x: fromCenter.x + (fromNode.isAsyncBoundary ? 24 : nodeWidth * 0.5), y: fromCenter.y)
+                        let p2 = CGPoint(x: toCenter.x - (toNode.isAsyncBoundary ? 24 : nodeWidth * 0.5), y: toCenter.y)
                         let midX = (p1.x + p2.x) * 0.5
 
                         var line = Path()
@@ -169,7 +249,7 @@ public struct RailMapCanvasView: View {
                     }
 
                     // 4. Pill nodes & 45-degree Async Bridge diamonds
-                    for node in visibleNodes {
+                    for node in graph.visibleNodes {
                         let c = center(for: node)
                         let isSelected = node.id == slice.selectedNodeId
                         let accent = node.symbol.semanticColor(in: theme)
@@ -258,7 +338,7 @@ public struct RailMapCanvasView: View {
                         x: (location.x - panOffset.width) / zoomScale,
                         y: (location.y - panOffset.height) / zoomScale
                     )
-                    if let hit = visibleNodes.first(where: { node in
+                    if let hit = graph.visibleNodes.first(where: { node in
                         let c = center(for: node)
                         let w = node.isAsyncBoundary ? 56 : nodeWidth
                         let h = node.isAsyncBoundary ? 56 : nodeHeight
@@ -275,16 +355,16 @@ public struct RailMapCanvasView: View {
                     .strokeBorder(theme.lineHair, lineWidth: theme.controlBorderWidth)
             )
             .accessibilityIdentifier("hpm.railmap.canvas")
-            .accessibilityLabel("Execution Rail Map DAG with \(visibleNodes.count) steps across \(slice.lanes.count) chains")
+            .accessibilityLabel("Execution Rail Map DAG with \(graph.visibleNodes.count) steps across \(slice.lanes.count) chains")
 
             // Synchronized accessible Steps Grid (SPEC-16 §5.3 #5 & §7.2 `hpm.railmap.steps-grid`)
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 Text("Execution steps")
                     .glacierText(.title)
                     .foregroundStyle(theme.ink)
                     .padding(.bottom, GlacierSpacing.xs)
 
-                ForEach(visibleNodes) { node in
+                ForEach(graph.visibleNodes) { node in
                     let selected = node.id == slice.selectedNodeId
                     Button {
                         onSelectNode(node.id)

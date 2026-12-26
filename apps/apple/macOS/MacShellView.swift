@@ -57,14 +57,7 @@ struct MacShellView: View {
                 // Strictly 4 unified toolbar items: (1) Title, (2) Non-overflowable Snapshot Pin, (3) Cmd+K, (4) Inspector
                 .toolbar(id: "hpm.main.toolbar") {
                     ToolbarItem(id: "hpm.snapshot-pin", placement: .navigation) {
-                        SnapshotPinPill(
-                            chainLabel: store.shell.pinnedChainLabel,
-                            blockNumber: store.shell.pinnedBlock,
-                            ageSeconds: store.shell.pinnedBlockAgeSecs,
-                            connectivity: store.shell.connectivity,
-                            isRefreshing: store.shell.isRefreshing,
-                            locale: store.shell.locale
-                        )
+                        LiveSnapshotPinPill(store: store)
                     }
                     .customizationBehavior(.disabled)
 

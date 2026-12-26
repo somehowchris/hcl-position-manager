@@ -156,6 +156,66 @@ public struct WidgetSnapshotV1: Codable, Equatable, Sendable {
         return min(1.0, max(0.0, Double(cur) / Double(tot)))
     }
 
+    /// Equatable content digest excluding volatile wall-clock timestamps and block-age seconds
+    /// so ambient sync writes to disk only when user-visible widget data actually changes.
+    public struct ContentDigest: Equatable, Sendable {
+        public let isAvailable: Bool
+        public let privacyRedacted: Bool
+        public let baseCurrency: String
+        public let netRealizableByCurrency: [String: String]
+        public let delta24hByCurrency: [String: String]
+        public let firnRatioBps: UInt32
+        public let iceRatioBps: UInt32
+        public let exitGapBps: UInt32
+        public let minHealthFactorBps: UInt32?
+        public let policyFloorHfBps: UInt32
+        public let shieldStatusLabel: String
+        public let shieldGlyphId: String
+        public let shieldTone: HpmAmbientTone
+        public let pinnedBlockLabel: String
+        public let pinnedChainPrefix: String
+        public let activeSagaCount: Int
+        public let nextSagaEtaLabel: String?
+        public let digestItems: [WidgetDigestItem]
+        public let chainFeeds: [WidgetChainFeed]
+        public let parkedSagaRoute: String?
+        public let parkedSagaDayLabel: String?
+        public let parkedSagaDayCurrent: Int?
+        public let parkedSagaDayTotal: Int?
+    }
+
+    public var contentDigest: ContentDigest {
+        let chainPrefix = blockAgeLabel
+            .split(separator: "·", maxSplits: 1)
+            .first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? blockAgeLabel
+        return ContentDigest(
+            isAvailable: isAvailable,
+            privacyRedacted: privacyRedacted,
+            baseCurrency: baseCurrency,
+            netRealizableByCurrency: netRealizableByCurrency,
+            delta24hByCurrency: delta24hByCurrency,
+            firnRatioBps: firnRatioBps,
+            iceRatioBps: iceRatioBps,
+            exitGapBps: exitGapBps,
+            minHealthFactorBps: minHealthFactorBps,
+            policyFloorHfBps: policyFloorHfBps,
+            shieldStatusLabel: shieldStatusLabel,
+            shieldGlyphId: shieldGlyphId,
+            shieldTone: shieldTone,
+            pinnedBlockLabel: pinnedBlockLabel,
+            pinnedChainPrefix: chainPrefix,
+            activeSagaCount: activeSagaCount,
+            nextSagaEtaLabel: nextSagaEtaLabel,
+            digestItems: digestItems,
+            chainFeeds: chainFeeds,
+            parkedSagaRoute: parkedSagaRoute,
+            parkedSagaDayLabel: parkedSagaDayLabel,
+            parkedSagaDayCurrent: parkedSagaDayCurrent,
+            parkedSagaDayTotal: parkedSagaDayTotal
+        )
+    }
+
     public init(
         schemaVersion: UInt16,
         isAvailable: Bool = true,
@@ -511,6 +571,50 @@ public struct WatchSnapshotV1: Codable, Equatable, Sendable {
         self.pauseCapabilityNonce = pauseCapabilityNonce
     }
 
+    /// Equatable content digest excluding volatile wall-clock timestamps so WatchConnectivity
+    /// never burns watchOS's 50/day complication transfer budget on unchanged snapshots.
+    public struct ContentDigest: Equatable, Sendable {
+        public let isAvailable: Bool
+        public let privacyRedacted: Bool
+        public let baseCurrency: String
+        public let netRealizableDisplay: String
+        public let delta24hDisplay: String
+        public let exitGapBps: UInt32
+        public let minHealthFactorBps: UInt32?
+        public let sentinelSeverity: UInt8
+        public let sentinelSummary: String
+        public let activeAlerts: [WatchAlertSummary]
+        public let activeSagas: [WatchSagaSummary]
+        public let activeSigningDigestTail: String?
+        public let activeSigningWalletHash: String?
+        public let activeSigningToShort: String?
+        public let activeSigningNonce: UInt64?
+        public let activeSigningWalletName: String?
+        public let pauseCapabilityNonce: UInt64?
+    }
+
+    public var contentDigest: ContentDigest {
+        ContentDigest(
+            isAvailable: isAvailable,
+            privacyRedacted: privacyRedacted,
+            baseCurrency: baseCurrency,
+            netRealizableDisplay: netRealizableDisplay,
+            delta24hDisplay: delta24hDisplay,
+            exitGapBps: exitGapBps,
+            minHealthFactorBps: minHealthFactorBps,
+            sentinelSeverity: sentinelSeverity,
+            sentinelSummary: sentinelSummary,
+            activeAlerts: activeAlerts,
+            activeSagas: activeSagas,
+            activeSigningDigestTail: activeSigningDigestTail,
+            activeSigningWalletHash: activeSigningWalletHash,
+            activeSigningToShort: activeSigningToShort,
+            activeSigningNonce: activeSigningNonce,
+            activeSigningWalletName: activeSigningWalletName,
+            pauseCapabilityNonce: pauseCapabilityNonce
+        )
+    }
+
     /// Accurate severity-derived status label — NEVER reports `"Shield OK"` on Caution/High or disconnected (`P1-23`).
     public var statusLabel: String {
         guard isAvailable else { return "Not connected" }
@@ -674,8 +778,77 @@ public struct WatchActionAck: Codable, Equatable, Sendable {
     }
 }
 
+/// Serialized off-`@MainActor` App Group writer with content + observation-freshness
+/// deduplication so the main thread never blocks on synchronous `FileManager` / `Data.write`,
+/// unchanged idle ticks produce zero disk I/O, and genuine backend refreshes advance
+/// `staleAfterUnixMs` before widgets/watch hit the 15-minute staleness threshold.
+private final class AppGroupAsyncWriter: @unchecked Sendable {
+    static let shared = AppGroupAsyncWriter()
+
+    /// Minimum `staleAfterUnixMs` advance (60s) to re-persist unchanged-content observations.
+    static let minFreshnessAdvanceMs: UInt64 = 60_000
+
+    private let ioQueue = DispatchQueue(label: "org.hpm.glacier.app-group-io", qos: .utility)
+    private var lastPrivacyRedacted: Bool?
+    private var lastWidgetDigest: WidgetSnapshotV1.ContentDigest?
+    private var lastWidgetStaleAfterUnixMs: UInt64 = 0
+    private var lastWatchDigest: WatchSnapshotV1.ContentDigest?
+    private var lastWatchStaleAfterUnixMs: UInt64 = 0
+
+    func syncPrivacyRedacted(_ redacted: Bool) {
+        ioQueue.async { [self] in
+            guard lastPrivacyRedacted != redacted else { return }
+            if HpmAppGroupStore.syncPrivacyRedactedWithStatus(redacted) {
+                lastPrivacyRedacted = redacted
+            }
+        }
+    }
+
+    func writeWidgetSnapshotIfChanged(_ snapshot: WidgetSnapshotV1) {
+        let digest = snapshot.contentDigest
+        ioQueue.async { [self] in
+            let contentChanged = (lastWidgetDigest != digest)
+            let freshnessAdvanced = snapshot.isAvailable
+                && snapshot.staleAfterUnixMs > lastWidgetStaleAfterUnixMs
+                && (snapshot.staleAfterUnixMs - lastWidgetStaleAfterUnixMs) >= Self.minFreshnessAdvanceMs
+            guard contentChanged || freshnessAdvanced else { return }
+            if HpmAppGroupStore.writeWidgetSnapshotWithStatus(snapshot) {
+                lastWidgetDigest = digest
+                lastWidgetStaleAfterUnixMs = snapshot.staleAfterUnixMs
+            }
+        }
+    }
+
+    func writeWatchSnapshotIfChanged(_ snapshot: WatchSnapshotV1) {
+        let digest = snapshot.contentDigest
+        ioQueue.async { [self] in
+            let contentChanged = (lastWatchDigest != digest)
+            let freshnessAdvanced = snapshot.isAvailable
+                && snapshot.staleAfterUnixMs > lastWatchStaleAfterUnixMs
+                && (snapshot.staleAfterUnixMs - lastWatchStaleAfterUnixMs) >= Self.minFreshnessAdvanceMs
+            guard contentChanged || freshnessAdvanced else { return }
+            if HpmAppGroupStore.writeWatchSnapshotWithStatus(snapshot) {
+                lastWatchDigest = digest
+                lastWatchStaleAfterUnixMs = snapshot.staleAfterUnixMs
+            }
+        }
+    }
+}
+
 /// Atomic App Group file persistence shared by main app, WidgetKit, Watch, and NotificationService.
 public enum HpmAppGroupStore {
+    public static func syncPrivacyRedactedAsync(_ redacted: Bool) {
+        AppGroupAsyncWriter.shared.syncPrivacyRedacted(redacted)
+    }
+
+    public static func writeWidgetSnapshotIfChangedAsync(_ snapshot: WidgetSnapshotV1) {
+        AppGroupAsyncWriter.shared.writeWidgetSnapshotIfChanged(snapshot)
+    }
+
+    public static func writeWatchSnapshotIfChangedAsync(_ snapshot: WatchSnapshotV1) {
+        AppGroupAsyncWriter.shared.writeWatchSnapshotIfChanged(snapshot)
+    }
+
     private static func containerURL() -> URL {
         if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: HpmAppGroup.identifier) {
             return groupURL
@@ -684,15 +857,24 @@ public enum HpmAppGroupStore {
     }
 
     public static func writeWidgetSnapshot(_ snapshot: WidgetSnapshotV1) {
+        _ = writeWidgetSnapshotWithStatus(snapshot)
+    }
+
+    fileprivate static func writeWidgetSnapshotWithStatus(_ snapshot: WidgetSnapshotV1) -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(snapshot), data.count <= HpmAppGroup.maxWidgetSnapshotBytes else {
-            return
+            return false
         }
         let dir = containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(HpmAppGroup.widgetSnapshotFilename)
-        try? data.write(to: url, options: [.atomic])
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(HpmAppGroup.widgetSnapshotFilename)
+            try data.write(to: url, options: [.atomic])
+            return true
+        } catch {
+            return false
+        }
     }
 
     public static func readWidgetSnapshot() -> WidgetSnapshotV1 {
@@ -708,11 +890,20 @@ public enum HpmAppGroupStore {
     }
 
     public static func writeWatchSnapshot(_ snapshot: WatchSnapshotV1) {
-        guard let data = snapshot.encodedBoundedData() else { return }
+        _ = writeWatchSnapshotWithStatus(snapshot)
+    }
+
+    fileprivate static func writeWatchSnapshotWithStatus(_ snapshot: WatchSnapshotV1) -> Bool {
+        guard let data = snapshot.encodedBoundedData() else { return false }
         let dir = containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(HpmAppGroup.watchSnapshotFilename)
-        try? data.write(to: url, options: [.atomic])
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(HpmAppGroup.watchSnapshotFilename)
+            try data.write(to: url, options: [.atomic])
+            return true
+        } catch {
+            return false
+        }
     }
 
     public static func readWatchSnapshot() -> WatchSnapshotV1 {
@@ -727,11 +918,16 @@ public enum HpmAppGroupStore {
     }
 
     public static func syncPrivacyRedacted(_ redacted: Bool) {
+        _ = syncPrivacyRedactedWithStatus(redacted)
+    }
+
+    fileprivate static func syncPrivacyRedactedWithStatus(_ redacted: Bool) -> Bool {
         var prefs = readPreferences()
         if prefs.privacyRedacted != redacted {
             prefs.privacyRedacted = redacted
-            writePreferences(prefs)
+            return writePreferencesWithStatus(prefs)
         }
+        return true
     }
 
     public static func readPreferences() -> HpmAmbientPreferences {
@@ -745,11 +941,19 @@ public enum HpmAppGroupStore {
     }
 
     public static func writePreferences(_ prefs: HpmAmbientPreferences) {
+        _ = writePreferencesWithStatus(prefs)
+    }
+
+    fileprivate static func writePreferencesWithStatus(_ prefs: HpmAmbientPreferences) -> Bool {
         let dir = containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(HpmAppGroup.preferencesFilename)
-        if let data = try? JSONEncoder().encode(prefs) {
-            try? data.write(to: url, options: [.atomic])
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(HpmAppGroup.preferencesFilename)
+            let data = try JSONEncoder().encode(prefs)
+            try data.write(to: url, options: [.atomic])
+            return true
+        } catch {
+            return false
         }
     }
 

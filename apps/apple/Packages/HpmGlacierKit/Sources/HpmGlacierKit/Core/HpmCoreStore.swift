@@ -30,6 +30,13 @@ public final class HpmCoreStore {
     public private(set) var handoff: SigningHandoffSlice
     public private(set) var shell: ShellSlice
 
+    /// Isolated 1 Hz clock slice observed strictly by countdown and freshness-age leaf views.
+    /// Keeps `store.shell` (`locale`, `privacyMode`, `operatingMode`, etc.) immutable on idle ticks!
+    public private(set) var clock: ClockSlice
+
+    /// Convenience accessor for the isolated 1 Hz monotonic Unix millisecond clock.
+    public var clockUnixMs: UInt64 { clock.nowUnixMs }
+
     /// Optional session token held in memory (zero private keys; authenticates local `hpm serve`).
     @ObservationIgnored
     private var apiSessionToken: String?
@@ -39,6 +46,11 @@ public final class HpmCoreStore {
     private var clockAnchorEpochMs: UInt64
     @ObservationIgnored
     private var clockAnchorUptimeSecs: TimeInterval
+
+    /// Content + observation-freshness gate governing `onAmbientSync` (ignores volatile wall-clock ticks
+    /// and UI chrome while propagating genuine backend observation freshness advances >= 60s).
+    @ObservationIgnored
+    private var ambientFreshnessGate = HpmAmbientFreshnessGate<AmbientSyncDigest>()
 
     /// Optional callback triggered whenever ambient state changes (writes App Group JSON / WCSession).
     @ObservationIgnored
@@ -60,8 +72,9 @@ public final class HpmCoreStore {
         self.apiExecutor = apiExecutor
         self.journalStore = journalStore ?? HpmSigningJournalStore(inMemoryOnly: config.fixtureMode)
 
-        let seeded = HpmStateReducer(config: config).snapshot
-        self.bridge = HpmCoreBridge(config: config)
+        let initialReducer = HpmStateReducer(config: config)
+        let seeded = initialReducer.snapshot
+        self.bridge = HpmCoreBridge(config: config, reducer: initialReducer)
         self.revision = seeded.revision
         self.sliceRevs = seeded.sliceRevs
         self.review = seeded.review
@@ -74,6 +87,15 @@ public final class HpmCoreStore {
         self.sagas = seeded.sagas
         self.handoff = seeded.handoff
         self.shell = seeded.shell
+        self.clock = ClockSlice(
+            nowUnixMs: seeded.shell.nowUnixMs,
+            pinnedBlockAgeSecs: seeded.shell.pinnedBlockAgeSecs
+        )
+        let seededStaleAfter = Self.ambientStaleAfterUnixMs(for: seeded)
+        self.ambientFreshnessGate.recordCommitted(
+            digest: AmbientSyncDigest(snapshot: seeded),
+            staleAfterUnixMs: seededStaleAfter
+        )
 
         self.clockAnchorEpochMs = config.frozenClockMs ?? UInt64(Date().timeIntervalSince1970 * 1_000)
         self.clockAnchorUptimeSecs = ProcessInfo.processInfo.systemUptime
@@ -189,7 +211,9 @@ public final class HpmCoreStore {
                             lastEventId: nil
                         ) { [weak self] eventName, _ in
                             guard let self else { return }
-                            if eventName == "portfolio_updated" || eventName == "saga_updated" {
+                            if eventName == "portfolio_updated"
+                                || eventName == "saga_updated"
+                                || eventName == "stream.resync_required" {
                                 Task { @MainActor in
                                     self.dispatch(.refreshSnapshot)
                                 }
@@ -541,12 +565,44 @@ public final class HpmCoreStore {
             self.shell = next.shell
             ambientChanged = true
         }
+        if next.sliceRevs.clockRev != old.clockRev || next.sliceRevs.shellRev != old.shellRev {
+            let nextClock = ClockSlice(
+                nowUnixMs: next.shell.nowUnixMs,
+                pinnedBlockAgeSecs: next.shell.pinnedBlockAgeSecs
+            )
+            if self.clock != nextClock {
+                self.clock = nextClock
+            }
+        }
 
         self.sliceRevs = next.sliceRevs
         self.revision = next.revision
 
         if ambientChanged {
-            onAmbientSync?(next)
+            let nextDigest = AmbientSyncDigest(snapshot: next)
+            let isAvailable = next.shell.operatingMode != .offlineUnconfigured
+            let nextStaleAfter = Self.ambientStaleAfterUnixMs(for: next)
+            if ambientFreshnessGate.shouldDeliver(
+                digest: nextDigest,
+                isAvailable: isAvailable,
+                staleAfterUnixMs: nextStaleAfter
+            ) {
+                ambientFreshnessGate.recordCommitted(
+                    digest: nextDigest,
+                    staleAfterUnixMs: nextStaleAfter
+                )
+                onAmbientSync?(next)
+            }
         }
+    }
+
+    /// Derives widget/watch `staleAfterUnixMs` strictly from genuine backend observation timestamps
+    /// (`fleet.lastObservedAtUnixMs`), never volatile 1 Hz wall-clock ticks.
+    private static func ambientStaleAfterUnixMs(for snapshot: HpmViewModelSnapshot) -> UInt64 {
+        let isAvailable = snapshot.shell.operatingMode != .offlineUnconfigured
+        guard isAvailable, let observedMs = snapshot.fleet.lastObservedAtUnixMs, observedMs > 0 else {
+            return 0
+        }
+        return observedMs &+ 900_000
     }
 }

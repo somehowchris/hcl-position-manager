@@ -13,7 +13,7 @@ struct HistoryWorkbenchView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.lg) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.lg) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Historical analytics")
@@ -124,13 +124,14 @@ struct HistoryWorkbenchView: View {
                     alignedExitGapStrip
                 }
 
-                // Interactive checkpoint selector row
+                // Interactive checkpoint selector row (O(1) pinned lookup hoisted outside ForEach)
+                let pinnedPointId = store.history.resolvedPinnedPointId
                 HStack(spacing: GlacierSpacing.xs) {
                     Text("Pinned checkpoint:")
                         .glacierText(.axisTick)
                         .foregroundStyle(theme.ink3)
                     ForEach(store.history.points) { pt in
-                        let selected = pt.id == store.history.pinnedPoint?.id
+                        let selected = pt.id == pinnedPointId
                         Button {
                             store.dispatch(.pinHistoryPoint(pt.id))
                             GlacierHaptics.shared.play(.tick, disabled: store.testConfig.disableMotion)
@@ -176,9 +177,20 @@ struct HistoryWorkbenchView: View {
                 let pts = store.history.points
                 guard pts.count >= 2 else { return }
 
-                let values = pts.compactMap(\.markUnits) + pts.compactMap(\.realizableUnits)
-                let minV = (values.min() ?? 40_000_000) - 200_000
-                let maxV = (values.max() ?? 44_000_000) + 200_000
+                var rawMin: Int64?
+                var rawMax: Int64?
+                for pt in pts {
+                    if let m = pt.markUnits {
+                        rawMin = rawMin.map { min($0, m) } ?? m
+                        rawMax = rawMax.map { max($0, m) } ?? m
+                    }
+                    if let r = pt.realizableUnits {
+                        rawMin = rawMin.map { min($0, r) } ?? r
+                        rawMax = rawMax.map { max($0, r) } ?? r
+                    }
+                }
+                let minV = (rawMin ?? 40_000_000) - 200_000
+                let maxV = (rawMax ?? 44_000_000) + 200_000
                 let span = max(Int64(1), maxV - minV)
 
                 func xPos(_ i: Int) -> CGFloat {
@@ -228,10 +240,11 @@ struct HistoryWorkbenchView: View {
                 ctx.stroke(firnPath, with: .color(theme.ink3), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
                 ctx.stroke(icePath, with: .color(theme.lagoonMark), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
 
-                // Data dots + pinned crosshair
+                // Data dots + pinned crosshair (O(1) pinned ID hoisted outside Canvas loop)
+                let pinnedId = store.history.resolvedPinnedPointId
                 for (i, pt) in pts.enumerated() {
                     let x = xPos(i)
-                    let isPinned = pt.id == store.history.pinnedPoint?.id
+                    let isPinned = pt.id == pinnedId
                     if isPinned {
                         var guide = Path()
                         guide.move(to: CGPoint(x: x, y: 8))
@@ -289,7 +302,7 @@ struct HistoryWorkbenchView: View {
     }
 
     private var reconcileTable: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(store.history.points) { pt in
                 HStack {
                     Text(pt.timestampLabel)
