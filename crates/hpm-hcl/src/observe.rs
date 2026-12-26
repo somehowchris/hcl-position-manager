@@ -680,12 +680,12 @@ impl<'a> ObservationSession<'a> {
                 chain,
                 ReadKind::Logs {
                     address: *collection,
-                    topics: [
+                    topics: Box::new([
                         Some(ERC721_TRANSFER_TOPIC0),
                         None,
                         Some(pad_address_topic(inst.holder)),
                         None,
-                    ],
+                    ]),
                     from_block: *first_block,
                 },
             );
@@ -1316,12 +1316,12 @@ impl<'a> ObservationSession<'a> {
                     chain,
                     ReadKind::Logs {
                         address: state.collection,
-                        topics: [
+                        topics: Box::new([
                             Some(ERC721_APPROVAL_FOR_ALL_TOPIC0),
                             Some(pad_address_topic(state.holder)),
                             None,
                             None,
-                        ],
+                        ]),
                         from_block: state.from_block,
                     },
                 );
