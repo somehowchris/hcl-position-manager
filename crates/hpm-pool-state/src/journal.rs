@@ -3,14 +3,16 @@
 
 use std::path::Path;
 
+use hashbrown::HashMap;
 use hpm_domain::Chain;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::ids::{B256Bytes, PoolKindTag, PoolStateError, U256Bytes};
 use crate::snapshot::PoolSnapshot;
+use crate::soa::{ClmmSoA, UniV2SoA};
 
 /// `(chain_id, block_number) -> rkyv BlockHeaderRecord`.
 const BLOCKS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
@@ -323,6 +325,218 @@ impl RedbJournal {
         self.append_block_delta_inner(chain, header, delta, Some(aux_bytes))
     }
 
+    /// Atomically appends a contiguous batch of validated `(BlockHeaderRecord, ReversibleBlockDelta)`
+    /// entries and timestamp mappings inside **ONE** `redb` ACID write transaction with
+    /// [`Durability::Immediate`].
+    ///
+    /// Enforces:
+    /// 1. Exact header/delta tuple agreement (`block_number`, `block_hash`, `parent_hash`) and
+    ///    valid CLMM protocol tags for EVERY entry BEFORE opening the write transaction.
+    /// 2. Strict canonical parent-hash and height continuity both across adjacent batch entries
+    ///    and between the existing journal tip and `entries[0]` inside the ACID write transaction.
+    /// 3. Full all-or-nothing atomicity: if ANY entry fails validation or continuity checks, the
+    ///    write transaction is aborted and ZERO rows from the batch are persisted.
+    ///
+    /// An empty slice is a no-op returning `Ok(())` without issuing a write transaction or
+    /// `fdatasync`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::JournalIntegrity`] on header/delta mismatch,
+    /// [`PoolStateError::ParentHashMismatch`] on reorg or height discontinuity,
+    /// [`PoolStateError::CapacityExceeded`] on `u64::MAX` height overflow, or
+    /// [`PoolStateError::Journal`] / [`PoolStateError::Archive`] on storage or serialization
+    /// failure.
+    pub fn append_block_deltas_batch(
+        &self,
+        chain: Chain,
+        entries: &[(BlockHeaderRecord, ReversibleBlockDelta)],
+    ) -> Result<(), PoolStateError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut encoded = Vec::with_capacity(entries.len());
+        let mut prev_header: Option<BlockHeaderRecord> = None;
+        for (header, delta) in entries {
+            validate_header_delta_tuple(header.block_number, header, delta)?;
+            if let Some(prev) = prev_header {
+                validate_next_block_linkage(prev, *header)?;
+            }
+            encoded.push(EncodedBatchRow {
+                header: *header,
+                header_bytes: rkyv::to_bytes::<RkyvError>(header)
+                    .map_err(|e| PoolStateError::Archive(e.to_string()))?,
+                delta_bytes: rkyv::to_bytes::<RkyvError>(delta)
+                    .map_err(|e| PoolStateError::Archive(e.to_string()))?,
+                aux_bytes: None,
+            });
+            prev_header = Some(*header);
+        }
+
+        self.commit_encoded_batch(chain, &encoded)
+    }
+
+    /// Atomically appends a contiguous batch of validated
+    /// `(BlockHeaderRecord, ReversibleBlockDelta, aux_bytes)` entries and timestamp mappings
+    /// inside **ONE** `redb` ACID write transaction with [`Durability::Immediate`] (`R2-M3`).
+    ///
+    /// Guarantees zero window between writing auxiliary rollback data and committing primary
+    /// journal blocks while amortizing `fdatasync` cost to a single durable commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError`] on tuple mismatch, parent-hash/height discontinuity, capacity
+    /// overflow, or storage/serialization failure — persisting ZERO rows on error.
+    pub fn append_block_deltas_batch_with_aux(
+        &self,
+        chain: Chain,
+        entries: &[(BlockHeaderRecord, ReversibleBlockDelta, Vec<u8>)],
+    ) -> Result<(), PoolStateError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut encoded = Vec::with_capacity(entries.len());
+        let mut prev_header: Option<BlockHeaderRecord> = None;
+        for (header, delta, aux) in entries {
+            validate_header_delta_tuple(header.block_number, header, delta)?;
+            if let Some(prev) = prev_header {
+                validate_next_block_linkage(prev, *header)?;
+            }
+            encoded.push(EncodedBatchRow {
+                header: *header,
+                header_bytes: rkyv::to_bytes::<RkyvError>(header)
+                    .map_err(|e| PoolStateError::Archive(e.to_string()))?,
+                delta_bytes: rkyv::to_bytes::<RkyvError>(delta)
+                    .map_err(|e| PoolStateError::Archive(e.to_string()))?,
+                aux_bytes: Some(aux.as_slice()),
+            });
+            prev_header = Some(*header);
+        }
+
+        self.commit_encoded_batch(chain, &encoded)
+    }
+
+    /// Loads ascending `(BlockHeaderRecord, ReversibleBlockDelta)` entries in the inclusive range
+    /// `(from_exclusive + 1)..=to_inclusive` using bounded B-tree `range()` cursors on
+    /// `BLOCKS_TABLE` and `DELTAS_TABLE` (zero full-table scan and zero per-block root-to-leaf
+    /// point lookups).
+    ///
+    /// Enforces strict contiguous height coverage across `(from_exclusive + 1)..=to_inclusive`,
+    /// canonical parent-hash linkage across consecutive blocks (including against `from_exclusive`
+    /// when present in the journal), and exact header/delta tuple agreement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::CapacityExceeded`] if `from_exclusive == u64::MAX`,
+    /// [`PoolStateError::JournalIntegrity`] if any header or delta in the range is missing,
+    /// non-contiguous, or disagrees with its key/tuple, [`PoolStateError::ParentHashMismatch`] on
+    /// broken parent-hash linkage, or [`PoolStateError::Journal`] / [`PoolStateError::Archive`] on
+    /// storage or decode failure.
+    pub fn load_forward_pool_deltas(
+        &self,
+        chain: Chain,
+        from_exclusive: u64,
+        to_inclusive: u64,
+    ) -> Result<Vec<(BlockHeaderRecord, ReversibleBlockDelta)>, PoolStateError> {
+        if to_inclusive <= from_exclusive {
+            return Ok(Vec::new());
+        }
+        let start = from_exclusive
+            .checked_add(1)
+            .ok_or(PoolStateError::CapacityExceeded)?;
+
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let blocks = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let deltas = read_txn
+            .open_table(DELTAS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+
+        let mut scratch = AlignedVec::<16>::new();
+        let mut prev_hash = match blocks
+            .get((cid, from_exclusive))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?
+        {
+            Some(guard) => {
+                let anchor = decode_header_into(guard.value(), &mut scratch)?;
+                if anchor.block_number != from_exclusive {
+                    return Err(PoolStateError::JournalIntegrity(format!(
+                        "anchor header block_number {} != key {from_exclusive}",
+                        anchor.block_number
+                    )));
+                }
+                Some(anchor.block_hash)
+            }
+            None => None,
+        };
+
+        let mut blocks_iter = blocks
+            .range((cid, start)..=(cid, to_inclusive))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let mut deltas_iter = deltas
+            .range((cid, start)..=(cid, to_inclusive))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+
+        let cap = usize::try_from(to_inclusive.saturating_sub(from_exclusive))
+            .unwrap_or(16_384)
+            .min(16_384);
+        let mut out = Vec::with_capacity(cap);
+
+        for expected_blk in start..=to_inclusive {
+            let Some(block_res) = blocks_iter.next() else {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "missing journal header for block {expected_blk}"
+                )));
+            };
+            let (bk, bv) = block_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let found_blk = bk.value().1;
+            if found_blk != expected_blk {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "non-contiguous journal height during forward load: expected {expected_blk}, found {found_blk}"
+                )));
+            }
+
+            let Some(delta_res) = deltas_iter.next() else {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "missing reversible delta row for journaled block {expected_blk}"
+                )));
+            };
+            let (dk, dv) = delta_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let found_delta_blk = dk.value().1;
+            if found_delta_blk != expected_blk {
+                return Err(PoolStateError::JournalIntegrity(format!(
+                    "missing reversible delta row for journaled block {expected_blk} (next delta key is {found_delta_blk})"
+                )));
+            }
+
+            let hdr = decode_header_into(bv.value(), &mut scratch)?;
+            let delta = decode_delta_into(dv.value(), &mut scratch)?;
+            validate_header_delta_tuple(expected_blk, &hdr, &delta)?;
+
+            if let Some(expected_parent) = prev_hash
+                && hdr.parent_hash != expected_parent
+            {
+                return Err(PoolStateError::ParentHashMismatch {
+                    block_number: expected_blk,
+                    expected_parent,
+                    observed_parent: hdr.parent_hash,
+                });
+            }
+
+            prev_hash = Some(hdr.block_hash);
+            out.push((hdr, delta));
+        }
+
+        Ok(out)
+    }
+
     fn append_block_delta_inner(
         &self,
         chain: Chain,
@@ -331,16 +545,32 @@ impl RedbJournal {
         aux_bytes: Option<&[u8]>,
     ) -> Result<(), PoolStateError> {
         validate_header_delta_tuple(header.block_number, &header, delta)?;
+        let row = EncodedBatchRow {
+            header,
+            header_bytes: rkyv::to_bytes::<RkyvError>(&header)
+                .map_err(|e| PoolStateError::Archive(e.to_string()))?,
+            delta_bytes: rkyv::to_bytes::<RkyvError>(delta)
+                .map_err(|e| PoolStateError::Archive(e.to_string()))?,
+            aux_bytes,
+        };
+        self.commit_encoded_batch(chain, std::slice::from_ref(&row))
+    }
 
+    fn commit_encoded_batch(
+        &self,
+        chain: Chain,
+        rows: &[EncodedBatchRow<'_>],
+    ) -> Result<(), PoolStateError> {
+        let Some(first) = rows.first() else {
+            return Ok(());
+        };
         let cid = chain.chain_id().0;
-        let header_bytes = rkyv::to_bytes::<RkyvError>(&header)
-            .map_err(|e| PoolStateError::Archive(e.to_string()))?;
-        let delta_bytes = rkyv::to_bytes::<RkyvError>(delta)
-            .map_err(|e| PoolStateError::Archive(e.to_string()))?;
-
-        let write_txn = self
+        let mut write_txn = self
             .db
             .begin_write()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        write_txn
+            .set_durability(Durability::Immediate)
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         {
             let mut blocks = write_txn
@@ -370,17 +600,7 @@ impl RedbJournal {
                 }
             };
             if let Some(tip) = tip_opt {
-                let expected_next = tip
-                    .block_number
-                    .checked_add(1)
-                    .ok_or(PoolStateError::CapacityExceeded)?;
-                if header.block_number != expected_next || header.parent_hash != tip.block_hash {
-                    return Err(PoolStateError::ParentHashMismatch {
-                        block_number: header.block_number,
-                        expected_parent: tip.block_hash,
-                        observed_parent: header.parent_hash,
-                    });
-                }
+                validate_next_block_linkage(tip, first.header)?;
             }
 
             let mut deltas = write_txn
@@ -393,19 +613,21 @@ impl RedbJournal {
                 .open_table(AUX_DELTAS_TABLE)
                 .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
 
-            blocks
-                .insert((cid, header.block_number), header_bytes.as_slice())
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            deltas
-                .insert((cid, header.block_number), delta_bytes.as_slice())
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            ts_idx
-                .insert((cid, header.timestamp), header.block_number)
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            if let Some(aux) = aux_bytes {
-                aux_table
-                    .insert((cid, header.block_number), aux)
-                    .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            for row in rows {
+                blocks
+                    .insert((cid, row.header.block_number), row.header_bytes.as_slice())
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                deltas
+                    .insert((cid, row.header.block_number), row.delta_bytes.as_slice())
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                ts_idx
+                    .insert((cid, row.header.timestamp), row.header.block_number)
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                if let Some(aux) = row.aux_bytes {
+                    aux_table
+                        .insert((cid, row.header.block_number), aux)
+                        .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+                }
             }
         }
         write_txn
@@ -477,18 +699,24 @@ impl RedbJournal {
             common_ancestor_block,
             Some(expected_ancestor_hash),
         )?;
+        let aux_rows = load_reverse_aux_rows(
+            &aux_table,
+            cid,
+            &plan.reverse_deltas,
+            aux_policy,
+            "journaled block",
+        )?;
         let mut paired = Vec::with_capacity(plan.reverse_deltas.len());
+        let mut aux_iter = aux_rows.into_iter().peekable();
         for delta in plan.reverse_deltas {
-            let aux_bytes = aux_table
-                .get((cid, delta.block_number))
-                .map_err(|e| PoolStateError::Journal(format!("{e}")))?
-                .map(|g| g.value().to_vec());
-            if aux_policy == AuxDeltaPresencePolicy::RequirePresent && aux_bytes.is_none() {
-                return Err(PoolStateError::JournalIntegrity(format!(
-                    "missing atomic auxiliary delta row for journaled block {}",
-                    delta.block_number
-                )));
-            }
+            let aux_bytes = if aux_iter
+                .peek()
+                .is_some_and(|(blk, _)| *blk == delta.block_number)
+            {
+                aux_iter.next().map(|(_, raw)| raw)
+            } else {
+                None
+            };
             paired.push(PlannedBlockUnwind { delta, aux_bytes });
         }
         Ok(paired)
@@ -801,28 +1029,18 @@ impl RedbJournal {
         }
 
         // Load atomic auxiliary rows in exact reverse block order INSIDE the exclusive write_txn.
-        let mut reverse_aux_rows: Vec<(u64, Vec<u8>)> =
-            Vec::with_capacity(plan.reverse_deltas.len());
-        {
+        let reverse_aux_rows = {
             let aux_table = write_txn
                 .open_table(AUX_DELTAS_TABLE)
                 .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
-            for d in &plan.reverse_deltas {
-                match aux_table
-                    .get((cid, d.block_number))
-                    .map_err(|e| PoolStateError::Journal(format!("{e}")))?
-                {
-                    Some(guard) => reverse_aux_rows.push((d.block_number, guard.value().to_vec())),
-                    None if aux_policy == AuxDeltaPresencePolicy::RequirePresent => {
-                        return Err(PoolStateError::JournalIntegrity(format!(
-                            "missing atomic auxiliary delta row for journaled block {} during rollback",
-                            d.block_number
-                        )));
-                    }
-                    None => {}
-                }
-            }
-        }
+            load_reverse_aux_rows(
+                &aux_table,
+                cid,
+                &plan.reverse_deltas,
+                aux_policy,
+                "journaled block during rollback",
+            )?
+        };
 
         // Phase 2: stage full rollback (aux + primary) on cloned snapshot (zero mutation on failure!).
         let mut staged_snapshot = snapshot.clone();
@@ -934,6 +1152,76 @@ impl RedbJournal {
         let (_k, v) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Ok(Some(v.value()))
     }
+}
+
+struct EncodedBatchRow<'a> {
+    header: BlockHeaderRecord,
+    header_bytes: AlignedVec,
+    delta_bytes: AlignedVec,
+    aux_bytes: Option<&'a [u8]>,
+}
+
+fn validate_next_block_linkage(
+    prev: BlockHeaderRecord,
+    next: BlockHeaderRecord,
+) -> Result<(), PoolStateError> {
+    let expected_next = prev
+        .block_number
+        .checked_add(1)
+        .ok_or(PoolStateError::CapacityExceeded)?;
+    if next.block_number != expected_next || next.parent_hash != prev.block_hash {
+        return Err(PoolStateError::ParentHashMismatch {
+            block_number: next.block_number,
+            expected_parent: prev.block_hash,
+            observed_parent: next.parent_hash,
+        });
+    }
+    Ok(())
+}
+
+fn load_reverse_aux_rows<A>(
+    aux_table: &A,
+    cid: u64,
+    reverse_deltas: &[ReversibleBlockDelta],
+    aux_policy: AuxDeltaPresencePolicy,
+    missing_context: &str,
+) -> Result<Vec<(u64, Vec<u8>)>, PoolStateError>
+where
+    A: ReadableTable<(u64, u64), &'static [u8]>,
+{
+    let (Some(tip_delta), Some(lowest_delta)) = (reverse_deltas.first(), reverse_deltas.last())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut aux_iter = aux_table
+        .range((cid, lowest_delta.block_number)..=(cid, tip_delta.block_number))
+        .map_err(|e| PoolStateError::Journal(format!("{e}")))?
+        .rev();
+
+    let mut next_aux: Option<(u64, Vec<u8>)> = None;
+    let mut rows = Vec::with_capacity(reverse_deltas.len());
+    for d in reverse_deltas {
+        if next_aux.is_none()
+            && let Some(entry_res) = aux_iter.next()
+        {
+            let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            next_aux = Some((k.value().1, v.value().to_vec()));
+        }
+        if let Some((aux_blk, _)) = next_aux.as_ref()
+            && *aux_blk == d.block_number
+            && let Some(pair) = next_aux.take()
+        {
+            rows.push(pair);
+            continue;
+        }
+        if aux_policy == AuxDeltaPresencePolicy::RequirePresent {
+            return Err(PoolStateError::JournalIntegrity(format!(
+                "missing atomic auxiliary delta row for {missing_context} {}",
+                d.block_number
+            )));
+        }
+    }
+    Ok(rows)
 }
 
 struct ValidatedUnwindPlan {
@@ -1105,6 +1393,11 @@ where
     let mut prev_block = common_ancestor_block;
     let mut prev_hash = ancestor_header.map(|h| h.block_hash);
     let mut tip_header: Option<BlockHeaderRecord> = None;
+    let mut scratch = AlignedVec::<16>::new();
+
+    let mut deltas_iter = deltas
+        .range((cid, start_block)..=(cid, u64::MAX))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
 
     for entry in blocks
         .range((cid, start_block)..=(cid, u64::MAX))
@@ -1112,7 +1405,7 @@ where
     {
         let (k, v) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
         let blk_num = k.value().1;
-        let hdr = decode_header(v.value())?;
+        let hdr = decode_header_into(v.value(), &mut scratch)?;
 
         let Some(expected_prev_hash) = prev_hash else {
             return Err(PoolStateError::JournalIntegrity(format!(
@@ -1135,15 +1428,18 @@ where
             });
         }
 
-        let Some(delta_guard) = deltas
-            .get((cid, blk_num))
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?
-        else {
+        let Some(delta_entry) = deltas_iter.next() else {
             return Err(PoolStateError::JournalIntegrity(format!(
                 "missing reversible delta row for journaled block {blk_num}"
             )));
         };
-        let delta = decode_delta(delta_guard.value())?;
+        let (dk, dv) = delta_entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        if dk.value().1 != blk_num {
+            return Err(PoolStateError::JournalIntegrity(format!(
+                "missing reversible delta row for journaled block {blk_num}"
+            )));
+        }
+        let delta = decode_delta_into(dv.value(), &mut scratch)?;
         validate_header_delta_tuple(blk_num, &hdr, &delta)?;
 
         keys_to_remove.push(blk_num);
@@ -1238,15 +1534,26 @@ fn delete_unwound_rows(
 
 fn decode_header(raw: &[u8]) -> Result<BlockHeaderRecord, PoolStateError> {
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    aligned.extend_from_slice(raw);
-    rkyv::from_bytes::<BlockHeaderRecord, RkyvError>(aligned.as_slice())
+    decode_header_into(raw, &mut aligned)
+}
+
+fn decode_header_into(
+    raw: &[u8],
+    scratch: &mut AlignedVec<16>,
+) -> Result<BlockHeaderRecord, PoolStateError> {
+    scratch.clear();
+    scratch.extend_from_slice(raw);
+    rkyv::from_bytes::<BlockHeaderRecord, RkyvError>(scratch.as_slice())
         .map_err(|e| PoolStateError::Archive(e.to_string()))
 }
 
-fn decode_delta(raw: &[u8]) -> Result<ReversibleBlockDelta, PoolStateError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    aligned.extend_from_slice(raw);
-    rkyv::from_bytes::<ReversibleBlockDelta, RkyvError>(aligned.as_slice())
+fn decode_delta_into(
+    raw: &[u8],
+    scratch: &mut AlignedVec<16>,
+) -> Result<ReversibleBlockDelta, PoolStateError> {
+    scratch.clear();
+    scratch.extend_from_slice(raw);
+    rkyv::from_bytes::<ReversibleBlockDelta, RkyvError>(scratch.as_slice())
         .map_err(|e| PoolStateError::Archive(e.to_string()))
 }
 
@@ -1264,9 +1571,208 @@ fn decode_generation(raw: &[u8]) -> Result<JournalGeneration, PoolStateError> {
     Ok(generation)
 }
 
-/// Applies a single [`ReversibleBlockDelta`] forward onto `snapshot` using full staging:
-/// verifies every row index, protocol tag, and expected `prev_*` pre-value BEFORE mutating
-/// `snapshot`.
+const SMALL_DUPLICATE_SCAN_LIMIT: usize = 64;
+
+fn clmm_table_ref(
+    snapshot: &PoolSnapshot,
+    protocol: PoolKindTag,
+) -> Result<(usize, &ClmmSoA), PoolStateError> {
+    match protocol {
+        PoolKindTag::UniV3 => Ok((0, &snapshot.uni_v3)),
+        PoolKindTag::AeroCl => Ok((1, &snapshot.aero_cl)),
+        PoolKindTag::UniV4 => Ok((2, &snapshot.uni_v4.clmm)),
+        other => Err(PoolStateError::InvalidReference(format!(
+            "non-CLMM protocol {other:?} in ClmmDelta"
+        ))),
+    }
+}
+
+fn clmm_table_mut(
+    snapshot: &mut PoolSnapshot,
+    protocol: PoolKindTag,
+) -> Result<&mut ClmmSoA, PoolStateError> {
+    match protocol {
+        PoolKindTag::UniV3 => Ok(&mut snapshot.uni_v3),
+        PoolKindTag::AeroCl => Ok(&mut snapshot.aero_cl),
+        PoolKindTag::UniV4 => Ok(&mut snapshot.uni_v4.clmm),
+        other => Err(PoolStateError::InvalidReference(format!(
+            "non-CLMM protocol {other:?} in ClmmDelta"
+        ))),
+    }
+}
+
+type ClmmOverlayKey = (PoolKindTag, u32);
+type ClmmSlotState = (U256Bytes, i32, u128);
+
+fn validate_forward_uni_v2(
+    uni_v2: &UniV2SoA,
+    deltas: &[UniV2Delta],
+    block_number: u64,
+) -> Result<(), PoolStateError> {
+    let mut max_seen: Option<u32> = None;
+    let mut overlay: Option<HashMap<u32, (u128, u128)>> = None;
+
+    for (idx, d) in deltas.iter().enumerate() {
+        let row = usize::try_from(d.row_index)
+            .map_err(|_| PoolStateError::InvalidReference("uni_v2 row_index".to_owned()))?;
+        let snap_r0 = *uni_v2
+            .reserve0
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+        let snap_r1 = *uni_v2
+            .reserve1
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+
+        let (cur_r0, cur_r1) = match overlay.as_ref() {
+            Some(map) => map.get(&d.row_index).copied().unwrap_or((snap_r0, snap_r1)),
+            None if max_seen.is_none_or(|prev| d.row_index > prev) => {
+                max_seen = Some(d.row_index);
+                (snap_r0, snap_r1)
+            }
+            None if deltas.len() <= SMALL_DUPLICATE_SCAN_LIMIT => deltas
+                .get(..idx)
+                .and_then(|prefix| {
+                    prefix
+                        .iter()
+                        .rev()
+                        .find(|prev| prev.row_index == d.row_index)
+                })
+                .map_or((snap_r0, snap_r1), |prev| {
+                    (prev.next_reserve0, prev.next_reserve1)
+                }),
+            None => {
+                let mut map = HashMap::with_capacity(deltas.len());
+                if let Some(prefix) = deltas.get(..idx) {
+                    for prev in prefix {
+                        map.insert(prev.row_index, (prev.next_reserve0, prev.next_reserve1));
+                    }
+                }
+                let cur = map.get(&d.row_index).copied().unwrap_or((snap_r0, snap_r1));
+                overlay = Some(map);
+                cur
+            }
+        };
+
+        if cur_r0 != d.prev_reserve0 || cur_r1 != d.prev_reserve1 {
+            return Err(PoolStateError::JournalIntegrity(format!(
+                "uni_v2 row {row} pre-value mismatch before forward block {block_number}: expected ({}, {}), found ({cur_r0}, {cur_r1})",
+                d.prev_reserve0, d.prev_reserve1
+            )));
+        }
+
+        if let Some(map) = overlay.as_mut() {
+            map.insert(d.row_index, (d.next_reserve0, d.next_reserve1));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_forward_clmm(
+    snapshot: &PoolSnapshot,
+    deltas: &[ClmmDelta],
+    block_number: u64,
+) -> Result<(), PoolStateError> {
+    let mut max_seen: [Option<u32>; 3] = [None; 3];
+    let mut overlay: Option<HashMap<ClmmOverlayKey, ClmmSlotState>> = None;
+
+    for (idx, d) in deltas.iter().enumerate() {
+        let row = usize::try_from(d.row_index)
+            .map_err(|_| PoolStateError::InvalidReference("clmm row_index".to_owned()))?;
+        let (table_idx, clmm) = clmm_table_ref(snapshot, d.protocol)?;
+        let snap_sp = *clmm
+            .sqrt_price_x96
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+        let snap_tick = *clmm
+            .tick
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+        let snap_liq = *clmm
+            .liquidity
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+
+        let (cur_sp, cur_tick, cur_liq) = match overlay.as_ref() {
+            Some(map) => map
+                .get(&(d.protocol, d.row_index))
+                .copied()
+                .unwrap_or((snap_sp, snap_tick, snap_liq)),
+            None if max_seen
+                .get(table_idx)
+                .copied()
+                .flatten()
+                .is_none_or(|prev| d.row_index > prev) =>
+            {
+                if let Some(slot) = max_seen.get_mut(table_idx) {
+                    *slot = Some(d.row_index);
+                }
+                (snap_sp, snap_tick, snap_liq)
+            }
+            None if deltas.len() <= SMALL_DUPLICATE_SCAN_LIMIT => deltas
+                .get(..idx)
+                .and_then(|prefix| {
+                    prefix
+                        .iter()
+                        .rev()
+                        .find(|prev| prev.protocol == d.protocol && prev.row_index == d.row_index)
+                })
+                .map_or((snap_sp, snap_tick, snap_liq), |prev| {
+                    (
+                        prev.next_sqrt_price_x96,
+                        prev.next_tick,
+                        prev.next_liquidity,
+                    )
+                }),
+            None => {
+                let mut map = HashMap::with_capacity(deltas.len());
+                if let Some(prefix) = deltas.get(..idx) {
+                    for prev in prefix {
+                        map.insert(
+                            (prev.protocol, prev.row_index),
+                            (
+                                prev.next_sqrt_price_x96,
+                                prev.next_tick,
+                                prev.next_liquidity,
+                            ),
+                        );
+                    }
+                }
+                let cur = map
+                    .get(&(d.protocol, d.row_index))
+                    .copied()
+                    .unwrap_or((snap_sp, snap_tick, snap_liq));
+                overlay = Some(map);
+                cur
+            }
+        };
+
+        if cur_sp != d.prev_sqrt_price_x96 || cur_tick != d.prev_tick || cur_liq != d.prev_liquidity
+        {
+            return Err(PoolStateError::JournalIntegrity(format!(
+                "clmm {:?} row {row} pre-value mismatch before forward block {block_number}",
+                d.protocol
+            )));
+        }
+
+        if let Some(map) = overlay.as_mut() {
+            map.insert(
+                (d.protocol, d.row_index),
+                (d.next_sqrt_price_x96, d.next_tick, d.next_liquidity),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Applies a single [`ReversibleBlockDelta`] forward onto `snapshot` in place using strict 2-pass
+/// validation (zero full-table cloning):
+/// 1. Pass 1 (read-only): verifies every row index, protocol tag, and expected `prev_*` pre-value
+///    (including sequential chaining when the same pool appears multiple times in one block)
+///    BEFORE touching `snapshot`.
+/// 2. Pass 2 (infallible): writes all validated `next_*` values directly in place.
 ///
 /// # Errors
 ///
@@ -1277,80 +1783,146 @@ pub fn apply_forward_delta(
     snapshot: &mut PoolSnapshot,
     delta: &ReversibleBlockDelta,
 ) -> Result<(), PoolStateError> {
-    let mut staged_v2 = snapshot.uni_v2.clone();
-    let mut staged_v3 = snapshot.uni_v3.clone();
-    let mut staged_aero = snapshot.aero_cl.clone();
-    let mut staged_v4 = snapshot.uni_v4.clmm.clone();
+    // Pass 1: strictly read-only validation of every UniV2 and CLMM delta entry.
+    validate_forward_uni_v2(&snapshot.uni_v2, &delta.uni_v2_deltas, delta.block_number)?;
+    validate_forward_clmm(snapshot, &delta.clmm_deltas, delta.block_number)?;
 
+    // Pass 2: infallible in-place mutation (all bounds, protocols, and pre-values verified above).
     for d in &delta.uni_v2_deltas {
-        let row = usize::try_from(d.row_index)
-            .map_err(|_| PoolStateError::InvalidReference("uni_v2 row_index".to_owned()))?;
-        let r0 = staged_v2
-            .reserve0
-            .get_mut(row)
-            .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
-        let r1 = staged_v2
-            .reserve1
-            .get_mut(row)
-            .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
-        if *r0 != d.prev_reserve0 || *r1 != d.prev_reserve1 {
-            return Err(PoolStateError::JournalIntegrity(format!(
-                "uni_v2 row {row} pre-value mismatch before forward block {}: expected ({}, {}), found ({}, {})",
-                delta.block_number, d.prev_reserve0, d.prev_reserve1, *r0, *r1
-            )));
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let (Some(r0), Some(r1)) = (
+                snapshot.uni_v2.reserve0.get_mut(row),
+                snapshot.uni_v2.reserve1.get_mut(row),
+            )
+        {
+            *r0 = d.next_reserve0;
+            *r1 = d.next_reserve1;
         }
-        *r0 = d.next_reserve0;
-        *r1 = d.next_reserve1;
     }
 
     for d in &delta.clmm_deltas {
-        let row = usize::try_from(d.row_index)
-            .map_err(|_| PoolStateError::InvalidReference("clmm row_index".to_owned()))?;
-        let clmm = match d.protocol {
-            PoolKindTag::UniV3 => &mut staged_v3,
-            PoolKindTag::AeroCl => &mut staged_aero,
-            PoolKindTag::UniV4 => &mut staged_v4,
-            other => {
-                return Err(PoolStateError::InvalidReference(format!(
-                    "non-CLMM protocol {other:?} in ClmmDelta"
-                )));
-            }
-        };
-        let sp = clmm
-            .sqrt_price_x96
-            .get_mut(row)
-            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
-        let tick = clmm
-            .tick
-            .get_mut(row)
-            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
-        let liq = clmm
-            .liquidity
-            .get_mut(row)
-            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
-        if *sp != d.prev_sqrt_price_x96 || *tick != d.prev_tick || *liq != d.prev_liquidity {
-            return Err(PoolStateError::JournalIntegrity(format!(
-                "clmm {:?} row {row} pre-value mismatch before forward block {}",
-                d.protocol, delta.block_number
-            )));
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Ok(clmm) = clmm_table_mut(snapshot, d.protocol)
+            && let (Some(sp), Some(tick), Some(liq)) = (
+                clmm.sqrt_price_x96.get_mut(row),
+                clmm.tick.get_mut(row),
+                clmm.liquidity.get_mut(row),
+            )
+        {
+            *sp = d.next_sqrt_price_x96;
+            *tick = d.next_tick;
+            *liq = d.next_liquidity;
         }
-        *sp = d.next_sqrt_price_x96;
-        *tick = d.next_tick;
-        *liq = d.next_liquidity;
     }
 
-    snapshot.uni_v2 = staged_v2;
-    snapshot.uni_v3 = staged_v3;
-    snapshot.aero_cl = staged_aero;
-    snapshot.uni_v4.clmm = staged_v4;
     Ok(())
 }
 
-/// Reverses a slice of [`ReversibleBlockDelta`]s (highest block first) onto `snapshot` atomically.
+fn try_reverse_one_uni_v2(
+    uni_v2: &mut UniV2SoA,
+    d: &UniV2Delta,
+    block_number: u64,
+) -> Result<(), PoolStateError> {
+    let row = usize::try_from(d.row_index)
+        .map_err(|_| PoolStateError::InvalidReference("uni_v2 row_index".to_owned()))?;
+    let r0 = uni_v2
+        .reserve0
+        .get_mut(row)
+        .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+    let r1 = uni_v2
+        .reserve1
+        .get_mut(row)
+        .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+    if *r0 != d.next_reserve0 || *r1 != d.next_reserve1 {
+        return Err(PoolStateError::JournalIntegrity(format!(
+            "uni_v2 row {row} expected post-value ({}, {}) != snapshot ({}, {}) rolling back block {block_number}",
+            d.next_reserve0, d.next_reserve1, *r0, *r1
+        )));
+    }
+    *r0 = d.prev_reserve0;
+    *r1 = d.prev_reserve1;
+    Ok(())
+}
+
+fn try_reverse_one_clmm(
+    snapshot: &mut PoolSnapshot,
+    d: &ClmmDelta,
+    block_number: u64,
+) -> Result<(), PoolStateError> {
+    let row = usize::try_from(d.row_index)
+        .map_err(|_| PoolStateError::InvalidReference("clmm row_index".to_owned()))?;
+    let clmm = clmm_table_mut(snapshot, d.protocol)?;
+    let sp = clmm
+        .sqrt_price_x96
+        .get_mut(row)
+        .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+    let tick = clmm
+        .tick
+        .get_mut(row)
+        .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+    let liq = clmm
+        .liquidity
+        .get_mut(row)
+        .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+    if *sp != d.next_sqrt_price_x96 || *tick != d.next_tick || *liq != d.next_liquidity {
+        return Err(PoolStateError::JournalIntegrity(format!(
+            "clmm {:?} row {row} expected post-value mismatch rolling back block {block_number}",
+            d.protocol
+        )));
+    }
+    *sp = d.prev_sqrt_price_x96;
+    *tick = d.prev_tick;
+    *liq = d.prev_liquidity;
+    Ok(())
+}
+
+fn restore_uni_v2_next(uni_v2: &mut UniV2SoA, slice: &[UniV2Delta]) {
+    for d in slice {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let (Some(r0), Some(r1)) =
+                (uni_v2.reserve0.get_mut(row), uni_v2.reserve1.get_mut(row))
+        {
+            *r0 = d.next_reserve0;
+            *r1 = d.next_reserve1;
+        }
+    }
+}
+
+fn restore_clmm_next(snapshot: &mut PoolSnapshot, slice: &[ClmmDelta]) {
+    for d in slice {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Ok(clmm) = clmm_table_mut(snapshot, d.protocol)
+            && let (Some(sp), Some(tick), Some(liq)) = (
+                clmm.sqrt_price_x96.get_mut(row),
+                clmm.tick.get_mut(row),
+                clmm.liquidity.get_mut(row),
+            )
+        {
+            *sp = d.next_sqrt_price_x96;
+            *tick = d.next_tick;
+            *liq = d.next_liquidity;
+        }
+    }
+}
+
+fn rollback_applied_reverse_blocks(
+    snapshot: &mut PoolSnapshot,
+    applied_blocks: &[ReversibleBlockDelta],
+) {
+    for blk in applied_blocks.iter().rev() {
+        restore_clmm_next(snapshot, &blk.clmm_deltas);
+        restore_uni_v2_next(&mut snapshot.uni_v2, &blk.uni_v2_deltas);
+    }
+}
+
+/// Reverses a slice of [`ReversibleBlockDelta`]s (highest block first) onto `snapshot` atomically
+/// and in place (zero full-table cloning, `O(changed)` work).
 ///
-/// Validates inter-block hash continuity, every `SoA` row bound, and every expected post-value
-/// (`next_*`) on staged copies BEFORE mutating `snapshot`. If ANY delta fails validation,
-/// `snapshot` is left 100% unmodified.
+/// Validates inter-block hash continuity first, then applies each reverse delta in place after
+/// verifying every `SoA` row bound, protocol tag, and expected post-value (`next_*`). Because
+/// every mutated row was verified equal to its own `next_*` immediately prior to overwriting with
+/// `prev_*`, if ANY block or row fails validation, all previously mutated rows are restored in
+/// exact LIFO order — leaving `snapshot` 100% byte-for-byte unmodified on error.
 ///
 /// # Errors
 ///
@@ -1361,7 +1933,7 @@ pub fn apply_reverse_deltas(
     snapshot: &mut PoolSnapshot,
     reverse_deltas: &[ReversibleBlockDelta],
 ) -> Result<(), PoolStateError> {
-    // Verify contiguous reverse chain linkage across all supplied block deltas.
+    // Pass 1 (read-only): verify contiguous reverse chain linkage across all supplied block deltas.
     for pair in reverse_deltas.windows(2) {
         if let (Some(newer), Some(older)) = (pair.first(), pair.get(1)) {
             let expected_newer = older
@@ -1378,74 +1950,39 @@ pub fn apply_reverse_deltas(
         }
     }
 
-    let mut staged_v2 = snapshot.uni_v2.clone();
-    let mut staged_v3 = snapshot.uni_v3.clone();
-    let mut staged_aero = snapshot.aero_cl.clone();
-    let mut staged_v4 = snapshot.uni_v4.clmm.clone();
-
-    for block_delta in reverse_deltas {
-        for d in block_delta.uni_v2_deltas.iter().rev() {
-            let row = usize::try_from(d.row_index)
-                .map_err(|_| PoolStateError::InvalidReference("uni_v2 row_index".to_owned()))?;
-            let r0 = staged_v2
-                .reserve0
-                .get_mut(row)
-                .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
-            let r1 = staged_v2
-                .reserve1
-                .get_mut(row)
-                .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
-            if *r0 != d.next_reserve0 || *r1 != d.next_reserve1 {
-                return Err(PoolStateError::JournalIntegrity(format!(
-                    "uni_v2 row {row} expected post-value ({}, {}) != snapshot ({}, {}) rolling back block {}",
-                    d.next_reserve0, d.next_reserve1, *r0, *r1, block_delta.block_number
-                )));
+    // Pass 2: zero-clone in-place reverse application with exact O(touched) LIFO rollback on error.
+    for (blk_idx, block_delta) in reverse_deltas.iter().enumerate() {
+        let v2_len = block_delta.uni_v2_deltas.len();
+        for (applied, d) in block_delta.uni_v2_deltas.iter().rev().enumerate() {
+            if let Err(err) =
+                try_reverse_one_uni_v2(&mut snapshot.uni_v2, d, block_delta.block_number)
+            {
+                let restore_start = v2_len.saturating_sub(applied);
+                if let Some(applied_slice) = block_delta.uni_v2_deltas.get(restore_start..) {
+                    restore_uni_v2_next(&mut snapshot.uni_v2, applied_slice);
+                }
+                if let Some(prev_blocks) = reverse_deltas.get(..blk_idx) {
+                    rollback_applied_reverse_blocks(snapshot, prev_blocks);
+                }
+                return Err(err);
             }
-            *r0 = d.prev_reserve0;
-            *r1 = d.prev_reserve1;
         }
 
-        for d in block_delta.clmm_deltas.iter().rev() {
-            let row = usize::try_from(d.row_index)
-                .map_err(|_| PoolStateError::InvalidReference("clmm row_index".to_owned()))?;
-            let clmm = match d.protocol {
-                PoolKindTag::UniV3 => &mut staged_v3,
-                PoolKindTag::AeroCl => &mut staged_aero,
-                PoolKindTag::UniV4 => &mut staged_v4,
-                other => {
-                    return Err(PoolStateError::InvalidReference(format!(
-                        "non-CLMM protocol {other:?} in ClmmDelta"
-                    )));
+        let clmm_len = block_delta.clmm_deltas.len();
+        for (applied, d) in block_delta.clmm_deltas.iter().rev().enumerate() {
+            if let Err(err) = try_reverse_one_clmm(snapshot, d, block_delta.block_number) {
+                let restore_start = clmm_len.saturating_sub(applied);
+                if let Some(applied_slice) = block_delta.clmm_deltas.get(restore_start..) {
+                    restore_clmm_next(snapshot, applied_slice);
                 }
-            };
-            let sp = clmm
-                .sqrt_price_x96
-                .get_mut(row)
-                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
-            let tick = clmm
-                .tick
-                .get_mut(row)
-                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
-            let liq = clmm
-                .liquidity
-                .get_mut(row)
-                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
-            if *sp != d.next_sqrt_price_x96 || *tick != d.next_tick || *liq != d.next_liquidity {
-                return Err(PoolStateError::JournalIntegrity(format!(
-                    "clmm {:?} row {row} expected post-value mismatch rolling back block {}",
-                    d.protocol, block_delta.block_number
-                )));
+                restore_uni_v2_next(&mut snapshot.uni_v2, &block_delta.uni_v2_deltas);
+                if let Some(prev_blocks) = reverse_deltas.get(..blk_idx) {
+                    rollback_applied_reverse_blocks(snapshot, prev_blocks);
+                }
+                return Err(err);
             }
-            *sp = d.prev_sqrt_price_x96;
-            *tick = d.prev_tick;
-            *liq = d.prev_liquidity;
         }
     }
 
-    // Commit staged SoA tables atomically once every block and row passed validation.
-    snapshot.uni_v2 = staged_v2;
-    snapshot.uni_v3 = staged_v3;
-    snapshot.aero_cl = staged_aero;
-    snapshot.uni_v4.clmm = staged_v4;
     Ok(())
 }

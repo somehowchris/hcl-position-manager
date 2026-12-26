@@ -2779,3 +2779,869 @@ fn cyclic_curve_base_pool_links_rejected_by_validators() {
     PoolSnapshot::access_archived(ok_bytes.as_slice())
         .expect("archived acyclic curve_ng.base_pool_id must be accepted");
 }
+
+fn synthetic_block_hash(block_num: u64, salt: u8) -> B256Bytes {
+    let mut bytes = [0u8; 32];
+    bytes[0] = salt;
+    let be = block_num.to_be_bytes();
+    bytes[24..32].copy_from_slice(&be);
+    B256Bytes(bytes)
+}
+
+fn populate_clmm_rows(
+    clmm: &mut hpm_pool_state::ClmmSoA,
+    per_table: u32,
+    start_pid: u32,
+    base_liq: u128,
+    fee_ppm: u32,
+    tick_spacing: i32,
+) -> Result<u32, PoolStateError> {
+    let base_sqrt = U256Bytes::from(U256::from(1u128 << 96));
+    let mut pid = start_pid;
+    for i in 0..per_table {
+        let range = clmm
+            .ticks
+            .push_page(&[(-60, 500), (60, -500)])
+            .ok_or(PoolStateError::CapacityExceeded)?;
+        clmm.pool_ids.push(PoolId(pid));
+        clmm.addresses.push(AddressBytes::default());
+        clmm.sqrt_price_x96.push(base_sqrt);
+        clmm.tick.push(0);
+        clmm.liquidity.push(base_liq + u128::from(i));
+        clmm.fee_ppm.push(fee_ppm);
+        clmm.tick_spacing.push(tick_spacing);
+        clmm.tick_page_range.push(range);
+        clmm.hydrated_word_bounds
+            .push(TickWordCoverage::inclusive(-2, 2));
+        pid += 1;
+    }
+    Ok(pid)
+}
+
+fn build_multi_table_snapshot(per_table: u32) -> Result<PoolSnapshot, PoolStateError> {
+    let num_tokens = 16u32;
+    let tokens: Vec<TokenMeta> = (0..num_tokens)
+        .map(|i| {
+            let mut addr = [0u8; 20];
+            addr[16..20].copy_from_slice(&i.to_le_bytes());
+            TokenMeta {
+                address: AddressBytes(addr),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            }
+        })
+        .collect();
+
+    let flags =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let total_usize =
+        usize::try_from(per_table * 4).map_err(|_| PoolStateError::CapacityExceeded)?;
+    let mut pairs: Vec<[TokenId; 2]> = Vec::with_capacity(total_usize);
+    let mut locators = Vec::with_capacity(total_usize);
+    for proto in [
+        PoolKindTag::UniV2,
+        PoolKindTag::UniV3,
+        PoolKindTag::AeroCl,
+        PoolKindTag::UniV4,
+    ] {
+        for row in 0..per_table {
+            pairs.push([TokenId(row % 4), TokenId((row % (num_tokens - 1)) + 1)]);
+            locators.push(PoolLocator {
+                protocol_tag: proto,
+                flags,
+                row_index: row,
+            });
+        }
+    }
+    let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+    let csr = PoolGraphCsr::build(num_tokens, &slices, locators)?;
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain: Chain::Base,
+        number: 1_000,
+        hash: synthetic_block_hash(1_000, 0xAA).to_b256(),
+        parent_hash: synthetic_block_hash(999, 0xAA).to_b256(),
+        state_root: B256::repeat_byte(0x77),
+        timestamp: 1_795_000_000,
+    });
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+    let mut pid = 0u32;
+
+    for i in 0..per_table {
+        snap.uni_v2.pool_ids.push(PoolId(pid));
+        snap.uni_v2.addresses.push(AddressBytes::default());
+        snap.uni_v2.reserve0.push(1_000_000 + u128::from(i) * 100);
+        snap.uni_v2.reserve1.push(2_000_000 + u128::from(i) * 200);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(95_000);
+        pid += 1;
+    }
+    pid = populate_clmm_rows(&mut snap.uni_v3, per_table, pid, 10_000_000, 500, 10)?;
+    pid = populate_clmm_rows(&mut snap.aero_cl, per_table, pid, 20_000_000, 100, 1)?;
+    let _ = populate_clmm_rows(&mut snap.uni_v4.clmm, per_table, pid, 30_000_000, 3000, 60)?;
+    Ok(snap)
+}
+
+/// Reference full-table-clone implementation matching pre-optimization semantics byte-for-byte.
+fn reference_apply_forward(
+    snapshot: &mut PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+) -> Result<(), PoolStateError> {
+    let mut staged_v2 = snapshot.uni_v2.clone();
+    let mut staged_v3 = snapshot.uni_v3.clone();
+    let mut staged_aero = snapshot.aero_cl.clone();
+    let mut staged_v4 = snapshot.uni_v4.clmm.clone();
+
+    for d in &delta.uni_v2_deltas {
+        let row = usize::try_from(d.row_index)
+            .map_err(|_| PoolStateError::InvalidReference("uni_v2 row_index".to_owned()))?;
+        let r0 = staged_v2
+            .reserve0
+            .get_mut(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+        let r1 = staged_v2
+            .reserve1
+            .get_mut(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+        if *r0 != d.prev_reserve0 || *r1 != d.prev_reserve1 {
+            return Err(PoolStateError::JournalIntegrity("pre mismatch".to_owned()));
+        }
+        *r0 = d.next_reserve0;
+        *r1 = d.next_reserve1;
+    }
+
+    for d in &delta.clmm_deltas {
+        let row = usize::try_from(d.row_index)
+            .map_err(|_| PoolStateError::InvalidReference("clmm row_index".to_owned()))?;
+        let clmm = match d.protocol {
+            PoolKindTag::UniV3 => &mut staged_v3,
+            PoolKindTag::AeroCl => &mut staged_aero,
+            PoolKindTag::UniV4 => &mut staged_v4,
+            other => {
+                return Err(PoolStateError::InvalidReference(format!(
+                    "non-CLMM protocol {other:?}"
+                )));
+            }
+        };
+        let sp = clmm
+            .sqrt_price_x96
+            .get_mut(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+        let tick = clmm
+            .tick
+            .get_mut(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+        let liq = clmm
+            .liquidity
+            .get_mut(row)
+            .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+        if *sp != d.prev_sqrt_price_x96 || *tick != d.prev_tick || *liq != d.prev_liquidity {
+            return Err(PoolStateError::JournalIntegrity("pre mismatch".to_owned()));
+        }
+        *sp = d.next_sqrt_price_x96;
+        *tick = d.next_tick;
+        *liq = d.next_liquidity;
+    }
+
+    snapshot.uni_v2 = staged_v2;
+    snapshot.uni_v3 = staged_v3;
+    snapshot.aero_cl = staged_aero;
+    snapshot.uni_v4.clmm = staged_v4;
+    Ok(())
+}
+
+/// Reference full-table-clone reverse implementation matching pre-optimization semantics byte-for-byte.
+fn reference_apply_reverse(
+    snapshot: &mut PoolSnapshot,
+    reverse_deltas: &[ReversibleBlockDelta],
+) -> Result<(), PoolStateError> {
+    for pair in reverse_deltas.windows(2) {
+        if let (Some(newer), Some(older)) = (pair.first(), pair.get(1)) {
+            let expected_newer = older
+                .block_number
+                .checked_add(1)
+                .ok_or(PoolStateError::CapacityExceeded)?;
+            if newer.block_number != expected_newer || newer.parent_hash != older.block_hash {
+                return Err(PoolStateError::ParentHashMismatch {
+                    block_number: newer.block_number,
+                    expected_parent: older.block_hash,
+                    observed_parent: newer.parent_hash,
+                });
+            }
+        }
+    }
+
+    let mut staged_v2 = snapshot.uni_v2.clone();
+    let mut staged_v3 = snapshot.uni_v3.clone();
+    let mut staged_aero = snapshot.aero_cl.clone();
+    let mut staged_v4 = snapshot.uni_v4.clmm.clone();
+
+    for block_delta in reverse_deltas {
+        for d in block_delta.uni_v2_deltas.iter().rev() {
+            let row = usize::try_from(d.row_index)
+                .map_err(|_| PoolStateError::InvalidReference("uni_v2 row_index".to_owned()))?;
+            let r0 = staged_v2
+                .reserve0
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+            let r1 = staged_v2
+                .reserve1
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("uni_v2 row {row}")))?;
+            if *r0 != d.next_reserve0 || *r1 != d.next_reserve1 {
+                return Err(PoolStateError::JournalIntegrity("post mismatch".to_owned()));
+            }
+            *r0 = d.prev_reserve0;
+            *r1 = d.prev_reserve1;
+        }
+        for d in block_delta.clmm_deltas.iter().rev() {
+            let row = usize::try_from(d.row_index)
+                .map_err(|_| PoolStateError::InvalidReference("clmm row_index".to_owned()))?;
+            let clmm = match d.protocol {
+                PoolKindTag::UniV3 => &mut staged_v3,
+                PoolKindTag::AeroCl => &mut staged_aero,
+                PoolKindTag::UniV4 => &mut staged_v4,
+                other => {
+                    return Err(PoolStateError::InvalidReference(format!(
+                        "non-CLMM protocol {other:?}"
+                    )));
+                }
+            };
+            let sp = clmm
+                .sqrt_price_x96
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+            let tick = clmm
+                .tick
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+            let liq = clmm
+                .liquidity
+                .get_mut(row)
+                .ok_or_else(|| PoolStateError::InvalidReference(format!("clmm row {row}")))?;
+            if *sp != d.next_sqrt_price_x96 || *tick != d.next_tick || *liq != d.next_liquidity {
+                return Err(PoolStateError::JournalIntegrity("post mismatch".to_owned()));
+            }
+            *sp = d.prev_sqrt_price_x96;
+            *tick = d.prev_tick;
+            *liq = d.prev_liquidity;
+        }
+    }
+
+    snapshot.uni_v2 = staged_v2;
+    snapshot.uni_v3 = staged_v3;
+    snapshot.aero_cl = staged_aero;
+    snapshot.uni_v4.clmm = staged_v4;
+    Ok(())
+}
+
+struct DetRng(u64);
+
+impl DetRng {
+    const fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+
+    fn next_usize(&mut self, bound: usize) -> Result<usize, PoolStateError> {
+        let bound_u64 = u64::try_from(bound).map_err(|_| PoolStateError::CapacityExceeded)?;
+        usize::try_from(self.next_u64() % bound_u64).map_err(|_| PoolStateError::CapacityExceeded)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DeltaRowOrder {
+    SortedUnique,
+    ClusteredDuplicates,
+}
+
+fn gen_block_v2_deltas(
+    cur: &mut PoolSnapshot,
+    rng: &mut DetRng,
+    count: usize,
+    order: DeltaRowOrder,
+) -> Result<Vec<UniV2Delta>, PoolStateError> {
+    let per_table = cur.uni_v2.reserve0.len();
+    let mut deltas = Vec::with_capacity(count);
+    for op in 0..count {
+        let row = match order {
+            DeltaRowOrder::SortedUnique => op % per_table,
+            DeltaRowOrder::ClusteredDuplicates => rng.next_usize(per_table.min(12))?,
+        };
+        let pr0 = *cur
+            .uni_v2
+            .reserve0
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference("v2 r0".to_owned()))?;
+        let pr1 = *cur
+            .uni_v2
+            .reserve1
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference("v2 r1".to_owned()))?;
+        let nr0 = pr0.wrapping_add(u128::from((rng.next_u64() % 500) + 1));
+        let nr1 = pr1.wrapping_sub(u128::from((rng.next_u64() % 250) + 1));
+        if let Some(slot) = cur.uni_v2.reserve0.get_mut(row) {
+            *slot = nr0;
+        }
+        if let Some(slot) = cur.uni_v2.reserve1.get_mut(row) {
+            *slot = nr1;
+        }
+        deltas.push(UniV2Delta {
+            row_index: u32::try_from(row).map_err(|_| PoolStateError::CapacityExceeded)?,
+            prev_reserve0: pr0,
+            prev_reserve1: pr1,
+            next_reserve0: nr0,
+            next_reserve1: nr1,
+        });
+    }
+    Ok(deltas)
+}
+
+fn gen_block_clmm_deltas(
+    cur: &mut PoolSnapshot,
+    rng: &mut DetRng,
+    count: usize,
+    order: DeltaRowOrder,
+) -> Result<Vec<ClmmDelta>, PoolStateError> {
+    let per_table = cur.uni_v3.sqrt_price_x96.len();
+    let mut deltas = Vec::with_capacity(count);
+    for op in 0..count {
+        let proto = match match order {
+            DeltaRowOrder::SortedUnique => op % 3,
+            DeltaRowOrder::ClusteredDuplicates => rng.next_usize(3)?,
+        } {
+            0 => PoolKindTag::UniV3,
+            1 => PoolKindTag::AeroCl,
+            _ => PoolKindTag::UniV4,
+        };
+        let row = match order {
+            DeltaRowOrder::SortedUnique => (op / 3) % per_table,
+            DeltaRowOrder::ClusteredDuplicates => rng.next_usize(per_table.min(12))?,
+        };
+        let clmm = match proto {
+            PoolKindTag::UniV3 => &mut cur.uni_v3,
+            PoolKindTag::AeroCl => &mut cur.aero_cl,
+            _ => &mut cur.uni_v4.clmm,
+        };
+        let psp = *clmm
+            .sqrt_price_x96
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference("clmm sp".to_owned()))?;
+        let ptk = *clmm
+            .tick
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference("clmm tk".to_owned()))?;
+        let plq = *clmm
+            .liquidity
+            .get(row)
+            .ok_or_else(|| PoolStateError::InvalidReference("clmm lq".to_owned()))?;
+        let step = (rng.next_u64() % 97) + 1;
+        let nsp = U256Bytes::from(psp.to_u256().wrapping_add(U256::from(step)));
+        let ntk = ptk.wrapping_add(if step.is_multiple_of(2) { 1 } else { -1 });
+        let nlq = plq.wrapping_add(u128::from(step * 10));
+        if let Some(slot) = clmm.sqrt_price_x96.get_mut(row) {
+            *slot = nsp;
+        }
+        if let Some(slot) = clmm.tick.get_mut(row) {
+            *slot = ntk;
+        }
+        if let Some(slot) = clmm.liquidity.get_mut(row) {
+            *slot = nlq;
+        }
+        deltas.push(ClmmDelta {
+            protocol: proto,
+            row_index: u32::try_from(row).map_err(|_| PoolStateError::CapacityExceeded)?,
+            prev_sqrt_price_x96: psp,
+            prev_tick: ptk,
+            prev_liquidity: plq,
+            next_sqrt_price_x96: nsp,
+            next_tick: ntk,
+            next_liquidity: nlq,
+        });
+    }
+    Ok(deltas)
+}
+
+fn generate_valid_block_sequence(
+    base: &PoolSnapshot,
+    num_blocks: u64,
+    v2_ops_per_block: usize,
+    clmm_ops_per_block: usize,
+    seed: u64,
+    order: DeltaRowOrder,
+) -> Result<Vec<ReversibleBlockDelta>, PoolStateError> {
+    let mut rng = DetRng(seed);
+    let mut cur = base.clone();
+    let cap = usize::try_from(num_blocks).map_err(|_| PoolStateError::CapacityExceeded)?;
+    let mut out = Vec::with_capacity(cap);
+    for offset in 1..=num_blocks {
+        let blk = base.header.block_number + offset;
+        let uni_v2_deltas = gen_block_v2_deltas(&mut cur, &mut rng, v2_ops_per_block, order)?;
+        let clmm_deltas = gen_block_clmm_deltas(&mut cur, &mut rng, clmm_ops_per_block, order)?;
+        out.push(ReversibleBlockDelta {
+            block_number: blk,
+            block_hash: synthetic_block_hash(blk, 0xAA),
+            parent_hash: synthetic_block_hash(blk - 1, 0xAA),
+            uni_v2_deltas,
+            clmm_deltas,
+        });
+    }
+    Ok(out)
+}
+
+#[test]
+fn inplace_forward_and_reverse_match_reference_cloned_application_across_permutations() {
+    let base = build_multi_table_snapshot(64).unwrap();
+    let base_bytes = base.to_rkyv_bytes().unwrap();
+
+    // Cover strictly-ascending fast path, small unsorted/duplicate path (<= 64), and large
+    // HashMap overlay path (> 64 ops per block) across 28 randomized trials.
+    let configs = [
+        (8u64, 1usize, 1usize, DeltaRowOrder::SortedUnique),
+        (8, 16, 24, DeltaRowOrder::SortedUnique),
+        (8, 24, 32, DeltaRowOrder::ClusteredDuplicates),
+        (6, 80, 96, DeltaRowOrder::ClusteredDuplicates),
+        (12, 12, 18, DeltaRowOrder::ClusteredDuplicates),
+        (10, 0, 72, DeltaRowOrder::ClusteredDuplicates),
+        (10, 72, 0, DeltaRowOrder::ClusteredDuplicates),
+    ];
+
+    for (trial, &(blocks, v2_ops, clmm_ops, order)) in configs.iter().enumerate() {
+        for rep in 0u64..4 {
+            let seed = u64::try_from(trial).unwrap() * 1_000 + rep + 42;
+            let fwd_seq =
+                generate_valid_block_sequence(&base, blocks, v2_ops, clmm_ops, seed, order)
+                    .unwrap();
+
+            let mut snap_inplace = base.clone();
+            let mut snap_ref = base.clone();
+            for delta in &fwd_seq {
+                apply_forward_delta(&mut snap_inplace, delta)
+                    .expect("in-place forward delta must succeed");
+                reference_apply_forward(&mut snap_ref, delta)
+                    .expect("reference forward delta must succeed");
+                assert_eq!(
+                    snap_inplace.to_rkyv_bytes().unwrap().as_slice(),
+                    snap_ref.to_rkyv_bytes().unwrap().as_slice(),
+                    "in-place forward delta must match reference byte-for-byte (trial={trial} rep={rep})"
+                );
+            }
+
+            let mut rev_seq = fwd_seq;
+            rev_seq.reverse();
+            apply_reverse_deltas(&mut snap_inplace, &rev_seq)
+                .expect("in-place multi-block reverse must succeed");
+            reference_apply_reverse(&mut snap_ref, &rev_seq)
+                .expect("reference multi-block reverse must succeed");
+
+            let inplace_after_rev = snap_inplace.to_rkyv_bytes().unwrap();
+            let ref_after_rev = snap_ref.to_rkyv_bytes().unwrap();
+            assert_eq!(
+                inplace_after_rev.as_slice(),
+                ref_after_rev.as_slice(),
+                "in-place reverse must match reference byte-for-byte"
+            );
+            assert_eq!(
+                inplace_after_rev.as_slice(),
+                base_bytes.as_slice(),
+                "forward then reverse must return byte-for-byte to original baseline"
+            );
+        }
+    }
+}
+
+#[test]
+fn inplace_forward_strict_atomicity_when_last_entry_or_duplicate_fails() {
+    let base = build_multi_table_snapshot(64).unwrap();
+    let base_bytes = base.to_rkyv_bytes().unwrap();
+
+    let valid_large =
+        generate_valid_block_sequence(&base, 1, 80, 80, 777, DeltaRowOrder::ClusteredDuplicates)
+            .unwrap();
+    let template = valid_large.first().unwrap();
+
+    // 1. Last CLMM entry OOB -> zero mutation
+    let mut bad_oob = template.clone();
+    bad_oob.clmm_deltas.last_mut().unwrap().row_index = 99_999;
+    let mut snap = base.clone();
+    assert!(matches!(
+        apply_forward_delta(&mut snap, &bad_oob),
+        Err(PoolStateError::InvalidReference(_))
+    ));
+    assert_eq!(
+        snap.to_rkyv_bytes().unwrap().as_slice(),
+        base_bytes.as_slice(),
+        "forward OOB failure on last entry must leave snapshot byte-for-byte untouched"
+    );
+
+    // 2. Last CLMM entry non-CLMM protocol tag -> zero mutation
+    let mut bad_proto = template.clone();
+    bad_proto.clmm_deltas.last_mut().unwrap().protocol = PoolKindTag::CurveNg;
+    assert!(matches!(
+        apply_forward_delta(&mut snap, &bad_proto),
+        Err(PoolStateError::InvalidReference(_))
+    ));
+    assert_eq!(
+        snap.to_rkyv_bytes().unwrap().as_slice(),
+        base_bytes.as_slice(),
+        "forward invalid protocol on last entry must leave snapshot byte-for-byte untouched"
+    );
+
+    // 3. Duplicate UniV2 row with stale pre-value fails atomically in both small and large paths!
+    for count in [4usize, 70usize] {
+        let mut stale_dup = ReversibleBlockDelta {
+            block_number: base.header.block_number + 1,
+            block_hash: synthetic_block_hash(base.header.block_number + 1, 0xAA),
+            parent_hash: base.header.block_hash,
+            uni_v2_deltas: Vec::with_capacity(count),
+            clmm_deltas: Vec::new(),
+        };
+        let orig_r0 = *base.uni_v2.reserve0.first().unwrap();
+        let orig_r1 = *base.uni_v2.reserve1.first().unwrap();
+        stale_dup.uni_v2_deltas.push(UniV2Delta {
+            row_index: 0,
+            prev_reserve0: orig_r0,
+            prev_reserve1: orig_r1,
+            next_reserve0: orig_r0 + 50,
+            next_reserve1: orig_r1 - 25,
+        });
+        for extra in 1..count.saturating_sub(1) {
+            let row = extra % base.uni_v2.reserve0.len();
+            if row == 0 {
+                continue;
+            }
+            let r0 = *base.uni_v2.reserve0.get(row).unwrap();
+            let r1 = *base.uni_v2.reserve1.get(row).unwrap();
+            stale_dup.uni_v2_deltas.push(UniV2Delta {
+                row_index: u32::try_from(row).unwrap(),
+                prev_reserve0: r0,
+                prev_reserve1: r1,
+                next_reserve0: r0 + 1,
+                next_reserve1: r1,
+            });
+        }
+        stale_dup.uni_v2_deltas.push(UniV2Delta {
+            row_index: 0,
+            prev_reserve0: orig_r0,
+            prev_reserve1: orig_r1,
+            next_reserve0: orig_r0 + 99,
+            next_reserve1: orig_r1,
+        });
+
+        let mut s_in = base.clone();
+        let mut s_ref = base.clone();
+        assert!(matches!(
+            apply_forward_delta(&mut s_in, &stale_dup),
+            Err(PoolStateError::JournalIntegrity(_))
+        ));
+        assert!(matches!(
+            reference_apply_forward(&mut s_ref, &stale_dup),
+            Err(PoolStateError::JournalIntegrity(_))
+        ));
+        assert_eq!(
+            s_in.to_rkyv_bytes().unwrap().as_slice(),
+            base_bytes.as_slice(),
+            "stale duplicate pre-value must fail atomically with zero mutation (count={count})"
+        );
+    }
+}
+
+#[test]
+fn inplace_multi_block_reverse_strict_atomicity_on_mid_and_final_failures() {
+    let base = build_multi_table_snapshot(64).unwrap();
+    let fwd_16 =
+        generate_valid_block_sequence(&base, 16, 20, 24, 9_999, DeltaRowOrder::ClusteredDuplicates)
+            .unwrap();
+    let mut tip = base;
+    for d in &fwd_16 {
+        apply_forward_delta(&mut tip, d).unwrap();
+    }
+    let tip_bytes = tip.to_rkyv_bytes().unwrap();
+
+    let mut rev_16 = fwd_16;
+    rev_16.reverse();
+
+    // 1. Corrupt index 0 of uni_v2_deltas in the VERY LAST block (processed last in reverse!)
+    let mut bad_rev_v2 = rev_16.clone();
+    bad_rev_v2
+        .last_mut()
+        .unwrap()
+        .uni_v2_deltas
+        .first_mut()
+        .unwrap()
+        .next_reserve0 += 1;
+    assert!(matches!(
+        apply_reverse_deltas(&mut tip, &bad_rev_v2),
+        Err(PoolStateError::JournalIntegrity(_))
+    ));
+    assert_eq!(
+        tip.to_rkyv_bytes().unwrap().as_slice(),
+        tip_bytes.as_slice(),
+        "multi-block reverse failure on final uni_v2 delta must restore all 16 blocks byte-for-byte"
+    );
+
+    // 2. Corrupt index 0 of clmm_deltas in the VERY LAST block (processed last in reverse!)
+    let mut bad_rev_clmm = rev_16.clone();
+    bad_rev_clmm
+        .last_mut()
+        .unwrap()
+        .clmm_deltas
+        .first_mut()
+        .unwrap()
+        .next_liquidity += 7;
+    assert!(matches!(
+        apply_reverse_deltas(&mut tip, &bad_rev_clmm),
+        Err(PoolStateError::JournalIntegrity(_))
+    ));
+    assert_eq!(
+        tip.to_rkyv_bytes().unwrap().as_slice(),
+        tip_bytes.as_slice(),
+        "multi-block reverse failure on final clmm delta must restore all 16 blocks byte-for-byte"
+    );
+
+    // 3. Middle block (index 9 of 16) fails with OOB row
+    let mut bad_rev_mid_oob = rev_16.clone();
+    bad_rev_mid_oob
+        .get_mut(9)
+        .unwrap()
+        .clmm_deltas
+        .get_mut(3)
+        .unwrap()
+        .row_index = 123_456;
+    assert!(matches!(
+        apply_reverse_deltas(&mut tip, &bad_rev_mid_oob),
+        Err(PoolStateError::InvalidReference(_))
+    ));
+    assert_eq!(
+        tip.to_rkyv_bytes().unwrap().as_slice(),
+        tip_bytes.as_slice(),
+        "multi-block reverse OOB mid-batch must restore all earlier blocks byte-for-byte"
+    );
+
+    // 4. Broken parent hash in block 14 -> ParentHashMismatch, zero mutation
+    let mut bad_rev_link = rev_16;
+    bad_rev_link.get_mut(14).unwrap().parent_hash = B256Bytes::from(B256::repeat_byte(0xFE));
+    assert!(matches!(
+        apply_reverse_deltas(&mut tip, &bad_rev_link),
+        Err(PoolStateError::ParentHashMismatch { .. })
+    ));
+    assert_eq!(
+        tip.to_rkyv_bytes().unwrap().as_slice(),
+        tip_bytes.as_slice(),
+        "broken reverse chain linkage must leave snapshot byte-for-byte untouched"
+    );
+}
+
+fn make_journal_block_pair(blk: u64, salt: u8) -> (BlockHeaderRecord, ReversibleBlockDelta) {
+    let h = synthetic_block_hash(blk, salt);
+    let p = synthetic_block_hash(blk - 1, salt);
+    let hdr = header_rec(blk, h, p, 1_795_000_000 + blk * 2);
+    let delta = ReversibleBlockDelta {
+        block_number: blk,
+        block_hash: h,
+        parent_hash: p,
+        uni_v2_deltas: vec![UniV2Delta {
+            row_index: 0,
+            prev_reserve0: 1_000 + u128::from(blk),
+            prev_reserve1: 2_000,
+            next_reserve0: 1_001 + u128::from(blk),
+            next_reserve1: 2_000,
+        }],
+        clmm_deltas: Vec::new(),
+    };
+    (hdr, delta)
+}
+
+#[test]
+fn redb_journal_batched_append_atomicity_and_aux_chaining() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("batched_atomic.redb")).unwrap();
+
+    journal
+        .append_block_deltas_batch(Chain::Base, &[])
+        .expect("empty batch must succeed");
+    journal
+        .append_block_deltas_batch_with_aux(Chain::Base, &[])
+        .expect("empty aux batch must succeed");
+    assert_eq!(journal.latest_block(Chain::Base).unwrap(), None);
+
+    seed_mixed_aux_journal(&journal).expect("chained primary + aux batches must commit atomically");
+    assert_eq!(
+        journal
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(209)
+    );
+    assert_eq!(
+        journal
+            .latest_block(Chain::ArbitrumOne)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(49)
+    );
+    assert_eq!(
+        journal
+            .aux_delta_bytes(Chain::Base, 160)
+            .unwrap()
+            .as_deref(),
+        Some(b"aux-160".as_slice())
+    );
+    assert_eq!(
+        journal
+            .aux_delta_bytes(Chain::Base, 209)
+            .unwrap()
+            .as_deref(),
+        Some(b"aux-209".as_slice())
+    );
+
+    // All-or-nothing atomicity on invalid batches (tip remains 209 in every case).
+    let mut bad_mid: Vec<_> = (210u64..=219u64)
+        .map(|b| make_journal_block_pair(b, 0xB1))
+        .collect();
+    bad_mid.get_mut(5).unwrap().0.parent_hash = B256Bytes::from(B256::repeat_byte(0xEE));
+    bad_mid.get_mut(5).unwrap().1.parent_hash = B256Bytes::from(B256::repeat_byte(0xEE));
+    assert!(matches!(
+        journal.append_block_deltas_batch(Chain::Base, &bad_mid),
+        Err(PoolStateError::ParentHashMismatch {
+            block_number: 215,
+            ..
+        })
+    ));
+
+    let mut bad_tuple: Vec<_> = (210u64..=214u64)
+        .map(|b| make_journal_block_pair(b, 0xB1))
+        .collect();
+    bad_tuple.last_mut().unwrap().1.block_hash = B256Bytes::from(B256::repeat_byte(0xDD));
+    assert!(matches!(
+        journal.append_block_deltas_batch(Chain::Base, &bad_tuple),
+        Err(PoolStateError::JournalIntegrity(_))
+    ));
+
+    let mut bad_tip: Vec<_> = (210u64..=212u64)
+        .map(|b| make_journal_block_pair(b, 0xB1))
+        .collect();
+    bad_tip.first_mut().unwrap().0.parent_hash = B256Bytes::from(B256::repeat_byte(0xCC));
+    bad_tip.first_mut().unwrap().1.parent_hash = B256Bytes::from(B256::repeat_byte(0xCC));
+    assert!(matches!(
+        journal.append_block_deltas_batch(Chain::Base, &bad_tip),
+        Err(PoolStateError::ParentHashMismatch {
+            block_number: 210,
+            ..
+        })
+    ));
+    assert_eq!(
+        journal
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(209)
+    );
+}
+
+fn seed_mixed_aux_journal(journal: &RedbJournal) -> Result<(), PoolStateError> {
+    let base_batch_1: Vec<_> = (10u64..=159u64)
+        .map(|b| make_journal_block_pair(b, 0xB1))
+        .collect();
+    let base_batch_2_aux: Vec<_> = (160u64..=209u64)
+        .map(|b| {
+            let (hdr, delta) = make_journal_block_pair(b, 0xB1);
+            (hdr, delta, format!("aux-{b}").into_bytes())
+        })
+        .collect();
+    let arb_batch: Vec<_> = (10u64..=49u64)
+        .map(|b| make_journal_block_pair(b, 0xA1))
+        .collect();
+    journal.append_block_deltas_batch(Chain::Base, &base_batch_1)?;
+    journal.append_block_deltas_batch_with_aux(Chain::Base, &base_batch_2_aux)?;
+    journal.append_block_deltas_batch(Chain::ArbitrumOne, &arb_batch)?;
+    Ok(())
+}
+
+#[test]
+fn redb_journal_bounded_load_forward_pool_deltas_and_mixed_aux_range() {
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("bounded_range.redb")).unwrap();
+    seed_mixed_aux_journal(&journal).unwrap();
+
+    for (from, to) in [(50u64, 50u64), (60, 50), (u64::MAX, u64::MAX)] {
+        assert_eq!(
+            journal
+                .load_forward_pool_deltas(Chain::Base, from, to)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    let mid = journal
+        .load_forward_pool_deltas(Chain::Base, 50, 75)
+        .expect("bounded interior range must succeed");
+    assert_eq!(mid.len(), 25);
+    for (idx, (hdr, delta)) in mid.iter().enumerate() {
+        let expected_blk = 51 + u64::try_from(idx).unwrap();
+        assert_eq!(hdr.block_number, expected_blk);
+        assert_eq!(delta.block_number, expected_blk);
+        assert_eq!(hdr.block_hash, synthetic_block_hash(expected_blk, 0xB1));
+    }
+
+    let full = journal
+        .load_forward_pool_deltas(Chain::Base, 9, 209)
+        .expect("full range must succeed");
+    assert_eq!(full.len(), 200);
+    let arb_slice = journal
+        .load_forward_pool_deltas(Chain::ArbitrumOne, 19, 30)
+        .expect("ArbitrumOne bounded range must succeed");
+    assert_eq!(arb_slice.len(), 11);
+    assert_eq!(
+        arb_slice.first().unwrap().0.block_hash,
+        synthetic_block_hash(20, 0xA1)
+    );
+
+    assert!(matches!(
+        journal.load_forward_pool_deltas(Chain::Base, 200, 215),
+        Err(PoolStateError::JournalIntegrity(_))
+    ));
+    assert!(matches!(
+        journal.load_forward_pool_deltas(Chain::Base, 0, 15),
+        Err(PoolStateError::JournalIntegrity(_))
+    ));
+
+    let mixed_optional = journal
+        .plan_rollback_to_block_with_aux(
+            Chain::Base,
+            155,
+            synthetic_block_hash(155, 0xB1),
+            AuxDeltaPresencePolicy::Optional,
+        )
+        .expect("mixed aux range must succeed under Optional policy");
+    assert_eq!(mixed_optional.len(), 54);
+    for item in &mixed_optional {
+        let expected = (item.delta.block_number >= 160)
+            .then(|| format!("aux-{}", item.delta.block_number).into_bytes());
+        assert_eq!(item.aux_bytes, expected);
+    }
+    assert!(matches!(
+        journal.plan_rollback_to_block_with_aux(
+            Chain::Base,
+            155,
+            synthetic_block_hash(155, 0xB1),
+            AuxDeltaPresencePolicy::RequirePresent,
+        ),
+        Err(PoolStateError::JournalIntegrity(_))
+    ));
+    let all_aux_present = journal
+        .plan_rollback_to_block_with_aux(
+            Chain::Base,
+            159,
+            synthetic_block_hash(159, 0xB1),
+            AuxDeltaPresencePolicy::RequirePresent,
+        )
+        .expect("160..=209 all have aux rows so RequirePresent must succeed");
+    assert_eq!(all_aux_present.len(), 50);
+}
