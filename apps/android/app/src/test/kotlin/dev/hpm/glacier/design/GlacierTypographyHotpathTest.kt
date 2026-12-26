@@ -4,13 +4,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
 import java.util.Random
+import java.util.regex.Matcher
+import java.util.regex.Pattern
 
 /**
  * Exhaustive differential verification for [GlacierAmountFormatter]'s zero-regex monetary prose
  * redactor and single-buffer integer formatters:
- * - 100% character-for-character parity against the original `MONETARY_PROSE_REGEX` across
- *   handcrafted adversarial edge cases + 2,500 randomized prose strings (all 14 currencies,
- *   magnitude suffixes, separators, word boundaries, whitespace variants).
+ * - 100% character-for-character parity against the original `MONETARY_PROSE_REGEX` compiled with
+ *   `Pattern.UNICODE_CHARACTER_CLASS` (matching Android's ICU Unicode `\d`, `\s`, `\w`, `\b`
+ *   semantics) across exhaustive BMP char-class checks (`0x0000..0xFFFF`), Unicode & supplementary
+ *   digit/whitespace/word-boundary cases, handcrafted adversarial edge cases, and 3,500+
+ *   randomized ASCII + Unicode prose strings.
  * - Reference identity (`assertSame`, zero heap allocation) on non-monetary operational prose.
  * - 12,000+ numeric formatter checks covering `Long.MIN_VALUE`, `Long.MAX_VALUE`, `0`, negatives,
  *   `en-US` / `de-CH` / `fr-CH` / `de-DE`, `formatRawUnits`, `formatBps`, `formatHealthFactorBps`,
@@ -18,13 +22,16 @@ import java.util.Random
  */
 class GlacierTypographyHotpathTest {
 
-    private val oracleMonetaryRegex = Regex(
+    private val oracleMonetaryPattern: Pattern = Pattern.compile(
         """(?:\$\s?\d[\d,'’._]*[kKmMbB]?|\b\d[\d,'’._]*[kKmMbB]?\s?(?:USDC|USDT|DAI|ETH|WETH|stETH|wstETH|WBTC|cbBTC|USDe|sUSDe|USD|EUR|CHF)\b)""",
+        Pattern.UNICODE_CHARACTER_CLASS,
     )
+
+    private val escapedMask: String = Matcher.quoteReplacement(GlacierAmountFormatter.PRIVACY_MASK)
 
     private fun oracleRedact(text: String, redacted: Boolean): String {
         if (!redacted || text.isBlank()) return text
-        return oracleMonetaryRegex.replace(text, GlacierAmountFormatter.PRIVACY_MASK)
+        return oracleMonetaryPattern.matcher(text).replaceAll(escapedMask)
     }
 
     private fun oracleGroupDigits(digits: String, separator: Char): String {
@@ -169,8 +176,139 @@ class GlacierTypographyHotpathTest {
             val expected = oracleRedact(text, true)
             val actual = GlacierAmountFormatter.redactMonetaryProse(text, true)
             assertEquals("Fuzz #$caseIdx mismatch on '$text'", expected, actual)
-            if (actual == text && !oracleMonetaryRegex.containsMatchIn(text)) {
+            if (actual == text && !oracleMonetaryPattern.matcher(text).find()) {
                 assertSame("Fuzz #$caseIdx non-match should return original ref", text, actual)
+            }
+        }
+    }
+
+    @Test
+    fun monetaryProseRedactionPreservesAndroidIcuUnicodeSemantics() {
+        val mathBold123 = "\uD835\uDFCF\uD835\uDFD0\uD835\uDFD1" // 𝟏𝟐𝟑
+        val mathBoldA = "\uD835\uDC00" // 𝐀
+        val rocket = "\uD83D\uDE80" // 🚀
+
+        val unicodeCases = listOf(
+            // Non-breaking & Unicode whitespace between amount and currency / after '$'
+            "100\u00A0USDC" to GlacierAmountFormatter.PRIVACY_MASK,
+            "100\u202FCHF" to GlacierAmountFormatter.PRIVACY_MASK,
+            "100\u3000WBTC" to GlacierAmountFormatter.PRIVACY_MASK,
+            "1\u2019250.00\u00A0ETH" to GlacierAmountFormatter.PRIVACY_MASK,
+            "\u2212428\u2019910.40\u202FCHF" to "\u2212${GlacierAmountFormatter.PRIVACY_MASK}",
+            "$\u00A0142,000" to GlacierAmountFormatter.PRIVACY_MASK,
+            "$\u202F99.5k" to GlacierAmountFormatter.PRIVACY_MASK,
+            "$\u00A0\u00A0100\u00A0USDC" to "$\u00A0\u00A0${GlacierAmountFormatter.PRIVACY_MASK}",
+            // Arabic-Indic, Devanagari, fullwidth, mixed, and supplementary decimal digits
+            "$\u0661\u0662\u0663" to GlacierAmountFormatter.PRIVACY_MASK, // $١٢٣
+            "$1\u06623" to GlacierAmountFormatter.PRIVACY_MASK, // $1٢3
+            "\u0661\u0662\u0663\u00A0USDC" to GlacierAmountFormatter.PRIVACY_MASK,
+            "\u0967\u0968\u0969.\u096A\u096B\u202FETH" to GlacierAmountFormatter.PRIVACY_MASK,
+            "\uFF11,\uFF12\uFF13\uFF14\u3000USD" to GlacierAmountFormatter.PRIVACY_MASK,
+            "\$\$$mathBold123" to "\$${GlacierAmountFormatter.PRIVACY_MASK}",
+            "\$$mathBold123" to GlacierAmountFormatter.PRIVACY_MASK,
+            "\$1\uD835\uDFD03" to GlacierAmountFormatter.PRIVACY_MASK,
+            "${mathBold123}.45\u00A0ETH" to GlacierAmountFormatter.PRIVACY_MASK,
+            "${mathBold123}k\u202FUSDC" to GlacierAmountFormatter.PRIVACY_MASK,
+            // Currency prefixes not in original pattern stay unmasked, suffixed EUR is masked
+            "$1,234.56" to GlacierAmountFormatter.PRIVACY_MASK,
+            "\u20AC\u0665\u0660\u0660" to "\u20AC\u0665\u0660\u0660", // €٥٠٠
+            "\u0665\u0660\u0660\u00A0EUR" to GlacierAmountFormatter.PRIVACY_MASK,
+            // Unicode word boundaries (\b): accented letters, combining marks, Join_Control, supplementary letters vs emoji
+            "caf\u00E9100 USDC" to "caf\u00E9100 USDC",
+            "100 USDC\u00E9" to "100 USDC\u00E9",
+            "e\u0301100 USDC" to "e\u0301100 USDC",
+            "100 USDC\u0301" to "100 USDC\u0301",
+            "${mathBoldA}100 USDC" to "${mathBoldA}100 USDC",
+            "100 USDC${mathBoldA}" to "100 USDC${mathBoldA}",
+            "${mathBoldA}${mathBold123} USDC" to "${mathBoldA}${mathBold123} USDC",
+            "${rocket}100 USDC" to "${rocket}${GlacierAmountFormatter.PRIVACY_MASK}",
+            "100 USDC${rocket}" to "${GlacierAmountFormatter.PRIVACY_MASK}${rocket}",
+            "100 USDC\u200C" to "100 USDC\u200C",
+            "\u200D100 USDC" to "\u200D100 USDC",
+            "100\u00A0USDC\u2014safe" to "${GlacierAmountFormatter.PRIVACY_MASK}\u2014safe",
+            // Unpaired surrogates behave identically to Pattern.UNICODE_CHARACTER_CLASS
+            "\uD835100 USDC" to "\uD835${GlacierAmountFormatter.PRIVACY_MASK}",
+            "\uDC00100 USDC" to "\uDC00${GlacierAmountFormatter.PRIVACY_MASK}",
+            "100 USDC\uD835" to "${GlacierAmountFormatter.PRIVACY_MASK}\uD835",
+            "100 USDC\uDC00" to "${GlacierAmountFormatter.PRIVACY_MASK}\uDC00",
+            "$\uD835100" to "$\uD835100",
+            "$\uDC00100" to "$\uDC00100",
+            // Mixed real-world notification prose
+            "Sentinel alert: 1\u2019250.00\u00A0USDC & \$\u0661\u0662\u0663 (100\u202FCHF) vs caf\u00E9100 ETH" to
+                "Sentinel alert: ${GlacierAmountFormatter.PRIVACY_MASK} & ${GlacierAmountFormatter.PRIVACY_MASK} (${GlacierAmountFormatter.PRIVACY_MASK}) vs caf\u00E9100 ETH",
+        )
+        for ((input, expectedHardcoded) in unicodeCases) {
+            val oracle = oracleRedact(input, true)
+            val actual = GlacierAmountFormatter.redactMonetaryProse(input, true)
+            assertEquals("Oracle mismatch on Unicode input '$input'", oracle, expectedHardcoded)
+            assertEquals("Scanner mismatch on Unicode input '$input'", oracle, actual)
+            assertEquals("Unredacted mismatch on Unicode input '$input'", input, GlacierAmountFormatter.redactMonetaryProse(input, false))
+            if (!oracleMonetaryPattern.matcher(input).find()) {
+                assertSame("Non-matching Unicode input should return original ref: '$input'", input, actual)
+            }
+        }
+
+        // Exhaustive BMP character-class differential verification across all 63,488 scalar BMP
+        // code points for \d, \s, leading \b, and trailing \b.
+        for (cp in 0..0xFFFF) {
+            if (cp in 0xD800..0xDFFF) continue
+            val ch = cp.toChar()
+            val sDigitDollar = "$$ch"
+            assertEquals("BMP \\d($) mismatch at U+${cp.toString(16)}", oracleRedact(sDigitDollar, true), GlacierAmountFormatter.redactMonetaryProse(sDigitDollar, true))
+            val sDigitCurr = "${ch} USDC"
+            assertEquals("BMP \\d(curr) mismatch at U+${cp.toString(16)}", oracleRedact(sDigitCurr, true), GlacierAmountFormatter.redactMonetaryProse(sDigitCurr, true))
+            val sSpaceDollar = "$${ch}100"
+            assertEquals("BMP \\s($) mismatch at U+${cp.toString(16)}", oracleRedact(sSpaceDollar, true), GlacierAmountFormatter.redactMonetaryProse(sSpaceDollar, true))
+            val sSpaceCurr = "100${ch}USDC"
+            assertEquals("BMP \\s(curr) mismatch at U+${cp.toString(16)}", oracleRedact(sSpaceCurr, true), GlacierAmountFormatter.redactMonetaryProse(sSpaceCurr, true))
+            val sWordBefore = "${ch}100 USDC"
+            assertEquals("BMP \\b(before) mismatch at U+${cp.toString(16)}", oracleRedact(sWordBefore, true), GlacierAmountFormatter.redactMonetaryProse(sWordBefore, true))
+            val sWordAfter = "100 USDC${ch}"
+            assertEquals("BMP \\b(after) mismatch at U+${cp.toString(16)}", oracleRedact(sWordAfter, true), GlacierAmountFormatter.redactMonetaryProse(sWordAfter, true))
+        }
+
+        // Supplementary code points: digits, letters, combining marks, symbols/emoji
+        val supplementarySamples = intArrayOf(
+            0x104A0, 0x104A9, // Osmanya digits
+            0x1D7CE, 0x1D7D8, 0x1D7FF, // Mathematical digits
+            0x1D400, 0x10400, // Supplementary letters
+            0x1D165, 0x1D167, // Supplementary combining marks
+            0x1F680, 0x1F4B0, // Emoji non-word
+        )
+        for (cp in supplementarySamples) {
+            val s = String(Character.toChars(cp))
+            for (probe in listOf("$$s", "${s} USDC", "\$1${s}2", "${s}100 USDC", "100 USDC${s}", "1${s}0\u00A0CHF")) {
+                assertEquals("Supplementary U+${cp.toString(16)} mismatch on '$probe'", oracleRedact(probe, true), GlacierAmountFormatter.redactMonetaryProse(probe, true))
+            }
+        }
+
+        // 1,000 randomized Unicode prose fuzz cases
+        val unicodeDigits = arrayOf("1", "0", "\u0661", "\u0662", "\u0663", "\u0967", "\uFF15", mathBold123)
+        val unicodeSpaces = arrayOf("", " ", "\u00A0", "\u202F", "\u2009", "\u3000", "\u0085", "\u2028", "\u00A0\u202F")
+        val unicodeBounds = arrayOf("", " ", "\u2014", "caf\u00E9", "e\u0301", mathBoldA, rocket, "\u200C", "\u200D", "_")
+        val currencies = arrayOf("USDC", "CHF", "ETH", "WBTC", "EUR", "USD", "stETH", "USDX")
+        val rng = Random(0x01C0_DE24L)
+        for (idx in 0 until 1_000) {
+            val sb = StringBuilder()
+            repeat(1 + rng.nextInt(4)) {
+                sb.append(unicodeBounds[rng.nextInt(unicodeBounds.size)])
+                if (rng.nextBoolean()) sb.append('$')
+                sb.append(unicodeSpaces[rng.nextInt(unicodeSpaces.size)])
+                repeat(1 + rng.nextInt(3)) {
+                    sb.append(unicodeDigits[rng.nextInt(unicodeDigits.size)])
+                    if (rng.nextInt(4) == 0) sb.append(if (rng.nextBoolean()) '\u2019' else '.')
+                }
+                if (rng.nextInt(3) == 0) sb.append('k')
+                sb.append(unicodeSpaces[rng.nextInt(unicodeSpaces.size)])
+                if (rng.nextBoolean()) sb.append(currencies[rng.nextInt(currencies.size)])
+                sb.append(unicodeBounds[rng.nextInt(unicodeBounds.size)])
+            }
+            val text = sb.toString()
+            val expected = oracleRedact(text, true)
+            val actual = GlacierAmountFormatter.redactMonetaryProse(text, true)
+            assertEquals("Unicode fuzz #$idx mismatch on '$text'", expected, actual)
+            if (actual == text && !oracleMonetaryPattern.matcher(text).find()) {
+                assertSame("Unicode fuzz #$idx non-match should return original ref", text, actual)
             }
         }
     }

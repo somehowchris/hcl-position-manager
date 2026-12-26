@@ -252,10 +252,12 @@ object GlacierAmountFormatter {
 
     /**
      * Masks monetary amounts embedded inside human-readable prose (`$142,000`, `50,000.00 USDC`,
-     * `2.45 ETH`) when privacy redaction is active (`P2-13`), preserving non-monetary operational
-     * facts (timings, block counts, basis points).
+     * `2.45 ETH`, `100\u00A0USDC`, `100\u202FCHF`, `$١٢٣`) when privacy redaction is active
+     * (`P2-13`), preserving non-monetary operational facts (timings, block counts, basis points).
      *
-     * Implemented as a single-pass O(N) zero-regex scanner returning the original [text] reference
+     * Implemented as a single-pass O(N) zero-regex scanner with an inline ASCII fast path and
+     * full Android/ICU Unicode character-class parity (`\d`, `\s`, `\w`, `\b`, including
+     * supplementary decimal digits and word characters), returning the original [text] reference
      * with zero heap allocations whenever no monetary pattern matches.
      */
     fun redactMonetaryProse(text: String, redacted: Boolean): String {
@@ -271,11 +273,9 @@ object GlacierAmountFormatter {
                 if (p < len && isRegexWhitespace(text[p])) {
                     p += 1
                 }
-                if (p < len && isAsciiDigit(text[p])) {
-                    p += 1
-                    while (p < len && isNumberBodyChar(text[p])) {
-                        p += 1
-                    }
+                val firstDigitLen = digitCharCountAt(text, p, len)
+                if (firstDigitLen > 0) {
+                    p = scanNumberBodyEnd(text, p + firstDigitLen, len)
                     if (p < len && isMagnitudeSuffix(text[p])) {
                         p += 1
                     }
@@ -289,35 +289,49 @@ object GlacierAmountFormatter {
                     continue
                 }
                 i += 1
-            } else if (isAsciiDigit(ch) && (i == 0 || !isRegexWordChar(text[i - 1]))) {
-                var bodyEnd = i + 1
-                while (bodyEnd < len && isNumberBodyChar(text[bodyEnd])) {
-                    bodyEnd += 1
-                }
-                var p = bodyEnd
-                if (p < len && isMagnitudeSuffix(text[p])) {
-                    p += 1
-                }
-                if (p < len && isRegexWhitespace(text[p])) {
-                    p += 1
-                }
-                val matchEnd = if (p < len) matchCurrencyTokenEnd(text, p, len) else -1
-                if (matchEnd >= 0) {
-                    val out = sb ?: StringBuilder(len).also { sb = it }
-                    if (lastCopied < i) {
-                        out.append(text, lastCopied, i)
-                    }
-                    out.append(PRIVACY_MASK)
-                    lastCopied = matchEnd
-                    i = matchEnd
+                continue
+            }
+            val firstDigitLen = if (ch.code < 0x80) {
+                if (ch in '0'..'9') {
+                    1
+                } else {
+                    i += 1
                     continue
                 }
-                // Safe O(N) skip: no character in [i, bodyEnd) is '$', and any digit inside
-                // [i, bodyEnd) terminates its greedy number-body scan at the exact same bodyEnd.
-                i = bodyEnd
             } else {
-                i += 1
+                val dLen = unicodeDigitCharCountAt(text, i, ch, len)
+                if (dLen == 0) {
+                    i += if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(text[i + 1])) 2 else 1
+                    continue
+                }
+                dLen
             }
+            if (isRegexWordCharBefore(text, i)) {
+                i += firstDigitLen
+                continue
+            }
+            val bodyEnd = scanNumberBodyEnd(text, i + firstDigitLen, len)
+            var p = bodyEnd
+            if (p < len && isMagnitudeSuffix(text[p])) {
+                p += 1
+            }
+            if (p < len && isRegexWhitespace(text[p])) {
+                p += 1
+            }
+            val matchEnd = if (p < len) matchCurrencyTokenEnd(text, p, len) else -1
+            if (matchEnd >= 0) {
+                val out = sb ?: StringBuilder(len).also { sb = it }
+                if (lastCopied < i) {
+                    out.append(text, lastCopied, i)
+                }
+                out.append(PRIVACY_MASK)
+                lastCopied = matchEnd
+                i = matchEnd
+                continue
+            }
+            // Safe O(N) skip: no character in [i, bodyEnd) is '$', and any digit inside
+            // [i, bodyEnd) terminates its greedy number-body scan at the exact same bodyEnd.
+            i = bodyEnd
         }
         val result = sb ?: return text
         if (lastCopied < len) {
@@ -492,16 +506,104 @@ object GlacierAmountFormatter {
         }
     }
 
-    private fun isAsciiDigit(c: Char): Boolean = c in '0'..'9'
+    private fun scanNumberBodyEnd(text: String, start: Int, len: Int): Int {
+        var p = start
+        while (p < len) {
+            val c = text[p]
+            if (c.code < 0x80) {
+                if ((c in '0'..'9') || c == ',' || c == '\'' || c == '.' || c == '_') {
+                    p += 1
+                } else {
+                    break
+                }
+            } else if (c == '\u2019') {
+                p += 1
+            } else {
+                val dLen = unicodeDigitCharCountAt(text, p, c, len)
+                if (dLen > 0) {
+                    p += dLen
+                } else {
+                    break
+                }
+            }
+        }
+        return p
+    }
 
-    private fun isRegexWhitespace(c: Char): Boolean =
-        c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000B' || c == '\u000C'
+    private fun digitCharCountAt(text: String, pos: Int, len: Int): Int {
+        if (pos >= len) return 0
+        val c = text[pos]
+        return if (c.code < 0x80) {
+            if (c in '0'..'9') 1 else 0
+        } else {
+            unicodeDigitCharCountAt(text, pos, c, len)
+        }
+    }
 
-    private fun isRegexWordChar(c: Char): Boolean =
+    private fun unicodeDigitCharCountAt(text: String, pos: Int, firstChar: Char, len: Int): Int {
+        if (Character.isHighSurrogate(firstChar)) {
+            if (pos + 1 >= len) return 0
+            val low = text[pos + 1]
+            if (!Character.isLowSurrogate(low)) return 0
+            val cp = Character.toCodePoint(firstChar, low)
+            return if (Character.getType(cp) == Character.DECIMAL_DIGIT_NUMBER.toInt()) 2 else 0
+        }
+        return if (Character.getType(firstChar.code) == Character.DECIMAL_DIGIT_NUMBER.toInt()) 1 else 0
+    }
+
+    private fun isRegexWhitespace(c: Char): Boolean {
+        if (c.code < 0x80) {
+            return c == ' ' || (c in '\t'..'\r')
+        }
+        return c == '\u0085' ||
+            c == '\u00A0' ||
+            c == '\u1680' ||
+            (c in '\u2000'..'\u200A') ||
+            c == '\u2028' ||
+            c == '\u2029' ||
+            c == '\u202F' ||
+            c == '\u205F' ||
+            c == '\u3000'
+    }
+
+    private fun isAsciiWordChar(c: Char): Boolean =
         (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
 
-    private fun isNumberBodyChar(c: Char): Boolean =
-        (c in '0'..'9') || c == ',' || c == '\'' || c == '\u2019' || c == '.' || c == '_'
+    private fun isUnicodeWordCodePoint(cp: Int): Boolean {
+        val type = Character.getType(cp)
+        return Character.isAlphabetic(cp) ||
+            type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt() ||
+            type == Character.DECIMAL_DIGIT_NUMBER.toInt() ||
+            type == Character.CONNECTOR_PUNCTUATION.toInt() ||
+            cp == 0x200C ||
+            cp == 0x200D
+    }
+
+    private fun isRegexWordCharBefore(text: String, index: Int): Boolean {
+        if (index <= 0) return false
+        val prev = text[index - 1]
+        if (prev.code < 0x80) return isAsciiWordChar(prev)
+        val cp = if (Character.isLowSurrogate(prev) && index >= 2 && Character.isHighSurrogate(text[index - 2])) {
+            Character.toCodePoint(text[index - 2], prev)
+        } else {
+            prev.code
+        }
+        return isUnicodeWordCodePoint(cp)
+    }
+
+    private fun isRegexWordCharAt(text: String, index: Int, len: Int): Boolean {
+        if (index >= len) return false
+        val c = text[index]
+        if (c.code < 0x80) return isAsciiWordChar(c)
+        val cp = if (Character.isHighSurrogate(c) && index + 1 < len && Character.isLowSurrogate(text[index + 1])) {
+            Character.toCodePoint(c, text[index + 1])
+        } else {
+            c.code
+        }
+        return isUnicodeWordCodePoint(cp)
+    }
 
     private fun isMagnitudeSuffix(c: Char): Boolean =
         c == 'k' || c == 'K' || c == 'm' || c == 'M' || c == 'b' || c == 'B'
@@ -510,7 +612,7 @@ object GlacierAmountFormatter {
         val end = pos + token.length
         if (end > len) return -1
         if (!text.regionMatches(pos, token, 0, token.length)) return -1
-        return if (end == len || !isRegexWordChar(text[end])) end else -1
+        return if (!isRegexWordCharAt(text, end, len)) end else -1
     }
 
     private fun matchCurrencyTokenEnd(text: String, pos: Int, len: Int): Int = when (text[pos]) {
