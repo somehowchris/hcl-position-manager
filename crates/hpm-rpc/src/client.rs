@@ -579,19 +579,118 @@ impl ErpcClient {
         chain: Chain,
         tx_hash: B256,
     ) -> Result<Option<CanonicalReceipt>, RpcError> {
-        let invalid = |detail| RpcError::InvalidReceipt {
-            chain,
-            tx_hash,
-            detail,
-        };
         if tx_hash.is_zero() {
-            return Err(invalid("zero transaction hash"));
+            return Err(RpcError::InvalidReceipt {
+                chain,
+                tx_hash,
+                detail: "zero transaction hash",
+            });
         }
         let receipt: Option<TransactionReceipt> = self
             .request(chain, "eth_getTransactionReceipt", (tx_hash,))
             .await?;
         let Some(receipt) = receipt else {
             return Ok(None);
+        };
+        self.verify_receipt_canonical(chain, tx_hash, receipt)
+            .await
+            .map(Some)
+    }
+
+    /// Probes `tx_hashes` in bounded concurrent single-call `eth_getTransactionReceipt` requests
+    /// and returns the FIRST index-order match after revalidating its canonical block inclusion.
+    ///
+    /// Preserves exact serial-loop semantics across `0..tx_hashes.len()` for validation
+    /// (`B256::ZERO` -> [`RpcError::InvalidReceipt`]), RPC failures, and canonical verification:
+    /// an earlier index's receipt short-circuits before any later index's error is observed, an
+    /// earlier index's error surfaces before any later index's receipt, and canonical block
+    /// verification (`fetch_block_by_hash` + live canonicality check) runs ONLY on the first
+    /// matched receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidReceipt`], [`RpcError::ReorgDetected`], or an upstream read
+    /// error matching sequential calls to [`Self::get_receipt_canonical`].
+    pub async fn get_first_canonical_receipt_in_order(
+        &self,
+        chain: Chain,
+        tx_hashes: &[B256],
+    ) -> Result<Option<(B256, CanonicalReceipt)>, RpcError> {
+        match tx_hashes {
+            [] => return Ok(None),
+            [single] => {
+                let tx_hash = *single;
+                return self
+                    .get_receipt_canonical(chain, tx_hash)
+                    .await
+                    .map(|opt| opt.map(|canonical| (tx_hash, canonical)));
+            }
+            _ => {}
+        }
+
+        let mut slots: Vec<Option<Result<Option<TransactionReceipt>, RpcError>>> =
+            std::iter::repeat_with(|| None)
+                .take(tx_hashes.len())
+                .collect();
+        let mut next_index = 0_usize;
+
+        let mut probes = stream::iter(tx_hashes.iter().copied().enumerate())
+            .map(|(idx, tx_hash)| async move {
+                if tx_hash.is_zero() {
+                    return (
+                        idx,
+                        Err(RpcError::InvalidReceipt {
+                            chain,
+                            tx_hash,
+                            detail: "zero transaction hash",
+                        }),
+                    );
+                }
+                let res: Result<Option<TransactionReceipt>, RpcError> = self
+                    .request(chain, "eth_getTransactionReceipt", (tx_hash,))
+                    .await;
+                (idx, res)
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some((idx, res)) = probes.next().await {
+            if let Some(slot) = slots.get_mut(idx) {
+                *slot = Some(res);
+            }
+            while let Some(ready) = slots.get_mut(next_index).and_then(Option::take) {
+                let tx_hash = tx_hashes.get(next_index).copied().unwrap_or(B256::ZERO);
+                match ready {
+                    Err(err) => {
+                        drop(probes);
+                        return Err(err);
+                    }
+                    Ok(None) => {
+                        next_index = next_index.saturating_add(1);
+                    }
+                    Ok(Some(receipt)) => {
+                        drop(probes);
+                        let canonical = self
+                            .verify_receipt_canonical(chain, tx_hash, receipt)
+                            .await?;
+                        return Ok(Some((tx_hash, canonical)));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn verify_receipt_canonical(
+        &self,
+        chain: Chain,
+        tx_hash: B256,
+        receipt: TransactionReceipt,
+    ) -> Result<CanonicalReceipt, RpcError> {
+        let invalid = |detail| RpcError::InvalidReceipt {
+            chain,
+            tx_hash,
+            detail,
         };
         if receipt.transaction_hash != tx_hash {
             return Err(invalid("returned transaction hash differs from request"));
@@ -612,7 +711,7 @@ impl ErpcClient {
         }
         self.telemetry.inc_canonical_checks();
         self.check_header_matches_live(&header, &live).await?;
-        Ok(Some(CanonicalReceipt { receipt, header }))
+        Ok(CanonicalReceipt { receipt, header })
     }
 
     /// Looks up canonical receipts for every unique transaction hash in `tx_hashes` in at most
@@ -3416,5 +3515,551 @@ mod tests {
                 "hot entry {hot} must survive bounded 25% partial eviction"
             );
         }
+    }
+
+    #[derive(Clone)]
+    enum MockReceiptAction {
+        Pending,
+        Receipt {
+            reported_tx_hash: B256,
+            block_hash: B256,
+            block_number: u64,
+        },
+        RpcError(&'static str),
+    }
+
+    struct ReceiptMockConfig {
+        actions: BTreeMap<B256, MockReceiptAction>,
+        block_by_hash: BTreeMap<B256, (u64, B256)>,
+        canonical_hash_by_number: BTreeMap<u64, B256>,
+        receipt_delay_ms: u64,
+        delay_overrides: BTreeMap<B256, u64>,
+    }
+
+    struct ReceiptMockHandle {
+        client: ErpcClient,
+        receipt_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        block_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    fn mock_block_json(block_number: u64, block_hash: B256) -> serde_json::Value {
+        serde_json::json!({
+            "number": format!("{block_number:#x}"),
+            "hash": format!("{block_hash:#x}"),
+            "parentHash": format!("{:#x}", B256::repeat_byte(0x01)),
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x0000000000000000000000000000000000000000",
+            "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": "0x6553f100",
+            "baseFeePerGas": "0x3b9aca00",
+            "transactions": [],
+            "uncles": []
+        })
+    }
+
+    fn mock_receipt_json(tx_hash: B256, block_hash: B256, block_number: u64) -> serde_json::Value {
+        serde_json::json!({
+            "transactionHash": format!("{tx_hash:#x}"),
+            "transactionIndex": "0x0",
+            "blockHash": format!("{block_hash:#x}"),
+            "blockNumber": format!("{block_number:#x}"),
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "cumulativeGasUsed": "0x5208",
+            "effectiveGasPrice": "0x3b9aca00",
+            "gasUsed": "0x5208",
+            "contractAddress": null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "status": "0x1",
+            "type": "0x2"
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process HTTP/1.1 keep-alive JSON-RPC mock server for concurrent receipt tests"
+    )]
+    async fn spawn_receipt_mock(cfg: ReceiptMockConfig) -> ReceiptMockHandle {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let cfg = Arc::new(cfg);
+        let receipt_calls = Arc::new(AtomicUsize::new(0));
+        let block_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind receipt mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let rc_srv = Arc::clone(&receipt_calls);
+        let bc_srv = Arc::clone(&block_calls);
+        let if_srv = Arc::clone(&in_flight);
+        let mf_srv = Arc::clone(&max_in_flight);
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cfg = Arc::clone(&cfg);
+                let rc = Arc::clone(&rc_srv);
+                let bc = Arc::clone(&bc_srv);
+                let in_fl = Arc::clone(&if_srv);
+                let max_fl = Arc::clone(&mf_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut content_len = 0_usize;
+                        loop {
+                            let mut line = String::new();
+                            let Ok(n) = reader.read_line(&mut line).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0_u8; content_len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let resp_val = match method {
+                            "eth_getTransactionReceipt" => {
+                                let _ = rc.fetch_add(1, Ordering::SeqCst);
+                                let cur = in_fl.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                                let _ = max_fl.fetch_max(cur, Ordering::SeqCst);
+                                let raw_hash = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let parsed = raw_hash.parse::<B256>().unwrap_or(B256::ZERO);
+                                let wait_ms = cfg
+                                    .delay_overrides
+                                    .get(&parsed)
+                                    .copied()
+                                    .unwrap_or(cfg.receipt_delay_ms);
+                                if wait_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                }
+                                let _ = in_fl.fetch_sub(1, Ordering::SeqCst);
+                                match cfg.actions.get(&parsed) {
+                                    Some(MockReceiptAction::Receipt {
+                                        reported_tx_hash,
+                                        block_hash,
+                                        block_number,
+                                    }) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": mock_receipt_json(*reported_tx_hash, *block_hash, *block_number)
+                                    }),
+                                    Some(MockReceiptAction::RpcError(msg)) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": msg }
+                                    }),
+                                    Some(MockReceiptAction::Pending) | None => {
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                                    }
+                                }
+                            }
+                            "eth_getBlockByHash" => {
+                                let _ = bc.fetch_add(1, Ordering::SeqCst);
+                                let raw_hash = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let parsed = raw_hash.parse::<B256>().unwrap_or(B256::ZERO);
+                                let res = cfg
+                                    .block_by_hash
+                                    .get(&parsed)
+                                    .map_or(Value::Null, |&(num, hash)| mock_block_json(num, hash));
+                                json!({ "jsonrpc": "2.0", "id": id, "result": res })
+                            }
+                            "eth_getBlockByNumber" => {
+                                let _ = bc.fetch_add(1, Ordering::SeqCst);
+                                let tag = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x0");
+                                let num = u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                                    .unwrap_or(0);
+                                let res = cfg
+                                    .canonical_hash_by_number
+                                    .get(&num)
+                                    .map_or(Value::Null, |&hash| mock_block_json(num, hash));
+                                json!({ "jsonrpc": "2.0", "id": id, "result": res })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                        };
+                        let resp_bytes = resp_val.to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_bytes}",
+                            resp_bytes.len()
+                        );
+                        if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock url");
+        let erpc_cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("mock erpc config");
+        ReceiptMockHandle {
+            client: ErpcClient::new(erpc_cfg).expect("mock erpc client"),
+            receipt_calls,
+            block_calls,
+            max_in_flight,
+            server,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_first_canonical_receipt_in_order_oldest_of_16_runs_in_one_concurrent_wave() {
+        use std::sync::atomic::Ordering;
+
+        let block_hash = B256::repeat_byte(0xAA);
+        let block_number = 26_515_168_u64;
+        let hashes: Vec<B256> = (1_u8..=16).map(B256::repeat_byte).collect();
+        let oldest = *hashes.last().expect("oldest hash");
+
+        let mut actions = BTreeMap::new();
+        for &h in &hashes {
+            let _ = actions.insert(h, MockReceiptAction::Pending);
+        }
+        let _ = actions.insert(
+            oldest,
+            MockReceiptAction::Receipt {
+                reported_tx_hash: oldest,
+                block_hash,
+                block_number,
+            },
+        );
+        let mock = spawn_receipt_mock(ReceiptMockConfig {
+            actions,
+            block_by_hash: BTreeMap::from([(block_hash, (block_number, block_hash))]),
+            canonical_hash_by_number: BTreeMap::from([(block_number, block_hash)]),
+            receipt_delay_ms: 15,
+            delay_overrides: BTreeMap::new(),
+        })
+        .await;
+
+        let found = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &hashes)
+            .await
+            .expect("concurrent lookup succeeds")
+            .expect("oldest attempt confirmed");
+        assert_eq!(found.0, oldest, "must return oldest matching attempt hash");
+        assert_eq!(
+            found.1.header.block_hash, block_hash,
+            "canonical header must match receipt block hash"
+        );
+        assert_eq!(
+            mock.receipt_calls.load(Ordering::SeqCst),
+            16,
+            "must probe all 16 attempts"
+        );
+        assert_eq!(
+            mock.block_calls.load(Ordering::SeqCst),
+            2,
+            "canonical block verification must execute strictly once for the matched receipt"
+        );
+        assert!(
+            mock.max_in_flight.load(Ordering::SeqCst) >= 8,
+            "16 receipt probes must execute concurrently in a single bounded wave"
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_first_canonical_receipt_in_order_newest_confirms_despite_older_error_or_zero() {
+        use std::sync::atomic::Ordering;
+
+        let block_hash = B256::repeat_byte(0xBB);
+        let block_number = 100_u64;
+        let newest = B256::repeat_byte(0x01);
+        let older_err = B256::repeat_byte(0x02);
+        let older_also_confirmed = B256::repeat_byte(0x03);
+
+        // Even when `newest` finishes SLOWER than `older_err` (RPC error) and `B256::ZERO`
+        // (synchronous validation error), index 0 MUST win with exact serial precedence!
+        let mock = spawn_receipt_mock(ReceiptMockConfig {
+            actions: BTreeMap::from([
+                (
+                    newest,
+                    MockReceiptAction::Receipt {
+                        reported_tx_hash: newest,
+                        block_hash,
+                        block_number,
+                    },
+                ),
+                (older_err, MockReceiptAction::RpcError("upstream timeout")),
+                (
+                    older_also_confirmed,
+                    MockReceiptAction::Receipt {
+                        reported_tx_hash: older_also_confirmed,
+                        block_hash,
+                        block_number,
+                    },
+                ),
+            ]),
+            block_by_hash: BTreeMap::from([(block_hash, (block_number, block_hash))]),
+            canonical_hash_by_number: BTreeMap::from([(block_number, block_hash)]),
+            receipt_delay_ms: 0,
+            delay_overrides: BTreeMap::from([(newest, 20)]),
+        })
+        .await;
+
+        let hashes = [newest, older_err, B256::ZERO, older_also_confirmed];
+        let found = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &hashes)
+            .await
+            .expect("earlier receipt must mask later attempt errors")
+            .expect("newest attempt confirmed");
+        assert_eq!(
+            found.0, newest,
+            "newest attempt (index 0) must take precedence over later errors and receipts"
+        );
+        assert_eq!(
+            mock.block_calls.load(Ordering::SeqCst),
+            2,
+            "canonical verification must run ONLY on index 0, never on later matched attempts"
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_first_canonical_receipt_in_order_earlier_error_surfaces_before_later_receipt() {
+        use std::sync::atomic::Ordering;
+
+        let block_hash = B256::repeat_byte(0xCC);
+        let block_number = 200_u64;
+        let h_pending = B256::repeat_byte(0x11);
+        let h_err = B256::repeat_byte(0x22);
+        let h_receipt = B256::repeat_byte(0x33);
+
+        // Even when `h_receipt` (index 2) finishes faster than `h_err` (index 1), index 1's RPC
+        // error MUST surface before index 2's receipt is accepted or block-verified!
+        let mock = spawn_receipt_mock(ReceiptMockConfig {
+            actions: BTreeMap::from([
+                (h_pending, MockReceiptAction::Pending),
+                (h_err, MockReceiptAction::RpcError("node overloaded")),
+                (
+                    h_receipt,
+                    MockReceiptAction::Receipt {
+                        reported_tx_hash: h_receipt,
+                        block_hash,
+                        block_number,
+                    },
+                ),
+            ]),
+            block_by_hash: BTreeMap::from([(block_hash, (block_number, block_hash))]),
+            canonical_hash_by_number: BTreeMap::from([(block_number, block_hash)]),
+            receipt_delay_ms: 0,
+            delay_overrides: BTreeMap::from([(h_err, 20)]),
+        })
+        .await;
+
+        let err = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[h_pending, h_err, h_receipt])
+            .await
+            .expect_err("earlier RPC error must surface before later receipt");
+        assert!(
+            matches!(err, crate::RpcError::RpcCallFailed { .. }),
+            "expected RpcCallFailed from index 1, got {err:?}"
+        );
+        assert_eq!(
+            mock.block_calls.load(Ordering::SeqCst),
+            0,
+            "canonical block verification must NOT run for index 2 when index 1 failed"
+        );
+
+        // Zero hash at index 0 MUST surface InvalidReceipt before valid receipt at index 1.
+        let zero_err = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[B256::ZERO, h_receipt])
+            .await
+            .expect_err("zero tx hash at index 0 must fail closed");
+        assert!(
+            matches!(zero_err, crate::RpcError::InvalidReceipt { .. }),
+            "expected InvalidReceipt for B256::ZERO at index 0, got {zero_err:?}"
+        );
+        assert_eq!(
+            mock.block_calls.load(Ordering::SeqCst),
+            0,
+            "canonical block verification must NOT run when index 0 is B256::ZERO"
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies empty, single, reorged, and orphaned receipt parity with get_receipt_canonical"
+    )]
+    async fn get_first_canonical_receipt_in_order_reorg_orphan_and_fast_paths_match_single() {
+        use std::sync::atomic::Ordering;
+
+        let reorg_receipt_blk = B256::repeat_byte(0xD1);
+        let canonical_blk = B256::repeat_byte(0xD2);
+        let orphan_blk = B256::repeat_byte(0xD3);
+        let valid_blk = B256::repeat_byte(0xD4);
+        let h_pending = B256::repeat_byte(0x41);
+        let h_reorg = B256::repeat_byte(0x42);
+        let h_orphan = B256::repeat_byte(0x43);
+        let h_valid = B256::repeat_byte(0x44);
+
+        let mock = spawn_receipt_mock(ReceiptMockConfig {
+            actions: BTreeMap::from([
+                (h_pending, MockReceiptAction::Pending),
+                (
+                    h_reorg,
+                    MockReceiptAction::Receipt {
+                        reported_tx_hash: h_reorg,
+                        block_hash: reorg_receipt_blk,
+                        block_number: 300,
+                    },
+                ),
+                (
+                    h_orphan,
+                    MockReceiptAction::Receipt {
+                        reported_tx_hash: h_orphan,
+                        block_hash: orphan_blk,
+                        block_number: 301,
+                    },
+                ),
+                (
+                    h_valid,
+                    MockReceiptAction::Receipt {
+                        reported_tx_hash: h_valid,
+                        block_hash: valid_blk,
+                        block_number: 302,
+                    },
+                ),
+            ]),
+            block_by_hash: BTreeMap::from([
+                (reorg_receipt_blk, (300, reorg_receipt_blk)),
+                (valid_blk, (302, valid_blk)),
+            ]),
+            canonical_hash_by_number: BTreeMap::from([(300, canonical_blk), (302, valid_blk)]),
+            receipt_delay_ms: 0,
+            delay_overrides: BTreeMap::new(),
+        })
+        .await;
+
+        // 1. Empty slice fast path -> Ok(None) with 0 RPC calls.
+        let empty = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[])
+            .await
+            .expect("empty fast path ok");
+        assert!(empty.is_none(), "empty slice must return None");
+        assert_eq!(
+            mock.receipt_calls.load(Ordering::SeqCst),
+            0,
+            "empty slice must issue zero RPC calls"
+        );
+
+        // 2. Single-element fast path matches get_receipt_canonical (None, Some, B256::ZERO).
+        let single_none = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[h_pending])
+            .await
+            .expect("single pending ok");
+        assert!(single_none.is_none(), "single pending hash returns None");
+        let single_some = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[h_valid])
+            .await
+            .expect("single valid ok")
+            .expect("single valid confirmed");
+        assert_eq!(single_some.0, h_valid, "single fast path returns hash");
+        let single_zero = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[B256::ZERO])
+            .await
+            .expect_err("single zero hash fails");
+        assert!(
+            matches!(single_zero, crate::RpcError::InvalidReceipt { .. }),
+            "single zero hash must return InvalidReceipt"
+        );
+
+        // 3. Reorged receipt parity with get_receipt_canonical -> ReorgDetected.
+        let single_reorg = mock
+            .client
+            .get_receipt_canonical(Chain::Base, h_reorg)
+            .await
+            .expect_err("single reorg err");
+        let batch_reorg = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[h_pending, h_reorg, h_valid])
+            .await
+            .expect_err("batch reorg err");
+        assert!(
+            matches!(single_reorg, crate::RpcError::ReorgDetected { .. })
+                && matches!(batch_reorg, crate::RpcError::ReorgDetected { .. }),
+            "reorged receipt must fail with ReorgDetected identically to get_receipt_canonical"
+        );
+
+        // 4. Orphaned (missing block by hash) receipt parity -> BlockNotFound.
+        let single_orphan = mock
+            .client
+            .get_receipt_canonical(Chain::Base, h_orphan)
+            .await
+            .expect_err("single orphan err");
+        let batch_orphan = mock
+            .client
+            .get_first_canonical_receipt_in_order(Chain::Base, &[h_pending, h_orphan, h_valid])
+            .await
+            .expect_err("batch orphan err");
+        assert!(
+            matches!(single_orphan, crate::RpcError::BlockNotFound { .. })
+                && matches!(batch_orphan, crate::RpcError::BlockNotFound { .. }),
+            "orphaned receipt must fail with BlockNotFound identically to get_receipt_canonical"
+        );
+        mock.server.abort();
     }
 }
