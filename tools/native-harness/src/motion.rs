@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::image_io::RgbaImage;
-use crate::visual_diff::{VisualDiffConfig, compare_images};
+use crate::visual_diff::{VisualDiffConfig, compute_diff_ratio_fast};
 
 /// Single captured frame sample within a motion sequence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,17 +104,13 @@ pub fn evaluate_motion(frames: &[CapturedMotionFrame], budget: &MotionBudget) ->
     let mut peak_inter_frame_diff: f64 = 0.0;
     let mut monotonic = true;
 
-    let diff_cfg = VisualDiffConfig {
-        detect_anti_aliasing: false,
-        ..VisualDiffConfig::default()
-    };
+    let yiq_threshold = VisualDiffConfig::default().yiq_threshold;
 
     for (idx, frame) in frames.iter().enumerate() {
         let inter_diff = if idx == 0 {
             0.0
         } else if let Some(prev) = frames.get(idx.saturating_sub(1)) {
-            compare_images(Some(&prev.image), &frame.image, &diff_cfg)
-                .map_or(0.0, |d| d.metrics.diff_ratio)
+            compute_diff_ratio_fast(&prev.image, &frame.image, yiq_threshold)
         } else {
             0.0
         };

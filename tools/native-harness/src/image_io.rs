@@ -1,7 +1,7 @@
 //! RGBA image buffer, PNG I/O (`png` crate), cryptographic hashing, and pure-Rust 2D drawing primitives.
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Seek};
 use std::path::Path;
 
 use base64::Engine as _;
@@ -174,28 +174,43 @@ pub struct RgbaImage {
 impl RgbaImage {
     /// Allocate a new solid-filled RGBA image.
     pub fn new_filled(width: u32, height: u32, fill: Rgba) -> HarnessResult<Self> {
-        if width == 0 || height == 0 {
-            return Err(HarnessError::InvalidImage(
-                "image dimensions must be non-zero".to_owned(),
-            ));
-        }
-        let pixel_count = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HarnessError::InvalidImage("image dimensions overflow".to_owned()))?;
-        let mut pixels = Vec::with_capacity(pixel_count);
-        for _ in 0..(pixel_count / 4) {
-            pixels.push(fill.r);
-            pixels.push(fill.g);
-            pixels.push(fill.b);
-            pixels.push(fill.a);
-        }
+        let byte_len = Self::checked_byte_len(width, height)?;
+        let rgba = [fill.r, fill.g, fill.b, fill.a];
+        let pixels = if fill.r == fill.g && fill.g == fill.b && fill.b == fill.a {
+            vec![fill.r; byte_len]
+        } else {
+            let mut buf = vec![0_u8; byte_len];
+            buf.as_chunks_mut::<4>().0.fill(rgba);
+            buf
+        };
         Ok(Self {
             width,
             height,
             pixels,
         })
+    }
+
+    /// Allocate a zero-initialized RGBA image (for callers that overwrite every pixel).
+    pub(crate) fn new_zeroed(width: u32, height: u32) -> HarnessResult<Self> {
+        let byte_len = Self::checked_byte_len(width, height)?;
+        Ok(Self {
+            width,
+            height,
+            pixels: vec![0_u8; byte_len],
+        })
+    }
+
+    fn checked_byte_len(width: u32, height: u32) -> HarnessResult<usize> {
+        if width == 0 || height == 0 {
+            return Err(HarnessError::InvalidImage(
+                "image dimensions must be non-zero".to_owned(),
+            ));
+        }
+        usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HarnessError::InvalidImage("image dimensions overflow".to_owned()))
     }
 
     /// Construct from an existing raw RGBA byte buffer.
@@ -234,6 +249,11 @@ impl RgbaImage {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// Mutable raw RGBA byte slice.
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
     }
 
     /// Read pixel at `(px, py)`, or `None` if out of bounds.
@@ -291,11 +311,54 @@ impl RgbaImage {
 
     /// Fill an axis-aligned rectangle with alpha blending.
     pub fn fill_rect(&mut self, rect: PixelRect, color: Rgba) {
+        if color.a == 0 {
+            return;
+        }
         let x_end = rect.x.saturating_add(rect.width).min(self.width);
         let y_end = rect.y.saturating_add(rect.height).min(self.height);
-        for y in rect.y..y_end {
-            for x in rect.x..x_end {
-                self.blend_pixel(x, y, color);
+        if rect.x >= x_end || rect.y >= y_end {
+            return;
+        }
+        let (Some(row_stride), Some(x0_bytes), Some(x1_bytes), Ok(y0), Ok(y1)) = (
+            usize::try_from(self.width)
+                .ok()
+                .and_then(|w| w.checked_mul(4)),
+            usize::try_from(rect.x).ok().and_then(|x| x.checked_mul(4)),
+            usize::try_from(x_end).ok().and_then(|x| x.checked_mul(4)),
+            usize::try_from(rect.y),
+            usize::try_from(y_end),
+        ) else {
+            return;
+        };
+        let row_count = y1.saturating_sub(y0);
+        if color.a == 255 {
+            let rgba = [color.r, color.g, color.b, 255];
+            for row in self
+                .pixels
+                .chunks_exact_mut(row_stride)
+                .skip(y0)
+                .take(row_count)
+            {
+                if let Some(span) = row.get_mut(x0_bytes..x1_bytes) {
+                    span.as_chunks_mut::<4>().0.fill(rgba);
+                }
+            }
+        } else {
+            for row in self
+                .pixels
+                .chunks_exact_mut(row_stride)
+                .skip(y0)
+                .take(row_count)
+            {
+                if let Some(span) = row.get_mut(x0_bytes..x1_bytes) {
+                    for [r, g, b, a] in span.as_chunks_mut::<4>().0 {
+                        let blended = color.blend_over(Rgba::new(*r, *g, *b, *a));
+                        *r = blended.r;
+                        *g = blended.g;
+                        *b = blended.b;
+                        *a = blended.a;
+                    }
+                }
             }
         }
     }
@@ -398,19 +461,47 @@ impl RgbaImage {
 
     /// Blit `src` onto `self` at offset `(dst_x, dst_y)`.
     pub fn blit(&mut self, src: &Self, dst_x: u32, dst_y: u32) {
-        for sy in 0..src.height {
-            let ty = dst_y.saturating_add(sy);
-            if ty >= self.height {
-                break;
-            }
-            for sx in 0..src.width {
-                let tx = dst_x.saturating_add(sx);
-                if tx >= self.width {
-                    break;
-                }
-                if let Some(px) = src.get_pixel(sx, sy) {
-                    self.set_pixel(tx, ty, px);
-                }
+        if dst_x >= self.width || dst_y >= self.height || src.width == 0 || src.height == 0 {
+            return;
+        }
+        let copy_w = src.width.min(self.width.saturating_sub(dst_x));
+        let copy_h = src.height.min(self.height.saturating_sub(dst_y));
+        let (
+            Some(copy_bytes),
+            Some(src_stride),
+            Some(dst_stride),
+            Some(dst_x_off),
+            Ok(dst_y_us),
+            Ok(copy_h_us),
+        ) = (
+            usize::try_from(copy_w).ok().and_then(|v| v.checked_mul(4)),
+            usize::try_from(src.width)
+                .ok()
+                .and_then(|v| v.checked_mul(4)),
+            usize::try_from(self.width)
+                .ok()
+                .and_then(|v| v.checked_mul(4)),
+            usize::try_from(dst_x).ok().and_then(|v| v.checked_mul(4)),
+            usize::try_from(dst_y),
+            usize::try_from(copy_h),
+        )
+        else {
+            return;
+        };
+        let Some(dst_x_end) = dst_x_off.checked_add(copy_bytes) else {
+            return;
+        };
+        for (src_row, dst_row) in src
+            .pixels
+            .chunks_exact(src_stride)
+            .take(copy_h_us)
+            .zip(self.pixels.chunks_exact_mut(dst_stride).skip(dst_y_us))
+        {
+            if let (Some(s), Some(d)) = (
+                src_row.get(..copy_bytes),
+                dst_row.get_mut(dst_x_off..dst_x_end),
+            ) {
+                d.copy_from_slice(s);
             }
         }
     }
@@ -447,22 +538,31 @@ impl RgbaImage {
     /// Load a PNG file from disk, normalizing color space and bit depth to 8-bit RGBA.
     pub fn load_png(path: &Path) -> HarnessResult<Self> {
         let file = File::open(path).map_err(|err| HarnessError::io(path, err))?;
-        let mut decoder = Decoder::new(BufReader::new(file));
+        Self::decode_png_reader(BufReader::new(file), path)
+    }
+
+    /// Decode PNG bytes already loaded in memory, normalizing to 8-bit RGBA.
+    pub(crate) fn decode_png_bytes(bytes: &[u8], path: &Path) -> HarnessResult<Self> {
+        Self::decode_png_reader(Cursor::new(bytes), path)
+    }
+
+    fn decode_png_reader<R: BufRead + Seek>(reader: R, path: &Path) -> HarnessResult<Self> {
+        let mut decoder = Decoder::new(reader);
         decoder.set_transformations(
             Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
         );
-        let mut reader = decoder.read_info().map_err(|err| HarnessError::PngDecode {
+        let mut png_reader = decoder.read_info().map_err(|err| HarnessError::PngDecode {
             path: path.to_path_buf(),
             message: err.to_string(),
         })?;
-        let buf_len = reader
+        let buf_len = png_reader
             .output_buffer_size()
             .ok_or_else(|| HarnessError::PngDecode {
                 path: path.to_path_buf(),
                 message: "PNG output buffer size overflow".to_owned(),
             })?;
         let mut buf = vec![0_u8; buf_len];
-        let info = reader
+        let info = png_reader
             .next_frame(&mut buf)
             .map_err(|err| HarnessError::PngDecode {
                 path: path.to_path_buf(),
@@ -538,7 +638,7 @@ impl RgbaImage {
 
     /// Encode this image as in-memory PNG bytes.
     pub fn encode_png_bytes(&self) -> HarnessResult<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity((self.pixels.len() / 32).max(4096));
         {
             let mut encoder = Encoder::new(&mut out, self.width, self.height);
             encoder.set_color(ColorType::Rgba);
@@ -562,10 +662,7 @@ impl RgbaImage {
     /// Encode this image as a `data:image/png;base64,...` URI for offline HTML embedding.
     pub fn to_data_uri(&self) -> HarnessResult<String> {
         let png_bytes = self.encode_png_bytes()?;
-        Ok(format!(
-            "data:image/png;base64,{}",
-            BASE64_STANDARD.encode(png_bytes)
-        ))
+        Ok(bytes_to_png_data_uri(&png_bytes))
     }
 
     /// Compute SHA-256 hex digest of raw RGBA pixel data plus dimensions.
@@ -601,30 +698,36 @@ pub fn bytes_sha256(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Encode raw PNG bytes as a `data:image/png;base64,...` URI.
+#[must_use]
+pub fn bytes_to_png_data_uri(bytes: &[u8]) -> String {
+    const PREFIX: &str = "data:image/png;base64,";
+    let b64_len = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut out = String::with_capacity(PREFIX.len().saturating_add(b64_len));
+    out.push_str(PREFIX);
+    BASE64_STANDARD.encode_string(bytes, &mut out);
+    out
+}
+
 /// Encode a PNG file on disk as a `data:image/png;base64,...` URI.
 pub fn file_to_png_data_uri(path: &Path) -> HarnessResult<String> {
     let bytes = fs::read(path).map_err(|err| HarnessError::io(path, err))?;
-    Ok(format!(
-        "data:image/png;base64,{}",
-        BASE64_STANDARD.encode(bytes)
-    ))
+    Ok(bytes_to_png_data_uri(&bytes))
 }
 
 /// Quantize a normalized `[0.0, 1.0]` floating value into `[0, 255]` with zero `as` casts.
 #[must_use]
 pub fn unit_f64_to_u8(val: f64) -> u8 {
-    let scaled = val.clamp(0.0, 1.0) * 255.0;
-    let mut lo: u16 = 0;
-    let mut hi: u16 = 255;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if f64::from(mid) <= scaled + 0.5 {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
+    // Adding 2^52 to an exact integer in [0, 255] places that integer directly into the
+    // lowest 8 mantissa bits of the IEEE-754 representation (O(1), zero `as` casts).
+    const TWO_POW_52: f64 = 4_503_599_627_370_496.0;
+    if val.is_nan() {
+        return 0;
     }
-    u8::try_from(lo).unwrap_or(255)
+    let scaled = val.clamp(0.0, 1.0) * 255.0;
+    let rounded = (scaled + 0.5).floor();
+    let [lo, ..] = (rounded + TWO_POW_52).to_bits().to_le_bytes();
+    lo
 }
 
 /// Minimal crisp 5x7 monochrome pixel font for uppercase/lowercase/digits/punctuation.
