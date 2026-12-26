@@ -510,6 +510,75 @@ export const glacierLspTheme: Extension = EditorView.theme({
   },
 });
 
+type CmDocLike = EditorView["state"]["doc"];
+
+const docTextCache = new WeakMap<CmDocLike, string>();
+
+/**
+ * Returns the full UTF-16 string for an immutable CodeMirror 6 `Text` rope,
+ * cached per `Text` object identity (`WeakMap`) so repeated hover/definition
+ * queries avoid re-flattening large ropes while GC'ing cleanly on every edit.
+ */
+export function getCachedDocText(doc: CmDocLike): string {
+  const cached = docTextCache.get(doc);
+  if (cached !== undefined) return cached;
+  const text = doc.toString();
+  docTextCache.set(doc, text);
+  return text;
+}
+
+function isLspTokenCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // _
+    code === 46 // .
+  );
+}
+
+/**
+ * O(lineLen) pre-filter rejecting whitespace, non-token punctuation outside
+ * quoted strings, and `#` / `//` line comments before flattening the CM6 rope
+ * or posting a full-document message to the LSP worker.
+ *
+ * Tracks unescaped double-quoted strings so `#` and `//` inside string literals
+ * (e.g. `"https://..."`, `"#color"`, `"a \" // b"`) are never mistaken for comments.
+ */
+export function hasHoverOrDefCandidateAt(doc: CmDocLike, pos: number): boolean {
+  if (pos < 0 || pos > doc.length) return false;
+  const line = doc.lineAt(pos);
+  const text = line.text;
+  const rel = pos - line.from;
+  let inString = false;
+  for (let i = 0; i < rel; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (inString) {
+      if (ch === 92 && i + 1 < rel) {
+        i += 1;
+      } else if (ch === 34) {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === 34) {
+      inString = true;
+    } else if (ch === 35 || (ch === 47 && i + 1 < text.length && text.charCodeAt(i + 1) === 47)) {
+      return false;
+    }
+  }
+  if (inString) return true;
+  if (rel < text.length) {
+    const cur = text.charCodeAt(rel);
+    if (cur === 34 || isLspTokenCharCode(cur)) return true;
+  }
+  if (rel > 0) {
+    const prev = text.charCodeAt(rel - 1);
+    if (prev === 34 || isLspTokenCharCode(prev)) return true;
+  }
+  return false;
+}
+
 export interface HclLspExtensionOptions {
   readonly client: HclLspWorkerClient;
   readonly getServerDiagnostics: () => readonly HclDiagnosticItem[];
@@ -532,7 +601,8 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
   const triggerDefinition = async (view: EditorView, pos: number): Promise<boolean> => {
-    const source = view.state.doc.toString();
+    if (!hasHoverOrDefCandidateAt(view.state.doc, pos)) return false;
+    const source = getCachedDocText(view.state.doc);
     const res = await client.definition({ source, cursor_utf16: pos });
     const def = res.definition;
     if (!def) return false;
@@ -694,7 +764,8 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   // 3. Hover Tooltip (300ms)
   const hoverExt = hoverTooltip(
     async (view, pos): Promise<Tooltip | null> => {
-      const source = view.state.doc.toString();
+      if (!hasHoverOrDefCandidateAt(view.state.doc, pos)) return null;
+      const source = getCachedDocText(view.state.doc);
       const res = await client.hover({ source, cursor_utf16: pos });
       const info = res.hover;
       if (!info) return null;
