@@ -686,6 +686,1356 @@ pub enum RefundCheckOutcome {
     },
 }
 
+/// Concurrently polls two infallible futures to completion with zero `dyn` and zero `unsafe`.
+async fn join2_infallible<A, B, FA, FB>(fut_a: FA, fut_b: FB) -> (A, B)
+where
+    FA: Future<Output = A> + Send,
+    FB: Future<Output = B> + Send,
+    A: Send,
+    B: Send,
+{
+    let mut fut_a = pin!(fut_a);
+    let mut fut_b = pin!(fut_b);
+    let mut out_a: Option<A> = None;
+    let mut out_b: Option<B> = None;
+
+    poll_fn(|cx| {
+        if out_a.is_none()
+            && let Poll::Ready(val) = fut_a.as_mut().poll(cx)
+        {
+            out_a = Some(val);
+        }
+        if out_b.is_none()
+            && let Poll::Ready(val) = fut_b.as_mut().poll(cx)
+        {
+            out_b = Some(val);
+        }
+        match (out_a.take(), out_b.take()) {
+            (Some(a), Some(b)) => Poll::Ready((a, b)),
+            (a, b) => {
+                out_a = a;
+                out_b = b;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// Concurrently polls four concrete `Box::pin`-allocated infallible futures to completion with
+/// strictly zero `dyn` and zero `unsafe`, keeping caller future stack frames compact.
+async fn join4_infallible<A, B, C, D, FA, FB, FC, FD>(
+    fut_a: FA,
+    fut_b: FB,
+    fut_c: FC,
+    fut_d: FD,
+) -> (A, B, C, D)
+where
+    FA: Future<Output = A> + Send,
+    FB: Future<Output = B> + Send,
+    FC: Future<Output = C> + Send,
+    FD: Future<Output = D> + Send,
+    A: Send,
+    B: Send,
+    C: Send,
+    D: Send,
+{
+    let mut fut_a = Box::pin(fut_a);
+    let mut fut_b = Box::pin(fut_b);
+    let mut fut_c = Box::pin(fut_c);
+    let mut fut_d = Box::pin(fut_d);
+    let mut out_a: Option<A> = None;
+    let mut out_b: Option<B> = None;
+    let mut out_c: Option<C> = None;
+    let mut out_d: Option<D> = None;
+
+    poll_fn(|cx| {
+        if out_a.is_none()
+            && let Poll::Ready(val) = fut_a.as_mut().poll(cx)
+        {
+            out_a = Some(val);
+        }
+        if out_b.is_none()
+            && let Poll::Ready(val) = fut_b.as_mut().poll(cx)
+        {
+            out_b = Some(val);
+        }
+        if out_c.is_none()
+            && let Poll::Ready(val) = fut_c.as_mut().poll(cx)
+        {
+            out_c = Some(val);
+        }
+        if out_d.is_none()
+            && let Poll::Ready(val) = fut_d.as_mut().poll(cx)
+        {
+            out_d = Some(val);
+        }
+        match (out_a.take(), out_b.take(), out_c.take(), out_d.take()) {
+            (Some(a), Some(b), Some(c), Some(d)) => Poll::Ready((a, b, c, d)),
+            (a, b, c, d) => {
+                out_a = a;
+                out_b = b;
+                out_c = c;
+                out_d = d;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// Builds a minimal EIP-1898 pin header carrying only `(chain, block_number, block_hash)` for
+/// concurrent pinned `eth_call` / `eth_getBalance` reads paired with `verify_log_block_canonical`.
+const fn snapshot_header_pin(chain: Chain, block_number: u64, block_hash: B256) -> SnapshotHeader {
+    SnapshotHeader {
+        chain,
+        block_number,
+        block_hash,
+        parent_hash: B256::ZERO,
+        state_root: B256::ZERO,
+        timestamp: 0,
+        base_fee_per_gas: 0,
+        excess_blob_gas: None,
+        prevrandao: None,
+    }
+}
+
+/// Fail-closed zero-allocation pre-filter for Circle CCTP v2 `MessageReceived` empty-nonce scans.
+///
+/// Returns `true` ONLY when `(topics, data)` is a strictly valid canonical ABI encoding of
+/// `MessageReceived(address indexed caller, uint32 sourceDomain, bytes32 indexed nonce,
+/// bytes32 sender, uint32 indexed finalityThresholdExecuted, bytes messageBody)` AND provably
+/// cannot match `(expected_src_domain, expected_recipient)` in
+/// [`ArrivalVerifier::match_cctp_message_received_tx`] (wrong `sourceDomain`, zero `nonce`, or a
+/// well-formed `BurnMessageV2` whose strict 20-byte `mintRecipient` disagrees with
+/// `expected_recipient`).
+///
+/// Any malformed, truncated, dirty-padded, or non-canonical log MUST return `false` so it falls
+/// through to [`decode_cctp_message_received`] and surfaces its fail-closed `AbiDecode` error.
+fn cctp_message_received_can_skip(
+    topics: &[B256],
+    data: &[u8],
+    expected_src_domain: u32,
+    expected_recipient: Address,
+) -> bool {
+    let [sig_topic, caller_topic, nonce_topic, finality_topic] = topics else {
+        return false;
+    };
+    if *sig_topic != cctp_message_received_topic() {
+        return false;
+    }
+    if caller_topic
+        .as_slice()
+        .get(..12)
+        .is_none_or(|pad| pad.iter().any(|&b| b != 0))
+    {
+        return false;
+    }
+    if finality_topic
+        .as_slice()
+        .get(..28)
+        .is_none_or(|pad| pad.iter().any(|&b| b != 0))
+    {
+        return false;
+    }
+
+    // Non-indexed head: word0 = uint32 sourceDomain, word1 = bytes32 sender,
+    // word2 = bytes offset (96), word3 = bytes length.
+    if data.len() < 128 || !data.len().is_multiple_of(32) {
+        return false;
+    }
+    let Some(domain_pad) = data.get(..28) else {
+        return false;
+    };
+    if domain_pad.iter().any(|&b| b != 0) {
+        return false;
+    }
+    let Some(domain_bytes) = data.get(28..32) else {
+        return false;
+    };
+    let Ok(domain_arr) = <[u8; 4]>::try_from(domain_bytes) else {
+        return false;
+    };
+    let source_domain = u32::from_be_bytes(domain_arr);
+
+    // Require canonical `messageBody` dynamic offset == 96 (`0x60`).
+    let Some(offset_word) = data.get(64..96) else {
+        return false;
+    };
+    if offset_word
+        .get(..31)
+        .is_none_or(|pad| pad.iter().any(|&b| b != 0))
+        || offset_word.get(31).copied() != Some(96u8)
+    {
+        return false;
+    }
+
+    // Validate `messageBody` length word at `[96..128]` and exact zero-padded tail.
+    let Some(len_pad) = data.get(96..120) else {
+        return false;
+    };
+    if len_pad.iter().any(|&b| b != 0) {
+        return false;
+    }
+    let Some(len_bytes) = data.get(120..128) else {
+        return false;
+    };
+    let Ok(len_arr) = <[u8; 8]>::try_from(len_bytes) else {
+        return false;
+    };
+    let Ok(body_len) = usize::try_from(u64::from_be_bytes(len_arr)) else {
+        return false;
+    };
+    let Some(body_end) = 128usize.checked_add(body_len) else {
+        return false;
+    };
+    let Some(padded_len) = body_len.checked_add(31).map(|v| v & !31usize) else {
+        return false;
+    };
+    let Some(expected_total_len) = 128usize.checked_add(padded_len) else {
+        return false;
+    };
+    if expected_total_len != data.len() {
+        return false;
+    }
+    let Some(trailing_pad) = data.get(body_end..data.len()) else {
+        return false;
+    };
+    if trailing_pad.iter().any(|&b| b != 0) {
+        return false;
+    }
+
+    // Structurally valid canonical `MessageReceived` log — safe to evaluate skip predicates.
+    if source_domain != expected_src_domain || nonce_topic.is_zero() {
+        return true;
+    }
+
+    // For `BurnMessageV2` (>= 228 bytes) carrying a strict 20-byte `mintRecipient` at `[36..68]`,
+    // both `matches_immutable` and `matches_legacy_full` require matching `expected_recipient`.
+    // Short bodies (< 228) or dirty upper 12 bytes (`burn_mint_recipient == None`) MUST NOT skip
+    // because `matches_legacy_full` permits `burn_mint_recipient.is_none()`.
+    let Some(body) = data.get(128..body_end) else {
+        return false;
+    };
+    if body.len() < crate::abi::CCTP_V2_BURN_MESSAGE_MIN_LEN {
+        return false;
+    }
+    let Some(rcpt_pad) = body.get(36..48) else {
+        return false;
+    };
+    if rcpt_pad.iter().any(|&b| b != 0) {
+        return false;
+    }
+    let Some(rcpt_bytes) = body.get(48..68) else {
+        return false;
+    };
+    rcpt_bytes != expected_recipient.as_slice()
+}
+
+#[cfg(test)]
+mod arrival_verify_concurrent_tests {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, address, b256};
+    use alloy_sol_types::{SolEvent, SolValue, sol};
+    use hpm_domain::{AssetId, Chain};
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex as AsyncMutex;
+    use url::Url;
+
+    use super::{
+        ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
+        ArrivalVerifier, ConfirmationPolicy, cctp_message_received_can_skip,
+    };
+    use crate::abi::{
+        CCTP_V2_BURN_MESSAGE_MIN_LEN, compute_cctp_v2_body_correlation,
+        decode_cctp_message_received, encode_cctp_v2_used_nonces, encode_erc20_balance_of,
+        hash_cctp_v2_immutable_burn_body,
+    };
+    use crate::adapters::{BridgeProtocol, ccip_chain_selector, cctp_domain};
+    use crate::error::BridgeError;
+
+    const TEST_RECIPIENT: Address = address!("2222222222222222222222222222222222222222");
+    const OTHER_RECIPIENT: Address = address!("3333333333333333333333333333333333333333");
+    const TEST_USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    const TEST_TRANSMITTER: Address = address!("81D40F21F12A8F0E3252Bccb954D722d4c464B64");
+    const TEST_TOKEN_MESSENGER: Address = address!("28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+    const TEST_OFF_RAMP: Address = address!("4444444444444444444444444444444444444444");
+
+    sol! {
+        event MessageReceived(
+            address indexed caller,
+            uint32 sourceDomain,
+            bytes32 indexed nonce,
+            bytes32 sender,
+            uint32 indexed finalityThresholdExecuted,
+            bytes messageBody
+        );
+
+        event MintAndWithdraw(
+            address indexed mintRecipient,
+            uint256 amount,
+            address indexed mintToken,
+            uint256 feeCollected
+        );
+
+        event ExecutionStateChanged(
+            uint64 indexed sequenceNumber,
+            bytes32 indexed messageId,
+            uint8 state,
+            bytes returnData
+        );
+
+        event Transfer(address indexed from, address indexed to, uint256 value);
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        calls: Vec<(String, Vec<Value>)>,
+        block_by_hash: BTreeMap<B256, Value>,
+        block_by_tag: BTreeMap<String, Result<Value, String>>,
+        logs: Vec<Value>,
+        eth_calls: BTreeMap<(Address, String), String>,
+    }
+
+    fn block_json(number: u64, hash: B256, parent_hash: B256) -> Value {
+        json!({
+            "number": format!("0x{number:x}"),
+            "hash": format!("{hash:#x}"),
+            "parentHash": format!("{parent_hash:#x}"),
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": "0x3333333333333333333333333333333333333333333333333333333333333333",
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x0000000000000000000000000000000000000000",
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "size": "0x100",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": "0x692a0000",
+            "baseFeePerGas": "0x3b9aca00",
+            "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "transactions": [],
+            "uncles": []
+        })
+    }
+
+    fn rpc_log_json(
+        emitter: Address,
+        topics: &[B256],
+        data: &[u8],
+        block_hash: B256,
+        block_number: u64,
+        tx_hash: B256,
+        log_index: u64,
+    ) -> Value {
+        json!({
+            "address": format!("{emitter:#x}"),
+            "topics": topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<String>>(),
+            "data": format!("0x{}", hex::encode(data)),
+            "blockHash": format!("{block_hash:#x}"),
+            "blockNumber": format!("0x{block_number:x}"),
+            "transactionHash": format!("{tx_hash:#x}"),
+            "transactionIndex": "0x0",
+            "logIndex": format!("0x{log_index:x}"),
+            "removed": false
+        })
+    }
+
+    fn filter_logs(logs: &[Value], params: &[Value]) -> Vec<Value> {
+        let Some(filter) = params.first() else {
+            return Vec::new();
+        };
+        let want_addrs: Option<Vec<String>> = filter.get("address").and_then(|v| {
+            v.as_str()
+                .map(|s| vec![s.to_ascii_lowercase()])
+                .or_else(|| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_ascii_lowercase)
+                            .collect()
+                    })
+                })
+        });
+        let want_topics = filter
+            .get("topics")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        logs.iter()
+            .filter(|log| {
+                if let Some(ref addrs) = want_addrs {
+                    let log_addr = log
+                        .get("address")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !addrs.iter().any(|a| a == &log_addr) {
+                        return false;
+                    }
+                }
+                let log_topics = log
+                    .get("topics")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for (idx, want) in want_topics.iter().enumerate() {
+                    if want.is_null() {
+                        continue;
+                    }
+                    let actual = log_topics
+                        .get(idx)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let matches = want.as_str().map_or_else(
+                        || {
+                            want.as_array().is_some_and(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|s| s.eq_ignore_ascii_case(&actual))
+                            })
+                        },
+                        |s| s.eq_ignore_ascii_case(&actual),
+                    );
+                    if !matches {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn parse_content_length(header_str: &str) -> usize {
+        for line in header_str.lines() {
+            if let Some((name, val)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                return val.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    async fn read_http_body(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let slice = chunk.get(..n)?;
+            buf.extend_from_slice(slice);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let h_end = pos.saturating_add(4);
+                let header_str = String::from_utf8_lossy(buf.get(..pos)?);
+                content_len = parse_content_length(&header_str);
+                header_end = Some(h_end);
+            }
+            if let Some(h_end) = header_end
+                && buf.len() >= h_end.saturating_add(content_len)
+            {
+                break;
+            }
+        }
+        let h_end = header_end?;
+        let body_slice = buf.get(h_end..)?;
+        Some(String::from_utf8_lossy(body_slice).into_owned())
+    }
+
+    fn handle_mock_rpc_request(
+        guard: &mut MockState,
+        method: &str,
+        params: &[Value],
+        id: &Value,
+    ) -> Value {
+        guard.calls.push((method.to_owned(), params.to_vec()));
+        match method {
+            "eth_getBlockByHash" => {
+                let hash = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<B256>().ok())
+                    .unwrap_or(B256::ZERO);
+                let blk = guard
+                    .block_by_hash
+                    .get(&hash)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                json!({ "jsonrpc": "2.0", "id": id, "result": blk })
+            }
+            "eth_getBlockByNumber" => {
+                let tag = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match guard.block_by_tag.get(&tag) {
+                    Some(Ok(blk)) => json!({ "jsonrpc": "2.0", "id": id, "result": blk }),
+                    Some(Err(msg)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": msg }
+                    }),
+                    None => json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
+                }
+            }
+            "eth_getLogs" => {
+                let matched = filter_logs(&guard.logs, params);
+                json!({ "jsonrpc": "2.0", "id": id, "result": matched })
+            }
+            "eth_call" => {
+                let tx_obj = params.first().cloned().unwrap_or_else(|| json!({}));
+                let to = tx_obj
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<Address>().ok())
+                    .unwrap_or(Address::ZERO);
+                let input_hex = tx_obj
+                    .get("input")
+                    .or_else(|| tx_obj.get("data"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let selector = input_hex.get(..10).unwrap_or("").to_owned();
+                let out = guard
+                    .eth_calls
+                    .get(&(to, input_hex))
+                    .or_else(|| guard.eth_calls.get(&(to, selector)))
+                    .cloned()
+                    .unwrap_or_else(|| format!("0x{}", "00".repeat(32)));
+                json!({ "jsonrpc": "2.0", "id": id, "result": out })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported {method}") }
+            }),
+        }
+    }
+
+    async fn spawn_mock_rpc(state: Arc<AsyncMutex<MockState>>) -> Result<Url, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?;
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let Some(body) = read_http_body(&mut socket).await else {
+                        return;
+                    };
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                    let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = parsed
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let resp = {
+                        let mut guard = st.lock().await;
+                        handle_mock_rpc_request(&mut guard, method, &params, &id)
+                    };
+                    let payload = resp.to_string();
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(http_resp.as_bytes()).await;
+                });
+            }
+        });
+
+        Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).map_err(|e| e.to_string())
+    }
+
+    fn build_erpc(chain: Chain, url: Url) -> Result<ErpcClient, String> {
+        let mut map = BTreeMap::new();
+        map.insert(chain, url);
+        let cfg = ErpcConfig::from_endpoints(
+            map,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .map_err(|e| format!("erpc config: {e}"))?;
+        ErpcClient::new(cfg).map_err(|e| format!("erpc client: {e}"))
+    }
+
+    fn build_burn_message_v2(
+        recipient: Address,
+        amount: U256,
+        fee_executed: U256,
+        expiration_block: U256,
+    ) -> Vec<u8> {
+        let mut body = vec![0u8; CCTP_V2_BURN_MESSAGE_MIN_LEN];
+        if let Some(rcpt_slot) = body.get_mut(36..68) {
+            rcpt_slot.copy_from_slice(recipient.into_word().as_slice());
+        }
+        if let Some(amt_slot) = body.get_mut(68..100) {
+            amt_slot.copy_from_slice(&amount.to_be_bytes::<32>());
+        }
+        if let Some(fee_slot) = body.get_mut(164..196) {
+            fee_slot.copy_from_slice(&fee_executed.to_be_bytes::<32>());
+        }
+        if let Some(exp_slot) = body.get_mut(196..228) {
+            exp_slot.copy_from_slice(&expiration_block.to_be_bytes::<32>());
+        }
+        body
+    }
+
+    fn encode_cctp_message_received_log(
+        source_domain: u32,
+        nonce: B256,
+        body: &[u8],
+    ) -> (Vec<B256>, Vec<u8>) {
+        let ev = MessageReceived {
+            caller: Address::repeat_byte(0xaa),
+            sourceDomain: source_domain,
+            nonce,
+            sender: B256::repeat_byte(0xbb),
+            finalityThresholdExecuted: 2000,
+            messageBody: AlloyBytes::copy_from_slice(body),
+        };
+        let log_data = ev.encode_log_data();
+        (log_data.topics().to_vec(), log_data.data.to_vec())
+    }
+
+    fn encode_mint_and_withdraw_log(
+        recipient: Address,
+        token: Address,
+        amount: U256,
+    ) -> (Vec<B256>, Vec<u8>) {
+        let ev = MintAndWithdraw {
+            mintRecipient: recipient,
+            amount,
+            mintToken: token,
+            feeCollected: U256::ZERO,
+        };
+        let log_data = ev.encode_log_data();
+        (log_data.topics().to_vec(), log_data.data.to_vec())
+    }
+
+    fn encode_u256_hex(val: U256) -> String {
+        format!("0x{}", hex::encode(val.abi_encode()))
+    }
+
+    fn used_nonces_call_hex(nonce: B256) -> String {
+        format!("0x{}", hex::encode(encode_cctp_v2_used_nonces(nonce)))
+    }
+
+    fn balance_of_call_hex(recipient: Address) -> String {
+        format!("0x{}", hex::encode(encode_erc20_balance_of(recipient)))
+    }
+
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !$cond {
+                return Err($msg.to_owned());
+            }
+        };
+    }
+
+    fn ensure_eq<T: PartialEq + core::fmt::Debug>(
+        lhs: &T,
+        rhs: &T,
+        msg: &str,
+    ) -> Result<(), String> {
+        if lhs == rhs {
+            Ok(())
+        } else {
+            Err(format!("{msg}: left={lhs:?}, right={rhs:?}"))
+        }
+    }
+
+    fn assert_send<F: Future + Send>(_: &F) {}
+
+    fn cctp_request(nonce: B256) -> ArrivalVerificationRequest {
+        ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: U256::from(1_000_000u64),
+            probe: ArrivalProtocolProbe::CctpV2 {
+                message_transmitter: TEST_TRANSMITTER,
+                token_messenger: TEST_TOKEN_MESSENGER,
+                nonce,
+            },
+        }
+    }
+
+    fn seed_canonical_blocks(
+        guard: &mut MockState,
+        blk_num: u64,
+        blk_hash: B256,
+        finalized_num: u64,
+    ) {
+        let parent_hash = b256!("2222222222222222222222222222222222222222222222222222222222222222");
+        let blk = block_json(blk_num, blk_hash, parent_hash);
+        guard.block_by_hash.insert(blk_hash, blk.clone());
+        guard.block_by_tag.insert(format!("0x{blk_num:x}"), Ok(blk));
+        guard.block_by_tag.insert(
+            "finalized".to_owned(),
+            Ok(block_json(
+                finalized_num,
+                b256!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+                parent_hash,
+            )),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "test log fixture seeding helper")]
+    fn seed_cctp_fill_logs(
+        guard: &mut MockState,
+        nonce: B256,
+        delivered: U256,
+        blk_hash: B256,
+        blk_num: u64,
+        tx_hash: B256,
+        mint_idx: u64,
+        msg_idx: u64,
+    ) {
+        let body = build_burn_message_v2(TEST_RECIPIENT, delivered, U256::ZERO, U256::ZERO);
+        let (msg_t, msg_d) =
+            encode_cctp_message_received_log(cctp_domain(Chain::EthereumMainnet), nonce, &body);
+        let (mint_t, mint_d) = encode_mint_and_withdraw_log(TEST_RECIPIENT, TEST_USDC, delivered);
+        guard.logs.push(rpc_log_json(
+            TEST_TOKEN_MESSENGER,
+            &mint_t,
+            &mint_d,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            mint_idx,
+        ));
+        guard.logs.push(rpc_log_json(
+            TEST_TRANSMITTER,
+            &msg_t,
+            &msg_d,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            msg_idx,
+        ));
+    }
+
+    fn seed_ccip_window_logs(
+        guard: &mut MockState,
+        message_id: B256,
+        in_window_credit: U256,
+        blk_hash: B256,
+        blk_num: u64,
+        tx_hash: B256,
+    ) {
+        let _src_selector = ccip_chain_selector(Chain::EthereumMainnet);
+        let prev_exec = ExecutionStateChanged {
+            sequenceNumber: 1,
+            messageId: b256!("6666666666666666666666666666666666666666666666666666666666666666"),
+            state: 2,
+            returnData: AlloyBytes::new(),
+        }
+        .encode_log_data();
+        let target_exec = ExecutionStateChanged {
+            sequenceNumber: 2,
+            messageId: message_id,
+            state: 2,
+            returnData: AlloyBytes::new(),
+        }
+        .encode_log_data();
+        let earlier_xfer = Transfer {
+            from: TEST_OFF_RAMP,
+            to: TEST_RECIPIENT,
+            value: U256::from(9_000_000u64),
+        }
+        .encode_log_data();
+        let target_xfer = Transfer {
+            from: TEST_OFF_RAMP,
+            to: TEST_RECIPIENT,
+            value: in_window_credit,
+        }
+        .encode_log_data();
+        for (emitter, ld, idx) in [
+            (TEST_USDC, &earlier_xfer, 1u64),
+            (TEST_OFF_RAMP, &prev_exec, 2u64),
+            (TEST_USDC, &target_xfer, 5u64),
+            (TEST_OFF_RAMP, &target_exec, 8u64),
+        ] {
+            guard.logs.push(rpc_log_json(
+                emitter,
+                ld.topics(),
+                ld.data.as_ref(),
+                blk_hash,
+                blk_num,
+                tx_hash,
+                idx,
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_arrival_future_is_send_and_cctp_pending_skips_anchor_header()
+    -> Result<(), String> {
+        let state = Arc::new(AsyncMutex::new(MockState::default()));
+        let erpc = build_erpc(Chain::Base, spawn_mock_rpc(Arc::clone(&state)).await?)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+
+        let iris_nonce = b256!("1111111111111111111111111111111111111111111111111111111111111111");
+        let req = cctp_request(iris_nonce);
+        let window = ArrivalScanWindow {
+            from_block: 100,
+            to_block: 120,
+            policy: ConfirmationPolicy::Finalized,
+        };
+
+        // 1. Pending path: MUST skip anchor_header (`eth_getBlockByNumber`).
+        let pending_fut = verifier.verify_arrival(&req, &window);
+        assert_send(&pending_fut);
+        let outcome = pending_fut
+            .await
+            .map_err(|e| format!("pending verify_arrival failed: {e}"))?;
+        ensure_eq(
+            &outcome,
+            &ArrivalCheckOutcome::Pending,
+            "empty logs must be Pending",
+        )?;
+        {
+            let guard = state.lock().await;
+            let block_fetches = guard
+                .calls
+                .iter()
+                .filter(|(m, _)| m == "eth_getBlockByNumber" || m == "eth_getBlockByHash")
+                .count();
+            ensure_eq(
+                &block_fetches,
+                &0,
+                "Pending CCTP v2 poll must NOT fetch anchor_header or block headers",
+            )?;
+            ensure_eq(
+                &guard.calls.len(),
+                &2,
+                "Pending CCTP v2 poll should issue exactly 2 eth_getLogs scans",
+            )?;
+        }
+
+        // 2. Normal finalized path with concurrent scan + 4-way post-candidate checks.
+        let blk_num = 105u64;
+        let blk_hash = b256!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let tx_hash = b256!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let delivered = U256::from(2_500_000u64);
+        let body = build_burn_message_v2(TEST_RECIPIENT, delivered, U256::ZERO, U256::ZERO);
+        let (msg_t, msg_d) = encode_cctp_message_received_log(
+            cctp_domain(Chain::EthereumMainnet),
+            iris_nonce,
+            &body,
+        );
+        let (mint_t, mint_d) = encode_mint_and_withdraw_log(TEST_RECIPIENT, TEST_USDC, delivered);
+        {
+            let mut guard = state.lock().await;
+            guard.calls.clear();
+            seed_canonical_blocks(&mut guard, blk_num, blk_hash, 120);
+            guard.logs.push(rpc_log_json(
+                TEST_TOKEN_MESSENGER,
+                &mint_t,
+                &mint_d,
+                blk_hash,
+                blk_num,
+                tx_hash,
+                4,
+            ));
+            guard.logs.push(rpc_log_json(
+                TEST_TRANSMITTER,
+                &msg_t,
+                &msg_d,
+                blk_hash,
+                blk_num,
+                tx_hash,
+                7,
+            ));
+            guard.eth_calls.insert(
+                (TEST_TRANSMITTER, used_nonces_call_hex(iris_nonce)),
+                encode_u256_hex(U256::from(1u64)),
+            );
+            guard.eth_calls.insert(
+                (TEST_USDC, balance_of_call_hex(TEST_RECIPIENT)),
+                encode_u256_hex(delivered),
+            );
+        }
+
+        match verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("finalized cctp failed: {e}"))?
+        {
+            ArrivalCheckOutcome::Finalized(arrival) => {
+                ensure_eq(
+                    &arrival.delivered_amount,
+                    &delivered,
+                    "CCTP delivered amount",
+                )?;
+                ensure_eq(&arrival.dst_block_hash, &blk_hash, "CCTP dst_block_hash")?;
+                ensure_eq(&arrival.dst_log_index, &4, "CCTP dst_log_index")?;
+                Ok(())
+            }
+            other => Err(format!("expected Finalized CCTP arrival, got {other:?}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn ccip_normal_and_pending_skip_anchor_header_and_bound_prev_window() -> Result<(), String>
+    {
+        let state = Arc::new(AsyncMutex::new(MockState::default()));
+        let erpc = build_erpc(Chain::Base, spawn_mock_rpc(Arc::clone(&state)).await?)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+
+        let message_id = b256!("5555555555555555555555555555555555555555555555555555555555555555");
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: U256::from(1_000_000u64),
+            probe: ArrivalProtocolProbe::ChainlinkCcip {
+                off_ramp: TEST_OFF_RAMP,
+                message_id,
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: 200,
+            to_block: 220,
+            policy: ConfirmationPolicy::Finalized,
+        };
+
+        // 1. Pending path MUST skip anchor_header.
+        let pending = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("pending ccip failed: {e}"))?;
+        ensure_eq(
+            &pending,
+            &ArrivalCheckOutcome::Pending,
+            "empty CCIP logs must be Pending",
+        )?;
+        {
+            let guard = state.lock().await;
+            let block_fetches = guard
+                .calls
+                .iter()
+                .filter(|(m, _)| m == "eth_getBlockByNumber" || m == "eth_getBlockByHash")
+                .count();
+            ensure_eq(
+                &block_fetches,
+                &0,
+                "Pending CCIP poll must NOT fetch anchor_header",
+            )?;
+        }
+
+        // 2. Normal finalized path with an earlier batched CCIP exec in the same tx.
+        let blk_num = 210u64;
+        let blk_hash = b256!("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+        let tx_hash = b256!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        let in_window_credit = U256::from(1_500_000u64);
+        {
+            let mut guard = state.lock().await;
+            seed_canonical_blocks(&mut guard, blk_num, blk_hash, 220);
+            seed_ccip_window_logs(
+                &mut guard,
+                message_id,
+                in_window_credit,
+                blk_hash,
+                blk_num,
+                tx_hash,
+            );
+            guard.eth_calls.insert(
+                (TEST_USDC, balance_of_call_hex(TEST_RECIPIENT)),
+                encode_u256_hex(in_window_credit),
+            );
+        }
+
+        match verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("finalized ccip failed: {e}"))?
+        {
+            ArrivalCheckOutcome::Finalized(arrival) => {
+                ensure_eq(
+                    &arrival.delivered_amount,
+                    &in_window_credit,
+                    "CCIP in-window credit",
+                )?;
+                ensure_eq(&arrival.dst_log_index, &8, "CCIP dst_log_index")?;
+                Ok(())
+            }
+            other => Err(format!("expected Finalized CCIP arrival, got {other:?}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_arrival_fail_closed_precedence_reorged_before_probe_balance_anchor()
+    -> Result<(), String> {
+        let state = Arc::new(AsyncMutex::new(MockState::default()));
+        let erpc = build_erpc(Chain::Base, spawn_mock_rpc(Arc::clone(&state)).await?)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+
+        let iris_nonce = b256!("7777777777777777777777777777777777777777777777777777777777777777");
+        let req = cctp_request(iris_nonce);
+        let window = ArrivalScanWindow {
+            from_block: 300,
+            to_block: 320,
+            policy: ConfirmationPolicy::Finalized,
+        };
+
+        let blk_num = 305u64;
+        let evicted_hash =
+            b256!("1212121212121212121212121212121212121212121212121212121212121212");
+        let canonical_hash =
+            b256!("3434343434343434343434343434343434343434343434343434343434343434");
+        let parent_hash = b256!("2222222222222222222222222222222222222222222222222222222222222222");
+        let tx_hash = b256!("5656565656565656565656565656565656565656565656565656565656565656");
+
+        // Case 1: Reorged + usedNonces=0 + balanceOf=0 + anchor RPC error -> MUST report Reorged!
+        {
+            let mut guard = state.lock().await;
+            guard
+                .block_by_hash
+                .insert(evicted_hash, block_json(blk_num, evicted_hash, parent_hash));
+            guard.block_by_tag.insert(
+                format!("0x{blk_num:x}"),
+                Ok(block_json(blk_num, canonical_hash, parent_hash)),
+            );
+            guard.block_by_tag.insert(
+                "finalized".to_owned(),
+                Err("anchor backend down".to_owned()),
+            );
+            seed_cctp_fill_logs(
+                &mut guard,
+                iris_nonce,
+                U256::from(1_000_000u64),
+                evicted_hash,
+                blk_num,
+                tx_hash,
+                2,
+                5,
+            );
+            guard.eth_calls.insert(
+                (TEST_TRANSMITTER, used_nonces_call_hex(iris_nonce)),
+                encode_u256_hex(U256::ZERO),
+            );
+            guard.eth_calls.insert(
+                (TEST_USDC, balance_of_call_hex(TEST_RECIPIENT)),
+                encode_u256_hex(U256::ZERO),
+            );
+        }
+
+        let reorg_outcome = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("reorg case should return Ok(Reorged), got Err({e})"))?;
+        ensure_eq(
+            &reorg_outcome,
+            &ArrivalCheckOutcome::Reorged {
+                evicted_block_hash: evicted_hash,
+            },
+            "Reorged MUST precede concurrent probe/balance/anchor errors",
+        )?;
+
+        // Case 2: Canonical block, probe + balance fail + anchor errors -> probe wins!
+        state.lock().await.block_by_tag.insert(
+            format!("0x{blk_num:x}"),
+            Ok(block_json(blk_num, evicted_hash, parent_hash)),
+        );
+        match verifier.verify_arrival(&req, &window).await {
+            Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::CctpV2,
+                detail,
+            }) => check!(
+                detail.contains("usedNonces"),
+                "probe error must precede balance/anchor"
+            ),
+            other => return Err(format!("expected usedNonces probe failure, got {other:?}")),
+        }
+
+        // Case 3: Canonical block + probe OK, balance fails + anchor errors -> balance wins!
+        state.lock().await.eth_calls.insert(
+            (TEST_TRANSMITTER, used_nonces_call_hex(iris_nonce)),
+            encode_u256_hex(U256::from(1u64)),
+        );
+        match verifier.verify_arrival(&req, &window).await {
+            Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::CctpV2,
+                detail,
+            }) => check!(
+                detail.contains("balanceOf"),
+                "balance error must precede anchor"
+            ),
+            other => return Err(format!("expected balanceOf failure, got {other:?}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cctp_message_received_can_skip_unit_filters_and_rejects_malformed() -> Result<(), String> {
+        let src_domain = cctp_domain(Chain::EthereumMainnet);
+        let non_zero_nonce =
+            b256!("9999999999999999999999999999999999999999999999999999999999999999");
+        let match_body =
+            build_burn_message_v2(TEST_RECIPIENT, U256::from(1_000u64), U256::ZERO, U256::ZERO);
+        let wrong_rcpt_body = build_burn_message_v2(
+            OTHER_RECIPIENT,
+            U256::from(1_000u64),
+            U256::ZERO,
+            U256::ZERO,
+        );
+        let mut dirty_rcpt_body = wrong_rcpt_body.clone();
+        if let Some(byte) = dirty_rcpt_body.get_mut(36) {
+            *byte = 0x01;
+        }
+        let (t_dom, d_dom) = encode_cctp_message_received_log(
+            src_domain.saturating_add(1),
+            non_zero_nonce,
+            &match_body,
+        );
+        let (t_zero, d_zero) =
+            encode_cctp_message_received_log(src_domain, B256::ZERO, &match_body);
+        let (t_rcpt, d_rcpt) =
+            encode_cctp_message_received_log(src_domain, non_zero_nonce, &wrong_rcpt_body);
+        let (t_match, d_match) =
+            encode_cctp_message_received_log(src_domain, non_zero_nonce, &match_body);
+        let (t_short, d_short) =
+            encode_cctp_message_received_log(src_domain, non_zero_nonce, &[0x42u8; 64]);
+        let (t_dirty, d_dirty) =
+            encode_cctp_message_received_log(src_domain, non_zero_nonce, &dirty_rcpt_body);
+
+        check!(
+            decode_cctp_message_received(&t_dom, &d_dom).is_ok(),
+            "skippable log must decode cleanly"
+        );
+        for (label, t, d) in [
+            ("wrong domain", &t_dom, &d_dom),
+            ("zero nonce", &t_zero, &d_zero),
+            ("other recipient", &t_rcpt, &d_rcpt),
+        ] {
+            check!(
+                cctp_message_received_can_skip(t, d, src_domain, TEST_RECIPIENT),
+                label
+            );
+        }
+
+        let short_topics = t_dom.get(..3).ok_or("topics slice")?.to_vec();
+        let mut dirty_caller = t_dom.clone();
+        if let Some(t1) = dirty_caller.get_mut(1) {
+            t1.0[0] = 0xff;
+        }
+        let truncated_data = d_dom.get(..64).ok_or("truncated slice")?.to_vec();
+        let mut bad_offset = d_dom.clone();
+        if let Some(b) = bad_offset.get_mut(95) {
+            *b = 0x80;
+        }
+        let mut bad_pad = d_dom.clone();
+        if let Some(last) = bad_pad.last_mut() {
+            *last = 0x01;
+        }
+        for (label, t, d) in [
+            ("matching recipient", t_match.as_slice(), d_match.as_slice()),
+            ("short body", t_short.as_slice(), d_short.as_slice()),
+            ("dirty recipient", t_dirty.as_slice(), d_dirty.as_slice()),
+            ("short topics", short_topics.as_slice(), d_dom.as_slice()),
+            ("dirty caller", dirty_caller.as_slice(), d_dom.as_slice()),
+            (
+                "truncated data",
+                t_dom.as_slice(),
+                truncated_data.as_slice(),
+            ),
+            ("bad offset", t_dom.as_slice(), bad_offset.as_slice()),
+            ("non-zero pad", t_dom.as_slice(), bad_pad.as_slice()),
+        ] {
+            check!(
+                !cctp_message_received_can_skip(t, d, src_domain, TEST_RECIPIENT),
+                label
+            );
+        }
+        Ok(())
+    }
+
+    fn seed_noisy_empty_nonce_block(
+        guard: &mut MockState,
+        src_domain: u32,
+        non_zero_nonce: B256,
+        burn_body: &[u8],
+        delivered: U256,
+        blk_hash: B256,
+        blk_num: u64,
+    ) -> (Vec<B256>, Vec<u8>) {
+        let wrong_rcpt = build_burn_message_v2(
+            OTHER_RECIPIENT,
+            U256::from(1_000u64),
+            U256::ZERO,
+            U256::ZERO,
+        );
+        let (t_dom, d_dom) = encode_cctp_message_received_log(
+            src_domain.saturating_add(1),
+            non_zero_nonce,
+            burn_body,
+        );
+        let (t_zero, d_zero) = encode_cctp_message_received_log(src_domain, B256::ZERO, burn_body);
+        let (t_rcpt, d_rcpt) =
+            encode_cctp_message_received_log(src_domain, non_zero_nonce, &wrong_rcpt);
+        let (t_target, d_target) =
+            encode_cctp_message_received_log(src_domain, non_zero_nonce, burn_body);
+        let (t_mint, d_mint) = encode_mint_and_withdraw_log(TEST_RECIPIENT, TEST_USDC, delivered);
+        let tx_hash = b256!("b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1");
+
+        seed_canonical_blocks(guard, blk_num, blk_hash, 420);
+        for idx in 0u64..40u64 {
+            let noise_tx = B256::from(U256::from(idx.saturating_add(1)));
+            let (nt, nd) = if idx.is_multiple_of(3) {
+                (&t_dom, &d_dom)
+            } else if idx.is_multiple_of(2) {
+                (&t_zero, &d_zero)
+            } else {
+                (&t_rcpt, &d_rcpt)
+            };
+            guard.logs.push(rpc_log_json(
+                TEST_TRANSMITTER,
+                nt,
+                nd,
+                blk_hash,
+                blk_num,
+                noise_tx,
+                idx,
+            ));
+        }
+        guard.logs.push(rpc_log_json(
+            TEST_TOKEN_MESSENGER,
+            &t_mint,
+            &d_mint,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            50,
+        ));
+        guard.logs.push(rpc_log_json(
+            TEST_TRANSMITTER,
+            &t_target,
+            &d_target,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            55,
+        ));
+        guard.eth_calls.insert(
+            (TEST_TRANSMITTER, used_nonces_call_hex(non_zero_nonce)),
+            encode_u256_hex(U256::from(1u64)),
+        );
+        guard.eth_calls.insert(
+            (TEST_USDC, balance_of_call_hex(TEST_RECIPIENT)),
+            encode_u256_hex(delivered),
+        );
+        (t_dom, d_dom)
+    }
+
+    #[tokio::test]
+    async fn cctp_empty_nonce_end_to_end_noisy_and_malformed_fallback() -> Result<(), String> {
+        let src_domain = cctp_domain(Chain::EthereumMainnet);
+        let dst_domain = cctp_domain(Chain::Base);
+        let non_zero_nonce =
+            b256!("9999999999999999999999999999999999999999999999999999999999999999");
+        let delivered = U256::from(3_000_000u64);
+        let burn_body = build_burn_message_v2(
+            TEST_RECIPIENT,
+            delivered,
+            U256::from(500u64),
+            U256::from(999_999u64),
+        );
+        let imm_hash = hash_cctp_v2_immutable_burn_body(&burn_body).ok_or("immutable burn hash")?;
+        let correlation_nonce = compute_cctp_v2_body_correlation(src_domain, dst_domain, imm_hash);
+
+        let state = Arc::new(AsyncMutex::new(MockState::default()));
+        let erpc = build_erpc(Chain::Base, spawn_mock_rpc(Arc::clone(&state)).await?)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let blk_num = 410u64;
+        let blk_hash = b256!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+        let (t_dom, d_dom) = {
+            let mut guard = state.lock().await;
+            seed_noisy_empty_nonce_block(
+                &mut guard,
+                src_domain,
+                non_zero_nonce,
+                &burn_body,
+                delivered,
+                blk_hash,
+                blk_num,
+            )
+        };
+
+        let req = cctp_request(correlation_nonce);
+        let window = ArrivalScanWindow {
+            from_block: 400,
+            to_block: 420,
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let ok_res = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("noisy empty-nonce verify_arrival failed: {e}"))?;
+        check!(
+            matches!(ok_res, ArrivalCheckOutcome::Finalized(_)),
+            "noisy empty-nonce scan must finalize matching BurnMessageV2"
+        );
+
+        let truncated = d_dom.get(..64).ok_or("truncated slice")?.to_vec();
+        state.lock().await.logs.insert(
+            0,
+            rpc_log_json(
+                TEST_TRANSMITTER,
+                &t_dom,
+                &truncated,
+                blk_hash,
+                blk_num,
+                B256::repeat_byte(0xfe),
+                0,
+            ),
+        );
+        let err_res = verifier.verify_arrival(&req, &window).await;
+        check!(
+            matches!(
+                err_res,
+                Err(BridgeError::AbiDecode {
+                    protocol: BridgeProtocol::CctpV2,
+                    ..
+                })
+            ),
+            "malformed MessageReceived log MUST fall through pre-filter to AbiDecode"
+        );
+        Ok(())
+    }
+}
+
 /// Strictly RPC-only cross-chain arrival and refund verifier backed exclusively by
 /// [`hpm_rpc::ErpcClient`].
 #[derive(Debug)]
@@ -776,10 +2126,6 @@ impl<'a> ArrivalVerifier<'a> {
                 (BlockNumberOrTag::Safe, min_confirmations)
             }
         };
-        let anchor_header = self
-            .erpc
-            .fetch_snapshot_header(req.dst_chain, anchor_tag)
-            .await?;
 
         let (candidate, resolved_cctp_nonce) = match self.find_candidate_fill(req, window).await? {
             FillScanResult::Pending => return Ok(ArrivalCheckOutcome::Pending),
@@ -801,31 +2147,37 @@ impl<'a> ArrivalVerifier<'a> {
             });
         }
 
-        // Verify exact block header canonicality (EIP-1898 reorg guard!).
-        let Some(log_header) = self
-            .verify_log_block_canonical(req.dst_chain, candidate.block_hash, candidate.block_number)
-            .await?
-        else {
+        // Overlap canonicality, storage probes, EIP-1898 recipient balance, and finality anchor
+        // in one concurrent wave, then check outcomes in strict fail-closed order
+        // (`Reorged` -> probes -> balance -> finality).
+        let candidate_pin =
+            snapshot_header_pin(req.dst_chain, candidate.block_number, candidate.block_hash);
+        let (canonical_res, probe_res, balance_res, anchor_res) = join4_infallible(
+            self.verify_log_block_canonical(
+                req.dst_chain,
+                candidate.block_hash,
+                candidate.block_number,
+            ),
+            self.verify_protocol_storage_probes(req, &candidate_pin, resolved_cctp_nonce),
+            self.verify_recipient_balance(
+                protocol,
+                &candidate_pin,
+                req.dst_asset,
+                req.recipient,
+                candidate.delivered_amount,
+            ),
+            self.erpc.fetch_snapshot_header(req.dst_chain, anchor_tag),
+        )
+        .await;
+
+        let Some(_log_header) = canonical_res? else {
             return Ok(ArrivalCheckOutcome::Reorged {
                 evicted_block_hash: candidate.block_hash,
             });
         };
-
-        // Run protocol-specific EIP-1898-pinned storage / getter probes!
-        self.verify_protocol_storage_probes(req, &log_header, resolved_cctp_nonce)
-            .await?;
-
-        // Cross-check EIP-1898-pinned recipient balance on destination chain!
-        self.verify_recipient_balance(
-            protocol,
-            &log_header,
-            req.dst_asset,
-            req.recipient,
-            candidate.delivered_amount,
-        )
-        .await?;
-
-        // Enforce confirmation depth against anchored Finalized/Safe header.
+        probe_res?;
+        balance_res?;
+        let anchor_header = anchor_res?;
         let required_head = candidate.block_number.saturating_add(required_depth);
         let is_finalized = anchor_header.block_number >= required_head;
         let arrival = VerifiedArrival {
@@ -1129,15 +2481,13 @@ impl<'a> ArrivalVerifier<'a> {
             });
         };
 
-        let expected_src_domain = cctp_domain(req.src_chain);
-        let expected_dst_domain = cctp_domain(req.dst_chain);
         let Some(matched) = self
             .match_cctp_message_received_tx(
                 req.dst_chain,
                 window,
                 message_transmitter,
-                expected_src_domain,
-                expected_dst_domain,
+                cctp_domain(req.src_chain),
+                cctp_domain(req.dst_chain),
                 req.recipient,
                 nonce,
             )
@@ -1150,17 +2500,6 @@ impl<'a> ArrivalVerifier<'a> {
         // `MintAndWithdraw` inside `handleReceive*Message()` strictly BEFORE `MessageTransmitterV2`
         // emits `MessageReceived`. Bound the scan strictly to `(prev_msg_log_index, matched.log_index)`
         // so batched receives to the same `(recipient, token)` in one tx NEVER cross-credit!
-        let prev_msg_log_index = self
-            .find_previous_cctp_message_received_log_index(
-                req.dst_chain,
-                message_transmitter,
-                matched.block_hash,
-                matched.block_number,
-                matched.tx_hash,
-                matched.log_index,
-            )
-            .await?;
-
         let mut mint_scan =
             LogScanRequest::new(req.dst_chain, matched.block_number, matched.block_number);
         mint_scan.addresses.push(token_messenger);
@@ -1168,7 +2507,23 @@ impl<'a> ArrivalVerifier<'a> {
         mint_scan.topics[1] = Some(vec![req.recipient.into_word()]);
         mint_scan.topics[2] = Some(vec![expected_usdc.into_word()]);
 
-        let mint_logs = self.erpc.get_logs_adaptive(&mint_scan).await?;
+        let (prev_msg_log_index, mint_logs) = try_join2(
+            self.find_previous_cctp_message_received_log_index(
+                req.dst_chain,
+                message_transmitter,
+                matched.block_hash,
+                matched.block_number,
+                matched.tx_hash,
+                matched.log_index,
+            ),
+            async {
+                self.erpc
+                    .get_logs_adaptive(&mint_scan)
+                    .await
+                    .map_err(BridgeError::from)
+            },
+        )
+        .await?;
         let mut paired_mint: Option<(u64, U256)> = None;
         for log in &mint_logs {
             if log.removed || log.address() != token_messenger {
@@ -1180,10 +2535,7 @@ impl<'a> ArrivalVerifier<'a> {
             if tx_hash != matched.tx_hash
                 || block_hash != matched.block_hash
                 || block_number != matched.block_number
-            {
-                continue;
-            }
-            if log_index >= matched.log_index
+                || log_index >= matched.log_index
                 || prev_msg_log_index.is_some_and(|prev| log_index <= prev)
             {
                 continue;
@@ -1303,6 +2655,14 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
+            if cctp_message_received_can_skip(
+                log.topics(),
+                log.data().data.as_ref(),
+                expected_src_domain,
+                expected_recipient,
+            ) {
+                continue;
+            }
             let decoded = decode_cctp_message_received(log.topics(), log.data().data.as_ref())?;
             if decoded.source_domain != expected_src_domain || decoded.nonce.is_zero() {
                 continue;
@@ -1442,14 +2802,14 @@ impl<'a> ArrivalVerifier<'a> {
         off_ramp: Address,
         message_id: B256,
     ) -> Result<FillScanResult, BridgeError> {
-        if !matches!(req.dst_asset.kind, AssetKind::Erc20(_)) {
+        let AssetKind::Erc20(token) = req.dst_asset.kind else {
             return Err(BridgeError::ArrivalVerificationFailed {
                 protocol: BridgeProtocol::ChainlinkCcip,
                 detail: Cow::Borrowed(
                     "Chainlink CCIP arrival verification requires an ERC-20 destination asset",
                 ),
             });
-        }
+        };
         let expected_src_selector = ccip_chain_selector(req.src_chain);
         let logs = self
             .fetch_ccip_execution_logs(
@@ -1464,35 +2824,45 @@ impl<'a> ArrivalVerifier<'a> {
         let summary = summarize_ccip_logs(&logs, off_ramp, expected_src_selector, message_id)?;
 
         if let Some((block_hash, block_number, tx_hash, log_index)) = summary.latest_success {
-            let prev_exec_log_index = self
-                .find_previous_ccip_exec_log_index(
+            let mut transfer_scan = LogScanRequest::new(req.dst_chain, block_number, block_number);
+            transfer_scan.addresses.push(token);
+            transfer_scan.topics[0] = Some(vec![erc20_transfer_topic()]);
+            transfer_scan.topics[2] = Some(vec![req.recipient.into_word()]);
+
+            let (prev_exec_log_index, transfer_logs) = try_join2(
+                self.find_previous_ccip_exec_log_index(
                     req.dst_chain,
                     off_ramp,
                     block_hash,
                     block_number,
                     tx_hash,
                     log_index,
-                )
-                .await?;
-            let delivered = self
-                .scan_same_tx_erc20_credit(
-                    BridgeProtocol::ChainlinkCcip,
-                    req.dst_chain,
-                    block_hash,
-                    block_number,
-                    tx_hash,
-                    prev_exec_log_index,
-                    log_index,
-                    req.dst_asset,
-                    req.recipient,
-                )
-                .await?
-                .ok_or(BridgeError::ArrivalVerificationFailed {
-                    protocol: BridgeProtocol::ChainlinkCcip,
-                    detail: Cow::Borrowed(
-                        "CCIP ExecutionStateChanged(SUCCESS) lacks matching same-tx ERC-20 Transfer to recipient",
-                    ),
-                })?;
+                ),
+                async {
+                    self.erpc
+                        .get_logs_adaptive(&transfer_scan)
+                        .await
+                        .map_err(BridgeError::from)
+                },
+            )
+            .await?;
+            let delivered = Self::sum_same_tx_erc20_credit_logs(
+                BridgeProtocol::ChainlinkCcip,
+                &transfer_logs,
+                token,
+                block_hash,
+                block_number,
+                tx_hash,
+                prev_exec_log_index,
+                log_index,
+                req.recipient,
+            )?
+            .ok_or(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::ChainlinkCcip,
+                detail: Cow::Borrowed(
+                    "CCIP ExecutionStateChanged(SUCCESS) lacks matching same-tx ERC-20 Transfer to recipient",
+                ),
+            })?;
             let receipt_key = SourceBridgeCorrelationId::CcipMessageId(message_id)
                 .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
@@ -2231,31 +3601,22 @@ impl<'a> ArrivalVerifier<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "strict CCIP same-tx ERC-20 credit scan pinned to block_hash, token address, and exclusive message log-index window"
+        reason = "strict CCIP same-tx ERC-20 credit fold pinned to block_hash, token address, and exclusive message log-index window"
     )]
-    async fn scan_same_tx_erc20_credit(
-        &self,
+    fn sum_same_tx_erc20_credit_logs(
         protocol: BridgeProtocol,
-        dst_chain: Chain,
+        logs: &[Log],
+        token: Address,
         block_hash: B256,
         block_number: u64,
         tx_hash: B256,
         prev_exec_log_index: Option<u64>,
         exec_log_index: u64,
-        dst_asset: AssetId,
         recipient: Address,
     ) -> Result<Option<U256>, BridgeError> {
-        let AssetKind::Erc20(token) = dst_asset.kind else {
-            return Ok(None);
-        };
-        let mut scan = LogScanRequest::new(dst_chain, block_number, block_number);
-        scan.addresses.push(token);
-        scan.topics[0] = Some(vec![erc20_transfer_topic()]);
-        scan.topics[2] = Some(vec![recipient.into_word()]);
-        let logs = self.erpc.get_logs_adaptive(&scan).await?;
         let mut total = U256::ZERO;
         let mut found = false;
-        for log in &logs {
+        for log in logs {
             if log.removed
                 || log.address() != token
                 || log.block_hash != Some(block_hash)
@@ -2433,21 +3794,47 @@ impl<'a> ArrivalVerifier<'a> {
         expected_hash: B256,
         expected_number: u64,
     ) -> Result<Option<SnapshotHeader>, BridgeError> {
-        let header = match self.erpc.fetch_block_by_hash(chain, expected_hash).await {
+        let (by_hash_res, by_num_res) = join2_infallible(
+            self.erpc.fetch_block_by_hash(chain, expected_hash),
+            self.erpc
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(expected_number)),
+        )
+        .await;
+        let header = match by_hash_res {
             Ok(hdr) => hdr,
             Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
+                self.erpc.invalidate_block_cache(chain, expected_hash).await;
                 return Ok(None);
             }
             Err(other) => return Err(BridgeError::Rpc(other)),
         };
         if header.block_number != expected_number {
+            self.erpc.invalidate_block_cache(chain, expected_hash).await;
             return Ok(None);
         }
-        match self.erpc.verify_header_canonical(&header).await {
-            Ok(()) => Ok(Some(header)),
-            Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => Ok(None),
-            Err(other) => Err(BridgeError::Rpc(other)),
+        let live = match by_num_res {
+            Ok(live) => live,
+            Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
+                self.erpc.invalidate_block_cache(chain, expected_hash).await;
+                return Ok(None);
+            }
+            Err(other) => return Err(BridgeError::Rpc(other)),
+        };
+        if live.block_hash != header.block_hash
+            || live.block_number != header.block_number
+            || live.timestamp != header.timestamp
+            || live.parent_hash != header.parent_hash
+            || live.state_root != header.state_root
+            || header
+                .prevrandao
+                .is_some_and(|expected| live.prevrandao != Some(expected))
+        {
+            self.erpc
+                .invalidate_block_cache(chain, header.block_hash)
+                .await;
+            return Ok(None);
         }
+        Ok(Some(header))
     }
 
     /// Loads the persisted [`SagaRecord`] directly from `store` by `saga_id`, verifies its
