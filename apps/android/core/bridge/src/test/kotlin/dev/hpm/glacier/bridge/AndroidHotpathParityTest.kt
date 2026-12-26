@@ -131,7 +131,7 @@ class AndroidHotpathParityTest {
             assertNotNull(reloaded)
             assertEquals(SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET, reloaded!!.status)
 
-            // External corruption fails closed and is never cached
+            // External corruption fails closed on both reads and writes and is never cached
             tempFile.writeText("{corrupt_json", StandardCharsets.UTF_8)
             try {
                 storeA.loadAll()
@@ -139,8 +139,15 @@ class AndroidHotpathParityTest {
             } catch (_: SigningJournalCorruptionException) {
                 // Expected fail-closed behavior
             }
+            try {
+                storeB.saveIntent(intent1)
+                fail("Expected SigningJournalCorruptionException when saving over a corrupt journal")
+            } catch (_: SigningJournalCorruptionException) {
+                // Expected fail-closed behavior (never silently wipes a corrupt journal)
+            }
 
-            // Rewriting valid state recovers cleanly without stale corruption state
+            // Removing the corrupt journal allows clean recovery without stale corruption state
+            assertTrue(tempFile.delete())
             storeB.saveIntent(intent1)
             assertEquals(1, storeA.loadAll().size)
             assertEquals(intent1, storeA.loadIntent("intent_1"))
