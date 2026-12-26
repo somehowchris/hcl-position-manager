@@ -2,14 +2,15 @@
 //! rounding matching Balancer `WeightedMath.calcOutGivenIn`).
 
 use alloy_primitives::U256;
-use hpm_kernel::KernelMathError;
+use hpm_kernel::{KernelMathError, mul_div_floor_u128};
 use hpm_pool_state::BalancerFlavor;
 use smallvec::SmallVec;
 
 use crate::error::ProtocolError;
 use crate::math::curve_ng::{MAX_STACK_COINS, compute_d_with_precision, compute_y_with_precision};
 use crate::math::fixed::{
-    WAD, div_wad_down, div_wad_up, mul_div_down, mul_wad_down, mul_wad_up, pow_wad_up,
+    WAD, WAD_U128, div_5pow18_u128, div_wad_down, div_wad_u128, div_wad_up, mul_div_down,
+    mul_wad_down, mul_wad_up, pow_wad_up, u128_to_u256, u256_to_u128_opt, wide_mul_u128,
 };
 use crate::math::shifted_cp::quote_shifted_cp_wad_fee;
 
@@ -101,9 +102,21 @@ pub fn quote_weighted_exact_in(
         .checked_sub(fee_paid)
         .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
 
-    let b_in = mul_wad_down(params.balance_in, params.scale_in)?;
-    let b_out = mul_wad_down(params.balance_out, params.scale_out)?;
-    let dx_scaled = mul_wad_down(dx_net, params.scale_in)?;
+    let b_in = if params.scale_in == WAD {
+        params.balance_in
+    } else {
+        mul_wad_down(params.balance_in, params.scale_in)?
+    };
+    let b_out = if params.scale_out == WAD {
+        params.balance_out
+    } else {
+        mul_wad_down(params.balance_out, params.scale_out)?
+    };
+    let dx_scaled = if params.scale_in == WAD {
+        dx_net
+    } else {
+        mul_wad_down(dx_net, params.scale_in)?
+    };
 
     if dx_scaled.is_zero() {
         let new_balance_in = params
@@ -136,7 +149,11 @@ pub fn quote_weighted_exact_in(
     let power = pow_wad_up(base, exponent)?;
     let complement = WAD.saturating_sub(power);
     let out_scaled = mul_wad_down(b_out, complement)?;
-    let amount_out = div_wad_down(out_scaled, params.scale_out)?;
+    let amount_out = if params.scale_out == WAD {
+        out_scaled
+    } else {
+        div_wad_down(out_scaled, params.scale_out)?
+    };
 
     if amount_out >= params.balance_out {
         return Err(ProtocolError::InsufficientLiquidity {
@@ -165,9 +182,37 @@ pub fn quote_weighted_exact_in(
 
 const COW_MAX_IN_RATIO: U256 = U256::from_limbs([500_000_000_000_000_000, 0, 0, 0]);
 const COW_POW_PRECISION: U256 = U256::from_limbs([100_000_000, 0, 0, 0]);
+const COW_POW_PRECISION_U128: u128 = 100_000_000;
+const HALF_WAD_U128: u128 = 500_000_000_000_000_000;
 
 // BPool's fixed-point operations round half up. The Vault kernels use directed rounding.
+#[inline]
 fn bpool_mul_div(a: U256, b: U256, denominator: U256) -> Result<U256, ProtocolError> {
+    if let (Some(a_u), Some(b_u), Some(d_u)) = (
+        u256_to_u128_opt(a),
+        u256_to_u128_opt(b),
+        u256_to_u128_opt(denominator),
+    ) {
+        if d_u == 0 {
+            return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+        }
+        if let Some(num) = a_u.checked_mul(b_u).and_then(|p| p.checked_add(d_u >> 1)) {
+            return Ok(u128_to_u256(num / d_u));
+        }
+        // Wide u128*u128 / u128 exact half-up: a*b = q*d + r with 0 <= r < d,
+        // and r = (a*b - q*d) mod 2^128 since r < d < 2^128.
+        if let Ok(q) = mul_div_floor_u128(a_u, b_u, d_u) {
+            let rem = a_u.wrapping_mul(b_u).wrapping_sub(q.wrapping_mul(d_u));
+            let half_ceil = d_u.wrapping_sub(d_u >> 1);
+            if rem >= half_ceil {
+                if let Some(inc) = q.checked_add(1) {
+                    return Ok(u128_to_u256(inc));
+                }
+            } else {
+                return Ok(u128_to_u256(q));
+            }
+        }
+    }
     let numerator = a
         .checked_mul(b)
         .and_then(|product| product.checked_add(denominator >> 1))
@@ -177,18 +222,130 @@ fn bpool_mul_div(a: U256, b: U256, denominator: U256) -> Result<U256, ProtocolEr
         .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))
 }
 
+/// Exact half-up `floor((a * b + WAD/2) / WAD)` using zero-division `10^18 = 2^18 * 5^18`
+/// fast path when `(a * b + WAD/2) >> 18 < 2^128` (covers balances up to ~89M tokens).
+#[inline]
+fn bpool_mul_div_wad(a: U256, b: U256) -> Result<U256, ProtocolError> {
+    if let (Some(a_u), Some(b_u)) = (u256_to_u128_opt(a), u256_to_u128_opt(b)) {
+        let (hi, lo) = wide_mul_u128(a_u, b_u);
+        let (lo_adj, carry) = lo.overflowing_add(HALF_WAD_U128);
+        let hi_adj = hi.wrapping_add(u128::from(carry));
+        if (hi_adj >> 18) == 0 {
+            let shifted = (lo_adj >> 18) | (hi_adj << 110);
+            return Ok(u128_to_u256(div_5pow18_u128(shifted)));
+        }
+    }
+    bpool_mul_div(a, b, WAD)
+}
+
+#[inline]
+const fn bpool_mul_div_wad_u128(a: u128, b: u128) -> Option<u128> {
+    let Some(prod) = a.checked_mul(b) else {
+        return None;
+    };
+    let Some(num) = prod.checked_add(HALF_WAD_U128) else {
+        return None;
+    };
+    Some(div_wad_u128(num))
+}
+
+#[inline]
+const fn div_u64_small_step(q: u64, step: u64) -> u64 {
+    match step {
+        1 => q,
+        2 => q >> 1,
+        3 => q / 3,
+        4 => q >> 2,
+        5 => q / 5,
+        6 => q / 6,
+        7 => q / 7,
+        8 => q >> 3,
+        9 => q / 9,
+        10 => q / 10,
+        11 => q / 11,
+        12 => q / 12,
+        13 => q / 13,
+        14 => q / 14,
+        15 => q / 15,
+        16 => q >> 4,
+        _ => q / step,
+    }
+}
+
+/// Checked `u128` fast path for the fractional binomial loop `(1 - x)^remainder` in [`bpool_pow`].
+///
+/// Returns `None` on any `u128` intermediate overflow so the caller falls back seamlessly to the
+/// exact `U256` loop, or `Some(Err(Underflow))` if `sum - term` underflows identically to `U256`.
+fn bpool_pow_fractional_u128(base: u128, remainder: u128) -> Option<Result<u128, ProtocolError>> {
+    let x = WAD_U128.checked_sub(base)?;
+    let mut term = WAD_U128;
+    let mut sum = WAD_U128;
+    let mut step: u64 = 1;
+    let mut k = WAD_U128;
+    while term >= COW_POW_PRECISION_U128 {
+        let k_minus_wad = k.checked_sub(WAD_U128)?;
+        let coefficient = remainder.abs_diff(k_minus_wad);
+        let inner = bpool_mul_div_wad_u128(coefficient, x)?;
+        let term_num = term.checked_mul(inner)?.checked_add(k >> 1)?;
+        // Exact integer identity: floor(term_num / (step * WAD)) == floor(floor(term_num / WAD) / step).
+        let q_wad = div_wad_u128(term_num);
+        term = u64::try_from(q_wad).map_or_else(
+            |_| q_wad / u128::from(step),
+            |q64| u128::from(div_u64_small_step(q64, step)),
+        );
+        let Some(next_sum) = sum.checked_sub(term) else {
+            return Some(Err(ProtocolError::Math(KernelMathError::Underflow)));
+        };
+        sum = next_sum;
+        step = step.checked_add(1)?;
+        k = k.checked_add(WAD_U128)?;
+    }
+    Some(Ok(sum))
+}
+
+fn bpool_pow_u128_fast(base: u128, exponent: u128) -> Option<Result<U256, ProtocolError>> {
+    let mut whole = div_wad_u128(exponent);
+    let remainder = exponent.wrapping_sub(whole.wrapping_mul(WAD_U128));
+    let mut factor = base;
+    let mut whole_pow = WAD_U128;
+    while whole != 0 {
+        if (whole & 1) != 0 {
+            whole_pow = bpool_mul_div_wad_u128(whole_pow, factor)?;
+        }
+        whole >>= 1;
+        if whole != 0 {
+            factor = bpool_mul_div_wad_u128(factor, factor)?;
+        }
+    }
+    if remainder == 0 || base == WAD_U128 {
+        return Some(Ok(u128_to_u256(whole_pow)));
+    }
+    let sum = match bpool_pow_fractional_u128(base, remainder)? {
+        Ok(s) => s,
+        Err(err) => return Some(Err(err)),
+    };
+    let res = bpool_mul_div_wad_u128(whole_pow, sum)?;
+    Some(Ok(u128_to_u256(res)))
+}
+
 fn bpool_pow(base: U256, exponent: U256) -> Result<U256, ProtocolError> {
+    if let (Some(base_u), Some(exp_u)) = (u256_to_u128_opt(base), u256_to_u128_opt(exponent))
+        && let Some(res) = bpool_pow_u128_fast(base_u, exp_u)
+    {
+        return res;
+    }
+
     let mut whole = exponent / WAD;
     let remainder = exponent % WAD;
     let mut factor = base;
     let mut whole_pow = WAD;
     while !whole.is_zero() {
         if whole.bit(0) {
-            whole_pow = bpool_mul_div(whole_pow, factor, WAD)?;
+            whole_pow = bpool_mul_div_wad(whole_pow, factor)?;
         }
         whole >>= 1;
         if !whole.is_zero() {
-            factor = bpool_mul_div(factor, factor, WAD)?;
+            factor = bpool_mul_div_wad(factor, factor)?;
         }
     }
     if remainder.is_zero() || base == WAD {
@@ -203,13 +360,13 @@ fn bpool_pow(base: U256, exponent: U256) -> Result<U256, ProtocolError> {
     let mut k = WAD;
     while term >= COW_POW_PRECISION {
         let coefficient = remainder.abs_diff(k - WAD);
-        term = bpool_mul_div(term, bpool_mul_div(coefficient, x, WAD)?, k)?;
+        term = bpool_mul_div(term, bpool_mul_div_wad(coefficient, x)?, k)?;
         sum = sum
             .checked_sub(term)
             .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
         k += WAD;
     }
-    bpool_mul_div(whole_pow, sum, WAD)
+    bpool_mul_div_wad(whole_pow, sum)
 }
 
 pub(crate) fn quote_cow_bpool_exact_in(
@@ -226,7 +383,15 @@ pub(crate) fn quote_cow_bpool_exact_in(
             "invalid CoW BPool balance, weight or swap fee",
         ));
     }
-    let max_in = bpool_mul_div(params.balance_in, COW_MAX_IN_RATIO, WAD)?;
+    // COW_MAX_IN_RATIO == WAD / 2, so floor((B * (WAD/2) + WAD/2) / WAD) == (B + 1) >> 1
+    // whenever B fits in u128 (far below the U256 overflow threshold of ~2^196).
+    let max_in = if let Some(b_u) = u256_to_u128_opt(params.balance_in)
+        && let Some(b_plus_1) = b_u.checked_add(1)
+    {
+        u128_to_u256(b_plus_1 >> 1)
+    } else {
+        bpool_mul_div_wad(params.balance_in, COW_MAX_IN_RATIO)?
+    };
     if amount_in > max_in {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
@@ -234,14 +399,14 @@ pub(crate) fn quote_cow_bpool_exact_in(
         });
     }
 
-    let adjusted_in = bpool_mul_div(amount_in, WAD - U256::from(params.swap_fee_wad), WAD)?;
+    let adjusted_in = bpool_mul_div_wad(amount_in, WAD - U256::from(params.swap_fee_wad))?;
     let denominator = params
         .balance_in
         .checked_add(adjusted_in)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     let base = bpool_mul_div(params.balance_in, WAD, denominator)?;
     let exponent = bpool_mul_div(params.weight_in, WAD, params.weight_out)?;
-    let amount_out = bpool_mul_div(params.balance_out, WAD - bpool_pow(base, exponent)?, WAD)?;
+    let amount_out = bpool_mul_div_wad(params.balance_out, WAD - bpool_pow(base, exponent)?)?;
     let new_balance_in = params
         .balance_in
         .checked_add(amount_in)
@@ -1280,5 +1445,438 @@ mod bpool_tests {
         );
         assert_eq!(quote.new_balance_in, WAD);
         assert_eq!(quote.new_balance_out, WAD);
+    }
+
+    // === Exact pre-optimization U256 references for 0-wei parity proofs ===
+
+    fn res_key<T>(r: Result<T, ProtocolError>) -> Result<T, String> {
+        r.map_err(|e| e.to_string())
+    }
+
+    fn ref_bpool_mul_div(a: U256, b: U256, denominator: U256) -> Result<U256, ProtocolError> {
+        let numerator = a
+            .checked_mul(b)
+            .and_then(|product| product.checked_add(denominator >> 1))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        numerator
+            .checked_div(denominator)
+            .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))
+    }
+
+    fn ref_bpool_pow(base: U256, exponent: U256) -> Result<U256, ProtocolError> {
+        let mut whole = exponent / WAD;
+        let remainder = exponent % WAD;
+        let mut factor = base;
+        let mut whole_pow = WAD;
+        while !whole.is_zero() {
+            if whole.bit(0) {
+                whole_pow = ref_bpool_mul_div(whole_pow, factor, WAD)?;
+            }
+            whole >>= 1;
+            if !whole.is_zero() {
+                factor = ref_bpool_mul_div(factor, factor, WAD)?;
+            }
+        }
+        if remainder.is_zero() || base == WAD {
+            return Ok(whole_pow);
+        }
+        let x = WAD - base;
+        let mut term = WAD;
+        let mut sum = WAD;
+        let mut k = WAD;
+        while term >= COW_POW_PRECISION {
+            let coefficient = remainder.abs_diff(k - WAD);
+            term = ref_bpool_mul_div(term, ref_bpool_mul_div(coefficient, x, WAD)?, k)?;
+            sum = sum
+                .checked_sub(term)
+                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+            k += WAD;
+        }
+        ref_bpool_mul_div(whole_pow, sum, WAD)
+    }
+
+    fn ref_quote_cow_bpool_exact_in(
+        params: WeightedSwapParams,
+        amount_in: U256,
+    ) -> Result<BalancerSwapQuote, ProtocolError> {
+        if params.balance_in.is_zero()
+            || params.balance_out.is_zero()
+            || params.weight_in.is_zero()
+            || params.weight_out.is_zero()
+            || U256::from(params.swap_fee_wad) >= WAD
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "invalid CoW BPool balance, weight or swap fee",
+            ));
+        }
+        let max_in = ref_bpool_mul_div(params.balance_in, COW_MAX_IN_RATIO, WAD)?;
+        if amount_in > max_in {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "CoW BPool input exceeds MAX_IN_RATIO (half the input reserve)",
+            });
+        }
+        let adjusted_in = ref_bpool_mul_div(amount_in, WAD - U256::from(params.swap_fee_wad), WAD)?;
+        let denominator = params
+            .balance_in
+            .checked_add(adjusted_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let base = ref_bpool_mul_div(params.balance_in, WAD, denominator)?;
+        let exponent = ref_bpool_mul_div(params.weight_in, WAD, params.weight_out)?;
+        let amount_out = ref_bpool_mul_div(
+            params.balance_out,
+            WAD - ref_bpool_pow(base, exponent)?,
+            WAD,
+        )?;
+        let new_balance_in = params
+            .balance_in
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let new_balance_out = params
+            .balance_out
+            .checked_sub(amount_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        Ok(BalancerSwapQuote {
+            amount_in,
+            amount_out,
+            fee_paid: amount_in - adjusted_in,
+            new_balance_in,
+            new_balance_out,
+        })
+    }
+
+    fn ref_quote_weighted_exact_in(
+        params: WeightedSwapParams,
+        amount_in: U256,
+    ) -> Result<BalancerSwapQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        if params.balance_in.is_zero() || params.balance_out.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "zero reserve in Balancer weighted pool",
+            });
+        }
+        if params.weight_in.is_zero()
+            || params.weight_out.is_zero()
+            || params.scale_in.is_zero()
+            || params.scale_out.is_zero()
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "Balancer weights and scaling factors must be non-zero",
+            ));
+        }
+        let fee_wad = U256::from(params.swap_fee_wad);
+        if fee_wad >= WAD {
+            return Err(ProtocolError::InvalidParameters(
+                "Balancer swap_fee_wad must be < 1e18",
+            ));
+        }
+        let fee_paid = mul_wad_up(amount_in, fee_wad)?;
+        let dx_net = amount_in
+            .checked_sub(fee_paid)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        let b_in = mul_wad_down(params.balance_in, params.scale_in)?;
+        let b_out = mul_wad_down(params.balance_out, params.scale_out)?;
+        let dx_scaled = mul_wad_down(dx_net, params.scale_in)?;
+        if dx_scaled.is_zero() {
+            let new_balance_in = params
+                .balance_in
+                .checked_add(amount_in)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            return Ok(BalancerSwapQuote {
+                amount_in,
+                amount_out: U256::ZERO,
+                fee_paid,
+                new_balance_in,
+                new_balance_out: params.balance_out,
+            });
+        }
+        let max_in = mul_wad_down(b_in, MAX_IN_RATIO_WAD)?;
+        if dx_scaled > max_in {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Balancer weighted input exceeds MAX_IN_RATIO (30% of balance_in)",
+            });
+        }
+        let denom = b_in
+            .checked_add(dx_scaled)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let base = div_wad_up(b_in, denom)?;
+        let exponent = div_wad_down(params.weight_in, params.weight_out)?;
+        let power = pow_wad_up(base, exponent)?;
+        let complement = WAD.saturating_sub(power);
+        let out_scaled = mul_wad_down(b_out, complement)?;
+        let amount_out = div_wad_down(out_scaled, params.scale_out)?;
+        if amount_out >= params.balance_out {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Balancer weighted swap cannot drain output reserve",
+            });
+        }
+        let new_balance_in = params
+            .balance_in
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let new_balance_out = params
+            .balance_out
+            .checked_sub(amount_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        Ok(BalancerSwapQuote {
+            amount_in,
+            amount_out,
+            fee_paid,
+            new_balance_in,
+            new_balance_out,
+        })
+    }
+
+    #[test]
+    fn bpool_pow_and_cow_swap_zero_wei_parity_boundaries_dense_and_fallbacks() {
+        // Canonical weight ratios: 50/50, 60/40, 40/60, 80/20, 20/80, 98/2, 2/98
+        let weight_pairs = [
+            (500_000_000_000_000_000u64, 500_000_000_000_000_000u64),
+            (600_000_000_000_000_000, 400_000_000_000_000_000),
+            (400_000_000_000_000_000, 600_000_000_000_000_000),
+            (800_000_000_000_000_000, 200_000_000_000_000_000),
+            (200_000_000_000_000_000, 800_000_000_000_000_000),
+            (980_000_000_000_000_000, 20_000_000_000_000_000),
+            (20_000_000_000_000_000, 980_000_000_000_000_000),
+        ];
+        // Include balances triggering every fast-path and U256 fallback boundary:
+        // small (< WAD), medium, > 89M*WAD (hi_adj>>18 != 0), > u128::MAX.
+        let balances = [
+            U256::from(1_000u64),
+            WAD - U256::ONE,
+            WAD,
+            WAD + U256::ONE,
+            U256::from(100_000u64) * WAD,
+            U256::from(200_000_000u64) * WAD,
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1_000u64),
+        ];
+        for (w_in, w_out) in weight_pairs {
+            for bal in balances {
+                let params = WeightedSwapParams {
+                    balance_in: bal,
+                    weight_in: U256::from(w_in),
+                    scale_in: WAD,
+                    balance_out: bal,
+                    weight_out: U256::from(w_out),
+                    scale_out: WAD,
+                    swap_fee_wad: 3_000_000_000_000_000,
+                };
+                for amt in [
+                    U256::ONE,
+                    bal / U256::from(100u64),
+                    bal / U256::from(4u64),
+                    bal / U256::from(2u64),
+                    bal / U256::from(2u64) + U256::ONE,
+                ] {
+                    if amt.is_zero() {
+                        continue;
+                    }
+                    assert_eq!(
+                        res_key(quote_cow_bpool_exact_in(params, amt)),
+                        res_key(ref_quote_cow_bpool_exact_in(params, amt)),
+                        "CoW BPool 0-wei mismatch for weights=({w_in},{w_out}), bal={bal}, amt={amt}"
+                    );
+                }
+            }
+        }
+
+        // Dense grid for bpool_pow across [2/3*WAD, WAD] x [0, 49.99*WAD], plus boundary & fallback.
+        let bases = [
+            U256::from(666_666_666_666_666_667u64),
+            U256::from(700_000_000_000_000_000u64),
+            U256::from(800_000_000_000_000_000u64),
+            U256::from(900_000_000_000_000_000u64),
+            U256::from(999_000_000_000_000_000u64),
+            WAD - U256::ONE,
+            WAD,
+        ];
+        let exps = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(20_408_163_265_306_122u64),  // 2/98
+            U256::from(250_000_000_000_000_000u64), // 20/80
+            U256::from(666_666_666_666_666_667u64), // 40/60
+            WAD - U256::ONE,
+            WAD,
+            WAD + U256::ONE,
+            U256::from(1_500_000_000_000_000_000u64), // 60/40
+            U256::from(4u64) * WAD,                   // 80/20
+            U256::from(49u64) * WAD + U256::from(999_999_999_999_999_999u64),
+        ];
+        for base in bases {
+            for exp in exps {
+                assert_eq!(
+                    res_key(bpool_pow(base, exp)),
+                    res_key(ref_bpool_pow(base, exp)),
+                    "bpool_pow mismatch for base={base}, exp={exp}"
+                );
+            }
+        }
+        // Underflow parity when base is tiny (x = WAD - 1) and exponent is fractional.
+        assert_eq!(
+            res_key(bpool_pow(U256::ONE, U256::from(500_000_000_000_000_000u64))),
+            res_key(ref_bpool_pow(
+                U256::ONE,
+                U256::from(500_000_000_000_000_000u64)
+            )),
+            "bpool_pow fractional underflow must match reference"
+        );
+        // Overflow fallback when exponent > u128::MAX.
+        let huge_exp = (U256::from(u128::MAX) + U256::ONE) * WAD;
+        assert_eq!(
+            res_key(bpool_pow(WAD, huge_exp)),
+            res_key(ref_bpool_pow(WAD, huge_exp)),
+            "bpool_pow huge exponent fallback mismatch"
+        );
+    }
+
+    #[test]
+    fn balancer_weighted_zero_wei_parity_canonical_weights_and_mixed_scales() {
+        let weight_pairs = [
+            (500_000_000_000_000_000u64, 500_000_000_000_000_000u64),
+            (600_000_000_000_000_000, 400_000_000_000_000_000),
+            (400_000_000_000_000_000, 600_000_000_000_000_000),
+            (800_000_000_000_000_000, 200_000_000_000_000_000),
+            (200_000_000_000_000_000, 800_000_000_000_000_000),
+            (980_000_000_000_000_000, 20_000_000_000_000_000),
+            (20_000_000_000_000_000, 980_000_000_000_000_000),
+        ];
+        let usdc_scale = U256::from(1_000_000_000_000u64) * WAD; // 10^30 (6-dec token)
+        let wbtc_scale = U256::from(10_000_000_000u64) * WAD; // 10^28 (8-dec token)
+        let scale_pairs = [(WAD, WAD), (usdc_scale, WAD), (WAD, wbtc_scale)];
+        for (w_in, w_out) in weight_pairs {
+            for (s_in, s_out) in scale_pairs {
+                let bal_in = if s_in == WAD {
+                    U256::from(500_000u64) * WAD
+                } else {
+                    U256::from(500_000_000_000u64)
+                };
+                let bal_out = if s_out == WAD {
+                    U256::from(500_000u64) * WAD
+                } else {
+                    U256::from(50_000_000_000u64)
+                };
+                let params = WeightedSwapParams {
+                    balance_in: bal_in,
+                    weight_in: U256::from(w_in),
+                    scale_in: s_in,
+                    balance_out: bal_out,
+                    weight_out: U256::from(w_out),
+                    scale_out: s_out,
+                    swap_fee_wad: 3_000_000_000_000_000,
+                };
+                for amt in [
+                    U256::ONE,
+                    bal_in / U256::from(1_000u64),
+                    bal_in / U256::from(10u64),
+                    bal_in / U256::from(4u64),
+                    bal_in / U256::from(3u64), // exceeds MAX_IN_RATIO (30%)
+                ] {
+                    assert_eq!(
+                        res_key(quote_weighted_exact_in(params, amt)),
+                        res_key(ref_quote_weighted_exact_in(params, amt)),
+                        "Balancer weighted 0-wei mismatch for weights=({w_in},{w_out}), amt={amt}"
+                    );
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn proptest_bpool_pow_zero_wei_parity(
+            base in 666_666_666_666_666_667u128..=WAD_U128,
+            exponent in 0u128..=(50u128 * WAD_U128),
+        ) {
+            let b = U256::from(base);
+            let e = U256::from(exponent);
+            proptest::prop_assert_eq!(
+                res_key(bpool_pow(b, e)),
+                res_key(ref_bpool_pow(b, e)),
+                "proptest bpool_pow mismatch for base={}, exp={}",
+                base,
+                exponent
+            );
+        }
+
+        #[test]
+        fn proptest_cow_bpool_swap_zero_wei_parity(
+            bal_in_units in 100u64..1_000_000_000u64,
+            bal_out_units in 100u64..1_000_000_000u64,
+            w_in_pct in 2u64..=98u64,
+            fee_bps in 0u64..=500u64,
+            trade_bps in 1u64..=4_999u64,
+        ) {
+            let bal_in = U256::from(bal_in_units) * WAD;
+            let bal_out = U256::from(bal_out_units) * WAD;
+            let w_in = U256::from(w_in_pct) * U256::from(10_000_000_000_000_000u64);
+            let w_out = U256::from(100 - w_in_pct) * U256::from(10_000_000_000_000_000u64);
+            let amt = (bal_in * U256::from(trade_bps)) / U256::from(10_000u64);
+            let params = WeightedSwapParams {
+                balance_in: bal_in,
+                weight_in: w_in,
+                scale_in: WAD,
+                balance_out: bal_out,
+                weight_out: w_out,
+                scale_out: WAD,
+                swap_fee_wad: fee_bps * 100_000_000_000_000,
+            };
+            proptest::prop_assert_eq!(
+                res_key(quote_cow_bpool_exact_in(params, amt)),
+                res_key(ref_quote_cow_bpool_exact_in(params, amt)),
+                "proptest CoW BPool mismatch"
+            );
+        }
+
+        #[test]
+        fn proptest_balancer_weighted_swap_zero_wei_parity(
+            bal_in_units in 100u64..10_000_000u64,
+            bal_out_units in 100u64..10_000_000u64,
+            w_in_pct in 2u64..=98u64,
+            fee_bps in 0u64..=500u64,
+            trade_bps in 1u64..=2_999u64,
+            mixed_scale in 0u8..3u8,
+        ) {
+            let (scale_in, scale_out) = match mixed_scale {
+                0 => (WAD, WAD),
+                1 => (U256::from(1_000_000_000_000u64) * WAD, WAD),
+                _ => (WAD, U256::from(10_000_000_000u64) * WAD),
+            };
+            let bal_in = if scale_in == WAD {
+                U256::from(bal_in_units) * WAD
+            } else {
+                U256::from(bal_in_units) * U256::from(1_000_000u64)
+            };
+            let bal_out = if scale_out == WAD {
+                U256::from(bal_out_units) * WAD
+            } else {
+                U256::from(bal_out_units) * U256::from(100_000_000u64)
+            };
+            let w_in = U256::from(w_in_pct) * U256::from(10_000_000_000_000_000u64);
+            let w_out = U256::from(100 - w_in_pct) * U256::from(10_000_000_000_000_000u64);
+            let amt = (bal_in * U256::from(trade_bps)) / U256::from(10_000u64);
+            let params = WeightedSwapParams {
+                balance_in: bal_in,
+                weight_in: w_in,
+                scale_in,
+                balance_out: bal_out,
+                weight_out: w_out,
+                scale_out,
+                swap_fee_wad: fee_bps * 100_000_000_000_000,
+            };
+            proptest::prop_assert_eq!(
+                res_key(quote_weighted_exact_in(params, amt)),
+                res_key(ref_quote_weighted_exact_in(params, amt)),
+                "proptest Balancer weighted mismatch"
+            );
+        }
     }
 }
