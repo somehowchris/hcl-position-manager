@@ -68,6 +68,16 @@ pub const MAX_ADVANCE_SECS: u64 = 31_622_400;
 /// The most blocks one [`ChainClock::mine`] call mines (a confirmation depth, never a time jump).
 pub const MAX_MINED_BLOCKS: u64 = 64;
 
+/// JSON-RPC 2.0 `Invalid params` error code (`-32602`), the only error on which batched `evm_mine`
+/// falls back to sequential single-block `evm_mine` calls for non-Anvil nodes.
+const JSONRPC_INVALID_PARAMS: i64 = -32602;
+
+/// Options object accepted by Anvil's `evm_mine` RPC (`[{"blocks": N}]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+struct MineOptions {
+    blocks: u64,
+}
+
 /// The fork's chain-head time, shared with the broadcasters of the runtimes the harness builds.
 ///
 /// Seeded with the head timestamp when the node starts, it follows every head the harness reads
@@ -998,9 +1008,7 @@ impl<'h> ChainClock<'h> {
         let turn = self.harness.write_turn().await?;
         let before = self.head().await?;
         let pending = PendingClockWrite::begin(self.harness, &turn, ClockWrite::Mine { blocks });
-        for _ in 0..blocks {
-            self.mine_block().await?;
-        }
+        self.mine_blocks(blocks).await?;
         let after = self.head().await?;
         tracing::info!(blocks, %before, %after, "chain clock mined empty blocks");
         let expected = before.number.saturating_add(blocks);
@@ -1025,19 +1033,76 @@ impl<'h> ChainClock<'h> {
         self.clock_rpc(NodeMethod::Mine, ()).await
     }
 
+    /// Mines `blocks` empty blocks through the harness's link: plain `evm_mine` when
+    /// `blocks == 1`, or one batched `evm_mine` with [`MineOptions`] when `blocks > 1` (falling
+    /// back to sequential single-block calls only on JSON-RPC `-32602`).
+    async fn mine_blocks(&self, blocks: u64) -> Result<(), ForkProofError> {
+        dispatch_mine_blocks(
+            blocks,
+            |options| async move { self.clock_rpc_raw(NodeMethod::Mine, [options]).await },
+            || async { self.clock_rpc_raw(NodeMethod::Mine, ()).await },
+        )
+        .await
+        .map_err(|e| node_rpc(NodeMethod::Mine, e))
+    }
+
     /// A clock RPC through the harness's link, the only path a clock RPC takes.
     async fn clock_rpc(
         &self,
         method: NodeMethod,
         params: impl serde::Serialize + Send,
     ) -> Result<(), ForkProofError> {
-        let _: serde_json::Value = self
-            .harness
-            .link()
-            .request(method, params)
+        self.clock_rpc_raw(method, params)
             .await
-            .map_err(|e| node_rpc(method, e))?;
+            .map_err(|e| node_rpc(method, e))
+    }
+
+    /// Raw clock RPC through the harness's link returning [`LinkError`] so [`Self::mine_blocks`]
+    /// can detect JSON-RPC `-32602` without retrying transport, retirement, or exit errors.
+    async fn clock_rpc_raw(
+        &self,
+        method: NodeMethod,
+        params: impl serde::Serialize + Send,
+    ) -> Result<(), LinkError> {
+        let _: serde_json::Value = self.harness.link().request(method, params).await?;
         Ok(())
+    }
+}
+
+/// Dispatches `blocks` empty-block mines: `blocks <= 1` uses plain `evm_mine`, while `blocks > 1`
+/// sends a single batched `evm_mine` with [`MineOptions`] and falls back to `blocks` sequential
+/// `evm_mine` calls only when the node rejects the options object with JSON-RPC `-32602`
+/// (invalid params). Transport, retirement, node-exit, malformed, and all other RPC errors fail
+/// closed immediately without retrying so [`PendingClockWrite`] retirement invariants hold.
+async fn dispatch_mine_blocks<B, BFut, S, SFut>(
+    blocks: u64,
+    send_batch: B,
+    mut send_single: S,
+) -> Result<(), LinkError>
+where
+    B: FnOnce(MineOptions) -> BFut,
+    BFut: Future<Output = Result<(), LinkError>>,
+    S: FnMut() -> SFut,
+    SFut: Future<Output = Result<(), LinkError>>,
+{
+    if blocks <= 1 {
+        for _ in 0..blocks {
+            send_single().await?;
+        }
+        return Ok(());
+    }
+    match send_batch(MineOptions { blocks }).await {
+        Ok(()) => Ok(()),
+        Err(LinkError::Rpc {
+            code: JSONRPC_INVALID_PARAMS,
+            ..
+        }) => {
+            for _ in 0..blocks {
+                send_single().await?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2461,6 +2526,273 @@ mod tests {
             broadcaster_clock.now_unix_secs().unwrap(),
             2_000,
             "broadcasters follow the chain"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_clock_batched_mine_matches_block_and_timestamp_deltas_with_single_rpc() {
+        let fx = local_node().await;
+        let clock = ChainClock::new(&fx.harness).unwrap();
+        for blocks in [1_u64, 4, 16, 64] {
+            let before = clock.head().await.unwrap();
+            let after = clock.mine(blocks).await.unwrap();
+            assert_eq!(
+                after.number,
+                before.number.saturating_add(blocks),
+                "mine({blocks}) must advance block height by exactly {blocks}"
+            );
+            assert!(
+                after.timestamp >= before.timestamp.saturating_add(blocks),
+                "mine({blocks}) must advance timestamp forward by at least {blocks}s: {before} -> {after}"
+            );
+            assert_eq!(clock.head().await.unwrap(), after);
+            assert_eq!(fx.harness.chain_time().now_unix_secs(), after.timestamp);
+        }
+        fx.harness.finish().await.unwrap();
+
+        // Prove empirically on live Anvil that `mine(16)` sends a single batched `evm_mine` RPC:
+        // pausing the very first `NodeMethod::Mine` after its HTTP bytes are flushed still lets
+        // Anvil jump all 16 blocks atomically (sequential mining would stop at +1), and dropping
+        // the unconfirmed future retires the node cleanly without retrying.
+        let fx_single_rpc = local_node().await;
+        let clock_single_rpc = ChainClock::new(&fx_single_rpc.harness).unwrap();
+        let start = clock_single_rpc.head().await.unwrap();
+        let sent = fx_single_rpc
+            .harness
+            .link()
+            .pause_after_send(NodeMethod::Mine);
+        let mut mining = Box::pin(clock_single_rpc.mine(16));
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(2), sent) => result.unwrap().unwrap(),
+            result = &mut mining => panic!("mining finished before its paused single RPC: {result:?}"),
+        }
+        let other = other_client(&fx_single_rpc.harness);
+        let expected_head = U256::from(start.number.saturating_add(16));
+        let started = std::time::Instant::now();
+        let observed = loop {
+            let current: U256 = other.request_noparams("eth_blockNumber").await.unwrap();
+            if current == expected_head || started.elapsed() >= Duration::from_secs(2) {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            observed, expected_head,
+            "single batched evm_mine RPC must jump all 16 blocks before any second RPC is sent"
+        );
+        drop(mining);
+        assert_eq!(
+            fx_single_rpc.harness.link().retirement(),
+            Some(Retirement::AbandonedMine { blocks: 16 })
+        );
+        assert!(matches!(
+            clock_single_rpc.mine(1).await,
+            Err(ForkProofError::Clock(ClockRefusal::MineUnconfirmed {
+                blocks: 16
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn chain_clock_mine_falls_back_to_sequential_only_on_invalid_params_32602() {
+        // 1. `blocks == 1` uses plain single-block path directly (0 batched calls).
+        let mut batch_calls = 0_u64;
+        let mut single_calls = 0_u64;
+        dispatch_mine_blocks(
+            1,
+            |_| {
+                batch_calls = batch_calls.saturating_add(1);
+                std::future::ready(Ok(()))
+            },
+            || {
+                single_calls = single_calls.saturating_add(1);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_calls, 0);
+        assert_eq!(single_calls, 1);
+
+        // 2. `blocks > 1` sends a single batched call with exact `MineOptions { blocks }`.
+        for blocks in [4_u64, 16, 64] {
+            let mut seen_options = None;
+            let mut singles = 0_u64;
+            dispatch_mine_blocks(
+                blocks,
+                |options| {
+                    seen_options = Some(options);
+                    std::future::ready(Ok(()))
+                },
+                || {
+                    singles = singles.saturating_add(1);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(seen_options, Some(MineOptions { blocks }));
+            assert_eq!(singles, 0);
+        }
+
+        // 3. JSON-RPC `-32602` (invalid params) falls back to exact `blocks` sequential calls.
+        for blocks in [4_u64, 16, 64] {
+            let mut batch_count = 0_u64;
+            let mut single_count = 0_u64;
+            dispatch_mine_blocks(
+                blocks,
+                |options| {
+                    assert_eq!(options, MineOptions { blocks });
+                    batch_count = batch_count.saturating_add(1);
+                    std::future::ready(Err(LinkError::Rpc {
+                        method: NodeMethod::Mine,
+                        code: JSONRPC_INVALID_PARAMS,
+                        message: String::from("invalid params"),
+                        data: None,
+                    }))
+                },
+                || {
+                    single_count = single_count.saturating_add(1);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(batch_count, 1);
+            assert_eq!(single_count, blocks);
+        }
+
+        // 4. Mid-fallback transport failure stops immediately without retrying remaining blocks.
+        let mut single_count = 0_u64;
+        let err = dispatch_mine_blocks(
+            16,
+            |_| {
+                std::future::ready(Err(LinkError::Rpc {
+                    method: NodeMethod::Mine,
+                    code: JSONRPC_INVALID_PARAMS,
+                    message: String::from("invalid params"),
+                    data: None,
+                }))
+            },
+            || {
+                single_count = single_count.saturating_add(1);
+                let result = if single_count == 3 {
+                    Err(LinkError::Transport {
+                        method: NodeMethod::Mine,
+                        detail: String::from("connection reset"),
+                    })
+                } else {
+                    Ok(())
+                };
+                std::future::ready(result)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(single_count, 3);
+        assert!(matches!(
+            err,
+            LinkError::Transport {
+                method: NodeMethod::Mine,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn chain_clock_mine_fails_closed_without_retry_on_transport_retirement_and_other_errors()
+    {
+        let non_fallback_errors = [
+            LinkError::Transport {
+                method: NodeMethod::Mine,
+                detail: String::from("broken pipe"),
+            },
+            LinkError::Retired {
+                method: NodeMethod::Mine,
+                reason: Retirement::WriteTransport {
+                    method: NodeMethod::Mine,
+                },
+            },
+            LinkError::NodeExited {
+                method: NodeMethod::Mine,
+                pid: 42,
+                state: String::from("exited"),
+            },
+            LinkError::NotListening {
+                method: NodeMethod::Mine,
+                pid: 42,
+            },
+            LinkError::Malformed {
+                method: NodeMethod::Mine,
+                detail: String::from("truncated json"),
+            },
+            LinkError::Rpc {
+                method: NodeMethod::Mine,
+                code: -32000,
+                message: String::from("execution error"),
+                data: None,
+            },
+            LinkError::Rpc {
+                method: NodeMethod::Mine,
+                code: -32601,
+                message: String::from("method not found"),
+                data: None,
+            },
+            LinkError::Rpc {
+                method: NodeMethod::Mine,
+                code: -32603,
+                message: String::from("internal error"),
+                data: None,
+            },
+        ];
+
+        for expected in non_fallback_errors {
+            let mut batch_count = 0_u64;
+            let mut single_count = 0_u64;
+            let actual = dispatch_mine_blocks(
+                16,
+                |_| {
+                    batch_count = batch_count.saturating_add(1);
+                    std::future::ready(Err(expected.clone()))
+                },
+                || {
+                    single_count = single_count.saturating_add(1);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(batch_count, 1, "must issue at most one batched RPC");
+            assert_eq!(
+                single_count, 0,
+                "must NEVER fall back or retry on {expected:?}"
+            );
+            assert_eq!(actual, expected);
+        }
+
+        // End-to-end live-harness proof: a retired link fails `mine(16)` closed immediately
+        // without advancing the underlying node.
+        let fx = local_node().await;
+        let clock = ChainClock::new(&fx.harness).unwrap();
+        let start = clock.head().await.unwrap();
+        let other = other_client(&fx.harness);
+        fx.harness.link().retire(Retirement::Finished);
+        let err = clock.mine(16).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForkProofError::Link(LinkError::Retired {
+                    method: NodeMethod::GetBlockByNumber | NodeMethod::Mine,
+                    reason: Retirement::Finished
+                }) | ForkProofError::Rpc(_)
+            ),
+            "retired link must fail closed: {err}"
+        );
+        let observed: U256 = other.request_noparams("eth_blockNumber").await.unwrap();
+        assert_eq!(
+            observed,
+            U256::from(start.number),
+            "retired harness must never mine any block"
         );
     }
 }
