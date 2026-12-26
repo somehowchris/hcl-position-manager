@@ -14,9 +14,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -89,116 +89,128 @@ fun SentinelShieldScreen(
     var expandedDetailsId by remember { mutableStateOf<String?>(null) }
     val effectiveHeartbeat = slice.heartbeatStatus ?: heartbeatStatus
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(spacing.md),
-        verticalArrangement = Arrangement.spacedBy(spacing.lg),
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(spacing.md),
     ) {
-        Text("Sentinel Protection", style = type.pageTitle, color = colors.ink)
+        item(key = "title", contentType = "header") {
+            Text("Sentinel Protection", style = type.pageTitle, color = colors.ink)
+        }
 
         // Android 13+ POST_NOTIFICATIONS runtime permission guidance (`P2-04`)
         if (!notificationsPermissionGranted) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .glacierTestTag("hpm.sentinel.notifications-banner", "Notification permission required for alerts")
-                    .background(colors.signalWash, RoundedCornerShape(10.dp))
-                    .border(1.dp, colors.signalInk, RoundedCornerShape(10.dp))
-                    .padding(spacing.md),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("System notifications are paused", style = type.title, color = colors.signalInk)
-                Text(
-                    text = "Grant Android notification permission so Sentinel threats and signing TTL countdowns can surface while Glacier is backgrounded.",
-                    style = type.body,
-                    color = colors.ink,
-                )
-                OutlinedButton(
-                    onClick = onRequestNotificationPermission,
-                    border = BorderStroke(1.5.dp, colors.signalInk),
+            item(key = "notifications_banner", contentType = "banner") {
+                Column(
                     modifier = Modifier
-                        .glacierMinTouchTarget()
-                        .glacierTestTag("hpm.sentinel.enable-notifications-btn", "Enable Android notifications"),
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg)
+                        .glacierTestTag("hpm.sentinel.notifications-banner", "Notification permission required for alerts")
+                        .background(colors.signalWash, RoundedCornerShape(10.dp))
+                        .border(1.dp, colors.signalInk, RoundedCornerShape(10.dp))
+                        .padding(spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Enable notifications", style = type.label, color = colors.signalInk)
+                    Text("System notifications are paused", style = type.title, color = colors.signalInk)
+                    Text(
+                        text = "Grant Android notification permission so Sentinel threats and signing TTL countdowns can surface while Glacier is backgrounded.",
+                        style = type.body,
+                        color = colors.ink,
+                    )
+                    OutlinedButton(
+                        onClick = onRequestNotificationPermission,
+                        border = BorderStroke(1.5.dp, colors.signalInk),
+                        modifier = Modifier
+                            .glacierMinTouchTarget()
+                            .glacierTestTag("hpm.sentinel.enable-notifications-btn", "Enable Android notifications"),
+                    ) {
+                        Text("Enable notifications", style = type.label, color = colors.signalInk)
+                    }
                 }
             }
         }
 
         // Alert-pipeline heartbeat banner — surfaces "Not being watched" after 10 min silence!
         if (effectiveHeartbeat.isUnwatched) {
-            val mins = (effectiveHeartbeat.silenceSecs / 60L).coerceAtLeast(10L)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .glacierTestTag("hpm.sentinel.heartbeat-banner", PipelineHeartbeat.NOT_BEING_WATCHED_LABEL)
-                    .background(colors.saffronWash, RoundedCornerShape(10.dp))
-                    .border(
-                        width = if (!colors.isDark) 1.5.dp else 1.dp,
-                        color = colors.saffronInk,
-                        shape = RoundedCornerShape(10.dp),
-                    )
-                    .padding(spacing.md),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    GlacierStatusGlyphView(glyph = GlacierStatusGlyph.CAUTION, size = 20.dp)
-                    Text(
-                        text = PipelineHeartbeat.NOT_BEING_WATCHED_LABEL,
-                        style = type.title,
-                        color = colors.saffronInk,
-                    )
-                }
-                Text(
-                    text = "No node heartbeat for ${mins}m. Silence does not mean safety \u2014 check your self-hosted hpm serve or eRPC feed.",
-                    style = type.body,
-                    color = colors.ink,
-                )
-                OutlinedButton(
-                    onClick = { onCheckHeartbeat(0L) },
-                    border = BorderStroke(1.5.dp, colors.saffronInk),
+            item(key = "heartbeat_banner", contentType = "banner") {
+                val mins = (effectiveHeartbeat.silenceSecs / 60L).coerceAtLeast(10L)
+                Column(
                     modifier = Modifier
-                        .glacierMinTouchTarget()
-                        .glacierTestTag("hpm.sentinel.heartbeat-reset-btn", "Reconnect watcher heartbeat"),
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg)
+                        .glacierTestTag("hpm.sentinel.heartbeat-banner", PipelineHeartbeat.NOT_BEING_WATCHED_LABEL)
+                        .background(colors.saffronWash, RoundedCornerShape(10.dp))
+                        .border(
+                            width = if (!colors.isDark) 1.5.dp else 1.dp,
+                            color = colors.saffronInk,
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        .padding(spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GlacierStatusGlyphView(glyph = GlacierStatusGlyph.CAUTION, size = 20.dp)
+                        Text(
+                            text = PipelineHeartbeat.NOT_BEING_WATCHED_LABEL,
+                            style = type.title,
+                            color = colors.saffronInk,
+                        )
+                    }
                     Text(
-                        text = if (operatingMode == OperatingMode.DEMO_LOCKED) "Reconnect demo watcher" else "Reconnect watcher",
-                        style = type.label,
-                        color = colors.saffronInk,
+                        text = "No node heartbeat for ${mins}m. Silence does not mean safety \u2014 check your self-hosted hpm serve or eRPC feed.",
+                        style = type.body,
+                        color = colors.ink,
                     )
+                    OutlinedButton(
+                        onClick = { onCheckHeartbeat(0L) },
+                        border = BorderStroke(1.5.dp, colors.saffronInk),
+                        modifier = Modifier
+                            .glacierMinTouchTarget()
+                            .glacierTestTag("hpm.sentinel.heartbeat-reset-btn", "Reconnect watcher heartbeat"),
+                    ) {
+                        Text(
+                            text = if (operatingMode == OperatingMode.DEMO_LOCKED) "Reconnect demo watcher" else "Reconnect watcher",
+                            style = type.label,
+                            color = colors.saffronInk,
+                        )
+                    }
                 }
             }
         }
 
         if (slice.alerts.isEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface, RoundedCornerShape(12.dp))
-                    .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(12.dp))
-                    .padding(spacing.md),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("No active Sentinel incidents", style = type.title, color = colors.ink)
-                Text(
-                    text = if (operatingMode == OperatingMode.OFFLINE_UNCONFIGURED) {
-                        "Connect your self-hosted hpm serve node to stream live Sentinel policy events."
-                    } else {
-                        "All monitored positions are within their GuardV2 bounds."
-                    },
-                    style = type.body,
-                    color = colors.ink2,
-                )
+            item(key = "empty_alerts", contentType = "empty") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg)
+                        .background(colors.surface, RoundedCornerShape(12.dp))
+                        .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(12.dp))
+                        .padding(spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("No active Sentinel incidents", style = type.title, color = colors.ink)
+                    Text(
+                        text = if (operatingMode == OperatingMode.OFFLINE_UNCONFIGURED) {
+                            "Connect your self-hosted hpm serve node to stream live Sentinel policy events."
+                        } else {
+                            "All monitored positions are within their GuardV2 bounds."
+                        },
+                        style = type.body,
+                        color = colors.ink2,
+                    )
+                }
             }
         }
 
         // Priority 3:14 AM Triage Alerts FIRST above the fold (<= 4 chunks visible before expanding!)
-        slice.alerts.forEach { alert ->
+        itemsIndexed(
+            items = slice.alerts,
+            key = { index, alert -> "alert:${alert.alertId}#$index" },
+            contentType = { _, _ -> "sentinel_alert" },
+        ) { _, alert ->
             val isCrit = alert.severity == SentinelSeverity.CRITICAL
             val requiresUserAction = !alert.resolved && (
                 alert.whoMustAct == WhoMustAct.USER_ACTION_REQUIRED ||
@@ -209,6 +221,7 @@ fun SentinelShieldScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(top = spacing.lg)
                     .glacierTestTag(
                         "hpm.sentinel.threat-alert",
                         "Sentinel alert ${alert.triggerKind} on ${alert.chainLabel}",
@@ -510,51 +523,174 @@ fun SentinelShieldScreen(
             }
         }
 
-        // Quiet Overnight Morning Summary (batching Guardian successes while sleeping)
+        // Quiet Overnight Morning Summary (batching Guardian successes while sleeping, lazily virtualized)
         slice.overnightSummary?.let { summary ->
-            val safeHeadline = GlacierAmountFormatter.redactMonetaryProse(summary.headline, privacyRedacted)
+            item(key = "overnight_header", contentType = "overnight_header") {
+                val safeHeadline = GlacierAmountFormatter.redactMonetaryProse(summary.headline, privacyRedacted)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg)
+                        .glacierTestTag(
+                            "hpm.sentinel.overnight-summary",
+                            if (privacyRedacted) "Overnight Guardian summary, amounts hidden" else summary.headline,
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HorizontalDivider(color = colors.lineHair)
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(safeHeadline, style = type.title, color = colors.ink, modifier = Modifier.weight(1f))
+                        OutlinedButton(
+                            onClick = onToggleWakeOnHandled,
+                            border = BorderStroke(1.dp, if (!slice.wakeOnHandledGuardian) colors.lagoonInk else colors.lineControl),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.glacierMinTouchTarget(),
+                        ) {
+                            Text(
+                                text = if (slice.wakeOnHandledGuardian) "Wakes at night" else "Quiet overnight",
+                                style = type.axisTick,
+                                color = colors.ink,
+                            )
+                        }
+                    }
+                }
+            }
+
+            itemsIndexed(
+                items = summary.events,
+                key = { index, ev -> "overnight:${ev.eventId}#$index" },
+                contentType = { _, _ -> "overnight_event" },
+            ) { _, ev ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    GlacierStatusGlyphView(glyph = GlacierStatusGlyph.SUCCEEDED, size = 16.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(ev.chainLabel, style = type.label, color = colors.ink)
+                        Text(
+                            text = GlacierAmountFormatter.redactMonetaryProse(ev.summary, privacyRedacted),
+                            style = type.body,
+                            color = colors.ink2,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Shield status & pipeline heartbeat summary card (hpm.sentinel.shield-card)
+        item(key = "shield_card", contentType = "shield_card") {
+            val isGlobalCritical = slice.overallSeverity == SentinelSeverity.CRITICAL
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glacierTestTag(
-                        "hpm.sentinel.overnight-summary",
-                        if (privacyRedacted) "Overnight Guardian summary, amounts hidden" else summary.headline,
-                    ),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(top = spacing.lg)
+                    .glacierTestTag("hpm.sentinel.shield-card", "Sentinel status ${slice.overallSeverity.label}")
+                    .background(if (isGlobalCritical) colors.garnetWash else colors.surface, RoundedCornerShape(12.dp))
+                    .border(
+                        width = if (isGlobalCritical) 2.dp else colors.controlBorderWidthDp.dp,
+                        color = if (isGlobalCritical) colors.garnetInk else colors.lineHair,
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    .padding(spacing.md),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                HorizontalDivider(color = colors.lineHair)
-                Spacer(modifier = Modifier.height(2.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(safeHeadline, style = type.title, color = colors.ink, modifier = Modifier.weight(1f))
-                    OutlinedButton(
-                        onClick = onToggleWakeOnHandled,
-                        border = BorderStroke(1.dp, if (!slice.wakeOnHandledGuardian) colors.lagoonInk else colors.lineControl),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.glacierMinTouchTarget(),
+                    StatusPill(
+                        glyph = when {
+                            effectiveHeartbeat.isUnwatched -> GlacierStatusGlyph.CAUTION
+                            slice.overallSeverity == SentinelSeverity.CRITICAL -> GlacierStatusGlyph.CRITICAL
+                            slice.overallSeverity == SentinelSeverity.HIGH || slice.overallSeverity == SentinelSeverity.CAUTION -> GlacierStatusGlyph.CAUTION
+                            else -> GlacierStatusGlyph.FINAL_SEALED
+                        },
+                        label = if (effectiveHeartbeat.isUnwatched) PipelineHeartbeat.NOT_BEING_WATCHED_LABEL else slice.overallSeverity.label,
+                        tone = when {
+                            effectiveHeartbeat.isUnwatched -> GlacierPillTone.CAUTION
+                            slice.overallSeverity == SentinelSeverity.CRITICAL -> GlacierPillTone.CRITICAL
+                            slice.overallSeverity == SentinelSeverity.HIGH || slice.overallSeverity == SentinelSeverity.CAUTION -> GlacierPillTone.CAUTION
+                            else -> GlacierPillTone.SEALED
+                        },
+                    )
+                    Text(
+                        text = "Heartbeat ${effectiveHeartbeat.silenceSecs}s ago",
+                        style = type.axisTick,
+                        color = if (effectiveHeartbeat.isUnwatched) colors.saffronInk else colors.ink3,
+                    )
+                }
+                Text(
+                    text = GlacierAmountFormatter.redactMonetaryProse(slice.summaryText, privacyRedacted),
+                    style = type.body,
+                    color = colors.ink2,
+                )
+
+                HorizontalDivider(color = colors.lineHair)
+                slice.chainFeeds.forEach { feed ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            GlacierStatusGlyphView(
+                                glyph = if (feed.healthy && !effectiveHeartbeat.isUnwatched) GlacierStatusGlyph.LIVE else GlacierStatusGlyph.FAILED,
+                                size = 14.dp,
+                            )
+                            Text("${feed.chainLabel} (${feed.cadenceLabel})", style = type.label, color = colors.ink)
+                        }
                         Text(
-                            text = if (slice.wakeOnHandledGuardian) "Wakes at night" else "Quiet overnight",
+                            text = "${GlacierAmountFormatter.formatBlockNumber(feed.latestBlock, localeTag)} \u00b7 ${feed.latencyMs}ms",
                             style = type.axisTick,
-                            color = colors.ink,
+                            color = colors.ink3,
                         )
                     }
                 }
-                summary.events.forEach { ev ->
+                HorizontalDivider(color = colors.lineHair)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        GlacierStatusGlyphView(glyph = GlacierStatusGlyph.SUCCEEDED, size = 16.dp)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(ev.chainLabel, style = type.label, color = colors.ink)
+                        Text("24h budget", style = type.axisTick, color = colors.ink3)
+                        PrivacyRedactedText(
+                            value = slice.griefingBudgetCapDisplay,
+                            redacted = privacyRedacted,
+                            style = type.axisTick,
+                            accessibleLabel = "24 hour griefing budget cap",
+                        )
+                    }
+                    if (operatingMode == OperatingMode.DEMO_LOCKED || effectiveHeartbeat.isUnwatched) {
+                        OutlinedButton(
+                            onClick = {
+                                val target = if (effectiveHeartbeat.isUnwatched) 0L else PipelineHeartbeat.INITIAL_SILENCE_SECS + 30L
+                                onCheckHeartbeat(target)
+                            },
+                            border = BorderStroke(1.dp, colors.lineHair),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.glacierMinTouchTarget(),
+                        ) {
                             Text(
-                                text = GlacierAmountFormatter.redactMonetaryProse(ev.summary, privacyRedacted),
-                                style = type.body,
+                                text = if (effectiveHeartbeat.isUnwatched) "Refresh heartbeat" else "Test 10m silence",
+                                style = type.axisTick,
                                 color = colors.ink2,
                             )
                         }
@@ -563,115 +699,8 @@ fun SentinelShieldScreen(
             }
         }
 
-        // Shield status & pipeline heartbeat summary card (hpm.sentinel.shield-card)
-        val isGlobalCritical = slice.overallSeverity == SentinelSeverity.CRITICAL
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .glacierTestTag("hpm.sentinel.shield-card", "Sentinel status ${slice.overallSeverity.label}")
-                .background(if (isGlobalCritical) colors.garnetWash else colors.surface, RoundedCornerShape(12.dp))
-                .border(
-                    width = if (isGlobalCritical) 2.dp else colors.controlBorderWidthDp.dp,
-                    color = if (isGlobalCritical) colors.garnetInk else colors.lineHair,
-                    shape = RoundedCornerShape(12.dp),
-                )
-                .padding(spacing.md),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusPill(
-                    glyph = when {
-                        effectiveHeartbeat.isUnwatched -> GlacierStatusGlyph.CAUTION
-                        slice.overallSeverity == SentinelSeverity.CRITICAL -> GlacierStatusGlyph.CRITICAL
-                        slice.overallSeverity == SentinelSeverity.HIGH || slice.overallSeverity == SentinelSeverity.CAUTION -> GlacierStatusGlyph.CAUTION
-                        else -> GlacierStatusGlyph.FINAL_SEALED
-                    },
-                    label = if (effectiveHeartbeat.isUnwatched) PipelineHeartbeat.NOT_BEING_WATCHED_LABEL else slice.overallSeverity.label,
-                    tone = when {
-                        effectiveHeartbeat.isUnwatched -> GlacierPillTone.CAUTION
-                        slice.overallSeverity == SentinelSeverity.CRITICAL -> GlacierPillTone.CRITICAL
-                        slice.overallSeverity == SentinelSeverity.HIGH || slice.overallSeverity == SentinelSeverity.CAUTION -> GlacierPillTone.CAUTION
-                        else -> GlacierPillTone.SEALED
-                    },
-                )
-                Text(
-                    text = "Heartbeat ${effectiveHeartbeat.silenceSecs}s ago",
-                    style = type.axisTick,
-                    color = if (effectiveHeartbeat.isUnwatched) colors.saffronInk else colors.ink3,
-                )
-            }
-            Text(
-                text = GlacierAmountFormatter.redactMonetaryProse(slice.summaryText, privacyRedacted),
-                style = type.body,
-                color = colors.ink2,
-            )
-
-            HorizontalDivider(color = colors.lineHair)
-            slice.chainFeeds.forEach { feed ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        GlacierStatusGlyphView(
-                            glyph = if (feed.healthy && !effectiveHeartbeat.isUnwatched) GlacierStatusGlyph.LIVE else GlacierStatusGlyph.FAILED,
-                            size = 14.dp,
-                        )
-                        Text("${feed.chainLabel} (${feed.cadenceLabel})", style = type.label, color = colors.ink)
-                    }
-                    Text(
-                        text = "${GlacierAmountFormatter.formatBlockNumber(feed.latestBlock, localeTag)} \u00b7 ${feed.latencyMs}ms",
-                        style = type.axisTick,
-                        color = colors.ink3,
-                    )
-                }
-            }
-            HorizontalDivider(color = colors.lineHair)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("24h budget", style = type.axisTick, color = colors.ink3)
-                    PrivacyRedactedText(
-                        value = slice.griefingBudgetCapDisplay,
-                        redacted = privacyRedacted,
-                        style = type.axisTick,
-                        accessibleLabel = "24 hour griefing budget cap",
-                    )
-                }
-                if (operatingMode == OperatingMode.DEMO_LOCKED || effectiveHeartbeat.isUnwatched) {
-                    OutlinedButton(
-                        onClick = {
-                            val target = if (effectiveHeartbeat.isUnwatched) 0L else PipelineHeartbeat.INITIAL_SILENCE_SECS + 30L
-                            onCheckHeartbeat(target)
-                        },
-                        border = BorderStroke(1.dp, colors.lineHair),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.glacierMinTouchTarget(),
-                    ) {
-                        Text(
-                            text = if (effectiveHeartbeat.isUnwatched) "Refresh heartbeat" else "Test 10m silence",
-                            style = type.axisTick,
-                            color = colors.ink2,
-                        )
-                    }
-                }
-            }
+        item(key = "bottom_spacer", contentType = "spacer") {
+            Spacer(modifier = Modifier.height(spacing.lg + spacing.md))
         }
-
-        Spacer(modifier = Modifier.height(spacing.md))
     }
 }

@@ -32,13 +32,44 @@ object Blake3 {
         2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
     )
 
+    private val HEX_DIGITS = charArrayOf(
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    )
+
     private val SAS_DOMAIN_PREFIX = "hpm-link/1:sas:".toByteArray(Charsets.UTF_8)
 
     /**
      * Computes the canonical 32-byte BLAKE3 hash of [input].
+     *
+     * Reuses local scratch buffers across all blocks and chunks (zero per-block or per-chunk heap
+     * allocations) while remaining strictly stateless and thread-safe.
      */
     fun hash(input: ByteArray): ByteArray {
-        val cvStack = ArrayList<IntArray>(54)
+        val state = IntArray(16)
+        val msgA = IntArray(16)
+        val msgB = IntArray(16)
+        val chunkCv = IntArray(8)
+
+        // Single-chunk fast path (<= 1,024 B): skips Merkle stack allocation completely.
+        if (input.size <= CHUNK_LEN) {
+            compressChunkInto(
+                input = input,
+                chunkOffset = 0,
+                chunkLen = input.size,
+                chunkCounter = 0L,
+                isRootChunk = true,
+                chunkCv = chunkCv,
+                state = state,
+                msgA = msgA,
+                msgB = msgB,
+            )
+            return wordsToBytes32(state)
+        }
+
+        // Flat chaining-value stack (max 54 levels * 8 words = 432 ints) — zero per-chunk IntArray allocs.
+        val cvStack = IntArray(54 * 8)
+        var stackDepth = 0
         var chunkCounter = 0L
         var offset = 0
 
@@ -46,26 +77,52 @@ object Blake3 {
             val remaining = input.size - offset
             val isLastChunk = remaining <= CHUNK_LEN
             val chunkLen = if (isLastChunk) remaining else CHUNK_LEN
-            val output = processChunk(input, offset, chunkLen, chunkCounter)
+            compressChunkInto(
+                input = input,
+                chunkOffset = offset,
+                chunkLen = chunkLen,
+                chunkCounter = chunkCounter,
+                isRootChunk = false,
+                chunkCv = chunkCv,
+                state = state,
+                msgA = msgA,
+                msgB = msgB,
+            )
             offset += chunkLen
 
             if (isLastChunk) {
-                var current = output
-                while (cvStack.isNotEmpty()) {
-                    val left = cvStack.removeAt(cvStack.size - 1)
-                    current = parentOutput(left, current.chainingValue())
+                // state[0..7] currently holds the last chunk's chaining value; copy into chunkCv.
+                System.arraycopy(state, 0, chunkCv, 0, 8)
+                while (stackDepth > 1) {
+                    stackDepth -= 1
+                    val leftOff = stackDepth * 8
+                    System.arraycopy(cvStack, leftOff, msgA, 0, 8)
+                    System.arraycopy(chunkCv, 0, msgA, 8, 8)
+                    compressInPlace(IV, msgA, 0L, BLOCK_LEN, PARENT, state, msgB)
+                    System.arraycopy(state, 0, chunkCv, 0, 8)
                 }
-                return current.rootBytes32()
+                // Final root parent merge (stackDepth == 1)
+                stackDepth -= 1
+                val leftOff = stackDepth * 8
+                System.arraycopy(cvStack, leftOff, msgA, 0, 8)
+                System.arraycopy(chunkCv, 0, msgA, 8, 8)
+                compressInPlace(IV, msgA, 0L, BLOCK_LEN, PARENT or ROOT, state, msgB)
+                return wordsToBytes32(state)
             } else {
-                var newCv = output.chainingValue()
+                System.arraycopy(state, 0, chunkCv, 0, 8)
                 chunkCounter += 1L
                 var totalChunks = chunkCounter
                 while ((totalChunks and 1L) == 0L) {
-                    val left = cvStack.removeAt(cvStack.size - 1)
-                    newCv = parentOutput(left, newCv).chainingValue()
+                    stackDepth -= 1
+                    val leftOff = stackDepth * 8
+                    System.arraycopy(cvStack, leftOff, msgA, 0, 8)
+                    System.arraycopy(chunkCv, 0, msgA, 8, 8)
+                    compressInPlace(IV, msgA, 0L, BLOCK_LEN, PARENT, state, msgB)
+                    System.arraycopy(state, 0, chunkCv, 0, 8)
                     totalChunks = totalChunks ushr 1
                 }
-                cvStack.add(newCv)
+                System.arraycopy(chunkCv, 0, cvStack, stackDepth * 8, 8)
+                stackDepth += 1
             }
         }
     }
@@ -99,7 +156,13 @@ object Blake3 {
         pos += 32
         System.arraycopy(sasSalt, 0, preimage, pos, 16)
         val digest = hash(preimage)
-        return toLowerHex(digest.copyOfRange(0, 3))
+        val chars = CharArray(6)
+        for (i in 0 until 3) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = HEX_DIGITS[v ushr 4]
+            chars[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
+        }
+        return String(chars)
     }
 
     /** Parses an optional `0x`-prefixed hex string into raw bytes, returning `null` on invalid input. */
@@ -117,14 +180,13 @@ object Blake3 {
     }
 
     fun toLowerHex(bytes: ByteArray): String {
-        val hexChars = "0123456789abcdef"
-        val sb = StringBuilder(bytes.size * 2)
-        for (b in bytes) {
-            val v = b.toInt() and 0xFF
-            sb.append(hexChars[v ushr 4])
-            sb.append(hexChars[v and 0x0F])
+        val chars = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = HEX_DIGITS[v ushr 4]
+            chars[i * 2 + 1] = HEX_DIGITS[v and 0x0F]
         }
-        return sb.toString()
+        return String(chars)
     }
 
     private fun hexNibble(c: Char): Int = when (c) {
@@ -134,121 +196,121 @@ object Blake3 {
         else -> -1
     }
 
-    private class Output(
-        val inputCv: IntArray,
-        val blockWords: IntArray,
-        val counter: Long,
-        val blockLen: Int,
-        val flags: Int,
-    ) {
-        fun chainingValue(): IntArray {
-            val state = compress(inputCv, blockWords, counter, blockLen, flags)
-            return state.copyOfRange(0, 8)
-        }
-
-        fun rootBytes32(): ByteArray {
-            val state = compress(inputCv, blockWords, 0L, blockLen, flags or ROOT)
-            val out = ByteArray(32)
-            for (i in 0 until 8) {
-                val w = state[i]
-                out[i * 4] = (w and 0xFF).toByte()
-                out[i * 4 + 1] = ((w ushr 8) and 0xFF).toByte()
-                out[i * 4 + 2] = ((w ushr 16) and 0xFF).toByte()
-                out[i * 4 + 3] = ((w ushr 24) and 0xFF).toByte()
-            }
-            return out
-        }
-    }
-
-    private fun processChunk(
+    /**
+     * Compresses an entire chunk (`0..1024` bytes) in place, leaving the final 8-word chaining value
+     * (or root hash words when [isRootChunk] is `true`) in `state[0..7]`.
+     */
+    private fun compressChunkInto(
         input: ByteArray,
         chunkOffset: Int,
         chunkLen: Int,
         chunkCounter: Long,
-    ): Output {
-        var cv = IV.copyOf()
+        isRootChunk: Boolean,
+        chunkCv: IntArray,
+        state: IntArray,
+        msgA: IntArray,
+        msgB: IntArray,
+    ) {
+        System.arraycopy(IV, 0, chunkCv, 0, 8)
         var blocksCompressed = 0
         var pos = 0
 
         while (chunkLen - pos > BLOCK_LEN) {
-            val words = wordsFromLittleEndianBytes(input, chunkOffset + pos, BLOCK_LEN)
+            loadBlockWordsLittleEndian(input, chunkOffset + pos, BLOCK_LEN, msgA)
             val flags = if (blocksCompressed == 0) CHUNK_START else 0
-            cv = compress(cv, words, chunkCounter, BLOCK_LEN, flags).copyOfRange(0, 8)
+            compressInPlace(chunkCv, msgA, chunkCounter, BLOCK_LEN, flags, state, msgB)
+            System.arraycopy(state, 0, chunkCv, 0, 8)
             blocksCompressed += 1
             pos += BLOCK_LEN
         }
 
         val lastLen = chunkLen - pos
-        val lastBlock = ByteArray(BLOCK_LEN)
-        if (lastLen > 0) {
-            System.arraycopy(input, chunkOffset + pos, lastBlock, 0, lastLen)
-        }
-        val lastWords = wordsFromLittleEndianBytes(lastBlock, 0, BLOCK_LEN)
+        loadBlockWordsLittleEndian(input, chunkOffset + pos, lastLen, msgA)
         var lastFlags = CHUNK_END
         if (blocksCompressed == 0) {
             lastFlags = lastFlags or CHUNK_START
         }
-        return Output(
-            inputCv = cv,
-            blockWords = lastWords,
-            counter = chunkCounter,
-            blockLen = lastLen,
-            flags = lastFlags,
-        )
+        if (isRootChunk) {
+            lastFlags = lastFlags or ROOT
+        }
+        val finalCounter = if (isRootChunk) 0L else chunkCounter
+        compressInPlace(chunkCv, msgA, finalCounter, lastLen, lastFlags, state, msgB)
     }
 
-    private fun parentOutput(leftCv: IntArray, rightCv: IntArray): Output {
-        val blockWords = IntArray(16)
-        System.arraycopy(leftCv, 0, blockWords, 0, 8)
-        System.arraycopy(rightCv, 0, blockWords, 8, 8)
-        return Output(
-            inputCv = IV.copyOf(),
-            blockWords = blockWords,
-            counter = 0L,
-            blockLen = BLOCK_LEN,
-            flags = PARENT,
-        )
-    }
-
-    private fun wordsFromLittleEndianBytes(src: ByteArray, offset: Int, len: Int): IntArray {
-        val words = IntArray(16)
-        val fullWords = len / 4
-        for (i in 0 until fullWords) {
-            val base = offset + i * 4
-            words[i] = (src[base].toInt() and 0xFF) or
+    private fun loadBlockWordsLittleEndian(src: ByteArray, offset: Int, len: Int, dst: IntArray) {
+        val fullWords = len ushr 2
+        var i = 0
+        while (i < fullWords) {
+            val base = offset + (i shl 2)
+            dst[i] = (src[base].toInt() and 0xFF) or
                 ((src[base + 1].toInt() and 0xFF) shl 8) or
                 ((src[base + 2].toInt() and 0xFF) shl 16) or
                 ((src[base + 3].toInt() and 0xFF) shl 24)
+            i += 1
         }
-        return words
+        if (fullWords < 16) {
+            var tail = 0
+            val rem = len and 3
+            val tailBase = offset + (fullWords shl 2)
+            for (k in 0 until rem) {
+                tail = tail or ((src[tailBase + k].toInt() and 0xFF) shl (k shl 3))
+            }
+            dst[fullWords] = tail
+            for (j in fullWords + 1 until 16) {
+                dst[j] = 0
+            }
+        }
     }
 
-    private fun compress(
+    private fun wordsToBytes32(state: IntArray): ByteArray {
+        val out = ByteArray(32)
+        for (i in 0 until 8) {
+            val w = state[i]
+            out[i * 4] = (w and 0xFF).toByte()
+            out[i * 4 + 1] = ((w ushr 8) and 0xFF).toByte()
+            out[i * 4 + 2] = ((w ushr 16) and 0xFF).toByte()
+            out[i * 4 + 3] = ((w ushr 24) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun compressInPlace(
         cv: IntArray,
-        blockWords: IntArray,
+        msgA: IntArray,
         counter: Long,
         blockLen: Int,
         flags: Int,
-    ): IntArray {
-        val state = intArrayOf(
-            cv[0], cv[1], cv[2], cv[3],
-            cv[4], cv[5], cv[6], cv[7],
-            IV[0], IV[1], IV[2], IV[3],
-            counter.toInt(),
-            (counter ushr 32).toInt(),
-            blockLen,
-            flags,
-        )
-        var m = blockWords.copyOf()
+        state: IntArray,
+        msgB: IntArray,
+    ) {
+        state[0] = cv[0]
+        state[1] = cv[1]
+        state[2] = cv[2]
+        state[3] = cv[3]
+        state[4] = cv[4]
+        state[5] = cv[5]
+        state[6] = cv[6]
+        state[7] = cv[7]
+        state[8] = IV[0]
+        state[9] = IV[1]
+        state[10] = IV[2]
+        state[11] = IV[3]
+        state[12] = counter.toInt()
+        state[13] = (counter ushr 32).toInt()
+        state[14] = blockLen
+        state[15] = flags
 
+        var cur = msgA
+        var nxt = msgB
         for (r in 0 until 7) {
-            round(state, m)
+            round(state, cur)
             if (r < 6) {
-                val permuted = IntArray(16)
                 for (i in 0 until 16) {
-                    permuted[i] = m[MSG_PERMUTATION[i]]
+                    nxt[i] = cur[MSG_PERMUTATION[i]]
                 }
-                m = permuted
+                val tmp = cur
+                cur = nxt
+                nxt = tmp
             }
         }
 
@@ -256,7 +318,6 @@ object Blake3 {
             state[i] = state[i] xor state[i + 8]
             state[i + 8] = state[i + 8] xor cv[i]
         }
-        return state
     }
 
     private fun round(s: IntArray, m: IntArray) {
