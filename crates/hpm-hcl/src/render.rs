@@ -1,12 +1,15 @@
 //! Zero-`dyn` `miette` graphical diagnostic renderer for [`Diagnostic`] and
 //! [`DiagnosticEnvelope`] (`SPEC-01 §8.3`).
 //!
-//! Uses `miette::MietteDiagnostic` + `miette::NamedSource` + `miette::GraphicalReportHandler`
-//! without writing a single `dyn` trait object in first-party Rust source code. All byte spans
-//! are clamped strictly to UTF-8 character boundaries via [`SourceFile::line_col`] and
-//! `str::floor_char_boundary` / `str::ceil_char_boundary`.
+//! Uses an `O(N)` pre-indexed `LineTable` with an `O(log L)` single-line ASCII fast path
+//! (byte-for-byte identical to `miette::GraphicalReportHandler` for `UnicodeNoColor` and
+//! `AsciiNoColor`), falling back lazily to a single shared `Arc<NamedSource<Arc<str>>>` and a
+//! single reused `miette::GraphicalReportHandler` for multi-label, multi-line, non-ASCII, wide,
+//! or colored diagnostics — eliminating `O(D * N)` per-diagnostic source cloning and byte-0
+//! scanning without writing a single `dyn` trait object in first-party Rust source code.
 
 use core::fmt::Write as _;
+use std::sync::Arc;
 
 use hpm_domain::{Diagnostic, DiagnosticEnvelope, Severity, SourceFile, SourceSpan};
 use miette::{
@@ -29,9 +32,101 @@ pub enum RenderTheme {
     UnicodeColor,
 }
 
+/// Width passed to `miette::GraphicalReportHandler::with_width`.
+const MIETTE_RENDER_WIDTH: usize = 120;
+/// Conservative safe upper bound for printable ASCII message lines so `textwrap` is identity.
+const FAST_MAX_MESSAGE_LEN: usize = 108;
+/// Conservative safe upper bound for printable ASCII help / fix-it lines so `textwrap` is identity.
+const FAST_MAX_HELP_LINE_LEN: usize = 100;
+/// Conservative safe upper bound for source context and label lines so layout never wraps.
+const FAST_MAX_SOURCE_LINE_LEN: usize = 100;
+/// Conservative safe upper bound for rendered file path inside the header box.
+const FAST_MAX_PATH_LEN: usize = 80;
+
 /// Converts a single [`Diagnostic`] into a [`miette::Report`] attached to `source`.
 #[must_use]
 pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Report {
+    let miette_diag = build_miette_diagnostic(diag, source);
+    let named = NamedSource::new(source.path(), source.text().to_owned()).with_language("hcl");
+    Report::new(miette_diag).with_source_code(named)
+}
+
+/// Renders a single [`Diagnostic`] into a formatted `miette` graphical string.
+#[must_use]
+pub fn render_diagnostic(diag: &Diagnostic, source: &SourceFile, theme: RenderTheme) -> String {
+    let mut out = String::with_capacity(256);
+    let table = LineTable::new(source.text());
+    let mut fallback: Option<SharedMietteFallback> = None;
+    render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
+    out
+}
+
+/// Renders every diagnostic inside a [`DiagnosticEnvelope`] in canonical order.
+#[must_use]
+pub fn render_envelope(
+    envelope: &DiagnosticEnvelope,
+    source: &SourceFile,
+    theme: RenderTheme,
+) -> String {
+    if envelope.diagnostics.is_empty() {
+        return String::new();
+    }
+    let table = LineTable::new(source.text());
+    let mut fallback: Option<SharedMietteFallback> = None;
+    let mut out = String::with_capacity(envelope.diagnostics.len().saturating_mul(256));
+    for (idx, diag) in envelope.diagnostics.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
+    }
+    out
+}
+
+struct SharedMietteFallback {
+    handler: GraphicalReportHandler,
+    source: Arc<NamedSource<Arc<str>>>,
+}
+
+impl SharedMietteFallback {
+    fn new(source: &SourceFile, theme: RenderTheme) -> Self {
+        Self {
+            handler: make_handler(theme),
+            source: Arc::new(
+                NamedSource::new(source.path(), Arc::<str>::from(source.text()))
+                    .with_language("hcl"),
+            ),
+        }
+    }
+}
+
+fn render_single_into(
+    out: &mut String,
+    diag: &Diagnostic,
+    source: &SourceFile,
+    table: &LineTable,
+    theme: RenderTheme,
+    fallback: &mut Option<SharedMietteFallback>,
+) {
+    if try_render_fast_single_line(out, diag, source, table, theme) {
+        return;
+    }
+    let shared = fallback.get_or_insert_with(|| SharedMietteFallback::new(source, theme));
+    let miette_diag = build_miette_diagnostic(diag, source);
+    let report = Report::new(miette_diag).with_source_code(Arc::clone(&shared.source));
+    if shared.handler.render_report(out, report.as_ref()).is_err() {
+        let loc = diag.primary_span.map_or_else(
+            || source.path().to_owned(),
+            |s| {
+                let lc = source.line_col(s.start);
+                format!("{}:{}:{}", source.path(), lc.line, lc.col)
+            },
+        );
+        let _ = writeln!(out, "[{}] {loc}: {}", diag.code, diag.message);
+    }
+}
+
+fn build_miette_diagnostic(diag: &Diagnostic, source: &SourceFile) -> MietteDiagnostic {
     let severity = match diag.severity {
         Severity::Error => MietteSeverity::Error,
         Severity::Warning => MietteSeverity::Warning,
@@ -46,7 +141,7 @@ pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Re
         miette_diag = miette_diag.with_help(help);
     }
 
-    let mut labels: Vec<LabeledSpan> = Vec::new();
+    let mut labels: Vec<LabeledSpan> = Vec::with_capacity(diag.labels.len().max(1));
     for lbl in &diag.labels {
         if lbl.span.file_id == source.id() {
             let (offset, len) = clamp_utf8_span(source, lbl.span);
@@ -70,45 +165,7 @@ pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Re
         miette_diag = miette_diag.with_labels(labels);
     }
 
-    let named = NamedSource::new(source.path(), source.text().to_owned()).with_language("hcl");
-    Report::new(miette_diag).with_source_code(named)
-}
-
-/// Renders a single [`Diagnostic`] into a formatted `miette` graphical string.
-#[must_use]
-pub fn render_diagnostic(diag: &Diagnostic, source: &SourceFile, theme: RenderTheme) -> String {
-    let report = diagnostic_to_miette_report(diag, source);
-    let handler = make_handler(theme);
-    let mut out = String::new();
-    if handler.render_report(&mut out, report.as_ref()).is_err() {
-        let loc = diag.primary_span.map_or_else(
-            || source.path().to_owned(),
-            |s| {
-                let lc = source.line_col(s.start);
-                format!("{}:{}:{}", source.path(), lc.line, lc.col)
-            },
-        );
-        let _ = writeln!(out, "[{}] {loc}: {}", diag.code, diag.message);
-    }
-    out
-}
-
-/// Renders every diagnostic inside a [`DiagnosticEnvelope`] in canonical order.
-#[must_use]
-pub fn render_envelope(
-    envelope: &DiagnosticEnvelope,
-    source: &SourceFile,
-    theme: RenderTheme,
-) -> String {
-    let mut out = String::new();
-    for (idx, diag) in envelope.diagnostics.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let rendered = render_diagnostic(diag, source, theme);
-        out.push_str(&rendered);
-    }
-    out
+    miette_diag
 }
 
 fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
@@ -117,7 +174,7 @@ fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
         RenderTheme::AsciiNoColor => GraphicalTheme::none(),
         RenderTheme::UnicodeColor => GraphicalTheme::unicode(),
     };
-    GraphicalReportHandler::new_themed(graphical_theme).with_width(120)
+    GraphicalReportHandler::new_themed(graphical_theme).with_width(MIETTE_RENDER_WIDTH)
 }
 
 fn build_help_text(diag: &Diagnostic) -> Option<String> {
@@ -153,16 +210,909 @@ fn build_help_text(diag: &Diagnostic) -> Option<String> {
     }
 }
 
+/// Precomputed byte-offset index of every line start in a source file (`\n`, `\r\n`, or `\r`).
+struct LineTable {
+    starts: Vec<usize>,
+    ends_with_newline: bool,
+    has_bare_cr: bool,
+}
+
+impl LineTable {
+    fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut starts = Vec::with_capacity(bytes.len().saturating_div(32).saturating_add(2));
+        starts.push(0);
+        let mut has_bare_cr = false;
+        let mut i = 0usize;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\r' {
+                if bytes.get(i.saturating_add(1)).copied() == Some(b'\n') {
+                    i = i.saturating_add(2);
+                } else {
+                    has_bare_cr = true;
+                    i = i.saturating_add(1);
+                }
+                starts.push(i);
+            } else if b == b'\n' {
+                i = i.saturating_add(1);
+                starts.push(i);
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        let ends_with_newline = !bytes.is_empty() && starts.last().copied() == Some(bytes.len());
+        Self {
+            starts,
+            ends_with_newline,
+            has_bare_cr,
+        }
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        match self.starts.binary_search(&offset) {
+            Ok(idx) => idx,
+            Err(insert_pos) => insert_pos.saturating_sub(1),
+        }
+    }
+
+    fn line_start(&self, line_idx: usize) -> Option<usize> {
+        self.starts.get(line_idx).copied()
+    }
+
+    fn line_slice<'a>(&self, text: &'a str, line_idx: usize) -> Option<&'a str> {
+        let start = *self.starts.get(line_idx)?;
+        let end = self
+            .starts
+            .get(line_idx.saturating_add(1))
+            .copied()
+            .unwrap_or(text.len());
+        let raw = text.get(start..end)?;
+        let stripped = raw.strip_suffix('\n').unwrap_or(raw);
+        Some(stripped.strip_suffix('\r').unwrap_or(stripped))
+    }
+
+    const fn logical_line_count(&self, text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        if self.ends_with_newline {
+            self.starts.len().saturating_sub(1)
+        } else {
+            self.starts.len()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FastThemeGlyphs {
+    sev_icon: &'static str,
+    hbar: char,
+    underline: char,
+    vbar: char,
+    vbar_break: char,
+    ltop: &'static str,
+    lbot: &'static str,
+    underbar: char,
+    label_bot: &'static str,
+}
+
+const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> Option<FastThemeGlyphs> {
+    match theme {
+        RenderTheme::UnicodeNoColor => Some(FastThemeGlyphs {
+            sev_icon: match severity {
+                Severity::Error => "×",
+                Severity::Warning => "⚠",
+                Severity::Note => "☞",
+            },
+            hbar: '─',
+            underline: '─',
+            vbar: '│',
+            vbar_break: '·',
+            ltop: "╭─",
+            lbot: "╰─",
+            underbar: '┬',
+            label_bot: "╰──",
+        }),
+        RenderTheme::AsciiNoColor => Some(FastThemeGlyphs {
+            sev_icon: match severity {
+                Severity::Error => "x",
+                Severity::Warning => "!",
+                Severity::Note => ">",
+            },
+            hbar: '-',
+            underline: '^',
+            vbar: '|',
+            vbar_break: ':',
+            ltop: ",-",
+            lbot: "`-",
+            underbar: '|',
+            label_bot: "`--",
+        }),
+        RenderTheme::UnicodeColor => None,
+    }
+}
+
+fn is_printable_ascii(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+fn is_wrap_identity_ascii(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && !s.ends_with(' ') && is_printable_ascii(s)
+}
+
+fn help_is_fast_safe(diag: &Diagnostic) -> bool {
+    if let Some(help) = &diag.help {
+        if help.is_empty() {
+            return false;
+        }
+        for line in help.split('\n') {
+            if !is_wrap_identity_ascii(line, FAST_MAX_HELP_LINE_LEN) {
+                return false;
+            }
+        }
+    }
+    for rem in &diag.remediations {
+        if !is_printable_ascii(rem.message.as_str()) {
+            return false;
+        }
+        let line_len = if rem.edits.is_empty() {
+            // "fix-it: " + message
+            8usize.saturating_add(rem.message.len())
+        } else if rem.edits.len() == 1
+            && let Some(only) = rem.edits.first()
+        {
+            if !is_printable_ascii(only.replacement.as_str()) {
+                return false;
+            }
+            // "fix-it (" + message + "): `" + replacement + "`"
+            13usize
+                .saturating_add(rem.message.len())
+                .saturating_add(only.replacement.len())
+        } else {
+            // "fix-it (" + message + "): [" + "`r`, `r`" + "]"
+            let mut total = 13usize.saturating_add(rem.message.len());
+            for (idx, edit) in rem.edits.iter().enumerate() {
+                if !is_printable_ascii(edit.replacement.as_str()) {
+                    return false;
+                }
+                if idx > 0 {
+                    total = total.saturating_add(2);
+                }
+                total = total
+                    .saturating_add(2)
+                    .saturating_add(edit.replacement.len());
+            }
+            total
+        };
+        if line_len > FAST_MAX_HELP_LINE_LEN {
+            return false;
+        }
+        if rem.edits.is_empty() && (rem.message.is_empty() || rem.message.ends_with(' ')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_fast_help_lines(out: &mut String, diag: &Diagnostic) {
+    let mut emitted = false;
+    let write_prefix = |buf: &mut String, first: &mut bool| {
+        if *first {
+            buf.push_str("        ");
+        } else {
+            buf.push_str("  help: ");
+            *first = true;
+        }
+    };
+
+    if let Some(help) = &diag.help {
+        for line in help.split('\n') {
+            write_prefix(out, &mut emitted);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for rem in &diag.remediations {
+        write_prefix(out, &mut emitted);
+        if rem.edits.is_empty() {
+            out.push_str("fix-it: ");
+            out.push_str(rem.message.as_str());
+        } else if rem.edits.len() == 1
+            && let Some(only) = rem.edits.first()
+        {
+            out.push_str("fix-it (");
+            out.push_str(rem.message.as_str());
+            out.push_str("): `");
+            out.push_str(only.replacement.as_str());
+            out.push('`');
+        } else {
+            out.push_str("fix-it (");
+            out.push_str(rem.message.as_str());
+            out.push_str("): [");
+            for (idx, edit) in rem.edits.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push('`');
+                out.push_str(edit.replacement.as_str());
+                out.push('`');
+            }
+            out.push(']');
+        }
+        out.push('\n');
+    }
+}
+
+struct FastSingleLinePlan<'a> {
+    glyphs: FastThemeGlyphs,
+    path: &'a str,
+    line_no: usize,
+    col0: usize,
+    span_len: usize,
+    cur_line: &'a str,
+    before_line: Option<&'a str>,
+    after_line: Option<&'a str>,
+    lbl_msg: &'a str,
+}
+
+fn plan_fast_single_line<'a>(
+    diag: &'a Diagnostic,
+    source: &'a SourceFile,
+    table: &LineTable,
+    theme: RenderTheme,
+) -> Option<FastSingleLinePlan<'a>> {
+    let glyphs = fast_theme_glyphs(theme, diag.severity)?;
+    if table.has_bare_cr {
+        return None;
+    }
+    let text = source.text();
+    let total_lines = table.logical_line_count(text);
+    if total_lines == 0 {
+        return None;
+    }
+
+    let path = source.path();
+    if path.is_empty() || path.len() > FAST_MAX_PATH_LEN || !is_printable_ascii(path) {
+        return None;
+    }
+    if !is_wrap_identity_ascii(diag.message.as_str(), FAST_MAX_MESSAGE_LEN)
+        || !help_is_fast_safe(diag)
+    {
+        return None;
+    }
+
+    // Match `build_miette_diagnostic` label selection exactly: either exactly 1 in-file label,
+    // or 0 in-file labels with an in-file `primary_span` ("here").
+    let mut in_file_label: Option<(SourceSpan, &'a str)> = None;
+    let mut in_file_count = 0usize;
+    for lbl in &diag.labels {
+        if lbl.span.file_id == source.id() {
+            in_file_count = in_file_count.saturating_add(1);
+            if in_file_count > 1 {
+                return None;
+            }
+            in_file_label = Some((lbl.span, lbl.message.as_str()));
+        }
+    }
+    let (span, lbl_msg) = match in_file_label {
+        Some(pair) => pair,
+        None => match diag.primary_span {
+            Some(primary) if primary.file_id == source.id() => (primary, "here"),
+            _ => return None,
+        },
+    };
+    if lbl_msg.len() > FAST_MAX_SOURCE_LINE_LEN || !is_printable_ascii(lbl_msg) {
+        return None;
+    }
+
+    let (offset, span_len) = clamp_utf8_span(source, span);
+    let span_end = offset.checked_add(span_len)?;
+    // Keep 0-length spans on the shared miette fallback to preserve miette's exact boundary rules.
+    if span_len == 0 || span_end > text.len() {
+        return None;
+    }
+
+    let li = table.line_of(offset);
+    let end_li = table.line_of(span_end.saturating_sub(1));
+    if li != end_li || li >= total_lines {
+        return None;
+    }
+    let line_start = table.line_start(li)?;
+    let cur_line = table.line_slice(text, li)?;
+    let col0 = offset.checked_sub(line_start)?;
+    // Reject spans covering the line's trailing CR/LF byte(s).
+    if col0.saturating_add(span_len) > cur_line.len() {
+        return None;
+    }
+
+    let before_line = if li > 0 {
+        table.line_slice(text, li.saturating_sub(1))
+    } else {
+        None
+    };
+    let after_line = if li.saturating_add(1) < total_lines {
+        table.line_slice(text, li.saturating_add(1))
+    } else {
+        None
+    };
+
+    let line_safe = |s: &str| s.len() <= FAST_MAX_SOURCE_LINE_LEN && is_printable_ascii(s);
+    if !line_safe(cur_line)
+        || before_line.is_some_and(|s| !line_safe(s))
+        || after_line.is_some_and(|s| !line_safe(s))
+    {
+        return None;
+    }
+
+    Some(FastSingleLinePlan {
+        glyphs,
+        path,
+        line_no: li.saturating_add(1),
+        col0,
+        span_len,
+        cur_line,
+        before_line,
+        after_line,
+        lbl_msg,
+    })
+}
+
+/// Fast `O(log L)` single-line renderer producing output byte-for-byte identical to
+/// `miette::GraphicalReportHandler` for printable ASCII single-label / single-line diagnostics.
+///
+/// Returns `false` (leaving `out` completely untouched) for any diagnostic that requires full
+/// `miette` layout (multi-label, multi-line, zero-length span, non-ASCII, tabs, wide wrapping,
+/// or ANSI `UnicodeColor` styling).
+fn try_render_fast_single_line(
+    out: &mut String,
+    diag: &Diagnostic,
+    source: &SourceFile,
+    table: &LineTable,
+    theme: RenderTheme,
+) -> bool {
+    let Some(plan) = plan_fast_single_line(diag, source, table, theme) else {
+        return false;
+    };
+    emit_fast_single_line(out, diag, &plan);
+    true
+}
+
+fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleLinePlan<'_>) {
+    let glyphs = plan.glyphs;
+    let line_no = plan.line_no;
+    let col0 = plan.col0;
+    let col1 = col0.saturating_add(1);
+    let len = plan.span_len;
+    let max_shown_line = if plan.after_line.is_some() {
+        line_no.saturating_add(1)
+    } else {
+        line_no
+    };
+    let lineno_w = decimal_digits(max_shown_line);
+
+    // Header: `<code>\n\n  <sev_icon> <message>\n`
+    let _ = writeln!(out, "{}\n", diag.code.as_str());
+    let _ = writeln!(out, "  {} {}", glyphs.sev_icon, diag.message);
+
+    // Top border: `<spaces>╭─[<path>:<line>:<col>]\n`
+    push_spaces(out, lineno_w.saturating_add(2));
+    let _ = writeln!(out, "{}[{}:{line_no}:{col1}]", glyphs.ltop, plan.path);
+
+    // Context before (1 line)
+    if let Some(prev) = plan.before_line {
+        let _ = writeln!(
+            out,
+            " {:>w$} {} {prev}",
+            line_no.saturating_sub(1),
+            glyphs.vbar,
+            w = lineno_w
+        );
+    }
+
+    // Target line
+    let _ = writeln!(
+        out,
+        " {:>w$} {} {}",
+        line_no,
+        glyphs.vbar,
+        plan.cur_line,
+        w = lineno_w
+    );
+
+    // Underline bar (`vbar_offset = start + len / 2`, matching `miette::GraphicalReportHandler`)
+    let mid = len / 2;
+    out.push(' ');
+    push_spaces(out, lineno_w);
+    let _ = write!(out, " {} ", glyphs.vbar_break);
+    push_spaces(out, col0);
+    push_repeat(out, glyphs.underline, mid);
+    out.push(glyphs.underbar);
+    push_repeat(
+        out,
+        glyphs.underline,
+        len.saturating_sub(mid).saturating_sub(1),
+    );
+    out.push('\n');
+
+    // Label connector line
+    out.push(' ');
+    push_spaces(out, lineno_w);
+    let _ = write!(out, " {} ", glyphs.vbar_break);
+    push_spaces(out, col0.saturating_add(mid));
+    let _ = writeln!(out, "{} {}", glyphs.label_bot, plan.lbl_msg);
+
+    // Context after (1 line)
+    if let Some(next) = plan.after_line {
+        let _ = writeln!(
+            out,
+            " {:>w$} {} {next}",
+            line_no.saturating_add(1),
+            glyphs.vbar,
+            w = lineno_w
+        );
+    }
+
+    // Bottom border: `<spaces>╰────\n`
+    push_spaces(out, lineno_w.saturating_add(2));
+    out.push_str(glyphs.lbot);
+    push_repeat(out, glyphs.hbar, 3);
+    out.push('\n');
+
+    // Streamed help & fix-it lines (zero intermediate allocations)
+    write_fast_help_lines(out, diag);
+}
+
+const fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits = digits.saturating_add(1);
+    }
+    digits
+}
+
+fn push_spaces(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push(' ');
+    }
+}
+
+fn push_repeat(out: &mut String, ch: char, count: usize) {
+    for _ in 0..count {
+        out.push(ch);
+    }
+}
+
 /// Clamps any [`SourceSpan`] strictly onto valid UTF-8 character boundaries inside `source` so
 /// `miette` rendering can NEVER panic on multibyte UTF-8 characters or EOF spans.
 fn clamp_utf8_span(source: &SourceFile, span: SourceSpan) -> (usize, usize) {
     let text = source.text();
     let max_len = text.len();
-    let _ = source.line_col(span.start);
     let raw_start = usize::try_from(span.start).unwrap_or(max_len).min(max_len);
     let raw_end = usize::try_from(span.end).unwrap_or(max_len).min(max_len);
     let start = text.floor_char_boundary(raw_start);
     let end = text.ceil_char_boundary(raw_end.max(start));
     let len = end.saturating_sub(start);
     (start, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt::Write as _;
+
+    use hpm_domain::{
+        DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FileId, FixApplicability,
+        Remediation, Severity, SourceFile, SourceSpan, TextEdit,
+    };
+
+    use super::{
+        LineTable, RenderTheme, diagnostic_to_miette_report, make_handler, render_diagnostic,
+        render_envelope, try_render_fast_single_line,
+    };
+
+    fn reference_render_envelope(
+        envelope: &DiagnosticEnvelope,
+        source: &SourceFile,
+        theme: RenderTheme,
+    ) -> String {
+        let handler = make_handler(theme);
+        let mut out = String::new();
+        for (idx, diag) in envelope.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let report = diagnostic_to_miette_report(diag, source);
+            let mut single = String::new();
+            let rendered = handler.render_report(&mut single, report.as_ref());
+            assert!(rendered.is_ok(), "miette reference render failed");
+            out.push_str(&single);
+        }
+        out
+    }
+
+    fn make_diag_with_severity(
+        severity: Severity,
+        code: DiagCode,
+        msg: &str,
+        span: SourceSpan,
+        label_msg: Option<&str>,
+    ) -> Diagnostic {
+        let mut diag = Diagnostic::new(code, msg).with_span(span);
+        diag.severity = severity;
+        if let Some(lm) = label_msg {
+            diag = diag.with_label(DiagnosticLabel {
+                span,
+                message: lm.to_owned(),
+                is_primary: true,
+            });
+        }
+        diag
+    }
+
+    fn attach_help_and_edits(diag: Diagnostic, span: SourceSpan, variant: usize) -> Diagnostic {
+        match variant {
+            0 => diag,
+            1 => diag.with_help("check block schema"),
+            2 => diag
+                .with_help("check block schema\nsecond help line")
+                .with_remediation(Remediation {
+                    message: "remove field".to_owned(),
+                    applicability: FixApplicability::MachineApplicable,
+                    edits: Vec::new(),
+                }),
+            _ => diag
+                .with_help("replace value")
+                .with_remediation(Remediation {
+                    message: "single edit".to_owned(),
+                    applicability: FixApplicability::MachineApplicable,
+                    edits: vec![TextEdit {
+                        span,
+                        replacement: "\"mainnet\"".to_owned(),
+                    }],
+                })
+                .with_remediation(Remediation {
+                    message: "multi edit".to_owned(),
+                    applicability: FixApplicability::MaybeIncorrect,
+                    edits: vec![
+                        TextEdit {
+                            span,
+                            replacement: "a".to_owned(),
+                        },
+                        TextEdit {
+                            span,
+                            replacement: "b".to_owned(),
+                        },
+                    ],
+                }),
+        }
+    }
+
+    #[test]
+    fn fast_path_matches_miette_byte_for_byte_across_severities_themes_and_span_lengths() {
+        let src = SourceFile::new(
+            FileId(0),
+            "strategy.hcl",
+            "line_zero_context = true\nposition \"alpha_beta_gamma\" {\n  chain = \"base\"\n  protocol = \"aave_v3\"\n}\n",
+        )
+        .expect("source file");
+
+        let line2_start = "line_zero_context = true\n".len();
+        let mut env = DiagnosticEnvelope::default();
+        let severities = [Severity::Error, Severity::Warning, Severity::Note];
+
+        for span_len in 0usize..=16usize {
+            let sev = severities
+                .get(span_len % severities.len())
+                .copied()
+                .expect("severity index");
+            let start = u32::try_from(line2_start + (span_len % 5)).expect("u32");
+            let end = start + u32::try_from(span_len).expect("u32");
+            let span = SourceSpan::new(FileId(0), start, end);
+            let label = if span_len == 3 {
+                Some("")
+            } else if span_len == 4 {
+                None
+            } else {
+                Some("invalid token")
+            };
+            let diag =
+                make_diag_with_severity(sev, DiagCode::E1001, "unexpected attribute", span, label);
+            env.push(attach_help_and_edits(diag, span, span_len % 4));
+        }
+
+        let table = LineTable::new(src.text());
+        for theme in [
+            RenderTheme::UnicodeNoColor,
+            RenderTheme::AsciiNoColor,
+            RenderTheme::UnicodeColor,
+        ] {
+            let actual = render_envelope(&env, &src, theme);
+            let expected = reference_render_envelope(&env, &src, theme);
+            assert_eq!(actual, expected, "mismatch for theme {theme:?}");
+
+            // Confirm single-diagnostic API matches too and non-zero spans hit fast path on NoColor.
+            for (i, diag) in env.diagnostics.iter().enumerate() {
+                let single_actual = render_diagnostic(diag, &src, theme);
+                let mut single_env = DiagnosticEnvelope::default();
+                single_env.push(diag.clone());
+                let single_expected = reference_render_envelope(&single_env, &src, theme);
+                assert_eq!(
+                    single_actual, single_expected,
+                    "render_diagnostic mismatch on idx={i} theme={theme:?}"
+                );
+                if matches!(
+                    theme,
+                    RenderTheme::UnicodeNoColor | RenderTheme::AsciiNoColor
+                ) && let Some(sp) = diag.primary_span
+                    && sp.end > sp.start
+                {
+                    let mut probe = String::new();
+                    assert!(
+                        try_render_fast_single_line(&mut probe, diag, &src, &table, theme),
+                        "expected fast path on idx={i} theme={theme:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_matches_miette_on_line_boundaries_crlf_and_trailing_newline_variants() {
+        let cases = [
+            ("single_no_nl.hcl", "locals { x = 1 }"),
+            ("single_with_nl.hcl", "locals { x = 1 }\n"),
+            ("two_lines_no_nl.hcl", "first = 1\nsecond = 2"),
+            ("two_lines_with_nl.hcl", "first = 1\nsecond = 2\n"),
+            ("crlf_lines.hcl", "first = 1\r\nsecond = 2\r\nthird = 3\r\n"),
+            (
+                "crlf_no_trailing.hcl",
+                "first = 1\r\nsecond = 2\r\nthird = 3",
+            ),
+            ("empty_context_lines.hcl", "\nmiddle = 42\n\n"),
+            (
+                "gutter_width_rollover.hcl",
+                "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n",
+            ),
+        ];
+
+        for (name, text) in cases {
+            let src = SourceFile::new(FileId(0), name, text).expect("source");
+            let mut env = DiagnosticEnvelope::default();
+            let mut cursor = 0usize;
+            for line in text.split('\n') {
+                let clean = line.strip_suffix('\r').unwrap_or(line);
+                if !clean.is_empty() {
+                    let start = u32::try_from(cursor).expect("u32");
+                    let end = start + u32::try_from(clean.len().min(4)).expect("u32");
+                    let span = SourceSpan::new(FileId(0), start, end);
+                    env.push(
+                        make_diag_with_severity(
+                            Severity::Error,
+                            DiagCode::E1002,
+                            "boundary check",
+                            span,
+                            Some("here"),
+                        )
+                        .with_help("verify line"),
+                    );
+                }
+                cursor = cursor.saturating_add(line.len()).saturating_add(1);
+            }
+            for theme in [RenderTheme::UnicodeNoColor, RenderTheme::AsciiNoColor] {
+                let actual = render_envelope(&env, &src, theme);
+                let expected = reference_render_envelope(&env, &src, theme);
+                assert_eq!(actual, expected, "boundary mismatch on {name} ({theme:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_handles_multi_label_multi_line_tabs_wide_lines_and_unicode_identically() {
+        let wide_line = format!("value = \"{}\"", "a".repeat(125));
+        let text =
+            format!("first = \"café € 🚀\"\n\tindented = 1\n{wide_line}\nalpha = 1\nbeta = 2\n");
+        let src = SourceFile::new(FileId(0), "exotic.hcl", text.as_str()).expect("source");
+        let mut env = DiagnosticEnvelope::default();
+
+        // 1. Non-ASCII line
+        env.push(make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E1001,
+            "unicode value",
+            SourceSpan::new(FileId(0), 0, 5),
+            Some("utf8"),
+        ));
+
+        // 2. Tab-indented line
+        let tab_pos = text.find('\t').expect("tab");
+        env.push(make_diag_with_severity(
+            Severity::Warning,
+            DiagCode::W2005,
+            "tabbed line",
+            SourceSpan::new(
+                FileId(0),
+                u32::try_from(tab_pos + 1).expect("u32"),
+                u32::try_from(tab_pos + 9).expect("u32"),
+            ),
+            Some("tabbed"),
+        ));
+
+        // 3. Wide line (> 120 cols)
+        let wide_pos = text.find("value =").expect("wide");
+        env.push(make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E1002,
+            "wide line",
+            SourceSpan::new(
+                FileId(0),
+                u32::try_from(wide_pos).expect("u32"),
+                u32::try_from(wide_pos + 5).expect("u32"),
+            ),
+            Some("wide"),
+        ));
+
+        // 4. Multi-line span across alpha & beta
+        let alpha_pos = text.find("alpha = 1").expect("alpha");
+        let beta_end = text.len().saturating_sub(1);
+        env.push(make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E1003,
+            "multiline span",
+            SourceSpan::new(
+                FileId(0),
+                u32::try_from(alpha_pos).expect("u32"),
+                u32::try_from(beta_end).expect("u32"),
+            ),
+            Some("spans two lines"),
+        ));
+
+        // 5. Multi-label diagnostic
+        let mut multi_lbl = Diagnostic::new(DiagCode::E1004, "two labels")
+            .with_span(SourceSpan::new(
+                FileId(0),
+                u32::try_from(alpha_pos).expect("u32"),
+                u32::try_from(alpha_pos + 5).expect("u32"),
+            ))
+            .with_label(DiagnosticLabel {
+                span: SourceSpan::new(
+                    FileId(0),
+                    u32::try_from(alpha_pos).expect("u32"),
+                    u32::try_from(alpha_pos + 5).expect("u32"),
+                ),
+                message: "first".to_owned(),
+                is_primary: true,
+            })
+            .with_label(DiagnosticLabel {
+                span: SourceSpan::new(
+                    FileId(0),
+                    u32::try_from(alpha_pos + 8).expect("u32"),
+                    u32::try_from(alpha_pos + 9).expect("u32"),
+                ),
+                message: "second".to_owned(),
+                is_primary: false,
+            });
+        multi_lbl.severity = Severity::Note;
+        env.push(multi_lbl);
+
+        // 6. Diagnostic with no in-file span at all
+        env.push(Diagnostic::new(
+            DiagCode::E0001,
+            "global error without span",
+        ));
+
+        for theme in [
+            RenderTheme::UnicodeNoColor,
+            RenderTheme::AsciiNoColor,
+            RenderTheme::UnicodeColor,
+        ] {
+            let actual = render_envelope(&env, &src, theme);
+            let expected = reference_render_envelope(&env, &src, theme);
+            assert_eq!(actual, expected, "fallback mismatch for {theme:?}");
+        }
+    }
+
+    #[test]
+    fn fallback_handles_empty_remediation_earlier_unicode_and_bare_cr_identically() {
+        // 1. Earlier non-ASCII line does not break fast-path ASCII diagnostic on a later line;
+        //    empty remediation message falls back cleanly so textwrap trimming matches miette.
+        let text = "header = \"café € 🚀\"\nline_two = 2\nline_three = 3\nalpha = 1\nbeta = 2\n";
+        let src = SourceFile::new(FileId(0), "mixed.hcl", text).expect("source");
+        let alpha_pos = text.find("alpha = 1").expect("alpha");
+        let span = SourceSpan::new(
+            FileId(0),
+            u32::try_from(alpha_pos).expect("u32"),
+            u32::try_from(alpha_pos + 5).expect("u32"),
+        );
+        let mut env = DiagnosticEnvelope::default();
+        env.push(make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E1001,
+            "ascii diag after earlier utf8",
+            span,
+            Some("here"),
+        ));
+        env.push(
+            make_diag_with_severity(
+                Severity::Error,
+                DiagCode::E1001,
+                "empty fix-it message",
+                span,
+                Some("here"),
+            )
+            .with_remediation(Remediation {
+                message: String::new(),
+                applicability: FixApplicability::MachineApplicable,
+                edits: Vec::new(),
+            }),
+        );
+        for theme in [RenderTheme::UnicodeNoColor, RenderTheme::AsciiNoColor] {
+            assert_eq!(
+                render_envelope(&env, &src, theme),
+                reference_render_envelope(&env, &src, theme),
+                "mixed utf8 / empty remediation mismatch for {theme:?}"
+            );
+        }
+
+        // 2. Bare CR line ending file falls back cleanly to miette.
+        let bare_cr_src =
+            SourceFile::new(FileId(0), "bare_cr.hcl", "first = 1\rsecond = 2\r").expect("source");
+        let mut bare_cr_env = DiagnosticEnvelope::default();
+        bare_cr_env.push(make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E1001,
+            "bare cr line",
+            SourceSpan::new(FileId(0), 10, 16),
+            Some("second"),
+        ));
+        for theme in [RenderTheme::UnicodeNoColor, RenderTheme::AsciiNoColor] {
+            assert_eq!(
+                render_envelope(&bare_cr_env, &bare_cr_src, theme),
+                reference_render_envelope(&bare_cr_env, &bare_cr_src, theme),
+                "bare CR mismatch for {theme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_500_diagnostics_matches_miette_reference_exactly() {
+        let mut text = String::with_capacity(256 * 1024);
+        let mut env = DiagnosticEnvelope::default();
+        for i in 0usize..500usize {
+            let start = text.len();
+            let _ = write!(
+                text,
+                "position \"p_{i}\" {{\n  chain = \"base\"\n  protocol = \"aave_v3\"\n  base_currency = asset.usdc\n}}\n"
+            );
+            let span_len = 1 + (i % 8);
+            let span = SourceSpan::new(
+                FileId(0),
+                u32::try_from(start).expect("u32"),
+                u32::try_from(start + span_len).expect("u32"),
+            );
+            env.push(
+                make_diag_with_severity(
+                    Severity::Error,
+                    DiagCode::E1001,
+                    &format!("unknown attr on p_{i}"),
+                    span,
+                    Some("here"),
+                )
+                .with_help("remove invalid attribute")
+                .with_remediation(Remediation {
+                    message: "delete".to_owned(),
+                    applicability: FixApplicability::MachineApplicable,
+                    edits: vec![TextEdit {
+                        span,
+                        replacement: String::new(),
+                    }],
+                }),
+            );
+        }
+        let src = SourceFile::new(FileId(0), "big.hcl", text).expect("source");
+        for theme in [RenderTheme::UnicodeNoColor, RenderTheme::AsciiNoColor] {
+            let actual = render_envelope(&env, &src, theme);
+            let expected = reference_render_envelope(&env, &src, theme);
+            assert_eq!(actual, expected, "500-diag parity mismatch on {theme:?}");
+        }
+    }
 }
