@@ -999,20 +999,20 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ strategy \in Strategies
-    /\ now >= 0 /\ now <= MaxTime
-    /\ crashesUsed >= 0 /\ crashesUsed <= MaxCrashes
+    /\ now \in Nat /\ now <= MaxTime
+    /\ crashesUsed \in Nat /\ crashesUsed <= MaxCrashes
     /\ \A s \in Sagas :
         /\ preAsyncEligible[s] \in BOOLEAN
         /\ sagaTargetReceipt[s] \in Receipts
         /\ sagaState[s] \in SagaStates
         /\ nonceLeased[s] \in BOOLEAN
         /\ (sagaReceipt[s] = None \/ sagaReceipt[s] \in Receipts)
-        /\ reserveCount[s] >= 0 /\ reserveCount[s] <= 3
-        /\ verifiedDelivered[s] >= 0 /\ verifiedDelivered[s] <= MaxDelivered
-        /\ postAsyncSpent[s] >= 0 /\ postAsyncSpent[s] <= MaxDelivered
+        /\ reserveCount[s] \in Nat /\ reserveCount[s] <= 3
+        /\ verifiedDelivered[s] \in Nat /\ verifiedDelivered[s] <= MaxDelivered
+        /\ postAsyncSpent[s] \in Nat /\ postAsyncSpent[s] <= MaxDelivered
         /\ preAsyncExecuted[s] \in BOOLEAN
         /\ chainSrcStatus[s] \in SrcChainStates
-        /\ srcReorgsUsed[s] >= 0 /\ srcReorgsUsed[s] <= MaxSrcReorgs
+        /\ srcReorgsUsed[s] \in Nat /\ srcReorgsUsed[s] <= MaxSrcReorgs
         /\ LET as == approvedExec[s]
                bs == broadcastExec[s] IN
            \A l \in Legs :
@@ -1023,25 +1023,25 @@ TypeOK ==
                /\ a.present \in BOOLEAN
                /\ ae.saga \in Sagas
                /\ ae.leg \in Legs
-               /\ ae.ver >= 0 /\ ae.ver <= 2
-               /\ ae.spendAmt >= 0 /\ ae.spendAmt <= MaxDelivered
-               /\ a.ver >= 0 /\ a.ver <= 2
-               /\ a.spendAmt >= 0 /\ a.spendAmt <= MaxDelivered
-               /\ a.expiresAt >= -1 /\ a.expiresAt <= MaxTime
+               /\ ae.ver \in Nat /\ ae.ver <= 2
+               /\ ae.spendAmt \in Nat /\ ae.spendAmt <= MaxDelivered
+               /\ a.ver \in Nat /\ a.ver <= 2
+               /\ a.spendAmt \in Nat /\ a.spendAmt <= MaxDelivered
+               /\ a.expiresAt \in Int /\ a.expiresAt >= -1 /\ a.expiresAt <= MaxTime
                /\ b.present \in BOOLEAN
                /\ be.saga \in Sagas
                /\ be.leg \in Legs
-               /\ be.ver >= 0 /\ be.ver <= 2
-               /\ be.spendAmt >= 0 /\ be.spendAmt <= MaxDelivered
-               /\ b.spendAmt >= 0 /\ b.spendAmt <= MaxDelivered
+               /\ be.ver \in Nat /\ be.ver <= 2
+               /\ be.spendAmt \in Nat /\ be.spendAmt <= MaxDelivered
+               /\ b.spendAmt \in Nat /\ b.spendAmt <= MaxDelivered
                /\ b.withinExpiry \in BOOLEAN
     /\ \A r \in Receipts :
         /\ (receiptOwner[r] = None \/ receiptOwner[r] \in Sagas)
-        /\ receiptClaimCount[r] >= 0 /\ receiptClaimCount[r] <= 3
+        /\ receiptClaimCount[r] \in Nat /\ receiptClaimCount[r] <= 3
         /\ chainReceiptFill[r] \in DstFillStates
-        /\ chainReceiptDeliv[r] >= 0 /\ chainReceiptDeliv[r] <= MaxDelivered
+        /\ chainReceiptDeliv[r] \in Nat /\ chainReceiptDeliv[r] <= MaxDelivered
         /\ chainReceiptRefund[r] \in BOOLEAN
-        /\ dstReorgsUsed[r] >= 0 /\ dstReorgsUsed[r] <= MaxDstReorgs
+        /\ dstReorgsUsed[r] \in Nat /\ dstReorgsUsed[r] <= MaxDstReorgs
         /\ (pendingFillEvents[r] = 0 \/ pendingFillEvents[r] = 1)
     /\ \A w \in Workers :
         /\ workerStatus[w] \in WorkerStatuses
