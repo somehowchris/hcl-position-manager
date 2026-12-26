@@ -31,6 +31,7 @@ public struct TheLatchRingView: View {
     @State private var strokeWidthPt: CGFloat = GlacierMotion.latchBaseStrokePt
     @State private var isSealing: Bool = false
     @State private var lastObservedFraction: Double = 1.0
+    @State private var sealTask: Task<Void, Never>?
 
     public init(
         sealSequence: Int,
@@ -154,7 +155,10 @@ public struct TheLatchRingView: View {
         }
         .onChange(of: sealSequence) { oldVal, newVal in
             guard newVal != oldVal else { return }
+            sealTask?.cancel()
+            sealTask = nil
             guard forcedPhase == nil, !reduceMotion, !disableMotion else {
+                isSealing = false
                 ringTrim = targetTtlFraction
                 strokeWidthPt = GlacierMotion.latchBaseStrokePt
                 lastObservedFraction = Double(targetTtlFraction)
@@ -171,6 +175,7 @@ public struct TheLatchRingView: View {
                 : GlacierMotion.latchResealAnimation(gapFraction: gapFraction)
 
             isSealing = true
+            strokeWidthPt = GlacierMotion.latchBaseStrokePt
             if isInitialDraw {
                 ringTrim = 0.0
             }
@@ -183,19 +188,28 @@ public struct TheLatchRingView: View {
 
             let drawMs = Int((drawDuration * 1000.0).rounded())
             let halfPulseMs = GlacierMotion.latchPulseDurationMs / 2
-            Task { @MainActor in
+            sealTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(drawMs))
+                guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: Double(halfPulseMs) / 1000.0)) {
                     strokeWidthPt = GlacierMotion.latchPeakStrokePt
                 }
                 try? await Task.sleep(for: .milliseconds(halfPulseMs))
+                guard !Task.isCancelled else { return }
                 withAnimation(.easeIn(duration: Double(halfPulseMs) / 1000.0)) {
                     strokeWidthPt = GlacierMotion.latchBaseStrokePt
                 }
                 isSealing = false
                 lastObservedFraction = Double(targetTtlFraction)
                 ringTrim = targetTtlFraction
+                sealTask = nil
             }
+        }
+        .onDisappear {
+            sealTask?.cancel()
+            sealTask = nil
+            isSealing = false
+            strokeWidthPt = GlacierMotion.latchBaseStrokePt
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
@@ -264,11 +278,53 @@ public struct HoldToArmButton: View {
     }
 
     private var normalizedChars: [Character] {
-        let cleaned = fingerprintHex6
+        Self.normalizeFingerprintChars(fingerprintHex6, count: GlacierMotion.holdToArmCharCount)
+    }
+
+    static func normalizeFingerprintChars(_ raw: String, count: Int = GlacierMotion.holdToArmCharCount) -> [Character] {
+        guard count > 0 else { return [] }
+        let utf8 = raw.utf8
+        var isAllAscii = true
+        for byte in utf8 where byte >= 0x80 {
+            isAllAscii = false
+            break
+        }
+        if isAllAscii {
+            var result: [Character] = []
+            result.reserveCapacity(count)
+            var idx = utf8.startIndex
+            let end = utf8.endIndex
+            while idx < end && result.count < count {
+                let b = utf8[idx]
+                if b == 0x30 { // '0'
+                    let next = utf8.index(after: idx)
+                    if next < end && utf8[next] == 0x78 { // 'x'
+                        idx = utf8.index(after: next)
+                        continue
+                    }
+                }
+                let lower = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                result.append(Character(UnicodeScalar(lower)))
+                idx = utf8.index(after: idx)
+            }
+            while result.count < count {
+                result.append("0")
+            }
+            return result
+        }
+
+        let cleaned = raw
             .replacingOccurrences(of: "0x", with: "")
             .lowercased()
-        let padded = String((cleaned + "000000").prefix(GlacierMotion.holdToArmCharCount))
-        return Array(padded)
+        var result: [Character] = []
+        result.reserveCapacity(count)
+        for ch in cleaned.prefix(count) {
+            result.append(ch)
+        }
+        while result.count < count {
+            result.append("0")
+        }
+        return result
     }
 
     private var illuminatedCharCount: Int {
@@ -528,6 +584,8 @@ public final class StillWaterController {
     @ObservationIgnored
     private var frozenOrderIds: [String] = []
     @ObservationIgnored
+    private var frozenRankById: [String: Int] = [:]
+    @ObservationIgnored
     private var settleTask: Task<Void, Never>?
     @ObservationIgnored
     private var idleTask: Task<Void, Never>?
@@ -538,18 +596,34 @@ public final class StillWaterController {
 
     /// Call when touch, pointer-down, drag, or scroll begins.
     public func beginInteraction(currentRowIds: [String]) {
-        settleTask?.cancel()
-        idleTask?.cancel()
-        isAmbientIdle = false
+        if let task = settleTask {
+            task.cancel()
+            settleTask = nil
+        }
+        if let task = idleTask {
+            task.cancel()
+            idleTask = nil
+        }
+        if isAmbientIdle {
+            isAmbientIdle = false
+        }
         if !isFrozen {
             frozenOrderIds = currentRowIds
+            frozenRankById.removeAll(keepingCapacity: true)
+            frozenRankById.reserveCapacity(currentRowIds.count)
+            for (idx, id) in currentRowIds.enumerated() where frozenRankById[id] == nil {
+                frozenRankById[id] = idx
+            }
             isFrozen = true
         }
     }
 
     /// Call when touch, drag, or scroll ends; settles `800ms` later in ONE `motion.smooth` move.
     public func endInteraction(disableMotion: Bool = false) {
-        settleTask?.cancel()
+        if let task = settleTask {
+            task.cancel()
+            settleTask = nil
+        }
         if disableMotion {
             commitPendingMoves()
             return
@@ -557,6 +631,7 @@ public final class StillWaterController {
         settleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(GlacierMotion.stillWaterSettleDelayMs))
             guard !Task.isCancelled, let self else { return }
+            self.settleTask = nil
             withAnimation(GlacierMotion.smoothAnimation) {
                 self.commitPendingMoves()
             }
@@ -566,9 +641,10 @@ public final class StillWaterController {
 
     /// Immediately commits pending row moves (e.g. tapping the quiet `"N moves pending"` pill).
     public func commitPendingMoves() {
-        isFrozen = false
-        frozenOrderIds = []
-        pendingMovesCount = 0
+        if isFrozen { isFrozen = false }
+        frozenOrderIds.removeAll(keepingCapacity: true)
+        frozenRankById.removeAll(keepingCapacity: true)
+        if pendingMovesCount != 0 { pendingMovesCount = 0 }
     }
 
     /// Returns rows in frozen order while touching/scrolling (so values keep hard-cutting in place
@@ -577,17 +653,51 @@ public final class StillWaterController {
         guard isFrozen, !frozenOrderIds.isEmpty else {
             return liveRows
         }
-        let lookup = Dictionary(uniqueKeysWithValues: liveRows.map { ($0.id, $0) })
-        var ordered: [T] = []
-        ordered.reserveCapacity(liveRows.count)
-        for id in frozenOrderIds {
-            if let row = lookup[id] {
-                ordered.append(row)
+        let hasUniqueFrozenIds = frozenRankById.count == frozenOrderIds.count
+        if hasUniqueFrozenIds && liveRows.count == frozenOrderIds.count {
+            var isSameOrder = true
+            for idx in liveRows.indices {
+                if liveRows[idx].id != frozenOrderIds[idx] {
+                    isSameOrder = false
+                    break
+                }
+            }
+            if isSameOrder {
+                return liveRows
             }
         }
-        let seen = Set(ordered.map(\.id))
-        for row in liveRows where !seen.contains(row.id) {
-            ordered.append(row)
+
+        var placed = Array<T?>(repeating: nil, count: frozenOrderIds.count)
+        var additions: [T] = []
+        for row in liveRows {
+            if let slot = frozenRankById[row.id] {
+                if placed[slot] == nil {
+                    placed[slot] = row
+                } else {
+                    additions.append(row)
+                }
+            } else {
+                additions.append(row)
+            }
+        }
+
+        var ordered: [T] = []
+        ordered.reserveCapacity(liveRows.count)
+        if hasUniqueFrozenIds {
+            for slot in placed {
+                if let row = slot {
+                    ordered.append(row)
+                }
+            }
+        } else {
+            for id in frozenOrderIds {
+                if let slot = frozenRankById[id], let row = placed[slot] {
+                    ordered.append(row)
+                }
+            }
+        }
+        if !additions.isEmpty {
+            ordered.append(contentsOf: additions)
         }
         return ordered
     }
@@ -598,14 +708,15 @@ public final class StillWaterController {
             if pendingMovesCount != 0 { pendingMovesCount = 0 }
             return
         }
-        let livePos = Dictionary(uniqueKeysWithValues: liveIds.enumerated().map { ($1, $0) })
         var moves = 0
-        for (oldIdx, id) in frozenOrderIds.enumerated() {
-            if let newIdx = livePos[id], newIdx != oldIdx {
+        for (newIdx, id) in liveIds.enumerated() {
+            if let oldIdx = frozenRankById[id], oldIdx != newIdx {
                 moves += 1
             }
         }
-        pendingMovesCount = moves
+        if pendingMovesCount != moves {
+            pendingMovesCount = moves
+        }
     }
 
     /// Checks whether a live row change warrants a subtle wash flash (frozen -> false; materiality >= 25 bps
@@ -634,12 +745,18 @@ public final class StillWaterController {
 
     /// Starts or resets the `20s` idle fade timer to quiet ambient motion once the desk rests.
     public func armIdleFadeTimer() {
-        idleTask?.cancel()
+        if let task = idleTask {
+            task.cancel()
+            idleTask = nil
+        }
         idleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(GlacierMotion.stillWaterIdleFadeSeconds))
             guard !Task.isCancelled, let self else { return }
+            self.idleTask = nil
             withAnimation(GlacierMotion.smoothAnimation) {
-                self.isAmbientIdle = true
+                if !self.isAmbientIdle {
+                    self.isAmbientIdle = true
+                }
             }
         }
     }
