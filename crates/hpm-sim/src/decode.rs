@@ -259,16 +259,17 @@ const ERC20_SUMMARY_DEFAULT_CAP: usize = 144;
 const ERC20_SUMMARY_WIDE_CAP: usize = 192;
 const SAFE_MODULE_SUMMARY_CAP: usize = 49;
 
-const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
-10111213141516171819\
-20212223242526272829\
-30313233343536373839\
-40414243444546474849\
-50515253545556575859\
-60616263646566676869\
-70717273747576777879\
-80818283848586878889\
-90919293949596979899";
+const DEC_DIGITS_LUT: [[u8; 2]; 100] = [
+    *b"00", *b"01", *b"02", *b"03", *b"04", *b"05", *b"06", *b"07", *b"08", *b"09", *b"10", *b"11",
+    *b"12", *b"13", *b"14", *b"15", *b"16", *b"17", *b"18", *b"19", *b"20", *b"21", *b"22", *b"23",
+    *b"24", *b"25", *b"26", *b"27", *b"28", *b"29", *b"30", *b"31", *b"32", *b"33", *b"34", *b"35",
+    *b"36", *b"37", *b"38", *b"39", *b"40", *b"41", *b"42", *b"43", *b"44", *b"45", *b"46", *b"47",
+    *b"48", *b"49", *b"50", *b"51", *b"52", *b"53", *b"54", *b"55", *b"56", *b"57", *b"58", *b"59",
+    *b"60", *b"61", *b"62", *b"63", *b"64", *b"65", *b"66", *b"67", *b"68", *b"69", *b"70", *b"71",
+    *b"72", *b"73", *b"74", *b"75", *b"76", *b"77", *b"78", *b"79", *b"80", *b"81", *b"82", *b"83",
+    *b"84", *b"85", *b"86", *b"87", *b"88", *b"89", *b"90", *b"91", *b"92", *b"93", *b"94", *b"95",
+    *b"96", *b"97", *b"98", *b"99",
+];
 
 #[derive(Clone, Copy)]
 struct Eip55CacheSet {
@@ -380,12 +381,7 @@ fn write_u64_dec_chunk(mut chunk: u64, buf: &mut [u8; 40], pos: &mut usize, min_
     while chunk >= 100 {
         let rem = usize::try_from(chunk % 100).unwrap_or(0);
         chunk /= 100;
-        let lut_idx = rem.wrapping_mul(2);
-        let hi = DEC_DIGITS_LUT.get(lut_idx).copied().unwrap_or(b'0');
-        let lo = DEC_DIGITS_LUT
-            .get(lut_idx.wrapping_add(1))
-            .copied()
-            .unwrap_or(b'0');
+        let [hi, lo] = DEC_DIGITS_LUT.get(rem).copied().unwrap_or(*b"00");
         *pos = pos.saturating_sub(1);
         if let Some(slot) = buf.get_mut(*pos) {
             *slot = lo;
@@ -396,12 +392,8 @@ fn write_u64_dec_chunk(mut chunk: u64, buf: &mut [u8; 40], pos: &mut usize, min_
         }
     }
     if chunk >= 10 {
-        let lut_idx = usize::try_from(chunk).unwrap_or(0).wrapping_mul(2);
-        let hi = DEC_DIGITS_LUT.get(lut_idx).copied().unwrap_or(b'0');
-        let lo = DEC_DIGITS_LUT
-            .get(lut_idx.wrapping_add(1))
-            .copied()
-            .unwrap_or(b'0');
+        let rem = usize::try_from(chunk).unwrap_or(0);
+        let [hi, lo] = DEC_DIGITS_LUT.get(rem).copied().unwrap_or(*b"00");
         *pos = pos.saturating_sub(1);
         if let Some(slot) = buf.get_mut(*pos) {
             *slot = lo;
