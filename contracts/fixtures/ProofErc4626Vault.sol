@@ -81,8 +81,22 @@ contract ProofErc4626Vault {
     // -------------------------------------------------------------------------
 
     /// @notice Assets the vault holds, donations included.
-    function totalAssets() public view returns (uint256) {
-        return IProofVaultAsset(asset).balanceOf(address(this));
+    function totalAssets() public view returns (uint256 assets) {
+        address underlying = asset;
+        assembly ("memory-safe") {
+            mstore(0x00, 0x70a08231)
+            mstore(0x20, address())
+            let ok := staticcall(gas(), underlying, 0x1c, 0x24, 0x00, 0x20)
+            if iszero(ok) {
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) {
+                revert(0, 0)
+            }
+            assets := mload(0x00)
+        }
     }
 
     /// @notice Shares `assets` are worth, rounded down.
@@ -212,12 +226,13 @@ contract ProofErc4626Vault {
             revert ZeroAmount();
         }
         totalSupply += shares;
-        balanceOf[receiver] += shares;
+        unchecked {
+            // `balanceOf[receiver] <= old totalSupply`, so `balanceOf[receiver] + shares <= totalSupply`.
+            balanceOf[receiver] += shares;
+        }
         emit Transfer(address(0), receiver, shares);
         emit Deposit(msg.sender, receiver, assets, shares);
-        _callAsset(
-            abi.encodeCall(IProofVaultAsset.transferFrom, (msg.sender, address(this), assets))
-        );
+        _pullAsset(msg.sender, assets);
     }
 
     /// @dev Burns `shares` of `owner` (against the caller's allowance unless the caller is the
@@ -235,10 +250,13 @@ contract ProofErc4626Vault {
             _spendAllowance(owner, msg.sender, shares);
         }
         _debit(owner, shares);
-        totalSupply -= shares;
+        unchecked {
+            // `_debit` proved `shares <= balanceOf[owner] <= totalSupply`.
+            totalSupply -= shares;
+        }
         emit Transfer(owner, address(0), shares);
         emit Withdraw(msg.sender, receiver, owner, assets, shares);
-        _callAsset(abi.encodeCall(IProofVaultAsset.transfer, (receiver, assets)));
+        _pushAsset(receiver, assets);
     }
 
     function _transfer(address from, address to, uint256 value) private {
@@ -246,7 +264,10 @@ contract ProofErc4626Vault {
             revert ZeroAddress();
         }
         _debit(from, value);
-        balanceOf[to] += value;
+        unchecked {
+            // Total supply is conserved, so after debiting `from`, `balanceOf[to] + value <= totalSupply`.
+            balanceOf[to] += value;
+        }
         emit Transfer(from, to, value);
     }
 
@@ -255,7 +276,9 @@ contract ProofErc4626Vault {
         if (held < value) {
             revert InsufficientShares(account, held, value);
         }
-        balanceOf[account] = held - value;
+        unchecked {
+            balanceOf[account] = held - value;
+        }
     }
 
     function _spendAllowance(address owner, address spender, uint256 value) private {
@@ -266,14 +289,49 @@ contract ProofErc4626Vault {
         if (allowed < value) {
             revert InsufficientAllowance(owner, spender, allowed, value);
         }
-        allowance[owner][spender] = allowed - value;
+        unchecked {
+            allowance[owner][spender] = allowed - value;
+        }
     }
 
-    /// @dev Calls the asset and accepts success with no return data or a `true` word.
-    function _callAsset(bytes memory data) private {
-        (bool ok, bytes memory ret) = asset.call(data);
-        if (!ok || (ret.length != 0 && (ret.length != 32 || !abi.decode(ret, (bool))))) {
-            revert AssetTransferFailed(asset);
+    /// @dev Calls `asset.transferFrom(from, address(this), amount)` in uncommitted memory with a
+    ///      bounded 32-byte return copy, accepting success with empty returndata or a `true` word.
+    function _pullAsset(address from, uint256 amount) private {
+        address underlying = asset;
+        bool success;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, 0x23b872dd)
+            mstore(add(ptr, 0x20), from)
+            mstore(add(ptr, 0x40), address())
+            mstore(add(ptr, 0x60), amount)
+            mstore(0x00, 0)
+            let ok := call(gas(), underlying, 0, add(ptr, 0x1c), 0x64, 0x00, 0x20)
+            let retLen := returndatasize()
+            success := and(ok, or(iszero(retLen), and(eq(retLen, 0x20), eq(mload(0x00), 1))))
+        }
+        if (!success) {
+            revert AssetTransferFailed(underlying);
+        }
+    }
+
+    /// @dev Calls `asset.transfer(to, amount)` in uncommitted memory with a bounded 32-byte
+    ///      return copy, accepting success with empty returndata or a `true` word.
+    function _pushAsset(address to, uint256 amount) private {
+        address underlying = asset;
+        bool success;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, 0xa9059cbb)
+            mstore(add(ptr, 0x20), to)
+            mstore(add(ptr, 0x40), amount)
+            mstore(0x00, 0)
+            let ok := call(gas(), underlying, 0, add(ptr, 0x1c), 0x44, 0x00, 0x20)
+            let retLen := returndatasize()
+            success := and(ok, or(iszero(retLen), and(eq(retLen, 0x20), eq(mload(0x00), 1))))
+        }
+        if (!success) {
+            revert AssetTransferFailed(underlying);
         }
     }
 
@@ -293,8 +351,13 @@ contract ProofErc4626Vault {
         returns (uint256 q)
     {
         uint256 product = x * y;
-        q = product / d;
-        if (roundUp && product % d != 0) {
+        uint256 rem;
+        unchecked {
+            // Both callers pass `totalAssets() + 1` or `totalSupply + 1`, so `d >= 1`.
+            q = product / d;
+            rem = product % d;
+        }
+        if (roundUp && rem != 0) {
             q += 1;
         }
     }

@@ -443,11 +443,11 @@ contract HpmPostConditionGuard {
             _assertNonEmptyCodehash(chk.expectedBeacon, chk.expectedBeaconHash);
 
             // 4. Pin the non-empty runtime bytecode of the resolved implementation.
-            address impl = IBeaconView(chk.expectedBeacon).implementation();
-            if (impl.code.length == 0) {
+            address impl = _beaconImplementation(chk.expectedBeacon);
+            bytes32 actualImplHash = impl.codehash;
+            if (actualImplHash == bytes32(0) || actualImplHash == EMPTY_CODEHASH) {
                 revert EmptyContractCode(impl);
             }
-            bytes32 actualImplHash = impl.codehash;
             if (actualImplHash != chk.expectedImplHash) {
                 revert BeaconImplementationCodehashMismatch(
                     chk.expectedBeacon, impl, chk.expectedImplHash, actualImplHash
@@ -470,11 +470,11 @@ contract HpmPostConditionGuard {
             if (chk.diamond.code.length == 0) {
                 revert EmptyContractCode(chk.diamond);
             }
-            address facet = IDiamondLoupeView(chk.diamond).facetAddress(chk.selector);
-            if (facet.code.length == 0) {
+            address facet = _diamondFacetAddress(chk.diamond, chk.selector);
+            bytes32 actual = facet.codehash;
+            if (actual == bytes32(0) || actual == EMPTY_CODEHASH) {
                 revert EmptyContractCode(facet);
             }
-            bytes32 actual = facet.codehash;
             if (actual != chk.expectedFacetHash) {
                 revert DiamondFacetCodehashMismatch(
                     chk.diamond, chk.selector, facet, chk.expectedFacetHash, actual
@@ -493,22 +493,26 @@ contract HpmPostConditionGuard {
     }
 
     function _assertNonEmptyCodehash(address target, bytes32 expectedHash) internal view {
-        if (target.code.length == 0) {
+        bytes32 actual = target.codehash;
+        if (actual == bytes32(0) || actual == EMPTY_CODEHASH) {
             revert EmptyContractCode(target);
         }
-        bytes32 actual = target.codehash;
         if (actual != expectedHash) {
             revert CodehashMismatch(target, expectedHash, actual);
         }
     }
 
     function _resolveProxyBeacon(address proxy, bytes4 selector) internal view returns (address) {
-        (bool ok, bytes memory ret) = proxy.staticcall(abi.encodeWithSelector(selector));
-        if (!ok || ret.length != 32) {
-            revert BeaconProxyBindingUnverifiable(proxy, selector);
+        bool ok;
+        uint256 retLen;
+        uint256 rawWord;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            ok := staticcall(gas(), proxy, 0x00, 0x04, 0x00, 0x20)
+            retLen := returndatasize()
+            rawWord := mload(0x00)
         }
-        uint256 rawWord = abi.decode(ret, (uint256));
-        if (rawWord == 0 || (rawWord >> 160) != 0) {
+        if (!ok || retLen != 32 || rawWord == 0 || (rawWord >> 160) != 0) {
             revert BeaconProxyBindingUnverifiable(proxy, selector);
         }
         // casting to 'uint160' is safe because we verified `(rawWord >> 160) == 0` above
@@ -560,7 +564,10 @@ contract HpmPostConditionGuard {
     {
         uint256 postBal = _balanceOf(token, account);
         if (postBal < preBalance) {
-            uint256 actualSpend = preBalance - postBal;
+            uint256 actualSpend;
+            unchecked {
+                actualSpend = preBalance - postBal;
+            }
             if (actualSpend > maxSpend) {
                 revert MaxSpendExceeded(token, account, maxSpend, actualSpend);
             }
@@ -612,7 +619,10 @@ contract HpmPostConditionGuard {
         }
         uint256 postBal = _balanceOf(token, account);
         if (postBal >= preBalance) {
-            uint256 actualIncrease = postBal - preBalance;
+            uint256 actualIncrease;
+            unchecked {
+                actualIncrease = postBal - preBalance;
+            }
             if (actualIncrease < minIncrease) {
                 revert MinDeltaNotMet(token, account, minIncrease, actualIncrease);
             }
@@ -622,7 +632,10 @@ contract HpmPostConditionGuard {
                     token, account, preBalance, postBal, minIncrease
                 );
             }
-            uint256 actualSpend = preBalance - postBal;
+            uint256 actualSpend;
+            unchecked {
+                actualSpend = preBalance - postBal;
+            }
             if (actualSpend > maxDecrease) {
                 revert MaxSpendExceeded(token, account, maxDecrease, actualSpend);
             }
@@ -636,7 +649,7 @@ contract HpmPostConditionGuard {
             if (chk.token == address(0) || chk.owner == address(0) || chk.spender == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
-            uint256 remaining = IERC20View(chk.token).allowance(chk.owner, chk.spender);
+            uint256 remaining = _erc20Allowance(chk.token, chk.owner, chk.spender);
             if (remaining != 0) {
                 revert ResidualAllowanceNonZero(chk.token, chk.owner, chk.spender, remaining);
             }
@@ -653,9 +666,7 @@ contract HpmPostConditionGuard {
             if (chk.pool == address(0) || chk.account == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
-            // slither-disable-next-line unused-return
-            (, uint256 totalDebtBase,,,, uint256 healthFactor) =
-                IAavePoolView(chk.pool).getUserAccountData(chk.account);
+            (uint256 totalDebtBase, uint256 healthFactor) = _aaveAccountData(chk.pool, chk.account);
             if (healthFactor < chk.minHealthFactor) {
                 revert HealthFactorTooLow(chk.pool, chk.account, chk.minHealthFactor, healthFactor);
             }
@@ -676,7 +687,7 @@ contract HpmPostConditionGuard {
                 revert ZeroAddressNotAllowed();
             }
             (uint256 errorCode, uint256 liquidity, uint256 shortfall) =
-                IComptrollerView(chk.comptroller).getAccountLiquidity(chk.account);
+                _compoundAccountLiquidity(chk.comptroller, chk.account);
             if (errorCode != 0) {
                 revert ComptrollerLiquidityError(chk.comptroller, chk.account, errorCode);
             }
@@ -701,7 +712,7 @@ contract HpmPostConditionGuard {
             if (chk.debtToken == address(0) || chk.account == address(0)) {
                 revert ZeroAddressNotAllowed();
             }
-            uint256 actualDebt = IERC20View(chk.debtToken).balanceOf(chk.account);
+            uint256 actualDebt = _erc20BalanceOf(chk.debtToken, chk.account);
             if (actualDebt > chk.maxDebtBalance) {
                 revert MaxDebtExceeded(chk.debtToken, chk.account, chk.maxDebtBalance, actualDebt);
             }
@@ -715,20 +726,171 @@ contract HpmPostConditionGuard {
         if (account == address(0)) {
             revert ZeroAddressNotAllowed();
         }
-        return token == address(0) ? account.balance : IERC20View(token).balanceOf(account);
+        return token == address(0) ? account.balance : _erc20BalanceOf(token, account);
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Allocation Scratch-Space STATICCALL Helpers
+    // -------------------------------------------------------------------------
+
+    /// @dev Calls `IERC20View(token).balanceOf(account)` in scratch space with O(1) memory,
+    ///      exact revert bubbling, and bounded 32-byte return copy.
+    function _erc20BalanceOf(address token, address account) internal view returns (uint256 bal) {
+        assembly ("memory-safe") {
+            mstore(0x00, 0x70a08231)
+            mstore(0x20, account)
+            let ok := staticcall(gas(), token, 0x1c, 0x24, 0x00, 0x20)
+            if iszero(ok) {
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) {
+                revert(0, 0)
+            }
+            bal := mload(0x00)
+        }
+    }
+
+    /// @dev Calls `IERC20View(token).allowance(owner, spender)` in uncommitted memory with O(1)
+    ///      memory, exact revert bubbling, and bounded 32-byte return copy.
+    function _erc20Allowance(address token, address owner, address spender)
+        internal
+        view
+        returns (uint256 remaining)
+    {
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, 0xdd62ed3e)
+            mstore(add(ptr, 0x20), owner)
+            mstore(add(ptr, 0x40), spender)
+            let ok := staticcall(gas(), token, add(ptr, 0x1c), 0x44, 0x00, 0x20)
+            if iszero(ok) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) {
+                revert(0, 0)
+            }
+            remaining := mload(0x00)
+        }
+    }
+
+    /// @dev Calls `IBeaconView(beacon).implementation()` in scratch space with O(1) memory,
+    ///      exact revert bubbling, clean-address validation, and bounded 32-byte return copy.
+    function _beaconImplementation(address beacon) internal view returns (address impl) {
+        assembly ("memory-safe") {
+            mstore(0x00, 0x5c60da1b)
+            let ok := staticcall(gas(), beacon, 0x1c, 0x04, 0x00, 0x20)
+            if iszero(ok) {
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) {
+                revert(0, 0)
+            }
+            let word := mload(0x00)
+            if shr(160, word) {
+                revert(0, 0)
+            }
+            impl := word
+        }
+    }
+
+    /// @dev Calls `IDiamondLoupeView(diamond).facetAddress(selector)` in scratch space with O(1)
+    ///      memory, exact revert bubbling, clean-address validation, and bounded 32-byte return.
+    function _diamondFacetAddress(address diamond, bytes4 selector)
+        internal
+        view
+        returns (address facet)
+    {
+        assembly ("memory-safe") {
+            mstore(0x00, 0xcdffacc6)
+            mstore(0x20, selector)
+            let ok := staticcall(gas(), diamond, 0x1c, 0x24, 0x00, 0x20)
+            if iszero(ok) {
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) {
+                revert(0, 0)
+            }
+            let word := mload(0x00)
+            if shr(160, word) {
+                revert(0, 0)
+            }
+            facet := word
+        }
+    }
+
+    /// @dev Calls `IAavePoolView(pool).getUserAccountData(account)` in scratch + uncommitted
+    ///      memory with O(1) memory, exact revert bubbling, and bounded 192-byte return copy.
+    function _aaveAccountData(address pool, address account)
+        internal
+        view
+        returns (uint256 totalDebtBase, uint256 healthFactor)
+    {
+        assembly ("memory-safe") {
+            mstore(0x00, 0xbf92857c)
+            mstore(0x20, account)
+            let ptr := mload(0x40)
+            let ok := staticcall(gas(), pool, 0x1c, 0x24, ptr, 0xc0)
+            if iszero(ok) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0xc0) {
+                revert(0, 0)
+            }
+            totalDebtBase := mload(add(ptr, 0x20))
+            healthFactor := mload(add(ptr, 0xa0))
+        }
+    }
+
+    /// @dev Calls `IComptrollerView(comptroller).getAccountLiquidity(account)` in scratch +
+    ///      uncommitted memory with O(1) memory, exact revert bubbling, and bounded 96-byte copy.
+    function _compoundAccountLiquidity(address comptroller, address account)
+        internal
+        view
+        returns (uint256 errorCode, uint256 liquidity, uint256 shortfall)
+    {
+        assembly ("memory-safe") {
+            mstore(0x00, 0x5ec88c79)
+            mstore(0x20, account)
+            let ptr := mload(0x40)
+            let ok := staticcall(gas(), comptroller, 0x1c, 0x24, ptr, 0x60)
+            if iszero(ok) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            if lt(returndatasize(), 0x60) {
+                revert(0, 0)
+            }
+            errorCode := mload(ptr)
+            liquidity := mload(add(ptr, 0x20))
+            shortfall := mload(add(ptr, 0x40))
+        }
     }
 
     // -------------------------------------------------------------------------
     // Transient Snapshot Slots (EIP-1153)
     // -------------------------------------------------------------------------
 
-    /// @dev Transient slot of the snapshot of `(caller, account, token)`.
-    function _snapshotSlot(address caller, address account, address token)
+    /// @dev Transient slot of the snapshot of `(callerAddr, account, token)`.
+    function _snapshotSlot(address callerAddr, address account, address token)
         internal
         pure
-        returns (bytes32)
+        returns (bytes32 slot)
     {
-        return keccak256(abi.encode(caller, account, token));
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            mstore(ptr, callerAddr)
+            mstore(add(ptr, 0x20), account)
+            mstore(add(ptr, 0x40), token)
+            slot := keccak256(ptr, 0x60)
+        }
     }
 
     /// @dev Stores `balance + 1`, so an empty slot (zero) always means "no snapshot"; the one
@@ -738,7 +900,10 @@ contract HpmPostConditionGuard {
             revert SnapshotBalanceTooLarge(token, account);
         }
         bytes32 slot = _snapshotSlot(msg.sender, account, token);
-        uint256 stored = balance + 1;
+        uint256 stored;
+        unchecked {
+            stored = balance + 1;
+        }
         assembly ("memory-safe") {
             tstore(slot, stored)
         }

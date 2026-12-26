@@ -450,23 +450,22 @@ contract HpmPostConditionGuardV2Test {
         bytes memory runtime = type(HpmPostConditionGuardV2).runtimeCode;
 
         require(runtime.length > 0 && runtime.length <= 24_576, "EIP-170 runtime size limit");
-        require(creation.length == runtime.length + 28, "creation stub must be 28 bytes");
+        require(creation.length == runtime.length + 26, "creation stub must be 26 bytes");
 
-        // Exact bare solc 0.8.39 cancun copy-and-return stub matching guard_artifact.rs:
-        // PUSH1 0x80 PUSH1 0x40 MSTORE CALLVALUE DUP1 ISZERO PUSH1 0x0e JUMPI PUSH0 PUSH0 REVERT
-        // JUMPDEST POP PUSH2 <len> DUP1 PUSH2 0x001c PUSH0 CODECOPY PUSH0 RETURN INVALID
+        // Exact bare solc 0.8.39 cancun via_ir copy-and-return stub matching guard_artifact.rs:
+        // PUSH1 0x80 DUP1 PUSH1 0x40 MSTORE CALLVALUE PUSH1 0x15 JUMPI PUSH2 <len> SWAP1 DUP2
+        // PUSH2 0x001a DUP3 CODECOPY RETURN JUMPDEST PUSH0 DUP1 REVERT INVALID
         // forge-lint: disable-next-line(unsafe-typecast)
         bytes2 lenBe = bytes2(uint16(runtime.length));
-        bytes memory expectedStub = abi.encodePacked(
-            hex"6080604052348015600e575f5ffd5b5061", lenBe, hex"8061001c5f395ff3fe"
-        );
-        require(expectedStub.length == 28, "expected stub length mismatch");
+        bytes memory expectedStub =
+            abi.encodePacked(hex"6080806040523460155761", lenBe, hex"908161001a8239f35b5f80fdfe");
+        require(expectedStub.length == 26, "expected stub length mismatch");
 
-        for (uint256 i = 0; i < 28; ++i) {
+        for (uint256 i = 0; i < 26; ++i) {
             require(creation[i] == expectedStub[i], "creation stub byte mismatch");
         }
         for (uint256 i = 0; i < runtime.length; ++i) {
-            require(creation[28 + i] == runtime[i], "creation runtime payload mismatch");
+            require(creation[26 + i] == runtime[i], "creation runtime payload mismatch");
         }
     }
 
@@ -2086,5 +2085,81 @@ contract HpmPostConditionGuardV2Test {
             )
         );
         guard.assertErc4626ShareRateAtMost{gas: tightRevertBudget}(address(bombTarget), 1e18, 1e18);
+    }
+
+    function testReturnBombResolveProxyBeaconRejectsHugeSuccessAndRevertWithBoundedGas() public {
+        uint256 bombSize = 512 * 1024;
+        HpmPostConditionGuard guardV1 = new HpmPostConditionGuard();
+        bytes4 beaconSelector = guardV1.STANDARD_BEACON_SELECTOR();
+
+        HpmPostConditionGuard.CodehashCheck[] memory emptyC =
+            new HpmPostConditionGuard.CodehashCheck[](0);
+        HpmPostConditionGuard.DiamondFacetCheck[] memory emptyD =
+            new HpmPostConditionGuard.DiamondFacetCheck[](0);
+        HpmPostConditionGuard.BeaconCodehashCheck[] memory beaconChecks =
+            new HpmPostConditionGuard.BeaconCodehashCheck[](1);
+        beaconChecks[0] = HpmPostConditionGuard.BeaconCodehashCheck({
+            proxy: address(bombTarget),
+            expectedProxyHash: address(bombTarget).codehash,
+            beaconLookupSelector: beaconSelector,
+            expectedBeacon: address(codeA),
+            expectedBeaconHash: address(codeA).codehash,
+            expectedImplHash: address(codeB).codehash
+        });
+
+        // 1. Huge successful 512 KiB return-bomb payload fails closed on returndatasize without
+        //    materializing the full buffer (both v1 and inherited v2).
+        bombTarget.configure(bombSize, 0, uint256(uint160(address(codeA))), false);
+        uint256 directSuccessGas = _measureDirectZeroBufferStaticCallGas(address(bombTarget));
+        uint256 tightSuccessBudget = directSuccessGas + 120_000;
+        require(
+            tightSuccessBudget < directSuccessGas * 2,
+            "test budget must exclude full return-data copy"
+        );
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(bombTarget),
+                beaconSelector
+            )
+        );
+        guardV1.assertCodehashes{gas: tightSuccessBudget}(emptyC, beaconChecks, emptyD);
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(bombTarget),
+                beaconSelector
+            )
+        );
+        guard.assertCodehashes{gas: tightSuccessBudget}(emptyC, beaconChecks, emptyD);
+
+        // 2. Huge reverting 512 KiB payload fails closed without copying revert data.
+        bombTarget.configure(bombSize, 0, 0, true);
+        uint256 directRevertGas = _measureDirectZeroBufferStaticCallGas(address(bombTarget));
+        uint256 tightRevertBudget = directRevertGas + 120_000;
+        require(
+            tightRevertBudget < directRevertGas * 2,
+            "test budget must exclude full revert-data copy"
+        );
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(bombTarget),
+                beaconSelector
+            )
+        );
+        guardV1.assertCodehashes{gas: tightRevertBudget}(emptyC, beaconChecks, emptyD);
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuard.BeaconProxyBindingUnverifiable.selector,
+                address(bombTarget),
+                beaconSelector
+            )
+        );
+        guard.assertCodehashes{gas: tightRevertBudget}(emptyC, beaconChecks, emptyD);
     }
 }
