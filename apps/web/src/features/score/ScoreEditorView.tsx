@@ -64,7 +64,7 @@ function ScoreEditorLoadingFallback() {
       data-testid="score-codemirror-loading"
       className="glacier-cm-host h-96 w-full overflow-hidden rounded-xl border border-rule bg-sheet sm:h-136"
     >
-      <pre className="m-0 h-full w-full overflow-hidden p-3 font-mono text-[0.8125rem] leading-5 text-ink-3 select-none">
+      <pre className="type-code m-0 h-full w-full overflow-hidden p-3 text-ink-3 select-none">
         {"# Loading HCL editor…"}
       </pre>
     </div>
