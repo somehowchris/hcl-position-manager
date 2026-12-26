@@ -4230,88 +4230,675 @@ fn eval_leg_cap_alloc(
     Ok(max_post.saturating_sub(leg.current_value).min(upper_bound))
 }
 
-/// Computes the next strictly smaller iterate `T_next < t` that never jumps below the Knaster-Tarski
-/// greatest fixed point `T*` of `S(T) = total_current + sum_i a_i(T)` (`#465`).
-fn compute_knaster_tarski_next_total(
-    t: U256,
-    s_t: U256,
-    a_vals: &[U256],
-    upper_bounds: &[U256],
-    legs: &[CompoundSweepLeg],
-    total_current: U256,
-) -> Result<U256, CompoundSweepError> {
-    let bps_512 = U512::from(COMPOUND_BPS_SCALE);
-    let t_512 = U512::from(t);
-    let mut t_bp = total_current;
-    let mut sum_u_alloc = U256::ZERO;
-    let mut sum_a_current = U256::ZERO;
-    let mut w_a_sum: u128 = 0;
+/// Exact `(q, r)` decomposition of `t = 10_000 * q + r` (`0 <= r < 10_000`), using native `u128`
+/// arithmetic whenever `t <= u128::MAX` and exact `U256` division otherwise.
+#[derive(Clone, Copy)]
+enum BpsDivRem {
+    U128 { q: u128, r: u128 },
+    U256 { q: U256, r: u64 },
+}
 
-    for (leg, (&u_i, &a_i)) in legs.iter().zip(upper_bounds.iter().zip(a_vals.iter())) {
-        if u_i.is_zero() {
-            continue;
+impl BpsDivRem {
+    fn new(t: U256) -> Self {
+        u128::try_from(t).map_or_else(
+            |_| {
+                let (q, rem) = t.div_rem(U256::from(COMPOUND_BPS_SCALE));
+                Self::U256 {
+                    q,
+                    r: u64::try_from(rem).unwrap_or(0),
+                }
+            },
+            |t_128| {
+                let scale = u128::from(COMPOUND_BPS_SCALE);
+                Self::U128 {
+                    q: t_128 / scale,
+                    r: t_128 % scale,
+                }
+            },
+        )
+    }
+}
+
+/// Computes `floor(t * cap_bps / 10_000)` exactly from `BpsDivRem::new(t)` with zero `U512`
+/// divisions for any `cap_bps <= 10_000`.
+fn mul_bps_down_fast(div_rem: BpsDivRem, cap_bps: u64) -> Result<U256, CompoundSweepError> {
+    match div_rem {
+        BpsDivRem::U128 { q, r } => {
+            let w = u128::from(cap_bps);
+            let scale = u128::from(COMPOUND_BPS_SCALE);
+            let hi = q.checked_mul(w).ok_or(CompoundSweepError::Overflow)?;
+            let lo = r.checked_mul(w).ok_or(CompoundSweepError::Overflow)? / scale;
+            hi.checked_add(lo)
+                .map(U256::from)
+                .ok_or(CompoundSweepError::Overflow)
         }
-        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
-        let cap_wide = U512::from(cap_bps);
-        if a_i == u_i {
-            // Saturated at upper bound (`U`): highest `t < T` leaving `U` is
-            // `floor(((c_i + u_i) * 10_000 - 1) / w_i)`.
-            sum_u_alloc = sum_u_alloc
-                .checked_add(u_i)
+        BpsDivRem::U256 { q, r } => {
+            let hi = q
+                .checked_mul(U256::from(cap_bps))
                 .ok_or(CompoundSweepError::Overflow)?;
-            if !cap_wide.is_zero() {
-                let num =
-                    (U512::from(leg.current_value) + U512::from(u_i)) * bps_512 - U512::from(1u64);
-                let bp = num / cap_wide;
-                if bp < t_512
-                    && let Some(bp_u256) = u512_to_u256(bp)
-                    && bp_u256 > t_bp
-                {
-                    t_bp = bp_u256;
-                }
+            let lo =
+                r.checked_mul(cap_bps).ok_or(CompoundSweepError::Overflow)? / COMPOUND_BPS_SCALE;
+            hi.checked_add(U256::from(lo))
+                .ok_or(CompoundSweepError::Overflow)
+        }
+    }
+}
+
+/// Computes `floor(t * w_a_sum / 10_000)` in `U512` using a `u128` fast-path and exact `U512`
+/// fallback when `t > u128::MAX` or the intermediate product overflows `u128`.
+fn mul_bps_sum_down_wide(t: U256, w_a_sum: u128) -> U512 {
+    if w_a_sum == 0 {
+        return U512::ZERO;
+    }
+    if let Ok(t_128) = u128::try_from(t) {
+        let scale = u128::from(COMPOUND_BPS_SCALE);
+        let q = t_128 / scale;
+        let r = t_128 % scale;
+        if let Some(hi) = q.checked_mul(w_a_sum)
+            && let Some(rem_prod) = r.checked_mul(w_a_sum)
+            && let Some(total) = hi.checked_add(rem_prod / scale)
+        {
+            return U512::from(total);
+        }
+    }
+    (U512::from(t) * U512::from(w_a_sum)) / U512::from(COMPOUND_BPS_SCALE)
+}
+
+/// Computes `floor(base_const * 10_000 / denom)` clamped above by `t`, for `1 <= denom <= 10_000`.
+fn compute_linear_intercept_bound(base_const: U256, denom: u128, t: U256) -> U256 {
+    if denom == 0 {
+        return t;
+    }
+    if let Ok(b_128) = u128::try_from(base_const)
+        && let Some(num) = b_128.checked_mul(u128::from(COMPOUND_BPS_SCALE))
+        && let Some(quot) = num.checked_div(denom)
+    {
+        return U256::from(quot).min(t);
+    }
+    let t_lin_512 = (U512::from(base_const) * U512::from(COMPOUND_BPS_SCALE)) / U512::from(denom);
+    if t_lin_512 >= U512::from(t) {
+        t
+    } else {
+        u512_to_u256(t_lin_512).unwrap_or(t)
+    }
+}
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
+/// Returns `p = 10_000 / gcd(10_000, w)` such that `(t * w) % 10_000 == 0` iff `t % p == 0`.
+/// Defensively handles `w == 0` and `w >= 10_000`; every return value divides `10_000` (`1..=10_000`).
+fn bps_exact_period(w: u64) -> u64 {
+    let w_mod = w % COMPOUND_BPS_SCALE;
+    if w_mod == 0 {
+        return 1;
+    }
+    let g = gcd_u64(COMPOUND_BPS_SCALE, w_mod);
+    COMPOUND_BPS_SCALE
+        .checked_div(g)
+        .unwrap_or(COMPOUND_BPS_SCALE)
+}
+
+/// Updates `acc = lcm(acc, p)` for divisors of `10_000`; guaranteed `1 <= result <= 10_000`.
+fn lcm_bps_divisor(acc: u64, p: u64) -> u64 {
+    if acc <= 1 {
+        return p.clamp(1, COMPOUND_BPS_SCALE);
+    }
+    if p <= 1 {
+        return acc.min(COMPOUND_BPS_SCALE);
+    }
+    let g = gcd_u64(acc, p);
+    acc.checked_div(g)
+        .and_then(|q| q.checked_mul(p))
+        .unwrap_or(COMPOUND_BPS_SCALE)
+        .clamp(1, COMPOUND_BPS_SCALE)
+}
+
+#[derive(Clone, Copy)]
+enum CapBreakpoint {
+    AtOrAboveStart,
+    BelowStart(U256),
+}
+
+/// Computes `bp = floor(((current_value + delta) * 10_000 - 1) / cap_bps)` relative to `t_start`,
+/// using a `u128` fast-path and exact `U512` fallback when any operand or intermediate exceeds
+/// `u128::MAX`. `t <= bp` iff `floor(t * cap_bps / 10_000) < current_value + delta`.
+fn compute_cap_breakpoint(
+    current_value: U256,
+    delta: U256,
+    cap_bps: u64,
+    t_start: U256,
+) -> CapBreakpoint {
+    if cap_bps == 0 {
+        return CapBreakpoint::AtOrAboveStart;
+    }
+    if let (Ok(c_128), Ok(d_128)) = (u128::try_from(current_value), u128::try_from(delta))
+        && let Some(threshold) = c_128.checked_add(d_128)
+        && let Some(scaled) = threshold.checked_mul(u128::from(COMPOUND_BPS_SCALE))
+        && let Some(num) = scaled.checked_sub(1)
+        && let Some(bp_128) = num.checked_div(u128::from(cap_bps))
+    {
+        let bp = U256::from(bp_128);
+        return if bp >= t_start {
+            CapBreakpoint::AtOrAboveStart
+        } else {
+            CapBreakpoint::BelowStart(bp)
+        };
+    }
+    let threshold_512 = U512::from(current_value) + U512::from(delta);
+    let num_512 = (threshold_512 * U512::from(COMPOUND_BPS_SCALE)).saturating_sub(U512::from(1u64));
+    let bp_512 = num_512 / U512::from(cap_bps);
+    if bp_512 >= U512::from(t_start) {
+        CapBreakpoint::AtOrAboveStart
+    } else {
+        u512_to_u256(bp_512).map_or(CapBreakpoint::AtOrAboveStart, CapBreakpoint::BelowStart)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapLegState {
+    SaturatedU,
+    LinearA,
+    ZeroZ,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapEventKind {
+    // Ordered so at identical breakpoints `AToZ` shrinks `sum_a_current` before `UToA` adds to it.
+    AToZ,
+    UToZ,
+    UToA,
+}
+
+impl CapEventKind {
+    const fn tie_rank(self) -> u8 {
+        match self {
+            Self::AToZ => 0,
+            Self::UToZ => 1,
+            Self::UToA => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapEvent {
+    bp: U256,
+    leg_slot: usize,
+    kind: CapEventKind,
+}
+
+struct ActiveCapLeg {
+    orig_idx: usize,
+    current_value: U256,
+    upper_bound: U256,
+    cap_bps: u64,
+    state: CapLegState,
+    a_pos: usize,
+}
+
+struct CapSweepState {
+    active: Vec<ActiveCapLeg>,
+    a_list: Vec<usize>,
+    sum_u_alloc: U256,
+    sum_a_current: U256,
+    w_a_sum: u128,
+}
+
+impl CapSweepState {
+    fn add_to_linear(&mut self, leg_slot: usize) -> Result<(), CompoundSweepError> {
+        let Some(leg) = self.active.get_mut(leg_slot) else {
+            return Ok(());
+        };
+        leg.state = CapLegState::LinearA;
+        leg.a_pos = self.a_list.len();
+        self.a_list.push(leg_slot);
+        self.sum_a_current = self
+            .sum_a_current
+            .checked_add(leg.current_value)
+            .ok_or(CompoundSweepError::Overflow)?;
+        self.w_a_sum = self.w_a_sum.saturating_add(u128::from(leg.cap_bps));
+        Ok(())
+    }
+
+    fn remove_from_linear(&mut self, leg_slot: usize) {
+        let Some(leg) = self.active.get_mut(leg_slot) else {
+            return;
+        };
+        let pos = leg.a_pos;
+        let cur_val = leg.current_value;
+        let cap_bps = leg.cap_bps;
+        leg.state = CapLegState::ZeroZ;
+        leg.a_pos = usize::MAX;
+        self.sum_a_current = self.sum_a_current.saturating_sub(cur_val);
+        self.w_a_sum = self.w_a_sum.saturating_sub(u128::from(cap_bps));
+        if let Some(last_slot) = self.a_list.pop()
+            && pos < self.a_list.len()
+        {
+            if let Some(slot) = self.a_list.get_mut(pos) {
+                *slot = last_slot;
             }
-        } else if !a_i.is_zero() {
-            // Strictly linear interior (`A`): highest `t < T` entering `Z` is
-            // `floor(((c_i + 1) * 10_000 - 1) / w_i)`.
-            sum_a_current = sum_a_current
-                .checked_add(leg.current_value)
-                .ok_or(CompoundSweepError::Overflow)?;
-            w_a_sum = w_a_sum.saturating_add(u128::from(cap_bps));
-            if !cap_wide.is_zero() {
-                let num =
-                    (U512::from(leg.current_value) + U512::from(1u64)) * bps_512 - U512::from(1u64);
-                let bp = num / cap_wide;
-                if bp < t_512
-                    && let Some(bp_u256) = u512_to_u256(bp)
-                    && bp_u256 > t_bp
-                {
-                    t_bp = bp_u256;
-                }
+            if let Some(moved) = self.active.get_mut(last_slot) {
+                moved.a_pos = pos;
             }
         }
     }
 
-    if w_a_sum < u128::from(COMPOUND_BPS_SCALE) {
-        let base_const = total_current
-            .saturating_sub(sum_a_current)
-            .checked_add(sum_u_alloc)
-            .ok_or(CompoundSweepError::Overflow)?;
-        let denom = u128::from(COMPOUND_BPS_SCALE).saturating_sub(w_a_sum);
-        let t_lin_512 = (U512::from(base_const) * bps_512) / U512::from(denom);
-        let t_lin = if t_lin_512 >= t_512 {
-            t
-        } else {
-            u512_to_u256(t_lin_512).unwrap_or(t)
-        };
-        Ok(s_t.min(t_bp.max(t_lin)))
-    } else {
+    fn apply_event(&mut self, ev: CapEvent) -> Result<(), CompoundSweepError> {
+        match ev.kind {
+            CapEventKind::UToA => {
+                if let Some(leg) = self.active.get(ev.leg_slot) {
+                    self.sum_u_alloc = self.sum_u_alloc.saturating_sub(leg.upper_bound);
+                }
+                self.add_to_linear(ev.leg_slot)?;
+            }
+            CapEventKind::UToZ => {
+                if let Some(leg) = self.active.get_mut(ev.leg_slot) {
+                    self.sum_u_alloc = self.sum_u_alloc.saturating_sub(leg.upper_bound);
+                    leg.state = CapLegState::ZeroZ;
+                }
+            }
+            CapEventKind::AToZ => {
+                self.remove_from_linear(ev.leg_slot);
+            }
+        }
+        Ok(())
+    }
+
+    fn slope_one_period_lcm(&self) -> u64 {
+        let mut period_lcm: u64 = 1;
+        for &slot in &self.a_list {
+            if let Some(leg) = self.active.get(slot) {
+                period_lcm = lcm_bps_divisor(period_lcm, bps_exact_period(leg.cap_bps));
+                if period_lcm == COMPOUND_BPS_SCALE {
+                    break;
+                }
+            }
+        }
+        // Every per-leg period `10_000 / gcd(10_000, w_i)` divides `10_000`, so their LCM divides
+        // `10_000` and always satisfies `1 <= period_lcm <= 10_000`.
+        debug_assert!(
+            (1..=COMPOUND_BPS_SCALE).contains(&period_lcm),
+            "slope-1 period LCM must divide 10_000"
+        );
+        period_lcm
+    }
+
+    fn eval_exact_s(&self, t: U256, pos_const: U256) -> Result<U256, CompoundSweepError> {
+        let div_rem = BpsDivRem::new(t);
+        let mut s_t = pos_const;
+        for &slot in &self.a_list {
+            if let Some(leg) = self.active.get(slot) {
+                let max_post = mul_bps_down_fast(div_rem, leg.cap_bps)?;
+                let a_i = max_post
+                    .saturating_sub(leg.current_value)
+                    .min(leg.upper_bound);
+                s_t = s_t.checked_add(a_i).ok_or(CompoundSweepError::Overflow)?;
+            }
+        }
         Ok(s_t)
     }
 }
 
-/// Inner breakpoint-clamped Knaster-Tarski solver returning the exact greatest fixed point
-/// `allocs[i] = a_i(T*)` for fixed upper bounds `upper_bounds` (`#465`).
-fn solve_greatest_cap_fixed_point(
+/// Fallback Knaster-Tarski solver used only if a direct caller supplies synthetic `max_weight_bps >
+/// 10_000` (which `plan_compound_sweep` rejects up front). Preserves `eval_leg_cap_alloc` parity.
+fn solve_greatest_cap_fixed_point_over_bps_fallback(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    loop {
+        let mut total_u = U256::ZERO;
+        for amt in allocs.iter_mut() {
+            if !amt.is_zero() && *amt < min_economic_leg {
+                *amt = U256::ZERO;
+            }
+            total_u = total_u
+                .checked_add(*amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+        }
+        if total_u.is_zero() {
+            return Ok(());
+        }
+        let upper_bounds = Vec::from(&*allocs);
+        let mut t = total_current
+            .checked_add(total_u)
+            .ok_or(CompoundSweepError::Overflow)?;
+        let mut a_vals = vec![U256::ZERO; allocs.len()];
+        loop {
+            let mut s_t = total_current;
+            for ((leg, &u_i), slot) in legs.iter().zip(upper_bounds.iter()).zip(a_vals.iter_mut()) {
+                let a_i = eval_leg_cap_alloc(t, leg, u_i)?;
+                *slot = a_i;
+                s_t = s_t.checked_add(a_i).ok_or(CompoundSweepError::Overflow)?;
+            }
+            if s_t >= t {
+                allocs.copy_from_slice(&a_vals);
+                break;
+            }
+            t = s_t;
+        }
+        let mut dropped_any = false;
+        for amt in allocs.iter_mut() {
+            if !amt.is_zero() && *amt < min_economic_leg {
+                *amt = U256::ZERO;
+                dropped_any = true;
+            }
+        }
+        if !dropped_any {
+            return Ok(());
+        }
+    }
+}
+
+/// Solves the exact Knaster-Tarski greatest fixed point of the monotone thresholded cap operator
+/// `S_b(T) = total_current + sum_i b_i(T)` where `b_i(T) = a_i(T)` if `a_i(T) >= floor` else `0`
+/// (`floor = max(1, min_economic_leg)`), in `O(K log K)` over the `K` funded legs (`#458`, `#465`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass monotonic event sweep with O(K) fast-path, O(1) sandwich bounds, and exact O(1) slope-1 modulo jump"
+)]
+fn solve_greatest_cap_fixed_point_with_floor(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    let bps_scale_u256 = U256::from(COMPOUND_BPS_SCALE);
+    let mut total_u = U256::ZERO;
+    let mut funded_count = 0usize;
+    let mut has_over_bps = false;
+
+    for (leg, amt) in legs.iter().zip(allocs.iter_mut()) {
+        if !amt.is_zero() && *amt < min_economic_leg {
+            *amt = U256::ZERO;
+        }
+        if !amt.is_zero() {
+            total_u = total_u
+                .checked_add(*amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+            funded_count = funded_count.saturating_add(1);
+            if leg.max_weight_bps > bps_scale_u256 {
+                has_over_bps = true;
+            }
+        }
+    }
+    if total_u.is_zero() {
+        return Ok(());
+    }
+    if has_over_bps {
+        return solve_greatest_cap_fixed_point_over_bps_fallback(
+            allocs,
+            legs,
+            total_current,
+            min_economic_leg,
+        );
+    }
+
+    let t_start = total_current
+        .checked_add(total_u)
+        .ok_or(CompoundSweepError::Overflow)?;
+
+    // O(K) zero-allocation fast-path: since `a_i(t_start) <= u_i` and every funded leg already
+    // satisfies `u_i >= min_economic_leg`, `t_start` is a fixed point iff every funded leg is
+    // saturated (`a_i(t_start) == u_i`).
+    let init_div = BpsDivRem::new(t_start);
+    let mut all_saturated = true;
+    for (leg, &u_i) in legs.iter().zip(allocs.iter()) {
+        if u_i.is_zero() {
+            continue;
+        }
+        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
+        if cap_bps == 0 {
+            all_saturated = false;
+            break;
+        }
+        let max_post = mul_bps_down_fast(init_div, cap_bps)?;
+        let a_i = max_post.saturating_sub(leg.current_value).min(u_i);
+        if a_i < u_i {
+            all_saturated = false;
+            break;
+        }
+    }
+    if all_saturated {
+        return Ok(());
+    }
+
+    let floor = min_economic_leg.max(U256::from(1u64));
+    let mut sweep = CapSweepState {
+        active: Vec::with_capacity(funded_count),
+        a_list: Vec::with_capacity(funded_count),
+        sum_u_alloc: U256::ZERO,
+        sum_a_current: U256::ZERO,
+        w_a_sum: 0,
+    };
+    let mut events: Vec<CapEvent> = Vec::with_capacity(funded_count.saturating_mul(2));
+
+    for (orig_idx, (leg, amt)) in legs.iter().zip(allocs.iter_mut()).enumerate() {
+        let u_i = *amt;
+        if u_i.is_zero() {
+            continue;
+        }
+        let cap_bps = u64::try_from(leg.max_weight_bps).unwrap_or(COMPOUND_BPS_SCALE);
+        if cap_bps == 0 {
+            *amt = U256::ZERO;
+            continue;
+        }
+        let bp_z = compute_cap_breakpoint(leg.current_value, floor, cap_bps, t_start);
+        let CapBreakpoint::BelowStart(z_bp) = bp_z else {
+            // Already below `floor` at `t_start`; monotone so it stays 0 for all `t <= t_start`.
+            *amt = U256::ZERO;
+            continue;
+        };
+        let bp_u = compute_cap_breakpoint(leg.current_value, u_i, cap_bps, t_start);
+        let leg_slot = sweep.active.len();
+        match bp_u {
+            CapBreakpoint::AtOrAboveStart => {
+                sweep.active.push(ActiveCapLeg {
+                    orig_idx,
+                    current_value: leg.current_value,
+                    upper_bound: u_i,
+                    cap_bps,
+                    state: CapLegState::LinearA,
+                    a_pos: usize::MAX,
+                });
+                sweep.add_to_linear(leg_slot)?;
+                if z_bp >= total_current {
+                    events.push(CapEvent {
+                        bp: z_bp,
+                        leg_slot,
+                        kind: CapEventKind::AToZ,
+                    });
+                }
+            }
+            CapBreakpoint::BelowStart(u_bp) => {
+                sweep.active.push(ActiveCapLeg {
+                    orig_idx,
+                    current_value: leg.current_value,
+                    upper_bound: u_i,
+                    cap_bps,
+                    state: CapLegState::SaturatedU,
+                    a_pos: usize::MAX,
+                });
+                sweep.sum_u_alloc = sweep
+                    .sum_u_alloc
+                    .checked_add(u_i)
+                    .ok_or(CompoundSweepError::Overflow)?;
+                if u_bp == z_bp {
+                    if u_bp >= total_current {
+                        events.push(CapEvent {
+                            bp: u_bp,
+                            leg_slot,
+                            kind: CapEventKind::UToZ,
+                        });
+                    }
+                } else {
+                    if u_bp >= total_current {
+                        events.push(CapEvent {
+                            bp: u_bp,
+                            leg_slot,
+                            kind: CapEventKind::UToA,
+                        });
+                    }
+                    if z_bp >= total_current {
+                        events.push(CapEvent {
+                            bp: z_bp,
+                            leg_slot,
+                            kind: CapEventKind::AToZ,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if sweep.active.is_empty() {
+        return Ok(());
+    }
+
+    // Descending by breakpoint; ties process `AToZ` before `UToA` to keep `sum_a_current` minimal.
+    events.sort_unstable_by(|a, b| {
+        b.bp.cmp(&a.bp)
+            .then_with(|| a.kind.tie_rank().cmp(&b.kind.tie_rank()))
+    });
+
+    let bps_scale_128 = u128::from(COMPOUND_BPS_SCALE);
+    let mut ev_idx = 0usize;
+    let mut t = t_start;
+
+    loop {
+        while let Some(&ev) = events.get(ev_idx)
+            && ev.bp >= t
+        {
+            sweep.apply_event(ev)?;
+            ev_idx = ev_idx.saturating_add(1);
+        }
+
+        // At `t == total_current`, non-negativity of `b_i` guarantees `S_b(t) >= t`.
+        if t == total_current {
+            break;
+        }
+
+        let next_bp = events.get(ev_idx).map_or(total_current, |ev| ev.bp);
+        let pos_const = total_current
+            .checked_add(sweep.sum_u_alloc)
+            .ok_or(CompoundSweepError::Overflow)?;
+        let lin_upper = mul_bps_sum_down_wide(t, sweep.w_a_sum);
+        let s_upper_512 =
+            (U512::from(pos_const) + lin_upper).saturating_sub(U512::from(sweep.sum_a_current));
+        let floor_slack = sweep.a_list.len().saturating_sub(1);
+        let s_lower_512 = s_upper_512.saturating_sub(U512::from(floor_slack));
+        let t_512 = U512::from(t);
+
+        if s_lower_512 >= t_512 {
+            break;
+        }
+
+        if s_upper_512 < t_512 {
+            let s_upper = u512_to_u256(s_upper_512).unwrap_or(t);
+            match sweep.w_a_sum.cmp(&bps_scale_128) {
+                std::cmp::Ordering::Less => {
+                    if pos_const < sweep.sum_a_current {
+                        t = s_upper.min(next_bp);
+                    } else {
+                        let base_const = pos_const.saturating_sub(sweep.sum_a_current);
+                        let denom = bps_scale_128.saturating_sub(sweep.w_a_sum);
+                        let t_lin = compute_linear_intercept_bound(base_const, denom, t);
+                        t = s_upper.min(next_bp.max(t_lin));
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    t = s_upper.min(next_bp);
+                }
+                std::cmp::Ordering::Greater => {
+                    t = s_upper;
+                }
+            }
+            continue;
+        }
+
+        // Exact O(1) slope-1 modulo jump: when `w_a_sum == 10_000` and `pos_const == sum_a_current`
+        // (`base_const == 0`), for every `x` in the constant-regime interval `(next_bp, t]`,
+        // `S_b(x) = sum_{i in A} floor(x * w_i / 10_000) == x` iff `10_000 | (x * w_i)` for every
+        // `i in A`, i.e., iff `L | x` where `L = lcm_i(10_000 / gcd(10_000, w_i))`. Hence no fixed
+        // point can exist in `(max(next_bp, t - t % L), t]`, and clamping at `next_bp` guarantees
+        // we never jump past a regime-changing breakpoint inside `(t - t % L, t)`.
+        if sweep.w_a_sum == bps_scale_128 && pos_const == sweep.sum_a_current {
+            let period_lcm = sweep.slope_one_period_lcm();
+            let rem = u128::try_from(t).map_or_else(
+                |_| {
+                    let (_, r_u256) = t.div_rem(U256::from(period_lcm));
+                    u64::try_from(r_u256).unwrap_or(0)
+                },
+                |t_128| u64::try_from(t_128 % u128::from(period_lcm)).unwrap_or(0),
+            );
+            if rem == 0 {
+                break;
+            }
+            let t_mod = t.saturating_sub(U256::from(rem));
+            t = t_mod.max(next_bp);
+            continue;
+        }
+
+        let s_t = sweep.eval_exact_s(t, pos_const)?;
+        if s_t >= t {
+            break;
+        }
+        if sweep.w_a_sum < bps_scale_128 {
+            if pos_const < sweep.sum_a_current {
+                t = s_t.min(next_bp);
+            } else {
+                let base_const = pos_const.saturating_sub(sweep.sum_a_current);
+                let denom = bps_scale_128.saturating_sub(sweep.w_a_sum);
+                let t_lin = compute_linear_intercept_bound(base_const, denom, t);
+                t = s_t.min(next_bp.max(t_lin));
+            }
+        } else {
+            t = s_t;
+        }
+    }
+
+    let final_div = BpsDivRem::new(t);
+    for leg in &sweep.active {
+        let val = match leg.state {
+            CapLegState::SaturatedU => leg.upper_bound,
+            CapLegState::ZeroZ => U256::ZERO,
+            CapLegState::LinearA => {
+                let max_post = mul_bps_down_fast(final_div, leg.cap_bps)?;
+                max_post
+                    .saturating_sub(leg.current_value)
+                    .min(leg.upper_bound)
+            }
+        };
+        if let Some(slot) = allocs.get_mut(leg.orig_idx) {
+            *slot = val;
+        }
+    }
+    Ok(())
+}
+
+/// Enforces every funded leg's `max_weight_bps` concentration cap against the **actual**
+/// post-sweep portfolio total (`total_current + sum(allocs)`) via exact breakpoint-clamped
+/// Knaster-Tarski greatest fixed-point iteration while preserving the `min_economic_leg` floor
+/// (`#458`, `#465`).
+fn enforce_exact_post_sweep_caps(
+    allocs: &mut [U256],
+    legs: &[CompoundSweepLeg],
+    total_current: U256,
+    min_economic_leg: U256,
+) -> Result<(), CompoundSweepError> {
+    solve_greatest_cap_fixed_point_with_floor(allocs, legs, total_current, min_economic_leg)
+}
+
+/// Test-only brute-force Knaster-Tarski reference matching the original fixed-point spec.
+#[cfg(test)]
+fn solve_greatest_cap_fixed_point_ref(
     allocs: &mut [U256],
     legs: &[CompoundSweepLeg],
     total_current: U256,
@@ -4326,12 +4913,10 @@ fn solve_greatest_cap_fixed_point(
     if total_u.is_zero() {
         return Ok(());
     }
-
     let mut t = total_current
         .checked_add(total_u)
         .ok_or(CompoundSweepError::Overflow)?;
-    let mut a_vals = vec![U256::ZERO; legs.len()];
-
+    let mut a_vals = vec![U256::ZERO; allocs.len()];
     loop {
         let mut s_t = total_current;
         for ((leg, &u_i), slot) in legs.iter().zip(upper_bounds.iter()).zip(a_vals.iter_mut()) {
@@ -4343,15 +4928,12 @@ fn solve_greatest_cap_fixed_point(
             allocs.copy_from_slice(&a_vals);
             return Ok(());
         }
-        t = compute_knaster_tarski_next_total(t, s_t, &a_vals, &upper_bounds, legs, total_current)?;
+        t = s_t;
     }
 }
 
-/// Enforces every funded leg's `max_weight_bps` concentration cap against the **actual**
-/// post-sweep portfolio total (`total_current + sum(allocs)`) via exact breakpoint-clamped
-/// Knaster-Tarski greatest fixed-point iteration while preserving the `min_economic_leg` floor
-/// (`#458`, `#465`).
-fn enforce_exact_post_sweep_caps(
+#[cfg(test)]
+fn enforce_exact_post_sweep_caps_ref(
     allocs: &mut [U256],
     legs: &[CompoundSweepLeg],
     total_current: U256,
@@ -4363,7 +4945,7 @@ fn enforce_exact_post_sweep_caps(
                 *amt = U256::ZERO;
             }
         }
-        solve_greatest_cap_fixed_point(allocs, legs, total_current)?;
+        solve_greatest_cap_fixed_point_ref(allocs, legs, total_current)?;
         let mut dropped_any = false;
         for amt in allocs.iter_mut() {
             if !amt.is_zero() && *amt < min_economic_leg {
@@ -4373,6 +4955,319 @@ fn enforce_exact_post_sweep_caps(
         }
         if !dropped_any {
             return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+fn make_cap_test_leg(i: usize, cur: U256, tgt: u64, cap: u64, apy: u64) -> CompoundSweepLeg {
+    CompoundSweepLeg {
+        id: format!("leg_{i}"),
+        current_value: cur,
+        target_weight_bps: U256::from(tgt),
+        max_weight_bps: U256::from(cap),
+        net_apy_bps: U256::from(apy),
+    }
+}
+
+#[test]
+fn knaster_tarski_slope_one_trap_5001_4999_matches_reference() {
+    let legs = vec![
+        make_cap_test_leg(0, U256::from(100_000u64), 5000, 5001, 900),
+        make_cap_test_leg(1, U256::from(100_000u64), 5000, 4999, 800),
+    ];
+    let mut got = vec![U256::from(5_001u64), U256::from(4_998u64)];
+    let mut want = got.clone();
+    let total_current = U256::from(200_000u64);
+
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "fast solver must succeed on slope-1 [5001, 4999]"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "reference solver must succeed on slope-1 [5001, 4999]"
+    );
+
+    assert_eq!(got, want, "slope-1 [5001, 4999] must match reference");
+    assert_eq!(
+        got,
+        vec![U256::from(40u64), U256::ZERO],
+        "greatest fixed point at T=200_040 leaves leg 0 at 40 and leg 1 at 0"
+    );
+}
+
+#[test]
+fn knaster_tarski_slope_one_event_breakpoint_strictly_inside_modulo_jump_interval() {
+    // At T = 209_999, both legs are in A with w_a_sum = 10_000, base_const = 0, L = 10_000,
+    // so T - T % L = 200_000. Leg 1 enters Z at bp = floor((102_501 * 10_000 - 1) / 4999) =
+    // 205_043, which lies strictly inside (200_000, 209_999), and the true greatest fixed point
+    // is T* = 205_041 > 200_000.
+    let legs = vec![
+        make_cap_test_leg(0, U256::from(97_500u64), 5000, 5001, 900),
+        make_cap_test_leg(1, U256::from(102_500u64), 5000, 4999, 800),
+    ];
+    let mut got = vec![U256::from(7_520u64), U256::from(2_479u64)];
+    let mut want = got.clone();
+    let total_current = U256::from(200_000u64);
+
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "fast solver must succeed on interior breakpoint slope-1 case"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, U256::ZERO),
+        Ok(()),
+        "reference solver must succeed on interior breakpoint slope-1 case"
+    );
+
+    assert_eq!(
+        got, want,
+        "slope-1 jump must stop at interior breakpoint and find T* = 205_041"
+    );
+    let post_total = total_current
+        + got.first().copied().unwrap_or(U256::ZERO)
+        + got.get(1).copied().unwrap_or(U256::ZERO);
+    assert_eq!(
+        post_total,
+        U256::from(205_041u64),
+        "post total must equal T* = 205_041 strictly above T - T % L = 200_000"
+    );
+}
+
+#[test]
+fn knaster_tarski_u256_above_u128_max_fallback_exact_parity() {
+    let big_base = U256::from(1u64) << 140usize;
+    let big_delta = U256::from(1u64) << 132usize;
+    // Slope-1 trap above u128::MAX
+    let legs_slope1 = vec![
+        make_cap_test_leg(0, big_base, 5000, 5001, 900),
+        make_cap_test_leg(1, big_base, 5000, 4999, 800),
+    ];
+    let total_cur = big_base + big_base;
+    let mut got_s1 = vec![U256::from(5_555u64), U256::from(4_444u64)];
+    let mut want_s1 = got_s1.clone();
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got_s1, &legs_slope1, total_cur, U256::ZERO),
+        Ok(()),
+        "big slope-1 fast solver must succeed"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want_s1, &legs_slope1, total_cur, U256::ZERO),
+        Ok(()),
+        "big slope-1 reference solver must succeed"
+    );
+    assert_eq!(
+        got_s1, want_s1,
+        "U256 > u128::MAX slope-1 must match reference"
+    );
+
+    // Linear contraction + min_economic_leg cascade above u128::MAX (near 2^200)
+    let huge = U256::from(1u64) << 200usize;
+    let legs_huge = vec![
+        make_cap_test_leg(0, huge, 4000, 3500, 900),
+        make_cap_test_leg(1, huge + big_delta, 3000, 3200, 800),
+        make_cap_test_leg(2, huge * U256::from(2u64), 3000, 2800, 700),
+    ];
+    let total_huge = huge * U256::from(4u64) + big_delta;
+    let reward_huge = huge / U256::from(4u64);
+    let min_leg = big_delta / U256::from(8u64);
+    let mut got_h = vec![
+        reward_huge / U256::from(3u64),
+        reward_huge / U256::from(3u64),
+        reward_huge / U256::from(3u64),
+    ];
+    let mut want_h = got_h.clone();
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got_h, &legs_huge, total_huge, min_leg),
+        Ok(()),
+        "huge cascade fast solver must succeed"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want_h, &legs_huge, total_huge, min_leg),
+        Ok(()),
+        "huge cascade reference solver must succeed"
+    );
+    assert_eq!(
+        got_h, want_h,
+        "U256 > u128::MAX cascade must match reference"
+    );
+}
+
+#[test]
+fn knaster_tarski_min_economic_leg_cascade_and_weight_edges() {
+    // Defensive gcd/lcm period invariants for w == 0, 10_000, > 10_000, and arbitrary divisors
+    assert_eq!(gcd_u64(10_000, 0), 10_000, "gcd(10_000, 0) == 10_000");
+    assert_eq!(bps_exact_period(0), 1, "w == 0 period must be 1");
+    assert_eq!(
+        bps_exact_period(COMPOUND_BPS_SCALE),
+        1,
+        "w == 10_000 period must be 1"
+    );
+    assert_eq!(
+        bps_exact_period(COMPOUND_BPS_SCALE + 5001),
+        10_000,
+        "w > 10_000 period wraps mod 10_000"
+    );
+    for w in [
+        0u64, 1, 2, 5, 25, 100, 250, 500, 4999, 5000, 5001, 10_000, 15_000,
+    ] {
+        let p = bps_exact_period(w);
+        assert!(
+            (1..=COMPOUND_BPS_SCALE).contains(&p) && COMPOUND_BPS_SCALE.is_multiple_of(p),
+            "period {p} for w={w} must divide 10_000"
+        );
+        let l = lcm_bps_divisor(25, p);
+        assert!(
+            (1..=COMPOUND_BPS_SCALE).contains(&l) && COMPOUND_BPS_SCALE.is_multiple_of(l),
+            "lcm {l} must divide 10_000"
+        );
+    }
+
+    // Mixed w == 0, w == 10_000, exact U->Z boundary (u_i == min_economic_leg), and cascade
+    let legs = vec![
+        make_cap_test_leg(0, U256::from(10_000u64), 2500, 0, 900),
+        make_cap_test_leg(1, U256::from(10_000u64), 2500, 10_000, 850),
+        make_cap_test_leg(2, U256::from(10_000u64), 2500, 3_500, 800),
+        make_cap_test_leg(3, U256::from(10_000u64), 2500, 2_900, 750),
+        make_cap_test_leg(4, U256::from(10_000u64), 2500, 2_500, 700),
+    ];
+    let total_current = U256::from(50_000u64);
+    let min_leg = U256::from(2_000u64);
+    let mut got = vec![
+        U256::from(5_000u64),
+        U256::from(2_000u64),
+        U256::from(8_000u64),
+        U256::from(4_000u64),
+        U256::from(2_000u64),
+    ];
+    let mut want = got.clone();
+
+    assert_eq!(
+        enforce_exact_post_sweep_caps(&mut got, &legs, total_current, min_leg),
+        Ok(()),
+        "edge cascade fast solver must succeed"
+    );
+    assert_eq!(
+        enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, min_leg),
+        Ok(()),
+        "edge cascade reference solver must succeed"
+    );
+    assert_eq!(
+        got, want,
+        "w==0 / w==10_000 / min_economic_leg cascade must match reference"
+    );
+    assert_eq!(
+        got.first().copied(),
+        Some(U256::ZERO),
+        "w==0 leg must be zeroed"
+    );
+}
+
+#[test]
+fn knaster_tarski_deterministic_300_case_differential_vs_reference() {
+    // Deterministic SplitMix64 PRNG so every CI run checks the exact same 300 adversarial cases
+    // spanning slope-1 traps, interior breakpoints, cascades, w==0/10_000, and U256 > u128::MAX.
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    for case in 0..300usize {
+        let n = 1 + usize::try_from(next_u64() % 14).unwrap_or(1);
+        let force_slope1 = case.is_multiple_of(5) && n >= 2;
+        let force_huge = case.is_multiple_of(17);
+        let scale_shift: usize = if force_huge {
+            135
+        } else if case.is_multiple_of(7) {
+            0
+        } else {
+            usize::try_from(next_u64() % 24).unwrap_or(0)
+        };
+
+        let mut legs = Vec::with_capacity(n);
+        let mut init_allocs = Vec::with_capacity(n);
+        let mut total_current = U256::ZERO;
+
+        let mut rem_bps = COMPOUND_BPS_SCALE;
+        for i in 0..n {
+            let cur_raw = next_u64() % 50_000;
+            let cur = U256::from(cur_raw) << scale_shift;
+            total_current = total_current.saturating_add(cur);
+
+            let cap = if force_slope1 && i < 2 {
+                if i == 0 {
+                    let c = 1 + (next_u64() % 9_999);
+                    rem_bps = COMPOUND_BPS_SCALE.saturating_sub(c);
+                    c
+                } else {
+                    rem_bps
+                }
+            } else {
+                match next_u64() % 12 {
+                    0 => 0,
+                    1 => COMPOUND_BPS_SCALE,
+                    _ => 1 + (next_u64() % COMPOUND_BPS_SCALE),
+                }
+            };
+
+            let u_raw = if next_u64().is_multiple_of(6) {
+                0
+            } else {
+                1 + (next_u64() % 25_000)
+            };
+            let u_val = U256::from(u_raw) << scale_shift;
+            legs.push(make_cap_test_leg(
+                i,
+                cur,
+                1000,
+                cap,
+                500 + u64::try_from(i).unwrap_or(0),
+            ));
+            init_allocs.push(u_val);
+        }
+
+        let min_leg = if next_u64().is_multiple_of(3) {
+            U256::ZERO
+        } else {
+            U256::from(1 + (next_u64() % 5_000)) << scale_shift
+        };
+
+        let mut got = init_allocs.clone();
+        let mut want = init_allocs;
+        let r_got = enforce_exact_post_sweep_caps(&mut got, &legs, total_current, min_leg);
+        let r_want = enforce_exact_post_sweep_caps_ref(&mut want, &legs, total_current, min_leg);
+        assert_eq!(r_got, r_want, "case {case}: error mismatch");
+        assert_eq!(got, want, "case {case}: alloc mismatch");
+
+        if !force_huge && case < 40 {
+            let mode = [
+                CompoundSweepMode::UnderweightRebalance,
+                CompoundSweepMode::Proportional,
+                CompoundSweepMode::HighestApy,
+                CompoundSweepMode::PerPosition,
+            ]
+            .get(case % 4)
+            .copied()
+            .unwrap_or(CompoundSweepMode::HighestApy);
+            let reward = U256::from(1 + (next_u64() % 50_000));
+            let gas = U256::from(next_u64() % 50);
+            let plan_res = plan_compound_sweep(reward, gas, U256::from(100u64), n, mode, &legs);
+            assert!(plan_res.is_ok(), "case {case}: sweep must succeed");
+            if let Ok(plan) = plan_res {
+                assert_eq!(
+                    plan.total_allocated + plan.unallocated_dust,
+                    reward,
+                    "case {case}: conservation violated"
+                );
+            }
         }
     }
 }
