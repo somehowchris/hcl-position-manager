@@ -286,6 +286,16 @@ impl LineTable {
 #[derive(Clone, Copy)]
 struct FastThemeGlyphs {
     sev_icon: &'static str,
+    sev_prefix: &'static str,
+    sev_suffix: &'static str,
+    link_prefix: &'static str,
+    link_suffix: &'static str,
+    lineno_prefix: &'static str,
+    lineno_suffix: &'static str,
+    hl_prefix: &'static str,
+    hl_suffix: &'static str,
+    help_prefix: &'static str,
+    help_suffix: &'static str,
     hbar: char,
     underline: char,
     vbar: char,
@@ -296,14 +306,24 @@ struct FastThemeGlyphs {
     label_bot: &'static str,
 }
 
-const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> Option<FastThemeGlyphs> {
+const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> FastThemeGlyphs {
     match theme {
-        RenderTheme::UnicodeNoColor => Some(FastThemeGlyphs {
+        RenderTheme::UnicodeNoColor => FastThemeGlyphs {
             sev_icon: match severity {
                 Severity::Error => "×",
                 Severity::Warning => "⚠",
                 Severity::Note => "☞",
             },
+            sev_prefix: "",
+            sev_suffix: "",
+            link_prefix: "",
+            link_suffix: "",
+            lineno_prefix: "",
+            lineno_suffix: "",
+            hl_prefix: "",
+            hl_suffix: "",
+            help_prefix: "",
+            help_suffix: "",
             hbar: '─',
             underline: '─',
             vbar: '│',
@@ -312,13 +332,23 @@ const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> Option<Fas
             lbot: "╰─",
             underbar: '┬',
             label_bot: "╰──",
-        }),
-        RenderTheme::AsciiNoColor => Some(FastThemeGlyphs {
+        },
+        RenderTheme::AsciiNoColor => FastThemeGlyphs {
             sev_icon: match severity {
                 Severity::Error => "x",
                 Severity::Warning => "!",
                 Severity::Note => ">",
             },
+            sev_prefix: "",
+            sev_suffix: "",
+            link_prefix: "",
+            link_suffix: "",
+            lineno_prefix: "",
+            lineno_suffix: "",
+            hl_prefix: "",
+            hl_suffix: "",
+            help_prefix: "",
+            help_suffix: "",
             hbar: '-',
             underline: '^',
             vbar: '|',
@@ -327,8 +357,36 @@ const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> Option<Fas
             lbot: "`-",
             underbar: '|',
             label_bot: "`--",
-        }),
-        RenderTheme::UnicodeColor => None,
+        },
+        RenderTheme::UnicodeColor => FastThemeGlyphs {
+            sev_icon: match severity {
+                Severity::Error => "×",
+                Severity::Warning => "⚠",
+                Severity::Note => "☞",
+            },
+            sev_prefix: match severity {
+                Severity::Error => "\x1b[31m",
+                Severity::Warning => "\x1b[33m",
+                Severity::Note => "\x1b[36m",
+            },
+            sev_suffix: "\x1b[0m",
+            link_prefix: "\x1b[36;1;4m",
+            link_suffix: "\x1b[0m",
+            lineno_prefix: "\x1b[2m",
+            lineno_suffix: "\x1b[0m",
+            hl_prefix: "\x1b[35;1m",
+            hl_suffix: "\x1b[0m",
+            help_prefix: "\x1b[36m",
+            help_suffix: "\x1b[0m",
+            hbar: '─',
+            underline: '─',
+            vbar: '│',
+            vbar_break: '·',
+            ltop: "╭─",
+            lbot: "╰─",
+            underbar: '┬',
+            label_bot: "╰──",
+        },
     }
 }
 
@@ -394,13 +452,15 @@ fn help_is_fast_safe(diag: &Diagnostic) -> bool {
     true
 }
 
-fn write_fast_help_lines(out: &mut String, diag: &Diagnostic) {
+fn write_fast_help_lines(out: &mut String, diag: &Diagnostic, glyphs: FastThemeGlyphs) {
     let mut emitted = false;
     let write_prefix = |buf: &mut String, first: &mut bool| {
         if *first {
             buf.push_str("        ");
         } else {
+            buf.push_str(glyphs.help_prefix);
             buf.push_str("  help: ");
+            buf.push_str(glyphs.help_suffix);
             *first = true;
         }
     };
@@ -461,7 +521,7 @@ fn plan_fast_single_line<'a>(
     table: &LineTable,
     theme: RenderTheme,
 ) -> Option<FastSingleLinePlan<'a>> {
-    let glyphs = fast_theme_glyphs(theme, diag.severity)?;
+    let glyphs = fast_theme_glyphs(theme, diag.severity);
     if table.has_bare_cr {
         return None;
     }
@@ -558,11 +618,12 @@ fn plan_fast_single_line<'a>(
 }
 
 /// Fast `O(log L)` single-line renderer producing output byte-for-byte identical to
-/// `miette::GraphicalReportHandler` for printable ASCII single-label / single-line diagnostics.
+/// `miette::GraphicalReportHandler` for printable ASCII single-label / single-line diagnostics
+/// across all [`RenderTheme`] variants (`UnicodeNoColor`, `AsciiNoColor`, and `UnicodeColor`).
 ///
 /// Returns `false` (leaving `out` completely untouched) for any diagnostic that requires full
-/// `miette` layout (multi-label, multi-line, zero-length span, non-ASCII, tabs, wide wrapping,
-/// or ANSI `UnicodeColor` styling).
+/// `miette` layout (multi-label, multi-line, zero-length span, non-ASCII, tabs, bare CR, or wide
+/// wrapping).
 fn try_render_fast_single_line(
     out: &mut String,
     diag: &Diagnostic,
@@ -590,20 +651,36 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
     };
     let lineno_w = decimal_digits(max_shown_line);
 
-    // Header: `<code>\n\n  <sev_icon> <message>\n`
-    let _ = writeln!(out, "{}\n", diag.code.as_str());
-    let _ = writeln!(out, "  {} {}", glyphs.sev_icon, diag.message);
+    // Header: `<sev_prefix><code><sev_suffix>\n\n  <sev_prefix><sev_icon><sev_suffix> <message>\n`
+    let _ = writeln!(
+        out,
+        "{}{}{}\n",
+        glyphs.sev_prefix,
+        diag.code.as_str(),
+        glyphs.sev_suffix
+    );
+    let _ = writeln!(
+        out,
+        "  {}{}{} {}",
+        glyphs.sev_prefix, glyphs.sev_icon, glyphs.sev_suffix, diag.message
+    );
 
-    // Top border: `<spaces>╭─[<path>:<line>:<col>]\n`
+    // Top border: `<spaces>╭─[<link_prefix><path>:<line>:<col><link_suffix>]\n`
     push_spaces(out, lineno_w.saturating_add(2));
-    let _ = writeln!(out, "{}[{}:{line_no}:{col1}]", glyphs.ltop, plan.path);
+    let _ = writeln!(
+        out,
+        "{}[{}{}:{line_no}:{col1}{}]",
+        glyphs.ltop, glyphs.link_prefix, plan.path, glyphs.link_suffix
+    );
 
     // Context before (1 line)
     if let Some(prev) = plan.before_line {
         let _ = writeln!(
             out,
-            " {:>w$} {} {prev}",
+            " {}{:>w$}{} {} {prev}",
+            glyphs.lineno_prefix,
             line_no.saturating_sub(1),
+            glyphs.lineno_suffix,
             glyphs.vbar,
             w = lineno_w
         );
@@ -612,8 +689,10 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
     // Target line
     let _ = writeln!(
         out,
-        " {:>w$} {} {}",
+        " {}{:>w$}{} {} {}",
+        glyphs.lineno_prefix,
         line_no,
+        glyphs.lineno_suffix,
         glyphs.vbar,
         plan.cur_line,
         w = lineno_w
@@ -624,6 +703,7 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
     out.push(' ');
     push_spaces(out, lineno_w);
     let _ = write!(out, " {} ", glyphs.vbar_break);
+    out.push_str(glyphs.hl_prefix);
     push_spaces(out, col0);
     push_repeat(out, glyphs.underline, mid);
     out.push(glyphs.underbar);
@@ -632,21 +712,33 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
         glyphs.underline,
         len.saturating_sub(mid).saturating_sub(1),
     );
+    out.push_str(glyphs.hl_suffix);
     out.push('\n');
 
-    // Label connector line
+    // Label connector line (matches `FancySpan::label_parts` + `write_label_text` styling)
     out.push(' ');
     push_spaces(out, lineno_w);
     let _ = write!(out, " {} ", glyphs.vbar_break);
     push_spaces(out, col0.saturating_add(mid));
-    let _ = writeln!(out, "{} {}", glyphs.label_bot, plan.lbl_msg);
+    let _ = writeln!(
+        out,
+        "{}{} {}{}{}{}",
+        glyphs.hl_prefix,
+        glyphs.label_bot,
+        glyphs.hl_prefix,
+        plan.lbl_msg,
+        glyphs.hl_suffix,
+        glyphs.hl_suffix
+    );
 
     // Context after (1 line)
     if let Some(next) = plan.after_line {
         let _ = writeln!(
             out,
-            " {:>w$} {} {next}",
+            " {}{:>w$}{} {} {next}",
+            glyphs.lineno_prefix,
             line_no.saturating_add(1),
+            glyphs.lineno_suffix,
             glyphs.vbar,
             w = lineno_w
         );
@@ -659,7 +751,7 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
     out.push('\n');
 
     // Streamed help & fix-it lines (zero intermediate allocations)
-    write_fast_help_lines(out, diag);
+    write_fast_help_lines(out, diag, glyphs);
 }
 
 const fn decimal_digits(mut n: usize) -> usize {
@@ -1114,5 +1206,212 @@ mod tests {
             let expected = reference_render_envelope(&env, &src, theme);
             assert_eq!(actual, expected, "500-diag parity mismatch on {theme:?}");
         }
+    }
+
+    #[test]
+    fn unicode_color_fast_path_matches_miette_byte_for_byte_across_all_variants() {
+        let cases = [
+            ("single_no_nl.hcl", "locals { x = 1 }"),
+            ("single_with_nl.hcl", "locals { x = 1 }\n"),
+            ("two_lines_no_nl.hcl", "first = 1\nsecond = 2"),
+            ("crlf_lines.hcl", "first = 1\r\nsecond = 2\r\nthird = 3\r\n"),
+            ("crlf_eof.hcl", "first = 1\r\nsecond = 2\r\nthird = 3"),
+            ("empty_context.hcl", "\nmiddle = 42\n\n"),
+            (
+                "gutter_rollover.hcl",
+                "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n",
+            ),
+        ];
+        let severities = [Severity::Error, Severity::Warning, Severity::Note];
+
+        for (case_idx, (name, text)) in cases.iter().enumerate() {
+            let src = SourceFile::new(FileId(0), *name, *text).expect("source");
+            let table = LineTable::new(src.text());
+            let mut env = DiagnosticEnvelope::default();
+            let mut cursor = 0usize;
+            for (line_idx, line) in text.split('\n').enumerate() {
+                let clean = line.strip_suffix('\r').unwrap_or(line);
+                if !clean.is_empty() {
+                    // Test 1-byte span, mid-line span, and whole-line span.
+                    let span_specs = [
+                        (0usize, 1usize),
+                        (0usize, clean.len()),
+                        (clean.len().saturating_sub(1), 1usize),
+                    ];
+                    for (spec_idx, (rel_start, span_len)) in span_specs.iter().enumerate() {
+                        let start = u32::try_from(cursor + rel_start).expect("u32");
+                        let end = start + u32::try_from(*span_len).expect("u32");
+                        let span = SourceSpan::new(FileId(0), start, end);
+                        let sev = severities
+                            .get((case_idx + line_idx + spec_idx) % severities.len())
+                            .copied()
+                            .expect("severity");
+                        let lbl = match (line_idx + spec_idx) % 3 {
+                            0 => Some(""),
+                            1 => None,
+                            _ => Some("color label"),
+                        };
+                        let diag = attach_help_and_edits(
+                            make_diag_with_severity(
+                                sev,
+                                DiagCode::E1002,
+                                "unicode color differential check",
+                                span,
+                                lbl,
+                            ),
+                            span,
+                            (case_idx + line_idx + spec_idx) % 4,
+                        );
+                        let mut probe = String::new();
+                        assert!(
+                            try_render_fast_single_line(
+                                &mut probe,
+                                &diag,
+                                &src,
+                                &table,
+                                RenderTheme::UnicodeColor,
+                            ),
+                            "expected UnicodeColor fast path hit on {name} line={line_idx} spec={spec_idx}"
+                        );
+                        let mut single_env = DiagnosticEnvelope::default();
+                        single_env.push(diag.clone());
+                        let expected_single =
+                            reference_render_envelope(&single_env, &src, RenderTheme::UnicodeColor);
+                        assert_eq!(
+                            probe, expected_single,
+                            "UnicodeColor fast path mismatch on {name} line={line_idx} spec={spec_idx}"
+                        );
+                        env.push(diag);
+                    }
+                }
+                cursor = cursor.saturating_add(line.len()).saturating_add(1);
+            }
+            let actual = render_envelope(&env, &src, RenderTheme::UnicodeColor);
+            let expected = reference_render_envelope(&env, &src, RenderTheme::UnicodeColor);
+            assert_eq!(actual, expected, "UnicodeColor batch mismatch on {name}");
+        }
+    }
+
+    #[test]
+    fn unicode_color_wrap_boundaries_match_miette_exactly() {
+        let src = SourceFile::new(
+            FileId(0),
+            "bounds.hcl",
+            "line_one = 1\nline_two = 2\nline_three = 3\n",
+        )
+        .expect("source");
+        let table = LineTable::new(src.text());
+        let span = SourceSpan::new(FileId(0), 13, 21);
+        for msg_len in [107usize, 108, 109] {
+            for help_len in [99usize, 100, 101] {
+                let msg = "m".repeat(msg_len);
+                let help = "h".repeat(help_len);
+                let diag = make_diag_with_severity(
+                    Severity::Warning,
+                    DiagCode::W2005,
+                    &msg,
+                    span,
+                    Some("bound"),
+                )
+                .with_help(help);
+                let mut probe = String::new();
+                let hit_fast = try_render_fast_single_line(
+                    &mut probe,
+                    &diag,
+                    &src,
+                    &table,
+                    RenderTheme::UnicodeColor,
+                );
+                let expect_fast = msg_len <= 108 && help_len <= 100;
+                assert_eq!(
+                    hit_fast, expect_fast,
+                    "unexpected fast-path gate for msg_len={msg_len} help_len={help_len}"
+                );
+                let actual = render_diagnostic(&diag, &src, RenderTheme::UnicodeColor);
+                let mut single_env = DiagnosticEnvelope::default();
+                single_env.push(diag);
+                let expected =
+                    reference_render_envelope(&single_env, &src, RenderTheme::UnicodeColor);
+                assert_eq!(
+                    actual, expected,
+                    "UnicodeColor wrap-boundary mismatch for msg_len={msg_len} help_len={help_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_color_batch_and_fallbacks_match_miette_exactly() {
+        // 1. 500-diagnostic mixed batch under UnicodeColor.
+        let mut text = String::with_capacity(64 * 1024);
+        let mut batch_env = DiagnosticEnvelope::default();
+        let severities = [Severity::Error, Severity::Warning, Severity::Note];
+        for i in 0usize..500usize {
+            let start = text.len();
+            let _ = write!(
+                text,
+                "position \"p_{i}\" {{\n  chain = \"base\"\n  protocol = \"aave_v3\"\n}}\n"
+            );
+            let span_len = 1 + (i % 8);
+            let sp = SourceSpan::new(
+                FileId(0),
+                u32::try_from(start).expect("u32"),
+                u32::try_from(start + span_len).expect("u32"),
+            );
+            let sev = severities.get(i % 3).copied().expect("sev");
+            let diag = attach_help_and_edits(
+                make_diag_with_severity(
+                    sev,
+                    DiagCode::E1001,
+                    &format!("color batch {i}"),
+                    sp,
+                    Some("here"),
+                ),
+                sp,
+                i % 4,
+            );
+            batch_env.push(diag);
+        }
+        let batch_src = SourceFile::new(FileId(0), "color_batch.hcl", text).expect("source");
+        assert_eq!(
+            render_envelope(&batch_env, &batch_src, RenderTheme::UnicodeColor),
+            reference_render_envelope(&batch_env, &batch_src, RenderTheme::UnicodeColor),
+            "500-diag UnicodeColor batch mismatch"
+        );
+
+        // 2. Fallback edge cases (bare CR, 0-length span) must decline fast path and match miette.
+        let bare_cr_src =
+            SourceFile::new(FileId(0), "bare_cr_color.hcl", "first = 1\rsecond = 2\r")
+                .expect("source");
+        let bare_cr_table = LineTable::new(bare_cr_src.text());
+        let bare_cr_diag = make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E1001,
+            "bare cr color",
+            SourceSpan::new(FileId(0), 10, 16),
+            Some("second"),
+        );
+        let mut probe = String::new();
+        assert!(
+            !try_render_fast_single_line(
+                &mut probe,
+                &bare_cr_diag,
+                &bare_cr_src,
+                &bare_cr_table,
+                RenderTheme::UnicodeColor,
+            ),
+            "bare CR must decline UnicodeColor fast path"
+        );
+        assert!(
+            probe.is_empty(),
+            "declined fast path must leave buffer untouched"
+        );
+        let mut cr_env = DiagnosticEnvelope::default();
+        cr_env.push(bare_cr_diag);
+        assert_eq!(
+            render_envelope(&cr_env, &bare_cr_src, RenderTheme::UnicodeColor),
+            reference_render_envelope(&cr_env, &bare_cr_src, RenderTheme::UnicodeColor),
+            "bare CR UnicodeColor fallback mismatch"
+        );
     }
 }
