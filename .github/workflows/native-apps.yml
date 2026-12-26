@@ -424,19 +424,37 @@ jobs:
             integrations/hpm-app-ffi
           shared-key: native-ios-rust-${{ runner.os }}
 
-      - name: Build hpm-native-harness Binary
-        shell: bash
-        run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
-
-      - name: Boot Deterministic iOS & watchOS Companion Simulators
+      - name: Build Rust tools while the iOS and watchOS simulators boot
+        id: detect-apple
         shell: bash
         run: |
           set -euo pipefail
+          # Only the following steps consume the simulator settings in GITHUB_ENV.
           bash scripts/native-ci/setup-apple-simulators.sh \
             --appearance light \
             --content-size L \
             --increase-contrast disabled \
-            --reduce-motion 1
+            --reduce-motion 1 &
+          boot_pid=$!
+
+          # Always join boot before shutdown, including when a Rust build fails.
+          (
+            cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+            if [[ -d "apps/apple" ]] && \
+               { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null || [[ -f "apps/apple/project.yml" ]]; }; then
+              echo "apple_present=true" >> "${GITHUB_OUTPUT}"
+              if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
+                cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
+              fi
+            else
+              echo "apple_present=false" >> "${GITHUB_OUTPUT}"
+            fi
+          ) &
+          build_pid=$!
+          build_status=0
+          wait "${build_pid}" || build_status=$?
+          wait "${boot_pid}"
+          exit "${build_status}"
 
       - name: Probe Apple Simulator & Harness Readiness (doctor)
         shell: bash
@@ -449,19 +467,13 @@ jobs:
           "${HARNESS_BIN}" doctor --format json --platform watchos \
             | tee native-ci-artifacts/watchos-simulator/doctor.json
 
-      - name: Detect & Build Apple iOS/watchOS Targets (if apps/apple exists)
-        id: detect-apple
+      - name: Build Apple iOS/watchOS Targets (if apps/apple exists)
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -d "apps/apple" ]] && \
-             { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null || [[ -f "apps/apple/project.yml" ]]; }; then
-            echo "apple_present=true" >> "${GITHUB_OUTPUT}"
+          if [[ "${{ steps.detect-apple.outputs.apple_present }}" == "true" ]]; then
             echo "Detected apps/apple project; building watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
             xcodebuild -version
-            if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
-              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
-            fi
             if [[ -f "apps/apple/project.yml" ]] && ! compgen -G "apps/apple/*.xcodeproj" >/dev/null; then
               if ! command -v xcodegen >/dev/null 2>&1; then
                 HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
@@ -495,7 +507,6 @@ jobs:
             fi
             rm -rf apps/apple/HpmGlacier.xcodeproj
           else
-            echo "apple_present=false" >> "${GITHUB_OUTPUT}"
             echo "::notice title=Apple iOS/watchOS app pending::apps/apple/ is not present yet; running deterministic simulator status-bar probe + harness verification."
           fi
 
