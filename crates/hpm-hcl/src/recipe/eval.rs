@@ -17,6 +17,7 @@ use hpm_domain::{AssetId, AssetKind, BlockRef, Bps, Chain, DiagCode};
 use hpm_execution_ir::model::{
     AbiValue, InitialFunding, Observed, ReadEntry, ReadValues, Reversibility,
 };
+use smallvec::SmallVec;
 
 use super::{
     BinaryOp, COLLECTION_CODE, Coercion, Literal, MAX_COLLECTION, MAX_WORK, Node, PlanVar, Slot,
@@ -366,6 +367,24 @@ pub struct PoolValues {
 static NO_VALUES: BTreeMap<String, RecipeValue> = BTreeMap::new();
 static NO_ADDRESSES: BTreeMap<String, Address> = BTreeMap::new();
 
+/// Borrowed view over either an opaque [`ReadValues`] or a live session's
+/// `BTreeMap<String, ReadEntry>`, allowing recipe evaluation with zero map cloning.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadMapRef<'a> {
+    Values(&'a ReadValues),
+    Map(&'a BTreeMap<String, ReadEntry>),
+}
+
+impl<'a> ReadMapRef<'a> {
+    #[must_use]
+    pub(crate) fn get(self, name: &str) -> Option<&'a ReadEntry> {
+        match self {
+            Self::Values(values) => values.get(name),
+            Self::Map(map) => map.get(name),
+        }
+    }
+}
+
 /// The concrete values of a recipe's roots for one resource instance.
 ///
 /// Built with [`Scope::new`] and the `with_*` methods; a root the scope was not given has no
@@ -378,11 +397,11 @@ pub struct Scope<'a> {
     id: Option<U256>,
     initial: Option<InitialFunding>,
     attrs: &'a BTreeMap<String, RecipeValue>,
-    reads: Option<&'a ReadValues>,
+    reads: Option<ReadMapRef<'a>>,
     contracts: &'a BTreeMap<String, Address>,
     deployments: &'a BTreeMap<String, Address>,
     each: Option<(&'a str, &'a RecipeValue)>,
-    quotes: Option<&'a ReadValues>,
+    quotes: Option<ReadMapRef<'a>>,
     plan: PlanValues,
     vars: &'a BTreeMap<String, RecipeValue>,
     pending: Option<PendingValues>,
@@ -446,6 +465,13 @@ impl<'a> Scope<'a> {
     /// With `read.<name>` values.
     #[must_use]
     pub const fn with_reads(mut self, reads: &'a ReadValues) -> Self {
+        self.reads = Some(ReadMapRef::Values(reads));
+        self
+    }
+
+    /// With borrowed `read.<name>` values from a [`ReadMapRef`].
+    #[must_use]
+    pub(crate) const fn with_reads_ref(mut self, reads: ReadMapRef<'a>) -> Self {
         self.reads = Some(reads);
         self
     }
@@ -474,6 +500,13 @@ impl<'a> Scope<'a> {
     /// With `quote.<name>` values.
     #[must_use]
     pub const fn with_quotes(mut self, quotes: &'a ReadValues) -> Self {
+        self.quotes = Some(ReadMapRef::Values(quotes));
+        self
+    }
+
+    /// With borrowed `quote.<name>` values from a [`ReadMapRef`].
+    #[must_use]
+    pub(crate) const fn with_quotes_ref(mut self, quotes: ReadMapRef<'a>) -> Self {
         self.quotes = Some(quotes);
         self
     }
@@ -535,30 +568,329 @@ pub fn eval(expr: &TypedExpr, scope: &Scope<'_>) -> Result<RecipeValue, RecipeEr
     Evaluator {
         scope,
         locals: Vec::new(),
+        verified_keyed_reads: Vec::new(),
         work: 0,
     }
     .value(expr)
 }
 
+/// A local comprehension binding, borrowing `'s`-lifetime scope values or keys directly
+/// whenever possible to avoid per-iteration deep clones.
+enum LocalVal<'s> {
+    Owned(RecipeValue),
+    Borrowed(&'s RecipeValue),
+    BorrowedKey(&'s MapKey),
+    BorrowedTextKey(&'s str),
+    BorrowedAbi(&'s AbiValue),
+    UintKey(U256),
+}
+
+impl<'s> LocalVal<'s> {
+    const fn as_ref(&self) -> RefVal<'_> {
+        match self {
+            Self::Owned(value) => RefVal::Recipe(value),
+            Self::Borrowed(value) => RefVal::Recipe(value),
+            Self::BorrowedKey(key) => RefVal::MapKey(key),
+            Self::BorrowedTextKey(text) => RefVal::Text(text),
+            Self::BorrowedAbi(abi) => RefVal::Abi(abi),
+            Self::UintKey(number) => RefVal::Uint(*number),
+        }
+    }
+
+    const fn as_scope_ref(&self) -> Option<RefVal<'s>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Borrowed(value) => Some(RefVal::Recipe(value)),
+            Self::BorrowedKey(key) => Some(RefVal::MapKey(key)),
+            Self::BorrowedTextKey(text) => Some(RefVal::Text(text)),
+            Self::BorrowedAbi(abi) => Some(RefVal::Abi(abi)),
+            Self::UintKey(number) => Some(RefVal::Uint(*number)),
+        }
+    }
+}
+
+/// A zero-copy borrowed recipe value view.
+#[derive(Clone, Copy)]
+enum RefVal<'a> {
+    Recipe(&'a RecipeValue),
+    Abi(&'a AbiValue),
+    MapKey(&'a MapKey),
+    Text(&'a str),
+    Uint(U256),
+}
+
+/// Either a `'s`-borrowed value or a newly materialized owned value.
+enum MaybeRef<'s> {
+    Ref(RefVal<'s>),
+    Owned(RecipeValue),
+}
+
+impl MaybeRef<'_> {
+    const fn as_ref(&self) -> RefVal<'_> {
+        match self {
+            Self::Ref(value) => *value,
+            Self::Owned(value) => RefVal::Recipe(value),
+        }
+    }
+}
+
+/// Borrowed reference to a keyed read/quote entry in `Scope`.
+#[derive(Clone, Copy)]
+struct KeyedReadRef<'e, 's> {
+    root: &'static str,
+    name: &'e str,
+    entries: &'s BTreeMap<String, Observed<AbiValue>>,
+}
+
 struct Evaluator<'e, 's> {
     scope: &'s Scope<'s>,
-    locals: Vec<(&'e str, RecipeValue)>,
+    locals: Vec<(&'e str, LocalVal<'s>)>,
+    /// Keyed reads/quotes already verified free of `Observed::Unavailable` (`E6001`) during this
+    /// evaluation (sound because `scope` is immutable for the lifetime of `eval`).
+    verified_keyed_reads: Vec<(&'static str, &'e str)>,
     /// Elements produced so far, against [`MAX_WORK`].
     work: usize,
 }
 
-impl<'e> Evaluator<'e, '_> {
+impl<'e, 's> Evaluator<'e, 's> {
+    fn keyed_read_of(&self, expr: &'e TypedExpr) -> Option<KeyedReadRef<'e, 's>> {
+        let (reads, root, name) = match &expr.node {
+            Node::Slot(Slot::Read(name)) => (self.scope.reads, "read", name.as_str()),
+            Node::Slot(Slot::Quote(name)) => (self.scope.quotes, "quote", name.as_str()),
+            _ => return None,
+        };
+        match reads.and_then(|map| map.get(name)) {
+            Some(ReadEntry::Keyed(entries)) => Some(KeyedReadRef {
+                root,
+                name,
+                entries,
+            }),
+            _ => None,
+        }
+    }
+
+    fn ensure_keyed_all_known(
+        &mut self,
+        root: &'static str,
+        name: &'e str,
+        entries: &BTreeMap<String, Observed<AbiValue>>,
+    ) -> Result<(), RecipeError> {
+        if self
+            .verified_keyed_reads
+            .iter()
+            .any(|&(r, n)| r == root && n == name)
+        {
+            return Ok(());
+        }
+        for observed in entries.values() {
+            let _ = known(observed, root, name)?;
+        }
+        self.verified_keyed_reads.push((root, name));
+        Ok(())
+    }
+
+    /// Whether `expr` can be resolved purely into a `'s`-lifetime [`RefVal`] without cloning
+    /// any enclosing collection. Used inside [`Self::resolve_scope_ref`] for `Node::Index` so
+    /// key-before-base evaluation order is strictly preserved.
+    fn is_scope_borrowable(&self, expr: &'e TypedExpr) -> bool {
+        match &expr.node {
+            Node::Slot(
+                Slot::Attr(_)
+                | Slot::Var(_)
+                | Slot::EachValue
+                | Slot::EachKey
+                | Slot::LogField(_)
+                | Slot::LogOrigin
+                | Slot::PoolFamily,
+            ) => true,
+            Node::Slot(Slot::Read(name)) => matches!(
+                self.scope.reads.and_then(|map| map.get(name)),
+                Some(ReadEntry::Single(_))
+            ),
+            Node::Slot(Slot::Quote(name)) => matches!(
+                self.scope.quotes.and_then(|map| map.get(name)),
+                Some(ReadEntry::Single(_))
+            ),
+            Node::Local(name) => self
+                .locals
+                .iter()
+                .rev()
+                .find(|(local, _)| *local == name)
+                .is_some_and(|(_, val)| val.as_scope_ref().is_some()),
+            Node::Field { base, .. } => self.is_scope_borrowable(base),
+            Node::Index { base, .. } => {
+                self.keyed_read_of(base).is_some() || self.is_scope_borrowable(base)
+            }
+            _ => false,
+        }
+    }
+
+    /// Attempts a single-pass zero-copy resolution of `expr` into a `'s`-lifetime [`RefVal`],
+    /// disjoint from `&mut self`. Returns `Ok(None)` without side effects when `expr` is not
+    /// scope-borrowable.
+    fn resolve_scope_ref(
+        &mut self,
+        expr: &'e TypedExpr,
+    ) -> Result<Option<RefVal<'s>>, RecipeError> {
+        match &expr.node {
+            Node::Slot(Slot::Attr(name)) => {
+                fetch_ref(self.scope.attrs, name, "self").map(|v| Some(RefVal::Recipe(v)))
+            }
+            Node::Slot(Slot::Var(name)) => {
+                fetch_ref(self.scope.vars, name, "vars").map(|v| Some(RefVal::Recipe(v)))
+            }
+            Node::Slot(Slot::EachValue) => self
+                .scope
+                .each
+                .map(|(_, value)| Some(RefVal::Recipe(value)))
+                .ok_or_else(|| unbound("each")),
+            Node::Slot(Slot::EachKey) => self
+                .scope
+                .each
+                .map(|(key, _)| Some(RefVal::Text(key)))
+                .ok_or_else(|| unbound("each")),
+            Node::Slot(Slot::LogField(name)) => self
+                .scope
+                .log
+                .ok_or_else(|| unbound("log"))
+                .and_then(|log| fetch_ref(&log.fields, name, "log"))
+                .map(|v| Some(RefVal::Recipe(v))),
+            Node::Slot(Slot::LogOrigin) => self
+                .scope
+                .log
+                .map(|log| Some(RefVal::Text(log.origin.as_str())))
+                .ok_or_else(|| unbound("log")),
+            Node::Slot(Slot::PoolFamily) => self
+                .scope
+                .pool
+                .map(|pool| Some(RefVal::Text(pool.family.as_str())))
+                .ok_or_else(|| unbound("pool")),
+            Node::Slot(Slot::Read(name)) => match self.scope.reads.and_then(|map| map.get(name)) {
+                Some(ReadEntry::Single(observed)) => {
+                    known(observed, "read", name).map(|abi| Some(RefVal::Abi(abi)))
+                }
+                _ => Ok(None),
+            },
+            Node::Slot(Slot::Quote(name)) => {
+                match self.scope.quotes.and_then(|map| map.get(name)) {
+                    Some(ReadEntry::Single(observed)) => {
+                        known(observed, "quote", name).map(|abi| Some(RefVal::Abi(abi)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Node::Local(name) => match self.locals.iter().rev().find(|(local, _)| *local == name) {
+                Some((_, val)) => Ok(val.as_scope_ref()),
+                None => Err(unbound(name)),
+            },
+            Node::Field {
+                base,
+                position,
+                name,
+            } => self.resolve_scope_ref(base)?.map_or(Ok(None), |base_ref| {
+                ref_field(base_ref, *position, name.as_deref()).map(Some)
+            }),
+            Node::Index { base, key } => {
+                // Fast path: `read.<x>[key]` / `quote.<x>[key]` with a single map lookup.
+                if let Some(KeyedReadRef {
+                    root,
+                    name,
+                    entries,
+                }) = self.keyed_read_of(base)
+                {
+                    if matches!(&key.node, Node::Slot(Slot::EachKey)) {
+                        let (each_key, _) = self.scope.each.ok_or_else(|| unbound("each"))?;
+                        let entry =
+                            entries
+                                .get(each_key)
+                                .ok_or_else(|| RecipeError::MissingKey {
+                                    key: String::from(each_key),
+                                })?;
+                        return known(entry, root, name).map(|abi| Some(RefVal::Abi(abi)));
+                    }
+                    if let Some(key_ref) = self.resolve_scope_ref(key)? {
+                        return keyed_index_ref_borrowed(entries, key_ref, root, name)
+                            .map(|abi| Some(RefVal::Abi(abi)));
+                    }
+                    if let Some(local_key) = self.resolve_local_ref(key) {
+                        return keyed_index_ref_borrowed(entries, local_key?, root, name)
+                            .map(|abi| Some(RefVal::Abi(abi)));
+                    }
+                    let key_val = self.value(key)?;
+                    return keyed_index_ref(entries, MaybeRef::Owned(key_val), root, name)
+                        .map(|abi| Some(RefVal::Abi(abi)));
+                }
+                if !self.is_scope_borrowable(base) {
+                    return Ok(None);
+                }
+                // Preserve exact key-before-base evaluation order.
+                let key_val = self.eval_maybe_ref(key)?;
+                self.resolve_scope_ref(base)?
+                    .map_or(Ok(None), |base_ref| ref_index(base_ref, key_val).map(Some))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Borrows a `Node::Local` + `Node::Field` chain directly from `self.locals` (covering
+    /// `LocalVal::Owned` bindings as well as borrowed ones) with zero mutation.
+    fn resolve_local_ref<'r>(
+        &'r self,
+        expr: &TypedExpr,
+    ) -> Option<Result<RefVal<'r>, RecipeError>> {
+        match &expr.node {
+            Node::Local(name) => Some(
+                self.locals
+                    .iter()
+                    .rev()
+                    .find(|(local, _)| *local == name)
+                    .map(|(_, value)| value.as_ref())
+                    .ok_or_else(|| unbound(name)),
+            ),
+            Node::Field {
+                base,
+                position,
+                name,
+            } => self
+                .resolve_local_ref(base)
+                .map(|res| res.and_then(|val| ref_field(val, *position, name.as_deref()))),
+            _ => None,
+        }
+    }
+
+    fn eval_maybe_ref(&mut self, expr: &'e TypedExpr) -> Result<MaybeRef<'s>, RecipeError> {
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return Ok(MaybeRef::Ref(borrowed));
+        }
+        self.value(expr).map(MaybeRef::Owned)
+    }
+
+    fn eval_map_key(&mut self, expr: &'e TypedExpr) -> Result<MapKey, RecipeError> {
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return ref_to_map_key(borrowed);
+        }
+        if let Some(res) = self.resolve_local_ref(expr) {
+            return ref_to_map_key(res?);
+        }
+        MapKey::from_value(self.value(expr)?)
+    }
+
     fn value(&mut self, expr: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return Ok(ref_to_owned(borrowed));
+        }
+        if let Some(borrowed) = self.resolve_local_ref(expr) {
+            return borrowed.map(ref_to_owned);
+        }
         match &expr.node {
             Node::Literal(literal) => Ok(literal_value(literal)),
             Node::Slot(slot) => self.slot(slot),
-            Node::Local(name) => self.local(name),
             Node::Field {
                 base,
                 position,
                 name,
             } => field(self.value(base)?, *position, name.as_deref()),
-            Node::Index { base, key } => self.index(base, key),
+            Node::Index { base, key } => self.index_non_scope(base, key),
             Node::Not(operand) => Ok(RecipeValue::Bool(!self.bool(operand)?)),
             Node::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs),
             Node::Conditional {
@@ -579,27 +911,28 @@ impl<'e> Evaluator<'e, '_> {
                 .collect::<Result<_, RecipeError>>()
                 .map(RecipeValue::Tuple),
             Node::For(comprehension) => self.comprehension(comprehension),
-            Node::Builtin { id, args } => {
-                let args = self.values(args)?;
-                let value = builtins::apply(*id, args, self.scope)?;
-                self.spend(builtins::produced(*id, &value))?;
-                Ok(value)
-            }
+            Node::Builtin { id, args } => self.eval_builtin(*id, args),
             Node::Call { function, args } => {
-                let args = self
-                    .values(args)?
-                    .into_iter()
-                    .map(RecipeValue::into_abi)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut abi_args: SmallVec<[AbiValue; 8]> = SmallVec::with_capacity(args.len());
+                for arg in args {
+                    abi_args.push(self.value(arg)?.into_abi()?);
+                }
                 Ok(RecipeValue::Call(encode_call(
                     function.selector,
-                    &args,
+                    &abi_args,
                     &function.inputs,
                 )?))
             }
             Node::Coerce { coercion, inner } => {
-                coerce(*coercion, self.value(inner)?, self.scope.chain())
+                if let Some(borrowed) = self.resolve_scope_ref(inner)? {
+                    coerce_ref(*coercion, borrowed, self.scope.chain())
+                } else if let Some(res) = self.resolve_local_ref(inner) {
+                    coerce_ref(*coercion, res?, self.scope.chain())
+                } else {
+                    coerce(*coercion, self.value(inner)?, self.scope.chain())
+                }
             }
+            Node::Local(name) => Err(unbound(name)),
         }
     }
 
@@ -614,10 +947,20 @@ impl<'e> Evaluator<'e, '_> {
     }
 
     fn values(&mut self, exprs: &'e [TypedExpr]) -> Result<Vec<RecipeValue>, RecipeError> {
-        exprs.iter().map(|expr| self.value(expr)).collect()
+        let mut out = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            out.push(self.value(expr)?);
+        }
+        Ok(out)
     }
 
     fn bool(&mut self, expr: &'e TypedExpr) -> Result<bool, RecipeError> {
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return ref_as_bool(borrowed);
+        }
+        if let Some(borrowed) = self.resolve_local_ref(expr) {
+            return ref_as_bool(borrowed?);
+        }
         match self.value(expr)? {
             RecipeValue::Bool(flag) => Ok(flag),
             _ => Err(RecipeError::Kind { expected: "a bool" }),
@@ -625,21 +968,16 @@ impl<'e> Evaluator<'e, '_> {
     }
 
     fn uint(&mut self, expr: &'e TypedExpr) -> Result<U256, RecipeError> {
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return ref_as_uint(borrowed);
+        }
+        if let Some(borrowed) = self.resolve_local_ref(expr) {
+            return ref_as_uint(borrowed?);
+        }
         match self.value(expr)? {
             RecipeValue::Uint(number) => Ok(number),
             _ => Err(RecipeError::Kind { expected: "a uint" }),
         }
-    }
-
-    fn local(&self, name: &str) -> Result<RecipeValue, RecipeError> {
-        self.locals
-            .iter()
-            .rev()
-            .find(|(local, _)| *local == name)
-            .map(|(_, value)| value.clone())
-            .ok_or_else(|| RecipeError::Unbound {
-                name: String::from(name),
-            })
     }
 
     fn slot(&self, slot: &Slot) -> Result<RecipeValue, RecipeError> {
@@ -661,7 +999,6 @@ impl<'e> Evaluator<'e, '_> {
                     ),
                 ])
             }
-            Slot::Attr(name) => fetch(scope.attrs, name, "self")?,
             Slot::Read(name) => read_value(scope.reads, name, "read")?,
             Slot::Timestamp => RecipeValue::Uint(U256::from(scope.block.timestamp)),
             Slot::Number => RecipeValue::Uint(U256::from(scope.block.number)),
@@ -675,10 +1012,6 @@ impl<'e> Evaluator<'e, '_> {
                 let (key, _) = scope.each.ok_or_else(|| unbound("each"))?;
                 RecipeValue::Text(String::from(key))
             }
-            Slot::EachValue => {
-                let (_, value) = scope.each.ok_or_else(|| unbound("each"))?;
-                value.clone()
-            }
             Slot::Quote(name) => read_value(scope.quotes, name, "quote")?,
             Slot::Plan(var) => RecipeValue::Uint(
                 scope
@@ -686,18 +1019,12 @@ impl<'e> Evaluator<'e, '_> {
                     .get(*var)
                     .ok_or_else(|| unbound("a plan variable"))?,
             ),
-            Slot::Var(name) => fetch(scope.vars, name, "vars")?,
             Slot::PendingId => {
                 RecipeValue::Uint(scope.pending.ok_or_else(|| unbound("pending"))?.id)
             }
             Slot::PendingIncludedAt => RecipeValue::Uint(U256::from(
                 scope.pending.ok_or_else(|| unbound("pending"))?.included_at,
             )),
-            Slot::LogField(name) => fetch(
-                &scope.log.ok_or_else(|| unbound("log"))?.fields,
-                name,
-                "log",
-            )?,
             Slot::LogEmitter => {
                 RecipeValue::Address(scope.log.ok_or_else(|| unbound("log"))?.emitter)
             }
@@ -710,28 +1037,37 @@ impl<'e> Evaluator<'e, '_> {
             Slot::PoolFamily => RecipeValue::Text(String::from(
                 scope.pool.ok_or_else(|| unbound("pool"))?.family.as_str(),
             )),
+            Slot::Attr(name) => return Err(unbound(&format!("self.{name}"))),
+            Slot::Var(name) => return Err(unbound(&format!("vars.{name}"))),
+            Slot::EachValue => return Err(unbound("each")),
+            Slot::LogField(name) => return Err(unbound(&format!("log.{name}"))),
         })
     }
 
-    fn index(
+    fn index_non_scope(
         &mut self,
         base: &'e TypedExpr,
         key: &'e TypedExpr,
     ) -> Result<RecipeValue, RecipeError> {
-        let key = self.value(key)?;
-        let (reads, root, name) = match &base.node {
-            Node::Slot(Slot::Read(name)) => (self.scope.reads, "read", name),
-            Node::Slot(Slot::Quote(name)) => (self.scope.quotes, "quote", name),
-            _ => return index_value(self.value(base)?, key),
-        };
-        // A keyed (`for_each`) read is indexed one entry at a time, so other keys may be
-        // unavailable without failing this one.
-        if let Some(ReadEntry::Keyed(entries)) = reads.and_then(|reads| reads.get(name)) {
-            let key = MapKey::from_value(key)?.to_string();
-            let entry = entries.get(&key).ok_or(RecipeError::MissingKey { key })?;
-            return known(entry, root, name).map(RecipeValue::from_abi);
+        // Borrow `LocalVal::Owned` collections without cloning the whole collection.
+        if self.resolve_local_ref(base).is_some() {
+            if let Some(key_res) = self.resolve_local_ref(key) {
+                let key_ref = key_res?;
+                let base_ref = match self.resolve_local_ref(base) {
+                    Some(res) => res?,
+                    None => return Err(unbound("local")),
+                };
+                return ref_index_borrowed(base_ref, key_ref).map(ref_to_owned);
+            }
+            let key_val = self.eval_maybe_ref(key)?;
+            let base_ref = match self.resolve_local_ref(base) {
+                Some(res) => res?,
+                None => return Err(unbound("local")),
+            };
+            return ref_index(base_ref, key_val).map(ref_to_owned);
         }
-        index_value(self.value(base)?, key)
+        let key_val = self.value(key)?;
+        index_value(self.value(base)?, key_val)
     }
 
     fn binary(
@@ -743,10 +1079,12 @@ impl<'e> Evaluator<'e, '_> {
         Ok(RecipeValue::Bool(match op {
             BinaryOp::And => self.bool(lhs)? && self.bool(rhs)?,
             BinaryOp::Or => self.bool(lhs)? || self.bool(rhs)?,
-            BinaryOp::Eq => self.value(lhs)? == self.value(rhs)?,
-            BinaryOp::NotEq => self.value(lhs)? != self.value(rhs)?,
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                let equal = self.eval_eq(lhs, rhs)?;
+                if op == BinaryOp::Eq { equal } else { !equal }
+            }
             BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                let order = compare(self.value(lhs)?, self.value(rhs)?)?;
+                let order = self.eval_cmp(lhs, rhs)?;
                 match op {
                     BinaryOp::Less => order.is_lt(),
                     BinaryOp::LessEq => order.is_le(),
@@ -762,60 +1100,583 @@ impl<'e> Evaluator<'e, '_> {
         }))
     }
 
+    fn eval_eq(&mut self, lhs: &'e TypedExpr, rhs: &'e TypedExpr) -> Result<bool, RecipeError> {
+        if let Some(left) = self.resolve_scope_ref(lhs)? {
+            if let Some(right) = self.resolve_scope_ref(rhs)? {
+                return Ok(ref_eq(left, right));
+            }
+            if let Some(right_res) = self.resolve_local_ref(rhs) {
+                return Ok(ref_eq(left, right_res?));
+            }
+            let right = self.value(rhs)?;
+            return Ok(ref_eq(left, RefVal::Recipe(&right)));
+        }
+        if let Some(left_res) = self.resolve_local_ref(lhs) {
+            if let Some(right_res) = self.resolve_local_ref(rhs) {
+                return Ok(ref_eq(left_res?, right_res?));
+            }
+            let _ = left_res?;
+            let right = self.eval_maybe_ref(rhs)?;
+            let left = match self.resolve_local_ref(lhs) {
+                Some(res) => res?,
+                None => return Err(unbound("local")),
+            };
+            return Ok(ref_eq(left, right.as_ref()));
+        }
+        let left = self.value(lhs)?;
+        if let Some(right) = self.resolve_scope_ref(rhs)? {
+            return Ok(ref_eq(RefVal::Recipe(&left), right));
+        }
+        if let Some(right_res) = self.resolve_local_ref(rhs) {
+            return Ok(ref_eq(RefVal::Recipe(&left), right_res?));
+        }
+        Ok(left == self.value(rhs)?)
+    }
+
+    fn eval_cmp(
+        &mut self,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+    ) -> Result<std::cmp::Ordering, RecipeError> {
+        if let Some(left) = self.resolve_scope_ref(lhs)? {
+            if let Some(right) = self.resolve_scope_ref(rhs)? {
+                return compare_ref(left, right);
+            }
+            if let Some(right_res) = self.resolve_local_ref(rhs) {
+                return compare_ref(left, right_res?);
+            }
+            let right = self.value(rhs)?;
+            return compare_ref(left, RefVal::Recipe(&right));
+        }
+        if let Some(left_res) = self.resolve_local_ref(lhs) {
+            if let Some(right_res) = self.resolve_local_ref(rhs) {
+                return compare_ref(left_res?, right_res?);
+            }
+            let _ = left_res?;
+            let right = self.eval_maybe_ref(rhs)?;
+            let left = match self.resolve_local_ref(lhs) {
+                Some(res) => res?,
+                None => return Err(unbound("local")),
+            };
+            return compare_ref(left, right.as_ref());
+        }
+        let left = self.value(lhs)?;
+        if let Some(right) = self.resolve_scope_ref(rhs)? {
+            return compare_ref(RefVal::Recipe(&left), right);
+        }
+        if let Some(right_res) = self.resolve_local_ref(rhs) {
+            return compare_ref(RefVal::Recipe(&left), right_res?);
+        }
+        compare(left, self.value(rhs)?)
+    }
+
+    fn eval_builtin(
+        &mut self,
+        id: builtins::BuiltinId,
+        args: &'e [TypedExpr],
+    ) -> Result<RecipeValue, RecipeError> {
+        match (id, args) {
+            (builtins::BuiltinId::Len, [coll]) => return self.builtin_len(coll),
+            (builtins::BuiltinId::Sum, [list]) => return self.builtin_sum(list),
+            (builtins::BuiltinId::Keys, [coll]) => return self.builtin_keys(coll),
+            (builtins::BuiltinId::Values, [coll]) => return self.builtin_values(coll),
+            (builtins::BuiltinId::Contains, [coll, needle]) => {
+                return self.builtin_contains(coll, needle);
+            }
+            (builtins::BuiltinId::Get, [map, key, default]) => {
+                return self.builtin_get(map, key, default);
+            }
+            _ => {}
+        }
+        let evaluated = self.values(args)?;
+        let value = builtins::apply(id, evaluated, self.scope)?;
+        self.spend(builtins::produced(id, &value))?;
+        Ok(value)
+    }
+
+    fn builtin_len(&mut self, coll: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        let len = if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(coll)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            entries.len()
+        } else if let Some(borrowed) = self.resolve_scope_ref(coll)? {
+            ref_len(borrowed)?
+        } else if let Some(res) = self.resolve_local_ref(coll) {
+            ref_len(res?)?
+        } else {
+            match self.value(coll)? {
+                RecipeValue::List(items) => items.len(),
+                RecipeValue::Map(entries) => entries.len(),
+                _ => {
+                    return Err(RecipeError::Kind {
+                        expected: "a list or a map",
+                    });
+                }
+            }
+        };
+        Ok(RecipeValue::Uint(U256::from(len)))
+    }
+
+    fn builtin_sum(&mut self, list: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        let total = if let Some(borrowed) = self.resolve_scope_ref(list)? {
+            ref_sum(borrowed)?
+        } else if let Some(res) = self.resolve_local_ref(list) {
+            ref_sum(res?)?
+        } else {
+            let val = self.value(list)?;
+            ref_sum(RefVal::Recipe(&val))?
+        };
+        Ok(RecipeValue::Uint(total))
+    }
+
+    fn builtin_keys(&mut self, coll: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(coll)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let mut out = Vec::with_capacity(entries.len());
+            for key in entries.keys() {
+                out.push(RecipeValue::Text(String::from(key.as_str())));
+            }
+            return Ok(RecipeValue::List(out));
+        }
+        if let Some(borrowed) = self.resolve_scope_ref(coll)? {
+            return ref_keys(borrowed);
+        }
+        if let Some(res) = self.resolve_local_ref(coll) {
+            return ref_keys(res?);
+        }
+        match self.value(coll)? {
+            RecipeValue::Map(entries) => Ok(RecipeValue::List(
+                entries.into_keys().map(MapKey::into_value).collect(),
+            )),
+            RecipeValue::List(items) => Ok(RecipeValue::List(
+                (0..items.len())
+                    .map(|index| RecipeValue::Uint(U256::from(index)))
+                    .collect(),
+            )),
+            _ => Err(RecipeError::Kind {
+                expected: "a list or a map",
+            }),
+        }
+    }
+
+    fn builtin_values(&mut self, coll: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(coll)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let mut out = Vec::with_capacity(entries.len());
+            for observed in entries.values() {
+                out.push(RecipeValue::from_abi(known(observed, root, name)?));
+            }
+            return Ok(RecipeValue::List(out));
+        }
+        if let Some(borrowed) = self.resolve_scope_ref(coll)? {
+            return ref_values(borrowed);
+        }
+        if let Some(res) = self.resolve_local_ref(coll) {
+            return ref_values(res?);
+        }
+        match self.value(coll)? {
+            RecipeValue::Map(entries) => Ok(RecipeValue::List(entries.into_values().collect())),
+            RecipeValue::List(items) => Ok(RecipeValue::List(items)),
+            _ => Err(RecipeError::Kind {
+                expected: "a list or a map",
+            }),
+        }
+    }
+
+    fn builtin_contains(
+        &mut self,
+        coll: &'e TypedExpr,
+        needle: &'e TypedExpr,
+    ) -> Result<RecipeValue, RecipeError> {
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(coll)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let found = if let Some(borrowed) = self.resolve_scope_ref(needle)? {
+                keyed_contains_ref(entries, borrowed)?
+            } else if let Some(res) = self.resolve_local_ref(needle) {
+                keyed_contains_ref(entries, res?)?
+            } else {
+                let needle_val = self.value(needle)?;
+                keyed_contains_ref(entries, RefVal::Recipe(&needle_val))?
+            };
+            return Ok(RecipeValue::Bool(found));
+        }
+        if let Some(coll_ref) = self.resolve_scope_ref(coll)? {
+            let found = if let Some(borrowed) = self.resolve_scope_ref(needle)? {
+                ref_contains_borrowed(coll_ref, borrowed)?
+            } else if let Some(res) = self.resolve_local_ref(needle) {
+                ref_contains_borrowed(coll_ref, res?)?
+            } else {
+                let needle_val = self.value(needle)?;
+                ref_contains(coll_ref, MaybeRef::Owned(needle_val))?
+            };
+            return Ok(RecipeValue::Bool(found));
+        }
+        if let Some(coll_res) = self.resolve_local_ref(coll) {
+            if let Some(needle_res) = self.resolve_local_ref(needle) {
+                return ref_contains_borrowed(coll_res?, needle_res?).map(RecipeValue::Bool);
+            }
+            let _ = coll_res?;
+            let needle_val = self.eval_maybe_ref(needle)?;
+            let coll_ref = match self.resolve_local_ref(coll) {
+                Some(res) => res?,
+                None => return Err(unbound("local")),
+            };
+            return ref_contains(coll_ref, needle_val).map(RecipeValue::Bool);
+        }
+        let coll_val = self.value(coll)?;
+        let found = if let Some(borrowed) = self.resolve_scope_ref(needle)? {
+            ref_contains_borrowed(RefVal::Recipe(&coll_val), borrowed)?
+        } else if let Some(res) = self.resolve_local_ref(needle) {
+            ref_contains_borrowed(RefVal::Recipe(&coll_val), res?)?
+        } else {
+            let needle_val = self.value(needle)?;
+            ref_contains(RefVal::Recipe(&coll_val), MaybeRef::Owned(needle_val))?
+        };
+        Ok(RecipeValue::Bool(found))
+    }
+
+    fn finish_get(
+        &mut self,
+        hit: Option<RecipeValue>,
+        eager_default: Option<RecipeValue>,
+        default: &'e TypedExpr,
+    ) -> Result<RecipeValue, RecipeError> {
+        if let Some(val) = hit {
+            return Ok(val);
+        }
+        eager_default.map_or_else(|| self.value(default), Ok)
+    }
+
+    fn builtin_get(
+        &mut self,
+        map: &'e TypedExpr,
+        key: &'e TypedExpr,
+        default: &'e TypedExpr,
+    ) -> Result<RecipeValue, RecipeError> {
+        let lazy_default = is_infallible_zero_work(default);
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(map)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let key_val = self.eval_maybe_ref(key)?;
+            let eager_default = if lazy_default {
+                None
+            } else {
+                Some(self.value(default)?)
+            };
+            let hit =
+                keyed_get_ref(entries, key_val.as_ref(), root, name)?.map(RecipeValue::from_abi);
+            return self.finish_get(hit, eager_default, default);
+        }
+        if let Some(map_ref) = self.resolve_scope_ref(map)? {
+            let key_val = self.eval_maybe_ref(key)?;
+            let eager_default = if lazy_default {
+                None
+            } else {
+                Some(self.value(default)?)
+            };
+            let RefVal::Recipe(RecipeValue::Map(entries)) = map_ref else {
+                return Err(RecipeError::Kind { expected: "a map" });
+            };
+            let hit = map_get_opt(entries, key_val)?.map(clone_recipe_value);
+            return self.finish_get(hit, eager_default, default);
+        }
+        if let Some(map_res) = self.resolve_local_ref(map) {
+            let _ = map_res?;
+            let key_val = self.eval_maybe_ref(key)?;
+            let eager_default = if lazy_default {
+                None
+            } else {
+                Some(self.value(default)?)
+            };
+            let map_ref = match self.resolve_local_ref(map) {
+                Some(res) => res?,
+                None => return Err(unbound("local")),
+            };
+            let RefVal::Recipe(RecipeValue::Map(entries)) = map_ref else {
+                return Err(RecipeError::Kind { expected: "a map" });
+            };
+            let hit = map_get_opt(entries, key_val)?.map(clone_recipe_value);
+            return self.finish_get(hit, eager_default, default);
+        }
+        let map_val = self.value(map)?;
+        let key_val = self.value(key)?;
+        let default_val = self.value(default)?;
+        let RecipeValue::Map(mut entries) = map_val else {
+            return Err(RecipeError::Kind { expected: "a map" });
+        };
+        let key = MapKey::from_value(key_val)?;
+        Ok(entries.remove(&key).unwrap_or(default_val))
+    }
+
     fn comprehension(&mut self, c: &'e TypedFor) -> Result<RecipeValue, RecipeError> {
-        let entries: Vec<(RecipeValue, RecipeValue)> = match self.value(&c.collection)? {
-            RecipeValue::List(items) => items
-                .into_iter()
-                .enumerate()
-                .map(|(index, item)| (RecipeValue::Uint(U256::from(index)), item))
-                .collect(),
-            RecipeValue::Map(entries) => entries
-                .into_iter()
-                .map(|(key, value)| (key.into_value(), value))
-                .collect(),
+        let mut list = Vec::new();
+        let mut map = BTreeMap::new();
+        let prealloc_list = c.key.is_none() && c.filter.is_none();
+
+        // Source 1: direct `range(n)` streaming (exact dual work-budget accounting, 0 range Vec).
+        if let Node::Builtin {
+            id: builtins::BuiltinId::Range,
+            args,
+        } = &c.collection.node
+            && let [end_expr] = args.as_slice()
+        {
+            let end = self.uint(end_expr)?;
+            let len = usize::try_from(end).unwrap_or(usize::MAX);
+            if len > MAX_COLLECTION {
+                return Err(RecipeError::TooLarge {
+                    len,
+                    max: MAX_COLLECTION,
+                });
+            }
+            self.spend(len)?;
+            self.spend(len)?;
+            if prealloc_list {
+                list.reserve_exact(len);
+            }
+            let depth = self.locals.len();
+            for index in 0..len {
+                let idx = U256::from(index);
+                if let Some(key_var) = &c.key_var {
+                    self.locals.push((key_var, LocalVal::UintKey(idx)));
+                }
+                self.locals.push((&c.value_var, LocalVal::UintKey(idx)));
+                self.comprehension_step(c, depth, &mut list, &mut map)?;
+            }
+            return Ok(finish_comprehension(c, list, map));
+        }
+
+        // Source 2: direct `ReadEntry::Keyed` streaming with cached `E6001` check.
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(&c.collection)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let len = entries.len();
+            if len > MAX_COLLECTION {
+                return Err(RecipeError::TooLarge {
+                    len,
+                    max: MAX_COLLECTION,
+                });
+            }
+            self.spend(len)?;
+            if prealloc_list {
+                list.reserve_exact(len);
+            }
+            let depth = self.locals.len();
+            for (key, observed) in entries {
+                let abi = known(observed, root, name)?;
+                if let Some(key_var) = &c.key_var {
+                    self.locals
+                        .push((key_var, LocalVal::BorrowedTextKey(key.as_str())));
+                }
+                self.locals.push((&c.value_var, LocalVal::BorrowedAbi(abi)));
+                self.comprehension_step(c, depth, &mut list, &mut map)?;
+            }
+            return Ok(finish_comprehension(c, list, map));
+        }
+
+        // Source 3: borrowed `'s`-lifetime scope collection (zero collection & element clones).
+        if let Some(coll) = self.resolve_scope_ref(&c.collection)? {
+            self.comprehension_borrowed(c, coll, &mut list, &mut map)?;
+            return Ok(finish_comprehension(c, list, map));
+        }
+
+        // Source 4: owned collection streamed directly without an intermediate pair `Vec`.
+        self.comprehension_owned(c, &mut list, &mut map)?;
+        Ok(finish_comprehension(c, list, map))
+    }
+
+    fn comprehension_borrowed(
+        &mut self,
+        c: &'e TypedFor,
+        coll: RefVal<'s>,
+        list: &mut Vec<RecipeValue>,
+        map: &mut BTreeMap<MapKey, RecipeValue>,
+    ) -> Result<(), RecipeError> {
+        let prealloc_list = c.key.is_none() && c.filter.is_none();
+        let depth = self.locals.len();
+        match coll {
+            RefVal::Recipe(RecipeValue::List(items)) => {
+                let len = items.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if prealloc_list {
+                    list.reserve_exact(len);
+                }
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::UintKey(U256::from(index))));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Borrowed(item)));
+                    self.comprehension_step(c, depth, list, map)?;
+                }
+            }
+            RefVal::Recipe(RecipeValue::Map(entries)) => {
+                let len = entries.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if prealloc_list {
+                    list.reserve_exact(len);
+                }
+                for (key, value) in entries {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals.push((key_var, LocalVal::BorrowedKey(key)));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Borrowed(value)));
+                    self.comprehension_step(c, depth, list, map)?;
+                }
+            }
+            RefVal::Abi(AbiValue::Array(items)) => {
+                let len = items.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if prealloc_list {
+                    list.reserve_exact(len);
+                }
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::UintKey(U256::from(index))));
+                    }
+                    self.locals
+                        .push((&c.value_var, LocalVal::BorrowedAbi(item)));
+                    self.comprehension_step(c, depth, list, map)?;
+                }
+            }
             _ => {
                 return Err(RecipeError::Kind {
                     expected: "a list or a map",
                 });
             }
-        };
-        if entries.len() > MAX_COLLECTION {
-            return Err(RecipeError::TooLarge {
-                len: entries.len(),
-                max: MAX_COLLECTION,
-            });
         }
-        self.spend(entries.len())?;
-        let mut list = Vec::new();
-        let mut map = BTreeMap::new();
+        Ok(())
+    }
+
+    fn comprehension_owned(
+        &mut self,
+        c: &'e TypedFor,
+        list: &mut Vec<RecipeValue>,
+        map: &mut BTreeMap<MapKey, RecipeValue>,
+    ) -> Result<(), RecipeError> {
+        let prealloc_list = c.key.is_none() && c.filter.is_none();
         let depth = self.locals.len();
-        for (key, value) in entries {
-            if let Some(key_var) = &c.key_var {
-                self.locals.push((key_var, key));
+        match self.value(&c.collection)? {
+            RecipeValue::List(items) => {
+                let len = items.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if prealloc_list {
+                    list.reserve_exact(len);
+                }
+                for (index, item) in items.into_iter().enumerate() {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::UintKey(U256::from(index))));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Owned(item)));
+                    self.comprehension_step(c, depth, list, map)?;
+                }
             }
-            self.locals.push((&c.value_var, value));
-            let kept = self.comprehension_entry(c);
-            self.locals.truncate(depth);
-            match kept? {
-                Some((Some(key), item)) => match map.entry(key) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(item);
+            RecipeValue::Map(entries) => {
+                let len = entries.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if prealloc_list {
+                    list.reserve_exact(len);
+                }
+                for (key, value) in entries {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::Owned(key.into_value())));
                     }
-                    Entry::Occupied(slot) => {
-                        return Err(RecipeError::DuplicateKey {
-                            key: slot.key().to_string(),
-                        });
-                    }
-                },
-                Some((None, item)) => list.push(item),
-                None => {}
+                    self.locals.push((&c.value_var, LocalVal::Owned(value)));
+                    self.comprehension_step(c, depth, list, map)?;
+                }
+            }
+            _ => {
+                return Err(RecipeError::Kind {
+                    expected: "a list or a map",
+                });
             }
         }
-        Ok(if c.key.is_some() {
-            RecipeValue::Map(map)
-        } else {
-            RecipeValue::List(list)
-        })
+        Ok(())
+    }
+
+    fn comprehension_step(
+        &mut self,
+        c: &'e TypedFor,
+        depth: usize,
+        list: &mut Vec<RecipeValue>,
+        map: &mut BTreeMap<MapKey, RecipeValue>,
+    ) -> Result<(), RecipeError> {
+        let kept = self.comprehension_entry(c);
+        self.locals.truncate(depth);
+        match kept? {
+            Some((Some(key), item)) => match map.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(item);
+                }
+                Entry::Occupied(slot) => {
+                    return Err(RecipeError::DuplicateKey {
+                        key: slot.key().to_string(),
+                    });
+                }
+            },
+            Some((None, item)) => list.push(item),
+            None => {}
+        }
+        Ok(())
     }
 
     /// One iteration with its variables bound: the key (of a map comprehension) and the
@@ -833,9 +1694,677 @@ impl<'e> Evaluator<'e, '_> {
         let key = c
             .key
             .as_ref()
-            .map(|key| MapKey::from_value(self.value(key)?))
+            .map(|key| self.eval_map_key(key))
             .transpose()?;
         Ok(Some((key, item)))
+    }
+}
+
+fn finish_comprehension(
+    c: &TypedFor,
+    list: Vec<RecipeValue>,
+    map: BTreeMap<MapKey, RecipeValue>,
+) -> RecipeValue {
+    if c.key.is_some() {
+        RecipeValue::Map(map)
+    } else {
+        RecipeValue::List(list)
+    }
+}
+
+fn clone_recipe_value(value: &RecipeValue) -> RecipeValue {
+    value.clone()
+}
+
+fn clone_map_key(key: &MapKey) -> MapKey {
+    match key {
+        MapKey::Text(text) => MapKey::Text(String::from(text.as_str())),
+        MapKey::Address(address) => MapKey::Address(*address),
+        MapKey::Uint(number) => MapKey::Uint(*number),
+    }
+}
+
+fn map_key_to_value(key: &MapKey) -> RecipeValue {
+    match key {
+        MapKey::Text(text) => RecipeValue::Text(String::from(text.as_str())),
+        MapKey::Address(address) => RecipeValue::Address(*address),
+        MapKey::Uint(number) => RecipeValue::Uint(*number),
+    }
+}
+
+fn ref_to_owned(value: RefVal<'_>) -> RecipeValue {
+    match value {
+        RefVal::Recipe(val) => clone_recipe_value(val),
+        RefVal::Abi(abi) => RecipeValue::from_abi(abi),
+        RefVal::MapKey(key) => map_key_to_value(key),
+        RefVal::Text(text) => RecipeValue::Text(String::from(text)),
+        RefVal::Uint(number) => RecipeValue::Uint(number),
+    }
+}
+
+const fn ref_as_bool(value: RefVal<'_>) -> Result<bool, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::Bool(flag)) | RefVal::Abi(AbiValue::Bool(flag)) => Ok(*flag),
+        _ => Err(RecipeError::Kind { expected: "a bool" }),
+    }
+}
+
+const fn ref_as_uint(value: RefVal<'_>) -> Result<U256, RecipeError> {
+    match value {
+        RefVal::Uint(number) => Ok(number),
+        RefVal::Recipe(RecipeValue::Uint(number))
+        | RefVal::MapKey(MapKey::Uint(number))
+        | RefVal::Abi(AbiValue::Uint(number, _)) => Ok(*number),
+        _ => Err(RecipeError::Kind { expected: "a uint" }),
+    }
+}
+
+const fn ref_as_uint_index(value: RefVal<'_>) -> Result<U256, RecipeError> {
+    match value {
+        RefVal::Uint(number) => Ok(number),
+        RefVal::Recipe(RecipeValue::Uint(number))
+        | RefVal::MapKey(MapKey::Uint(number))
+        | RefVal::Abi(AbiValue::Uint(number, _)) => Ok(*number),
+        _ => Err(RecipeError::Kind {
+            expected: "a uint index",
+        }),
+    }
+}
+
+fn ref_to_map_key(value: RefVal<'_>) -> Result<MapKey, RecipeError> {
+    match value {
+        RefVal::MapKey(key) => Ok(clone_map_key(key)),
+        RefVal::Text(text) => Ok(MapKey::Text(String::from(text))),
+        RefVal::Uint(number) => Ok(MapKey::Uint(number)),
+        RefVal::Recipe(val) => MapKey::from_ref(val),
+        RefVal::Abi(AbiValue::Text(text)) => Ok(MapKey::Text(String::from(text.as_str()))),
+        RefVal::Abi(AbiValue::Address(address)) => Ok(MapKey::Address(*address)),
+        RefVal::Abi(AbiValue::Uint(number, _)) => Ok(MapKey::Uint(*number)),
+        RefVal::Abi(_) => Err(RecipeError::Kind {
+            expected: "a string, address or uint key",
+        }),
+    }
+}
+
+fn ref_field<'v>(
+    base: RefVal<'v>,
+    position: usize,
+    name: Option<&str>,
+) -> Result<RefVal<'v>, RecipeError> {
+    match base {
+        RefVal::Recipe(val) => field_ref(val, position, name).map(RefVal::Recipe),
+        RefVal::Abi(abi) => abi_field_ref(abi, position, name).map(RefVal::Abi),
+        RefVal::MapKey(_) | RefVal::Text(_) | RefVal::Uint(_) => Err(RecipeError::Kind {
+            expected: "a tuple",
+        }),
+    }
+}
+
+fn abi_field_ref<'v>(
+    base: &'v AbiValue,
+    position: usize,
+    name: Option<&str>,
+) -> Result<&'v AbiValue, RecipeError> {
+    let AbiValue::Tuple(fields) = base else {
+        return Err(RecipeError::Kind {
+            expected: "a tuple",
+        });
+    };
+    match fields.get(position) {
+        Some((found, value)) if name.is_none() || found.as_deref() == name => Ok(value),
+        _ => Err(RecipeError::Kind {
+            expected: "a tuple with that component at that position",
+        }),
+    }
+}
+
+fn ref_index<'v>(base: RefVal<'v>, key: MaybeRef<'_>) -> Result<RefVal<'v>, RecipeError> {
+    match base {
+        RefVal::Recipe(RecipeValue::List(items)) => {
+            let index = ref_as_uint_index(key.as_ref())?;
+            let len = items.len();
+            usize::try_from(index)
+                .ok()
+                .and_then(|position| items.get(position))
+                .map(RefVal::Recipe)
+                .ok_or(RecipeError::OutOfRange { index, len })
+        }
+        RefVal::Abi(AbiValue::Array(items)) => {
+            let index = ref_as_uint_index(key.as_ref())?;
+            let len = items.len();
+            usize::try_from(index)
+                .ok()
+                .and_then(|position| items.get(position))
+                .map(RefVal::Abi)
+                .ok_or(RecipeError::OutOfRange { index, len })
+        }
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            map_get_or_missing(entries, key).map(RefVal::Recipe)
+        }
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_index_borrowed<'v>(base: RefVal<'v>, key: RefVal<'_>) -> Result<RefVal<'v>, RecipeError> {
+    match base {
+        RefVal::Recipe(RecipeValue::List(items)) => {
+            let index = ref_as_uint_index(key)?;
+            let len = items.len();
+            usize::try_from(index)
+                .ok()
+                .and_then(|position| items.get(position))
+                .map(RefVal::Recipe)
+                .ok_or(RecipeError::OutOfRange { index, len })
+        }
+        RefVal::Abi(AbiValue::Array(items)) => {
+            let index = ref_as_uint_index(key)?;
+            let len = items.len();
+            usize::try_from(index)
+                .ok()
+                .and_then(|position| items.get(position))
+                .map(RefVal::Abi)
+                .ok_or(RecipeError::OutOfRange { index, len })
+        }
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            map_get_borrowed_or_missing(entries, key).map(RefVal::Recipe)
+        }
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn map_get_opt<'v>(
+    entries: &'v BTreeMap<MapKey, RecipeValue>,
+    key: MaybeRef<'_>,
+) -> Result<Option<&'v RecipeValue>, RecipeError> {
+    match key {
+        MaybeRef::Ref(r) => map_get_borrowed_opt(entries, r),
+        MaybeRef::Owned(val) => {
+            let mk = MapKey::from_value(val)?;
+            Ok(entries.get(&mk))
+        }
+    }
+}
+
+fn map_get_borrowed_opt<'v>(
+    entries: &'v BTreeMap<MapKey, RecipeValue>,
+    key: RefVal<'_>,
+) -> Result<Option<&'v RecipeValue>, RecipeError> {
+    match key {
+        RefVal::MapKey(mk) => Ok(entries.get(mk)),
+        RefVal::Uint(number) => Ok(entries.get(&MapKey::Uint(number))),
+        RefVal::Recipe(RecipeValue::Uint(number)) | RefVal::Abi(AbiValue::Uint(number, _)) => {
+            Ok(entries.get(&MapKey::Uint(*number)))
+        }
+        RefVal::Recipe(RecipeValue::Address(address)) | RefVal::Abi(AbiValue::Address(address)) => {
+            Ok(entries.get(&MapKey::Address(*address)))
+        }
+        RefVal::Text(text) => Ok(entries.get(&MapKey::Text(String::from(text)))),
+        RefVal::Recipe(RecipeValue::Text(text)) | RefVal::Abi(AbiValue::Text(text)) => {
+            Ok(entries.get(&MapKey::Text(String::from(text.as_str()))))
+        }
+        _ => Err(RecipeError::Kind {
+            expected: "a string, address or uint key",
+        }),
+    }
+}
+
+fn map_get_or_missing<'v>(
+    entries: &'v BTreeMap<MapKey, RecipeValue>,
+    key: MaybeRef<'_>,
+) -> Result<&'v RecipeValue, RecipeError> {
+    match key {
+        MaybeRef::Ref(r) => map_get_borrowed_or_missing(entries, r),
+        MaybeRef::Owned(val) => {
+            let mk = MapKey::from_value(val)?;
+            entries.get(&mk).ok_or_else(|| RecipeError::MissingKey {
+                key: mk.to_string(),
+            })
+        }
+    }
+}
+
+fn map_get_borrowed_or_missing<'v>(
+    entries: &'v BTreeMap<MapKey, RecipeValue>,
+    key: RefVal<'_>,
+) -> Result<&'v RecipeValue, RecipeError> {
+    if let Some(hit) = map_get_borrowed_opt(entries, key)? {
+        return Ok(hit);
+    }
+    Err(RecipeError::MissingKey {
+        key: ref_to_map_key(key)?.to_string(),
+    })
+}
+
+fn keyed_index_ref<'v>(
+    entries: &'v BTreeMap<String, Observed<AbiValue>>,
+    key: MaybeRef<'_>,
+    root: &str,
+    name: &str,
+) -> Result<&'v AbiValue, RecipeError> {
+    match key {
+        MaybeRef::Ref(r) => keyed_index_ref_borrowed(entries, r, root, name),
+        MaybeRef::Owned(RecipeValue::Text(text)) => {
+            let entry = entries
+                .get(text.as_str())
+                .ok_or(RecipeError::MissingKey { key: text })?;
+            known(entry, root, name)
+        }
+        MaybeRef::Owned(other) => {
+            let key_str = MapKey::from_value(other)?.to_string();
+            let entry = entries
+                .get(key_str.as_str())
+                .ok_or(RecipeError::MissingKey { key: key_str })?;
+            known(entry, root, name)
+        }
+    }
+}
+
+fn keyed_index_ref_borrowed<'v>(
+    entries: &'v BTreeMap<String, Observed<AbiValue>>,
+    key: RefVal<'_>,
+    root: &str,
+    name: &str,
+) -> Result<&'v AbiValue, RecipeError> {
+    let text_key = match key {
+        RefVal::Text(text) => Some(text),
+        RefVal::MapKey(MapKey::Text(text))
+        | RefVal::Recipe(RecipeValue::Text(text))
+        | RefVal::Abi(AbiValue::Text(text)) => Some(text.as_str()),
+        _ => None,
+    };
+    if let Some(text) = text_key {
+        let entry = entries.get(text).ok_or_else(|| RecipeError::MissingKey {
+            key: String::from(text),
+        })?;
+        return known(entry, root, name);
+    }
+    let key_str = ref_to_map_key(key)?.to_string();
+    let entry = entries
+        .get(key_str.as_str())
+        .ok_or(RecipeError::MissingKey { key: key_str })?;
+    known(entry, root, name)
+}
+
+fn keyed_contains_ref(
+    entries: &BTreeMap<String, Observed<AbiValue>>,
+    needle: RefVal<'_>,
+) -> Result<bool, RecipeError> {
+    match needle {
+        RefVal::Text(text) => Ok(entries.contains_key(text)),
+        RefVal::MapKey(MapKey::Text(text))
+        | RefVal::Recipe(RecipeValue::Text(text))
+        | RefVal::Abi(AbiValue::Text(text)) => Ok(entries.contains_key(text.as_str())),
+        RefVal::Uint(_)
+        | RefVal::MapKey(MapKey::Address(_) | MapKey::Uint(_))
+        | RefVal::Recipe(RecipeValue::Address(_) | RecipeValue::Uint(_))
+        | RefVal::Abi(AbiValue::Address(_) | AbiValue::Uint(_, _)) => Ok(false),
+        _ => Err(RecipeError::Kind {
+            expected: "a string, address or uint key",
+        }),
+    }
+}
+
+fn keyed_get_ref<'v>(
+    entries: &'v BTreeMap<String, Observed<AbiValue>>,
+    key: RefVal<'_>,
+    root: &str,
+    name: &str,
+) -> Result<Option<&'v AbiValue>, RecipeError> {
+    match key {
+        RefVal::Text(text) => entries
+            .get(text)
+            .map(|obs| known(obs, root, name))
+            .transpose(),
+        RefVal::MapKey(MapKey::Text(text))
+        | RefVal::Recipe(RecipeValue::Text(text))
+        | RefVal::Abi(AbiValue::Text(text)) => entries
+            .get(text.as_str())
+            .map(|obs| known(obs, root, name))
+            .transpose(),
+        RefVal::Uint(_)
+        | RefVal::MapKey(MapKey::Address(_) | MapKey::Uint(_))
+        | RefVal::Recipe(RecipeValue::Address(_) | RecipeValue::Uint(_))
+        | RefVal::Abi(AbiValue::Address(_) | AbiValue::Uint(_, _)) => Ok(None),
+        _ => Err(RecipeError::Kind {
+            expected: "a string, address or uint key",
+        }),
+    }
+}
+
+fn ref_len(value: RefVal<'_>) -> Result<usize, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(items.len()),
+        RefVal::Recipe(RecipeValue::Map(entries)) => Ok(entries.len()),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(items.len()),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_sum(value: RefVal<'_>) -> Result<U256, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::List(items)) => {
+            items.iter().try_fold(U256::ZERO, |total, item| match item {
+                RecipeValue::Uint(number) => total
+                    .checked_add(*number)
+                    .ok_or(RecipeError::Overflow { op: "sum" }),
+                _ => Err(RecipeError::Kind { expected: "a uint" }),
+            })
+        }
+        RefVal::Abi(AbiValue::Array(items)) => {
+            items.iter().try_fold(U256::ZERO, |total, item| match item {
+                AbiValue::Uint(number, _) => total
+                    .checked_add(*number)
+                    .ok_or(RecipeError::Overflow { op: "sum" }),
+                _ => Err(RecipeError::Kind { expected: "a uint" }),
+            })
+        }
+        _ => Err(RecipeError::Kind { expected: "a list" }),
+    }
+}
+
+fn ref_keys(value: RefVal<'_>) -> Result<RecipeValue, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for key in entries.keys() {
+                out.push(map_key_to_value(key));
+            }
+            Ok(RecipeValue::List(out))
+        }
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(RecipeValue::List(
+            (0..items.len())
+                .map(|index| RecipeValue::Uint(U256::from(index)))
+                .collect(),
+        )),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(RecipeValue::List(
+            (0..items.len())
+                .map(|index| RecipeValue::Uint(U256::from(index)))
+                .collect(),
+        )),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_values(value: RefVal<'_>) -> Result<RecipeValue, RecipeError> {
+    match value {
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for item in entries.values() {
+                out.push(clone_recipe_value(item));
+            }
+            Ok(RecipeValue::List(out))
+        }
+        RefVal::Recipe(RecipeValue::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(clone_recipe_value(item));
+            }
+            Ok(RecipeValue::List(out))
+        }
+        RefVal::Abi(AbiValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(RecipeValue::from_abi(item));
+            }
+            Ok(RecipeValue::List(out))
+        }
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_contains(coll: RefVal<'_>, needle: MaybeRef<'_>) -> Result<bool, RecipeError> {
+    match coll {
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(list_contains_ref(items, needle.as_ref())),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(abi_list_contains_ref(items, needle.as_ref())),
+        RefVal::Recipe(RecipeValue::Map(entries)) => Ok(map_get_opt(entries, needle)?.is_some()),
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn ref_contains_borrowed(coll: RefVal<'_>, needle: RefVal<'_>) -> Result<bool, RecipeError> {
+    match coll {
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(list_contains_ref(items, needle)),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(abi_list_contains_ref(items, needle)),
+        RefVal::Recipe(RecipeValue::Map(entries)) => {
+            Ok(map_get_borrowed_opt(entries, needle)?.is_some())
+        }
+        _ => Err(RecipeError::Kind {
+            expected: "a list or a map",
+        }),
+    }
+}
+
+fn list_contains_ref(items: &[RecipeValue], needle: RefVal<'_>) -> bool {
+    match needle {
+        RefVal::Recipe(RecipeValue::Address(target))
+        | RefVal::MapKey(MapKey::Address(target))
+        | RefVal::Abi(AbiValue::Address(target)) => items
+            .iter()
+            .any(|item| matches!(item, RecipeValue::Address(val) if val == target)),
+        RefVal::Uint(target) => items
+            .iter()
+            .any(|item| matches!(item, RecipeValue::Uint(val) if *val == target)),
+        RefVal::Recipe(RecipeValue::Uint(target))
+        | RefVal::MapKey(MapKey::Uint(target))
+        | RefVal::Abi(AbiValue::Uint(target, _)) => items
+            .iter()
+            .any(|item| matches!(item, RecipeValue::Uint(val) if val == target)),
+        RefVal::Text(target) => items
+            .iter()
+            .any(|item| matches!(item, RecipeValue::Text(val) if val.as_str() == target)),
+        RefVal::Recipe(RecipeValue::Text(target))
+        | RefVal::MapKey(MapKey::Text(target))
+        | RefVal::Abi(AbiValue::Text(target)) => items
+            .iter()
+            .any(|item| matches!(item, RecipeValue::Text(val) if val == target)),
+        RefVal::Recipe(target) => items.iter().any(|item| item == target),
+        RefVal::Abi(target) => items.iter().any(|item| recipe_eq_abi(item, target)),
+    }
+}
+
+fn abi_list_contains_ref(items: &[AbiValue], needle: RefVal<'_>) -> bool {
+    match needle {
+        RefVal::Recipe(RecipeValue::Address(target))
+        | RefVal::MapKey(MapKey::Address(target))
+        | RefVal::Abi(AbiValue::Address(target)) => items
+            .iter()
+            .any(|item| matches!(item, AbiValue::Address(val) if val == target)),
+        RefVal::Uint(target) => items
+            .iter()
+            .any(|item| matches!(item, AbiValue::Uint(val, _) if *val == target)),
+        RefVal::Recipe(RecipeValue::Uint(target))
+        | RefVal::MapKey(MapKey::Uint(target))
+        | RefVal::Abi(AbiValue::Uint(target, _)) => items
+            .iter()
+            .any(|item| matches!(item, AbiValue::Uint(val, _) if val == target)),
+        RefVal::Text(target) => items
+            .iter()
+            .any(|item| matches!(item, AbiValue::Text(val) if val.as_str() == target)),
+        RefVal::Recipe(RecipeValue::Text(target))
+        | RefVal::MapKey(MapKey::Text(target))
+        | RefVal::Abi(AbiValue::Text(target)) => items
+            .iter()
+            .any(|item| matches!(item, AbiValue::Text(val) if val == target)),
+        RefVal::Recipe(target) => items.iter().any(|item| recipe_eq_abi(target, item)),
+        RefVal::Abi(target) => items.iter().any(|item| abi_eq_as_recipe(item, target)),
+    }
+}
+
+fn ref_eq(lhs: RefVal<'_>, rhs: RefVal<'_>) -> bool {
+    match (lhs, rhs) {
+        (RefVal::Recipe(a), RefVal::Recipe(b)) => a == b,
+        (RefVal::Abi(a), RefVal::Abi(b)) => abi_eq_as_recipe(a, b),
+        (RefVal::Recipe(a), RefVal::Abi(b)) | (RefVal::Abi(b), RefVal::Recipe(a)) => {
+            recipe_eq_abi(a, b)
+        }
+        (RefVal::MapKey(a), RefVal::MapKey(b)) => a == b,
+        (RefVal::Text(a), RefVal::Text(b)) => a == b,
+        (RefVal::Uint(a), RefVal::Uint(b)) => a == b,
+        (RefVal::Uint(a), other) | (other, RefVal::Uint(a)) => match other {
+            RefVal::Recipe(RecipeValue::Uint(b))
+            | RefVal::MapKey(MapKey::Uint(b))
+            | RefVal::Abi(AbiValue::Uint(b, _)) => a == *b,
+            _ => false,
+        },
+        (RefVal::Text(a), other) | (other, RefVal::Text(a)) => match other {
+            RefVal::Recipe(RecipeValue::Text(b))
+            | RefVal::MapKey(MapKey::Text(b))
+            | RefVal::Abi(AbiValue::Text(b)) => a == b.as_str(),
+            _ => false,
+        },
+        (RefVal::MapKey(key), other) | (other, RefVal::MapKey(key)) => match (key, other) {
+            (
+                MapKey::Text(a),
+                RefVal::Recipe(RecipeValue::Text(b)) | RefVal::Abi(AbiValue::Text(b)),
+            ) => a == b,
+            (
+                MapKey::Address(a),
+                RefVal::Recipe(RecipeValue::Address(b)) | RefVal::Abi(AbiValue::Address(b)),
+            ) => a == b,
+            (
+                MapKey::Uint(a),
+                RefVal::Recipe(RecipeValue::Uint(b)) | RefVal::Abi(AbiValue::Uint(b, _)),
+            ) => a == b,
+            _ => false,
+        },
+    }
+}
+
+fn recipe_eq_abi(lhs: &RecipeValue, rhs: &AbiValue) -> bool {
+    match (lhs, rhs) {
+        (RecipeValue::Bool(a), AbiValue::Bool(b)) => a == b,
+        (RecipeValue::Uint(a), AbiValue::Uint(b, _)) => a == b,
+        (RecipeValue::Int(a), AbiValue::Int(b, _)) => a == b,
+        (RecipeValue::Address(a), AbiValue::Address(b)) => a == b,
+        (RecipeValue::FixedBytes(a, al), AbiValue::FixedBytes(b, bl)) => a == b && al == bl,
+        (RecipeValue::Bytes(a), AbiValue::Bytes(b)) => a == b,
+        (RecipeValue::Text(a), AbiValue::Text(b)) => a == b,
+        (RecipeValue::List(a), AbiValue::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| recipe_eq_abi(x, y))
+        }
+        (RecipeValue::Tuple(a), AbiValue::Tuple(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((an, av), (bn, bv))| an == bn && recipe_eq_abi(av, bv))
+        }
+        _ => false,
+    }
+}
+
+fn abi_eq_as_recipe(lhs: &AbiValue, rhs: &AbiValue) -> bool {
+    match (lhs, rhs) {
+        (AbiValue::Bool(a), AbiValue::Bool(b)) => a == b,
+        (AbiValue::Uint(a, _), AbiValue::Uint(b, _)) => a == b,
+        (AbiValue::Int(a, _), AbiValue::Int(b, _)) => a == b,
+        (AbiValue::Address(a), AbiValue::Address(b)) => a == b,
+        (AbiValue::FixedBytes(a, al), AbiValue::FixedBytes(b, bl)) => a == b && al == bl,
+        (AbiValue::Bytes(a), AbiValue::Bytes(b)) => a == b,
+        (AbiValue::Text(a), AbiValue::Text(b)) => a == b,
+        (AbiValue::Array(a), AbiValue::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| abi_eq_as_recipe(x, y))
+        }
+        (AbiValue::Tuple(a), AbiValue::Tuple(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((an, av), (bn, bv))| an == bn && abi_eq_as_recipe(av, bv))
+        }
+        _ => false,
+    }
+}
+
+fn compare_ref(lhs: RefVal<'_>, rhs: RefVal<'_>) -> Result<std::cmp::Ordering, RecipeError> {
+    match (ref_as_ordered(lhs), ref_as_ordered(rhs)) {
+        (Some(OrderedScalar::Uint(a)), Some(OrderedScalar::Uint(b))) => Ok(a.cmp(&b)),
+        (Some(OrderedScalar::Int(a)), Some(OrderedScalar::Int(b))) => Ok(a.cmp(&b)),
+        _ => Err(RecipeError::Kind {
+            expected: "two uints or two ints",
+        }),
+    }
+}
+
+enum OrderedScalar {
+    Uint(U256),
+    Int(I256),
+}
+
+const fn ref_as_ordered(value: RefVal<'_>) -> Option<OrderedScalar> {
+    match value {
+        RefVal::Uint(n) => Some(OrderedScalar::Uint(n)),
+        RefVal::Recipe(RecipeValue::Uint(n))
+        | RefVal::MapKey(MapKey::Uint(n))
+        | RefVal::Abi(AbiValue::Uint(n, _)) => Some(OrderedScalar::Uint(*n)),
+        RefVal::Recipe(RecipeValue::Int(n)) | RefVal::Abi(AbiValue::Int(n, _)) => {
+            Some(OrderedScalar::Int(*n))
+        }
+        _ => None,
+    }
+}
+
+fn coerce_ref(
+    coercion: Coercion,
+    value: RefVal<'_>,
+    chain: Chain,
+) -> Result<RecipeValue, RecipeError> {
+    match (coercion, value) {
+        (Coercion::AssetToAddress, RefVal::Recipe(RecipeValue::Asset(asset))) => match asset.kind {
+            AssetKind::Erc20(token) => Ok(RecipeValue::Address(token)),
+            AssetKind::Native => Err(RecipeError::NativeAsset),
+        },
+        (
+            Coercion::AddressToAsset,
+            RefVal::Recipe(RecipeValue::Address(token))
+            | RefVal::MapKey(MapKey::Address(token))
+            | RefVal::Abi(AbiValue::Address(token)),
+        ) => Ok(RecipeValue::Asset(AssetId::erc20(chain, *token))),
+        (
+            Coercion::AddressToText,
+            RefVal::Recipe(RecipeValue::Address(address))
+            | RefVal::MapKey(MapKey::Address(address))
+            | RefVal::Abi(AbiValue::Address(address)),
+        ) => Ok(RecipeValue::Text(address.to_checksum(None))),
+        _ => Err(RecipeError::Kind {
+            expected: "a value the coercion converts",
+        }),
+    }
+}
+
+/// Whether evaluating `expr` is guaranteed to succeed with zero work-budget spend, allowing
+/// `get(map, key, default)` to skip materializing `default` on a map hit while preserving
+/// exact eager error and work-budget parity for arbitrary default expressions.
+fn is_infallible_zero_work(expr: &TypedExpr) -> bool {
+    match &expr.node {
+        Node::Literal(_)
+        | Node::Slot(Slot::Account | Slot::Chain | Slot::Timestamp | Slot::Number) => true,
+        Node::Builtin { id, args } => {
+            args.is_empty()
+                && matches!(
+                    id,
+                    builtins::BuiltinId::ZeroAddress
+                        | builtins::BuiltinId::Bytes32Zero
+                        | builtins::BuiltinId::MaxUint256
+                        | builtins::BuiltinId::Reversible
+                        | builtins::BuiltinId::Permanent
+                )
+        }
+        Node::List(items) => items.iter().all(is_infallible_zero_work),
+        Node::Tuple(fields) => fields
+            .iter()
+            .all(|(_, field)| is_infallible_zero_work(field)),
+        _ => false,
     }
 }
 
@@ -854,14 +2383,13 @@ fn unbound(name: &str) -> RecipeError {
     }
 }
 
-fn fetch(
-    values: &BTreeMap<String, RecipeValue>,
+fn fetch_ref<'v>(
+    values: &'v BTreeMap<String, RecipeValue>,
     name: &str,
     root: &str,
-) -> Result<RecipeValue, RecipeError> {
+) -> Result<&'v RecipeValue, RecipeError> {
     values
         .get(name)
-        .cloned()
         .ok_or_else(|| unbound(&format!("{root}.{name}")))
 }
 
@@ -888,7 +2416,7 @@ fn known<'v>(
 
 /// The value of a read or quote: a single value, or a `for_each` read's map keyed by text.
 fn read_value(
-    reads: Option<&ReadValues>,
+    reads: Option<ReadMapRef<'_>>,
     name: &str,
     root: &str,
 ) -> Result<RecipeValue, RecipeError> {
@@ -905,6 +2433,25 @@ fn read_value(
             .collect::<Result<_, RecipeError>>()
             .map(RecipeValue::Map),
         None => Err(unbound(&format!("{root}.{name}"))),
+    }
+}
+
+/// Borrowed field projection mirroring [`field`].
+fn field_ref<'v>(
+    base: &'v RecipeValue,
+    position: usize,
+    name: Option<&str>,
+) -> Result<&'v RecipeValue, RecipeError> {
+    let RecipeValue::Tuple(fields) = base else {
+        return Err(RecipeError::Kind {
+            expected: "a tuple",
+        });
+    };
+    match fields.get(position) {
+        Some((found, value)) if name.is_none() || found.as_deref() == name => Ok(value),
+        _ => Err(RecipeError::Kind {
+            expected: "a tuple with that component at that position",
+        }),
     }
 }
 
@@ -1436,5 +2983,581 @@ mod tests {
             "allocator::allocate(1, [{ chainId = 1, recipient = self.account, data = bytes(\"\") }], 256)",
         );
         assert_eq!(err.diag_code(), DiagCode::E3101);
+    }
+
+    #[test]
+    fn borrowed_read_map_ref_matches_owned_read_values() {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_750_000_000,
+        };
+        let mut raw_reads = BTreeMap::new();
+        raw_reads.insert(
+            String::from("shares"),
+            ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(500_u64), 256))),
+        );
+        raw_reads.insert(
+            String::from("reserve"),
+            ReadEntry::Single(Observed::Known(AbiValue::Tuple(vec![
+                (Some(String::from("aToken")), AbiValue::Address(TOKEN)),
+                (
+                    Some(String::from("liquidityIndex")),
+                    AbiValue::Uint(U256::from(1_000_u64), 128),
+                ),
+            ]))),
+        );
+        raw_reads.insert(
+            String::from("per_id"),
+            ReadEntry::Keyed(BTreeMap::from([
+                (
+                    String::from("0"),
+                    Observed::Known(AbiValue::Uint(U256::from(11_u64), 256)),
+                ),
+                (
+                    String::from("1"),
+                    Observed::Unavailable(hpm_domain::UnavailableReason::CodePin),
+                ),
+            ])),
+        );
+        let owned_reads = ReadValues::from(raw_reads.clone());
+
+        let mut env = observe();
+        env.reads.insert(String::from("shares"), RecipeType::Uint);
+        env.reads.insert(
+            String::from("reserve"),
+            RecipeType::Tuple(vec![
+                (
+                    Some(String::from("aToken")),
+                    RecipeType::Address(crate::recipe::Provenance::PinnedRead),
+                ),
+                (Some(String::from("liquidityIndex")), RecipeType::Uint),
+            ]),
+        );
+        env.reads.insert(
+            String::from("per_id"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        env.each = Some(RecipeType::Uint);
+        let each_val = RecipeValue::Uint(U256::from(7_u64));
+
+        for expr in [
+            "read.shares + each.value",
+            "read.reserve.aToken",
+            "read.per_id[each.key] + 1",
+            "read.per_id[\"0\"] * 2",
+            "read.per_id[\"1\"]",
+            "read.per_id[\"missing\"]",
+        ] {
+            let typed = checked(expr, &env).expect(expr);
+            let scope_owned = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+                .with_reads(&owned_reads)
+                .with_each("0", &each_val);
+            let scope_borrowed = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+                .with_reads_ref(ReadMapRef::Map(&raw_reads))
+                .with_each("0", &each_val);
+            assert_eq!(
+                eval(&typed, &scope_borrowed),
+                eval(&typed, &scope_owned),
+                "parity for `{expr}`"
+            );
+        }
+    }
+
+    struct ParityFixture {
+        block: BlockRef,
+        env: crate::recipe::Env,
+        vars: BTreeMap<String, RecipeValue>,
+        reads: ReadValues,
+    }
+
+    impl ParityFixture {
+        fn new() -> Self {
+            let block = BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::ZERO,
+                parent_hash: B256::ZERO,
+                state_root: B256::ZERO,
+                timestamp: 1_750_000_000,
+            };
+            let item_ty = RecipeType::Tuple(vec![
+                (Some(String::from("id")), RecipeType::Uint),
+                (Some(String::from("amount")), RecipeType::Uint),
+                (
+                    Some(String::from("token")),
+                    RecipeType::Address(crate::recipe::Provenance::PinnedRead),
+                ),
+                (Some(String::from("tag")), RecipeType::Text),
+            ]);
+            let meta_ty = RecipeType::Tuple(vec![
+                (Some(String::from("weight")), RecipeType::Uint),
+                (Some(String::from("label")), RecipeType::Text),
+            ]);
+
+            let mut env = observe();
+            env.vars.insert(
+                String::from("items"),
+                RecipeType::List(Box::new(item_ty.clone())),
+            );
+            env.vars.insert(
+                String::from("allowed"),
+                RecipeType::List(Box::new(RecipeType::Address(
+                    crate::recipe::Provenance::PinnedRead,
+                ))),
+            );
+            env.vars.insert(
+                String::from("primary"),
+                RecipeType::Map(Box::new(RecipeType::Text), Box::new(item_ty.clone())),
+            );
+            env.vars.insert(
+                String::from("meta"),
+                RecipeType::Map(Box::new(RecipeType::Text), Box::new(meta_ty)),
+            );
+            env.vars.insert(
+                String::from("amounts"),
+                RecipeType::List(Box::new(RecipeType::Uint)),
+            );
+            env.vars.insert(
+                String::from("matrix"),
+                RecipeType::List(Box::new(RecipeType::List(Box::new(item_ty.clone())))),
+            );
+            env.reads.insert(
+                String::from("positions"),
+                RecipeType::Map(Box::new(RecipeType::Text), Box::new(item_ty)),
+            );
+            env.reads.insert(
+                String::from("rewards"),
+                RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+            );
+            env.reads.insert(
+                String::from("single_arr"),
+                RecipeType::List(Box::new(RecipeType::Uint)),
+            );
+            env.reads.insert(String::from("u128_val"), RecipeType::Uint);
+            env.reads.insert(String::from("u256_val"), RecipeType::Uint);
+
+            let vars = Self::build_vars();
+            let reads = Self::build_reads();
+            Self {
+                block,
+                env,
+                vars,
+                reads,
+            }
+        }
+
+        fn mk_item(id: u64, amount: u64, token: Address, tag: &str) -> RecipeValue {
+            RecipeValue::Tuple(vec![
+                (Some(String::from("id")), uint(id)),
+                (Some(String::from("amount")), uint(amount)),
+                (Some(String::from("token")), RecipeValue::Address(token)),
+                (
+                    Some(String::from("tag")),
+                    RecipeValue::Text(String::from(tag)),
+                ),
+            ])
+        }
+
+        fn mk_abi_item(id: u64, amount: u64, token: Address, tag: &str) -> AbiValue {
+            AbiValue::Tuple(vec![
+                (
+                    Some(String::from("id")),
+                    AbiValue::Uint(U256::from(id), 256),
+                ),
+                (
+                    Some(String::from("amount")),
+                    AbiValue::Uint(U256::from(amount), 128),
+                ),
+                (Some(String::from("token")), AbiValue::Address(token)),
+                (Some(String::from("tag")), AbiValue::Text(String::from(tag))),
+            ])
+        }
+
+        fn build_vars() -> BTreeMap<String, RecipeValue> {
+            let items = vec![
+                Self::mk_item(0, 100, TOKEN, "t0"),
+                Self::mk_item(1, 250, POOL, "t1"),
+                Self::mk_item(2, 400, HOLDER, "t2"),
+            ];
+            let primary = BTreeMap::from([
+                (
+                    MapKey::Text(String::from("k0")),
+                    Self::mk_item(0, 100, TOKEN, "t0"),
+                ),
+                (
+                    MapKey::Text(String::from("k1")),
+                    Self::mk_item(1, 250, POOL, "t1"),
+                ),
+                (
+                    MapKey::Text(String::from("k2")),
+                    Self::mk_item(2, 400, HOLDER, "t2"),
+                ),
+            ]);
+            let meta = BTreeMap::from([
+                (
+                    MapKey::Text(String::from("k0")),
+                    RecipeValue::Tuple(vec![
+                        (Some(String::from("weight")), uint(5)),
+                        (
+                            Some(String::from("label")),
+                            RecipeValue::Text(String::from("m0")),
+                        ),
+                    ]),
+                ),
+                (
+                    MapKey::Text(String::from("k1")),
+                    RecipeValue::Tuple(vec![
+                        (Some(String::from("weight")), uint(7)),
+                        (
+                            Some(String::from("label")),
+                            RecipeValue::Text(String::from("m1")),
+                        ),
+                    ]),
+                ),
+                (
+                    MapKey::Text(String::from("k2")),
+                    RecipeValue::Tuple(vec![
+                        (Some(String::from("weight")), uint(11)),
+                        (
+                            Some(String::from("label")),
+                            RecipeValue::Text(String::from("m2")),
+                        ),
+                    ]),
+                ),
+            ]);
+            let matrix = vec![
+                RecipeValue::List(vec![
+                    Self::mk_item(0, 10, TOKEN, "r0c0"),
+                    Self::mk_item(1, 20, POOL, "r0c1"),
+                ]),
+                RecipeValue::List(vec![
+                    Self::mk_item(2, 30, HOLDER, "r1c0"),
+                    Self::mk_item(3, 40, TOKEN, "r1c1"),
+                ]),
+            ];
+            BTreeMap::from([
+                (String::from("items"), RecipeValue::List(items)),
+                (
+                    String::from("allowed"),
+                    RecipeValue::List(vec![
+                        RecipeValue::Address(TOKEN),
+                        RecipeValue::Address(HOLDER),
+                    ]),
+                ),
+                (String::from("primary"), RecipeValue::Map(primary)),
+                (String::from("meta"), RecipeValue::Map(meta)),
+                (
+                    String::from("amounts"),
+                    RecipeValue::List(vec![uint(10), uint(20), uint(30)]),
+                ),
+                (String::from("matrix"), RecipeValue::List(matrix)),
+            ])
+        }
+
+        fn build_reads() -> ReadValues {
+            ReadValues::from(BTreeMap::from([
+                (
+                    String::from("positions"),
+                    ReadEntry::Keyed(BTreeMap::from([
+                        (
+                            String::from("k0"),
+                            Observed::Known(Self::mk_abi_item(0, 100, TOKEN, "t0")),
+                        ),
+                        (
+                            String::from("k1"),
+                            Observed::Known(Self::mk_abi_item(1, 250, POOL, "t1")),
+                        ),
+                        (
+                            String::from("k2"),
+                            Observed::Known(Self::mk_abi_item(2, 400, HOLDER, "t2")),
+                        ),
+                    ])),
+                ),
+                (
+                    String::from("rewards"),
+                    ReadEntry::Keyed(BTreeMap::from([
+                        (
+                            String::from("k0"),
+                            Observed::Known(AbiValue::Uint(U256::from(15_u64), 256)),
+                        ),
+                        (
+                            String::from("k2"),
+                            Observed::Known(AbiValue::Uint(U256::from(35_u64), 128)),
+                        ),
+                    ])),
+                ),
+                (
+                    String::from("single_arr"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Array(vec![
+                        AbiValue::Uint(U256::from(3_u64), 128),
+                        AbiValue::Uint(U256::from(7_u64), 128),
+                        AbiValue::Uint(U256::from(11_u64), 128),
+                    ]))),
+                ),
+                (
+                    String::from("u128_val"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(10_u64), 128))),
+                ),
+                (
+                    String::from("u256_val"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(10_u64), 256))),
+                ),
+            ]))
+        }
+
+        #[track_caller]
+        fn ok(&self, expr: &str) -> RecipeValue {
+            let typed = checked(expr, &self.env).expect(expr);
+            let scope = Scope::new(HOLDER, &self.block, Bps::new(50).expect("bps"))
+                .with_vars(&self.vars)
+                .with_reads(&self.reads);
+            eval(&typed, &scope).expect(expr)
+        }
+
+        #[track_caller]
+        fn err(&self, expr: &str) -> RecipeError {
+            let typed = checked(expr, &self.env).expect(expr);
+            let scope = Scope::new(HOLDER, &self.block, Bps::new(50).expect("bps"))
+                .with_vars(&self.vars)
+                .with_reads(&self.reads);
+            eval(&typed, &scope).expect_err(expr)
+        }
+    }
+
+    #[test]
+    fn borrowed_list_projection_and_map_join_parity() {
+        let fx = ParityFixture::new();
+        assert_eq!(
+            fx.ok("[for i in range(3) : vars.items[i].amount]"),
+            RecipeValue::List(vec![uint(100), uint(250), uint(400)])
+        );
+        assert_eq!(
+            fx.ok("[for i, x in vars.items : i + x.amount]"),
+            RecipeValue::List(vec![uint(100), uint(251), uint(402)])
+        );
+        assert_eq!(
+            fx.ok("{ for k, v in vars.primary : k => v.amount + vars.meta[k].weight }"),
+            RecipeValue::Map(BTreeMap::from([
+                (MapKey::Text(String::from("k0")), uint(105)),
+                (MapKey::Text(String::from("k1")), uint(257)),
+                (MapKey::Text(String::from("k2")), uint(411)),
+            ]))
+        );
+        assert_eq!(
+            fx.err("vars.items[9].amount"),
+            RecipeError::OutOfRange {
+                index: U256::from(9_u64),
+                len: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn borrowed_builtins_contains_get_sum_keys_values_parity() {
+        let fx = ParityFixture::new();
+        assert_eq!(
+            fx.ok("[for x in vars.items : x.amount if contains(vars.allowed, x.token)]"),
+            RecipeValue::List(vec![uint(100), uint(400)])
+        );
+        assert_eq!(
+            fx.ok("contains(read.single_arr, 7) && !contains(read.single_arr, 9)"),
+            RecipeValue::Bool(true)
+        );
+        assert_eq!(
+            fx.ok(
+                "[for k, p in read.positions : get(read.rewards, k, 0) + p.amount if contains(read.rewards, k) && len(read.rewards) > 0]"
+            ),
+            RecipeValue::List(vec![uint(115), uint(435)])
+        );
+        assert_eq!(
+            fx.ok("[for k, p in read.positions : get(read.rewards, k, 999)]"),
+            RecipeValue::List(vec![uint(15), uint(999), uint(35)])
+        );
+        assert_eq!(fx.ok("sum(vars.amounts)"), uint(60));
+        assert_eq!(fx.ok("sum(read.single_arr)"), uint(21));
+        assert_eq!(
+            fx.ok("keys(vars.meta)"),
+            RecipeValue::List(vec![
+                RecipeValue::Text(String::from("k0")),
+                RecipeValue::Text(String::from("k1")),
+                RecipeValue::Text(String::from("k2")),
+            ])
+        );
+        assert_eq!(
+            fx.ok("keys(vars.amounts)"),
+            RecipeValue::List(vec![uint(0), uint(1), uint(2)])
+        );
+        assert_eq!(
+            fx.ok("keys(read.rewards)"),
+            RecipeValue::List(vec![
+                RecipeValue::Text(String::from("k0")),
+                RecipeValue::Text(String::from("k2")),
+            ])
+        );
+        assert_eq!(
+            fx.ok("values(read.rewards)"),
+            RecipeValue::List(vec![uint(15), uint(35)])
+        );
+        assert_eq!(fx.ok("len(values(vars.meta))"), uint(3));
+        assert_eq!(
+            fx.ok("[for xs in [concat(vars.amounts, [40])] : sum(xs) + len(xs) + xs[3]]"),
+            RecipeValue::List(vec![uint(144)])
+        );
+    }
+
+    #[test]
+    fn nested_comprehensions_shadowing_and_eager_error_parity() {
+        let fx = ParityFixture::new();
+        assert_eq!(
+            fx.ok("[for row in vars.matrix : [for cell in row : cell.amount]]"),
+            RecipeValue::List(vec![
+                RecipeValue::List(vec![uint(10), uint(20)]),
+                RecipeValue::List(vec![uint(30), uint(40)]),
+            ])
+        );
+        assert_eq!(
+            fx.ok("[for i in range(2) : vars.matrix[i][1].amount]"),
+            RecipeValue::List(vec![uint(20), uint(40)])
+        );
+        assert_eq!(
+            fx.ok("[for x in vars.amounts : sum([for x in [x, x + 1] : x])]"),
+            RecipeValue::List(vec![uint(21), uint(41), uint(61)])
+        );
+        assert_eq!(
+            fx.ok("read.u128_val == read.u256_val && read.u128_val == vars.amounts[0]"),
+            RecipeValue::Bool(true)
+        );
+        assert_eq!(
+            fx.err("get(read.rewards, \"k0\", 1 / 0)"),
+            RecipeError::DivisionByZero
+        );
+        assert_eq!(
+            fx.err("get(vars.meta, \"k0\", { weight = 1 / 0, label = \"x\" }).weight"),
+            RecipeError::DivisionByZero
+        );
+    }
+
+    fn build_e6001_reads_and_quotes() -> (ReadValues, ReadValues) {
+        let mut oversized_bad = BTreeMap::new();
+        for idx in 0_u64..257_u64 {
+            let entry = if idx == 256 {
+                Observed::Unavailable(hpm_domain::UnavailableReason::CodePin)
+            } else {
+                Observed::Known(AbiValue::Uint(U256::from(idx), 256))
+            };
+            oversized_bad.insert(format!("k{idx:03}"), entry);
+        }
+        let reads = ReadValues::from(BTreeMap::from([
+            (
+                String::from("partial"),
+                ReadEntry::Keyed(BTreeMap::from([
+                    (
+                        String::from("ok"),
+                        Observed::Known(AbiValue::Uint(U256::from(42_u64), 256)),
+                    ),
+                    (
+                        String::from("bad"),
+                        Observed::Unavailable(hpm_domain::UnavailableReason::CodePin),
+                    ),
+                ])),
+            ),
+            (
+                String::from("shared"),
+                ReadEntry::Keyed(BTreeMap::from([(
+                    String::from("a"),
+                    Observed::Known(AbiValue::Uint(U256::from(1_u64), 256)),
+                )])),
+            ),
+            (
+                String::from("oversized_bad"),
+                ReadEntry::Keyed(oversized_bad),
+            ),
+        ]));
+        let quotes = ReadValues::from(BTreeMap::from([(
+            String::from("shared"),
+            ReadEntry::Keyed(BTreeMap::from([(
+                String::from("a"),
+                Observed::Unavailable(hpm_domain::UnavailableReason::CodePin),
+            )])),
+        )]));
+        (reads, quotes)
+    }
+
+    #[test]
+    fn keyed_read_e6001_fail_closed_and_root_cache_isolation() {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_750_000_000,
+        };
+        let mut env = create();
+        let map_ty = RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint));
+        env.reads.insert(String::from("partial"), map_ty.clone());
+        env.reads.insert(String::from("shared"), map_ty.clone());
+        env.quotes.insert(String::from("shared"), map_ty.clone());
+        env.reads.insert(String::from("oversized_bad"), map_ty);
+
+        let (reads, quotes) = build_e6001_reads_and_quotes();
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_reads(&reads)
+            .with_quotes(&quotes);
+
+        let run = |expr: &str| {
+            let typed = checked(expr, &env).expect(expr);
+            eval(&typed, &scope)
+        };
+
+        assert_eq!(run("read.partial[\"ok\"]"), Ok(uint(42)));
+        assert_eq!(
+            run("read.partial[\"bad\"]"),
+            Err(RecipeError::Unavailable {
+                what: String::from("read.partial"),
+            })
+        );
+        assert_eq!(
+            run("read.partial[\"none\"]"),
+            Err(RecipeError::MissingKey {
+                key: String::from("none"),
+            })
+        );
+
+        for expr in [
+            "len(read.partial)",
+            "contains(read.partial, \"ok\")",
+            "get(read.partial, \"ok\", 0)",
+            "keys(read.partial)",
+            "values(read.partial)",
+            "[for k, v in read.partial : v]",
+        ] {
+            let err = run(expr).expect_err(expr);
+            assert_eq!(
+                err,
+                RecipeError::Unavailable {
+                    what: String::from("read.partial"),
+                },
+                "{expr}"
+            );
+            assert_eq!(err.diag_code(), DiagCode::E6001, "{expr}");
+        }
+
+        assert_eq!(
+            run("[for k, v in read.oversized_bad : v]"),
+            Err(RecipeError::Unavailable {
+                what: String::from("read.oversized_bad"),
+            })
+        );
+        assert_eq!(
+            run("len(read.shared) + len(quote.shared)"),
+            Err(RecipeError::Unavailable {
+                what: String::from("quote.shared"),
+            })
+        );
     }
 }
