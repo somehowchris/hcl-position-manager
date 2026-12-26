@@ -50,16 +50,199 @@ import dev.hpm.glacier.design.StatusPill
 import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
 
-private val HCL_KEYWORDS: Set<String> = setOf(
-    "workspace", "module", "provider", "strategy", "recipe", "intent",
-    "guard", "protect", "return_allocation", "for_each", "invariants",
-    "locals", "policy", "position", "action", "read", "use", "discovery",
-    "true", "false", "null",
-)
+internal enum class HclTokenKind {
+    COMMENT,
+    STRING,
+    NUMBER,
+    KEYWORD,
+    IDENTIFIER,
+}
 
-private val TOKEN_REGEX = Regex(
-    """(#.*|//.*|"(?:\\.|[^"\\])*"|\b\d[\d_]*(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)""",
-)
+private class HclSpanStyles(val colors: GlacierColorScheme) {
+    val comment = SpanStyle(color = colors.ink3, fontWeight = FontWeight.Normal)
+    val stringDefault = SpanStyle(color = colors.lagoonInk, fontWeight = FontWeight.Normal)
+    val stringUnverifiedSha = SpanStyle(color = colors.ink2, fontWeight = FontWeight.Normal)
+    val keyword = SpanStyle(color = colors.hclKeyword, fontWeight = FontWeight.Medium)
+    val ink = SpanStyle(color = colors.ink, fontWeight = FontWeight.Normal)
+    val errorUnderline = SpanStyle(background = colors.emberWash, textDecoration = TextDecoration.Underline)
+    val warningUnderline = SpanStyle(background = colors.saffronWash, textDecoration = TextDecoration.Underline)
+}
+
+@Volatile
+private var cachedHclSpanStyles: HclSpanStyles? = null
+
+private fun hclSpanStylesFor(colors: GlacierColorScheme): HclSpanStyles {
+    val cached = cachedHclSpanStyles
+    if (cached != null && (cached.colors === colors || cached.colors == colors)) {
+        return cached
+    }
+    return HclSpanStyles(colors).also { cachedHclSpanStyles = it }
+}
+
+@PublishedApi
+internal fun isHclAsciiWordChar(c: Char): Boolean =
+    (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
+
+@PublishedApi
+internal fun isHclLineTerminator(c: Char): Boolean =
+    c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029'
+
+@PublishedApi
+internal fun isHclKeyword(line: String, start: Int, length: Int): Boolean = when (length) {
+    3 -> line.regionMatches(start, "use", 0, 3)
+    4 -> line.regionMatches(start, "read", 0, 4) ||
+        line.regionMatches(start, "true", 0, 4) ||
+        line.regionMatches(start, "null", 0, 4)
+    5 -> line.regionMatches(start, "guard", 0, 5) ||
+        line.regionMatches(start, "false", 0, 5)
+    6 -> line.regionMatches(start, "module", 0, 6) ||
+        line.regionMatches(start, "recipe", 0, 6) ||
+        line.regionMatches(start, "intent", 0, 6) ||
+        line.regionMatches(start, "locals", 0, 6) ||
+        line.regionMatches(start, "policy", 0, 6) ||
+        line.regionMatches(start, "action", 0, 6)
+    7 -> line.regionMatches(start, "protect", 0, 7)
+    8 -> line.regionMatches(start, "provider", 0, 8) ||
+        line.regionMatches(start, "strategy", 0, 8) ||
+        line.regionMatches(start, "for_each", 0, 8) ||
+        line.regionMatches(start, "position", 0, 8)
+    9 -> line.regionMatches(start, "workspace", 0, 9) ||
+        line.regionMatches(start, "discovery", 0, 9)
+    10 -> line.regionMatches(start, "invariants", 0, 10)
+    17 -> line.regionMatches(start, "return_allocation", 0, 17)
+    else -> false
+}
+
+internal fun isUnverifiedSha256Literal(
+    line: String,
+    start: Int,
+    end: Int,
+    verifiedSha256Prefixes: Set<String>,
+): Boolean {
+    val contentStart = start + 1
+    val contentLen = (end - start) - 2
+    if (contentLen < 7 || !line.regionMatches(contentStart, "sha256:", 0, 7, ignoreCase = true)) {
+        return false
+    }
+    for (prefix in verifiedSha256Prefixes) {
+        if (prefix.isNotBlank() &&
+            prefix.length <= contentLen &&
+            line.regionMatches(contentStart, prefix, 0, prefix.length, ignoreCase = true)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+/**
+ * Single-pass deterministic HCL line scanner with zero regex and zero token-substring allocations.
+ * Produces spans bit-identical to the legacy `TOKEN_REGEX` highlighter.
+ */
+internal inline fun scanHclTokens(
+    line: String,
+    onToken: (start: Int, end: Int, kind: HclTokenKind) -> Unit,
+) {
+    val len = line.length
+    var i = 0
+    var unclosedQuoteTail = false
+    while (i < len) {
+        val c = line[i]
+        when {
+            c == '#' -> {
+                var j = i + 1
+                while (j < len && !isHclLineTerminator(line[j])) j++
+                onToken(i, j, HclTokenKind.COMMENT)
+                i = j
+            }
+            c == '/' && i + 1 < len && line[i + 1] == '/' -> {
+                var j = i + 2
+                while (j < len && !isHclLineTerminator(line[j])) j++
+                onToken(i, j, HclTokenKind.COMMENT)
+                i = j
+            }
+            c == '"' -> {
+                if (unclosedQuoteTail) {
+                    i++
+                } else {
+                    var j = i + 1
+                    var closed = false
+                    var brokeOnEscapeLineTerm = false
+                    while (j < len) {
+                        val ch = line[j]
+                        if (ch == '"') {
+                            j++
+                            closed = true
+                            break
+                        }
+                        if (ch == '\\') {
+                            if (j + 1 < len && !isHclLineTerminator(line[j + 1])) {
+                                j += 2
+                            } else {
+                                if (j + 1 < len) brokeOnEscapeLineTerm = true
+                                break
+                            }
+                        } else {
+                            j++
+                        }
+                    }
+                    if (closed) {
+                        onToken(i, j, HclTokenKind.STRING)
+                        i = j
+                    } else {
+                        if (!brokeOnEscapeLineTerm) {
+                            unclosedQuoteTail = true
+                        }
+                        i++
+                    }
+                }
+            }
+            c in '0'..'9' -> {
+                if (i > 0 && isHclAsciiWordChar(line[i - 1])) {
+                    i++
+                } else {
+                    var j = i + 1
+                    while (j < len) {
+                        val ch = line[j]
+                        if (ch in '0'..'9' || ch == '_') j++ else break
+                    }
+                    if (j < len && isHclAsciiWordChar(line[j])) {
+                        j++
+                        while (j < len && isHclAsciiWordChar(line[j])) j++
+                        i = j
+                    } else {
+                        var end = j
+                        if (j + 1 < len && line[j] == '.' && line[j + 1] in '0'..'9') {
+                            var k = j + 2
+                            while (k < len && line[k] in '0'..'9') k++
+                            if (k == len || !isHclAsciiWordChar(line[k])) {
+                                end = k
+                            }
+                        }
+                        onToken(i, end, HclTokenKind.NUMBER)
+                        i = end
+                    }
+                }
+            }
+            (c in 'a'..'z') || (c in 'A'..'Z') || c == '_' -> {
+                if (i > 0 && isHclAsciiWordChar(line[i - 1])) {
+                    i++
+                } else {
+                    var j = i + 1
+                    while (j < len && isHclAsciiWordChar(line[j])) j++
+                    val kind = if (isHclKeyword(line, i, j - i)) {
+                        HclTokenKind.KEYWORD
+                    } else {
+                        HclTokenKind.IDENTIFIER
+                    }
+                    onToken(i, j, kind)
+                    i = j
+                }
+            }
+            else -> i++
+        }
+    }
+}
 
 /**
  * Monochrome-by-weight Glacier Ink HCL syntax highlighter (`SPEC-16 §4.4`, Fable 5.2 re-hue):
@@ -77,47 +260,25 @@ fun highlightHclLine(
     verifiedSha256Prefixes: Set<String> = emptySet(),
 ): AnnotatedString = buildAnnotatedString {
     append(line)
-    val baseDecoration = when (diagnosticSeverity) {
-        DiagnosticSeverity.ERROR -> TextDecoration.Underline
-        DiagnosticSeverity.WARNING -> TextDecoration.Underline
-        else -> TextDecoration.None
-    }
-    if (baseDecoration != TextDecoration.None) {
-        addStyle(
-            SpanStyle(
-                background = if (diagnosticSeverity == DiagnosticSeverity.ERROR) colors.emberWash else colors.saffronWash,
-                textDecoration = baseDecoration,
-            ),
-            start = 0,
-            end = line.length,
-        )
+    val styles = hclSpanStylesFor(colors)
+    when (diagnosticSeverity) {
+        DiagnosticSeverity.ERROR -> addStyle(styles.errorUnderline, start = 0, end = line.length)
+        DiagnosticSeverity.WARNING -> addStyle(styles.warningUnderline, start = 0, end = line.length)
+        else -> Unit
     }
 
-    for (match in TOKEN_REGEX.findAll(line)) {
-        val token = match.value
-        val start = match.range.first
-        val end = match.range.last + 1
-        val style = when {
-            token.startsWith("#") || token.startsWith("//") ->
-                SpanStyle(color = colors.ink3, fontWeight = FontWeight.Normal)
-            token.startsWith("\"") -> {
-                val unquoted = token.removeSurrounding("\"")
-                val isShaString = unquoted.startsWith("sha256:", ignoreCase = true)
-                val isVerifiedPin = isShaString && verifiedSha256Prefixes.any { prefix ->
-                    prefix.isNotBlank() && unquoted.startsWith(prefix, ignoreCase = true)
+    scanHclTokens(line) { start, end, kind ->
+        val style = when (kind) {
+            HclTokenKind.COMMENT -> styles.comment
+            HclTokenKind.STRING ->
+                if (isUnverifiedSha256Literal(line, start, end, verifiedSha256Prefixes)) {
+                    styles.stringUnverifiedSha
+                } else {
+                    styles.stringDefault
                 }
-                val strColor = when {
-                    isShaString && !isVerifiedPin -> colors.ink2
-                    else -> colors.lagoonInk
-                }
-                SpanStyle(color = strColor, fontWeight = FontWeight.Normal)
-            }
-            token.first().isDigit() ->
-                SpanStyle(color = colors.ink, fontWeight = FontWeight.Normal)
-            token in HCL_KEYWORDS ->
-                SpanStyle(color = colors.hclKeyword, fontWeight = FontWeight.Medium)
-            else ->
-                SpanStyle(color = colors.ink, fontWeight = FontWeight.Normal)
+            HclTokenKind.NUMBER -> styles.ink
+            HclTokenKind.KEYWORD -> styles.keyword
+            HclTokenKind.IDENTIFIER -> styles.ink
         }
         addStyle(style, start, end)
     }
