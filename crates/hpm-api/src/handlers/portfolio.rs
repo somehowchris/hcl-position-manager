@@ -13,9 +13,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
@@ -989,31 +987,6 @@ pub async fn post_analyze(
     }))
 }
 
-static ANALYZE_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory guard ensuring `IndexerStore` scratch dirs are ALWAYS cleaned up even
-/// on request cancellation, timeout, or early error return.
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new_unique(prefix: &str) -> Self {
-        let seq = ANALYZE_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let nanos = crate::telemetry::now_unix_nanos();
-        Self {
-            path: std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{seq}")),
-        }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 pub(crate) fn is_strictly_loopback_url(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return false;
@@ -1378,7 +1351,7 @@ fn build_analyze_runtime_request(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "runs strict loopback-only RPC historical reconstruction with RAII scratch store cleanup"
+    reason = "runs strict loopback-only RPC historical reconstruction with an ephemeral in-memory IndexerStore"
 )]
 async fn run_analyze_with_loopback_rpc(
     state: &ApiState,
@@ -1444,10 +1417,9 @@ async fn run_analyze_with_loopback_rpc(
         trace_id: String::from(trace_id),
     })?;
 
-    let temp_dir_guard = TempDirGuard::new_unique("hpm-api-analyze");
-    let store = IndexerStore::open(&temp_dir_guard.path).map_err(|err| ApiError::Internal {
+    let store = IndexerStore::open_in_memory().map_err(|err| ApiError::Internal {
         diag_code: DiagCode::E8001,
-        detail: format!("failed opening temporary IndexerStore: {err}"),
+        detail: format!("failed opening in-memory IndexerStore: {err}"),
         instance: String::from(instance),
         trace_id: String::from(trace_id),
     })?;
@@ -1519,7 +1491,6 @@ async fn run_analyze_with_loopback_rpc(
     .await;
 
     drop(store);
-    drop(temp_dir_guard);
     outcome.map_err(|e| map_runtime_error(e, String::from(instance), String::from(trace_id)))
 }
 
