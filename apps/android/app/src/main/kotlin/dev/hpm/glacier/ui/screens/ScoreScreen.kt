@@ -79,9 +79,70 @@ private fun hclSpanStylesFor(colors: GlacierColorScheme): HclSpanStyles {
     return HclSpanStyles(colors).also { cachedHclSpanStyles = it }
 }
 
+private const val HCL_UNICODE_WORD_TYPE_MASK: Int =
+    (1 shl Character.NON_SPACING_MARK.toInt()) or
+        (1 shl Character.ENCLOSING_MARK.toInt()) or
+        (1 shl Character.COMBINING_SPACING_MARK.toInt()) or
+        (1 shl Character.DECIMAL_DIGIT_NUMBER.toInt()) or
+        (1 shl Character.CONNECTOR_PUNCTUATION.toInt())
+
 @PublishedApi
 internal fun isHclAsciiWordChar(c: Char): Boolean =
     (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
+
+@PublishedApi
+internal fun isHclUnicodeWordCodePoint(cp: Int): Boolean =
+    Character.isAlphabetic(cp) ||
+        ((HCL_UNICODE_WORD_TYPE_MASK ushr Character.getType(cp)) and 1) != 0 ||
+        cp == 0x200C ||
+        cp == 0x200D
+
+@PublishedApi
+internal fun isHclWordCharBefore(line: String, index: Int): Boolean {
+    if (index <= 0) return false
+    val prev = line[index - 1]
+    if (prev.code < 0x80) return isHclAsciiWordChar(prev)
+    val cp = if (Character.isLowSurrogate(prev) && index >= 2 && Character.isHighSurrogate(line[index - 2])) {
+        Character.toCodePoint(line[index - 2], prev)
+    } else {
+        prev.code
+    }
+    return isHclUnicodeWordCodePoint(cp)
+}
+
+@PublishedApi
+internal fun hclWordCharCountAt(line: String, index: Int, len: Int): Int {
+    if (index >= len) return 0
+    val c = line[index]
+    if (c.code < 0x80) return if (isHclAsciiWordChar(c)) 1 else 0
+    if (Character.isHighSurrogate(c) && index + 1 < len && Character.isLowSurrogate(line[index + 1])) {
+        val cp = Character.toCodePoint(c, line[index + 1])
+        return if (isHclUnicodeWordCodePoint(cp)) 2 else 0
+    }
+    return if (isHclUnicodeWordCodePoint(c.code)) 1 else 0
+}
+
+@PublishedApi
+internal fun hclDigitCharCountAt(line: String, index: Int, len: Int): Int {
+    if (index >= len) return 0
+    val c = line[index]
+    if (c.code < 0x80) return if (c in '0'..'9') 1 else 0
+    if (Character.isHighSurrogate(c) && index + 1 < len && Character.isLowSurrogate(line[index + 1])) {
+        val cp = Character.toCodePoint(c, line[index + 1])
+        return if (Character.getType(cp) == Character.DECIMAL_DIGIT_NUMBER.toInt()) 2 else 0
+    }
+    return if (Character.getType(c.code) == Character.DECIMAL_DIGIT_NUMBER.toInt()) 1 else 0
+}
+
+@PublishedApi
+internal fun skipHclWordChars(line: String, start: Int, len: Int): Int {
+    var j = start
+    while (j < len) {
+        val wLen = hclWordCharCountAt(line, j, len)
+        if (wLen > 0) j += wLen else break
+    }
+    return j
+}
 
 @PublishedApi
 internal fun isHclLineTerminator(c: Char): Boolean =
@@ -137,7 +198,9 @@ internal fun isUnverifiedSha256Literal(
 
 /**
  * Single-pass deterministic HCL line scanner with zero regex and zero token-substring allocations.
- * Produces spans bit-identical to the legacy `TOKEN_REGEX` highlighter.
+ * Produces spans bit-identical to the legacy `TOKEN_REGEX` highlighter under Android ART (ICU)
+ * and `Pattern.UNICODE_CHARACTER_CLASS` (preserving Unicode-aware `\b` boundaries and `\d`
+ * digits across JDK 17+, JDK 25, and Android while keeping an inline ASCII fast path).
  */
 internal inline fun scanHclTokens(
     line: String,
@@ -197,49 +260,79 @@ internal inline fun scanHclTokens(
                     }
                 }
             }
-            c in '0'..'9' -> {
-                if (i > 0 && isHclAsciiWordChar(line[i - 1])) {
-                    i++
-                } else {
-                    var j = i + 1
-                    while (j < len) {
-                        val ch = line[j]
-                        if (ch in '0'..'9' || ch == '_') j++ else break
-                    }
-                    if (j < len && isHclAsciiWordChar(line[j])) {
-                        j++
-                        while (j < len && isHclAsciiWordChar(line[j])) j++
-                        i = j
-                    } else {
-                        var end = j
-                        if (j + 1 < len && line[j] == '.' && line[j + 1] in '0'..'9') {
-                            var k = j + 2
-                            while (k < len && line[k] in '0'..'9') k++
-                            if (k == len || !isHclAsciiWordChar(line[k])) {
-                                end = k
-                            }
-                        }
-                        onToken(i, end, HclTokenKind.NUMBER)
-                        i = end
-                    }
-                }
-            }
             (c in 'a'..'z') || (c in 'A'..'Z') || c == '_' -> {
-                if (i > 0 && isHclAsciiWordChar(line[i - 1])) {
-                    i++
+                if (isHclWordCharBefore(line, i)) {
+                    i = skipHclWordChars(line, i + 1, len)
                 } else {
                     var j = i + 1
                     while (j < len && isHclAsciiWordChar(line[j])) j++
-                    val kind = if (isHclKeyword(line, i, j - i)) {
-                        HclTokenKind.KEYWORD
+                    val trailingWordLen = hclWordCharCountAt(line, j, len)
+                    if (trailingWordLen > 0) {
+                        i = skipHclWordChars(line, j + trailingWordLen, len)
                     } else {
-                        HclTokenKind.IDENTIFIER
+                        val kind = if (isHclKeyword(line, i, j - i)) {
+                            HclTokenKind.KEYWORD
+                        } else {
+                            HclTokenKind.IDENTIFIER
+                        }
+                        onToken(i, j, kind)
+                        i = j
                     }
-                    onToken(i, j, kind)
-                    i = j
                 }
             }
-            else -> i++
+            else -> {
+                val firstDigitLen = if (c.code < 0x80) {
+                    if (c in '0'..'9') 1 else 0
+                } else {
+                    hclDigitCharCountAt(line, i, len)
+                }
+                if (firstDigitLen > 0) {
+                    if (isHclWordCharBefore(line, i)) {
+                        i = skipHclWordChars(line, i + firstDigitLen, len)
+                    } else {
+                        var j = i + firstDigitLen
+                        while (j < len) {
+                            val ch = line[j]
+                            if (ch.code < 0x80) {
+                                if (ch in '0'..'9' || ch == '_') j++ else break
+                            } else {
+                                val dLen = hclDigitCharCountAt(line, j, len)
+                                if (dLen > 0) j += dLen else break
+                            }
+                        }
+                        val trailingWordLen = hclWordCharCountAt(line, j, len)
+                        if (trailingWordLen > 0) {
+                            i = skipHclWordChars(line, j + trailingWordLen, len)
+                        } else {
+                            var end = j
+                            if (j + 1 < len && line[j] == '.') {
+                                val fracFirstLen = hclDigitCharCountAt(line, j + 1, len)
+                                if (fracFirstLen > 0) {
+                                    var k = j + 1 + fracFirstLen
+                                    while (k < len) {
+                                        val ch = line[k]
+                                        if (ch.code < 0x80) {
+                                            if (ch in '0'..'9') k++ else break
+                                        } else {
+                                            val dLen = hclDigitCharCountAt(line, k, len)
+                                            if (dLen > 0) k += dLen else break
+                                        }
+                                    }
+                                    if (hclWordCharCountAt(line, k, len) == 0) {
+                                        end = k
+                                    }
+                                }
+                            }
+                            onToken(i, end, HclTokenKind.NUMBER)
+                            i = end
+                        }
+                    }
+                } else if (c.code >= 0x80 && Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(line[i + 1])) {
+                    i += 2
+                } else {
+                    i++
+                }
+            }
         }
     }
 }
