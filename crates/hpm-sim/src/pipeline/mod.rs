@@ -9,9 +9,12 @@ mod certificate;
 mod execute;
 mod fc10_guard;
 mod observe;
+mod prefetch;
 mod prestate;
 mod report;
 mod request;
+
+pub(crate) use prefetch::collect_bundle_prefetch_plan;
 
 pub use certificate::{
     CertifiedWaveSpendAttestation, SimulationOutcomeEvidence, compute_simulation_report_digest,
@@ -360,6 +363,37 @@ impl Simulator {
         }
     }
 
+    fn prefetch_batch_if_fork_db(
+        &self,
+        items: &[(
+            &LoweredBundle,
+            &SimulationRequest<'_>,
+            Option<&Range<usize>>,
+        )],
+    ) -> Result<(), SimError> {
+        let SimBackendDb::ErpcFork(db) = &self.backend else {
+            return Ok(());
+        };
+        let valid_pairs: Vec<(&LoweredBundle, &SimulationRequest<'_>)> = items
+            .iter()
+            .filter_map(|&(bundle, req, _)| {
+                validate_bundle_context(bundle, req, &self.backend)
+                    .is_ok()
+                    .then_some((bundle, req))
+            })
+            .collect();
+        if let Err(err) = db.prefetch_for_bundles(&valid_pairs) {
+            if matches!(err, SimError::ReorgDetected { .. }) {
+                return Err(err);
+            }
+            tracing::debug!(
+                error = %err,
+                "best-effort ErpcForkDb batch prefetch degraded; continuing with on-demand reads"
+            );
+        }
+        Ok(())
+    }
+
     /// Simulates a batch of candidate bundles, returning outputs in exact input order while
     /// executing multi-candidate batches deterministically across `std::thread::scope` workers.
     ///
@@ -398,6 +432,7 @@ impl Simulator {
                 })
                 .collect()
         } else {
+            self.prefetch_batch_if_fork_db(&items)?;
             let caches = BatchSimCaches::new();
             let desired_workers = self.batch_worker_count(&items);
             let worker_lease = SimWorkerBudgetLease::acquire_extra(
@@ -546,6 +581,18 @@ impl Simulator {
         // Step 1: Context pinning (including DB header binding & rejecting caller nonce overrides),
         // ExecutionId check (FC-01), Chain rules (FC-08), & Codehash/Proxy verification (FC-02).
         let execution_id = validate_bundle_context(bundle, req, &self.backend)?;
+        if caches.is_none()
+            && let SimBackendDb::ErpcFork(db) = &self.backend
+            && let Err(err) = db.prefetch_for_bundle(bundle, req)
+        {
+            if matches!(err, SimError::ReorgDetected { .. }) {
+                return Err(err);
+            }
+            tracing::debug!(
+                error = %err,
+                "best-effort ErpcForkDb bundle prefetch degraded; continuing with on-demand reads"
+            );
+        }
         let witness_pinning = if self.backend.pinned_header().is_some() {
             WitnessPinningStatus::Pinned
         } else {

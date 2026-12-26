@@ -1,7 +1,9 @@
 //! Pinned [`SnapshotHeader`] and concrete [`RpcError`] taxonomy for `hpm-rpc`.
 
+use std::collections::BTreeMap;
+
 use alloy_eips::{BlockId, RpcBlockHash};
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
 use hpm_domain::{BlockRef, Chain, DiagCode, UnavailableReason};
@@ -203,6 +205,16 @@ pub struct CanonicalReceipt {
     pub receipt: TransactionReceipt,
     /// Revalidated header matching the receipt's block hash and height.
     pub header: SnapshotHeader,
+}
+
+/// Batch-fetched EIP-1898 block-hash-pinned account states and storage words returned by
+/// [`crate::ErpcClient::prefetch_accounts_and_storage_pinned`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefetchedStateBatch {
+    /// Pinned `(balance, runtime_bytecode, nonce)` per requested account address.
+    pub accounts: BTreeMap<Address, (U256, Bytes, u64)>,
+    /// Pinned 32-byte storage words per requested `(address, slot)` pair.
+    pub storage: BTreeMap<(Address, U256), B256>,
 }
 
 /// Concrete error enum for `hpm-rpc` operations (zero `anyhow`, zero panics).

@@ -1359,6 +1359,7 @@
         "MulticallRequest",
         "MulticallResult",
         "PinnedGasQuote",
+        "PrefetchedStateBatch",
         "SnapshotHeader"
       ],
       "name": "hpm-rpc",
@@ -1366,7 +1367,7 @@
         "consts": 12,
         "enums": 6,
         "functions": 10,
-        "structs": 10,
+        "structs": 11,
         "traits": 0,
         "type_aliases": 0
       },

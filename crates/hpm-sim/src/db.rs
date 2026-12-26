@@ -15,11 +15,13 @@ use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
+use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
+use alloy_rpc_types_eth::TransactionRequest;
 use evm2::bytecode::Bytecode as Evm2Bytecode;
 use evm2::evm::{
     AccountChangeRef, AccountInfo as Evm2AccountInfo, DatabaseRef as Evm2DatabaseRef,
@@ -27,11 +29,13 @@ use evm2::evm::{
 };
 use hashbrown::hash_table::Entry as HashTableEntry;
 use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
-use hpm_rpc::{ErpcClient, PinnedGasQuote, SnapshotHeader};
+use hpm_execution_ir::LoweredBundle;
+use hpm_rpc::{ErpcClient, PinnedGasQuote, PrefetchedStateBatch, SnapshotHeader};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 
 use crate::error::SimError;
+use crate::pipeline::{SimulationRequest, collect_bundle_prefetch_plan};
 
 const CACHE_SHARDS: usize = 16;
 const CACHE_SHARD_MASK: u64 = 0x0f;
@@ -1602,6 +1606,8 @@ struct ForkStateCache {
     code_by_hash: ShardedMap<B256, SimBytecode>,
     storage: ShardedMap<(Address, U256), U256>,
     block_hashes: ShardedMap<u64, B256>,
+    prefetched_probes: ShardedMap<B256, ()>,
+    gas_quote: Mutex<(u64, Option<PinnedGasQuote>)>,
 }
 
 impl ForkStateCache {
@@ -1612,6 +1618,10 @@ impl ForkStateCache {
         // `basic_account` -> `code_by_hash` sequence never observes missing code after a clear.
         self.storage.clear();
         self.block_hashes.clear();
+        self.prefetched_probes.clear();
+        let mut quote = self.gas_quote.lock();
+        quote.0 = quote.0.wrapping_add(1);
+        quote.1 = None;
     }
 }
 
@@ -1628,6 +1638,11 @@ const ERPC_BRIDGE_MAX_PENDING_REQUESTS: usize = 256;
 type ReplyTx<T> = mpsc::SyncSender<Result<T, SimError>>;
 type KeyedWaiters<K, V> = Mutex<HashMap<K, Vec<ReplyTx<V>>>>;
 type SingletonWaiters<V> = Mutex<Vec<ReplyTx<V>>>;
+
+struct PrefetchRoundOutput {
+    state: Result<PrefetchedStateBatch, SimError>,
+    access_lists: Result<Vec<Option<AccessList>>, SimError>,
+}
 
 enum BridgeRequest {
     Basic {
@@ -1648,6 +1663,12 @@ enum BridgeRequest {
     },
     VerifyHeaderCanonical {
         reply: ReplyTx<()>,
+    },
+    PrefetchRound {
+        accounts: Vec<Address>,
+        storage: Vec<(Address, U256)>,
+        access_list_txs: Vec<TransactionRequest>,
+        reply: ReplyTx<PrefetchRoundOutput>,
     },
 }
 
@@ -1910,7 +1931,7 @@ fn dispatch_bridge_request(
             }) {
                 tokio::spawn(async move {
                     let res = if let Ok(_permit) = semaphore.acquire_owned().await {
-                        fetch_ancestor_block_hashes(&client, &header, number).await
+                        fetch_ancestor_block_hashes(&client, &header, &cache, number).await
                     } else {
                         Err(semaphore_closed_err(&header))
                     };
@@ -1926,24 +1947,39 @@ fn dispatch_bridge_request(
             }
         }
         BridgeRequest::PinnedGasQuote { reply } => {
-            if enqueue_singleton_waiter(&in_flight.gas_quote, reply) {
-                tokio::spawn(async move {
-                    let res = if let Ok(_permit) = semaphore.acquire_owned().await {
-                        client
-                            .fetch_pinned_gas_quote(&header)
-                            .await
-                            .map_err(|error| SimError::RpcUnavailable {
-                                chain: header.chain,
-                                block_hash: header.block_hash,
-                                reason: error.to_string(),
-                            })
-                    } else {
-                        Err(semaphore_closed_err(&header))
-                    };
-                    let waiters = core::mem::take(&mut *in_flight.gas_quote.lock());
-                    notify_waiters(waiters, res, |q| *q);
-                });
-            }
+            let start_gen = {
+                let mut waiters = in_flight.gas_quote.lock();
+                let cached_quote = cache.gas_quote.lock().1;
+                if let Some(cached) = cached_quote {
+                    drop(waiters);
+                    let _ = reply.send(Ok(cached));
+                    return;
+                }
+                let first = waiters.is_empty();
+                waiters.push(reply);
+                if !first {
+                    return;
+                }
+                cache.gas_quote.lock().0
+            };
+            tokio::spawn(async move {
+                let res = if let Ok(_permit) = semaphore.acquire_owned().await {
+                    client
+                        .fetch_pinned_gas_quote(&header)
+                        .await
+                        .map_err(|error| map_erpc_error(&header, error))
+                } else {
+                    Err(semaphore_closed_err(&header))
+                };
+                if let Ok(quote) = res {
+                    let mut cached = cache.gas_quote.lock();
+                    if cached.0 == start_gen {
+                        cached.1 = Some(quote);
+                    }
+                }
+                let waiters = core::mem::take(&mut *in_flight.gas_quote.lock());
+                notify_waiters(waiters, res, |q| *q);
+            });
         }
         BridgeRequest::VerifyHeaderCanonical { reply } => {
             if enqueue_singleton_waiter(&in_flight.verify_canonical, reply) {
@@ -1958,6 +1994,51 @@ fn dispatch_bridge_request(
                 });
             }
         }
+        BridgeRequest::PrefetchRound {
+            accounts,
+            storage,
+            access_list_txs,
+            reply,
+        } => {
+            tokio::spawn(async move {
+                let state_fut = async {
+                    if accounts.is_empty() && storage.is_empty() {
+                        return Ok(PrefetchedStateBatch::default());
+                    }
+                    client
+                        .prefetch_accounts_and_storage_pinned(&header, &accounts, &storage)
+                        .await
+                        .map_err(|err| map_erpc_error(&header, err))
+                };
+                let access_list_fut = async {
+                    if access_list_txs.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    client
+                        .create_access_lists_pinned_batch(&header, &access_list_txs)
+                        .await
+                        .map_err(|err| map_erpc_error(&header, err))
+                };
+                let (state, access_lists) = tokio::join!(state_fut, access_list_fut);
+                let _ = reply.send(Ok(PrefetchRoundOutput {
+                    state,
+                    access_lists,
+                }));
+            });
+        }
+    }
+}
+
+fn map_erpc_error(header: &SnapshotHeader, err: hpm_rpc::RpcError) -> SimError {
+    match err {
+        hpm_rpc::RpcError::ReorgDetected {
+            expected, observed, ..
+        } => SimError::ReorgDetected { expected, observed },
+        other => SimError::RpcUnavailable {
+            chain: header.chain,
+            block_hash: header.block_hash,
+            reason: other.to_string(),
+        },
     }
 }
 
@@ -1968,16 +2049,7 @@ async fn verify_header_canonical_pinned(
     client
         .verify_header_canonical(header)
         .await
-        .map_err(|e| match e {
-            hpm_rpc::RpcError::ReorgDetected {
-                expected, observed, ..
-            } => SimError::ReorgDetected { expected, observed },
-            other => SimError::RpcUnavailable {
-                chain: header.chain,
-                block_hash: header.block_hash,
-                reason: other.to_string(),
-            },
-        })
+        .map_err(|e| map_erpc_error(header, e))
 }
 
 async fn fetch_basic_pinned(
@@ -2045,12 +2117,17 @@ async fn fetch_storage_pinned(
     Ok(U256::from_be_bytes(word.0))
 }
 
-/// Resolves ancestor block hashes strictly by walking `parent_hash` links via
-/// `ErpcClient::fetch_block_by_hash` from the pinned `header` (`FC-08`: immune to block-number
-/// reorgs and never uses unpinned `eth_getBlockByNumber`!).
+/// Resolves ancestor block hashes with 100% `FC-08` reorg immunity via a speculative
+/// `eth_getBlockByNumber(target+1..=highest_missing, false)` JSON-RPC batch followed by strict
+/// local cryptographic `parent_hash` chain verification anchored at `header.parent_hash`.
+///
+/// Only if a block header is absent or any `parent_hash` link mismatches (e.g. a reorg occurred
+/// after pinning) does resolution fall back to exact `ErpcClient::fetch_block_by_hash` parent
+/// walking. Every verified intermediate ancestor hash is returned for O(1) cache population.
 async fn fetch_ancestor_block_hashes(
     client: &ErpcClient,
     header: &SnapshotHeader,
+    cache: &ForkStateCache,
     target_number: u64,
 ) -> Result<Vec<(u64, B256)>, SimError> {
     // EVM `BLOCKHASH(n)` is only defined for the last 256 ancestor blocks (`[H - 256, H - 1]`).
@@ -2068,15 +2145,43 @@ async fn fetch_ancestor_block_hashes(
     let mut cur_hash = header.parent_hash;
     chain_links.push((cur_number, cur_hash));
 
+    // Reuse any already-verified contiguous ancestor suffix in the cache.
     while cur_number > target_number {
+        let prev_num = cur_number.saturating_sub(1);
+        if let Some(prev_hash) = cache.block_hashes.get_copied(&prev_num) {
+            cur_number = prev_num;
+            cur_hash = prev_hash;
+            chain_links.push((cur_number, cur_hash));
+        } else {
+            break;
+        }
+    }
+    if cur_number == target_number {
+        return Ok(chain_links);
+    }
+
+    // Speculatively batch-fetch `(target_number + 1)..=cur_number` in 1 JSON-RPC array batch
+    // (at most 255 headers). Any error degrades gracefully to the exact parent-hash walk below.
+    let speculative = client
+        .fetch_headers_by_range_batch(header.chain, target_number.saturating_add(1)..=cur_number)
+        .await
+        .unwrap_or_default();
+
+    while cur_number > target_number {
+        if let Some(blk) = speculative.get(&cur_number)
+            && blk.block_number == cur_number
+            && blk.block_hash == cur_hash
+        {
+            cur_number = cur_number.saturating_sub(1);
+            cur_hash = blk.parent_hash;
+            chain_links.push((cur_number, cur_hash));
+            continue;
+        }
+
         let blk = client
             .fetch_block_by_hash(header.chain, cur_hash)
             .await
-            .map_err(|e| SimError::RpcUnavailable {
-                chain: header.chain,
-                block_hash: header.block_hash,
-                reason: e.to_string(),
-            })?;
+            .map_err(|e| map_erpc_error(header, e))?;
         if blk.block_number != cur_number {
             return Err(SimError::ReorgDetected {
                 expected: cur_hash,
@@ -2097,7 +2202,6 @@ struct ErpcForkInner {
     bridge: ErpcDbBridge,
     cache: Arc<ForkStateCache>,
     known_nonces: BTreeMap<Address, u64>,
-    gas_quote: Mutex<Option<PinnedGasQuote>>,
 }
 
 /// EIP-1898 block-hash-pinned RPC-only state database wrapping [`ErpcClient`].
@@ -2152,7 +2256,6 @@ impl ErpcForkDb {
                 bridge,
                 cache,
                 known_nonces,
-                gas_quote: Mutex::new(None),
             }),
         })
     }
@@ -2174,7 +2277,6 @@ impl ErpcForkDb {
     /// while retaining immutable content-addressed bytecodes (`TMPO19-24`).
     pub fn clear_cache(&self) {
         self.inner.cache.clear();
-        *self.inner.gas_quote.lock() = None;
     }
 
     /// Live-revalidates via `ErpcClient::verify_header_canonical` that this fork DB's pinned block
@@ -2204,8 +2306,8 @@ impl ErpcForkDb {
     }
 
     pub(crate) fn pinned_gas_quote(&self) -> Result<PinnedGasQuote, SimError> {
-        let mut cache = self.inner.gas_quote.lock();
-        if let Some(quote) = *cache {
+        let cached = self.inner.cache.gas_quote.lock().1;
+        if let Some(quote) = cached {
             return Ok(quote);
         }
         let rpc_error = |reason| SimError::RpcUnavailable {
@@ -2219,11 +2321,214 @@ impl ErpcForkDb {
             .tx
             .send(BridgeRequest::PinnedGasQuote { reply })
             .map_err(|error| rpc_error(error.to_string()))?;
-        let quote = result
+        result
             .recv()
-            .map_err(|error| rpc_error(error.to_string()))??;
-        *cache = Some(quote);
-        Ok(quote)
+            .map_err(|error| rpc_error(error.to_string()))?
+    }
+
+    /// Pre-warms this pinned fork cache for `bundle` and `req` before Step 1/2 execution by
+    /// batch-fetching all statically known addresses and proxy/system storage slots in parallel
+    /// with best-effort advisory `eth_createAccessList` hints, then batch-fetching every newly
+    /// discovered `(address, slots)` pinned to `self.header().eip1898_block_id()` and seeding via
+    /// [`Self::try_seed_account`] and [`Self::seed_storage`].
+    ///
+    /// Advisory `eth_createAccessList` failures or unsupported nodes degrade cleanly; any
+    /// unpredicted cold slot falls back seamlessly to on-demand EIP-1898 reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ReorgDetected`] if upstream reports the pinned block non-canonical, or
+    /// [`SimError::RpcUnavailable`] if pinned batch state retrieval or bridge IPC fails.
+    pub fn prefetch_for_bundle(
+        &self,
+        bundle: &LoweredBundle,
+        req: &SimulationRequest<'_>,
+    ) -> Result<(), SimError> {
+        self.prefetch_for_bundles(&[(bundle, req)])
+    }
+
+    /// Pre-warms this pinned fork cache across one or more candidate `(bundle, req)` pairs in a
+    /// single deduplicated two-round batch prefetch pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ReorgDetected`] if upstream reports the pinned block non-canonical, or
+    /// [`SimError::RpcUnavailable`] if pinned batch state retrieval or bridge IPC fails.
+    pub fn prefetch_for_bundles(
+        &self,
+        candidates: &[(&LoweredBundle, &SimulationRequest<'_>)],
+    ) -> Result<(), SimError> {
+        if candidates.is_empty() || self.has_nonce_overrides() {
+            return Ok(());
+        }
+
+        let plan = collect_bundle_prefetch_plan(candidates, &self.inner.header);
+
+        let uncached_accounts: Vec<Address> = plan
+            .accounts
+            .into_iter()
+            .filter(|addr| self.inner.cache.accounts.get_with(addr, |_| ()).is_none())
+            .collect();
+        let uncached_storage: Vec<(Address, U256)> = plan
+            .storage
+            .into_iter()
+            .filter(|key| self.inner.cache.storage.get_copied(key).is_none())
+            .collect();
+
+        let mut probe_hashes: Vec<B256> = Vec::with_capacity(plan.access_list_probes.len());
+        let mut probe_txs: Vec<TransactionRequest> =
+            Vec::with_capacity(plan.access_list_probes.len());
+        for (hash, tx_req) in plan.access_list_probes {
+            if self
+                .inner
+                .cache
+                .prefetched_probes
+                .get_copied(&hash)
+                .is_none()
+            {
+                probe_hashes.push(hash);
+                probe_txs.push(tx_req);
+            }
+        }
+
+        if uncached_accounts.is_empty() && uncached_storage.is_empty() && probe_txs.is_empty() {
+            return Ok(());
+        }
+
+        let round1 = self.send_prefetch_round(uncached_accounts, uncached_storage, probe_txs)?;
+        let mut discovered_accounts: BTreeSet<Address> = BTreeSet::new();
+        let mut discovered_storage: BTreeSet<(Address, U256)> = BTreeSet::new();
+        let mut first_non_reorg_err: Option<SimError> = None;
+
+        match round1.state {
+            Ok(batch) => self.seed_prefetched_batch(&batch, &mut discovered_accounts),
+            Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
+            Err(err) => first_non_reorg_err = Some(err),
+        }
+
+        match round1.access_lists {
+            Ok(lists) => {
+                for hash in probe_hashes {
+                    self.inner.cache.prefetched_probes.insert(hash, ());
+                }
+                for list in lists.into_iter().flatten() {
+                    for item in list.0 {
+                        discovered_accounts.insert(item.address);
+                        for key in item.storage_keys {
+                            discovered_storage.insert((item.address, U256::from_be_bytes(key.0)));
+                        }
+                    }
+                }
+            }
+            Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
+            Err(_) => {}
+        }
+
+        for key in plan.proxy_address_slots {
+            if let Some(word) = self.inner.cache.storage.get_copied(&key) {
+                let target = Address::from_word(B256::from(word.to_be_bytes::<32>()));
+                if !target.is_zero() {
+                    discovered_accounts.insert(target);
+                }
+            }
+        }
+
+        let round2_accounts: Vec<Address> = discovered_accounts
+            .into_iter()
+            .filter(|addr| self.inner.cache.accounts.get_with(addr, |_| ()).is_none())
+            .collect();
+        let round2_storage: Vec<(Address, U256)> = discovered_storage
+            .into_iter()
+            .filter(|key| self.inner.cache.storage.get_copied(key).is_none())
+            .collect();
+
+        if !round2_accounts.is_empty() || !round2_storage.is_empty() {
+            let round2 = self.send_prefetch_round(round2_accounts, round2_storage, Vec::new())?;
+            match round2.state {
+                Ok(batch) => self.seed_prefetched_batch(&batch, &mut BTreeSet::new()),
+                Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
+                Err(err) => {
+                    if first_non_reorg_err.is_none() {
+                        first_non_reorg_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_non_reorg_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn send_prefetch_round(
+        &self,
+        accounts: Vec<Address>,
+        storage: Vec<(Address, U256)>,
+        access_list_txs: Vec<TransactionRequest>,
+    ) -> Result<PrefetchRoundOutput, SimError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.inner
+            .bridge
+            .tx
+            .send(BridgeRequest::PrefetchRound {
+                accounts,
+                storage,
+                access_list_txs,
+                reply: reply_tx,
+            })
+            .map_err(|e| SimError::RpcUnavailable {
+                chain: self.inner.header.chain,
+                block_hash: self.inner.header.block_hash,
+                reason: format!("eRPC bridge channel closed: {e}"),
+            })?;
+        reply_rx.recv().map_err(|e| SimError::RpcUnavailable {
+            chain: self.inner.header.chain,
+            block_hash: self.inner.header.block_hash,
+            reason: format!("eRPC bridge reply dropped: {e}"),
+        })?
+    }
+
+    fn seed_prefetched_batch(
+        &self,
+        batch: &PrefetchedStateBatch,
+        discovered_accounts: &mut BTreeSet<Address>,
+    ) {
+        for (&addr, (balance, code_bytes, nonce)) in &batch.accounts {
+            if !code_bytes.is_empty() {
+                if let Some(target) = hpm_registry::extract_eip1167_clone_target(code_bytes)
+                    && !target.is_zero()
+                {
+                    discovered_accounts.insert(target);
+                }
+                if code_bytes.len() == 23
+                    && let Some(delegate) = hpm_registry::extract_eip7702_delegate(code_bytes)
+                    && !delegate.is_zero()
+                {
+                    discovered_accounts.insert(delegate);
+                }
+                let code_hash = keccak256(code_bytes);
+                let bytecode = SimBytecode::from_stored(Bytes(bytes::Bytes::clone(code_bytes)));
+                bytecode.seed_verified_hash(code_hash);
+                let info = SimAccountInfo::new(*balance, *nonce, code_hash, Some(bytecode));
+                let _ = self.try_seed_account(addr, info);
+            } else if balance.is_zero() && *nonce == 0 {
+                if self.inner.header.chain == hpm_domain::Chain::Base
+                    && addr == crate::chain_rules::BASE_L1_BLOCK_PREDEPLOY
+                {
+                    let _ = self.try_seed_account(addr, SimAccountInfo::empty());
+                } else {
+                    // TMPO19-13/19: non-existent account cached as `None`, never `Some(empty)`.
+                    self.inner.cache.accounts.insert(addr, None);
+                }
+            } else {
+                let info = SimAccountInfo::new(*balance, *nonce, KECCAK256_EMPTY, None);
+                let _ = self.try_seed_account(addr, info);
+            }
+        }
+        for (&(addr, slot), &word) in &batch.storage {
+            self.seed_storage(addr, slot, U256::from_be_bytes(word.0));
+        }
     }
 
     /// Pre-warms the snapshot cache with a known account state (e.g., prefetched via `Multicall3`),
@@ -2971,5 +3276,162 @@ mod tests {
                 .is_none(),
             "storage cache must be cleared"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "concurrency test spawns a delayed loopback RPC server and verifies lock-free recv, coalescing, and clear_cache generation safety"
+    )]
+    fn pinned_gas_quote_does_not_hold_lock_across_recv_and_coalesces_concurrent_workers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let header = SnapshotHeader {
+            chain: hpm_domain::Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xBB),
+            state_root: B256::repeat_byte(0xCC),
+            timestamp: 1_800_000_000,
+            base_fee_per_gas: 2_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x11)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("set nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let quote_requests = Arc::new(AtomicUsize::new(0));
+        let quote_requests_srv = Arc::clone(&quote_requests);
+        let in_flight_entered = Arc::new(AtomicBool::new(false));
+        let in_flight_entered_srv = Arc::clone(&in_flight_entered);
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let mut buf = [0u8; 4_096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req_v: serde_json::Value =
+                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                let id = req_v
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!(1));
+                let method = req_v
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if method == "eth_maxPriorityFeePerGas" {
+                    quote_requests_srv.fetch_add(1, Ordering::AcqRel);
+                    in_flight_entered_srv.store(true, Ordering::Release);
+                    // Hold the response open so concurrent callers and `clear_cache()` overlap
+                    // with `recv()`.
+                    thread::sleep(Duration::from_millis(150));
+                }
+                let resp_body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": "0x3b9aca00"
+                })
+                .to_string();
+                let frame = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(frame.as_bytes());
+            }
+        });
+
+        let cfg = hpm_rpc::ErpcConfig::from_base_url(
+            &format!("http://127.0.0.1:{port}"),
+            &[header.chain],
+        )
+        .expect("erpc config");
+        let client = Arc::new(ErpcClient::new(cfg).expect("erpc client"));
+        let fork_db = ErpcForkDb::new(client, header, BTreeMap::new()).expect("fork db");
+
+        // 1. Launch 8 concurrent `pinned_gas_quote()` callers; while their RPC is sleeping for
+        //    150ms inside `recv()`, `clear_cache()` MUST acquire `gas_quote` lock immediately
+        //    (proving the lock is NOT held across `recv()`), and all 8 workers MUST coalesce into
+        //    exactly ONE upstream RPC request!
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut clear_elapsed = Duration::MAX;
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let db = fork_db.share();
+                let b = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    b.wait();
+                    db.pinned_gas_quote().expect("coalesced gas quote")
+                }));
+            }
+
+            while !in_flight_entered.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let t0 = Instant::now();
+            fork_db.clear_cache();
+            clear_elapsed = t0.elapsed();
+
+            for handle in handles {
+                let quote = handle.join().expect("worker joined");
+                assert_eq!(
+                    quote.priority_fee_wei, 1_000_000_000,
+                    "all coalesced workers must receive exact priority fee"
+                );
+                assert_eq!(
+                    quote.base_fee_wei, header.base_fee_per_gas,
+                    "all coalesced workers must receive pinned base fee"
+                );
+            }
+        });
+
+        assert!(
+            clear_elapsed < Duration::from_millis(80),
+            "clear_cache() took {clear_elapsed:?}; gas_quote lock must NOT be held across recv()"
+        );
+        assert_eq!(
+            quote_requests.load(Ordering::Acquire),
+            1,
+            "8 concurrent gas_quote workers must coalesce into exactly 1 upstream RPC call"
+        );
+        assert!(
+            fork_db.inner.cache.gas_quote.lock().1.is_none(),
+            "in-flight fetch started before clear_cache() must not overwrite post-clear empty cache"
+        );
+
+        // 2. Subsequent fetch populates the cache cleanly, and repeated reads hit cache with 0 RPCs.
+        let q1 = fork_db.pinned_gas_quote().expect("second fetch");
+        assert_eq!(
+            quote_requests.load(Ordering::Acquire),
+            2,
+            "post-clear fetch issues one fresh upstream request"
+        );
+        let q2 = fork_db.pinned_gas_quote().expect("cached hit");
+        assert_eq!(q1, q2, "cached gas quote must match");
+        assert_eq!(
+            quote_requests.load(Ordering::Acquire),
+            2,
+            "cached gas quote read must issue zero additional RPC requests"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 }

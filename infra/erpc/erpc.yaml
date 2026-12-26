@@ -163,6 +163,7 @@ projects:
         - "eth_blockNumber"
         - "eth_call"
         - "eth_chainId"
+        - "eth_createAccessList"
         - "eth_estimateGas"
         - "eth_feeHistory"
         - "eth_gasPrice"

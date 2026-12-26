@@ -36,5 +36,6 @@ pub use multicall::{
     encode_aggregate3_call, estimated_aggregate3_calldata_bytes, partition_multicall_batches,
 };
 pub use types::{
-    CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, RollupDaModel, RpcError, SnapshotHeader,
+    CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
+    RpcError, SnapshotHeader,
 };

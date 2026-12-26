@@ -10,10 +10,11 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy_eips::eip2930::AccessList;
 use alloy_eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
 use alloy_json_rpc::{RpcRecv, RpcSend};
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U64, U256};
-use alloy_rpc_client::RpcClient;
+use alloy_rpc_client::{RpcClient, Waiter};
 use alloy_rpc_types_eth::{
     Block, FeeHistory, Filter, FilterBlockOption, Header, Log, TransactionInput,
     TransactionReceipt, TransactionRequest,
@@ -37,8 +38,16 @@ use crate::multicall::{
     verify_block_context,
 };
 use crate::types::{
-    CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, RollupDaModel, RpcError, SnapshotHeader,
+    CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
+    RpcError, SnapshotHeader,
 };
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdvisoryAccessListResponse {
+    #[serde(default)]
+    access_list: AccessList,
+}
 
 #[derive(Debug, Deserialize)]
 struct BlockWithTransactions {
@@ -90,6 +99,22 @@ const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
 /// [`ErpcClient::multicall3_pinned_concurrent`] and
 /// [`ErpcClient::multicall3_pinned_checked_concurrent`].
 pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
+
+/// Maximum JSON-RPC sub-calls packed into one chunked state-prefetch array batch.
+const PREFETCH_JSON_RPC_BATCH_MAX_CALLS: usize = 256;
+
+/// Maximum JSON-RPC sub-calls packed into one advisory `eth_createAccessList` array batch.
+const ACCESS_LIST_BATCH_MAX_CALLS: usize = 64;
+
+/// Maximum concurrent in-flight JSON-RPC array batches issued by prefetch helpers.
+const PREFETCH_MAX_CONCURRENT_BATCHES: usize = 8;
+
+/// Bounded concurrency used when JSON-RPC array batching is unavailable and prefetch falls back
+/// to individual pinned RPC calls.
+const PREFETCH_SINGLE_FALLBACK_CONCURRENCY: usize = 24;
+
+/// Maximum `eth_getBlockByNumber` sub-calls packed into one speculative header-batch request.
+const BLOCK_HEADER_BATCH_MAX_CALLS: usize = 256;
 
 /// Bounded concurrent disjoint block-range windows scanned by [`ErpcClient::get_logs_adaptive`]
 /// once the remaining scan span exceeds the single-window ramp-up threshold.
@@ -256,6 +281,7 @@ pub struct ErpcClient {
     rpc_semaphore: Arc<Semaphore>,
     log_scan_semaphore: Arc<Semaphore>,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
+    access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     telemetry: ClientTelemetryCounters,
 }
 
@@ -306,6 +332,7 @@ impl ErpcClient {
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
+            access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             telemetry: ClientTelemetryCounters::default(),
         })
     }
@@ -321,6 +348,21 @@ impl ErpcClient {
 
     fn disable_json_rpc_batch(&self, chain: Chain) {
         if let Some(flag) = self.batch_supported.get(chain_slot(chain)) {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` while advisory `eth_createAccessList` prefetch hints are enabled for `chain`
+    /// (auto-disables cleanly if the upstream explicitly reports the method unsupported).
+    #[must_use]
+    pub fn is_access_list_supported(&self, chain: Chain) -> bool {
+        self.access_list_supported
+            .get(chain_slot(chain))
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn disable_access_list(&self, chain: Chain) {
+        if let Some(flag) = self.access_list_supported.get(chain_slot(chain)) {
             flag.store(false, Ordering::Release);
         }
     }
@@ -2132,6 +2174,847 @@ impl ErpcClient {
         Err(BatchAccountError::BatchUnsupported)
     }
 
+    /// Executes a best-effort advisory `eth_createAccessList` call pinned to `header`'s EIP-1898
+    /// `block_hash` (`requireCanonical: true`).
+    ///
+    /// The returned [`AccessList`] is strictly a prefetch hint and is NEVER trusted for execution
+    /// semantics, gas accounting, or verification (`FC-08`). Returns `Ok(None)` when the upstream
+    /// does not support `eth_createAccessList`, returns `null`, or rejects the call; returns
+    /// [`RpcError::ReorgDetected`] only if upstream explicitly reports the pinned block
+    /// non-canonical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`] or [`RpcError::ReorgDetected`].
+    pub async fn create_access_list_pinned(
+        &self,
+        header: &SnapshotHeader,
+        request: &TransactionRequest,
+    ) -> Result<Option<AccessList>, RpcError> {
+        let _ = self.client_for(header.chain)?;
+        if !self.is_access_list_supported(header.chain) {
+            return Ok(None);
+        }
+        let params = (request, header.eip1898_block_id());
+        let res: Result<Option<AdvisoryAccessListResponse>, RpcError> =
+            retry_pinned_read(|| self.request(header.chain, "eth_createAccessList", &params)).await;
+        match res {
+            Ok(Some(resp)) => Ok(Some(resp.access_list)),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                let mapped = err.map_pinned_canonicality(header.chain, header.block_hash);
+                if matches!(mapped, RpcError::ReorgDetected { .. }) {
+                    return Err(mapped);
+                }
+                if let RpcError::RpcCallFailed { ref detail, .. } = mapped
+                    && is_method_unsupported_detail(detail)
+                {
+                    self.disable_access_list(header.chain);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Executes best-effort advisory `eth_createAccessList` calls for `requests` pinned to
+    /// `header`'s EIP-1898 `block_hash` (`requireCanonical: true`), using chunked JSON-RPC array
+    /// batches (up to 64 calls per batch, up to 8 concurrent batches) when supported and falling
+    /// back transparently to bounded concurrent single requests when batching is unavailable.
+    ///
+    /// Returned entries align 1:1 with `requests`; unsupported or reverted calls resolve to
+    /// `None` without failing the batch. Only [`RpcError::UnconfiguredChain`] and
+    /// [`RpcError::ReorgDetected`] fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`] or [`RpcError::ReorgDetected`].
+    pub async fn create_access_lists_pinned_batch(
+        &self,
+        header: &SnapshotHeader,
+        requests: &[TransactionRequest],
+    ) -> Result<Vec<Option<AccessList>>, RpcError> {
+        let _ = self.client_for(header.chain)?;
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.is_access_list_supported(header.chain) {
+            return Ok((0..requests.len()).map(|_| None).collect());
+        }
+        if let [single] = requests {
+            return Ok(vec![self.create_access_list_pinned(header, single).await?]);
+        }
+
+        let mut results: Vec<Option<AccessList>> = (0..requests.len()).map(|_| None).collect();
+        let mut fallback_indices: Vec<usize> = Vec::new();
+
+        if self.is_json_rpc_batch_supported(header.chain) {
+            let mut chunks: Vec<RangeInclusive<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < requests.len() {
+                let end = start
+                    .saturating_add(ACCESS_LIST_BATCH_MAX_CALLS)
+                    .min(requests.len())
+                    .saturating_sub(1);
+                chunks.push(start..=end);
+                start = end.saturating_add(1);
+            }
+
+            let mut stream = stream::iter(chunks)
+                .map(|range| self.execute_access_list_batch_chunk(header, requests, range))
+                .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
+
+            while let Some(chunk_res) = stream.next().await {
+                match chunk_res {
+                    Ok(AccessListChunkOutcome::Completed(pairs)) => {
+                        for (idx, list) in pairs {
+                            if let Some(slot) = results.get_mut(idx) {
+                                *slot = Some(list);
+                            }
+                        }
+                    }
+                    Ok(AccessListChunkOutcome::BatchUnsupported { partial, remaining }) => {
+                        for (idx, list) in partial {
+                            if let Some(slot) = results.get_mut(idx) {
+                                *slot = Some(list);
+                            }
+                        }
+                        fallback_indices.extend(remaining);
+                    }
+                    Err(err) => {
+                        drop(stream);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            fallback_indices.extend(0..requests.len());
+        }
+
+        if !fallback_indices.is_empty() && self.is_access_list_supported(header.chain) {
+            // Probe the first fallback item so an unsupported upstream flips
+            // `access_list_supported = false` in a single round-trip.
+            let mut iter = fallback_indices.into_iter();
+            if let Some(first_idx) = iter.next()
+                && let Some(first_req) = requests.get(first_idx)
+            {
+                let first = self.create_access_list_pinned(header, first_req).await?;
+                if let Some(slot) = results.get_mut(first_idx) {
+                    *slot = first;
+                }
+            }
+            if self.is_access_list_supported(header.chain) {
+                let mut single_stream = stream::iter(iter)
+                    .map(|idx| async move {
+                        let Some(req) = requests.get(idx) else {
+                            return Ok::<(usize, Option<AccessList>), RpcError>((idx, None));
+                        };
+                        let res = self.create_access_list_pinned(header, req).await?;
+                        Ok((idx, res))
+                    })
+                    .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
+                while let Some(item) = single_stream.next().await {
+                    let (idx, opt_list) = item?;
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = opt_list;
+                    }
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn send_batch_with_permit(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        batch: alloy_rpc_client::BatchRequest<'_>,
+    ) -> Result<(), RpcError> {
+        let _permit = self
+            .rpc_semaphore
+            .acquire()
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail: format!("rpc concurrency semaphore closed: {e}"),
+            })?;
+        batch.send().await.map_err(|err| RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: err.to_string(),
+        })
+    }
+
+    async fn execute_access_list_batch_chunk(
+        &self,
+        header: &SnapshotHeader,
+        requests: &[TransactionRequest],
+        range: RangeInclusive<usize>,
+    ) -> Result<AccessListChunkOutcome, RpcError> {
+        let chain = header.chain;
+        let client = self.client_for(chain)?;
+        let block_id = header.eip1898_block_id();
+        let mut pending: Vec<usize> = range.collect();
+        let mut collected: Vec<(usize, AccessList)> = Vec::new();
+
+        for attempt in 1_u64..=4 {
+            if pending.is_empty() || !self.is_access_list_supported(chain) {
+                break;
+            }
+            let mut batch = client.new_batch();
+            let mut waiters: Vec<(usize, Waiter<Option<AdvisoryAccessListResponse>>)> =
+                Vec::with_capacity(pending.len());
+            for &idx in &pending {
+                let Some(tx_req) = requests.get(idx) else {
+                    continue;
+                };
+                if let Ok(waiter) = batch.add_call::<_, Option<AdvisoryAccessListResponse>>(
+                    "eth_createAccessList",
+                    &(tx_req, block_id),
+                ) {
+                    waiters.push((idx, waiter));
+                }
+            }
+            if waiters.is_empty() {
+                break;
+            }
+
+            if let Err(rpc_err) = self
+                .send_batch_with_permit(chain, "eth_createAccessList", batch)
+                .await
+            {
+                if let RpcError::RpcCallFailed { ref detail, .. } = rpc_err
+                    && is_json_rpc_batch_unsupported_error(detail)
+                {
+                    return Ok(AccessListChunkOutcome::BatchUnsupported {
+                        partial: collected,
+                        remaining: pending,
+                    });
+                }
+                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
+                if matches!(mapped, RpcError::ReorgDetected { .. }) {
+                    return Err(mapped);
+                }
+                if attempt <= 3 && mapped.can_retry_pinned_read() {
+                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+                    continue;
+                }
+                break;
+            }
+
+            let mut retry_next: Vec<usize> = Vec::new();
+            for (pos, (idx, waiter)) in waiters.into_iter().enumerate() {
+                match waiter.await {
+                    Ok(Some(resp)) => collected.push((idx, resp.access_list)),
+                    Ok(None) => {}
+                    Err(err) => {
+                        let detail = err.to_string();
+                        if is_json_rpc_batch_unsupported_error(&detail) {
+                            let mut remaining = retry_next;
+                            if let Some(rest) = pending.get(pos..) {
+                                remaining.extend_from_slice(rest);
+                            }
+                            return Ok(AccessListChunkOutcome::BatchUnsupported {
+                                partial: collected,
+                                remaining,
+                            });
+                        }
+                        let mapped = RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_createAccessList",
+                            detail,
+                        }
+                        .map_pinned_canonicality(chain, header.block_hash);
+                        if matches!(mapped, RpcError::ReorgDetected { .. }) {
+                            return Err(mapped);
+                        }
+                        if let RpcError::RpcCallFailed { ref detail, .. } = mapped
+                            && is_method_unsupported_detail(detail)
+                        {
+                            self.disable_access_list(chain);
+                            continue;
+                        }
+                        if attempt <= 3 && mapped.can_retry_pinned_read() {
+                            retry_next.push(idx);
+                        }
+                    }
+                }
+            }
+
+            if retry_next.is_empty() {
+                break;
+            }
+            pending = retry_next;
+            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+        }
+
+        Ok(AccessListChunkOutcome::Completed(collected))
+    }
+
+    /// Batch-fetches `(balance, code, nonce)` for every unique address in `accounts` and storage
+    /// words for every unique `(address, slot)` in `storage`, strictly pinned to `header`'s
+    /// EIP-1898 `block_hash` (`requireCanonical: true`).
+    ///
+    /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
+    /// in-flight batches and per-item partial retry for transient lagging-replica errors. If the
+    /// upstream rejects JSON-RPC array batches, batching is cleanly disabled for `header.chain`
+    /// and remaining items transparently fall back to bounded concurrent single pinned reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::ReorgDetected`], or
+    /// [`RpcError::RpcCallFailed`].
+    pub async fn prefetch_accounts_and_storage_pinned(
+        &self,
+        header: &SnapshotHeader,
+        accounts: &[Address],
+        storage: &[(Address, U256)],
+    ) -> Result<PrefetchedStateBatch, RpcError> {
+        let _ = self.client_for(header.chain)?;
+        if accounts.is_empty() && storage.is_empty() {
+            return Ok(PrefetchedStateBatch::default());
+        }
+
+        let unique_accounts: BTreeSet<Address> = accounts.iter().copied().collect();
+        let unique_storage: BTreeSet<(Address, U256)> = storage.iter().copied().collect();
+
+        let mut items: Vec<PrefetchRpcItem> = Vec::with_capacity(
+            unique_accounts
+                .len()
+                .saturating_mul(3)
+                .saturating_add(unique_storage.len()),
+        );
+        for &addr in &unique_accounts {
+            items.push(PrefetchRpcItem::Balance(addr));
+            items.push(PrefetchRpcItem::Code(addr));
+            items.push(PrefetchRpcItem::Nonce(addr));
+        }
+        for &(addr, slot) in &unique_storage {
+            items.push(PrefetchRpcItem::Storage(addr, slot));
+        }
+
+        let mut acc = PrefetchChunkResults::default();
+        let mut fallback_items: Vec<PrefetchRpcItem> = Vec::new();
+
+        if self.is_json_rpc_batch_supported(header.chain) {
+            let chunk_count = items.len().div_ceil(PREFETCH_JSON_RPC_BATCH_MAX_CALLS);
+            let items_ref = items.as_slice();
+            let mut stream = stream::iter(0..chunk_count)
+                .map(|idx| async move {
+                    let start = idx.saturating_mul(PREFETCH_JSON_RPC_BATCH_MAX_CALLS);
+                    let end = start
+                        .saturating_add(PREFETCH_JSON_RPC_BATCH_MAX_CALLS)
+                        .min(items_ref.len());
+                    let chunk = items_ref.get(start..end).unwrap_or_default();
+                    self.execute_prefetch_batch_chunk(header, chunk).await
+                })
+                .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
+
+            while let Some(chunk_res) = stream.next().await {
+                match chunk_res {
+                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
+                    Ok(PrefetchChunkOutcome::BatchUnsupported { partial, remaining }) => {
+                        self.disable_json_rpc_batch(header.chain);
+                        acc.merge(partial);
+                        fallback_items.extend(remaining);
+                    }
+                    Err(err) => {
+                        drop(stream);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            fallback_items = items;
+        }
+
+        if !fallback_items.is_empty() {
+            let single_part = self
+                .execute_prefetch_single_fallback(header, fallback_items)
+                .await?;
+            acc.merge(single_part);
+        }
+
+        let mut batch = PrefetchedStateBatch {
+            accounts: BTreeMap::new(),
+            storage: acc.storage,
+        };
+        for addr in unique_accounts {
+            let (Some(bal), Some(code), Some(nonce)) = (
+                acc.balances.remove(&addr),
+                acc.codes.remove(&addr),
+                acc.nonces.remove(&addr),
+            ) else {
+                return Err(RpcError::RpcCallFailed {
+                    chain: header.chain,
+                    method: "prefetch_accounts_and_storage_pinned",
+                    detail: format!("incomplete prefetched account state for {addr}"),
+                });
+            };
+            batch.accounts.insert(addr, (bal, code, nonce));
+        }
+        Ok(batch)
+    }
+
+    fn enqueue_prefetch_waiters(
+        chain: Chain,
+        block_id: BlockId,
+        batch: &mut alloy_rpc_client::BatchRequest<'_>,
+        pending: &[PrefetchRpcItem],
+    ) -> Result<Vec<PrefetchWaiter>, RpcError> {
+        let mut waiters = Vec::with_capacity(pending.len());
+        for &item in pending {
+            let waiter = match item {
+                PrefetchRpcItem::Balance(addr) => PrefetchWaiter::Balance(
+                    addr,
+                    batch
+                        .add_call::<_, U256>("eth_getBalance", &(addr, block_id))
+                        .map_err(|err| RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getBalance",
+                            detail: err.to_string(),
+                        })?,
+                ),
+                PrefetchRpcItem::Code(addr) => PrefetchWaiter::Code(
+                    addr,
+                    batch
+                        .add_call::<_, AlloyBytes>("eth_getCode", &(addr, block_id))
+                        .map_err(|err| RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getCode",
+                            detail: err.to_string(),
+                        })?,
+                ),
+                PrefetchRpcItem::Nonce(addr) => PrefetchWaiter::Nonce(
+                    addr,
+                    batch
+                        .add_call::<_, U64>("eth_getTransactionCount", &(addr, block_id))
+                        .map_err(|err| RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getTransactionCount",
+                            detail: err.to_string(),
+                        })?,
+                ),
+                PrefetchRpcItem::Storage(addr, slot) => PrefetchWaiter::Storage(
+                    addr,
+                    slot,
+                    batch
+                        .add_call::<_, B256>("eth_getStorageAt", &(addr, slot, block_id))
+                        .map_err(|err| RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getStorageAt",
+                            detail: err.to_string(),
+                        })?,
+                ),
+            };
+            waiters.push(waiter);
+        }
+        Ok(waiters)
+    }
+
+    async fn resolve_prefetch_waiter(
+        &self,
+        chain: Chain,
+        waiter: PrefetchWaiter,
+        collected: &mut PrefetchChunkResults,
+    ) -> Option<(PrefetchRpcItem, RpcError)> {
+        match waiter {
+            PrefetchWaiter::Balance(addr, w) => match w.await {
+                Ok(bal) => {
+                    collected.balances.insert(addr, bal);
+                    None
+                }
+                Err(err) => Some((
+                    PrefetchRpcItem::Balance(addr),
+                    RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getBalance",
+                        detail: err.to_string(),
+                    },
+                )),
+            },
+            PrefetchWaiter::Code(addr, w) => match w.await {
+                Ok(code) => {
+                    self.telemetry.inc_code_cache_misses();
+                    collected.codes.insert(addr, code.0);
+                    None
+                }
+                Err(err) => Some((
+                    PrefetchRpcItem::Code(addr),
+                    RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getCode",
+                        detail: err.to_string(),
+                    },
+                )),
+            },
+            PrefetchWaiter::Nonce(addr, w) => match w.await {
+                Ok(nonce) => {
+                    collected.nonces.insert(addr, nonce.to::<u64>());
+                    None
+                }
+                Err(err) => Some((
+                    PrefetchRpcItem::Nonce(addr),
+                    RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail: err.to_string(),
+                    },
+                )),
+            },
+            PrefetchWaiter::Storage(addr, slot, w) => match w.await {
+                Ok(word) => {
+                    collected.storage.insert((addr, slot), word);
+                    None
+                }
+                Err(err) => Some((
+                    PrefetchRpcItem::Storage(addr, slot),
+                    RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getStorageAt",
+                        detail: err.to_string(),
+                    },
+                )),
+            },
+        }
+    }
+
+    async fn execute_prefetch_batch_chunk(
+        &self,
+        header: &SnapshotHeader,
+        initial: &[PrefetchRpcItem],
+    ) -> Result<PrefetchChunkOutcome, RpcError> {
+        let chain = header.chain;
+        let client = self.client_for(chain)?;
+        let block_id = header.eip1898_block_id();
+        let mut pending: Vec<PrefetchRpcItem> = initial.to_vec();
+        let mut collected = PrefetchChunkResults::default();
+
+        for attempt in 1_u64..=4 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut batch = client.new_batch();
+            let waiters = Self::enqueue_prefetch_waiters(chain, block_id, &mut batch, &pending)?;
+
+            if let Err(rpc_err) = self
+                .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
+                .await
+            {
+                if is_batch_fallback_error(&rpc_err) {
+                    return Ok(PrefetchChunkOutcome::BatchUnsupported {
+                        partial: collected,
+                        remaining: pending,
+                    });
+                }
+                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
+                if matches!(mapped, RpcError::ReorgDetected { .. }) {
+                    return Err(mapped);
+                }
+                if attempt <= 3 && mapped.can_retry_pinned_read() {
+                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+                    continue;
+                }
+                return Err(mapped);
+            }
+
+            let mut retry_next: Vec<PrefetchRpcItem> = Vec::new();
+            for (pos, waiter) in waiters.into_iter().enumerate() {
+                let Some((failed_item, rpc_err)) = self
+                    .resolve_prefetch_waiter(chain, waiter, &mut collected)
+                    .await
+                else {
+                    continue;
+                };
+                if is_batch_fallback_error(&rpc_err) {
+                    let mut remaining = retry_next;
+                    if let Some(rest) = pending.get(pos..) {
+                        remaining.extend_from_slice(rest);
+                    }
+                    return Ok(PrefetchChunkOutcome::BatchUnsupported {
+                        partial: collected,
+                        remaining,
+                    });
+                }
+                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
+                if matches!(mapped, RpcError::ReorgDetected { .. }) {
+                    return Err(mapped);
+                }
+                if attempt <= 3 && mapped.can_retry_pinned_read() {
+                    retry_next.push(failed_item);
+                } else {
+                    return Err(mapped);
+                }
+            }
+
+            if retry_next.is_empty() {
+                return Ok(PrefetchChunkOutcome::Completed(collected));
+            }
+            pending = retry_next;
+            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+        }
+
+        if pending.is_empty() {
+            Ok(PrefetchChunkOutcome::Completed(collected))
+        } else {
+            Err(RpcError::RpcCallFailed {
+                chain,
+                method: "prefetch_accounts_and_storage_pinned",
+                detail: format!(
+                    "exhausted retries for {} pinned prefetch RPC items",
+                    pending.len()
+                ),
+            })
+        }
+    }
+
+    async fn execute_prefetch_single_fallback(
+        &self,
+        header: &SnapshotHeader,
+        items: Vec<PrefetchRpcItem>,
+    ) -> Result<PrefetchChunkResults, RpcError> {
+        let mut results = PrefetchChunkResults::default();
+        let mut stream = stream::iter(items)
+            .map(|item| async move {
+                let value = match item {
+                    PrefetchRpcItem::Balance(addr) => PrefetchSingleValue::Balance(
+                        addr,
+                        self.get_balance_pinned(header, addr).await?,
+                    ),
+                    PrefetchRpcItem::Code(addr) => PrefetchSingleValue::Code(
+                        addr,
+                        self.get_code_pinned_uncached(header, addr).await?,
+                    ),
+                    PrefetchRpcItem::Nonce(addr) => PrefetchSingleValue::Nonce(
+                        addr,
+                        self.get_transaction_count_pinned(header, addr).await?,
+                    ),
+                    PrefetchRpcItem::Storage(addr, slot) => PrefetchSingleValue::Storage(
+                        addr,
+                        slot,
+                        self.get_storage_at_pinned(header, addr, slot).await?,
+                    ),
+                };
+                Ok::<PrefetchSingleValue, RpcError>(value)
+            })
+            .buffer_unordered(PREFETCH_SINGLE_FALLBACK_CONCURRENCY);
+
+        while let Some(item_res) = stream.next().await {
+            match item_res {
+                Ok(PrefetchSingleValue::Balance(addr, bal)) => {
+                    results.balances.insert(addr, bal);
+                }
+                Ok(PrefetchSingleValue::Code(addr, code)) => {
+                    results.codes.insert(addr, code);
+                }
+                Ok(PrefetchSingleValue::Nonce(addr, nonce)) => {
+                    results.nonces.insert(addr, nonce);
+                }
+                Ok(PrefetchSingleValue::Storage(addr, slot, word)) => {
+                    results.storage.insert((addr, slot), word);
+                }
+                Err(err) => {
+                    drop(stream);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Speculatively batch-fetches block headers for every height in `numbers` via
+    /// `eth_getBlockByNumber(n, false)` using JSON-RPC array batches chunked at 256 calls (up to
+    /// 8 concurrent batches), with per-item partial retry for transient lagging-replica errors
+    /// and transparent fallback to bounded concurrent single reads if batching is unsupported.
+    ///
+    /// Missing blocks are omitted from the returned map. Callers requiring `FC-08` reorg immunity
+    /// MUST verify the returned headers cryptographically along an unbroken `parent_hash` chain
+    /// anchored at a pinned [`SnapshotHeader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`] or [`RpcError::RpcCallFailed`].
+    pub async fn fetch_headers_by_range_batch(
+        &self,
+        chain: Chain,
+        numbers: RangeInclusive<u64>,
+    ) -> Result<BTreeMap<u64, SnapshotHeader>, RpcError> {
+        let _ = self.client_for(chain)?;
+        if numbers.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let heights: Vec<u64> = numbers.collect();
+        let mut headers = BTreeMap::new();
+        let mut fallback_heights: Vec<u64> = Vec::new();
+
+        if self.is_json_rpc_batch_supported(chain) {
+            let chunk_count = heights.len().div_ceil(BLOCK_HEADER_BATCH_MAX_CALLS);
+            let heights_ref = heights.as_slice();
+            let mut stream = stream::iter(0..chunk_count)
+                .map(|idx| async move {
+                    let start = idx.saturating_mul(BLOCK_HEADER_BATCH_MAX_CALLS);
+                    let end = start
+                        .saturating_add(BLOCK_HEADER_BATCH_MAX_CALLS)
+                        .min(heights_ref.len());
+                    let chunk = heights_ref.get(start..end).unwrap_or_default();
+                    self.execute_header_batch_chunk(chain, chunk).await
+                })
+                .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
+
+            while let Some(chunk_res) = stream.next().await {
+                match chunk_res {
+                    Ok(HeaderChunkOutcome::Completed(part)) => headers.extend(part),
+                    Ok(HeaderChunkOutcome::BatchUnsupported { partial, remaining }) => {
+                        self.disable_json_rpc_batch(chain);
+                        headers.extend(partial);
+                        fallback_heights.extend(remaining);
+                    }
+                    Err(err) => {
+                        drop(stream);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            fallback_heights = heights;
+        }
+
+        if !fallback_heights.is_empty() {
+            let mut single_stream = stream::iter(fallback_heights)
+                .map(|num| async move {
+                    let maybe_block: Option<Block> = retry_pinned_read(|| {
+                        self.request(
+                            chain,
+                            "eth_getBlockByNumber",
+                            (BlockNumberOrTag::Number(num), false),
+                        )
+                    })
+                    .await?;
+                    Ok::<(u64, Option<SnapshotHeader>), RpcError>((
+                        num,
+                        maybe_block.map(|blk| snapshot_header(chain, &blk.header)),
+                    ))
+                })
+                .buffer_unordered(PREFETCH_SINGLE_FALLBACK_CONCURRENCY);
+
+            while let Some(item_res) = single_stream.next().await {
+                match item_res {
+                    Ok((num, Some(hdr))) => {
+                        headers.insert(num, hdr);
+                    }
+                    Ok((_, None)) => {}
+                    Err(err) => {
+                        drop(single_stream);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        Ok(headers)
+    }
+
+    async fn execute_header_batch_chunk(
+        &self,
+        chain: Chain,
+        initial: &[u64],
+    ) -> Result<HeaderChunkOutcome, RpcError> {
+        let client = self.client_for(chain)?;
+        let mut pending: Vec<u64> = initial.to_vec();
+        let mut collected: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
+
+        for attempt in 1_u64..=4 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut batch = client.new_batch();
+            let mut waiters: Vec<(u64, Waiter<Option<Block>>)> = Vec::with_capacity(pending.len());
+            for &num in &pending {
+                let waiter = batch
+                    .add_call::<_, Option<Block>>(
+                        "eth_getBlockByNumber",
+                        &(BlockNumberOrTag::Number(num), false),
+                    )
+                    .map_err(|err| RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getBlockByNumber",
+                        detail: err.to_string(),
+                    })?;
+                waiters.push((num, waiter));
+            }
+
+            if let Err(rpc_err) = self
+                .send_batch_with_permit(chain, "eth_getBlockByNumber", batch)
+                .await
+            {
+                if is_batch_fallback_error(&rpc_err) {
+                    return Ok(HeaderChunkOutcome::BatchUnsupported {
+                        partial: collected,
+                        remaining: pending,
+                    });
+                }
+                if attempt <= 3 && rpc_err.can_retry_pinned_read() {
+                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+                    continue;
+                }
+                return Err(rpc_err);
+            }
+
+            let mut retry_next: Vec<u64> = Vec::new();
+            for (pos, (num, waiter)) in waiters.into_iter().enumerate() {
+                match waiter.await {
+                    Ok(Some(blk)) => {
+                        collected.insert(num, snapshot_header(chain, &blk.header));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let rpc_err = RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getBlockByNumber",
+                            detail: err.to_string(),
+                        };
+                        if is_batch_fallback_error(&rpc_err) {
+                            let mut remaining = retry_next;
+                            if let Some(rest) = pending.get(pos..) {
+                                remaining.extend_from_slice(rest);
+                            }
+                            return Ok(HeaderChunkOutcome::BatchUnsupported {
+                                partial: collected,
+                                remaining,
+                            });
+                        }
+                        if attempt <= 3 && rpc_err.can_retry_pinned_read() {
+                            retry_next.push(num);
+                        } else {
+                            return Err(rpc_err);
+                        }
+                    }
+                }
+            }
+
+            if retry_next.is_empty() {
+                return Ok(HeaderChunkOutcome::Completed(collected));
+            }
+            pending = retry_next;
+            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+        }
+
+        if pending.is_empty() {
+            Ok(HeaderChunkOutcome::Completed(collected))
+        } else {
+            Err(RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBlockByNumber",
+                detail: format!(
+                    "exhausted retries for {} block-header batch items",
+                    pending.len()
+                ),
+            })
+        }
+    }
+
     /// Executes an EIP-1898 block-hash-pinned `eth_call` with async-safe `scc::HashMap` in-flight
     /// coalescing so concurrent identical view calls issue at most ONE RPC request.
     ///
@@ -3093,6 +3976,94 @@ enum BatchAccountError {
     Rpc(RpcError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PrefetchRpcItem {
+    Balance(Address),
+    Code(Address),
+    Nonce(Address),
+    Storage(Address, U256),
+}
+
+enum PrefetchWaiter {
+    Balance(Address, Waiter<U256>),
+    Code(Address, Waiter<AlloyBytes>),
+    Nonce(Address, Waiter<U64>),
+    Storage(Address, U256, Waiter<B256>),
+}
+
+#[derive(Default)]
+struct PrefetchChunkResults {
+    balances: BTreeMap<Address, U256>,
+    codes: BTreeMap<Address, Bytes>,
+    nonces: BTreeMap<Address, u64>,
+    storage: BTreeMap<(Address, U256), B256>,
+}
+
+impl PrefetchChunkResults {
+    fn merge(&mut self, other: Self) {
+        self.balances.extend(other.balances);
+        self.codes.extend(other.codes);
+        self.nonces.extend(other.nonces);
+        self.storage.extend(other.storage);
+    }
+}
+
+enum PrefetchChunkOutcome {
+    Completed(PrefetchChunkResults),
+    BatchUnsupported {
+        partial: PrefetchChunkResults,
+        remaining: Vec<PrefetchRpcItem>,
+    },
+}
+
+enum PrefetchSingleValue {
+    Balance(Address, U256),
+    Code(Address, Bytes),
+    Nonce(Address, u64),
+    Storage(Address, U256, B256),
+}
+
+enum AccessListChunkOutcome {
+    Completed(Vec<(usize, AccessList)>),
+    BatchUnsupported {
+        partial: Vec<(usize, AccessList)>,
+        remaining: Vec<usize>,
+    },
+}
+
+enum HeaderChunkOutcome {
+    Completed(BTreeMap<u64, SnapshotHeader>),
+    BatchUnsupported {
+        partial: BTreeMap<u64, SnapshotHeader>,
+        remaining: Vec<u64>,
+    },
+}
+
+fn is_batch_fallback_error(err: &RpcError) -> bool {
+    if err.is_payload_limit() {
+        return true;
+    }
+    matches!(
+        err,
+        RpcError::RpcCallFailed { detail, .. } if is_json_rpc_batch_unsupported_error(detail)
+    )
+}
+
+fn is_method_unsupported_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "-32601",
+        "-32004",
+        "method not found",
+        "method not supported",
+        "method is not supported",
+        "method not available",
+        "method is not available",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     [
@@ -3107,6 +4078,8 @@ fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
         "-32600",
         "-32602",
         "400 bad request",
+        "http error 400",
+        "status code 400",
         "405 method not allowed",
     ]
     .iter()
