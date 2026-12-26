@@ -827,6 +827,127 @@ pub struct PortfolioSnapshotDto {
     pub claim_graph: Option<ClaimGraphSummaryDto>,
 }
 
+type DtoEip55CacheSlot = Option<(alloy_primitives::Address, [u8; 42])>;
+
+std::thread_local! {
+    static DTO_EIP55_CACHE: std::cell::RefCell<[DtoEip55CacheSlot; 512]> =
+        const { std::cell::RefCell::new([None; 512]) };
+}
+
+#[inline]
+fn dto_eip55_cache_slot(addr: alloy_primitives::Address) -> usize {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.into_array();
+    let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let w2 = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
+    let mixed =
+        (w0 ^ w1.rotate_left(17) ^ w2.rotate_left(35)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55;
+    usize::try_from(mixed).unwrap_or(0)
+}
+
+#[inline]
+fn format_dto_eip55_cached(addr: alloy_primitives::Address) -> String {
+    DTO_EIP55_CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return addr.to_checksum(None);
+        };
+        let idx = dto_eip55_cache_slot(addr);
+        let Some(slot) = cache.get_mut(idx) else {
+            return addr.to_checksum(None);
+        };
+        if let Some((cached_addr, bytes)) = *slot
+            && cached_addr == addr
+            && let Ok(s) = std::str::from_utf8(&bytes)
+        {
+            return String::from(s);
+        }
+        let checksum = addr.to_checksum(None);
+        if let Ok(bytes) = <[u8; 42]>::try_from(checksum.as_bytes()) {
+            *slot = Some((addr, bytes));
+        }
+        checksum
+    })
+}
+
+#[inline]
+fn format_dto_selector_0x(selector: [u8; 4]) -> String {
+    let mut buf = [b'0', b'x', 0, 0, 0, 0, 0, 0, 0, 0];
+    if let Some(hex_dst) = buf.get_mut(2..)
+        && alloy_primitives::hex::encode_to_slice(selector, hex_dst).is_ok()
+        && let Ok(s) = std::str::from_utf8(&buf)
+    {
+        return String::from(s);
+    }
+    format!("0x{}", hex::encode(selector))
+}
+
+#[inline]
+fn format_dto_b256_0x(hash: alloy_primitives::B256) -> String {
+    let mut buf = [0u8; 66];
+    if let Some((prefix, hex_dst)) = buf.split_at_mut_checked(2) {
+        prefix.copy_from_slice(b"0x");
+        if alloy_primitives::hex::encode_to_slice(hash.as_slice(), hex_dst).is_ok()
+            && let Ok(s) = std::str::from_utf8(&buf)
+        {
+            return String::from(s);
+        }
+    }
+    format!("{hash:#x}")
+}
+
+#[inline]
+fn format_dto_bytes_0x(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::from("0x");
+    }
+    let Some(hex_len) = bytes.len().checked_mul(2) else {
+        return format!("0x{}", hex::encode(bytes));
+    };
+    let Some(total_len) = hex_len.checked_add(2) else {
+        return format!("0x{}", hex::encode(bytes));
+    };
+    let mut buf = vec![0u8; total_len];
+    if let Some((prefix, hex_dst)) = buf.split_at_mut_checked(2) {
+        prefix.copy_from_slice(b"0x");
+        if alloy_primitives::hex::encode_to_slice(bytes, hex_dst).is_ok()
+            && let Ok(s) = String::from_utf8(buf)
+        {
+            return s;
+        }
+    }
+    format!("0x{}", hex::encode(bytes))
+}
+
+#[inline]
+fn format_dto_u256_dec(val: alloy_primitives::U256) -> String {
+    if val.is_zero() {
+        String::from("0")
+    } else {
+        format!("{val}")
+    }
+}
+
 impl PortfolioSnapshotDto {
     /// Converts a domain [`PortfolioSnapshot`].
     #[must_use]
@@ -836,7 +957,7 @@ impl PortfolioSnapshotDto {
     ) -> Self {
         Self {
             schema_version: String::from(snapshot.schema_version.as_str()),
-            owner: snapshot.owner.to_checksum(None),
+            owner: format_dto_eip55_cached(snapshot.owner),
             base_currency: format!("{}", snapshot.base_currency),
             block_refs: snapshot
                 .block_refs
@@ -922,7 +1043,7 @@ impl WorkspaceMetadataDto {
             default_backend: execution_target_label(ws.default_backend),
             async_strategy: String::from(async_strategy_str(ws.async_strategy)),
             base_currency: ws.base_currency.map(|a| format!("{a}")),
-            default_owner: ws.default_owner.map(|a| a.to_checksum(None)),
+            default_owner: ws.default_owner.map(format_dto_eip55_cached),
         }
     }
 }
@@ -972,15 +1093,15 @@ impl CompiledPositionDto {
             parent: pos.parent.as_ref().map(|p| String::from(p.as_str())),
             layer_depth: pos.layer_depth,
             chain: String::from(pos.chain.slug()),
-            owner: pos.owner.to_checksum(None),
+            owner: format_dto_eip55_cached(pos.owner),
             protocol,
             underlying_protocol: pos.underlying_protocol.map(|p| format!("{p}")),
             base_currency: format!("{}", pos.base_currency),
             layer_kind: String::from(pos.layer_kind.as_str()),
             receipt_standard: format!("{:?}", pos.receipt_standard),
             receipt_asset: format!("{}", pos.receipt_asset),
-            pool_address: pos.pool_address.map(|a| a.to_checksum(None)),
-            custody_root: format!("{:#x}", pos.custody_root),
+            pool_address: pos.pool_address.map(format_dto_eip55_cached),
+            custody_root: format_dto_b256_0x(pos.custody_root),
         }
     }
 }
@@ -1033,15 +1154,12 @@ impl CompiledContractCallDto {
             node_id: call.node_id.0,
             label: String::from(call.label.as_str()),
             chain: String::from(call.chain.slug()),
-            target: call.target.to_checksum(None),
+            target: format_dto_eip55_cached(call.target),
             contract_alias: String::from(call.contract_alias.as_str()),
             method_name: call.method_name.as_deref().map(String::from),
-            selector_hex: call.selector.map(|s| format!("0x{}", hex::encode(s))),
-            native_value_wei: format!("{}", call.native_value),
-            encoded_calldata_hex: call
-                .encoded_calldata
-                .as_ref()
-                .map(|b| format!("0x{}", hex::encode(b))),
+            selector_hex: call.selector.map(format_dto_selector_0x),
+            native_value_wei: format_dto_u256_dec(call.native_value),
+            encoded_calldata_hex: call.encoded_calldata.as_deref().map(format_dto_bytes_0x),
             arg_count: call.args.len(),
         }
     }
@@ -1135,7 +1253,7 @@ impl CompileResponse {
                 .diagnostics
                 .iter()
                 .any(|d| d.severity == "error"),
-            program_id: Some(format!("{:#x}", program.program_id.0)),
+            program_id: Some(format_dto_b256_0x(program.program_id.0)),
             diagnostics,
             rendered_diagnostics,
             workspace: Some(WorkspaceMetadataDto::from_hcl(&program.workspace)),
@@ -1230,7 +1348,7 @@ impl FlowNodeDto {
             kind: String::from(flow_node_kind_str(node.kind)),
             chain: String::from(node.chain.slug()),
             position_id: node.position_id.as_ref().map(|p| String::from(p.as_str())),
-            pool_id: node.pool_id.map(|pid| format!("{pid:#x}")),
+            pool_id: node.pool_id.map(format_dto_b256_0x),
             wave: node.wave,
             bundle_id: node.bundle_id,
             stage: format!("{:?}", node.stage),
@@ -1434,7 +1552,7 @@ impl DecodedRevertDto {
     #[must_use]
     pub fn from_domain(rev: &DecodedRevert) -> Self {
         Self {
-            target: rev.target.to_checksum(None),
+            target: format_dto_eip55_cached(rev.target),
             selector: rev.selector.as_deref().map(String::from),
             reason: String::from(rev.reason.as_str()),
             raw_data_hex: String::from(rev.raw_data_hex.as_str()),
@@ -1461,7 +1579,7 @@ impl TokenDeltaWire {
     #[must_use]
     pub fn from_domain(td: &TokenDeltaDto) -> Self {
         Self {
-            account: td.account.to_checksum(None),
+            account: format_dto_eip55_cached(td.account),
             asset: format!("{}", td.asset),
             delta_raw_signed: String::from(td.delta_raw_signed.as_str()),
             display: String::from(td.display.as_str()),
@@ -1490,8 +1608,8 @@ impl ApprovalDeltaWire {
     pub fn from_domain(ad: &ApprovalDeltaDto) -> Self {
         Self {
             token: format!("{}", ad.token),
-            owner: ad.owner.to_checksum(None),
-            spender: ad.spender.to_checksum(None),
+            owner: format_dto_eip55_cached(ad.owner),
+            spender: format_dto_eip55_cached(ad.spender),
             previous_raw: String::from(ad.previous_raw.as_str()),
             next_raw: String::from(ad.next_raw.as_str()),
         }
@@ -1561,7 +1679,7 @@ impl DecodedEventWire {
     #[must_use]
     pub fn from_domain(ev: &DecodedEventDto) -> Self {
         Self {
-            emitter: ev.emitter.to_checksum(None),
+            emitter: format_dto_eip55_cached(ev.emitter),
             event_name: String::from(ev.event_name.as_str()),
             summary: String::from(ev.summary.as_str()),
         }
@@ -1661,12 +1779,12 @@ impl SimulationCertificateDto {
     #[must_use]
     pub fn from_domain(cert: &SimulationCertificate) -> Self {
         Self {
-            execution_id: format!("{:#x}", cert.execution_id),
-            approval_digest: format!("{:#x}", cert.approval_digest),
+            execution_id: format_dto_b256_0x(cert.execution_id),
+            approval_digest: format_dto_b256_0x(cert.approval_digest),
             block_ref: BlockRefDto::from_domain(cert.block_ref),
-            mandate_hash: format!("{:#x}", cert.mandate_hash),
+            mandate_hash: format_dto_b256_0x(cert.mandate_hash),
             expires_at_unix_secs: cert.expires_at_unix_secs,
-            simulation_outcome_digest: format!("{:#x}", cert.simulation_outcome_digest),
+            simulation_outcome_digest: format_dto_b256_0x(cert.simulation_outcome_digest),
         }
     }
 }
@@ -1712,7 +1830,7 @@ impl SimulationReportDto {
     pub fn from_domain(rep: &SimulationReport) -> Self {
         Self {
             schema_version: String::from(rep.schema_version.as_str()),
-            plan_id: format!("{:#x}", rep.plan_id.0),
+            plan_id: format_dto_b256_0x(rep.plan_id.0),
             bundle_id: rep.bundle_id,
             block_ref: BlockRefDto::from_domain(rep.block_ref),
             success: rep.success,
@@ -1743,7 +1861,7 @@ impl SimulationReportDto {
                 .iter()
                 .map(AnomalyAlertDto::from_domain)
                 .collect(),
-            approval_digest: format!("{:#x}", rep.approval_digest),
+            approval_digest: format_dto_b256_0x(rep.approval_digest),
             certificate: rep
                 .certificate
                 .as_ref()
@@ -1769,7 +1887,7 @@ impl BundleSimulationRefDto {
     pub fn from_domain(r: &BundleSimulationRef) -> Self {
         Self {
             bundle_id: r.bundle_id,
-            execution_id: format!("{:#x}", r.execution_id),
+            execution_id: format_dto_b256_0x(r.execution_id),
             passed: r.passed,
         }
     }
@@ -1810,16 +1928,16 @@ impl AtomicBundleDto {
     pub fn from_domain(b: &AtomicBundle) -> Self {
         Self {
             bundle_id: b.bundle_id,
-            execution_id: format!("{:#x}", b.execution_id),
+            execution_id: format_dto_b256_0x(b.execution_id),
             wave: b.wave,
             chain: String::from(b.chain.slug()),
             target: execution_target_label(b.target),
-            sender: b.sender.to_checksum(None),
-            executor: b.executor.to_checksum(None),
+            sender: format_dto_eip55_cached(b.sender),
+            executor: format_dto_eip55_cached(b.executor),
             node_indices: b.node_indices.iter().map(|i| i.0).collect(),
             required_boundaries: b.required_boundaries.iter().map(|i| i.0).collect(),
-            calldata_hash: format!("{:#x}", b.calldata_hash),
-            approval_digest: format!("{:#x}", b.approval_digest),
+            calldata_hash: format_dto_b256_0x(b.calldata_hash),
+            approval_digest: format_dto_b256_0x(b.approval_digest),
             simulation: b.simulation.as_ref().map(SimulationReportDto::from_domain),
         }
     }
@@ -1937,8 +2055,8 @@ impl PlanApiResponse {
         };
         Self {
             schema_version: String::from(plan.schema_version.as_str()),
-            plan_id: format!("{:#x}", plan.plan_id.0),
-            program_id: format!("{:#x}", program_id.0),
+            plan_id: format_dto_b256_0x(plan.plan_id.0),
+            program_id: format_dto_b256_0x(program_id.0),
             async_strategy: String::from(async_strategy_str(plan.async_strategy)),
             base_currency: format!("{}", plan.base_currency),
             wave_count,
@@ -2502,23 +2620,23 @@ impl SagaRecordDto {
     pub fn from_bridge(rec: &SagaRecord) -> Self {
         Self {
             schema_version: rec.schema_version,
-            saga_id: format!("{:#x}", rec.saga_id),
+            saga_id: format_dto_b256_0x(rec.saga_id),
             boundary_id: rec.boundary_id.0,
             protocol: format!("{:?}", rec.protocol),
             async_strategy: String::from(async_strategy_str(rec.strategy)),
             state: saga_state_snake(rec.state),
             src_chain: String::from(rec.src_chain.slug()),
             dst_chain: String::from(rec.dst_chain.slug()),
-            sender: rec.sender.to_checksum(None),
-            recipient: rec.recipient.to_checksum(None),
+            sender: format_dto_eip55_cached(rec.sender),
+            recipient: format_dto_eip55_cached(rec.recipient),
             expected_dst_asset: format!("{}", rec.expected_dst_asset),
-            amount_in_raw: format!("{}", rec.amount_in),
-            min_amount_out_raw: format!("{}", rec.min_amount_out),
+            amount_in_raw: format_dto_u256_dec(rec.amount_in),
+            min_amount_out_raw: format_dto_u256_dec(rec.min_amount_out),
             verified_delivered_amount_raw: (!rec.verified_delivered_amount.is_zero())
-                .then(|| format!("{}", rec.verified_delivered_amount)),
-            source_tx_hash: rec.source_tx_hash.map(|h| format!("{h:#x}")),
+                .then(|| format_dto_u256_dec(rec.verified_delivered_amount)),
+            source_tx_hash: rec.source_tx_hash.map(format_dto_b256_0x),
             dst_block_number: rec.dst_block_number,
-            dst_block_hash: rec.dst_block_hash.map(|h| format!("{h:#x}")),
+            dst_block_hash: rec.dst_block_hash.map(format_dto_b256_0x),
             fill_deadline_unix_secs: rec.fill_deadline_unix_secs,
             sla_timeout_unix_secs: rec.sla_timeout_unix_secs,
             post_async_approval_version: rec.post_async_approval.map(|a| a.version),
@@ -2670,7 +2788,7 @@ impl HistoricalCheckpointRowDto {
             timestamp_unix_secs: row.timestamp_unix_secs,
             chain: String::from(row.chain.slug()),
             block_number: row.block_number,
-            block_hash: format!("{:#x}", row.block_hash),
+            block_hash: format_dto_b256_0x(row.block_hash),
             position_id: row.position_id.as_ref().map(|p| String::from(p.as_str())),
             protocol: row.protocol.as_deref().map(String::from),
             layer_depth: row.layer_depth,
@@ -2720,7 +2838,7 @@ impl HistoricalAnalyticsExportDto {
     pub fn from_domain(exp: &HistoricalAnalyticsExport) -> Self {
         Self {
             schema_version: String::from(exp.schema_version.as_str()),
-            address: exp.address.to_checksum(None),
+            address: format_dto_eip55_cached(exp.address),
             base_currency: format!("{}", exp.base_currency),
             cost_basis_method: String::from(cost_basis_str(exp.cost_basis_method)),
             from_unix_secs: exp.from_unix_secs,
@@ -3089,6 +3207,434 @@ mod tests {
                 "LineIndex mismatch at usize::MAX for sample {sample:?}"
             );
         }
+    }
+
+    fn mk_dto_test_addr(seed: u32) -> alloy_primitives::Address {
+        let hash = blake3::hash(&seed.to_le_bytes());
+        let Some(slice) = hash.as_bytes().get(..20) else {
+            return alloy_primitives::Address::ZERO;
+        };
+        alloy_primitives::Address::from_slice(slice)
+    }
+
+    fn mk_sim_valuation_and_gas(
+        chain: hpm_domain::Chain,
+        base_asset: hpm_domain::AssetId,
+    ) -> (hpm_domain::DualValuation, hpm_domain::GasBreakdown) {
+        use hpm_domain::{
+            DualValuation, FrictionBreakdown, GasBreakdown, InefficiencyStatus,
+            ValuationCompleteness, ValuationOutcome,
+        };
+        let dual_valuation = DualValuation {
+            base_currency: base_asset,
+            mark_outcome: ValuationOutcome::Valued,
+            unwind_outcome: ValuationOutcome::Valued,
+            onchain_mark_base: Some(String::from("100000000")),
+            swap_realizable_base: Some(String::from("99900000")),
+            joint_realizable_base: Some(String::from("99900000")),
+            inefficiency_gap_base: Some(String::from("100000")),
+            inefficiency_gap_bps: Some(10),
+            friction_breakdown: FrictionBreakdown {
+                slippage_base: String::from("50000"),
+                protocol_exit_fees_base: String::from("30000"),
+                gas_cost_base: String::from("20000"),
+                unexplained_leak_base: String::from("0"),
+            },
+            status: InefficiencyStatus::Nominal,
+            completeness: ValuationCompleteness::Complete,
+        };
+        let gas_breakdown = GasBreakdown {
+            chain,
+            tx_gas_used: 210_000,
+            gas_limit: 300_000,
+            base_fee_wei: String::from("1000000000"),
+            priority_fee_wei: String::from("1000000"),
+            effective_gas_price_wei: String::from("1001000000"),
+            execution_fee_wei: String::from("210210000000000"),
+            l1_data_fee_wei: String::from("500000000000"),
+            operator_fee_wei: String::from("0"),
+            total_native_fee_wei: String::from("210710000000000"),
+            total_fee_base_raw: String::from("20000"),
+        };
+        (dual_valuation, gas_breakdown)
+    }
+
+    fn mk_sim_report_fixture(
+        n_deltas: usize,
+        n_approvals: usize,
+        n_events: usize,
+        n_distinct_addrs: usize,
+    ) -> hpm_domain::SimulationReport {
+        use alloy_primitives::B256;
+        use hpm_domain::{
+            ApprovalDeltaDto, AssetId, BlockRef, Chain, DecodedEventDto, PlanId, SCHEMA_VERSION,
+            SimulationCertificate, SimulationReport, StateDiffSummary, TokenDeltaDto,
+        };
+        let addrs: Vec<alloy_primitives::Address> = (0..n_distinct_addrs)
+            .map(|i| mk_dto_test_addr(u32::try_from(i).unwrap_or(0)))
+            .collect();
+        let pick_addr = |idx: usize| -> alloy_primitives::Address {
+            addrs
+                .get(idx % addrs.len().max(1))
+                .copied()
+                .unwrap_or(alloy_primitives::Address::ZERO)
+        };
+        let chain = Chain::Base;
+        let base_asset = AssetId::native(chain);
+        let block_ref = BlockRef {
+            chain,
+            number: 25_000_000,
+            hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_750_000_000,
+        };
+        let token_deltas = (0..n_deltas)
+            .map(|i| TokenDeltaDto {
+                account: pick_addr(i),
+                asset: base_asset,
+                delta_raw_signed: format!("{}", i.saturating_mul(1_000)),
+                display: String::from("+1.0"),
+            })
+            .collect();
+        let approval_deltas = (0..n_approvals)
+            .map(|i| ApprovalDeltaDto {
+                token: base_asset,
+                owner: pick_addr(i),
+                spender: pick_addr(i.saturating_add(1)),
+                previous_raw: String::from("0"),
+                next_raw: String::from("1000000"),
+            })
+            .collect();
+        let decoded_events = (0..n_events)
+            .map(|i| DecodedEventDto {
+                emitter: pick_addr(i),
+                event_name: String::from("Swap"),
+                summary: String::from("swap exact in"),
+            })
+            .collect();
+        let cert = SimulationCertificate::new_authenticated(
+            B256::repeat_byte(0x11),
+            block_ref,
+            B256::repeat_byte(0x22),
+            1_750_000_600,
+            B256::repeat_byte(0x33),
+        );
+        let (dual_valuation, gas_breakdown) = mk_sim_valuation_and_gas(chain, base_asset);
+        SimulationReport {
+            schema_version: String::from(SCHEMA_VERSION),
+            plan_id: PlanId(B256::repeat_byte(0x44)),
+            bundle_id: 0,
+            block_ref,
+            success: true,
+            revert_reason: None,
+            token_deltas,
+            approval_deltas,
+            dual_valuation,
+            gas_breakdown,
+            decoded_events,
+            state_diff_summary: StateDiffSummary {
+                touched_accounts: 12,
+                storage_writes: 24,
+                emitted_logs: u32::try_from(n_events).unwrap_or(0),
+            },
+            risk_alerts: Vec::new(),
+            approval_digest: cert.approval_digest,
+            certificate: Some(cert),
+        }
+    }
+
+    fn mk_compiled_calls_fixture(
+        n_calls: usize,
+        calldata_len: usize,
+    ) -> Vec<hpm_hcl::CompiledContractCall> {
+        let addrs: Vec<alloy_primitives::Address> = (0..16u32).map(mk_dto_test_addr).collect();
+        let mut calls = Vec::with_capacity(n_calls);
+        for i in 0..n_calls {
+            let mut calldata = Vec::with_capacity(calldata_len);
+            for j in 0..calldata_len {
+                calldata
+                    .push(u8::try_from((i.wrapping_mul(31).wrapping_add(j)) & 0xFF).unwrap_or(0));
+            }
+            calls.push(hpm_hcl::CompiledContractCall {
+                node_id: hpm_execution_ir::NodeId(u32::try_from(i).unwrap_or(0)),
+                label: format!("call_{i}"),
+                chain: hpm_domain::Chain::Base,
+                target: addrs
+                    .get(i % addrs.len())
+                    .copied()
+                    .unwrap_or(alloy_primitives::Address::ZERO),
+                contract_alias: String::from("router"),
+                method_name: Some(String::from("exactInputSingle")),
+                selector: Some([0x41, 0x4b, 0xf3, u8::try_from(i & 0xFF).unwrap_or(0)]),
+                native_value: if i % 8 == 0 {
+                    alloy_primitives::U256::from(1_000_000_000_000_000u64)
+                } else {
+                    alloy_primitives::U256::ZERO
+                },
+                native_value_input: None,
+                args: Vec::new(),
+                encoded_calldata: Some(calldata),
+            });
+        }
+        calls
+    }
+
+    #[test]
+    fn eip55_cache_matches_to_checksum_across_hits_collisions_and_evictions() {
+        use alloy_primitives::{Address, keccak256};
+        let mut corpus: Vec<Address> = Vec::with_capacity(700);
+        corpus.push(Address::ZERO);
+        corpus.push(Address::repeat_byte(0xFF));
+
+        // 256 sequential addresses
+        for i in 1u32..=256u32 {
+            let mut raw = [0u8; 20];
+            let be = i.to_be_bytes();
+            if let Some(tail) = raw.get_mut(16..20) {
+                tail.copy_from_slice(&be);
+            }
+            corpus.push(Address::new(raw));
+        }
+
+        // 400 CREATE2-derived addresses (`keccak256(0xff || deployer || salt || init_code_hash)[12..]`)
+        let deployer = mk_dto_test_addr(0xC2);
+        let init_hash = keccak256(b"hpm_create2_init_code");
+        for salt_idx in 0u32..400u32 {
+            let mut preimage = [0u8; 85];
+            if let Some(first) = preimage.first_mut() {
+                *first = 0xff;
+            }
+            if let Some(dst) = preimage.get_mut(1..21) {
+                dst.copy_from_slice(deployer.as_slice());
+            }
+            if let Some(dst) = preimage.get_mut(49..53) {
+                dst.copy_from_slice(&salt_idx.to_be_bytes());
+            }
+            if let Some(dst) = preimage.get_mut(53..85) {
+                dst.copy_from_slice(init_hash.as_slice());
+            }
+            let digest = keccak256(preimage);
+            if let Some(tail) = digest.as_slice().get(12..32) {
+                corpus.push(Address::from_slice(tail));
+            }
+        }
+        assert!(corpus.len() >= 650, "corpus must exceed 512 cache slots");
+
+        // Find an explicit direct-mapped slot collision pair across the corpus
+        let mut by_slot: [Option<Address>; 512] = [None; 512];
+        let mut collision_pair: Option<(Address, Address)> = None;
+        for &addr in &corpus {
+            let slot = super::dto_eip55_cache_slot(addr);
+            if let Some(entry) = by_slot.get_mut(slot) {
+                if let Some(prev) = *entry
+                    && prev != addr
+                {
+                    collision_pair = Some((prev, addr));
+                    break;
+                }
+                *entry = Some(addr);
+            }
+        }
+        let (coll_a, coll_b) = collision_pair.expect("pigeonhole guarantees a slot collision");
+        assert_eq!(
+            super::dto_eip55_cache_slot(coll_a),
+            super::dto_eip55_cache_slot(coll_b)
+        );
+
+        // Explicit ping-pong collision/eviction parity
+        assert_eq!(
+            super::format_dto_eip55_cached(coll_a),
+            coll_a.to_checksum(None)
+        );
+        assert_eq!(
+            super::format_dto_eip55_cached(coll_a),
+            coll_a.to_checksum(None)
+        );
+        assert_eq!(
+            super::format_dto_eip55_cached(coll_b),
+            coll_b.to_checksum(None)
+        );
+        assert_eq!(
+            super::format_dto_eip55_cached(coll_b),
+            coll_b.to_checksum(None)
+        );
+        assert_eq!(
+            super::format_dto_eip55_cached(coll_a),
+            coll_a.to_checksum(None)
+        );
+
+        // Full sweep twice (miss -> hit -> eviction -> refill) over >= 650 distinct addresses
+        for pass in 0u8..2u8 {
+            for &addr in &corpus {
+                let expected = addr.to_checksum(None);
+                assert_eq!(
+                    super::format_dto_eip55_cached(addr),
+                    expected,
+                    "EIP-55 cache parity mismatch on pass {pass} for {expected}"
+                );
+                // Immediate second call exercises warm cache hit
+                assert_eq!(
+                    super::format_dto_eip55_cached(addr),
+                    expected,
+                    "EIP-55 warm hit mismatch on pass {pass} for {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dto_hex_and_u256_format_helpers_match_reference_formatting() {
+        use alloy_primitives::{B256, U256};
+
+        for selector in [
+            [0x00, 0x00, 0x00, 0x00],
+            [0x09, 0x5e, 0xa7, 0xb3],
+            [0xa9, 0x05, 0x9c, 0xbb],
+            [0xff, 0xff, 0xff, 0xff],
+        ] {
+            assert_eq!(
+                super::format_dto_selector_0x(selector),
+                format!("0x{}", hex::encode(selector))
+            );
+        }
+
+        for hash in [
+            B256::ZERO,
+            B256::repeat_byte(0xFF),
+            B256::from_slice(blake3::hash(b"dto_b256_parity").as_bytes()),
+        ] {
+            assert_eq!(super::format_dto_b256_0x(hash), format!("{hash:#x}"));
+        }
+
+        let payload_512: Vec<u8> = (0u16..512u16)
+            .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0))
+            .collect();
+        for sample in [
+            &[][..],
+            &[0x00][..],
+            &[0x0a][..],
+            &[0xff][..],
+            &[0xde, 0xad, 0xbe, 0xef][..],
+            payload_512.as_slice(),
+        ] {
+            assert_eq!(
+                super::format_dto_bytes_0x(sample),
+                format!("0x{}", hex::encode(sample))
+            );
+        }
+
+        for val in [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(1_000_000_000_000_000_000u64),
+            U256::from(u64::MAX),
+            U256::MAX,
+        ] {
+            assert_eq!(super::format_dto_u256_dec(val), format!("{val}"));
+        }
+    }
+
+    #[test]
+    fn simulation_report_and_compiled_call_dtos_match_naive_json_blake3() {
+        let report = mk_sim_report_fixture(64, 16, 64, 12);
+        let actual_report = super::SimulationReportDto::from_domain(&report);
+        let expected_report = super::SimulationReportDto {
+            schema_version: String::from(report.schema_version.as_str()),
+            plan_id: format!("{:#x}", report.plan_id.0),
+            bundle_id: report.bundle_id,
+            block_ref: super::BlockRefDto::from_domain(report.block_ref),
+            success: report.success,
+            revert_reason: None,
+            token_deltas: report
+                .token_deltas
+                .iter()
+                .map(|td| super::TokenDeltaWire {
+                    account: td.account.to_checksum(None),
+                    asset: format!("{}", td.asset),
+                    delta_raw_signed: String::from(td.delta_raw_signed.as_str()),
+                    display: String::from(td.display.as_str()),
+                })
+                .collect(),
+            approval_deltas: report
+                .approval_deltas
+                .iter()
+                .map(|ad| super::ApprovalDeltaWire {
+                    token: format!("{}", ad.token),
+                    owner: ad.owner.to_checksum(None),
+                    spender: ad.spender.to_checksum(None),
+                    previous_raw: String::from(ad.previous_raw.as_str()),
+                    next_raw: String::from(ad.next_raw.as_str()),
+                })
+                .collect(),
+            dual_valuation: super::DualValuationDto::from_domain(&report.dual_valuation),
+            gas_breakdown: super::GasBreakdownDto::from_domain(&report.gas_breakdown),
+            decoded_events: report
+                .decoded_events
+                .iter()
+                .map(|ev| super::DecodedEventWire {
+                    emitter: ev.emitter.to_checksum(None),
+                    event_name: String::from(ev.event_name.as_str()),
+                    summary: String::from(ev.summary.as_str()),
+                })
+                .collect(),
+            state_diff_summary: super::StateDiffSummaryDto::from_domain(&report.state_diff_summary),
+            risk_alerts: Vec::new(),
+            approval_digest: format!("{:#x}", report.approval_digest),
+            certificate: report
+                .certificate
+                .as_ref()
+                .map(|c| super::SimulationCertificateDto {
+                    execution_id: format!("{:#x}", c.execution_id),
+                    approval_digest: format!("{:#x}", c.approval_digest),
+                    block_ref: super::BlockRefDto::from_domain(c.block_ref),
+                    mandate_hash: format!("{:#x}", c.mandate_hash),
+                    expires_at_unix_secs: c.expires_at_unix_secs,
+                    simulation_outcome_digest: format!("{:#x}", c.simulation_outcome_digest),
+                }),
+        };
+        let actual_rep_json = serde_json::to_vec(&actual_report).expect("serialize actual report");
+        let expected_rep_json =
+            serde_json::to_vec(&expected_report).expect("serialize expected report");
+        assert_eq!(
+            blake3::hash(&actual_rep_json),
+            blake3::hash(&expected_rep_json),
+            "SimulationReportDto serialized JSON BLAKE3 mismatch"
+        );
+        assert_eq!(actual_report, expected_report);
+
+        let calls = mk_compiled_calls_fixture(64, 512);
+        let actual_calls: Vec<super::CompiledContractCallDto> = calls
+            .iter()
+            .map(super::CompiledContractCallDto::from_hcl)
+            .collect();
+        let expected_calls: Vec<super::CompiledContractCallDto> = calls
+            .iter()
+            .map(|call| super::CompiledContractCallDto {
+                node_id: call.node_id.0,
+                label: String::from(call.label.as_str()),
+                chain: String::from(call.chain.slug()),
+                target: call.target.to_checksum(None),
+                contract_alias: String::from(call.contract_alias.as_str()),
+                method_name: call.method_name.as_deref().map(String::from),
+                selector_hex: call.selector.map(|s| format!("0x{}", hex::encode(s))),
+                native_value_wei: format!("{}", call.native_value),
+                encoded_calldata_hex: call
+                    .encoded_calldata
+                    .as_ref()
+                    .map(|b| format!("0x{}", hex::encode(b))),
+                arg_count: call.args.len(),
+            })
+            .collect();
+        let actual_calls_json = serde_json::to_vec(&actual_calls).expect("serialize actual calls");
+        let expected_calls_json =
+            serde_json::to_vec(&expected_calls).expect("serialize expected calls");
+        assert_eq!(
+            blake3::hash(&actual_calls_json),
+            blake3::hash(&expected_calls_json),
+            "CompiledContractCallDto serialized JSON BLAKE3 mismatch"
+        );
+        assert_eq!(actual_calls, expected_calls);
     }
 
     #[test]
