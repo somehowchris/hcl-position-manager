@@ -1429,6 +1429,193 @@ async fn post_analyze_runs_general_rpc_only_history_and_csv_json_reconciliation(
     assert_eq!(parsed_recon["schema_version"].as_str(), Some("1.0.0"));
 }
 
+/// Mock archive node that holds every reply until `open` is set and counts chain-head reads, one
+/// per started analysis.
+fn spawn_gated_archive_mock(
+    listener: TcpListener,
+    open: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    head_reads: Arc<std::sync::atomic::AtomicUsize>,
+) -> thread::JoinHandle<()> {
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if !open.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 16_384];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let req: serde_json::Value =
+                serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}"))
+                    .unwrap_or(serde_json::Value::Null);
+            let result = match req["method"].as_str().unwrap_or("") {
+                "eth_getBlockByNumber" => {
+                    let param = req["params"][0].as_str().unwrap_or("latest");
+                    let number = if param == "latest" {
+                        let _ = head_reads.fetch_add(1, Ordering::SeqCst);
+                        200
+                    } else {
+                        u64::from_str_radix(param.trim_start_matches("0x"), 16).unwrap()
+                    };
+                    let tag = u8::try_from(number % 250).unwrap().saturating_add(1);
+                    let zero = B256::ZERO;
+                    serde_json::json!({
+                        "number": format!("{number:#x}"),
+                        "hash": B256::repeat_byte(tag),
+                        "parentHash": B256::repeat_byte(tag.saturating_sub(1)),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": zero,
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": zero,
+                        "stateRoot": zero,
+                        "receiptsRoot": zero,
+                        "miner": Address::ZERO,
+                        "mixHash": zero,
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x5208",
+                        "timestamp": format!("{:#x}", 1_795_000_000 + number * 12),
+                        "baseFeePerGas": "0x3b9aca00",
+                        "transactions": [],
+                        "uncles": []
+                    })
+                }
+                "eth_getLogs" => serde_json::json!([]),
+                "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
+                "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
+                _ => serde_json::Value::Null,
+            };
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    })
+}
+
+#[tokio::test]
+async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mock = spawn_gated_archive_mock(
+        listener,
+        Arc::clone(&open),
+        Arc::clone(&stop),
+        Arc::clone(&head_reads),
+    );
+    let app = build_router(build_test_state(ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        request_timeout_secs: 1,
+        ..test_api_config()
+    }));
+    let ask = |session: &str| {
+        app.clone().oneshot(authed_post_with_session(
+            "/v1/analyze",
+            session,
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_795_000_000u64 + 100 * 12,
+                "to_unix_secs": 1_795_000_000u64 + 120 * 12,
+                "interval": "interval:120",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+    };
+
+    let timed_out = ask(TEST_SESSION_TOKEN).await.unwrap();
+    assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+    let problem: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(timed_out).await).unwrap();
+    assert_eq!(problem.detail, "request exceeded configured timeout of 1s");
+
+    open.store(true, Ordering::SeqCst);
+    let mut retried = ask(TEST_SESSION_TOKEN).await.unwrap();
+    for _ in 0..20 {
+        if retried.status() == StatusCode::OK {
+            break;
+        }
+        retried = ask(TEST_SESSION_TOKEN).await.unwrap();
+    }
+    assert_eq!(retried.status(), StatusCode::OK);
+    assert_eq!(
+        retried.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body = read_body_bytes(retried).await;
+    let decoded: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), body);
+    assert_eq!(head_reads.load(Ordering::SeqCst), 1, "one run served both");
+
+    let repeated = ask(TEST_SESSION_TOKEN).await.unwrap();
+    assert_eq!(read_body_bytes(repeated).await, body);
+    assert_eq!(head_reads.load(Ordering::SeqCst), 1);
+
+    // The same request from another session runs again, and builds the same bytes.
+    let mut other = ask(TEST_SESSION_TOKEN_B).await.unwrap();
+    for _ in 0..20 {
+        if other.status() == StatusCode::OK {
+            break;
+        }
+        other = ask(TEST_SESSION_TOKEN_B).await.unwrap();
+    }
+    assert_eq!(read_body_bytes(other).await, body);
+    assert_eq!(head_reads.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    mock.join().unwrap();
+}
+
+#[tokio::test]
+async fn analyze_requests_sharing_a_failed_run_each_keep_their_own_trace_id() {
+    let app = build_router(build_test_state(test_api_config()));
+    let ask = |trace: char| {
+        let mut request = authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": Address::ZERO.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1u64,
+                "to_unix_secs": 2u64
+            }),
+        );
+        let traceparent = format!("00-{}-00f067aa0ba902b7-01", trace.to_string().repeat(32));
+        let _ = request.headers_mut().insert(
+            TRACEPARENT_HEADER,
+            HeaderValue::from_str(&traceparent).unwrap(),
+        );
+        app.clone().oneshot(request)
+    };
+    let (first, second) = tokio::join!(ask('a'), ask('b'));
+    for (response, trace) in [(first.unwrap(), "a"), (second.unwrap(), "b")] {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            PROBLEM_JSON_CONTENT_TYPE
+        );
+        let problem: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+        assert_eq!(problem.code, "HPM-E3013");
+        assert_eq!(problem.trace_id, trace.repeat(32));
+    }
+}
+
 #[tokio::test]
 async fn live_loopback_sse_last_event_id_replay_and_resync_required() {
     let cfg = ApiConfig {

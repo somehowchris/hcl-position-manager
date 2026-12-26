@@ -476,13 +476,18 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, problem) = self.into_status_and_problem();
-        let mut resp = (status, Json(problem)).into_response();
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
-        );
-        resp
+        problem_response(status, problem)
     }
+}
+
+/// Renders an already built RFC 9457 problem with its `application/problem+json` content type.
+pub(crate) fn problem_response(status: StatusCode, problem: ProblemDetailsDto) -> Response {
+    let mut resp = (status, Json(problem)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+    );
+    resp
 }
 
 /// Builds a canonical RFC 9457 [`ProblemDetailsDto`] with an `HPM-*` code prefix.
