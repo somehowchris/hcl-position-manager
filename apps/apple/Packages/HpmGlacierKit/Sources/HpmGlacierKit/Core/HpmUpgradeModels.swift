@@ -313,17 +313,7 @@ public struct VerifiedUnsignedExecution: Codable, Equatable, Hashable, Sendable 
     /// Returns `nil` if `safeTxHash` is absent or not an exact 32-byte hex digest.
     public func safeTxHashBytes() -> Data? {
         guard let raw = safeTxHash else { return nil }
-        let hex = raw.hasPrefix("0x") || raw.hasPrefix("0X") ? String(raw.dropFirst(2)) : raw
-        guard hex.count == 64 else { return nil }
-        var bytes = Data(capacity: 32)
-        var idx = hex.startIndex
-        for _ in 0..<32 {
-            let next = hex.index(idx, offsetBy: 2)
-            guard let byte = UInt8(hex[idx..<next], radix: 16) else { return nil }
-            bytes.append(byte)
-            idx = next
-        }
-        return bytes
+        return GlacierHexCodec.decodeHex(raw, exactByteCount: 32)
     }
 
     /// Derives exact wallet-visible fields for the chosen target strictly from verified execution bytes.
@@ -527,9 +517,8 @@ public struct PairingQrPayload: Codable, Equatable, Hashable, Sendable {
     }
 
     public func encodeJson() -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(self), let json = String(data: data, encoding: .utf8) else {
+        guard let data = LockedPairingQrJsonCodec.shared.encode(self),
+              let json = String(data: data, encoding: .utf8) else {
             return ""
         }
         return json
@@ -537,8 +526,9 @@ public struct PairingQrPayload: Codable, Equatable, Hashable, Sendable {
 
     public static func decode(from raw: String) -> PairingQrPayload? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
-        guard let decoded = try? JSONDecoder().decode(PairingQrPayload.self, from: data) else {
+        guard !trimmed.isEmpty else { return nil }
+        let data = Data(trimmed.utf8)
+        guard let decoded = LockedPairingQrJsonCodec.shared.decode(data) else {
             return nil
         }
         guard decoded.v == 1,
@@ -564,46 +554,152 @@ public struct PairingQrPayload: Codable, Equatable, Hashable, Sendable {
             return String(sas.lowercased().prefix(6))
         }
         #endif
-        let ordered = [localPubkeyHex.lowercased(), remotePubkeyHex.lowercased()].sorted()
-        let material = "HPM-LINK/1:SAS:\(ordered[0]):\(ordered[1]):\(nonceHex.lowercased())"
+        let localLower = localPubkeyHex.lowercased()
+        let remoteLower = remotePubkeyHex.lowercased()
+        let firstKey = localLower <= remoteLower ? localLower : remoteLower
+        let secondKey = localLower <= remoteLower ? remoteLower : localLower
+        let material = "HPM-LINK/1:SAS:\(firstKey):\(secondKey):\(nonceHex.lowercased())"
         #if canImport(CryptoKit)
         let digest = SHA256.hash(data: Data(material.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return String(hex.prefix(6))
+        return GlacierHexCodec.encodeLowercase(digest.prefix(3), capacityHint: 3)
         #else
         var hash: UInt64 = 14_695_981_039_346_656_037
         for byte in material.utf8 {
             hash ^= UInt64(byte)
             hash &*= 1_099_511_628_211
         }
-        return String(format: "%06llx", hash & 0x00ff_ffff)
+        return GlacierHexCodec.encodeLowercase(
+            [
+                UInt8((hash >> 16) & 0xff),
+                UInt8((hash >> 8) & 0xff),
+                UInt8(hash & 0xff),
+            ],
+            capacityHint: 3
+        )
         #endif
     }
 
     public static func randomHexBytes(count: Int) -> String {
-        var bytes = [UInt8](repeating: 0, count: count)
-        for idx in bytes.indices {
-            bytes[idx] = UInt8.random(in: 0...255)
+        guard count > 0 else { return "" }
+        var rng = SystemRandomNumberGenerator()
+        var out: [UInt8] = []
+        out.reserveCapacity(count &* 2)
+        var remaining = count
+        while remaining >= 8 {
+            var word = rng.next()
+            for _ in 0..<8 {
+                let byte = UInt8(truncatingIfNeeded: word)
+                out.append(GlacierHexCodec.lowerHexBytes[Int(byte >> 4)])
+                out.append(GlacierHexCodec.lowerHexBytes[Int(byte & 0x0f)])
+                word >>= 8
+            }
+            remaining -= 8
         }
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        if remaining > 0 {
+            var word = rng.next()
+            for _ in 0..<remaining {
+                let byte = UInt8(truncatingIfNeeded: word)
+                out.append(GlacierHexCodec.lowerHexBytes[Int(byte >> 4)])
+                out.append(GlacierHexCodec.lowerHexBytes[Int(byte & 0x0f)])
+                word >>= 8
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}
+
+/// Swift 6 concurrency-safe lock-guarded JSON codec shared by `PairingQrPayload` encode/decode.
+private final class LockedPairingQrJsonCodec: @unchecked Sendable {
+    static let shared = LockedPairingQrJsonCodec()
+
+    private let lock = NSLock()
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+
+    private init() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        self.encoder = encoder
+        self.decoder = JSONDecoder()
+    }
+
+    func encode(_ payload: PairingQrPayload) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return try? encoder.encode(payload)
+    }
+
+    func decode(_ data: Data) -> PairingQrPayload? {
+        lock.lock()
+        defer { lock.unlock() }
+        return try? decoder.decode(PairingQrPayload.self, from: data)
+    }
+}
+
+/// Pure-Swift, zero-format-overhead ASCII hex LUT encoder & nibble decoder (`Sendable`).
+internal enum GlacierHexCodec: Sendable {
+    static let lowerHexBytes: [UInt8] = [
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+    ]
+
+    static func encodeLowercase<S: Sequence>(_ bytes: S, capacityHint: Int = 0) -> String where S.Element == UInt8 {
+        var out: [UInt8] = []
+        if capacityHint > 0 {
+            out.reserveCapacity(capacityHint &* 2)
+        }
+        for byte in bytes {
+            out.append(lowerHexBytes[Int(byte >> 4)])
+            out.append(lowerHexBytes[Int(byte & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    @inline(__always)
+    static func decodeNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte &- 0x30
+        case 0x61...0x66: return byte &- 0x57
+        case 0x41...0x46: return byte &- 0x37
+        default: return nil
+        }
+    }
+
+    static func decodeHex(_ raw: String, exactByteCount: Int? = nil) -> Data? {
+        let utf8 = raw.utf8
+        let end = utf8.endIndex
+        var idx = utf8.startIndex
+        var remaining = utf8.count
+        if remaining >= 2 {
+            let second = utf8.index(after: idx)
+            if utf8[idx] == 0x30 && (utf8[second] == 0x78 || utf8[second] == 0x58) {
+                idx = utf8.index(after: second)
+                remaining -= 2
+            }
+        }
+        guard remaining > 0, (remaining & 1) == 0 else { return nil }
+        let byteCount = remaining >> 1
+        if let expected = exactByteCount, byteCount != expected {
+            return nil
+        }
+        var out = Data(capacity: byteCount)
+        while idx < end {
+            let next = utf8.index(after: idx)
+            guard let hi = decodeNibble(utf8[idx]),
+                  let lo = decodeNibble(utf8[next]) else {
+                return nil
+            }
+            out.append((hi << 4) | lo)
+            idx = utf8.index(after: next)
+        }
+        return out
     }
 }
 
 public extension Data {
     init?(hpmHexString: String) {
-        let cleaned = hpmHexString.hasPrefix("0x") || hpmHexString.hasPrefix("0X")
-            ? String(hpmHexString.dropFirst(2))
-            : hpmHexString
-        guard cleaned.count % 2 == 0, !cleaned.isEmpty else { return nil }
-        var out = Data(capacity: cleaned.count / 2)
-        var idx = cleaned.startIndex
-        while idx < cleaned.endIndex {
-            let next = cleaned.index(idx, offsetBy: 2)
-            guard let byte = UInt8(cleaned[idx..<next], radix: 16) else { return nil }
-            out.append(byte)
-            idx = next
-        }
-        self = out
+        guard let decoded = GlacierHexCodec.decodeHex(hpmHexString) else { return nil }
+        self = decoded
     }
 }
 
