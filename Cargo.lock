@@ -3018,19 +3018,14 @@ name = "hpm-accounting"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
- "blake3",
  "criterion",
  "hashbrown 0.15.5",
  "hpm-domain",
- "hpm-execution-ir",
  "hpm-kernel",
- "hpm-protocols",
  "proptest",
  "serde",
  "serde_json",
- "smallvec",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -3120,7 +3115,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -3187,7 +3181,6 @@ dependencies = [
  "alloy-primitives",
  "axum",
  "bytes",
- "hpm-accounting",
  "hpm-api",
  "hpm-domain",
  "hpm-exec",
@@ -3195,7 +3188,6 @@ dependencies = [
  "hpm-flow",
  "hpm-hcl",
  "hpm-kernel",
- "hpm-lowering",
  "hpm-pool-state",
  "hpm-protocols",
  "hpm-registry",
@@ -3472,9 +3464,7 @@ dependencies = [
  "parking_lot",
  "redb",
  "rkyv",
- "roaring",
  "scc",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -3656,7 +3646,6 @@ dependencies = [
 name = "hpm-runtime"
 version = "0.1.0"
 dependencies = [
- "alloy-eips",
  "alloy-primitives",
  "alloy-sol-types",
  "axum",
@@ -3687,7 +3676,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -3697,16 +3685,11 @@ version = "0.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
- "alloy-eip7928",
  "alloy-eips",
  "alloy-evm",
  "alloy-hardforks",
- "alloy-json-abi",
  "alloy-primitives",
- "alloy-rlp",
- "alloy-rpc-types-eth",
  "alloy-sol-types",
- "alloy-trie",
  "base-common-chains",
  "base-common-consensus",
  "base-common-evm",
@@ -3729,12 +3712,10 @@ dependencies = [
  "parking_lot",
  "proptest",
  "revm",
- "serde",
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
