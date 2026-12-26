@@ -35,8 +35,9 @@ pub use charts::{
     strata_microbar,
 };
 pub use color::{
-    font_brand_serif, font_display, font_mono, font_sans, font_sans_medium, glacier_input_style,
-    to_iced, to_iced_alpha, to_iced_theme,
+    build_bundled_font_db, build_bundled_font_system, font_brand_serif, font_display, font_mono,
+    font_sans, font_sans_medium, glacier_input_style, register_bundled_fonts_zero_copy, to_iced,
+    to_iced_alpha, to_iced_theme,
 };
 pub use command_palette::{
     PALETTE_SCROLL_ID, PALETTE_SEARCH_INPUT_ID, PaletteEntry, command_palette,
