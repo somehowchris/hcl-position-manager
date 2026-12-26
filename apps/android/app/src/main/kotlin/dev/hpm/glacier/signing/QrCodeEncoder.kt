@@ -15,9 +15,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -125,6 +125,70 @@ object IsoQrCodeEncoder {
         intArrayOf(6, 32, 58), // v12
     )
 
+    // Precomputed GF(256) exp/log lookup tables (primitive polynomial 0x11D) and RS generator divisors.
+    private val GF_EXP = IntArray(512)
+    private val GF_LOG = IntArray(256)
+    private val RS_DIVISORS: Array<ByteArray?> = arrayOfNulls(31)
+
+    init {
+        var x = 1
+        for (i in 0 until 255) {
+            GF_EXP[i] = x
+            GF_EXP[i + 255] = x
+            GF_LOG[x] = i
+            x = (x shl 1) xor ((x ushr 7) * 0x11D)
+        }
+        for (spec in SPECS_M) {
+            if (RS_DIVISORS[spec.ecPerBlock] == null) {
+                RS_DIVISORS[spec.ecPerBlock] = rsComputeDivisor(spec.ecPerBlock)
+            }
+        }
+        for (spec in SPECS_L) {
+            if (RS_DIVISORS[spec.ecPerBlock] == null) {
+                RS_DIVISORS[spec.ecPerBlock] = rsComputeDivisor(spec.ecPerBlock)
+            }
+        }
+    }
+
+    /**
+     * Merges horizontally contiguous dark modules in [matrix] into packed runs
+     * `(y shl 16) or (startX shl 8) or endX` (`endX` exclusive) for single-path Canvas rendering.
+     */
+    fun extractDarkRuns(matrix: QrMatrix): IntArray {
+        val size = matrix.size
+        val modules = matrix.modules
+        var runCount = 0
+        for (y in 0 until size) {
+            val rowOff = y * size
+            var x = 0
+            while (x < size) {
+                if (modules[rowOff + x]) {
+                    runCount += 1
+                    while (x < size && modules[rowOff + x]) x += 1
+                } else {
+                    x += 1
+                }
+            }
+        }
+        val runs = IntArray(runCount)
+        var out = 0
+        for (y in 0 until size) {
+            val rowOff = y * size
+            val yBits = y shl 16
+            var x = 0
+            while (x < size) {
+                if (modules[rowOff + x]) {
+                    val startX = x
+                    while (x < size && modules[rowOff + x]) x += 1
+                    runs[out++] = yBits or (startX shl 8) or x
+                } else {
+                    x += 1
+                }
+            }
+        }
+        return runs
+    }
+
     /**
      * Encodes UTF-8 [text] into a standards-compliant ISO/IEC 18004 [QrMatrix], preferring
      * EC Level M and falling back to EC Level L if the payload exceeds Version 12-M capacity.
@@ -150,7 +214,7 @@ object IsoQrCodeEncoder {
     }
 
     private fun encodeByteModeCodewords(bytes: ByteArray, spec: VersionSpec): ByteArray {
-        val bits = BitBuffer()
+        val bits = BitBuffer(spec.dataCodewords)
         // Byte mode indicator = 0100 (4 bits)
         bits.append(0b0100, 4)
         // Character count indicator (8 bits for v1..9, 16 bits for v10..12)
@@ -181,17 +245,18 @@ object IsoQrCodeEncoder {
         val numLongBlocks = spec.dataCodewords % numBlocks
         val numShortBlocks = numBlocks - numLongBlocks
 
-        val divisor = rsComputeDivisor(ecLen)
-        val dataBlocks = ArrayList<ByteArray>(numBlocks)
-        val eccBlocks = ArrayList<ByteArray>(numBlocks)
+        val divisor = RS_DIVISORS[ecLen] ?: rsComputeDivisor(ecLen)
+        val blockOffsets = IntArray(numBlocks)
+        val blockLens = IntArray(numBlocks)
 
         var offset = 0
-        for (i in 0 until numBlocks) {
+        val eccBlocks = Array(numBlocks) { i ->
             val blockDataLen = shortDataLen + if (i >= numShortBlocks) 1 else 0
-            val block = data.copyOfRange(offset, offset + blockDataLen)
+            blockOffsets[i] = offset
+            blockLens[i] = blockDataLen
+            val ecc = rsComputeRemainder(data, offset, blockDataLen, divisor)
             offset += blockDataLen
-            dataBlocks.add(block)
-            eccBlocks.add(rsComputeRemainder(block, divisor))
+            ecc
         }
 
         val result = ByteArray(spec.totalCodewords)
@@ -199,8 +264,8 @@ object IsoQrCodeEncoder {
         val maxDataLen = shortDataLen + if (numLongBlocks > 0) 1 else 0
         for (i in 0 until maxDataLen) {
             for (b in 0 until numBlocks) {
-                if (i < dataBlocks[b].size) {
-                    result[outIdx++] = dataBlocks[b][i]
+                if (i < blockLens[b]) {
+                    result[outIdx++] = data[blockOffsets[b] + i]
                 }
             }
         }
@@ -218,29 +283,29 @@ object IsoQrCodeEncoder {
         codewords: ByteArray,
     ): QrMatrix {
         val size = 17 + version * 4
-        val isFunction = BooleanArray(size * size)
-        val baseModules = BooleanArray(size * size)
+        val total = size * size
+        val isFunction = BooleanArray(total)
+        val baseModules = BooleanArray(total)
 
         drawFunctionPatterns(version, size, baseModules, isFunction)
         drawCodewords(size, codewords, baseModules, isFunction)
 
-        var bestMask = 0
         var bestPenalty = Int.MAX_VALUE
-        var bestModules = BooleanArray(size * size)
+        var bestModules = BooleanArray(total)
+        var candidate = BooleanArray(total)
 
         for (mask in 0 until 8) {
-            val candidate = baseModules.copyOf()
+            System.arraycopy(baseModules, 0, candidate, 0, total)
             applyMask(size, mask, candidate, isFunction)
             drawFormatBits(size, ecLevel, mask, candidate, isFunction)
             val penalty = evaluatePenalty(size, candidate)
             if (penalty < bestPenalty) {
                 bestPenalty = penalty
-                bestMask = mask
+                val swap = bestModules
                 bestModules = candidate
+                candidate = swap
             }
         }
-        // Keep bestMask referenced cleanly (already applied to bestModules)
-        if (bestMask < 0) bestModules = baseModules
         return QrMatrix(
             version = version,
             ecLevel = ecLevel,
@@ -419,23 +484,101 @@ object IsoQrCodeEncoder {
         modules: BooleanArray,
         isFunction: BooleanArray,
     ) {
-        for (y in 0 until size) {
-            for (x in 0 until size) {
-                val idx = y * size + x
-                if (isFunction[idx]) continue
-                val invert = when (mask) {
-                    0 -> (x + y) % 2 == 0
-                    1 -> y % 2 == 0
-                    2 -> x % 3 == 0
-                    3 -> (x + y) % 3 == 0
-                    4 -> (y / 2 + x / 3) % 2 == 0
-                    5 -> (x * y) % 2 + (x * y) % 3 == 0
-                    6 -> ((x * y) % 2 + (x * y) % 3) % 2 == 0
-                    7 -> ((x + y) % 2 + (x * y) % 3) % 2 == 0
-                    else -> false
+        when (mask) {
+            0 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    var x = y and 1
+                    while (x < size) {
+                        val idx = rowOff + x
+                        if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        x += 2
+                    }
                 }
-                if (invert) {
-                    modules[idx] = !modules[idx]
+            }
+            1 -> {
+                var y = 0
+                while (y < size) {
+                    val rowOff = y * size
+                    for (x in 0 until size) {
+                        val idx = rowOff + x
+                        if (!isFunction[idx]) modules[idx] = !modules[idx]
+                    }
+                    y += 2
+                }
+            }
+            2 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    var x = 0
+                    while (x < size) {
+                        val idx = rowOff + x
+                        if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        x += 3
+                    }
+                }
+            }
+            3 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    var x = (3 - (y % 3)) % 3
+                    while (x < size) {
+                        val idx = rowOff + x
+                        if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        x += 3
+                    }
+                }
+            }
+            4 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    val yHalf = y ushr 1
+                    for (x in 0 until size) {
+                        if (((yHalf + x / 3) and 1) == 0) {
+                            val idx = rowOff + x
+                            if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        }
+                    }
+                }
+            }
+            5 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    val step = when {
+                        y % 6 == 0 -> 1
+                        (y and 1) == 0 -> 3
+                        y % 3 == 0 -> 2
+                        else -> 6
+                    }
+                    var x = 0
+                    while (x < size) {
+                        val idx = rowOff + x
+                        if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        x += step
+                    }
+                }
+            }
+            6 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    for (x in 0 until size) {
+                        val xy = x * y
+                        if ((((xy and 1) + (xy % 3)) and 1) == 0) {
+                            val idx = rowOff + x
+                            if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        }
+                    }
+                }
+            }
+            7 -> {
+                for (y in 0 until size) {
+                    val rowOff = y * size
+                    for (x in 0 until size) {
+                        if (((((x + y) and 1) + ((x * y) % 3)) and 1) == 0) {
+                            val idx = rowOff + x
+                            if (!isFunction[idx]) modules[idx] = !modules[idx]
+                        }
+                    }
                 }
             }
         }
@@ -443,107 +586,165 @@ object IsoQrCodeEncoder {
 
     private fun evaluatePenalty(size: Int, modules: BooleanArray): Int {
         var penalty = 0
+        var darkCount = 0
 
-        // Rule N1 + N3 on rows
+        // Rule N1 + N3 on rows (also accumulates darkCount for Rule N4)
         for (y in 0 until size) {
             var runColor = false
             var runLen = 0
-            val runHistory = IntArray(7)
+            var h0 = 0
+            var h1 = 0
+            var h2 = 0
+            var h3 = 0
+            var h4 = 0
+            var h5 = 0
+            var h6 = 0
+            val rowOff = y * size
             for (x in 0 until size) {
-                val dark = modules[y * size + x]
+                val dark = modules[rowOff + x]
+                if (dark) darkCount += 1
                 if (dark == runColor) {
                     runLen += 1
                     if (runLen == 5) penalty += 3 else if (runLen > 5) penalty += 1
                 } else {
-                    shiftHistory(runHistory, runLen)
-                    if (!dark) penalty += finderPenaltyCount(runHistory)
+                    h6 = h5
+                    h5 = h4
+                    h4 = h3
+                    h3 = h2
+                    h2 = h1
+                    h1 = h0
+                    h0 = runLen
+                    if (!dark) penalty += finderPenaltyCount(h0, h1, h2, h3, h4, h5, h6)
                     runColor = dark
                     runLen = 1
                 }
             }
-            penalty += finderPenaltyTerminate(runColor, runLen, runHistory, size)
+            if (runColor) {
+                h6 = h5
+                h5 = h4
+                h4 = h3
+                h3 = h2
+                h2 = h1
+                h1 = h0
+                h0 = runLen
+                h6 = h5
+                h5 = h4
+                h4 = h3
+                h3 = h2
+                h2 = h1
+                h1 = h0
+                h0 = 0
+                penalty += finderPenaltyCount(h0, h1, h2, h3, h4, h5, h6)
+            } else {
+                h6 = h5
+                h5 = h4
+                h4 = h3
+                h3 = h2
+                h2 = h1
+                h1 = h0
+                h0 = runLen + size
+                penalty += finderPenaltyCount(h0, h1, h2, h3, h4, h5, h6)
+            }
         }
 
         // Rule N1 + N3 on columns
+        val total = size * size
         for (x in 0 until size) {
             var runColor = false
             var runLen = 0
-            val runHistory = IntArray(7)
-            for (y in 0 until size) {
-                val dark = modules[y * size + x]
+            var h0 = 0
+            var h1 = 0
+            var h2 = 0
+            var h3 = 0
+            var h4 = 0
+            var h5 = 0
+            var h6 = 0
+            var idx = x
+            while (idx < total) {
+                val dark = modules[idx]
                 if (dark == runColor) {
                     runLen += 1
                     if (runLen == 5) penalty += 3 else if (runLen > 5) penalty += 1
                 } else {
-                    shiftHistory(runHistory, runLen)
-                    if (!dark) penalty += finderPenaltyCount(runHistory)
+                    h6 = h5
+                    h5 = h4
+                    h4 = h3
+                    h3 = h2
+                    h2 = h1
+                    h1 = h0
+                    h0 = runLen
+                    if (!dark) penalty += finderPenaltyCount(h0, h1, h2, h3, h4, h5, h6)
                     runColor = dark
                     runLen = 1
                 }
+                idx += size
             }
-            penalty += finderPenaltyTerminate(runColor, runLen, runHistory, size)
+            if (runColor) {
+                h6 = h5
+                h5 = h4
+                h4 = h3
+                h3 = h2
+                h2 = h1
+                h1 = h0
+                h0 = runLen
+                h6 = h5
+                h5 = h4
+                h4 = h3
+                h3 = h2
+                h2 = h1
+                h1 = h0
+                h0 = 0
+                penalty += finderPenaltyCount(h0, h1, h2, h3, h4, h5, h6)
+            } else {
+                h6 = h5
+                h5 = h4
+                h4 = h3
+                h3 = h2
+                h2 = h1
+                h1 = h0
+                h0 = runLen + size
+                penalty += finderPenaltyCount(h0, h1, h2, h3, h4, h5, h6)
+            }
         }
 
         // Rule N2: 2x2 blocks of same color
         for (y in 0 until size - 1) {
-            for (x in 0 until size - 1) {
-                val c = modules[y * size + x]
-                if (c == modules[y * size + (x + 1)] &&
-                    c == modules[(y + 1) * size + x] &&
-                    c == modules[(y + 1) * size + (x + 1)]
-                ) {
+            val r0 = y * size
+            val r1 = r0 + size
+            var prevVal = modules[r0]
+            var prevVertSame = prevVal == modules[r1]
+            for (x in 1 until size) {
+                val curVal = modules[r0 + x]
+                val curVertSame = curVal == modules[r1 + x]
+                if (prevVertSame && curVertSame && prevVal == curVal) {
                     penalty += 3
                 }
+                prevVal = curVal
+                prevVertSame = curVertSame
             }
         }
 
         // Rule N4: balance of dark and light modules
-        var darkCount = 0
-        for (m in modules) if (m) darkCount += 1
-        val total = size * size
         val k = (kotlin.math.abs(darkCount * 20 - total * 10) + total - 1) / total - 1
         if (k > 0) penalty += k * 10
 
         return penalty
     }
 
-    private fun shiftHistory(history: IntArray, value: Int) {
-        for (i in history.lastIndex downTo 1) {
-            history[i] = history[i - 1]
-        }
-        history[0] = value
-    }
-
-    private fun finderPenaltyCount(history: IntArray): Int {
-        val n = history[1]
-        val core = n > 0 &&
-            history[2] == n &&
-            history[3] == n * 3 &&
-            history[4] == n &&
-            history[5] == n
-        if (!core) return 0
-        var count = 0
-        if (history[0] >= n * 4 && history[6] >= n) count += 40
-        if (history[6] >= n * 4 && history[0] >= n) count += 40
-        return count
-    }
-
-    private fun finderPenaltyTerminate(
-        currentColor: Boolean,
-        currentRun: Int,
-        history: IntArray,
-        size: Int,
+    private fun finderPenaltyCount(
+        h0: Int,
+        h1: Int,
+        h2: Int,
+        h3: Int,
+        h4: Int,
+        h5: Int,
+        h6: Int,
     ): Int {
-        var p = 0
-        if (currentColor) {
-            shiftHistory(history, currentRun)
-            shiftHistory(history, 0)
-            p += finderPenaltyCount(history)
-        } else {
-            shiftHistory(history, currentRun + size)
-            p += finderPenaltyCount(history)
-        }
-        return p
+        if (h1 <= 0 || h2 != h1 || h3 != h1 * 3 || h4 != h1 || h5 != h1) return 0
+        var count = 0
+        if (h0 >= h1 * 4 && h6 >= h1) count += 40
+        if (h6 >= h1 * 4 && h0 >= h1) count += 40
+        return count
     }
 
     // --- Reed-Solomon over GF(256) with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D) ---
@@ -564,58 +765,67 @@ object IsoQrCodeEncoder {
         return result
     }
 
-    private fun rsComputeRemainder(data: ByteArray, divisor: ByteArray): ByteArray {
-        val result = ByteArray(divisor.size)
-        for (b in data) {
-            val factor = (b.toInt() xor result[0].toInt()) and 0xFF
-            System.arraycopy(result, 1, result, 0, result.size - 1)
-            result[result.size - 1] = 0
-            for (i in divisor.indices) {
-                result[i] = (result[i].toInt() xor gfMultiply(divisor[i].toInt() and 0xFF, factor)).toByte()
+    private fun rsComputeRemainder(
+        data: ByteArray,
+        dataOffset: Int,
+        dataLen: Int,
+        divisor: ByteArray,
+    ): ByteArray {
+        val deg = divisor.size
+        val result = ByteArray(deg)
+        for (idx in 0 until dataLen) {
+            val factor = (data[dataOffset + idx].toInt() xor result[0].toInt()) and 0xFF
+            System.arraycopy(result, 1, result, 0, deg - 1)
+            result[deg - 1] = 0
+            if (factor != 0) {
+                val logFactor = GF_LOG[factor]
+                for (i in 0 until deg) {
+                    val d = divisor[i].toInt() and 0xFF
+                    if (d != 0) {
+                        result[i] = (result[i].toInt() xor GF_EXP[GF_LOG[d] + logFactor]).toByte()
+                    }
+                }
             }
         }
         return result
     }
 
     private fun gfMultiply(x: Int, y: Int): Int {
-        var z = 0
-        for (i in 7 downTo 0) {
-            z = (z shl 1) xor ((z ushr 7) * 0x11D)
-            z = z xor (((y ushr i) and 1) * x)
-        }
-        return z
+        if (x == 0 || y == 0) return 0
+        return GF_EXP[GF_LOG[x] + GF_LOG[y]]
     }
 
-    private class BitBuffer {
-        private val bytes = ArrayList<Byte>()
+    private class BitBuffer(capacityBytes: Int) {
+        private val bytes = ByteArray(capacityBytes)
         var bitLength: Int = 0
             private set
 
         fun append(value: Int, len: Int) {
             for (i in len - 1 downTo 0) {
-                val bit = (value ushr i) and 1
-                if (bitLength % 8 == 0) {
-                    bytes.add(0)
-                }
-                if (bit != 0) {
-                    val last = bytes.lastIndex
-                    bytes[last] = (bytes[last].toInt() or (1 shl (7 - (bitLength % 8)))).toByte()
+                if (((value ushr i) and 1) != 0) {
+                    val byteIdx = bitLength ushr 3
+                    bytes[byteIdx] = (bytes[byteIdx].toInt() or (1 shl (7 - (bitLength and 7)))).toByte()
                 }
                 bitLength += 1
             }
         }
 
-        fun toByteArray(): ByteArray {
-            val out = ByteArray(bytes.size)
-            for (i in bytes.indices) out[i] = bytes[i]
-            return out
-        }
+        fun toByteArray(): ByteArray = bytes
     }
+}
+
+private class CachedQrPath {
+    var width: Float = -1f
+    var height: Float = -1f
+    val path: Path = Path()
 }
 
 /**
  * Renders a genuinely scannable ISO/IEC 18004 QR Code with standard 4-module quiet zone
  * (pure black on pure white for reliable air-gap hardware wallet camera scanning, `P0-09`).
+ *
+ * Batches all horizontally contiguous dark modules into a single cached [Path] so each draw pass
+ * executes one `drawPath` call instead of `877–2,990` individual `drawRect` JNI calls.
  *
  * Callers MUST guard rendering behind `review.exportAuthorization.canDisplayQr && handoff.journalCommitted`.
  */
@@ -649,6 +859,9 @@ fun IsoQrCodeMatrix(
         return
     }
 
+    val darkRuns = remember(matrix) { IsoQrCodeEncoder.extractDarkRuns(matrix) }
+    val cachedPath = remember(matrix) { CachedQrPath() }
+
     Box(
         modifier = modifier
             .size(sizeDp)
@@ -659,28 +872,32 @@ fun IsoQrCodeMatrix(
             .semantics { contentDescription = contentDescriptionText },
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val quietZone = 4
-            val totalModules = matrix.size + quietZone * 2
-            val cellSize = minOf(size.width, size.height) / totalModules.toFloat()
-            val offsetX = (size.width - cellSize * totalModules) / 2f
-            val offsetY = (size.height - cellSize * totalModules) / 2f
-
             drawRect(color = Color.White, size = size)
 
-            for (y in 0 until matrix.size) {
-                for (x in 0 until matrix.size) {
-                    if (matrix.isDark(x, y)) {
-                        drawRect(
-                            color = Color.Black,
-                            topLeft = Offset(
-                                x = offsetX + (x + quietZone) * cellSize,
-                                y = offsetY + (y + quietZone) * cellSize,
-                            ),
-                            size = Size(cellSize + 0.3f, cellSize + 0.3f),
-                        )
-                    }
+            if (cachedPath.width != size.width || cachedPath.height != size.height) {
+                val quietZone = 4
+                val totalModules = matrix.size + quietZone * 2
+                val cellSize = minOf(size.width, size.height) / totalModules.toFloat()
+                val offsetX = (size.width - cellSize * totalModules) / 2f
+                val offsetY = (size.height - cellSize * totalModules) / 2f
+
+                val path = cachedPath.path
+                path.reset()
+                for (packed in darkRuns) {
+                    val y = packed ushr 16
+                    val startX = (packed ushr 8) and 0xFF
+                    val endX = packed and 0xFF
+                    val left = offsetX + (startX + quietZone) * cellSize
+                    val top = offsetY + (y + quietZone) * cellSize
+                    val right = offsetX + (endX + quietZone) * cellSize + 0.3f
+                    val bottom = top + cellSize + 0.3f
+                    path.addRect(Rect(left = left, top = top, right = right, bottom = bottom))
                 }
+                cachedPath.width = size.width
+                cachedPath.height = size.height
             }
+
+            drawPath(path = cachedPath.path, color = Color.Black)
         }
     }
 }

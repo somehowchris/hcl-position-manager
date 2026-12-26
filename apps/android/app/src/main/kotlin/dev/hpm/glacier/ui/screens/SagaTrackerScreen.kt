@@ -14,9 +14,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -74,57 +74,66 @@ fun SagaTrackerScreen(
     val spacing = LocalGlacierSpacing.current
     val isDemo = operatingMode == OperatingMode.DEMO_LOCKED
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(spacing.md),
-        verticalArrangement = Arrangement.spacedBy(spacing.lg),
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(spacing.md),
     ) {
-        Text("Cross-Chain Bridges", style = type.pageTitle, color = colors.ink)
+        item(key = "title", contentType = "header") {
+            Text("Cross-Chain Bridges", style = type.pageTitle, color = colors.ink)
+        }
 
         // Transparent in-transit / awaiting Wave 1 balance summary strip
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surface, RoundedCornerShape(10.dp))
-                .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(10.dp))
-                .padding(spacing.md),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column {
-                Text("In transit", style = type.axisTick, color = colors.ink3)
-                PrivacyRedactedText(slice.inTransitUsdcDisplay, privacyRedacted, style = type.title)
-            }
-            Column(horizontalAlignment = Alignment.End) {
-                Text("Awaiting Wave 1", style = type.axisTick, color = colors.ink3)
-                PrivacyRedactedText(slice.awaitingWave1UsdcDisplay, privacyRedacted, style = type.title)
+        item(key = "balance_summary", contentType = "summary") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = spacing.lg)
+                    .background(colors.surface, RoundedCornerShape(10.dp))
+                    .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(10.dp))
+                    .padding(spacing.md),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column {
+                    Text("In transit", style = type.axisTick, color = colors.ink3)
+                    PrivacyRedactedText(slice.inTransitUsdcDisplay, privacyRedacted, style = type.title)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("Awaiting Wave 1", style = type.axisTick, color = colors.ink3)
+                    PrivacyRedactedText(slice.awaitingWave1UsdcDisplay, privacyRedacted, style = type.title)
+                }
             }
         }
 
         if (slice.activeSagas.isEmpty() && slice.completedSagas.isEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface, RoundedCornerShape(12.dp))
-                    .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(12.dp))
-                    .padding(spacing.md),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("No active cross-chain sagas", style = type.title, color = colors.ink)
-                Text(
-                    text = if (operatingMode == OperatingMode.OFFLINE_UNCONFIGURED) {
-                        "Connect your self-hosted hpm serve node to track live bridges and OP Stack withdrawals."
-                    } else {
-                        "No funds are currently in transit across bridges or waiting on Wave 1 re-simulation."
-                    },
-                    style = type.body,
-                    color = colors.ink2,
-                )
+            item(key = "empty_sagas", contentType = "empty") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg)
+                        .background(colors.surface, RoundedCornerShape(12.dp))
+                        .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(12.dp))
+                        .padding(spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("No active cross-chain sagas", style = type.title, color = colors.ink)
+                    Text(
+                        text = if (operatingMode == OperatingMode.OFFLINE_UNCONFIGURED) {
+                            "Connect your self-hosted hpm serve node to track live bridges and OP Stack withdrawals."
+                        } else {
+                            "No funds are currently in transit across bridges or waiting on Wave 1 re-simulation."
+                        },
+                        style = type.body,
+                        color = colors.ink2,
+                    )
+                }
             }
         }
 
-        slice.activeSagas.forEach { saga ->
+        itemsIndexed(
+            items = slice.activeSagas,
+            key = { index, saga -> "active:${saga.sagaId}#$index" },
+            contentType = { _, _ -> "active_saga" },
+        ) { _, saga ->
             val horizon = classifyHorizon(saga.startedAtUnixMs, nowUnixMs, saga.etaSeconds)
             val confFrac = if (saga.confirmationsTarget > 0) {
                 (saga.confirmationsCurrent.toFloat() / saga.confirmationsTarget.toFloat()).coerceIn(0f, 1f)
@@ -139,6 +148,7 @@ fun SagaTrackerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(top = spacing.lg)
                     .glacierTestTag("hpm.saga.card.${saga.sagaIdShort}", "Saga ${saga.routeLabel}, phase ${saga.phase.label}")
                     .background(colors.surface, RoundedCornerShape(12.dp))
                     .border(
@@ -415,11 +425,30 @@ fun SagaTrackerScreen(
         }
 
         if (slice.completedSagas.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                HorizontalDivider(color = colors.lineHair)
-                Spacer(modifier = Modifier.height(2.dp))
-                Text("Settled history", style = type.title, color = colors.ink)
-                slice.completedSagas.forEach { saga ->
+            item(key = "settled_header", contentType = "section_header") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HorizontalDivider(color = colors.lineHair)
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text("Settled history", style = type.title, color = colors.ink)
+                }
+            }
+
+            itemsIndexed(
+                items = slice.completedSagas,
+                key = { index, saga -> "settled:${saga.sagaId}#$index" },
+                contentType = { _, _ -> "settled_saga" },
+            ) { _, saga ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

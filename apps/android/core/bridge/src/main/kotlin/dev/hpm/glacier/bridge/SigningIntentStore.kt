@@ -11,8 +11,12 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
+import java.util.Collections
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -29,35 +33,169 @@ class SigningJournalCorruptionException(message: String, cause: Throwable? = nul
  * Writes strictly unsigned [SigningIntent] JSON records (zero private keys or secrets) using
  * write-temp -> `fsync` (`FileDescriptor.sync()`) -> `ATOMIC_MOVE` rename. Never silently
  * swallows write errors or journal corruption!
+ *
+ * Maintains a synchronized write-through in-memory cache validated against on-disk
+ * [BasicFileAttributes] (`lastModifiedTime`, `size`, `fileKey`) so repeated reads avoid redundant
+ * disk I/O and JSON decoding while any external modification, replacement, deletion, or corruption
+ * immediately invalidates and reloads from disk.
  */
 class AtomicFileSigningIntentStore(
     private val journalFile: File,
     private val json: Json = DefaultBridgeJson,
 ) : SigningIntentJournalStore {
     private val lock = Any()
+    private var cacheValid: Boolean = false
+    private var cachedFileExists: Boolean = false
+    private var cachedLastModified: FileTime? = null
+    private var cachedFileSize: Long = -1L
+    private var cachedFileKey: Any? = null
+    private var cachedById: LinkedHashMap<String, SigningIntent> = LinkedHashMap()
+    private var cachedList: List<SigningIntent> = emptyList()
 
     override fun saveIntent(intent: SigningIntent) {
         synchronized(lock) {
-            val all = loadAllLocked().associateBy { it.intentId }.toMutableMap()
-            all[intent.intentId] = intent
-            writeAllLocked(all.values.toList())
+            ensureCacheLocked()
+            val nextById = LinkedHashMap<String, SigningIntent>(cachedList.size + 1)
+            for (existing in cachedList) {
+                nextById[existing.intentId] = existing
+            }
+            nextById[intent.intentId] = intent
+            val nextList = ArrayList<SigningIntent>(nextById.values)
+            try {
+                writeAllLocked(nextList)
+            } catch (err: Throwable) {
+                invalidateCacheLocked()
+                throw err
+            }
+            updateCacheAfterWriteLocked(nextById, nextList)
         }
     }
 
     override fun loadIntent(intentId: String): SigningIntent? =
-        synchronized(lock) { loadAllLocked().firstOrNull { it.intentId == intentId } }
+        synchronized(lock) {
+            ensureCacheLocked()
+            cachedById[intentId]
+        }
 
     override fun loadAll(): List<SigningIntent> =
-        synchronized(lock) { loadAllLocked() }
+        synchronized(lock) {
+            ensureCacheLocked()
+            cachedList
+        }
 
     override fun deleteIntent(intentId: String) {
         synchronized(lock) {
-            val remaining = loadAllLocked().filterNot { it.intentId == intentId }
-            writeAllLocked(remaining)
+            ensureCacheLocked()
+            val nextList = cachedList.filterNot { it.intentId == intentId }
+            try {
+                writeAllLocked(nextList)
+            } catch (err: Throwable) {
+                invalidateCacheLocked()
+                throw err
+            }
+            val nextById = LinkedHashMap<String, SigningIntent>(nextList.size * 2)
+            for (item in nextList) {
+                if (!nextById.containsKey(item.intentId)) {
+                    nextById[item.intentId] = item
+                }
+            }
+            updateCacheAfterWriteLocked(nextById, nextList)
         }
     }
 
-    private fun loadAllLocked(): List<SigningIntent> {
+    private fun invalidateCacheLocked() {
+        cacheValid = false
+        cachedFileExists = false
+        cachedLastModified = null
+        cachedFileSize = -1L
+        cachedFileKey = null
+        cachedById = LinkedHashMap()
+        cachedList = emptyList()
+    }
+
+    private fun readFileAttrsOrNull(): BasicFileAttributes? = try {
+        Files.readAttributes(journalFile.toPath(), BasicFileAttributes::class.java)
+    } catch (_: NoSuchFileException) {
+        null
+    } catch (err: IOException) {
+        throw SigningJournalException("Failed to read signing journal ${journalFile.name}: ${err.message}", err)
+    }
+
+    private fun ensureCacheLocked() {
+        val attrs = readFileAttrsOrNull()
+        if (attrs == null) {
+            if (!cacheValid || cachedFileExists) {
+                cachedById = LinkedHashMap()
+                cachedList = emptyList()
+                cachedFileExists = false
+                cachedLastModified = null
+                cachedFileSize = -1L
+                cachedFileKey = null
+                cacheValid = true
+            }
+            return
+        }
+        if (
+            cacheValid &&
+            cachedFileExists &&
+            attrs.size() == cachedFileSize &&
+            attrs.lastModifiedTime() == cachedLastModified &&
+            attrs.fileKey() == cachedFileKey
+        ) {
+            return
+        }
+
+        // Invalidate before reading so corrupt or unreadable journals are never cached.
+        invalidateCacheLocked()
+        val loaded = readAndParseJournalLocked()
+        val byId = LinkedHashMap<String, SigningIntent>(loaded.size * 2)
+        for (item in loaded) {
+            if (!byId.containsKey(item.intentId)) {
+                byId[item.intentId] = item
+            }
+        }
+        val immutableList = if (loaded.isEmpty()) emptyList() else Collections.unmodifiableList(ArrayList(loaded))
+        cachedById = byId
+        cachedList = immutableList
+
+        val postAttrs = runCatching {
+            Files.readAttributes(journalFile.toPath(), BasicFileAttributes::class.java)
+        }.getOrNull()
+        if (
+            postAttrs != null &&
+            postAttrs.size() == attrs.size() &&
+            postAttrs.lastModifiedTime() == attrs.lastModifiedTime() &&
+            postAttrs.fileKey() == attrs.fileKey()
+        ) {
+            cachedFileExists = true
+            cachedLastModified = postAttrs.lastModifiedTime()
+            cachedFileSize = postAttrs.size()
+            cachedFileKey = postAttrs.fileKey()
+            cacheValid = true
+        }
+    }
+
+    private fun updateCacheAfterWriteLocked(
+        byId: LinkedHashMap<String, SigningIntent>,
+        list: List<SigningIntent>,
+    ) {
+        val attrs = runCatching {
+            Files.readAttributes(journalFile.toPath(), BasicFileAttributes::class.java)
+        }.getOrNull()
+        if (attrs != null) {
+            cachedById = byId
+            cachedList = if (list.isEmpty()) emptyList() else Collections.unmodifiableList(list)
+            cachedFileExists = true
+            cachedLastModified = attrs.lastModifiedTime()
+            cachedFileSize = attrs.size()
+            cachedFileKey = attrs.fileKey()
+            cacheValid = true
+        } else {
+            invalidateCacheLocked()
+        }
+    }
+
+    private fun readAndParseJournalLocked(): List<SigningIntent> {
         if (!journalFile.exists()) return emptyList()
         val raw = try {
             journalFile.readText(StandardCharsets.UTF_8)

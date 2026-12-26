@@ -331,33 +331,87 @@ class FixtureHpmCoreClient(
                 } else {
                     prev.shell.snapshotPin.ageSeconds
                 }
-                val nextShell = prev.shell.copy(
-                    nowUnixMs = command.nowUnixMs,
-                    snapshotPin = prev.shell.snapshotPin.copy(ageSeconds = nextPinAge),
-                )
+                val nextPin = if (nextPinAge != prev.shell.snapshotPin.ageSeconds) {
+                    prev.shell.snapshotPin.copy(ageSeconds = nextPinAge)
+                } else {
+                    prev.shell.snapshotPin
+                }
+                val nextShell = if (command.nowUnixMs != prev.shell.nowUnixMs || nextPin !== prev.shell.snapshotPin) {
+                    prev.shell.copy(
+                        nowUnixMs = command.nowUnixMs,
+                        snapshotPin = nextPin,
+                    )
+                } else {
+                    prev.shell
+                }
                 val prevBand = SignGateEvaluator.ttlBandFor(prev.review.certificateRemainingSeconds)
                 val nextBand = SignGateEvaluator.ttlBandFor(nextRem)
                 if (prev.review.hasActiveTtl && prevBand == TtlBand.REST && nextBand == TtlBand.CAUTION) {
                     effects += AppEffect.TriggerHaptic("sentinel_warning")
                 }
-                val updatedReview = recomputeReviewAuth(
-                    prev.review.copy(certificateRemainingSeconds = nextRem),
-                    nextShell,
-                    prev.handoff,
-                )
-                // Evaluate alert silence & policy pause expiry + heartbeat status
-                val hbStatus = prev.sentinel.pipelineHeartbeat.evaluate(command.nowUnixMs)
-                val updatedAlerts = prev.sentinel.alerts.map { a ->
-                    val expiredPause = a.pausedUntilUnixMs != null && command.nowUnixMs >= a.pausedUntilUnixMs
-                    val expiredSilence = a.silencedUntilUnixMs != null && command.nowUnixMs >= a.silencedUntilUnixMs
-                    a.copy(
-                        policyPaused = if (expiredPause) false else a.policyPaused,
-                        pauseState = if (expiredPause) PolicyPauseState.Active else a.pauseState,
-                        pausedUntilUnixMs = if (expiredPause) null else a.pausedUntilUnixMs,
-                        silencedUntilUnixMs = if (expiredSilence) null else a.silencedUntilUnixMs,
-                        silencedLabel = if (expiredSilence) null else a.silencedLabel,
-                    )
+                val canSkipReviewAuth = !prev.review.hasActiveTtl &&
+                    nextRem == prev.review.certificateRemainingSeconds &&
+                    prev.shell.connectivity != ConnectivityState.OFFLINE_503 &&
+                    (
+                        prev.review.signGate is SignGateState.MissingCertificate ||
+                            prev.review.signGate is SignGateState.BlockedByHazard ||
+                            prev.review.signGate is SignGateState.SimulationPending
+                        )
+                val updatedReview = if (canSkipReviewAuth) {
+                    prev.review
+                } else {
+                    val reviewInput = if (nextRem != prev.review.certificateRemainingSeconds) {
+                        prev.review.copy(certificateRemainingSeconds = nextRem)
+                    } else {
+                        prev.review
+                    }
+                    val recomputed = recomputeReviewAuth(reviewInput, nextShell, prev.handoff)
+                    if (recomputed == prev.review) prev.review else recomputed
                 }
+                val reviewChanged = updatedReview !== prev.review
+
+                // Evaluate alert silence & policy pause expiry + heartbeat status without cloning
+                // the alerts list on every 1 Hz tick when nothing expired.
+                val hbStatus = prev.sentinel.pipelineHeartbeat.evaluate(command.nowUnixMs)
+                val prevAlerts = prev.sentinel.alerts
+                var hasExpiredAlert = false
+                for (a in prevAlerts) {
+                    if ((a.pausedUntilUnixMs != null && command.nowUnixMs >= a.pausedUntilUnixMs) ||
+                        (a.silencedUntilUnixMs != null && command.nowUnixMs >= a.silencedUntilUnixMs)
+                    ) {
+                        hasExpiredAlert = true
+                        break
+                    }
+                }
+                val updatedAlerts = if (!hasExpiredAlert) {
+                    prevAlerts
+                } else {
+                    prevAlerts.map { a ->
+                        val expiredPause = a.pausedUntilUnixMs != null && command.nowUnixMs >= a.pausedUntilUnixMs
+                        val expiredSilence = a.silencedUntilUnixMs != null && command.nowUnixMs >= a.silencedUntilUnixMs
+                        if (!expiredPause && !expiredSilence) {
+                            a
+                        } else {
+                            a.copy(
+                                policyPaused = if (expiredPause) false else a.policyPaused,
+                                pauseState = if (expiredPause) PolicyPauseState.Active else a.pauseState,
+                                pausedUntilUnixMs = if (expiredPause) null else a.pausedUntilUnixMs,
+                                silencedUntilUnixMs = if (expiredSilence) null else a.silencedUntilUnixMs,
+                                silencedLabel = if (expiredSilence) null else a.silencedLabel,
+                            )
+                        }
+                    }
+                }
+                val sentinelChanged = updatedAlerts !== prevAlerts || hbStatus != prev.sentinel.heartbeatStatus
+                val updatedSentinel = if (sentinelChanged) {
+                    prev.sentinel.copy(
+                        alerts = updatedAlerts,
+                        heartbeatStatus = hbStatus,
+                    )
+                } else {
+                    prev.sentinel
+                }
+
                 prev.handoff.activeIntent?.let { intent ->
                     if (intent.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET) {
                         val intentRem = ((intent.expiresAtUnixMs - command.nowUnixMs).coerceAtLeast(0L)) / 1_000L
@@ -368,14 +422,16 @@ class FixtureHpmCoreClient(
                         )
                     }
                 }
-                revs = revs.copy(reviewRev = revs.reviewRev + 1L, sentinelRev = revs.sentinelRev + 1L)
+                if (reviewChanged || sentinelChanged) {
+                    revs = revs.copy(
+                        reviewRev = if (reviewChanged) revs.reviewRev + 1L else revs.reviewRev,
+                        sentinelRev = if (sentinelChanged) revs.sentinelRev + 1L else revs.sentinelRev,
+                    )
+                }
                 prev.copy(
                     shell = nextShell,
                     review = updatedReview,
-                    sentinel = prev.sentinel.copy(
-                        alerts = updatedAlerts,
-                        heartbeatStatus = hbStatus,
-                    ),
+                    sentinel = updatedSentinel,
                 )
             }
 
