@@ -26,6 +26,12 @@
 
 ## 3. Standard Verification Commands
 
+For a focused check on a cold target, use `cargo policy check-signer-isolation`,
+`cargo policy no-dyn`, `cargo policy verify-models`, or
+`cargo policy alloc-budget --fail-on-regression`. These run the same checks
+with a smaller, locked build of xtask in a separate Cargo profile. Use the
+standard commands below for the full suite or when xtask is already built.
+
 ```bash
 # Rust formatting, clippy, doctests, unit tests & SDK examples
 cargo fmt --all -- --check

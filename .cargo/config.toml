@@ -1,2 +1,3 @@
 [alias]
 xtask = "run -q -p xtask --"
+policy = "run -q --locked -p xtask --profile policy --no-default-features --"
