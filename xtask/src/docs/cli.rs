@@ -41,6 +41,7 @@ pub(super) fn subcommand_slug(name: &str) -> &str {
 
 pub(super) fn generate(
     workspace_root: &Path,
+    regs: &WorkspaceRegistries,
     files: &mut GeneratedFiles,
 ) -> Result<Vec<String>, String> {
     let root_cmd = Cli::command();
@@ -95,7 +96,7 @@ pub(super) fn generate(
     );
 
     emit_cli_index_mdx(&root_cmd, &subcommand_names, &default_cfg, files)?;
-    emit_golden_snippets(workspace_root, files)?;
+    emit_golden_snippets(workspace_root, regs, files)?;
 
     Ok(subcommand_names)
 }
@@ -947,10 +948,12 @@ fn emit_subcommand_mdx(cmd: &Command, files: &mut GeneratedFiles) -> Result<(), 
     clippy::too_many_lines,
     reason = "emits deterministic offline Flow DAG, 6-Zone Safety Screen, and miette diagnostic snapshots"
 )]
-fn emit_golden_snippets(workspace_root: &Path, files: &mut GeneratedFiles) -> Result<(), String> {
+fn emit_golden_snippets(
+    workspace_root: &Path,
+    regs: &WorkspaceRegistries,
+    files: &mut GeneratedFiles,
+) -> Result<(), String> {
     let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
-    let regs = WorkspaceRegistries::load(Some(workspace_root))
-        .map_err(|e| format!("failed loading workspace registries for golden snippets: {e}"))?;
 
     // 1. Golden Flow DAG from examples/03-base-stablecoin-portfolio.hcl (100% offline, deterministic).
     let ex03_path = workspace_root.join("examples/03-base-stablecoin-portfolio.hcl");

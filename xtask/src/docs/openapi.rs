@@ -2,7 +2,8 @@
 //! cycle-bounded `apps/docs/openapi/openapi.vocs.json` for Vocs native `OpenAPI` rendering, and
 //! the `docs/pages/api/` override pages that turn off Ask AI on every `OpenAPI` route.
 
-use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -28,18 +29,21 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
     let canonical_raw = fs::read_to_string(&fixture_path)
         .map_err(|e| format!("failed reading {}: {e}", fixture_path.display()))?;
 
-    // 1. Byte-identical canonical OpenAPI 3.1.0 for clients & agents.
+    // 1. Parse canonical OpenAPI before moving `canonical_raw` directly into GeneratedFiles
+    //    (avoiding a 168 KB clone), then emit cycle-bounded `openapi.vocs.json`.
+    let mut parsed: Value = serde_json::from_str(&canonical_raw)
+        .map_err(|e| format!("failed parsing {}: {e}", fixture_path.display()))?;
+
+    // Byte-identical canonical OpenAPI 3.1.0 for clients & agents.
     insert_unique(
         files,
         String::from("docs/public/data/openapi.json"),
-        canonical_raw.clone(),
+        canonical_raw,
     )?;
 
     // 2. Cycle-bounded OpenAPI spec for Vocs (`@scalar/openapi-parser` creates JS object cycles
     //    on self-referential `$ref` like `PositionNodeDto.properties.children`, crashing
     //    `JSON.stringify` during production `vocs build`).
-    let mut parsed: Value = serde_json::from_str(&canonical_raw)
-        .map_err(|e| format!("failed parsing {}: {e}", fixture_path.display()))?;
 
     pin_playground_server(&mut parsed)?;
     break_schema_cycles(&mut parsed);
@@ -130,48 +134,77 @@ fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), S
 
 /// Strips JS/TS `// ...` and `/* ... */` comments outside quoted strings/template literals.
 pub(super) fn strip_ts_comments(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(ch) = chars.next() {
-        if let Some(open) = quote {
-            out.push(ch);
-            if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut copy_start = 0_usize;
+    let mut i = 0_usize;
+
+    while let Some(rest) = bytes.get(i..) {
+        let Some(offset) = rest
+            .iter()
+            .position(|&b| matches!(b, b'"' | b'\'' | b'`' | b'/'))
+        else {
+            break;
+        };
+        i = i.saturating_add(offset);
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        match b {
+            b'"' | b'\'' | b'`' => {
+                let open = b;
+                i = i.saturating_add(1);
+                while let Some(qrest) = bytes.get(i..) {
+                    let Some(qoff) = qrest.iter().position(|&c| c == open || c == b'\\') else {
+                        i = len;
+                        break;
+                    };
+                    i = i.saturating_add(qoff);
+                    if bytes.get(i) == Some(&b'\\') {
+                        i = i.saturating_add(2).min(len);
+                    } else {
+                        i = i.saturating_add(1);
+                        break;
+                    }
                 }
-            } else if ch == open {
-                quote = None;
             }
-            continue;
-        }
-        if matches!(ch, '"' | '\'' | '`') {
-            quote = Some(ch);
-            out.push(ch);
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'/') {
-            let _ = chars.next();
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    out.push('\n');
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'/') => {
+                if let Some(chunk) = source.get(copy_start..i) {
+                    out.push_str(chunk);
+                }
+                let body_start = i.saturating_add(2);
+                if let Some(rel_nl) = source.get(body_start..).and_then(|s| s.find('\n')) {
+                    let nl = body_start.saturating_add(rel_nl);
+                    copy_start = nl;
+                    i = nl.saturating_add(1);
+                } else {
+                    copy_start = len;
                     break;
                 }
             }
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'*') {
-            let _ = chars.next();
-            out.push(' ');
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    let _ = chars.next();
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => {
+                if let Some(chunk) = source.get(copy_start..i) {
+                    out.push_str(chunk);
+                }
+                out.push(' ');
+                let body_start = i.saturating_add(2);
+                if let Some(rel_end) = source.get(body_start..).and_then(|s| s.find("*/")) {
+                    i = body_start.saturating_add(rel_end).saturating_add(2);
+                    copy_start = i;
+                } else {
+                    copy_start = len;
                     break;
                 }
             }
-            continue;
+            _ => {
+                i = i.saturating_add(1);
+            }
         }
-        out.push(ch);
+    }
+
+    if let Some(tail) = source.get(copy_start..) {
+        out.push_str(tail);
     }
     out
 }
@@ -253,8 +286,8 @@ fn api_groups(spec: &Value) -> Result<Vec<ApiGroup<'_>>, String> {
             "openapi.json: top-level `webhooks` add Vocs groups this derivation does not model; extend `api_groups`",
         ));
     }
-    let mut drafts = declared_groups(spec)?;
-    let operation_ids = assign_operations(spec, &mut drafts)?;
+    let (mut drafts, mut group_index) = declared_groups(spec)?;
+    let operation_ids = assign_operations(spec, &mut drafts, &mut group_index)?;
     drafts.retain(|draft| draft.operations > 0);
     let groups: Vec<ApiGroup<'_>> = drafts.into_iter().map(|draft| draft.group).collect();
     check_vocs_ids(&groups, &operation_ids)?;
@@ -262,12 +295,13 @@ fn api_groups(spec: &Value) -> Result<Vec<ApiGroup<'_>>, String> {
 }
 
 /// Groups seeded from the document-level `tags`, in order. A tag without a name is skipped.
-fn declared_groups(spec: &Value) -> Result<Vec<GroupDraft<'_>>, String> {
-    let mut drafts: Vec<GroupDraft<'_>> = Vec::new();
+fn declared_groups(spec: &Value) -> Result<(Vec<GroupDraft<'_>>, HashMap<&'_ str, usize>), String> {
     let tags = spec
         .get("tags")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    let mut drafts: Vec<GroupDraft<'_>> = Vec::with_capacity(tags.len());
+    let mut group_index: HashMap<&'_ str, usize> = HashMap::with_capacity(tags.len());
     for tag in tags {
         let Some(name) = tag
             .get("name")
@@ -284,7 +318,8 @@ fn declared_groups(spec: &Value) -> Result<Vec<GroupDraft<'_>>, String> {
                 "openapi.json: tag `{name}` sets `{extension}`, which changes its Vocs route; extend `api_groups`"
             ));
         }
-        if drafts.iter().all(|draft| draft.group.name != name) {
+        if let Entry::Vacant(entry) = group_index.entry(name) {
+            entry.insert(drafts.len());
             drafts.push(GroupDraft {
                 group: ApiGroup {
                     name,
@@ -297,7 +332,7 @@ fn declared_groups(spec: &Value) -> Result<Vec<GroupDraft<'_>>, String> {
             });
         }
     }
-    Ok(drafts)
+    Ok((drafts, group_index))
 }
 
 /// Assigns every operation to the group of its first tag and returns the operation ids, with
@@ -305,11 +340,13 @@ fn declared_groups(spec: &Value) -> Result<Vec<GroupDraft<'_>>, String> {
 fn assign_operations<'a>(
     spec: &'a Value,
     drafts: &mut Vec<GroupDraft<'a>>,
+    group_index: &mut HashMap<&'a str, usize>,
 ) -> Result<Vec<&'a str>, String> {
     let mut operation_ids = Vec::new();
     let Some(paths) = spec.get("paths").and_then(Value::as_object) else {
         return Ok(operation_ids);
     };
+    operation_ids.reserve(paths.len());
     for (pathname, item) in paths {
         if item.get("$ref").is_some() {
             return Err(format!(
@@ -320,17 +357,21 @@ fn assign_operations<'a>(
             let Some(operation) = item.get(method).filter(|op| !op.is_null()) else {
                 continue;
             };
-            let label = format!("{} {pathname}", method.to_ascii_uppercase());
+            let format_label = || format!("{} {pathname}", method.to_ascii_uppercase());
             if operation.get("x-openrpc").is_some() {
                 return Err(format!(
-                    "openapi.json: {label} sets `x-openrpc`, which expands into Vocs operations this derivation does not model; extend `api_groups`"
+                    "openapi.json: {} sets `x-openrpc`, which expands into Vocs operations this derivation does not model; extend `api_groups`",
+                    format_label()
                 ));
             }
             let id = operation
                 .get("operationId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    format!("openapi.json: {label} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`")
+                    format!(
+                        "openapi.json: {} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`",
+                        format_label()
+                    )
                 })?;
             operation_ids.push(id);
             let group = match operation
@@ -340,12 +381,18 @@ fn assign_operations<'a>(
             {
                 None => "default",
                 Some(first) => first.as_str().ok_or_else(|| {
-                    format!("openapi.json: {label} has a first tag that is not a string")
+                    format!(
+                        "openapi.json: {} has a first tag that is not a string",
+                        format_label()
+                    )
                 })?,
             };
-            if let Some(draft) = drafts.iter_mut().find(|draft| draft.group.name == group) {
-                draft.operations = draft.operations.saturating_add(1);
+            if let Some(&idx) = group_index.get(group) {
+                if let Some(draft) = drafts.get_mut(idx) {
+                    draft.operations = draft.operations.saturating_add(1);
+                }
             } else {
+                group_index.insert(group, drafts.len());
                 drafts.push(GroupDraft {
                     group: ApiGroup {
                         name: group,
@@ -380,7 +427,7 @@ fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[&str]) -> Result<(),
             group.name
         ));
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::with_capacity(operation_ids.len().saturating_add(groups.len()));
     for name in operation_ids
         .iter()
         .copied()
@@ -434,6 +481,9 @@ fn clean_vocs_operation_summaries(doc: &mut Value) {
     let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
         return;
     };
+    let mut norm_buf = String::new();
+    let mut no_ticks_buf = String::new();
+    let mut strip_buf = String::new();
     for path_item in paths.values_mut() {
         let Some(ops) = path_item.as_object_mut() else {
             continue;
@@ -445,19 +495,50 @@ fn clean_vocs_operation_summaries(doc: &mut Value) {
             let Some(raw) = summary_val.as_str() else {
                 continue;
             };
-            let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            let before_paren = normalized
+            norm_buf.clear();
+            for (idx, word) in raw.split_whitespace().enumerate() {
+                if idx > 0 {
+                    norm_buf.push(' ');
+                }
+                norm_buf.push_str(word);
+            }
+            let before_paren = norm_buf
                 .split(" (`")
                 .next()
-                .unwrap_or(&normalized)
+                .unwrap_or(&norm_buf)
                 .split(" (")
                 .next()
-                .unwrap_or(&normalized);
-            let stripped = strip_rustdoc_brackets(&before_paren.replace('`', ""));
+                .unwrap_or(&norm_buf);
+            let no_ticks = if before_paren.contains('`') {
+                no_ticks_buf.clear();
+                for part in before_paren.split('`') {
+                    no_ticks_buf.push_str(part);
+                }
+                no_ticks_buf.as_str()
+            } else {
+                before_paren
+            };
+            let stripped = if no_ticks.contains('[') {
+                strip_buf.clear();
+                strip_rustdoc_brackets_into(no_ticks, &mut strip_buf);
+                strip_buf.as_str()
+            } else {
+                no_ticks
+            };
             let clean = stripped.trim().trim_end_matches('.');
-            *summary_val = Value::String(clean.to_owned());
+            if clean != raw {
+                *summary_val = Value::String(clean.to_owned());
+            }
         }
     }
+}
+
+#[derive(Default)]
+struct DescriptionScratch {
+    buf_demote: String,
+    buf_links: String,
+    buf_tags: String,
+    out: String,
 }
 
 /// Sanitizes Rustdoc-derived operation descriptions for public Vocs rendering (`#580 §4`):
@@ -471,6 +552,7 @@ fn clean_vocs_operation_descriptions(doc: &mut Value) {
     let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
         return;
     };
+    let mut scratch = DescriptionScratch::default();
     for path_item in paths.values_mut() {
         let Some(ops) = path_item.as_object_mut() else {
             continue;
@@ -479,38 +561,83 @@ fn clean_vocs_operation_descriptions(doc: &mut Value) {
             if let Some(desc_val) = op.get_mut("description")
                 && let Some(raw) = desc_val.as_str()
             {
-                *desc_val = Value::String(sanitize_vocs_description(raw));
+                let clean = sanitize_vocs_description_into(raw, &mut scratch);
+                if clean != raw {
+                    *desc_val = Value::String(clean.to_owned());
+                }
             }
         }
     }
 }
 
+#[cfg(test)]
 fn sanitize_vocs_description(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
+    let mut scratch = DescriptionScratch::default();
+    sanitize_vocs_description_into(raw, &mut scratch).to_owned()
+}
+
+fn sanitize_vocs_description_into<'a>(raw: &str, scratch: &'a mut DescriptionScratch) -> &'a str {
+    scratch.out.clear();
+    scratch.out.reserve(raw.len());
+    for (line_idx, line) in raw.lines().enumerate() {
+        if line_idx > 0 {
+            scratch.out.push('\n');
+        }
         let trimmed = line.trim_start();
-        let demoted = trimmed
+        let step_a = if let Some(heading) = trimmed
             .strip_prefix("# ")
             .or_else(|| trimmed.strip_prefix("## "))
-            .map_or_else(|| String::from(line), |heading| format!("#### {heading}"));
-        let no_brackets = sanitize_rustdoc_links_to_code(&demoted);
-        let no_tags = strip_internal_audit_tags(&no_brackets).replace("REVM 42", "REVM 43");
-        lines.push(no_tags);
+        {
+            scratch.buf_demote.clear();
+            scratch.buf_demote.push_str("#### ");
+            scratch.buf_demote.push_str(heading);
+            scratch.buf_demote.as_str()
+        } else {
+            line
+        };
+        let step_b = if step_a.contains('[') {
+            scratch.buf_links.clear();
+            sanitize_rustdoc_links_to_code_into(step_a, &mut scratch.buf_links);
+            scratch.buf_links.as_str()
+        } else {
+            step_a
+        };
+        let step_c = if step_b.contains('(') {
+            scratch.buf_tags.clear();
+            strip_internal_audit_tags_into(step_b, &mut scratch.buf_tags);
+            scratch.buf_tags.as_str()
+        } else {
+            step_b
+        };
+        if step_c.contains("REVM 42") {
+            let mut first = true;
+            for segment in step_c.split("REVM 42") {
+                if !first {
+                    scratch.out.push_str("REVM 43");
+                }
+                scratch.out.push_str(segment);
+                first = false;
+            }
+        } else {
+            scratch.out.push_str(step_c);
+        }
     }
-    lines.join("\n").trim().to_owned()
+    scratch.out.trim()
 }
 
 /// Converts Rustdoc intra-doc links ``[`Foo::Bar`]`` or `[Foo::Bar]` into `` `Bar` `` while leaving
 /// real Markdown links `[text](https://...)` untouched.
-fn sanitize_rustdoc_links_to_code(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn sanitize_rustdoc_links_to_code_into(input: &str, out: &mut String) {
+    out.reserve(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open.saturating_add(1)..];
+        if let Some(prefix) = rest.get(..open) {
+            out.push_str(prefix);
+        }
+        let after_open = rest.get(open.saturating_add(1)..).unwrap_or("");
         if let Some(close) = after_open.find(']') {
-            let inner = &after_open[..close];
-            let after_close = &after_open[close.saturating_add(1)..];
+            let inner = after_open.get(..close).unwrap_or("");
+            let after_close = after_open.get(close.saturating_add(1)..).unwrap_or("");
             let is_md_link = after_close.starts_with('(');
             if is_md_link || inner.is_empty() {
                 out.push('[');
@@ -539,18 +666,17 @@ fn sanitize_rustdoc_links_to_code(input: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
 }
 
 /// Strips internal specification/review tags such as `(SPEC-09)`, `(SPEC-09 §4.1)`, `(Minor 2)`,
 /// `(New Major 1)`, `(Blocker 1)` from public `OpenAPI` descriptions.
-fn strip_internal_audit_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn strip_internal_audit_tags_into(input: &str, out: &mut String) {
+    out.reserve(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('(') {
-        let after_open = &rest[open.saturating_add(1)..];
+        let after_open = rest.get(open.saturating_add(1)..).unwrap_or("");
         if let Some(close) = after_open.find(')') {
-            let inner = after_open[..close].trim();
+            let inner = after_open.get(..close).unwrap_or("").trim();
             let unquoted = inner.trim_matches('`');
             let is_internal = unquoted.starts_with("SPEC-")
                 || unquoted.starts_with("Minor ")
@@ -562,8 +688,8 @@ fn strip_internal_audit_tags(input: &str) -> String {
                 || unquoted.starts_with("R4-")
                 || unquoted.starts_with("R5-");
             if is_internal {
-                let before = &rest[..open];
-                let after = &after_open[close.saturating_add(1)..];
+                let before = rest.get(..open).unwrap_or("");
+                let after = after_open.get(close.saturating_add(1)..).unwrap_or("");
                 if before.ends_with(' ')
                     && (after.is_empty() || after.starts_with([' ', '.', ',', ';', ':']))
                 {
@@ -575,32 +701,41 @@ fn strip_internal_audit_tags(input: &str) -> String {
                 continue;
             }
         }
-        out.push_str(&rest[..open.saturating_add(1)]);
+        if let Some(prefix) = rest.get(..open.saturating_add(1)) {
+            out.push_str(prefix);
+        }
         rest = after_open;
     }
     out.push_str(rest);
-    out
 }
 
 /// Replaces rustdoc intra-doc links like `[hpm_bridge::CrossChainSagaStore]` with `CrossChainSagaStore`.
-fn strip_rustdoc_brackets(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn strip_rustdoc_brackets_into(input: &str, out: &mut String) {
+    out.reserve(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open.saturating_add(1)..];
+        if let Some(prefix) = rest.get(..open) {
+            out.push_str(prefix);
+        }
+        let after_open = rest.get(open.saturating_add(1)..).unwrap_or("");
         if let Some(close) = after_open.find(']') {
-            let inner = &after_open[..close];
+            let inner = after_open.get(..close).unwrap_or("");
             let short = inner.rsplit("::").next().unwrap_or(inner);
             out.push_str(short);
-            rest = &after_open[close.saturating_add(1)..];
+            rest = after_open.get(close.saturating_add(1)..).unwrap_or("");
         } else {
             out.push('[');
             rest = after_open;
         }
     }
     out.push_str(rest);
-    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaVisitState {
+    Unvisited,
+    Visiting,
+    Visited,
 }
 
 /// Breaks both direct (`A -> A`) and indirect mutual (`A -> B -> A`) `$ref` cycles in
@@ -615,37 +750,44 @@ fn break_schema_cycles(doc: &mut Value) {
     };
 
     let schema_names: Vec<String> = schemas_val.keys().cloned().collect();
-    let mut visiting = BTreeSet::new();
-    let mut visited = BTreeSet::new();
+    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(schema_names.len());
+    for (idx, name) in schema_names.iter().enumerate() {
+        index_by_name.insert(name.as_str(), idx);
+    }
+    let mut states = vec![SchemaVisitState::Unvisited; schema_names.len()];
 
-    for name in schema_names {
-        if !visited.contains(&name) {
-            dfs_break_schema_cycles(&name, schemas_val, &mut visiting, &mut visited);
+    for (idx, name) in schema_names.iter().enumerate() {
+        if states.get(idx) == Some(&SchemaVisitState::Unvisited) {
+            dfs_break_schema_cycles(idx, name, schemas_val, &index_by_name, &mut states);
         }
     }
 }
 
 fn dfs_break_schema_cycles(
+    idx: usize,
     schema_name: &str,
     schemas: &mut Map<String, Value>,
-    visiting: &mut BTreeSet<String>,
-    visited: &mut BTreeSet<String>,
+    index_by_name: &HashMap<&str, usize>,
+    states: &mut [SchemaVisitState],
 ) {
-    let Some(mut schema) = schemas.remove(schema_name) else {
+    let Some((key, mut schema)) = schemas.remove_entry(schema_name) else {
         return;
     };
-    visiting.insert(schema_name.to_owned());
-    rewrite_cyclic_refs_in_place(&mut schema, schemas, visiting, visited);
-    visiting.remove(schema_name);
-    visited.insert(schema_name.to_owned());
-    schemas.insert(schema_name.to_owned(), schema);
+    if let Some(slot) = states.get_mut(idx) {
+        *slot = SchemaVisitState::Visiting;
+    }
+    rewrite_cyclic_refs_in_place(&mut schema, schemas, index_by_name, states);
+    if let Some(slot) = states.get_mut(idx) {
+        *slot = SchemaVisitState::Visited;
+    }
+    schemas.insert(key, schema);
 }
 
 fn rewrite_cyclic_refs_in_place(
     node: &mut Value,
     schemas: &mut Map<String, Value>,
-    visiting: &mut BTreeSet<String>,
-    visited: &mut BTreeSet<String>,
+    index_by_name: &HashMap<&str, usize>,
+    states: &mut [SchemaVisitState],
 ) {
     match node {
         Value::Object(map) => {
@@ -653,33 +795,40 @@ fn rewrite_cyclic_refs_in_place(
                 .get("$ref")
                 .and_then(Value::as_str)
                 .and_then(|s| s.strip_prefix("#/components/schemas/"))
-                .map(ToOwned::to_owned)
             {
-                if visiting.contains(&target_name) {
-                    *node = json!({
-                        "type": "object",
-                        "description": format!(
-                            "Recursive `{target_name}` layer (cycle-bounded for static docs rendering; see canonical `/data/openapi.json` for unbounded OpenAPI 3.1 schema)."
-                        )
-                    });
-                    return;
-                }
-                if !visited.contains(&target_name) && schemas.contains_key(&target_name) {
-                    dfs_break_schema_cycles(&target_name, schemas, visiting, visited);
+                if let Some(&target_idx) = index_by_name.get(target_name) {
+                    match states.get(target_idx).copied() {
+                        Some(SchemaVisitState::Visiting) => {
+                            let desc = format!(
+                                "Recursive `{target_name}` layer (cycle-bounded for static docs rendering; see canonical `/data/openapi.json` for unbounded OpenAPI 3.1 schema)."
+                            );
+                            *node = json!({
+                                "type": "object",
+                                "description": desc,
+                            });
+                        }
+                        Some(SchemaVisitState::Unvisited) => {
+                            dfs_break_schema_cycles(
+                                target_idx,
+                                target_name,
+                                schemas,
+                                index_by_name,
+                                states,
+                            );
+                        }
+                        Some(SchemaVisitState::Visited) | None => {}
+                    }
                 }
                 return;
             }
 
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for key in keys {
-                if let Some(child) = map.get_mut(&key) {
-                    rewrite_cyclic_refs_in_place(child, schemas, visiting, visited);
-                }
+            for child in map.values_mut() {
+                rewrite_cyclic_refs_in_place(child, schemas, index_by_name, states);
             }
         }
         Value::Array(items) => {
             for item in items {
-                rewrite_cyclic_refs_in_place(item, schemas, visiting, visited);
+                rewrite_cyclic_refs_in_place(item, schemas, index_by_name, states);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
@@ -994,6 +1143,253 @@ mod tests {
         assert!(
             clean.contains("[guide](https://example.com)"),
             "real Markdown links must stay intact: {clean}"
+        );
+    }
+
+    fn reference_strip_ts_comments(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut chars = source.chars().peekable();
+        let mut quote: Option<char> = None;
+        while let Some(ch) = chars.next() {
+            if let Some(open) = quote {
+                out.push(ch);
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if ch == open {
+                    quote = None;
+                }
+                continue;
+            }
+            if matches!(ch, '"' | '\'' | '`') {
+                quote = Some(ch);
+                out.push(ch);
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'/') {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'*') {
+                let _ = chars.next();
+                out.push(' ');
+                while let Some(next) = chars.next() {
+                    if next == '*' && chars.peek() == Some(&'/') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn cyclic_schema_fixture() -> Value {
+        json!({
+            "components": {
+                "schemas": {
+                    "Diamond": {
+                        "type": "object",
+                        "properties": {
+                            "left": { "$ref": "#/components/schemas/Leaf" },
+                            "right": { "$ref": "#/components/schemas/Leaf" }
+                        }
+                    },
+                    "Leaf": {
+                        "type": "object",
+                        "properties": {
+                            "external": { "$ref": "#/components/parameters/SkipMe" },
+                            "missing": { "$ref": "#/components/schemas/DoesNotExist" }
+                        }
+                    },
+                    "RingA": {
+                        "type": "object",
+                        "properties": { "b": { "$ref": "#/components/schemas/RingB" } }
+                    },
+                    "RingB": {
+                        "type": "object",
+                        "properties": { "c": { "$ref": "#/components/schemas/RingC" } }
+                    },
+                    "RingC": {
+                        "type": "object",
+                        "properties": {
+                            "back": { "$ref": "#/components/schemas/RingA" },
+                            "self_items": {
+                                "type": "array",
+                                "items": { "$ref": "#/components/schemas/RingC" }
+                            }
+                        }
+                    },
+                    "User": {
+                        "type": "object",
+                        "properties": {
+                            "ring_b": { "$ref": "#/components/schemas/RingB" },
+                            "children": {
+                                "type": "array",
+                                "items": { "$ref": "#/components/schemas/User" }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn break_schema_cycles_handles_direct_indirect_diamonds_arrays_and_dangling_refs() {
+        let mut doc = cyclic_schema_fixture();
+        super::break_schema_cycles(&mut doc);
+
+        // Non-cyclic diamond preserves both `$ref` edges to `Leaf`.
+        assert_eq!(
+            doc.pointer("/components/schemas/Diamond/properties/left/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/schemas/Leaf"),
+            "first diamond branch stays a $ref"
+        );
+        assert_eq!(
+            doc.pointer("/components/schemas/Diamond/properties/right/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/schemas/Leaf"),
+            "second diamond branch stays a $ref (visited != visiting)"
+        );
+        // External and missing refs stay untouched.
+        assert_eq!(
+            doc.pointer("/components/schemas/Leaf/properties/external/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/parameters/SkipMe"),
+            "non-schema $ref stays intact"
+        );
+        assert_eq!(
+            doc.pointer("/components/schemas/Leaf/properties/missing/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/schemas/DoesNotExist"),
+            "dangling schema $ref stays intact"
+        );
+        // 3-node cycle breaks RingC -> RingA back-edge and RingC -> RingC self-edge in array.
+        assert!(
+            doc.pointer("/components/schemas/RingC/properties/back/$ref")
+                .is_none(),
+            "RingC -> RingA back-edge broken: {doc}"
+        );
+        assert!(
+            doc.pointer("/components/schemas/RingC/properties/back/description")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d.contains("Recursive `RingA`")),
+            "RingC -> RingA description names RingA"
+        );
+        assert!(
+            doc.pointer("/components/schemas/RingC/properties/self_items/items/$ref")
+                .is_none(),
+            "RingC -> RingC array self-cycle broken"
+        );
+        assert!(
+            doc.pointer("/components/schemas/RingC/properties/self_items/items/description")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d.contains("Recursive `RingC`")),
+            "RingC self-cycle description names RingC"
+        );
+        // Already-visited RingB referenced from User remains a $ref, while User -> User breaks.
+        assert_eq!(
+            doc.pointer("/components/schemas/User/properties/ring_b/$ref")
+                .and_then(Value::as_str),
+            Some("#/components/schemas/RingB"),
+            "non-cyclic ref to already-broken RingB remains intact"
+        );
+        assert!(
+            doc.pointer("/components/schemas/User/properties/children/items/$ref")
+                .is_none(),
+            "User self-cycle in array broken"
+        );
+    }
+
+    #[test]
+    fn strip_ts_comments_matches_reference_on_quotes_templates_and_comments() {
+        let cases = [
+            "",
+            "const ratio = a / b / c;",
+            "const x = 1; // trailing comment without newline",
+            "const x = 1; // line comment\nconst y = 2;\r\n// second\nconst z = 3;",
+            "const a = /* block */ 1 + /**/ 2 + /* multi\nline */ 3;",
+            "const u1 = 1; /* unterminated",
+            "const u2 = 1; /*/",
+            "const s = \"// not a comment /* also not */ \\\" still string //\"; // real",
+            "const s = '// not /* not */ \\' still'; /* real // comment */",
+            "const t = `template // keep /* keep */ \\` keep //`; // real /* not block\nconst ok = 1;",
+            "const utf8 = \"é — // /*\"; /* — é */ const end = '—';",
+            "const unclosed = \"abc\\",
+        ];
+        for case in cases {
+            assert_eq!(
+                super::strip_ts_comments(case),
+                reference_strip_ts_comments(case),
+                "bulk strip_ts_comments must match char-by-char reference on: {case:?}"
+            );
+        }
+
+        let vocs_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/docs/vocs.config.ts");
+        let vocs_src = std::fs::read_to_string(vocs_path).expect("vocs.config.ts readable");
+        assert_eq!(
+            super::strip_ts_comments(&vocs_src),
+            reference_strip_ts_comments(&vocs_src),
+            "real vocs.config.ts comment stripping must be byte-exact"
+        );
+    }
+
+    #[test]
+    fn clean_vocs_operations_reuse_scratch_without_bleeding_state() {
+        let mut doc = json!({
+            "paths": {
+                "/v1/first": {
+                    "post": {
+                        "summary": "Run [`hpm_api::Sim`] check (POST /v1/first).",
+                        "description": "Uses REVM 42 (SPEC-09 §4.1) with [`SimReq`].\n\n# Errors\n\nReturns [ApiError::Bad] (Minor 1)."
+                    }
+                },
+                "/v1/second": {
+                    "get": {
+                        "summary": "Already clean summary",
+                        "description": "Plain unchanged description with [docs](https://example.com)."
+                    }
+                }
+            }
+        });
+        super::clean_vocs_operation_summaries(&mut doc);
+        super::clean_vocs_operation_descriptions(&mut doc);
+
+        assert_eq!(
+            doc.pointer("/paths/~1v1~1first/post/summary")
+                .and_then(Value::as_str),
+            Some("Run Sim check"),
+            "first summary cleaned"
+        );
+        assert_eq!(
+            doc.pointer("/paths/~1v1~1second/get/summary")
+                .and_then(Value::as_str),
+            Some("Already clean summary"),
+            "second summary untouched without scratch bleed"
+        );
+        assert_eq!(
+            doc.pointer("/paths/~1v1~1first/post/description")
+                .and_then(Value::as_str),
+            Some("Uses REVM 43 with `SimReq`.\n\n#### Errors\n\nReturns `Bad`."),
+            "first description sanitized"
+        );
+        assert_eq!(
+            doc.pointer("/paths/~1v1~1second/get/description")
+                .and_then(Value::as_str),
+            Some("Plain unchanged description with [docs](https://example.com)."),
+            "second description untouched without scratch bleed"
         );
     }
 }

@@ -7,8 +7,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use hpm_protocols::ProtocolModuleRegistry;
-use hpm_registry::ContractRegistry;
+use hpm_cli::workspace::WorkspaceRegistries;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -34,15 +33,16 @@ struct ProtocolManifestEntry {
     protocols: Vec<String>,
 }
 
-pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Result<(), String> {
-    // Verify live registries load cleanly with full SHA-256 verification.
+pub(super) fn generate(
+    workspace_root: &Path,
+    regs: &WorkspaceRegistries,
+    files: &mut GeneratedFiles,
+) -> Result<(), String> {
+    // Verify live registries cleanly with full SHA-256 verification.
     let contracts_dir = workspace_root.join("contracts");
-    let contract_registry = ContractRegistry::load_from_dir(&contracts_dir)
-        .map_err(|e| format!("failed loading ContractRegistry: {e}"))?;
-    let protocol_registry = ProtocolModuleRegistry::load_from_workspace(workspace_root)
-        .map_err(|e| format!("failed loading ProtocolModuleRegistry: {e}"))?;
-    let verified_summary = protocol_registry
-        .verify_all_modules(&contract_registry)
+    let verified_summary = regs
+        .protocols
+        .verify_all_modules(&regs.contracts)
         .map_err(|e| format!("ProtocolModuleRegistry verification failed: {e}"))?;
 
     // Parse protocols/manifest.toml for full module metadata + depends_on DAG.
