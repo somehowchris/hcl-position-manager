@@ -92,10 +92,42 @@ function Periods() {
   </>;
 }
 
+export type ReconciliationPreview = {
+  readonly csvCount: number;
+  readonly jsonCount: number;
+  readonly csvPreview: string | undefined;
+  readonly jsonPreview: string | undefined;
+};
+
+export function buildReconciliationPreview(
+  reconciliationCsv: string,
+  reconciliationJson: string,
+  partialBlockHash: string | undefined,
+): ReconciliationPreview {
+  const rows = reconciliationCsv.trimEnd().split(/\r?\n/).slice(1);
+  const json = JSON.parse(reconciliationJson) as typeof analysis.export;
+  const csvPreview =
+    partialBlockHash === undefined ? undefined : rows.find(row => row.includes(partialBlockHash));
+  const jsonPreview =
+    partialBlockHash === undefined
+      ? undefined
+      : JSON.stringify(json.series.find(c => c.block_hash === partialBlockHash), null, 2);
+  return {
+    csvCount: rows.length,
+    jsonCount: json.series.length,
+    csvPreview,
+    jsonPreview,
+  };
+}
+
+const reconciliationPreview = buildReconciliationPreview(
+  analysis.reconciliation_csv,
+  analysis.reconciliation_json,
+  partial[0]?.block_hash,
+);
+
 function Reconciliation() {
   const [format, setFormat] = useState<"CSV" | "JSON" | null>(null);
-  const rows = analysis.reconciliation_csv.trimEnd().split(/\r?\n/).slice(1);
-  const json = JSON.parse(analysis.reconciliation_json) as typeof analysis.export;
   return <>
     <details>
       <summary>Discrepancies · {partial.length} partial checkpoint · NAV difference <Amount raw={difference} signed /></summary>
@@ -115,11 +147,10 @@ function Reconciliation() {
           onClick={() => setFormat(type === format ? null : type)}>Preview {type}</button>)}
       </div>
     </div>
-    <p>{rows.length} CSV records · {json.series.length} JSON checkpoints · Partial valuations remain empty in CSV and null in JSON.</p>
+    <p>{reconciliationPreview.csvCount} CSV records · {reconciliationPreview.jsonCount} JSON checkpoints · Partial valuations remain empty in CSV and null in JSON.</p>
     {format && <div className="fin-preview" role="status">
       <strong>{format} preview · Partial checkpoint only</strong>
-      <code>{format === "CSV" ? rows.find(row => row.includes(partial[0]!.block_hash)) :
-        JSON.stringify(json.series.find(c => c.block_hash === partial[0]!.block_hash), null, 2)}</code>
+      <code>{format === "CSV" ? reconciliationPreview.csvPreview : reconciliationPreview.jsonPreview}</code>
     </div>}
   </>;
 }

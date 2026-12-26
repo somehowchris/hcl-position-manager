@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
 import { studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
 import { Flag, type Candidate } from "./Frame";
@@ -16,11 +16,100 @@ const names = new Map([
   [10, "Optimism"],
   [42161, "Arbitrum"],
 ]);
-function bindings(entry: ProtocolModuleEntry) {
-  const keys = entry.protocols.map((p) => p.replaceAll("_", "-"));
-  const contracts = catalog.contract_bindings.filter((c) => keys.includes(c.protocol));
-  return [...new Set(contracts.map((c) => names.get(c.chain_id) ?? String(c.chain_id)))];
+
+export type CatalogContractBinding = {
+  readonly protocol: string;
+  readonly chain_id: number;
+};
+
+export type CatalogIndex = {
+  readonly bindingsById: ReadonlyMap<string, readonly string[]>;
+  readonly bindingsLabelById: ReadonlyMap<string, string>;
+  readonly chainsLowerById: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly haystackById: ReadonlyMap<string, string>;
+};
+
+// Precompute binding lists (preserving exact contract_bindings order via sorted
+// index lists), lowercase chain sets, and search haystacks once from static data.
+export function buildCatalogIndex(
+  entries: readonly ProtocolModuleEntry[],
+  contractBindings: readonly CatalogContractBinding[],
+): CatalogIndex {
+  const indicesByProtocol = new Map<string, number[]>();
+  for (let i = 0; i < contractBindings.length; i++) {
+    const protocol = contractBindings[i]!.protocol;
+    const list = indicesByProtocol.get(protocol);
+    if (list) list.push(i);
+    else indicesByProtocol.set(protocol, [i]);
+  }
+
+  const bindingsById = new Map<string, readonly string[]>();
+  const bindingsLabelById = new Map<string, string>();
+  const chainsLowerById = new Map<string, ReadonlySet<string>>();
+  const haystackById = new Map<string, string>();
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    let matchedIndices: number[] | undefined;
+    if (entry.protocols.length === 1) {
+      matchedIndices = indicesByProtocol.get(entry.protocols[0]!.replaceAll("_", "-"));
+    } else if (entry.protocols.length > 1) {
+      const seenKeys = new Set<string>();
+      const collected: number[] = [];
+      for (let j = 0; j < entry.protocols.length; j++) {
+        const key = entry.protocols[j]!.replaceAll("_", "-");
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        const list = indicesByProtocol.get(key);
+        if (!list) continue;
+        for (let k = 0; k < list.length; k++) collected.push(list[k]!);
+      }
+      if (collected.length > 1) collected.sort((a, b) => a - b);
+      matchedIndices = collected;
+    }
+
+    const chainSet = new Set<string>();
+    const lowerSet = new Set<string>();
+    if (matchedIndices) {
+      for (let j = 0; j < matchedIndices.length; j++) {
+        const chainId = contractBindings[matchedIndices[j]!]!.chain_id;
+        const label = names.get(chainId) ?? String(chainId);
+        if (!chainSet.has(label)) {
+          chainSet.add(label);
+          lowerSet.add(label.toLowerCase());
+        }
+      }
+    }
+
+    const labels = [...chainSet];
+    bindingsById.set(entry.id, labels);
+    bindingsLabelById.set(entry.id, labels.join(", "));
+    chainsLowerById.set(entry.id, lowerSet);
+    haystackById.set(entry.id, [entry.id, entry.path, ...entry.protocols].join(" ").toLowerCase());
+  }
+
+  return { bindingsById, bindingsLabelById, chainsLowerById, haystackById };
 }
+
+export function filterCatalogModules(
+  entries: readonly ProtocolModuleEntry[],
+  index: CatalogIndex,
+  opts: { kind: string; compatible: boolean; chain: string; query: string },
+): ProtocolModuleEntry[] {
+  const normalizedQuery = opts.query.trim().toLowerCase();
+  const { kind, compatible, chain } = opts;
+  const result: ProtocolModuleEntry[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const m = entries[i]!;
+    if (kind && m.kind !== kind) continue;
+    if (compatible && !(index.chainsLowerById.get(m.id)?.has(chain) ?? false)) continue;
+    if (normalizedQuery && !(index.haystackById.get(m.id) ?? "").includes(normalizedQuery)) continue;
+    result.push(m);
+  }
+  return result;
+}
+
+const catalogIndex = buildCatalogIndex(modules, catalog.contract_bindings);
 
 type Props = Candidate & { chain: string; source: string; insert: (snippet: string) => void };
 export function ProtocolCatalog({ option, chain, source, insert }: Props) {
@@ -29,14 +118,14 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
   const [kind, setKind] = useState("");
   const [compatible, setCompatible] = useState(false);
   const [choice, setChoice] = useState<string>(
-    () => modules.find((m) => m.kind === "protocol" && bindings(m).some((n) => n.toLowerCase() === chain))?.id ?? "",
+    () =>
+      modules.find((m) => m.kind === "protocol" && (catalogIndex.chainsLowerById.get(m.id)?.has(chain) ?? false))
+        ?.id ?? "",
   );
-  const matches = (m: ProtocolModuleEntry) => bindings(m).some((n) => n.toLowerCase() === chain);
-  const shown = modules.filter(
-    (m) =>
-      (!kind || m.kind === kind) &&
-      (!compatible || matches(m)) &&
-      [m.id, m.path, ...m.protocols].join(" ").toLowerCase().includes(query.trim().toLowerCase()),
+  const matches = (m: ProtocolModuleEntry) => catalogIndex.chainsLowerById.get(m.id)?.has(chain) ?? false;
+  const shown = useMemo(
+    () => filterCatalogModules(modules, catalogIndex, { kind, compatible, chain, query }),
+    [kind, compatible, chain, query],
   );
   const current = shown.find((m) => m.id === choice) ?? shown[0];
   const list = useRef<HTMLUListElement>(null);
@@ -68,7 +157,7 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
         {current.id} · v{current.version}
       </h3>
       {matches(current) ? (
-        <p>Line 1 · Recorded on {bindings(current).join(", ")}</p>
+        <p>Line 1 · Recorded on {catalogIndex.bindingsLabelById.get(current.id) ?? ""}</p>
       ) : (
         <Flag tone="caution">Line 1 · No exact binding for {chain}. Verify the chain before planning.</Flag>
       )}
@@ -141,7 +230,7 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
                 {option === "B" && (
                   <>
                     <span>v{m.version}</span>
-                    <span>{bindings(m).join(", ") || "No exact binding"}</span>
+                    <span>{catalogIndex.bindingsLabelById.get(m.id) || "No exact binding"}</span>
                   </>
                 )}
               </button>
