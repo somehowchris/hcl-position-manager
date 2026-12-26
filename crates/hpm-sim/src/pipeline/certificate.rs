@@ -416,7 +416,7 @@ pub(super) fn finalize_simulation_report(
         DecodeEventsMode::Deferred => Vec::new(),
     };
     let state_diff_summary = StateDiffSummary {
-        touched_accounts: u32::try_from(executed.touched_accounts.len()).unwrap_or(u32::MAX),
+        touched_accounts: executed.touched_accounts_count,
         storage_writes: executed.storage_writes,
         emitted_logs: u32::try_from(executed.committed_logs.len()).unwrap_or(u32::MAX),
     };

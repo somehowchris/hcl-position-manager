@@ -516,11 +516,18 @@ fn decode_u256_word(out: &[u8]) -> Result<U256, SimError> {
     Ok(U256::from_be_slice(slice))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STATIC_VIEW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn static_view_u256(
     session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     target: Address,
     calldata: &[u8],
 ) -> Result<U256, SimError> {
+    #[cfg(test)]
+    TEST_STATIC_VIEW_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let out = session.static_view_bytes(target, calldata)?;
     decode_u256_word(&out)
 }
@@ -600,6 +607,9 @@ pub(super) fn observe_erc20_balances(
 ) -> Result<BTreeMap<TrackedBalanceQuery, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &q in queries {
+        if out.contains_key(&q) {
+            continue;
+        }
         let calldata = encode_balance_of_calldata(q.account);
         let bal = static_view_u256(session, q.token, &calldata)?;
         out.insert(q, bal);
@@ -615,6 +625,9 @@ fn observe_erc20_balances_cached(
 ) -> Result<BTreeMap<TrackedBalanceQuery, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &q in queries {
+        if out.contains_key(&q) {
+            continue;
+        }
         let bal = if let Some(cache) = l0_cache
             && let Some(cached) = cache.get_erc20_balance(env, q)
         {
@@ -638,6 +651,9 @@ fn observe_erc20_allowances(
 ) -> Result<BTreeMap<TrackedAllowanceQuery, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &q in queries {
+        if out.contains_key(&q) {
+            continue;
+        }
         let calldata = encode_allowance_calldata(q.owner, q.spender);
         let allow = static_view_u256(session, q.token, &calldata)?;
         out.insert(q, allow);
@@ -653,6 +669,9 @@ fn observe_erc20_allowances_cached(
 ) -> Result<BTreeMap<TrackedAllowanceQuery, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &q in queries {
+        if out.contains_key(&q) {
+            continue;
+        }
         let allow = if let Some(cache) = l0_cache
             && let Some(cached) = cache.get_erc20_allowance(env, q)
         {
@@ -844,5 +863,147 @@ mod tests {
                 .expect("allow rd b"),
             U256::from(0x2222u64)
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies dedup call counts across uncached, cold-cache, and warm-cache balance and allowance observers"
+    )]
+    fn duplicate_erc20_balance_and_allowance_queries_dedup_static_views() {
+        use crate::chain_rules::{BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, SimulationBlockMode};
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+        use alloy_primitives::b256;
+        use hpm_domain::Chain;
+        use hpm_rpc::SnapshotHeader;
+
+        let hdr = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x1111111111111111111111111111111111111111111111111111111111111111"
+            )),
+        };
+
+        let token = address!("0x30000000000000000000000000000000000000aa");
+        let acct_a = address!("0x4000000000000000000000000000000000000001");
+        let acct_b = address!("0x4000000000000000000000000000000000000002");
+        let spender = address!("0x5000000000000000000000000000000000000001");
+
+        // Echo calldata word 0 (address argument) as uint256 so distinct queries return distinct values:
+        // PUSH1 4; CALLDATALOAD; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let echo_code = [
+            0x60u8, 0x04, 0x35, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_contract(token, &echo_code, U256::ZERO, 1);
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim");
+        let mut session = Evm2ReplaySession::new(sim, &backend);
+        let env = L0ViewEnvKey::from_chain_sim(hdr.block_hash, session.chain_sim());
+
+        let q1 = TrackedBalanceQuery {
+            account: acct_a,
+            token,
+        };
+        let q2 = TrackedBalanceQuery {
+            account: acct_b,
+            token,
+        };
+        let dup_bal_queries = [q1, q2, q1, q1, q2, q1, q2, q2];
+
+        TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+        let bal_uncached =
+            observe_erc20_balances(&mut session, &dup_bal_queries).expect("uncached balances");
+        let calls_uncached = TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            calls_uncached, 2,
+            "must deduplicate 8 queries to 2 EVM calls"
+        );
+        assert_eq!(bal_uncached.len(), 2);
+        assert_eq!(
+            bal_uncached.get(&q1),
+            Some(&U256::from_be_slice(acct_a.as_slice()))
+        );
+        assert_eq!(
+            bal_uncached.get(&q2),
+            Some(&U256::from_be_slice(acct_b.as_slice()))
+        );
+
+        let cache = L0ObservationCache::new();
+        TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+        let bal_cached_cold =
+            observe_erc20_balances_cached(&mut session, &dup_bal_queries, env, Some(&cache))
+                .expect("cached cold balances");
+        assert_eq!(TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get), 2);
+        assert_eq!(bal_cached_cold, bal_uncached);
+
+        TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+        let bal_cached_warm =
+            observe_erc20_balances_cached(&mut session, &dup_bal_queries, env, Some(&cache))
+                .expect("cached warm balances");
+        assert_eq!(TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get), 0);
+        assert_eq!(bal_cached_warm, bal_uncached);
+
+        let a1 = TrackedAllowanceQuery {
+            owner: acct_a,
+            token,
+            spender,
+        };
+        let a2 = TrackedAllowanceQuery {
+            owner: acct_b,
+            token,
+            spender,
+        };
+        let dup_allow_queries = [a1, a2, a1, a2, a1, a1, a2, a2];
+
+        TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+        let allow_uncached = observe_erc20_allowances(&mut session, &dup_allow_queries)
+            .expect("uncached allowances");
+        assert_eq!(
+            TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get),
+            2,
+            "must deduplicate 8 allowance queries to 2 EVM calls"
+        );
+        assert_eq!(allow_uncached.len(), 2);
+        assert_eq!(
+            allow_uncached.get(&a1),
+            Some(&U256::from_be_slice(acct_a.as_slice()))
+        );
+        assert_eq!(
+            allow_uncached.get(&a2),
+            Some(&U256::from_be_slice(acct_b.as_slice()))
+        );
+
+        TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+        let allow_cached_cold =
+            observe_erc20_allowances_cached(&mut session, &dup_allow_queries, env, Some(&cache))
+                .expect("cached cold allowances");
+        assert_eq!(TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get), 2);
+        assert_eq!(allow_cached_cold, allow_uncached);
+
+        TEST_STATIC_VIEW_CALLS.with(|c| c.set(0));
+        let allow_cached_warm =
+            observe_erc20_allowances_cached(&mut session, &dup_allow_queries, env, Some(&cache))
+                .expect("cached warm allowances");
+        assert_eq!(TEST_STATIC_VIEW_CALLS.with(std::cell::Cell::get), 0);
+        assert_eq!(allow_cached_warm, allow_uncached);
     }
 }
