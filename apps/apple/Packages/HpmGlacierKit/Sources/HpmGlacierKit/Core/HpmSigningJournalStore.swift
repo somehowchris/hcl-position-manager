@@ -27,9 +27,48 @@ public enum HpmJournalError: Error, LocalizedError, Equatable, Sendable {
 }
 
 public actor HpmSigningJournalStore {
+    private struct NonceKey: Hashable, Sendable {
+        let chainId: UInt64
+        let submitterLower: String
+        let nonce: UInt64
+
+        init(chainId: UInt64, submitterShort: String, nonce: UInt64) {
+            self.chainId = chainId
+            self.submitterLower = submitterShort.lowercased()
+            self.nonce = nonce
+        }
+
+        init(record: SigningIntentRecord) {
+            self.init(chainId: record.chainId, submitterShort: record.submitterShort, nonce: record.nonce)
+        }
+    }
+
+    private struct ReversedRecordSequence: Encodable {
+        let chronological: [SigningIntentRecord]
+
+        func encode(to encoder: any Encoder) throws {
+            var container = encoder.unkeyedContainer()
+            for record in chronological.reversed() {
+                try container.encode(record)
+            }
+        }
+    }
+
     private let fileURL: URL
     private let inMemoryOnly: Bool
-    private var records: [SigningIntentRecord] = []
+    private let jsonEncoder: JSONEncoder
+    private let jsonDecoder = JSONDecoder()
+
+    /// Chronological append-order storage (oldest at index 0, newest at `count - 1`) so appends are O(1)
+    /// and existing indices in `indexById` / `blockingIndices` remain stable forever.
+    private var chronological: [SigningIntentRecord] = []
+    private var indexById: [String: Int] = [:]
+    /// Ascending chronological indices of records with `status.blocksRetry == true`.
+    private var blockingIndices: [Int] = []
+    /// Ascending chronological indices of blocking records bucketed by `(chainId, submitterLower, nonce)`.
+    private var blockingIndicesByNonceKey: [NonceKey: [Int]] = [:]
+    private var cachedNewestFirst: [SigningIntentRecord]?
+    private var cachedPendingBlocking: [SigningIntentRecord]?
     private var loaded: Bool = false
 
     #if canImport(HpmAppFfi)
@@ -38,6 +77,10 @@ public actor HpmSigningJournalStore {
 
     public init(directoryURL: URL? = nil, inMemoryOnly: Bool = false) {
         self.inMemoryOnly = inMemoryOnly
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        self.jsonEncoder = encoder
+
         let dir = directoryURL
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -55,20 +98,29 @@ public actor HpmSigningJournalStore {
 
     /// Loads all durably persisted signing intents on cold start (crash recovery, `P0-06`).
     public func loadAll() throws -> [SigningIntentRecord] {
-        if loaded { return records }
+        if loaded {
+            if let cached = cachedNewestFirst {
+                return cached
+            }
+            let newestFirst = Array(chronological.reversed())
+            cachedNewestFirst = newestFirst
+            return newestFirst
+        }
         guard !inMemoryOnly else {
             loaded = true
-            return records
+            let newestFirst = Array(chronological.reversed())
+            cachedNewestFirst = newestFirst
+            return newestFirst
         }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             loaded = true
-            records = []
+            rebuildIndexes(fromNewestFirst: [])
             return []
         }
         do {
             let data = try Data(contentsOf: fileURL)
-            let decoded = try JSONDecoder().decode([SigningIntentRecord].self, from: data)
-            records = decoded
+            let decoded = try jsonDecoder.decode([SigningIntentRecord].self, from: data)
+            rebuildIndexes(fromNewestFirst: decoded)
             loaded = true
             return decoded
         } catch {
@@ -78,8 +130,23 @@ public actor HpmSigningJournalStore {
 
     /// Returns all unresolved blocking intents requiring crash recovery / reconciliation on startup.
     public func loadPendingBlockingIntents() throws -> [SigningIntentRecord] {
-        let all = try loadAll()
-        return all.filter { $0.status.blocksRetry }
+        if !loaded {
+            _ = try loadAll()
+        }
+        if let cached = cachedPendingBlocking {
+            return cached
+        }
+        if blockingIndices.isEmpty {
+            cachedPendingBlocking = []
+            return []
+        }
+        var pending: [SigningIntentRecord] = []
+        pending.reserveCapacity(blockingIndices.count)
+        for idx in blockingIndices.reversed() {
+            pending.append(chronological[idx])
+        }
+        cachedPendingBlocking = pending
+        return pending
     }
 
     /// Phase 1 durable write-ahead commit BEFORE any wallet switch or QR reveal (`P0-06`, `P0-08`).
@@ -88,19 +155,21 @@ public actor HpmSigningJournalStore {
         if !loaded {
             _ = try loadAll()
         }
-        if let blocker = records.first(where: {
-            $0.id != record.id
-                && $0.chainId == record.chainId
-                && $0.submitterShort.caseInsensitiveCompare(record.submitterShort) == .orderedSame
-                && $0.nonce == record.nonce
-                && $0.status.blocksRetry
-        }) {
-            throw HpmJournalError.doubleBroadcastBlocked(
-                chainId: record.chainId,
-                submitter: record.submitterShort,
-                nonce: record.nonce,
-                blockingIntentId: blocker.id
-            )
+        let lookupKey = NonceKey(record: record)
+        if let bucket = blockingIndicesByNonceKey[lookupKey] {
+            for idx in bucket.reversed() {
+                let candidate = chronological[idx]
+                if candidate.id != record.id
+                    && candidate.submitterShort.caseInsensitiveCompare(record.submitterShort) == .orderedSame
+                {
+                    throw HpmJournalError.doubleBroadcastBlocked(
+                        chainId: record.chainId,
+                        submitter: record.submitterShort,
+                        nonce: record.nonce,
+                        blockingIntentId: candidate.id
+                    )
+                }
+            }
         }
 
         var committed = record
@@ -119,14 +188,7 @@ public actor HpmSigningJournalStore {
         }
         #endif
 
-        var nextRecords = records
-        if let idx = nextRecords.firstIndex(where: { $0.id == committed.id }) {
-            nextRecords[idx] = committed
-        } else {
-            nextRecords.insert(committed, at: 0)
-        }
-        try persistAtomically(nextRecords)
-        records = nextRecords
+        try upsertRecordAtomically(committed)
         return committed
     }
 
@@ -135,26 +197,130 @@ public actor HpmSigningJournalStore {
         if !loaded {
             _ = try loadAll()
         }
-        var nextRecords = records
-        if let idx = nextRecords.firstIndex(where: { $0.id == record.id }) {
-            nextRecords[idx] = record
-        } else {
-            nextRecords.insert(record, at: 0)
-        }
-        try persistAtomically(nextRecords)
-        records = nextRecords
+        try upsertRecordAtomically(record)
         return record
     }
 
+    private func upsertRecordAtomically(_ record: SigningIntentRecord) throws {
+        if let existingIdx = indexById[record.id] {
+            let previous = chronological[existingIdx]
+            chronological[existingIdx] = record
+            do {
+                try persistAtomically()
+            } catch {
+                chronological[existingIdx] = previous
+                throw error
+            }
+            updateIndexesForReplacement(at: existingIdx, old: previous, new: record)
+        } else {
+            let newIdx = chronological.count
+            chronological.append(record)
+            do {
+                try persistAtomically()
+            } catch {
+                chronological.removeLast()
+                throw error
+            }
+            updateIndexesForAppend(at: newIdx, record: record)
+        }
+    }
+
+    private func rebuildIndexes(fromNewestFirst decoded: [SigningIntentRecord]) {
+        chronological = Array(decoded.reversed())
+        cachedNewestFirst = decoded
+        cachedPendingBlocking = nil
+        indexById.removeAll(keepingCapacity: true)
+        indexById.reserveCapacity(chronological.count)
+        blockingIndices.removeAll(keepingCapacity: true)
+        blockingIndicesByNonceKey.removeAll(keepingCapacity: true)
+        for (idx, record) in chronological.enumerated() {
+            indexById[record.id] = idx
+            if record.status.blocksRetry {
+                blockingIndices.append(idx)
+                let key = NonceKey(record: record)
+                blockingIndicesByNonceKey[key, default: []].append(idx)
+            }
+        }
+    }
+
+    private func updateIndexesForAppend(at idx: Int, record: SigningIntentRecord) {
+        indexById[record.id] = idx
+        if record.status.blocksRetry {
+            blockingIndices.append(idx)
+            let key = NonceKey(record: record)
+            blockingIndicesByNonceKey[key, default: []].append(idx)
+        }
+        cachedNewestFirst = nil
+        cachedPendingBlocking = nil
+    }
+
+    private func updateIndexesForReplacement(at idx: Int, old: SigningIntentRecord, new: SigningIntentRecord) {
+        let oldBlocking = old.status.blocksRetry
+        let newBlocking = new.status.blocksRetry
+        let oldKey = NonceKey(record: old)
+        let newKey = NonceKey(record: new)
+
+        if oldBlocking && (!newBlocking || oldKey != newKey) {
+            if var bucket = blockingIndicesByNonceKey[oldKey] {
+                removeSorted(idx, from: &bucket)
+                if bucket.isEmpty {
+                    blockingIndicesByNonceKey.removeValue(forKey: oldKey)
+                } else {
+                    blockingIndicesByNonceKey[oldKey] = bucket
+                }
+            }
+        }
+        if newBlocking && (!oldBlocking || oldKey != newKey) {
+            var bucket = blockingIndicesByNonceKey[newKey] ?? []
+            insertSorted(idx, into: &bucket)
+            blockingIndicesByNonceKey[newKey] = bucket
+        }
+
+        if oldBlocking && !newBlocking {
+            removeSorted(idx, from: &blockingIndices)
+        } else if !oldBlocking && newBlocking {
+            insertSorted(idx, into: &blockingIndices)
+        }
+
+        cachedNewestFirst = nil
+        cachedPendingBlocking = nil
+    }
+
+    private func insertSorted(_ value: Int, into array: inout [Int]) {
+        var pos = array.count
+        while pos > 0 && array[pos - 1] > value {
+            pos -= 1
+        }
+        if pos > 0 && array[pos - 1] == value {
+            return
+        }
+        array.insert(value, at: pos)
+    }
+
+    private func removeSorted(_ value: Int, from array: inout [Int]) {
+        var low = 0
+        var high = array.count
+        while low < high {
+            let mid = low + ((high - low) >> 1)
+            let cur = array[mid]
+            if cur == value {
+                array.remove(at: mid)
+                return
+            } else if cur < value {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+    }
+
     /// Durable atomic write with fsync / file protection — throws on ANY I/O failure.
-    private func persistAtomically(_ snapshot: [SigningIntentRecord]) throws {
+    private func persistAtomically() throws {
         guard !inMemoryOnly else { return }
         do {
             let folder = fileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let data = try encoder.encode(snapshot)
+            let data = try jsonEncoder.encode(ReversedRecordSequence(chronological: chronological))
             #if os(iOS) || os(watchOS)
             try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
             #else

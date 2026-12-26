@@ -46,6 +46,15 @@ final class WatchConnectivityStore {
     @ObservationIgnored
     private var undoExpiryTask: Task<Void, Never>?
 
+    @ObservationIgnored
+    private let jsonDecoder = JSONDecoder()
+
+    @ObservationIgnored
+    private let jsonEncoder = JSONEncoder()
+
+    @ObservationIgnored
+    private var lastIngestedSnapshotData: Data?
+
     /// Explicit staleness indicator so stale Watch data dims with `"as of HH:mm"`.
     var isSnapshotStale: Bool {
         guard snapshot.isAvailable else { return true }
@@ -87,9 +96,19 @@ final class WatchConnectivityStore {
 
     /// Accepts ONLY bounded `WatchSnapshotV1 <= 16,384 bytes` payloads.
     func ingestSnapshotData(_ data: Data) {
-        guard data.count <= HpmAppGroup.maxWatchSnapshotBytes,
-              let decoded = try? JSONDecoder().decode(WatchSnapshotV1.self, from: data),
+        guard data.count <= HpmAppGroup.maxWatchSnapshotBytes else {
+            return
+        }
+        if let lastData = lastIngestedSnapshotData, lastData == data {
+            return
+        }
+        guard let decoded = try? jsonDecoder.decode(WatchSnapshotV1.self, from: data),
               decoded.schemaVersion == 1 else {
+            return
+        }
+        let hadPriorIngest = lastIngestedSnapshotData != nil
+        lastIngestedSnapshotData = data
+        if hadPriorIngest && decoded == snapshot {
             return
         }
         let prevSeverity = snapshot.sentinelSeverity
@@ -109,7 +128,7 @@ final class WatchConnectivityStore {
     }
 
     func ingestActionAckData(_ data: Data) {
-        guard let ack = try? JSONDecoder().decode(WatchActionAck.self, from: data) else { return }
+        guard let ack = try? jsonDecoder.decode(WatchActionAck.self, from: data) else { return }
         if ack.confirmed, let until = ack.pausedUntilUnixMs {
             pauseStates[ack.policyId] = .pausedConfirmed(untilUnixMs: until)
             lastStatusNote = "Paused \(ack.policyId) (1h confirmed)"
@@ -226,7 +245,7 @@ final class WatchConnectivityStore {
         #if canImport(WatchConnectivity)
         guard WCSession.isSupported(),
               WCSession.default.activationState == .activated,
-              let data = try? JSONEncoder().encode(intent) else {
+              let data = try? jsonEncoder.encode(intent) else {
             if let policyId = expectAckPolicyId {
                 pauseStates[policyId] = .failed("WatchConnectivity session unavailable.")
                 lastStatusNote = "Cannot reach iPhone"
