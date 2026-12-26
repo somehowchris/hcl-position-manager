@@ -5768,6 +5768,204 @@ fn v4_admission(hooks: Address, fee: u32, allowlist: &[Address]) -> Option<(Hook
     Some((HookPolicy::AllowlistedDeterministic(id), cap))
 }
 
+/// Bounded concurrency for parallel multi-family factory creation probes in
+/// [`probe_factory_creations_to_seeds`]. Matches [`scan_venues`].
+const FACTORY_CREATION_PROBE_CONCURRENCY: usize = 12;
+
+enum FactoryCreationProbe {
+    UniV2 {
+        factory: Address,
+        pairs: Vec<Address>,
+        fee_bps: u16,
+    },
+    AeroV2 {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    UniV3 {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    AeroCl {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    CurveNg {
+        factory: Address,
+        events_in_block: usize,
+    },
+    CowAmm {
+        factory: Address,
+        pools: Vec<Address>,
+    },
+    BalancerV2 {
+        vault: Address,
+        pools: Vec<(Address, B256)>,
+    },
+    BalancerV3 {
+        vault: Address,
+        pools: Vec<Address>,
+    },
+    Pendle {
+        factory: Address,
+        markets: Vec<(Address, i128, u64)>,
+    },
+}
+
+impl FactoryCreationProbe {
+    /// Estimated serial RPC round-trip depth used to schedule critical-path probes first
+    /// (Longest Processing Time First) without altering canonical output order.
+    const fn estimated_rpc_rounds(&self) -> u8 {
+        match self {
+            Self::CurveNg { .. } => 4,
+            Self::AeroV2 { .. } | Self::BalancerV3 { .. } => 2,
+            Self::UniV2 { .. }
+            | Self::UniV3 { .. }
+            | Self::AeroCl { .. }
+            | Self::CowAmm { .. }
+            | Self::BalancerV2 { .. }
+            | Self::Pendle { .. } => 1,
+        }
+    }
+}
+
+async fn execute_factory_creation_probe(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    pendle_router_addr: Address,
+    effective_window: u16,
+    probe: FactoryCreationProbe,
+) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+    match probe {
+        FactoryCreationProbe::UniV2 {
+            factory,
+            pairs,
+            fee_bps,
+        } => probe_univ2_pairs_with_fee(client, header, factory, &pairs, fee_bps).await,
+        FactoryCreationProbe::AeroV2 { factory, pools } => {
+            probe_solidly_v2_pools(client, header, factory, &pools).await
+        }
+        FactoryCreationProbe::UniV3 { factory, pools } => {
+            probe_clmm_pools(
+                client,
+                header,
+                factory,
+                PoolKindTag::UniV3,
+                &pools,
+                effective_window,
+            )
+            .await
+        }
+        FactoryCreationProbe::AeroCl { factory, pools } => {
+            probe_clmm_pools(
+                client,
+                header,
+                factory,
+                PoolKindTag::AeroCl,
+                &pools,
+                effective_window,
+            )
+            .await
+        }
+        FactoryCreationProbe::CurveNg {
+            factory,
+            events_in_block,
+        } => {
+            // CurveNG deploy events omit the new pool address; read strictly the last
+            // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
+            // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
+            // unindexed pool can NEVER be counted toward this block's creation quota!
+            let count_res = client
+                .multicall3_pinned(
+                    header,
+                    &[mc_allow(
+                        factory,
+                        curve_ng_ext::pool_countCall {}.abi_encode(),
+                    )],
+                )
+                .await?;
+            let total = count_res
+                .first()
+                .filter(|r| r.succeeded)
+                .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            if total > 0 && events_in_block > 0 {
+                let start = total.saturating_sub(events_in_block);
+                let reqs: Vec<MulticallRequest> = (start..total)
+                    .map(|idx| {
+                        mc_allow(
+                            factory,
+                            curve_ng_ext::pool_listCall {
+                                index: U256::from(idx),
+                            }
+                            .abi_encode(),
+                        )
+                    })
+                    .collect();
+                let list_res = client.multicall3_pinned(header, &reqs).await?;
+                let curve_pools: Vec<Address> = list_res
+                    .iter()
+                    .filter_map(|r| decode_addr_result(Some(r)))
+                    .filter(|a| !a.is_zero())
+                    .collect();
+                probe_curve_ng_pools(client, header, factory, &curve_pools).await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        FactoryCreationProbe::CowAmm { factory, pools } => {
+            probe_cow_amm_pools(client, header, factory, &pools).await
+        }
+        FactoryCreationProbe::BalancerV2 { vault, pools } => {
+            probe_balancer_v2_pools(client, header, vault, &pools).await
+        }
+        FactoryCreationProbe::BalancerV3 { vault, pools } => {
+            probe_balancer_v3_pools(client, header, vault, &pools).await
+        }
+        FactoryCreationProbe::Pendle { factory, markets } => {
+            probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await
+        }
+    }
+}
+
+async fn run_ordered_factory_probes<F, T>(
+    concurrency: usize,
+    scheduled: impl IntoIterator<Item = (usize, F)>,
+) -> Result<Vec<T>, IndexerError>
+where
+    F: Future<Output = Result<T, IndexerError>>,
+{
+    let limit = concurrency.max(1);
+    let mut queued = scheduled.into_iter();
+    let mut running: Vec<(usize, std::pin::Pin<Box<F>>)> = queued
+        .by_ref()
+        .take(limit)
+        .map(|(output_order, fut)| (output_order, Box::pin(fut)))
+        .collect();
+    let mut completed: Vec<(usize, T)> = Vec::with_capacity(running.len());
+
+    while !running.is_empty() {
+        let (position, result) = std::future::poll_fn(|cx| {
+            for (position, (_, fut)) in running.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(result) = fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((position, result));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let (output_order, _) = running.swap_remove(position);
+        completed.push((output_order, result?));
+        if let Some((next_order, next_fut)) = queued.next() {
+            running.push((next_order, Box::pin(next_fut)));
+        }
+    }
+
+    completed.sort_unstable_by_key(|(output_order, _)| *output_order);
+    Ok(completed.into_iter().map(|(_, batch)| batch).collect())
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -5893,6 +6091,26 @@ pub(crate) async fn probe_factory_creations_to_seeds(
         }
     }
 
+    let total_probes = univ2_by_factory.len()
+        + aerov2_by_factory.len()
+        + univ3_by_factory.len()
+        + aerocl_by_factory.len()
+        + curve_factory_event_counts.len()
+        + cow_by_factory.len()
+        + bal_v2_by_vault.len()
+        + bal_v3_by_vault.len()
+        + pendle_by_factory.len();
+    if total_probes == 0 {
+        return Ok(out);
+    }
+
+    let mut probes: Vec<(usize, FactoryCreationProbe)> = Vec::with_capacity(total_probes);
+    let mut next_order = 0usize;
+    let mut push_probe = |probe: FactoryCreationProbe| {
+        probes.push((next_order, probe));
+        next_order = next_order.saturating_add(1);
+    };
+
     for (factory, pairs) in univ2_by_factory {
         let fee_ppm = venues
             .iter()
@@ -5902,92 +6120,79 @@ pub(crate) async fn probe_factory_creations_to_seeds(
             .unwrap_or(3_000);
         let fee_bps =
             u16::try_from(fee_ppm / 100).map_err(|_| IndexerError::Overflow("factory fee bps"))?;
-        out.extend(probe_univ2_pairs_with_fee(client, header, factory, &pairs, fee_bps).await?);
+        push_probe(FactoryCreationProbe::UniV2 {
+            factory,
+            pairs,
+            fee_bps,
+        });
     }
     for (factory, pools) in aerov2_by_factory {
-        out.extend(probe_solidly_v2_pools(client, header, factory, &pools).await?);
+        push_probe(FactoryCreationProbe::AeroV2 { factory, pools });
     }
     for (factory, pools) in univ3_by_factory {
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                factory,
-                PoolKindTag::UniV3,
-                &pools,
-                effective_window,
-            )
-            .await?,
-        );
+        push_probe(FactoryCreationProbe::UniV3 { factory, pools });
     }
     for (factory, pools) in aerocl_by_factory {
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                factory,
-                PoolKindTag::AeroCl,
-                &pools,
-                effective_window,
-            )
-            .await?,
-        );
+        push_probe(FactoryCreationProbe::AeroCl { factory, pools });
     }
     for (factory, events_in_block) in curve_factory_event_counts {
-        // CurveNG deploy events omit the new pool address; read strictly the last
-        // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
-        // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
-        // unindexed pool can NEVER be counted toward this block's creation quota!
-        let count_res = client
-            .multicall3_pinned(
-                header,
-                &[mc_allow(
-                    factory,
-                    curve_ng_ext::pool_countCall {}.abi_encode(),
-                )],
-            )
-            .await?;
-        let total = count_res
-            .first()
-            .filter(|r| r.succeeded)
-            .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        if total > 0 && events_in_block > 0 {
-            let start = total.saturating_sub(events_in_block);
-            let reqs: Vec<MulticallRequest> = (start..total)
-                .map(|idx| {
-                    mc_allow(
-                        factory,
-                        curve_ng_ext::pool_listCall {
-                            index: U256::from(idx),
-                        }
-                        .abi_encode(),
-                    )
-                })
-                .collect();
-            let list_res = client.multicall3_pinned(header, &reqs).await?;
-            let curve_pools: Vec<Address> = list_res
-                .iter()
-                .filter_map(|r| decode_addr_result(Some(r)))
-                .filter(|a| !a.is_zero())
-                .collect();
-            out.extend(probe_curve_ng_pools(client, header, factory, &curve_pools).await?);
-        }
+        push_probe(FactoryCreationProbe::CurveNg {
+            factory,
+            events_in_block,
+        });
     }
     for (factory, pools) in cow_by_factory {
-        out.extend(probe_cow_amm_pools(client, header, factory, &pools).await?);
+        push_probe(FactoryCreationProbe::CowAmm { factory, pools });
     }
     for (vault, pools) in bal_v2_by_vault {
-        out.extend(probe_balancer_v2_pools(client, header, vault, &pools).await?);
+        push_probe(FactoryCreationProbe::BalancerV2 { vault, pools });
     }
     for (vault, pools) in bal_v3_by_vault {
-        out.extend(probe_balancer_v3_pools(client, header, vault, &pools).await?);
+        push_probe(FactoryCreationProbe::BalancerV3 { vault, pools });
     }
     for (factory, markets) in pendle_by_factory {
-        out.extend(
-            probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await?,
-        );
+        push_probe(FactoryCreationProbe::Pendle { factory, markets });
+    }
+
+    if probes.len() == 1 {
+        if let Some((_, probe)) = probes.pop() {
+            out.extend(
+                execute_factory_creation_probe(
+                    client,
+                    header,
+                    pendle_router_addr,
+                    effective_window,
+                    probe,
+                )
+                .await?,
+            );
+        }
+        return Ok(out);
+    }
+
+    // Launch deepest serial RPC chains first (CurveNG -> AeroV2/BalV3 -> 1-RTT families) so
+    // bounded concurrency finishes near the single longest chain while `run_ordered_factory_probes`
+    // restores the exact canonical family & BTreeMap output order before extending `out`.
+    probes.sort_by_key(|(_, a)| std::cmp::Reverse(a.estimated_rpc_rounds()));
+
+    let batches = run_ordered_factory_probes(
+        FACTORY_CREATION_PROBE_CONCURRENCY,
+        probes.into_iter().map(|(output_order, probe)| {
+            (
+                output_order,
+                execute_factory_creation_probe(
+                    client,
+                    header,
+                    pendle_router_addr,
+                    effective_window,
+                    probe,
+                ),
+            )
+        }),
+    )
+    .await?;
+    for batch in batches {
+        out.extend(batch);
     }
 
     Ok(out)
@@ -7199,5 +7404,863 @@ mod tests {
                 "zero-alloc seed_touches_pair diverged from reference for {payload:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_ordered_factory_probes_bounds_concurrency_and_restores_output_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        // Deliberately submit tasks in shuffled output_order with inverted completion delays so
+        // later output indices finish first while concurrency is capped strictly at 3.
+        let schedule: [(usize, u64); 10] = [
+            (9, 1),
+            (4, 18),
+            (0, 22),
+            (7, 4),
+            (2, 16),
+            (8, 2),
+            (5, 10),
+            (1, 20),
+            (6, 8),
+            (3, 14),
+        ];
+        let futs = schedule.into_iter().map(|(output_order, delay_ms)| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            (output_order, async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(output_order.saturating_mul(10))
+            })
+        });
+
+        let results = super::run_ordered_factory_probes(3, futs).await.unwrap();
+        assert_eq!(results, vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        let max_seen = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=3).contains(&max_seen),
+            "expected bounded concurrency in 2..=3, saw {max_seen}"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 9-family out-of-order jitter + partial-revert ordering parity test"
+    )]
+    #[tokio::test]
+    async fn probe_factory_creations_parallel_preserves_canonical_order_under_jitter_and_partial_reverts()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, B256Bytes};
+        use hpm_protocols::amm_registry::{DiscoveryAdapterKind, PENDLE_ROUTER_V4};
+
+        use crate::store::PersistedFactoryCreation;
+
+        let synth_addr = |family: u8, copy: u8, role: u8| -> Address {
+            Address::from([
+                0x20 + family,
+                copy,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                role,
+            ])
+        };
+
+        let bh = B256::repeat_byte(0xCC);
+        let bh_bytes = B256Bytes::from(bh);
+        let header = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 77_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_795_000_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+
+        let mut rpc_calls: BTreeMap<(Address, Vec<u8>), Vec<u8>> = BTreeMap::new();
+        let mut target_delays: BTreeMap<Address, u64> = BTreeMap::new();
+        let mut creations: Vec<PersistedFactoryCreation> = Vec::new();
+        let mut venues: Vec<super::ComposedDiscoveryVenue> = Vec::new();
+        let mut expected_factories: Vec<Address> = Vec::new();
+        let mut log_idx = 0u64;
+
+        // Build 2 factories per family across all 9 families (18 > CONCURRENCY=12), inserting
+        // creation logs in reversed copy order and inverted per-family latency so later families
+        // finish FIRST on the wire while output must stay strictly canonical.
+        for family in 1u8..=9u8 {
+            for copy in [2u8, 1u8] {
+                let factory = synth_addr(family, copy, 0xF0);
+                let pool = synth_addr(family, copy, 0x01);
+                // Invert latency: UniV2 waits longest (~20ms), Pendle finishes fastest (~2ms).
+                let delay_ms =
+                    u64::from(10u8.saturating_sub(family)).saturating_mul(2) + u64::from(copy);
+
+                match family {
+                    1 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::UniV2,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token0Call {}.abi_encode()),
+                            univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token1Call {}.abi_encode()),
+                            univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    2 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::AeroV2,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token0Call {}.abi_encode()),
+                            univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token1Call {}.abi_encode()),
+                            univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                        );
+                        rpc_calls.insert(
+                            (pool, solidly_v2_ext::stableCall {}.abi_encode()),
+                            solidly_v2_ext::stableCall::abi_encode_returns(&false),
+                        );
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                solidly_v2_ext::getFeeCall {
+                                    pool,
+                                    stable: false,
+                                }
+                                .abi_encode(),
+                            ),
+                            solidly_v2_ext::getFeeCall::abi_encode_returns(&U256::from(30u64)),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                        target_delays.insert(factory, delay_ms / 2);
+                    }
+                    3 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::UniV3,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        // Deliberately omit copy == 2 responses to verify partial Multicall3
+                        // individual failure leaves remaining families bit-exact.
+                        if copy == 1 {
+                            rpc_calls.insert(
+                                (pool, univ2_ext::token0Call {}.abi_encode()),
+                                univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                            );
+                            rpc_calls.insert(
+                                (pool, univ2_ext::token1Call {}.abi_encode()),
+                                univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                            );
+                            rpc_calls.insert(
+                                (pool, univ3_ext::feeCall {}.abi_encode()),
+                                univ3_ext::feeCall::abi_encode_returns(&alloy_primitives::Uint::<
+                                    24,
+                                    1,
+                                >::from(
+                                    500u32
+                                )),
+                            );
+                            rpc_calls.insert(
+                                (pool, univ3_ext::tickSpacingCall {}.abi_encode()),
+                                univ3_ext::tickSpacingCall::abi_encode_returns(
+                                    &alloy_primitives::Signed::<24, 1>::try_from(10i32).unwrap(),
+                                ),
+                            );
+                        }
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    4 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::AeroCl,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token0Call {}.abi_encode()),
+                            univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ2_ext::token1Call {}.abi_encode()),
+                            univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ3_ext::feeCall {}.abi_encode()),
+                            univ3_ext::feeCall::abi_encode_returns(
+                                &alloy_primitives::Uint::<24, 1>::from(100u32),
+                            ),
+                        );
+                        rpc_calls.insert(
+                            (pool, univ3_ext::tickSpacingCall {}.abi_encode()),
+                            univ3_ext::tickSpacingCall::abi_encode_returns(
+                                &alloy_primitives::Signed::<24, 1>::try_from(1i32).unwrap(),
+                            ),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    5 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::CurveNg,
+                            pool_address: AddressBytes::from(Address::ZERO),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (factory, curve_ng_ext::pool_countCall {}.abi_encode()),
+                            curve_ng_ext::pool_countCall::abi_encode_returns(&U256::from(1u64)),
+                        );
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                curve_ng_ext::pool_listCall {
+                                    index: U256::from(0u64),
+                                }
+                                .abi_encode(),
+                            ),
+                            curve_ng_ext::pool_listCall::abi_encode_returns(&pool),
+                        );
+                        rpc_calls.insert(
+                            (factory, curve_ng_ext::get_coinsCall { pool }.abi_encode()),
+                            curve_ng_ext::get_coinsCall::abi_encode_returns(&vec![
+                                BASE_WETH, BASE_USDC,
+                            ]),
+                        );
+                        target_delays.insert(factory, 2);
+                    }
+                    6 => {
+                        venues.push(super::ComposedDiscoveryVenue {
+                            protocol_id: ProtocolId::CowAmm,
+                            version: ProtocolVersion::V1,
+                            chain: Chain::Base,
+                            pool_kind: PoolKindTag::Balancer,
+                            wire_abi: SwapWireAbi::CowAmmPool,
+                            discovery_adapter: DiscoveryAdapterKind::CowAmmFactory,
+                            factory_or_vault: factory,
+                            registry_parent: None,
+                            router: None,
+                            lens_or_quoter: None,
+                            aux_address: None,
+                            fee_tiers: &[],
+                            default_fee_ppm: 0,
+                            base_gas_units: 120_000,
+                            per_step_gas_units: 0,
+                            singleton_group: 0,
+                            manifest_pinned: false,
+                        });
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Balancer,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, balancer_ext::isFinalizedCall {}.abi_encode()),
+                            balancer_ext::isFinalizedCall::abi_encode_returns(&true),
+                        );
+                        rpc_calls.insert(
+                            (pool, balancer_ext::getFinalTokensCall {}.abi_encode()),
+                            balancer_ext::getFinalTokensCall::abi_encode_returns(&vec![
+                                BASE_WETH, BASE_USDC,
+                            ]),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                    7 => {
+                        let pid = B256::repeat_byte(0x70 + copy);
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Balancer,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: Some(B256Bytes::from(pid)),
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                balancer_ext::getPoolTokensCall { poolId: pid }.abi_encode(),
+                            ),
+                            balancer_ext::getPoolTokensCall::abi_encode_returns(
+                                &balancer_ext::getPoolTokensReturn {
+                                    tokens: vec![BASE_WETH, BASE_USDC],
+                                    balances: vec![U256::from(1000u64), U256::from(2000u64)],
+                                    lastChangeBlock: U256::from(77_000u64),
+                                },
+                            ),
+                        );
+                        target_delays.insert(factory, delay_ms);
+                    }
+                    8 => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Balancer,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (
+                                factory,
+                                balancer_ext::getPoolTokenInfoCall { pool }.abi_encode(),
+                            ),
+                            balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                                &balancer_ext::getPoolTokenInfoReturn {
+                                    tokens: vec![BASE_WETH, BASE_USDC],
+                                    tokenInfo: vec![
+                                        balancer_ext::TokenInfo {
+                                            tokenType: 0,
+                                            rateProvider: Address::ZERO,
+                                            paysYieldFees: false,
+                                        },
+                                        balancer_ext::TokenInfo {
+                                            tokenType: 0,
+                                            rateProvider: Address::ZERO,
+                                            paysYieldFees: false,
+                                        },
+                                    ],
+                                    balancesRaw: vec![U256::from(1000u64), U256::from(2000u64)],
+                                    lastBalancesLiveScaled18: vec![
+                                        U256::from(1000u64),
+                                        U256::from(2000u64),
+                                    ],
+                                },
+                            ),
+                        );
+                        target_delays.insert(factory, delay_ms);
+                    }
+                    _ => {
+                        creations.push(PersistedFactoryCreation {
+                            block_number: 77_000,
+                            block_hash: bh_bytes,
+                            log_index: log_idx,
+                            factory: AddressBytes::from(factory),
+                            pool_kind: PoolKindTag::Pendle,
+                            pool_address: AddressBytes::from(pool),
+                            pool_id: None,
+                            tokens: Vec::new(),
+                            fee_param: None,
+                            tick_spacing: None,
+                            hooks: None,
+                        });
+                        rpc_calls.insert(
+                            (pool, pendle_abi::readTokensCall {}.abi_encode()),
+                            pendle_abi::readTokensCall::abi_encode_returns(
+                                &pendle_abi::readTokensReturn {
+                                    sy: BASE_WETH,
+                                    pt: BASE_USDC,
+                                    yt: synth_addr(9, copy, 0x99),
+                                },
+                            ),
+                        );
+                        target_delays.insert(pool, delay_ms);
+                    }
+                }
+                log_idx += 1;
+            }
+            // Canonical BTreeMap ascending order within each family (copy 1 before copy 2),
+            // skipping UniV3 copy 2 whose Multicall3 intentionally failed.
+            expected_factories.push(synth_addr(family, 1, 0xF0));
+            if family != 3 {
+                expected_factories.push(synth_addr(family, 2, 0xF0));
+            }
+        }
+
+        let rpc_calls = Arc::new(rpc_calls);
+        let target_delays = Arc::new(target_delays);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_in_flight = Arc::clone(&in_flight);
+        let server_max = Arc::clone(&max_in_flight);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rpc_calls = Arc::clone(&rpc_calls);
+                let target_delays = Arc::clone(&target_delays);
+                let in_flight = Arc::clone(&server_in_flight);
+                let max_in_flight = Arc::clone(&server_max);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or_default());
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body.get(..len).unwrap_or_default().to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let input: AlloyBytes = params
+                        .first()
+                        .and_then(|p| p.get("input").or_else(|| p.get("data")))
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let calls = aggregate3Call::abi_decode(&input).unwrap().calls;
+                    let delay_ms = calls
+                        .first()
+                        .and_then(|c| target_delays.get(&c.target).copied())
+                        .unwrap_or(1);
+
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let res: Vec<Result3> = calls
+                        .into_iter()
+                        .map(|c| {
+                            rpc_calls.get(&(c.target, c.callData.to_vec())).map_or_else(
+                                || Result3 {
+                                    success: false,
+                                    returnData: AlloyBytes::new(),
+                                },
+                                |d| Result3 {
+                                    success: true,
+                                    returnData: AlloyBytes::from(d.clone()),
+                                },
+                            )
+                        })
+                        .collect();
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": AlloyBytes::from(aggregate3Call::abi_encode_returns(&res)),
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let client = ErpcClient::new(cfg).unwrap();
+
+        // Empty creations fast path.
+        let empty = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &[],
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty.len(), 0);
+
+        // Single-factory fast path.
+        let single = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            creations.get(..1).unwrap(),
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(single.len(), 1);
+
+        // Full 18-factory 9-family parallel run under inverted out-of-order delays.
+        max_in_flight.store(0, Ordering::SeqCst);
+        let first_run = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        let observed_peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_peak >= 2,
+            "expected concurrent factory RPCs, peak in-flight was {observed_peak}"
+        );
+        assert!(
+            observed_peak <= super::FACTORY_CREATION_PROBE_CONCURRENCY,
+            "exceeded FACTORY_CREATION_PROBE_CONCURRENCY: {observed_peak}"
+        );
+
+        let observed_factories: Vec<Address> = first_run
+            .iter()
+            .map(|rec| rec.factory_address.to_address())
+            .collect();
+        assert_eq!(
+            observed_factories, expected_factories,
+            "parallel probe diverged from canonical family + BTreeMap factory order"
+        );
+
+        // Repeat run must produce a 100% BLAKE3-identical output.
+        let second_run = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &venues,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_run, second_run);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loopback JSON-RPC error + fee overflow test for parallel factory creation probes"
+    )]
+    #[tokio::test]
+    async fn probe_factory_creations_propagates_hard_rpc_error_and_fee_overflow() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, B256Bytes};
+        use hpm_protocols::amm_registry::{DiscoveryAdapterKind, PENDLE_ROUTER_V4};
+
+        use crate::store::PersistedFactoryCreation;
+
+        let bh = B256::repeat_byte(0xDD);
+        let header = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 78_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_795_000_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let f_ok = Address::repeat_byte(0x31);
+        let p_ok = Address::repeat_byte(0x32);
+        let f_err = Address::repeat_byte(0x41);
+        let p_err = Address::repeat_byte(0x42);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body = loop {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or_default());
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body.get(..len).unwrap_or_default().to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let input: AlloyBytes = params
+                        .first()
+                        .and_then(|p| p.get("input").or_else(|| p.get("data")))
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let calls = aggregate3Call::abi_decode(&input).unwrap().calls;
+                    let is_err_target = calls.first().is_some_and(|c| c.target == p_err);
+                    let reply = if is_err_target {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "injected factory rpc failure" }
+                        })
+                        .to_string()
+                    } else {
+                        let res = vec![
+                            Result3 {
+                                success: true,
+                                returnData: AlloyBytes::from(
+                                    univ2_ext::token0Call::abi_encode_returns(&BASE_WETH),
+                                ),
+                            },
+                            Result3 {
+                                success: true,
+                                returnData: AlloyBytes::from(
+                                    univ2_ext::token1Call::abi_encode_returns(&BASE_USDC),
+                                ),
+                            },
+                        ];
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": AlloyBytes::from(aggregate3Call::abi_encode_returns(&res)),
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let client = ErpcClient::new(cfg).unwrap();
+
+        // 1. Overflowing default_fee_ppm must still fail closed with IndexerError::Overflow.
+        let bad_venue = super::ComposedDiscoveryVenue {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            chain: Chain::Base,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: SwapWireAbi::UniV2,
+            discovery_adapter: DiscoveryAdapterKind::UniV2Factory,
+            factory_or_vault: f_ok,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: u32::MAX,
+            base_gas_units: 90_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: false,
+        };
+        let overflow_creations = vec![PersistedFactoryCreation {
+            block_number: 78_000,
+            block_hash: B256Bytes::from(bh),
+            log_index: 0,
+            factory: AddressBytes::from(f_ok),
+            pool_kind: PoolKindTag::UniV2,
+            pool_address: AddressBytes::from(p_ok),
+            pool_id: None,
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }];
+        let overflow_err = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &overflow_creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &[bad_venue],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(overflow_err, crate::error::IndexerError::Overflow(_)),
+            "expected Overflow error, got {overflow_err:?}"
+        );
+
+        // 2. Hard RPC error from one factory alongside a succeeding factory must propagate Err.
+        let mixed_creations = vec![
+            PersistedFactoryCreation {
+                block_number: 78_000,
+                block_hash: B256Bytes::from(bh),
+                log_index: 0,
+                factory: AddressBytes::from(f_ok),
+                pool_kind: PoolKindTag::UniV2,
+                pool_address: AddressBytes::from(p_ok),
+                pool_id: None,
+                tokens: Vec::new(),
+                fee_param: None,
+                tick_spacing: None,
+                hooks: None,
+            },
+            PersistedFactoryCreation {
+                block_number: 78_000,
+                block_hash: B256Bytes::from(bh),
+                log_index: 1,
+                factory: AddressBytes::from(f_err),
+                pool_kind: PoolKindTag::UniV3,
+                pool_address: AddressBytes::from(p_err),
+                pool_id: None,
+                tokens: Vec::new(),
+                fee_param: None,
+                tick_spacing: None,
+                hooks: None,
+            },
+        ];
+        let rpc_err = super::probe_factory_creations_to_seeds(
+            &client,
+            &header,
+            &mixed_creations,
+            None,
+            PENDLE_ROUTER_V4,
+            2,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(rpc_err, crate::error::IndexerError::Rpc(_)),
+            "expected Rpc error propagation, got {rpc_err:?}"
+        );
     }
 }
