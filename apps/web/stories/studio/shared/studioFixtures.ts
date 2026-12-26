@@ -2,7 +2,6 @@
 import review from "../../../../../fixtures/ui/01-review-desk-dual-valuation.json";
 import rail from "../../../../../fixtures/ui/02-rail-map-multiwave-fc07.json";
 import strata from "../../../../../fixtures/ui/03-strata-4layer-nested.json";
-import fleet from "../../../../../fixtures/ui/04-ledger-wall-fleet-500.json";
 import history from "../../../../../fixtures/ui/05-historical-analytics-reconcile.json";
 import hazard from "../../../../../fixtures/ui/06-hazard-slab-guard-anomaly.json";
 import score from "../../../../../fixtures/ui/07-score-editor-catalog.json";
@@ -17,13 +16,13 @@ export const STUDIO_NOW = "2026-12-16T12:00:00Z";
 export const STUDIO_NOW_MS = Date.parse(STUDIO_NOW);
 export const STUDIO_NOW_SECS = STUDIO_NOW_MS / 1000;
 
-// Preserve the recorded timestamps in the ten originals. Only presentation
-// scenarios below rebase a deadline to the fixed studio clock.
+// Preserve the recorded timestamps in the non-fleet originals (fleet lives in
+// studioFleetFixture.ts so non-fleet stories avoid bundling the 500-position JSON).
+// Only presentation scenarios below rebase a deadline to the fixed studio clock.
 export const studioFixtures = {
-  review, rail, strata, fleet, history, hazard, score, onboarding, degraded, transcript,
+  review, rail, strata, history, hazard, score, onboarding, degraded, transcript,
 } as const;
 
-export const fleetPortfolio = normalizePortfolioResponse(fleet);
 export const strataPortfolio = normalizePortfolioResponse(strata);
 
 const clean = review.tier_1_clean;
