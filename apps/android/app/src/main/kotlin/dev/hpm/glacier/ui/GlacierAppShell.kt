@@ -1080,15 +1080,19 @@ private fun SearchAndSettingsSheet(
     val spacing = LocalGlacierSpacing.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
-    val q = query.trim().lowercase()
+    val qTrim = query.trim()
 
-    val matchingRoutes = remember(q) {
-        AppRoute.entries.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.pathHost.contains(q) }
-    }
-    val matchingPositions = remember(q, positions) {
-        if (q.isEmpty()) emptyList() else positions.filter {
-            it.label.lowercase().contains(q) || it.protocol.lowercase().contains(q) || it.chainLabel.lowercase().contains(q)
+    val matchingRoutes = remember(qTrim) {
+        if (qTrim.isEmpty()) {
+            AppRoute.entries
+        } else {
+            AppRoute.entries.filter {
+                containsQueryIgnoreCase(it.label, qTrim) || containsQueryIgnoreCase(it.pathHost, qTrim)
+            }
         }
+    }
+    val matchingPositions = remember(qTrim, positions) {
+        findTopMatchingPositions(positions, qTrim, limit = 5)
     }
 
     ModalBottomSheet(
@@ -1119,7 +1123,7 @@ private fun SearchAndSettingsSheet(
 
             if (matchingPositions.isNotEmpty()) {
                 Text("Positions", style = type.label, color = colors.ink3)
-                matchingPositions.take(5).forEach { row ->
+                matchingPositions.forEach { row ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
