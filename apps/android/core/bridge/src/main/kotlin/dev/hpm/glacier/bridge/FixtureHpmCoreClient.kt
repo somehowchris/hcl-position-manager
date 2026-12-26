@@ -1770,9 +1770,11 @@ class FixtureHpmCoreClient(
 
         val out = ArrayList<HclDiagnostic>(4)
         val len = source.length
-        val hasCr = source.indexOf('\r') >= 0
+        val firstCr = source.indexOf('\r')
+        val hasCr = firstCr >= 0
         var nextNl = if (hasCr) source.indexOf('\n') else -1
-        var nextCr = if (hasCr) source.indexOf('\r') else -1
+        var nextCr = firstCr
+        var next500 = -2
         var lineStart = 0
         var lineNo = 1
 
@@ -1838,8 +1840,11 @@ class FixtureHpmCoreClient(
                     firstNonWs++
                 }
                 if (nextSlip == firstNonWs) {
-                    val idx500 = source.indexOf("500", nextSlip + 12)
-                    if (idx500 in lineStart until lineEnd) {
+                    val search500From = nextSlip + 12
+                    if (next500 == -2 || (next500 >= 0 && next500 < search500From)) {
+                        next500 = source.indexOf("500", search500From)
+                    }
+                    if (next500 in search500From until lineEnd) {
                         out.add(
                             HclDiagnostic(
                                 code = "W2104",

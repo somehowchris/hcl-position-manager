@@ -210,6 +210,58 @@ class FixtureHclAndEvmValidatorHotpathTest {
     }
 
     @Test
+    fun analyzeHclManySlippageLinesWithout500RunsInLinearTime() {
+        val client = FixtureHpmCoreClient(
+            config = TestHarnessConfig(fixtureMode = true, frozenClockMs = 1_795_876_200_000L),
+            journalStore = InMemorySigningIntentStore(),
+        )
+        val lineCount = 5_000
+        val noMatchSource = buildString(lineCount * 22) {
+            repeat(lineCount) {
+                append("  slippage_bps = 50\n")
+            }
+        }
+        assertEquals(refAnalyzeHcl(noMatchSource), client.analyzeHcl(noMatchSource))
+        assertTrue(client.analyzeHcl(noMatchSource).isEmpty())
+
+        // Trailing match at line 5,001 + interleaved 500/50 lines verify cursor advance semantics.
+        val trailingMatchSource = noMatchSource + "  slippage_bps = 500\n"
+        val trailingExpected = refAnalyzeHcl(trailingMatchSource)
+        assertEquals(trailingExpected, client.analyzeHcl(trailingMatchSource))
+        assertEquals(1, trailingExpected.size)
+        assertEquals(lineCount + 1, trailingExpected[0].line)
+
+        val interleavedSource = buildString(lineCount * 24) {
+            repeat(lineCount) { idx ->
+                if (idx % 250 == 0) {
+                    append("  slippage_bps = 500\n")
+                } else {
+                    append("  slippage_bps = 50\n")
+                }
+            }
+        }
+        assertEquals(refAnalyzeHcl(interleavedSource), client.analyzeHcl(interleavedSource))
+
+        // Warm JIT briefly, then verify strictly linear scan latency (< 5 ms) on 5,000 lines.
+        repeat(5) {
+            assertTrue(client.analyzeHcl(noMatchSource).isEmpty())
+        }
+        var bestNs = Long.MAX_VALUE
+        repeat(5) {
+            val startNs = System.nanoTime()
+            val result = client.analyzeHcl(noMatchSource)
+            val elapsedNs = System.nanoTime() - startNs
+            assertTrue(result.isEmpty())
+            if (elapsedNs < bestNs) bestNs = elapsedNs
+        }
+        val bestMs = bestNs / 1_000_000.0
+        assertTrue(
+            "Expected strictly linear analyzeHcl (< 5 ms) on $lineCount slippage_bps=50 lines, best=${"%.3f".format(bestMs)} ms",
+            bestMs < 5.0,
+        )
+    }
+
+    @Test
     fun formatMicroUsdcMatchesReferenceOnEdgesAnd2000RandomizedValues() {
         val edges = longArrayOf(
             0L,
