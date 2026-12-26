@@ -116,98 +116,277 @@ spec:
             - -eu
             - -c
             - |
+              TMPDIR_SMOKE="$(mktemp -d)"
+              PID_EGRESS=""
+              cleanup_smoke() {
+                if [ -n "$PID_EGRESS" ]; then
+                  kill "$PID_EGRESS" 2>/dev/null || true
+                fi
+                rm -rf "$TMPDIR_SMOKE"
+              }
+              trap cleanup_smoke EXIT
+
+              # Launch the 3s Calico negative egress drop check early so its drop
+              # timeout overlaps with service readiness and [2/7]..[7/7].
+              curl -sS --max-time 3 https://1.1.1.1 >/dev/null 2>&1 &
+              PID_EGRESS=$!
+
               echo "=== [1/7] Waiting for core services ==="
-              for i in $(seq 1 40); do
-                if curl -fsS --max-time 5 "http://hpm-api:{{ .Values.api.service.port }}/readyz" >/dev/null 2>&1 \
-                  && curl -fsS --max-time 5 "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" >/dev/null 2>&1; then
+              for i in $(seq 1 160); do
+                curl -fsS --max-time 5 "http://hpm-api:{{ .Values.api.service.port }}/readyz" >/dev/null 2>&1 &
+                PID_R1=$!
+                curl -fsS --max-time 5 "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" >/dev/null 2>&1 &
+                PID_R2=$!
+                R_OK=1
+                wait "$PID_R1" || R_OK=0
+                wait "$PID_R2" || R_OK=0
+                if [ "$R_OK" -eq 1 ]; then
                   break
                 fi
-                sleep 2
+                sleep 0.5
               done
 
-              echo "=== [2/7] hpm-api /healthz, /readyz, /metrics, /v1/protocols ==="
-              curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/healthz" | grep -q '"status":"alive"'
-              curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/readyz" | grep -q '"status":"ready"'
-              curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/metrics" | grep -q 'hpm_http_requests_total'
-              PROTO_JSON="$(curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/v1/protocols")"
-              MOD_COUNT="$(echo "$PROTO_JSON" | sed -n 's/.*"module_count":\([0-9][0-9]*\).*/\1/p')"
-              [ -n "$MOD_COUNT" ] && [ "$MOD_COUNT" -ge 35 ]
-              echo "PASS: hpm-api health/ready/metrics/protocols (${MOD_COUNT} modules)"
+              (
+                echo "=== [2/7] hpm-api /healthz, /readyz, /metrics, /v1/protocols ==="
+                (
+                  curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/healthz" -o "${TMPDIR_SMOKE}/s2-healthz.body"
+                  grep -q '"status":"alive"' "${TMPDIR_SMOKE}/s2-healthz.body"
+                ) &
+                P1=$!
+                (
+                  curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/readyz" -o "${TMPDIR_SMOKE}/s2-readyz.body"
+                  grep -q '"status":"ready"' "${TMPDIR_SMOKE}/s2-readyz.body"
+                ) &
+                P2=$!
+                (
+                  curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/metrics" -o "${TMPDIR_SMOKE}/s2-metrics.body"
+                  grep -q 'hpm_http_requests_total' "${TMPDIR_SMOKE}/s2-metrics.body"
+                ) &
+                P3=$!
+                curl -fsS "http://hpm-api:{{ .Values.api.service.port }}/v1/protocols" -o "${TMPDIR_SMOKE}/s2-proto.json" &
+                P4=$!
+                S_FAIL=0
+                wait "$P1" || S_FAIL=$?
+                wait "$P2" || S_FAIL=$?
+                wait "$P3" || S_FAIL=$?
+                wait "$P4" || S_FAIL=$?
+                [ "$S_FAIL" -eq 0 ] || exit "$S_FAIL"
+                PROTO_JSON="$(cat "${TMPDIR_SMOKE}/s2-proto.json")"
+                MOD_COUNT="$(printf '%s\n' "$PROTO_JSON" | sed -n 's/.*"module_count":\([0-9][0-9]*\).*/\1/p')"
+                [ -n "$MOD_COUNT" ] && [ "$MOD_COUNT" -ge 35 ]
+                echo "PASS: hpm-api health/ready/metrics/protocols (${MOD_COUNT} modules)"
+              ) >"${TMPDIR_SMOKE}/s2.log" 2>"${TMPDIR_SMOKE}/s2.err" &
+              PID_S2=$!
 
-              echo "=== [3/7] hpm-api POST /v1/compile & POST /v1/plan ==="
-              HCL_ESC="$(sed -e ':a;N;$!ba;s/\\/\\\\/g;s/"/\\"/g;s/\r//g;s/\t/\\t/g;s/\n/\\n/g' /app/examples/01-aave-v3-lending.hcl)"
-              printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s","mode":"check"}' "$HCL_ESC" > /tmp/compile-req.json
-              COMPILE_OUT="$(curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/compile" \
-                -H "Content-Type: application/json" \
-                -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
-                --data-binary @/tmp/compile-req.json)"
-              echo "$COMPILE_OUT" | grep -q '"success":true'
-              printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s"}' "$HCL_ESC" > /tmp/plan-req.json
-              PLAN_OUT="$(curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/plan" \
-                -H "Content-Type: application/json" \
-                -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
-                --data-binary @/tmp/plan-req.json)"
-              echo "$PLAN_OUT" | grep -q '"plan_id"'
-              echo "PASS: hpm-api POST /v1/compile and POST /v1/plan"
+              (
+                echo "=== [3/7] hpm-api POST /v1/compile & POST /v1/plan ==="
+                HCL_ESC="$(sed -e ':a;N;$!ba;s/\\/\\\\/g;s/"/\\"/g;s/\r//g;s/\t/\\t/g;s/\n/\\n/g' /app/examples/01-aave-v3-lending.hcl)"
+                printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s","mode":"check"}' "$HCL_ESC" > "${TMPDIR_SMOKE}/compile-req.json"
+                printf '{"path":"examples/01-aave-v3-lending.hcl","source":"%s"}' "$HCL_ESC" > "${TMPDIR_SMOKE}/plan-req.json"
+                (
+                  curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/compile" \
+                    -H "Content-Type: application/json" \
+                    -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
+                    --data-binary "@${TMPDIR_SMOKE}/compile-req.json" \
+                    -o "${TMPDIR_SMOKE}/s3-compile.body"
+                  grep -q '"success":true' "${TMPDIR_SMOKE}/s3-compile.body"
+                ) &
+                P1=$!
+                (
+                  curl -fsS -X POST "http://hpm-api:{{ .Values.api.service.port }}/v1/plan" \
+                    -H "Content-Type: application/json" \
+                    -H "X-HPM-Session: ${HPM_SESSION_TOKEN}" \
+                    --data-binary "@${TMPDIR_SMOKE}/plan-req.json" \
+                    -o "${TMPDIR_SMOKE}/s3-plan.body"
+                  grep -q '"plan_id"' "${TMPDIR_SMOKE}/s3-plan.body"
+                ) &
+                P2=$!
+                S_FAIL=0
+                wait "$P1" || S_FAIL=$?
+                wait "$P2" || S_FAIL=$?
+                [ "$S_FAIL" -eq 0 ] || exit "$S_FAIL"
+                echo "PASS: hpm-api POST /v1/compile and POST /v1/plan"
+              ) >"${TMPDIR_SMOKE}/s3.log" 2>"${TMPDIR_SMOKE}/s3.err" &
+              PID_S3=$!
 
-              echo "=== [4/7] hpm-web SSR + runtime-config + live proxy /api/hpm/v1/protocols ==="
-              curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/" | grep -qi "<!DOCTYPE html"
-              curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" | grep -q '"clusterMode":true'
-              curl -fsS -D /tmp/web-headers.txt "http://hpm-web:{{ .Values.web.service.port }}/api/hpm/v1/protocols" > /tmp/web-proto.json
-              grep -qi 'x-hpm-source: live' /tmp/web-headers.txt
-              WEB_MOD_COUNT="$(sed -n 's/.*"module_count":\([0-9][0-9]*\).*/\1/p' /tmp/web-proto.json)"
-              [ -n "$WEB_MOD_COUNT" ] && [ "$WEB_MOD_COUNT" -ge 35 ]
-              echo "PASS: hpm-web SSR + X-Hpm-Source: live proxy (${WEB_MOD_COUNT} modules)"
+              (
+                echo "=== [4/7] hpm-web SSR + runtime-config + live proxy /api/hpm/v1/protocols ==="
+                (
+                  curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/" -o "${TMPDIR_SMOKE}/s4-root.body"
+                  grep -qi "<!DOCTYPE html" "${TMPDIR_SMOKE}/s4-root.body"
+                ) &
+                P1=$!
+                (
+                  curl -fsS "http://hpm-web:{{ .Values.web.service.port }}/api/runtime-config" -o "${TMPDIR_SMOKE}/s4-runtime.body"
+                  grep -q '"clusterMode":true' "${TMPDIR_SMOKE}/s4-runtime.body"
+                ) &
+                P2=$!
+                curl -fsS -D "${TMPDIR_SMOKE}/web-headers.txt" "http://hpm-web:{{ .Values.web.service.port }}/api/hpm/v1/protocols" -o "${TMPDIR_SMOKE}/web-proto.json" &
+                P3=$!
+                S_FAIL=0
+                wait "$P1" || S_FAIL=$?
+                wait "$P2" || S_FAIL=$?
+                wait "$P3" || S_FAIL=$?
+                [ "$S_FAIL" -eq 0 ] || exit "$S_FAIL"
+                grep -qi 'x-hpm-source: live' "${TMPDIR_SMOKE}/web-headers.txt"
+                WEB_PROTO_JSON="$(cat "${TMPDIR_SMOKE}/web-proto.json")"
+                WEB_MOD_COUNT="$(printf '%s\n' "$WEB_PROTO_JSON" | sed -n 's/.*"module_count":\([0-9][0-9]*\).*/\1/p')"
+                [ -n "$WEB_MOD_COUNT" ] && [ "$WEB_MOD_COUNT" -ge 35 ]
+                echo "PASS: hpm-web SSR + X-Hpm-Source: live proxy (${WEB_MOD_COUNT} modules)"
+              ) >"${TMPDIR_SMOKE}/s4.log" 2>"${TMPDIR_SMOKE}/s4.err" &
+              PID_S4=$!
 
-              echo "=== [5/7] eRPC JSON-RPC routing + TM-15 blocked eth_sendTransaction ==="
-              CHAIN_RESP="$(curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}')"
-              echo "$CHAIN_RESP" | grep -qi '"result":"0x1"'
-              BLOCKED_RESP="$(curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[{}]}')"
-              echo "$BLOCKED_RESP" | grep -qi 'ErrUpstreamMethodIgnored\|ErrEndpointUnsupported\|not supported\|ignored'
-              echo "PASS: eRPC mainnet eth_chainId=0x1 + eth_sendTransaction locally blocked by eRPC"
+              (
+                echo "=== [5/7] eRPC JSON-RPC routing + TM-15 blocked eth_sendTransaction ==="
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s5-chainid.body"
+                  grep -qi '"result":"0x1"' "${TMPDIR_SMOKE}/s5-chainid.body"
+                ) &
+                P1=$!
+                (
+                  curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/1" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[{}]}' \
+                    -o "${TMPDIR_SMOKE}/s5-blocked.body"
+                  grep -qi 'ErrUpstreamMethodIgnored\|ErrEndpointUnsupported\|not supported\|ignored' "${TMPDIR_SMOKE}/s5-blocked.body"
+                ) &
+                P2=$!
+                S_FAIL=0
+                wait "$P1" || S_FAIL=$?
+                wait "$P2" || S_FAIL=$?
+                [ "$S_FAIL" -eq 0 ] || exit "$S_FAIL"
+                echo "PASS: eRPC mainnet eth_chainId=0x1 + eth_sendTransaction locally blocked by eRPC"
+              ) >"${TMPDIR_SMOKE}/s5.log" 2>"${TMPDIR_SMOKE}/s5.err" &
+              PID_S5=$!
 
               {{- if .Values.smoke.anvil.enabled }}
-              echo "=== [6/7] Dual Ephemeral Anvil Nodes (anvil-smoke-a & anvil-smoke-b) + Genuine 2-of-2 eRPC Quorum ==="
-              curl -fsS -X POST "http://anvil-smoke-a:{{ .Values.smoke.anvil.service.port }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"'
-              curl -fsS -X POST "http://anvil-smoke-b:{{ .Values.smoke.anvil.service.port }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":4,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"'
-              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":5,"method":"eth_chainId","params":[]}' | grep -qi '"result":"0x7a69"'
-              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":6,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001","latest"]}' | grep -qi '"result":"0x"'
-              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":7,"method":"eth_getTransactionCount","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","latest"]}' | grep -qi '"result":"0x0"'
-              curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":8,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}' | grep -qi '"result":"0x"'
-              ANVIL_BLOCKED="$(curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":9,"method":"eth_sendTransaction","params":[{}]}')"
-              echo "$ANVIL_BLOCKED" | grep -qi 'ErrUpstreamMethodIgnored'
-              echo "$ANVIL_BLOCKED" | grep -qv '"result"'
-              ANVIL_UNLISTED="$(curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
-                -H "Content-Type: application/json" \
-                -d '{"jsonrpc":"2.0","id":10,"method":"net_listening","params":[]}')"
-              echo "$ANVIL_UNLISTED" | grep -qi 'ErrUpstreamMethodIgnored'
-              echo "$ANVIL_UNLISTED" | grep -qv '"result"'
-              echo "PASS: Dual Anvil nodes (anvil-smoke-a/b) 2-of-2 quorum (eth_getCode, eth_getTransactionCount, eth_call) + TM-15 default-deny verified"
+              (
+                echo "=== [6/7] Dual Ephemeral Anvil Nodes (anvil-smoke-a & anvil-smoke-b) + Genuine 2-of-2 eRPC Quorum ==="
+                (
+                  curl -fsS -X POST "http://anvil-smoke-a:{{ .Values.smoke.anvil.service.port }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s6-anvil-a.body"
+                  grep -qi '"result":"0x7a69"' "${TMPDIR_SMOKE}/s6-anvil-a.body"
+                ) &
+                P1=$!
+                (
+                  curl -fsS -X POST "http://anvil-smoke-b:{{ .Values.smoke.anvil.service.port }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":4,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s6-anvil-b.body"
+                  grep -qi '"result":"0x7a69"' "${TMPDIR_SMOKE}/s6-anvil-b.body"
+                ) &
+                P2=$!
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":5,"method":"eth_chainId","params":[]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-chainid.body"
+                  grep -qi '"result":"0x7a69"' "${TMPDIR_SMOKE}/s6-erpc-chainid.body"
+                ) &
+                P3=$!
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":6,"method":"eth_getCode","params":["0x0000000000000000000000000000000000000001","latest"]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-getcode.body"
+                  grep -qi '"result":"0x"' "${TMPDIR_SMOKE}/s6-erpc-getcode.body"
+                ) &
+                P4=$!
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":7,"method":"eth_getTransactionCount","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","latest"]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-txcount.body"
+                  grep -qi '"result":"0x0"' "${TMPDIR_SMOKE}/s6-erpc-txcount.body"
+                ) &
+                P5=$!
+                (
+                  curl -fsS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                    -H "Content-Type: application/json" \
+                    -d '{"jsonrpc":"2.0","id":8,"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","data":"0x"},"latest"]}' \
+                    -o "${TMPDIR_SMOKE}/s6-erpc-call.body"
+                  grep -qi '"result":"0x"' "${TMPDIR_SMOKE}/s6-erpc-call.body"
+                ) &
+                P6=$!
+                curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                  -H "Content-Type: application/json" \
+                  -d '{"jsonrpc":"2.0","id":9,"method":"eth_sendTransaction","params":[{}]}' \
+                  -o "${TMPDIR_SMOKE}/s6-blocked.json" &
+                P7=$!
+                curl -sS -X POST "http://erpc:{{ .Values.erpc.service.port }}/main/evm/{{ .Values.smoke.anvil.chainId }}" \
+                  -H "Content-Type: application/json" \
+                  -d '{"jsonrpc":"2.0","id":10,"method":"net_listening","params":[]}' \
+                  -o "${TMPDIR_SMOKE}/s6-unlisted.json" &
+                P8=$!
+                S_FAIL=0
+                wait "$P1" || S_FAIL=$?
+                wait "$P2" || S_FAIL=$?
+                wait "$P3" || S_FAIL=$?
+                wait "$P4" || S_FAIL=$?
+                wait "$P5" || S_FAIL=$?
+                wait "$P6" || S_FAIL=$?
+                wait "$P7" || S_FAIL=$?
+                wait "$P8" || S_FAIL=$?
+                [ "$S_FAIL" -eq 0 ] || exit "$S_FAIL"
+                ANVIL_BLOCKED="$(cat "${TMPDIR_SMOKE}/s6-blocked.json")"
+                printf '%s\n' "$ANVIL_BLOCKED" | grep -qi 'ErrUpstreamMethodIgnored'
+                printf '%s\n' "$ANVIL_BLOCKED" | grep -qv '"result"'
+                ANVIL_UNLISTED="$(cat "${TMPDIR_SMOKE}/s6-unlisted.json")"
+                printf '%s\n' "$ANVIL_UNLISTED" | grep -qi 'ErrUpstreamMethodIgnored'
+                printf '%s\n' "$ANVIL_UNLISTED" | grep -qv '"result"'
+                echo "PASS: Dual Anvil nodes (anvil-smoke-a/b) 2-of-2 quorum (eth_getCode, eth_getTransactionCount, eth_call) + TM-15 default-deny verified"
+              ) >"${TMPDIR_SMOKE}/s6.log" 2>"${TMPDIR_SMOKE}/s6.err" &
+              PID_S6=$!
               {{- end }}
 
               {{- if .Values.otelCollector.enabled }}
-              echo "=== [7/7] OpenTelemetry Collector health & Calico negative egress check ==="
-              curl -fsS "http://otel-collector:{{ .Values.otelCollector.service.healthPort }}/" | grep -qi 'Server available'
+              (
+                echo "=== [7/7] OpenTelemetry Collector health & Calico negative egress check ==="
+                curl -fsS "http://otel-collector:{{ .Values.otelCollector.service.healthPort }}/" -o "${TMPDIR_SMOKE}/s7-otel.body"
+                grep -qi 'Server available' "${TMPDIR_SMOKE}/s7-otel.body"
+              ) >"${TMPDIR_SMOKE}/s7.log" 2>"${TMPDIR_SMOKE}/s7.err" &
+              PID_S7=$!
               {{- end }}
-              if curl -sS --max-time 3 https://1.1.1.1 >/dev/null 2>&1; then
+
+              FAIL=0
+              RC_S2=0; wait "$PID_S2" || RC_S2=$?; printf '%s\n' "$RC_S2" > "${TMPDIR_SMOKE}/s2.rc"; [ "$RC_S2" -eq 0 ] || FAIL=1
+              RC_S3=0; wait "$PID_S3" || RC_S3=$?; printf '%s\n' "$RC_S3" > "${TMPDIR_SMOKE}/s3.rc"; [ "$RC_S3" -eq 0 ] || FAIL=1
+              RC_S4=0; wait "$PID_S4" || RC_S4=$?; printf '%s\n' "$RC_S4" > "${TMPDIR_SMOKE}/s4.rc"; [ "$RC_S4" -eq 0 ] || FAIL=1
+              RC_S5=0; wait "$PID_S5" || RC_S5=$?; printf '%s\n' "$RC_S5" > "${TMPDIR_SMOKE}/s5.rc"; [ "$RC_S5" -eq 0 ] || FAIL=1
+              {{- if .Values.smoke.anvil.enabled }}
+              RC_S6=0; wait "$PID_S6" || RC_S6=$?; printf '%s\n' "$RC_S6" > "${TMPDIR_SMOKE}/s6.rc"; [ "$RC_S6" -eq 0 ] || FAIL=1
+              {{- end }}
+              {{- if .Values.otelCollector.enabled }}
+              RC_S7=0; wait "$PID_S7" || RC_S7=$?; printf '%s\n' "$RC_S7" > "${TMPDIR_SMOKE}/s7.rc"; [ "$RC_S7" -eq 0 ] || FAIL=1
+              {{- end }}
+
+              # Early fail-fast guard: cancel the 3s egress drop check immediately if
+              # any prior probe failed so failures never hang waiting on egress timeout.
+              if [ "$FAIL" -ne 0 ]; then
+                kill "$PID_EGRESS" 2>/dev/null || true
+                wait "$PID_EGRESS" 2>/dev/null || true
+                PID_EGRESS=""
+              fi
+
+              for sec in s2 s3 s4 s5 s6 s7; do
+                [ -f "${TMPDIR_SMOKE}/${sec}.rc" ] || continue
+                [ -f "${TMPDIR_SMOKE}/${sec}.log" ] && cat "${TMPDIR_SMOKE}/${sec}.log"
+                [ -s "${TMPDIR_SMOKE}/${sec}.err" ] && cat "${TMPDIR_SMOKE}/${sec}.err" >&2
+                SEC_RC="$(cat "${TMPDIR_SMOKE}/${sec}.rc")"
+                if [ "$SEC_RC" -ne 0 ]; then
+                  exit "$SEC_RC"
+                fi
+              done
+
+              EGRESS_RC=0
+              wait "$PID_EGRESS" || EGRESS_RC=$?
+              PID_EGRESS=""
+              if [ "$EGRESS_RC" -eq 0 ]; then
                 echo "FAIL: unauthorized direct internet egress was NOT blocked by NetworkPolicy!" >&2
                 exit 1
               fi
