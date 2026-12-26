@@ -4,7 +4,9 @@ import {
   assertZeroExternalTraffic,
   assertZeroOverflowAndClipping,
   isolateStudio,
+  openStudioStory,
   runStrictAxeAudit,
+  shouldCaptureStudioScreenshots,
   studioViewports,
 } from "../shared/auditHelpers";
 import { STUDIO_NOW, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
@@ -32,9 +34,13 @@ test.afterEach(async ({ page }) => {
   await assertZeroExternalTraffic(page);
 });
 
-async function visit(page: Page, family: string, option: string, globals = "") {
+async function visit(page: Page, family: string, option: string, globals = "", reuseStory = false) {
   const id = "studio-execution-" + family.toLowerCase() + "--option-" + option.toLowerCase();
-  await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=${globals}`);
+  if (reuseStory) {
+    await openStudioStory(page, id, globals);
+  } else {
+    await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=${globals}`);
+  }
   await expect(page.locator(".studio-canvas .ex")).toBeVisible();
   if (["HclEditor", "Diagnostics", "DependencyGraph", "ProtocolCatalog"].includes(family)) {
     await expect(page.locator("[data-engine]")).toHaveAttribute("data-engine", /wasm|fallback/);
@@ -58,7 +64,9 @@ async function audit(page: Page, name: string) {
     );
     expect(clipped, "Dependency edges must fit the visible map").toBe(0);
   }
-  await page.screenshot({ path: `${captures}/${name}.png`, fullPage: true, animations: "disabled", scale: "css" });
+  if (shouldCaptureStudioScreenshots(captures)) {
+    await page.screenshot({ path: `${captures}/${name}.png`, fullPage: true, animations: "disabled", scale: "css" });
+  }
   await runStrictAxeAudit(page);
 }
 
@@ -471,7 +479,7 @@ if (process.env.STUDIO_EXECUTION_MATRIX === "1") {
             for (const contrast of ["standard", "more"])
               for (const cvd of ["off", "plus"]) {
                 const globals = `scheme:${scheme};contrast:${contrast};cvd:${cvd}`;
-                await visit(page, family, option, globals);
+                await visit(page, family, option, globals, true);
                 await expect(
                   page.locator(`html[data-scheme="${scheme}"][data-contrast="${contrast}"][data-cvd="${cvd}"]`),
                 ).toHaveCount(1);
@@ -487,7 +495,12 @@ if (process.env.STUDIO_EXECUTION_MATRIX === "1") {
 // Check painted rings as well as computed foregrounds. Forced-colors emulation
 // can paint a different canvas from the one reported by getComputedStyle.
 async function editorContrast(page: Page, name: string) {
-  const png = await page.screenshot({ path: `${captures}/${name}.png`, fullPage: true, scale: "css", caret: "hide" });
+  const png = await page.screenshot({
+    ...(shouldCaptureStudioScreenshots(captures) ? { path: `${captures}/${name}.png` } : {}),
+    fullPage: true,
+    scale: "css",
+    caret: "hide",
+  });
   const ratios = await page.evaluate(async (data) => {
     const canvas = document.createElement("canvas");
     const image = new Image();

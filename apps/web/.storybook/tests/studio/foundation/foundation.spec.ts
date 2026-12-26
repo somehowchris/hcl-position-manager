@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { STUDIO_NOW } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  isolateStudio, runStrictAxeAudit, studioViewports,
+  isolateStudio, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
 
 const families = [
@@ -38,9 +38,11 @@ async function visit(page: Page, family: Family, variant: Option | "Compare", gl
 
 async function audit(page: Page, file: string) {
   const viewport = page.viewportSize()!;
-  await page.screenshot({
-    path: `${captures}/${file}-${viewport.width}.png`, animations: "disabled", caret: "hide", scale: "css", fullPage: true,
-  });
+  if (shouldCaptureStudioScreenshots(captures)) {
+    await page.screenshot({
+      path: `${captures}/${file}-${viewport.width}.png`, animations: "disabled", caret: "hide", scale: "css", fullPage: true,
+    });
+  }
   await assertZeroOverflowAndClipping(page, viewport);
   await assertSingleGlowClaimant(page);
   await runStrictAxeAudit(page);
@@ -480,7 +482,9 @@ for (const viewport of studioViewports) {
               return { actual: buttons.map(pair), expected };
             });
             for (const pair of pairs.actual) expect(pair).toEqual(pairs.expected);
-            await page.screenshot({ path: `${captures}/Actions-${option}-forced-320.png`, fullPage: true, scale: "css" });
+            if (shouldCaptureStudioScreenshots(captures)) {
+              await page.screenshot({ path: `${captures}/Actions-${option}-forced-320.png`, fullPage: true, scale: "css" });
+            }
           }
           await assertZeroOverflowAndClipping(page, { width: 320 });
           await assertSingleGlowClaimant(page);
@@ -605,6 +609,8 @@ for (const family of families) {
     await page.setViewportSize(studioViewports[0]);
     await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
     await assertZeroOverflowAndClipping(page, { width: 375 });
-    await page.screenshot({ path: `${captures}/${family}-${option}-text200-375.png`, fullPage: true, scale: "css" });
+    if (shouldCaptureStudioScreenshots(captures)) {
+      await page.screenshot({ path: `${captures}/${family}-${option}-text200-375.png`, fullPage: true, scale: "css" });
+    }
   });
 }
