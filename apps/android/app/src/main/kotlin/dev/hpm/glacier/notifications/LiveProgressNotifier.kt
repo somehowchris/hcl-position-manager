@@ -26,6 +26,7 @@ import dev.hpm.glacier.bridge.SigningIntent
 import dev.hpm.glacier.bridge.TtlBand
 import dev.hpm.glacier.design.GlacierAmountFormatter
 import dev.hpm.glacier.tokens.GlacierGlancePalette
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android 16 (`API 36+`) Promoted Live Chips via `Notification.ProgressStyle` with graceful
@@ -52,6 +53,11 @@ object LiveProgressNotifier {
     const val NOTIF_ID_SENTINEL_BASE = 4400
 
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
+    private const val REST_QUANTIZE_BUCKET_SECS = 5L
+    private const val CAUTION_THRESHOLD_SECS = 20L
+    private const val FP_SEP = '\u001F'
+
+    private val FOUR_SEGMENT_LENGTHS = intArrayOf(25, 25, 25, 25)
 
     private val palette = GlacierGlancePalette.Default
     private val ARGB_GLACIER: Int get() = palette.action.argbLight.toInt()
@@ -63,6 +69,14 @@ object LiveProgressNotifier {
 
     @Volatile
     private var lastSigningNotifId: Int? = null
+
+    /**
+     * Per-`notifId` fingerprint of the last notification successfully delivered to
+     * `NotificationManagerCompat.notify()`. Eliminates redundant 1Hz Binder IPCs
+     * (`areNotificationsEnabled` + `PendingIntent.getActivity` + `notify`) whenever the
+     * rendered chip is unchanged or stays within the same 5s `TtlBand.REST` bucket.
+     */
+    private val lastPostedFingerprint = ConcurrentHashMap<Int, String>()
 
     /** Registers all 5 tiered notification channels matching `SPEC-17 §2.4`. */
     fun ensureChannels(context: Context) {
@@ -160,11 +174,23 @@ object LiveProgressNotifier {
         ttlBand: TtlBand,
         privacyRedacted: Boolean = false,
     ) {
+        val notifId = signingNotificationId(intent.intentId)
+        val quantizedRemaining = quantizeSigningRemainingSeconds(remainingSeconds, ttlBand)
+        val progressMax = totalSeconds.coerceAtLeast(1L).toInt()
+        val fingerprint = computeSigningFingerprint(
+            intent = intent,
+            quantizedRemainingSeconds = quantizedRemaining,
+            progressMax = progressMax,
+            ttlBand = ttlBand,
+            privacyRedacted = privacyRedacted,
+        )
+        if (shouldSkipPosted(notifId, fingerprint)) return
         if (!canPostNotifications(context)) return
+
         val pres = signingChipSummary(
             digestFingerprint6 = intent.digestFingerprint6,
             walletName = intent.wallet.displayName,
-            remainingSeconds = remainingSeconds,
+            remainingSeconds = quantizedRemaining,
             ttlBand = ttlBand,
         )
         val returnPending = deepLinkPendingIntent(
@@ -173,8 +199,7 @@ object LiveProgressNotifier {
             NOTIF_ID_SIGNING_BASE,
         )
 
-        val progressMax = totalSeconds.coerceAtLeast(1L).toInt()
-        val progressVal = remainingSeconds.coerceIn(0L, progressMax.toLong()).toInt()
+        val progressVal = quantizedRemaining.coerceIn(0L, progressMax.toLong()).toInt()
         val visibility = if (privacyRedacted) Notification.VISIBILITY_PRIVATE else Notification.VISIBILITY_PUBLIC
 
         val notification = if (Build.VERSION.SDK_INT >= 36) {
@@ -185,8 +210,8 @@ object LiveProgressNotifier {
                 body = pres.body,
                 shortCriticalText = pres.shortCriticalText,
                 accentArgb = pres.accentArgb,
-                segmentColors = listOf(pres.accentArgb, ARGB_WELL),
-                segmentLengths = listOf(progressVal.coerceAtLeast(1), (progressMax - progressVal).coerceAtLeast(1)),
+                segmentColors = buildTwoSegmentColors(pres.accentArgb),
+                segmentLengths = buildTwoSegmentLengths(progressVal, progressMax),
                 progress = progressVal,
                 ongoing = pres.isOngoing,
                 whenUnixMs = if (ttlBand == TtlBand.EXPIRED) System.currentTimeMillis() else intent.expiresAtUnixMs,
@@ -214,9 +239,9 @@ object LiveProgressNotifier {
                 .build()
         }
 
-        val notifId = NOTIF_ID_SIGNING_BASE + (intent.intentId.hashCode() and 0x3F)
-        lastSigningNotifId = notifId
         NotificationManagerCompat.from(context).notify(notifId, notification)
+        lastSigningNotifId = notifId
+        recordPosted(notifId, fingerprint)
     }
 
     /** Backwards-compatible alias for [postSigningCountdown]. */
@@ -237,10 +262,19 @@ object LiveProgressNotifier {
     fun dismissSigningCountdown(context: Context, intentId: String? = null) {
         val mgr = NotificationManagerCompat.from(context)
         if (intentId != null) {
-            mgr.cancel(NOTIF_ID_SIGNING_BASE + (intentId.hashCode() and 0x3F))
+            val notifId = signingNotificationId(intentId)
+            invalidatePosted(notifId)
+            if (lastSigningNotifId == notifId) {
+                lastSigningNotifId = null
+            }
+            mgr.cancel(notifId)
         } else {
-            lastSigningNotifId?.let { mgr.cancel(it) }
+            val prevId = lastSigningNotifId
             lastSigningNotifId = null
+            if (prevId != null) {
+                invalidatePosted(prevId)
+                mgr.cancel(prevId)
+            }
         }
     }
 
@@ -258,10 +292,18 @@ object LiveProgressNotifier {
         nowUnixMs: Long = System.currentTimeMillis(),
         privacyRedacted: Boolean = false,
     ) {
-        if (!canPostNotifications(context)) return
+        val notifId = sagaNotificationId(saga.sagaId)
         val horizon = SagaHorizonClassifier.classify(saga.startedAtUnixMs, nowUnixMs, saga.etaSeconds)
         val isParkedLongHorizon = horizon is LiveActivityHorizon.ParkBeforeCutoff ||
             horizon is LiveActivityHorizon.MultiDayWidget
+        val fingerprint = computeSagaFingerprint(
+            saga = saga,
+            isParkedLongHorizon = isParkedLongHorizon,
+            privacyRedacted = privacyRedacted,
+        )
+        if (shouldSkipPosted(notifId, fingerprint)) return
+        if (!canPostNotifications(context)) return
+
         val isComplete = saga.phase == SagaPhase.COMPLETED
         val phaseIdx = saga.phase.index.coerceIn(0, 4)
         val keepOngoing = !isComplete && !isParkedLongHorizon
@@ -288,13 +330,6 @@ object LiveProgressNotifier {
         val visibility = if (privacyRedacted) Notification.VISIBILITY_PRIVATE else Notification.VISIBILITY_PUBLIC
 
         val notification = if (Build.VERSION.SDK_INT >= 36) {
-            val colors = (0 until 4).map { idx ->
-                when {
-                    idx < phaseIdx -> ARGB_LAGOON
-                    idx == phaseIdx -> accent
-                    else -> ARGB_WELL
-                }
-            }
             buildApi36ProgressNotification(
                 context = context,
                 channelId = CHANNEL_SAGA,
@@ -302,8 +337,8 @@ object LiveProgressNotifier {
                 body = body,
                 shortCriticalText = chip,
                 accentArgb = accent,
-                segmentColors = colors,
-                segmentLengths = listOf(25, 25, 25, 25),
+                segmentColors = buildSagaSegmentColors(phaseIdx, accent),
+                segmentLengths = FOUR_SEGMENT_LENGTHS,
                 progress = phaseIdx * 25,
                 ongoing = keepOngoing,
                 whenUnixMs = nowUnixMs + saga.etaSeconds * 1000L,
@@ -325,10 +360,8 @@ object LiveProgressNotifier {
                 .build()
         }
 
-        NotificationManagerCompat.from(context).notify(
-            NOTIF_ID_SAGA_BASE + (saga.sagaId.hashCode() and 0x3F),
-            notification,
-        )
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+        recordPosted(notifId, fingerprint)
     }
 
     /** Backwards-compatible alias for [postSagaProgress]. */
@@ -348,9 +381,20 @@ object LiveProgressNotifier {
         targetConfirmations: Int,
         pinnedBlockDisplay: String,
     ) {
-        if (!canPostNotifications(context)) return
+        val notifId = pendingTxNotificationId(txHashShort)
         val safeTarget = targetConfirmations.coerceAtLeast(1)
         val clamped = currentConfirmations.coerceIn(0, safeTarget)
+        val fingerprint = computePendingTxFingerprint(
+            chainLabel = chainLabel,
+            txHashShort = txHashShort,
+            nonce = nonce,
+            clampedConfirmations = clamped,
+            safeTarget = safeTarget,
+            pinnedBlockDisplay = pinnedBlockDisplay,
+        )
+        if (shouldSkipPosted(notifId, fingerprint)) return
+        if (!canPostNotifications(context)) return
+
         val sealed = clamped >= safeTarget
         val accent = if (sealed) ARGB_LAGOON else ARGB_SIGNAL
         val title = if (sealed) "$chainLabel \u00b7 Final Sealed" else "$chainLabel \u00b7 Nonce #$nonce ($clamped/$safeTarget)"
@@ -365,8 +409,8 @@ object LiveProgressNotifier {
                 body = body,
                 shortCriticalText = if (sealed) "Sealed" else "$clamped/$safeTarget",
                 accentArgb = accent,
-                segmentColors = listOf(accent, ARGB_WELL),
-                segmentLengths = listOf(clamped.coerceAtLeast(1), (safeTarget - clamped).coerceAtLeast(1)),
+                segmentColors = buildTwoSegmentColors(accent),
+                segmentLengths = buildTwoSegmentLengths(clamped, safeTarget),
                 progress = clamped,
                 ongoing = !sealed,
                 whenUnixMs = System.currentTimeMillis(),
@@ -388,10 +432,8 @@ object LiveProgressNotifier {
                 .build()
         }
 
-        NotificationManagerCompat.from(context).notify(
-            NOTIF_ID_TX_BASE + (txHashShort.hashCode() and 0x3F),
-            notification,
-        )
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+        recordPosted(notifId, fingerprint)
     }
 
     /** Posts or updates Sentinel Active Threat Live Chip (strictly zero PII / zero raw address). */
@@ -400,7 +442,11 @@ object LiveProgressNotifier {
         alert: SentinelAlert,
         privacyRedacted: Boolean,
     ) {
+        val notifId = sentinelNotificationId(alert.alertId)
+        val fingerprint = computeSentinelFingerprint(alert, privacyRedacted)
+        if (shouldSkipPosted(notifId, fingerprint)) return
         if (!canPostNotifications(context)) return
+
         val isCritical = alert.severity == SentinelSeverity.CRITICAL
         val accent = if (isCritical) ARGB_GARNET else ARGB_SAFFRON
         val impact = if (privacyRedacted) "High impact" else "Delta-L ${alert.deltaLossBps} bps"
@@ -422,8 +468,8 @@ object LiveProgressNotifier {
                 body = body,
                 shortCriticalText = if (isCritical) "Threat" else "Alert",
                 accentArgb = accent,
-                segmentColors = listOf(accent, ARGB_SIGNAL, ARGB_WELL, ARGB_LAGOON),
-                segmentLengths = listOf(25, 25, 25, 25),
+                segmentColors = buildSentinelSegmentColors(accent),
+                segmentLengths = FOUR_SEGMENT_LENGTHS,
                 progress = if (alert.guardV2Verified) 50 else 25,
                 ongoing = isCritical && !alert.acknowledged && !alert.resolved,
                 whenUnixMs = System.currentTimeMillis(),
@@ -445,10 +491,8 @@ object LiveProgressNotifier {
                 .build()
         }
 
-        NotificationManagerCompat.from(context).notify(
-            NOTIF_ID_SENTINEL_BASE + (alert.alertId.hashCode() and 0x3F),
-            notification,
-        )
+        NotificationManagerCompat.from(context).notify(notifId, notification)
+        recordPosted(notifId, fingerprint)
     }
 
     /** Backwards-compatible alias for [postSentinelAlert]. */
@@ -499,8 +543,8 @@ object LiveProgressNotifier {
         body: String,
         shortCriticalText: String,
         accentArgb: Int,
-        segmentColors: List<Int>,
-        segmentLengths: List<Int>,
+        segmentColors: IntArray,
+        segmentLengths: IntArray,
         progress: Int,
         ongoing: Boolean,
         whenUnixMs: Long,
@@ -512,8 +556,13 @@ object LiveProgressNotifier {
             .setStyledByProgress(true)
             .setProgress(progress.coerceAtLeast(0))
 
-        val segments = segmentColors.zip(segmentLengths).map { (color, len) ->
-            Notification.ProgressStyle.Segment(len.coerceAtLeast(1)).setColor(color)
+        val segCount = minOf(segmentColors.size, segmentLengths.size)
+        val segments = ArrayList<Notification.ProgressStyle.Segment>(segCount)
+        for (i in 0 until segCount) {
+            segments.add(
+                Notification.ProgressStyle.Segment(segmentLengths[i].coerceAtLeast(1))
+                    .setColor(segmentColors[i]),
+            )
         }
         style.setProgressSegments(segments)
 
@@ -536,6 +585,136 @@ object LiveProgressNotifier {
             .addExtras(extras)
             .setContentIntent(contentIntent)
             .build()
+    }
+
+    internal fun quantizeSigningRemainingSeconds(remainingSeconds: Long, ttlBand: TtlBand): Long {
+        val clamped = remainingSeconds.coerceAtLeast(0L)
+        return if (ttlBand == TtlBand.REST && clamped > CAUTION_THRESHOLD_SECS) {
+            (clamped / REST_QUANTIZE_BUCKET_SECS) * REST_QUANTIZE_BUCKET_SECS
+        } else {
+            clamped
+        }
+    }
+
+    internal fun signingNotificationId(intentId: String): Int =
+        NOTIF_ID_SIGNING_BASE + (intentId.hashCode() and 0x3F)
+
+    internal fun sagaNotificationId(sagaId: String): Int =
+        NOTIF_ID_SAGA_BASE + (sagaId.hashCode() and 0x3F)
+
+    internal fun pendingTxNotificationId(txHashShort: String): Int =
+        NOTIF_ID_TX_BASE + (txHashShort.hashCode() and 0x3F)
+
+    internal fun sentinelNotificationId(alertId: String): Int =
+        NOTIF_ID_SENTINEL_BASE + (alertId.hashCode() and 0x3F)
+
+    internal fun computeSigningFingerprint(
+        intent: SigningIntent,
+        quantizedRemainingSeconds: Long,
+        progressMax: Int,
+        ttlBand: TtlBand,
+        privacyRedacted: Boolean,
+    ): String = buildString(96) {
+        append("S")
+        append(FP_SEP).append(intent.intentId)
+        append(FP_SEP).append(intent.digestFingerprint6)
+        append(FP_SEP).append(intent.wallet.displayName)
+        append(FP_SEP).append(ttlBand.ordinal)
+        append(FP_SEP).append(quantizedRemainingSeconds)
+        append(FP_SEP).append(progressMax)
+        append(FP_SEP).append(intent.expiresAtUnixMs)
+        append(FP_SEP).append(if (privacyRedacted) '1' else '0')
+    }
+
+    internal fun computeSagaFingerprint(
+        saga: BridgeSaga,
+        isParkedLongHorizon: Boolean,
+        privacyRedacted: Boolean,
+    ): String = buildString(128) {
+        append("G")
+        append(FP_SEP).append(saga.sagaId)
+        append(FP_SEP).append(saga.bridgeProtocol)
+        append(FP_SEP).append(saga.routeLabel)
+        append(FP_SEP).append(saga.phase.ordinal)
+        append(FP_SEP).append(saga.confirmationsCurrent)
+        append(FP_SEP).append(saga.confirmationsTarget)
+        append(FP_SEP).append(saga.confirmationsChain)
+        append(FP_SEP).append(saga.reorgNotice.orEmpty())
+        append(FP_SEP).append(if (isParkedLongHorizon) '1' else '0')
+        append(FP_SEP).append(saga.etaSeconds)
+        append(FP_SEP).append(if (privacyRedacted) '1' else '0')
+    }
+
+    internal fun computePendingTxFingerprint(
+        chainLabel: String,
+        txHashShort: String,
+        nonce: Long,
+        clampedConfirmations: Int,
+        safeTarget: Int,
+        pinnedBlockDisplay: String,
+    ): String = buildString(96) {
+        append("T")
+        append(FP_SEP).append(chainLabel)
+        append(FP_SEP).append(txHashShort)
+        append(FP_SEP).append(nonce)
+        append(FP_SEP).append(clampedConfirmations)
+        append(FP_SEP).append(safeTarget)
+        append(FP_SEP).append(pinnedBlockDisplay)
+    }
+
+    internal fun computeSentinelFingerprint(
+        alert: SentinelAlert,
+        privacyRedacted: Boolean,
+    ): String = buildString(128) {
+        append("A")
+        append(FP_SEP).append(alert.alertId)
+        append(FP_SEP).append(alert.severity.ordinal)
+        append(FP_SEP).append(alert.chainLabel)
+        append(FP_SEP).append(alert.triggerKind)
+        append(FP_SEP).append(alert.stageLabel)
+        append(FP_SEP).append(alert.deltaLossBps)
+        append(FP_SEP).append(alert.custodyModeLabel)
+        append(FP_SEP).append(if (alert.guardV2Verified) '1' else '0')
+        append(FP_SEP).append(if (alert.acknowledged) '1' else '0')
+        append(FP_SEP).append(if (alert.resolved) '1' else '0')
+        append(FP_SEP).append(if (privacyRedacted) '1' else '0')
+    }
+
+    internal fun buildTwoSegmentColors(accentArgb: Int): IntArray =
+        intArrayOf(accentArgb, ARGB_WELL)
+
+    internal fun buildTwoSegmentLengths(progressVal: Int, progressMax: Int): IntArray =
+        intArrayOf(progressVal.coerceAtLeast(1), (progressMax - progressVal).coerceAtLeast(1))
+
+    internal fun buildSagaSegmentColors(phaseIdx: Int, accentArgb: Int): IntArray {
+        val colors = IntArray(4)
+        for (idx in 0 until 4) {
+            colors[idx] = when {
+                idx < phaseIdx -> ARGB_LAGOON
+                idx == phaseIdx -> accentArgb
+                else -> ARGB_WELL
+            }
+        }
+        return colors
+    }
+
+    internal fun buildSentinelSegmentColors(accentArgb: Int): IntArray =
+        intArrayOf(accentArgb, ARGB_SIGNAL, ARGB_WELL, ARGB_LAGOON)
+
+    internal fun shouldSkipPosted(notifId: Int, fingerprint: String): Boolean =
+        lastPostedFingerprint[notifId] == fingerprint
+
+    internal fun recordPosted(notifId: Int, fingerprint: String) {
+        lastPostedFingerprint[notifId] = fingerprint
+    }
+
+    internal fun invalidatePosted(notifId: Int) {
+        lastPostedFingerprint.remove(notifId)
+    }
+
+    internal fun resetDedupCacheForTest() {
+        lastPostedFingerprint.clear()
+        lastSigningNotifId = null
     }
 
     private fun deepLinkPendingIntent(context: Context, uri: String, reqCode: Int): PendingIntent {
