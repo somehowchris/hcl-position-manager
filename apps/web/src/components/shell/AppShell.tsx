@@ -118,10 +118,82 @@ const NAV_GROUP_LABELS = {
   portfolio: "nav.group.portfolio",
 } as const;
 
+const ConnectionStatusGlyph = React.memo(function ConnectionStatusGlyph({
+  connected,
+  className,
+}: {
+  readonly connected: boolean;
+  readonly className?: string;
+}) {
+  return (
+    <StatusGlyph
+      state={connected ? "live" : "not-started"}
+      size={16}
+      decorative
+      className={className}
+    />
+  );
+});
+
+/**
+ * Isolated SSE connection status leaf so high-frequency Flashblock / SSE ticks
+ * never reconcile root `<AppShell>`, its navigation links, toolbars, or `{children}`.
+ */
+export const TopbarConnectionStatus = React.memo(function TopbarConnectionStatus({
+  variant,
+}: {
+  readonly variant: "desktop" | "mobile";
+}) {
+  const { locale, t } = usePreferences();
+  const sse = useSseStore();
+  const desktop = variant === "desktop";
+
+  const connectionLabel = (
+    <span className="workbench-connection-label">
+      <span
+        aria-hidden={!sse.connected}
+        data-testid={desktop && sse.connected ? "sse-mode-label" : undefined}
+      >
+        {t("topbar.live")}
+      </span>
+      <span
+        aria-hidden={sse.connected}
+        data-testid={desktop && !sse.connected ? "sse-mode-label" : undefined}
+      >
+        {t("topbar.offline")}
+      </span>
+    </span>
+  );
+
+  if (desktop) {
+    return (
+      <div
+        data-slot="snapshot-pin"
+        className="hidden md:flex min-w-0 items-center gap-1.5 type-caption text-ink-2"
+      >
+        <ConnectionStatusGlyph connected={sse.connected} />
+        {connectionLabel}
+        {sse.latestBlock !== null && (
+          <span className="sr-only" data-ui-number="true">
+            {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
+            {sse.latestChain ? ` · ${sse.latestChain}` : ""}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
+      <ConnectionStatusGlyph connected={sse.connected} className="shrink-0" />
+      {connectionLabel}
+    </div>
+  );
+});
+
 export function AppShell({ children }: { readonly children: React.ReactNode }) {
   const pathname = usePathname();
   const { scheme, cvd, locale, setScheme, setCvd, setLocale, t } = usePreferences();
-  const sse = useSseStore();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const headerRef = useRef<HTMLElement>(null);
@@ -275,19 +347,6 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     </div>
   );
 
-  const connectionLabel = (desktop: boolean) => (
-    <span className="workbench-connection-label">
-      {(["live", "offline"] as const).map((mode) => {
-        const active = (mode === "live") === sse.connected;
-        return (
-          <span key={mode} aria-hidden={!active} data-testid={desktop && active ? "sse-mode-label" : undefined}>
-            {t(mode === "live" ? "topbar.live" : "topbar.offline")}
-          </span>
-        );
-      })}
-    </span>
-  );
-
   return (
     <GlowProvider>
       <GlyphSetProvider variant="outlined">
@@ -338,23 +397,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   </span>
                 </Link>
 
-                <div
-                  data-slot="snapshot-pin"
-                  className="hidden md:flex min-w-0 items-center gap-1.5 type-caption text-ink-2"
-                >
-                  <StatusGlyph
-                    state={sse.connected ? "live" : "not-started"}
-                    size={16}
-                    decorative
-                  />
-                  {connectionLabel(true)}
-                  {sse.latestBlock !== null && (
-                    <span className="sr-only" data-ui-number="true">
-                      {t("topbar.snapshotAt")} #{formatInteger(sse.latestBlock, locale)}
-                      {sse.latestChain ? ` · ${sse.latestChain}` : ""}
-                    </span>
-                  )}
-                </div>
+                <TopbarConnectionStatus variant="desktop" />
               </div>
 
               <nav aria-label={t("nav.primaryLabel")} className="workbench-desktop-nav">
@@ -362,15 +405,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               </nav>
 
               <div className="workbench-utilities">
-                <div className="flex md:hidden min-w-0 items-center gap-1.5 type-caption text-ink-2">
-                  <StatusGlyph
-                    state={sse.connected ? "live" : "not-started"}
-                    size={16}
-                    decorative
-                    className="shrink-0"
-                  />
-                  {connectionLabel(false)}
-                </div>
+                <TopbarConnectionStatus variant="mobile" />
                 {renderUtilityControls(false)}
               </div>
             </div>
