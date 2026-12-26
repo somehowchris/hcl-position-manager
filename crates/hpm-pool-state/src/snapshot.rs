@@ -403,6 +403,32 @@ pub struct PoolSnapshotArchiveRef<'a> {
     pub touching_hubs_bytes: Vec<u8>,
 }
 
+/// Unique process-local runtime identity tag for a [`PoolSnapshot`] instance.
+///
+/// Freshly allocated on construction, archive load, and [`Clone`] so external caches can
+/// distinguish snapshot instances in O(1) without pointer-reuse (ABA) collisions or extra
+/// clone calls.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SnapshotInstanceId(u64);
+
+impl SnapshotInstanceId {
+    fn next() -> Self {
+        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            Self(NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
+        } else {
+            Self(id)
+        }
+    }
+}
+
+impl Clone for SnapshotInstanceId {
+    fn clone(&self) -> Self {
+        Self::next()
+    }
+}
+
 /// Complete immutable in-memory pool snapshot consumed by `hpm-routing` (zero RPC dependency).
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
@@ -412,6 +438,13 @@ pub struct PoolSnapshot {
     pub tokens: Vec<TokenMeta>,
     /// Fast `Address -> TokenId` index built once on load.
     token_index: HashMap<Address, TokenId>,
+    /// Process-local unique identity tag (fresh on construction, archive load, and clone).
+    instance_id: SnapshotInstanceId,
+    /// Monotonic revision bumped on every in-place mutation to `venue_meta` or venue provenance.
+    venue_meta_revision: u64,
+    /// Monotonic revision bumped on every in-place mutation to pool reserves, liquidity, ticks,
+    /// bins, eligibility bitmaps, or venue metadata.
+    state_revision: u64,
     /// CSR bipartite token-pool hypergraph.
     pub csr: PoolGraphCsr,
     /// Orthogonal per-pool venue metadata (empty in legacy synthetic fixtures, or 1:1 with
@@ -467,6 +500,9 @@ impl PoolSnapshot {
             header,
             tokens,
             token_index,
+            instance_id: SnapshotInstanceId::next(),
+            venue_meta_revision: 0,
+            state_revision: 0,
             csr,
             venue_meta: Vec::new(),
             uni_v2: UniV2SoA::default(),
@@ -485,6 +521,50 @@ impl PoolSnapshot {
             shifted_cp: ShiftedCpSoA::default(),
             bitmaps,
         }
+    }
+
+    /// Returns this snapshot instance's unique non-zero runtime identifier.
+    ///
+    /// Every constructed, deserialized, or cloned [`PoolSnapshot`] receives a distinct
+    /// identifier, preventing pointer-reuse (ABA) collisions in external caches.
+    #[must_use]
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id.0
+    }
+
+    /// Monotonic revision incremented on every in-place mutation to `venue_meta` or venue
+    /// executability metadata.
+    #[must_use]
+    pub const fn venue_meta_revision(&self) -> u64 {
+        self.venue_meta_revision
+    }
+
+    /// Monotonic revision incremented on every in-place mutation to pool reserves, liquidity,
+    /// tick/bin pages, eligibility bitmaps, or venue metadata.
+    #[must_use]
+    pub const fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
+
+    /// Marks `venue_meta` (and derived routing state) as mutated in place so external
+    /// O(1)-validated caches invalidate immediately.
+    ///
+    /// Invoked automatically by [`Self::set_venue_meta`], [`Self::push_venue_meta`], and
+    /// [`Self::set_pool_venue_meta`]. Callers mutating `pub` venue or locator fields directly
+    /// must invoke this method before reusing cached routing indices.
+    pub const fn bump_venue_meta_revision(&mut self) {
+        self.venue_meta_revision = self.venue_meta_revision.wrapping_add(1);
+        self.state_revision = self.state_revision.wrapping_add(1);
+    }
+
+    /// Marks pool `SoA` state or eligibility bitmaps as mutated in place so external
+    /// O(1)-validated caches invalidate immediately.
+    ///
+    /// Invoked automatically by stateful swap application, lazy page hydration, and venue
+    /// metadata mutators. Callers mutating `pub` `SoA` or bitmap fields directly must invoke
+    /// this method before reusing cached routing indices.
+    pub const fn bump_state_revision(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     /// Resolves the orthogonal [`PoolVenueMeta`] for `pid` in O(1), or `None` if `venue_meta` is
@@ -560,6 +640,7 @@ impl PoolSnapshot {
             ));
         }
         self.venue_meta = meta;
+        self.bump_venue_meta_revision();
         Ok(())
     }
 
@@ -577,6 +658,7 @@ impl PoolSnapshot {
     /// Appends one [`PoolVenueMeta`] row during incremental snapshot construction.
     pub fn push_venue_meta(&mut self, meta: PoolVenueMeta) {
         self.venue_meta.push(meta);
+        self.bump_venue_meta_revision();
     }
 
     /// Updates the [`PoolVenueMeta`] entry for `pid` in place.
@@ -598,6 +680,7 @@ impl PoolSnapshot {
             ))
         })?;
         *slot = meta;
+        self.bump_venue_meta_revision();
         Ok(())
     }
 
@@ -1028,6 +1111,10 @@ impl PoolSnapshot {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deserializes all 14 SoA partitions and 18 Roaring bitmaps directly from archived v8 bytes"
+    )]
     fn from_archived_v8(archived: &ArchivedPoolSnapshotArchive) -> Result<Self, PoolStateError> {
         let header: PoolSnapshotHeader =
             rkyv::api::low::deserialize::<PoolSnapshotHeader, RkyvError>(&archived.header)
@@ -1114,6 +1201,9 @@ impl PoolSnapshot {
             header,
             tokens,
             token_index,
+            instance_id: SnapshotInstanceId::next(),
+            venue_meta_revision: 0,
+            state_revision: 0,
             csr,
             venue_meta,
             uni_v2,
@@ -1254,6 +1344,9 @@ impl PoolSnapshot {
             header: a.header,
             tokens: a.tokens,
             token_index,
+            instance_id: SnapshotInstanceId::next(),
+            venue_meta_revision: 0,
+            state_revision: 0,
             csr: a.csr,
             venue_meta: a.venue_meta,
             uni_v2: a.uni_v2,

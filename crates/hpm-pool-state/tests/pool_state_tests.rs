@@ -2779,3 +2779,136 @@ fn cyclic_curve_base_pool_links_rejected_by_validators() {
     PoolSnapshot::access_archived(ok_bytes.as_slice())
         .expect("archived acyclic curve_ng.base_pool_id must be accepted");
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end assertions for instance_id uniqueness, revision bumps, and rkyv byte invariance"
+)]
+fn snapshot_instance_id_and_revision_tracking_preserve_rkyv_bytes() {
+    let mut snap = sample_snapshot().unwrap();
+    assert_ne!(
+        snap.instance_id(),
+        0,
+        "constructed snapshot must have non-zero instance_id"
+    );
+    assert_eq!(
+        snap.venue_meta_revision(),
+        0,
+        "initial venue_meta_revision must be 0"
+    );
+    assert_eq!(snap.state_revision(), 0, "initial state_revision must be 0");
+
+    let bytes_before = snap.to_rkyv_bytes().unwrap();
+
+    // Clone must allocate a fresh distinct non-zero instance_id.
+    let cloned = snap.clone();
+    assert_ne!(
+        cloned.instance_id(),
+        0,
+        "cloned snapshot must have non-zero instance_id"
+    );
+    assert_ne!(
+        cloned.instance_id(),
+        snap.instance_id(),
+        "cloned snapshot must not collide with source instance_id"
+    );
+
+    // State-only revision bump leaves venue_meta_revision untouched.
+    snap.bump_state_revision();
+    assert_eq!(
+        snap.venue_meta_revision(),
+        0,
+        "bump_state_revision must not increment venue_meta_revision"
+    );
+    assert_eq!(
+        snap.state_revision(),
+        1,
+        "bump_state_revision must increment state_revision"
+    );
+
+    // Venue-meta revision bump increments both venue_meta_revision and state_revision.
+    snap.bump_venue_meta_revision();
+    assert_eq!(
+        snap.venue_meta_revision(),
+        1,
+        "bump_venue_meta_revision must increment venue_meta_revision"
+    );
+    assert_eq!(
+        snap.state_revision(),
+        2,
+        "bump_venue_meta_revision must also increment state_revision"
+    );
+
+    // set_venue_meta and set_pool_venue_meta bump both revisions monotonically.
+    let num_pools = snap.csr.pool_locator.len();
+    let sample_meta = PoolVenueMeta {
+        protocol_id: ProtocolId::UniswapV2,
+        version: ProtocolVersion::V2,
+        wire_abi: SwapWireAbi::UniV2,
+        venue_anchor: AddressBytes::from(Address::repeat_byte(0xAA)),
+        base_gas_units: 95_000,
+        per_step_gas_units: 0,
+        singleton_group: 0,
+    };
+    snap.set_venue_meta(vec![sample_meta; num_pools]).unwrap();
+    assert_eq!(
+        snap.venue_meta_revision(),
+        2,
+        "set_venue_meta must bump venue_meta_revision"
+    );
+    assert_eq!(
+        snap.state_revision(),
+        3,
+        "set_venue_meta must bump state_revision"
+    );
+
+    snap.set_pool_venue_meta(PoolId(1), sample_meta).unwrap();
+    assert_eq!(
+        snap.venue_meta_revision(),
+        3,
+        "set_pool_venue_meta must bump venue_meta_revision"
+    );
+    assert_eq!(
+        snap.state_revision(),
+        4,
+        "set_pool_venue_meta must bump state_revision"
+    );
+
+    // Runtime-only tracking fields must not alter archived rkyv bytes.
+    snap.set_venue_meta(Vec::new()).unwrap();
+    let bytes_after = snap.to_rkyv_bytes().unwrap();
+    assert_eq!(
+        bytes_before.as_slice(),
+        bytes_after.as_slice(),
+        "runtime instance_id and revision counters must not affect rkyv archive bytes"
+    );
+
+    // Deserialization allocates a brand-new instance_id and resets revisions to 0.
+    let restored = PoolSnapshot::from_rkyv_bytes(bytes_after.as_slice()).unwrap();
+    assert_ne!(
+        restored.instance_id(),
+        0,
+        "deserialized snapshot must have non-zero instance_id"
+    );
+    assert_ne!(
+        restored.instance_id(),
+        snap.instance_id(),
+        "deserialized snapshot must have distinct instance_id from source"
+    );
+    assert_ne!(
+        restored.instance_id(),
+        cloned.instance_id(),
+        "deserialized snapshot must have distinct instance_id from clone"
+    );
+    assert_eq!(
+        restored.venue_meta_revision(),
+        0,
+        "deserialized venue_meta_revision must start at 0"
+    );
+    assert_eq!(
+        restored.state_revision(),
+        0,
+        "deserialized state_revision must start at 0"
+    );
+}

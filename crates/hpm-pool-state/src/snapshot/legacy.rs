@@ -474,6 +474,7 @@ pub(super) fn clear_incomplete_eligibility(snapshot: &mut PoolSnapshot) {
             clear(id);
         }
     }
+    snapshot.bump_state_revision();
 }
 
 #[cfg(test)]

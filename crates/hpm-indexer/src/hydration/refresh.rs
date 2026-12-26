@@ -1265,11 +1265,15 @@ impl ExtendedPoolDelta {
     }
 
     pub(crate) fn restore_optional_columns(&self, snapshot: &mut PoolSnapshot) {
+        if self.empty_optional_columns_before == 0 {
+            return;
+        }
         for (index, was_empty) in optional_columns().into_iter().enumerate() {
             if self.empty_optional_columns_before & (1 << index) != 0 {
                 was_empty(snapshot);
             }
         }
+        snapshot.bump_state_revision();
     }
 
     #[expect(
@@ -1304,6 +1308,7 @@ impl ExtendedPoolDelta {
         } else {
             snapshot.bitmaps.active_pools.remove(self.pool.0);
         }
+        snapshot.bump_state_revision();
         Ok(())
     }
 }
