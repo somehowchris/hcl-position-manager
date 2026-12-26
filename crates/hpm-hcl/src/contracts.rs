@@ -1338,8 +1338,7 @@ fn match_abi_overloads<'a>(
         let mut all_ok = true;
         for (idx, (param, arg_val)) in func.inputs.iter().zip(arg_vals.iter()).enumerate() {
             let sol_type_str = param.selector_type();
-            let matched_sol = DynSolType::parse(sol_type_str.as_ref())
-                .ok()
+            let matched_sol = parse_sol_type_opt(sol_type_str.as_ref())
                 .filter(|sol| typed_value_matches_sol_type(arg_val, sol));
             if let Some(sol) = matched_sol {
                 parsed_params.push(sol);
@@ -1534,7 +1533,7 @@ fn build_resolved_abi_call(
     let mut output_names = SmallVec::new();
     for out in &selected.outputs {
         let sol_str = out.selector_type();
-        let Ok(parsed) = DynSolType::parse(sol_str.as_ref()) else {
+        let Some(parsed) = parse_sol_type_opt(sol_str.as_ref()) else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E3001,
@@ -1712,8 +1711,8 @@ pub fn typed_value_matches_sol_type(val: &TypedValue, sol: &DynSolType) -> bool 
         return const_value_matches_sol_type(cv, sol);
     }
     if let Some(actual_sig) = val.abi_type.as_deref() {
-        return DynSolType::parse(actual_sig)
-            .is_ok_and(|actual| sol_type_assignable_to(&actual, sol));
+        return parse_sol_type_opt(actual_sig)
+            .is_some_and(|actual| sol_type_assignable_to(&actual, sol));
     }
     ir_type_matches_parsed_sol_type(val.ty, sol)
 }
@@ -1762,11 +1761,90 @@ const fn ir_type_matches_parsed_sol_type(ir_ty: IrType, parsed: &DynSolType) -> 
     }
 }
 
+/// Parses a canonical decimal integer bit-width in `8..=256` that is a multiple of 8, with no
+/// leading zeros or signs.
+#[inline]
+fn parse_canonical_int_bits(rest: &[u8]) -> Option<usize> {
+    match rest {
+        [b'8'] => Some(8),
+        [d0 @ b'1'..=b'9', d1 @ b'0'..=b'9'] => {
+            let val = usize::from(d0.saturating_sub(b'0'))
+                .saturating_mul(10)
+                .saturating_add(usize::from(d1.saturating_sub(b'0')));
+            val.is_multiple_of(8).then_some(val)
+        }
+        [d0 @ b'1'..=b'2', d1 @ b'0'..=b'9', d2 @ b'0'..=b'9'] => {
+            let val = usize::from(d0.saturating_sub(b'0'))
+                .saturating_mul(100)
+                .saturating_add(usize::from(d1.saturating_sub(b'0')).saturating_mul(10))
+                .saturating_add(usize::from(d2.saturating_sub(b'0')));
+            (val <= 256 && val.is_multiple_of(8)).then_some(val)
+        }
+        _ => None,
+    }
+}
+
+/// Parses a canonical decimal fixed-byte length in `1..=32`, with no leading zeros or signs.
+#[inline]
+fn parse_canonical_fixed_bytes_len(rest: &[u8]) -> Option<usize> {
+    match rest {
+        [d0 @ b'1'..=b'9'] => Some(usize::from(d0.saturating_sub(b'0'))),
+        [d0 @ b'1'..=b'3', d1 @ b'0'..=b'9'] => {
+            let val = usize::from(d0.saturating_sub(b'0'))
+                .saturating_mul(10)
+                .saturating_add(usize::from(d1.saturating_sub(b'0')));
+            (val <= 32).then_some(val)
+        }
+        _ => None,
+    }
+}
+
+/// Fast O(1) parser for canonical Solidity scalar ABI type strings before falling back to
+/// [`DynSolType::parse`].
+///
+/// Only exact canonical scalar spellings (`address`, `bool`, `string`, `bytes`, `bytes1`..=`bytes32`,
+/// `uint`, `int`, `uint8`..=`uint256`, `int8`..=`int256`) match here; whitespace, leading zeros,
+/// arrays, tuples, and invalid/exotic type strings return `None` so callers fall back to
+/// [`DynSolType::parse`] for 100% parity.
+#[inline]
+fn parse_scalar_sol_type_fast(sol_type: &str) -> Option<DynSolType> {
+    match sol_type.as_bytes() {
+        b"uint256" | b"uint" => Some(DynSolType::Uint(256)),
+        b"address" => Some(DynSolType::Address),
+        b"bool" => Some(DynSolType::Bool),
+        b"bytes32" => Some(DynSolType::FixedBytes(32)),
+        b"bytes" => Some(DynSolType::Bytes),
+        b"string" => Some(DynSolType::String),
+        b"int256" | b"int" => Some(DynSolType::Int(256)),
+        [b'u', b'i', b'n', b't', rest @ ..] => parse_canonical_int_bits(rest).map(DynSolType::Uint),
+        [b'i', b'n', b't', rest @ ..] => parse_canonical_int_bits(rest).map(DynSolType::Int),
+        [b'b', b'y', b't', b'e', b's', rest @ ..] => {
+            parse_canonical_fixed_bytes_len(rest).map(DynSolType::FixedBytes)
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_sol_type_slow(sol_type: &str) -> Option<DynSolType> {
+    DynSolType::parse(sol_type).ok()
+}
+
+#[inline]
+fn parse_sol_type_opt(sol_type: &str) -> Option<DynSolType> {
+    if let Some(parsed) = parse_scalar_sol_type_fast(sol_type) {
+        return Some(parsed);
+    }
+    parse_sol_type_slow(sol_type)
+}
+
 /// Checks compatibility between a symbolic HPM semantic [`IrType`] and a Solidity ABI parameter
 /// type string parsed via `alloy_dyn_abi::DynSolType`.
 #[must_use]
 pub fn ir_type_matches_sol_type(ir_ty: IrType, sol_type: &str) -> bool {
-    DynSolType::parse(sol_type).is_ok_and(|parsed| ir_type_matches_parsed_sol_type(ir_ty, &parsed))
+    parse_sol_type_opt(sol_type)
+        .is_some_and(|parsed| ir_type_matches_parsed_sol_type(ir_ty, &parsed))
 }
 
 const fn parsed_sol_type_to_ir_type(parsed: &DynSolType) -> IrType {
@@ -1785,7 +1863,7 @@ const fn parsed_sol_type_to_ir_type(parsed: &DynSolType) -> IrType {
 /// Maps a Solidity ABI output type string into a semantic [`IrType`].
 #[must_use]
 pub fn sol_type_to_ir_type(sol_type: &str) -> IrType {
-    DynSolType::parse(sol_type).map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
+    parse_sol_type_opt(sol_type).map_or(IrType::Bytes, |parsed| parsed_sol_type_to_ir_type(&parsed))
 }
 
 fn read_safe_abi_file(
@@ -2019,6 +2097,169 @@ fn write_proxy_canonical(w: &mut CanonicalWriter, mode: &ProxyVerificationMode) 
             w.write_u8(8).write_u8(match class {
                 PrecompileClass::B20 => 0,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hpm_domain::{AssetId, Chain};
+
+    fn sample_ir_types() -> Vec<IrType> {
+        let asset = AssetId::native(Chain::Base);
+        vec![
+            IrType::Address,
+            IrType::Bool,
+            IrType::Uint256,
+            IrType::Int256,
+            IrType::Bytes32,
+            IrType::Bytes,
+            IrType::SqrtPriceX96,
+            IrType::Tick,
+            IrType::Bps,
+            IrType::Quantity { asset },
+            IrType::Shares { vault: asset },
+            IrType::Debt { asset },
+            IrType::BaseValue { denom: asset },
+            IrType::ReceiptNft {
+                chain: Chain::Base,
+                collection: Address::ZERO,
+            },
+        ]
+    }
+
+    #[test]
+    fn parse_scalar_sol_type_fast_matches_all_canonical_scalars() {
+        let mut canonical_scalars = vec![
+            String::from("address"),
+            String::from("bool"),
+            String::from("string"),
+            String::from("bytes"),
+            String::from("uint"),
+            String::from("int"),
+        ];
+        for bits in (8..=256).step_by(8) {
+            canonical_scalars.push(format!("uint{bits}"));
+            canonical_scalars.push(format!("int{bits}"));
+        }
+        for len in 1..=32 {
+            canonical_scalars.push(format!("bytes{len}"));
+        }
+
+        let ir_types = sample_ir_types();
+
+        for s in &canonical_scalars {
+            let expected = DynSolType::parse(s).expect("canonical scalar parses");
+            assert_eq!(
+                parse_scalar_sol_type_fast(s),
+                Some(expected.clone()),
+                "fast parser mismatch on canonical scalar `{s}`"
+            );
+            assert_eq!(
+                sol_type_to_ir_type(s),
+                parsed_sol_type_to_ir_type(&expected),
+                "sol_type_to_ir_type mismatch on `{s}`"
+            );
+            for &ir_ty in &ir_types {
+                assert_eq!(
+                    ir_type_matches_sol_type(ir_ty, s),
+                    ir_type_matches_parsed_sol_type(ir_ty, &expected),
+                    "ir_type_matches_sol_type mismatch on ({ir_ty:?}, `{s}`)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_scalar_sol_type_fast_fallback_parity_on_non_canonical_and_compound_types() {
+        let ir_types = sample_ir_types();
+        let mut fallback_cases: Vec<String> = vec![
+            String::new(),
+            String::from(" "),
+            String::from(" address"),
+            String::from("address "),
+            String::from("uint256 "),
+            String::from(" uint256"),
+            String::from("uint256\n"),
+            String::from("bool\t"),
+            String::from("Address"),
+            String::from("BOOL"),
+            String::from("UINT256"),
+            String::from("byte"),
+            String::from("bytes0"),
+            String::from("bytes01"),
+            String::from("bytes001"),
+            String::from("bytes33"),
+            String::from("bytes64"),
+            String::from("bytes100"),
+            String::from("uint0"),
+            String::from("uint08"),
+            String::from("uint008"),
+            String::from("uint0256"),
+            String::from("uint+8"),
+            String::from("uint-8"),
+            String::from("uint257"),
+            String::from("uint264"),
+            String::from("uint512"),
+            String::from("int0"),
+            String::from("int08"),
+            String::from("int008"),
+            String::from("int+24"),
+            String::from("int-24"),
+            String::from("int264"),
+            String::from("uint256[]"),
+            String::from("uint256[2]"),
+            String::from("address[]"),
+            String::from("bytes32[4]"),
+            String::from("int56[]"),
+            String::from("tuple"),
+            String::from("tuple[]"),
+            String::from("(uint256,address)"),
+            String::from("(uint24,uint24,uint64,bool,uint24)"),
+            String::from("function"),
+            String::from("fixed128x18"),
+            String::from("ufixed128x18"),
+            String::from("not_a_type"),
+        ];
+        // Include every non-multiple-of-8 integer width in 1..=260.
+        for bits in 1..=260 {
+            if bits % 8 != 0 {
+                fallback_cases.push(format!("uint{bits}"));
+                fallback_cases.push(format!("int{bits}"));
+            }
+        }
+
+        for s in &fallback_cases {
+            assert_eq!(
+                parse_scalar_sol_type_fast(s),
+                None,
+                "non-canonical / non-scalar `{s}` must return None from fast path"
+            );
+            let reference = DynSolType::parse(s).ok();
+            assert_eq!(
+                parse_sol_type_opt(s),
+                reference,
+                "parse_sol_type_opt mismatch on `{s}`"
+            );
+            let ref_ir = reference
+                .as_ref()
+                .map_or(IrType::Bytes, parsed_sol_type_to_ir_type);
+            assert_eq!(
+                sol_type_to_ir_type(s),
+                ref_ir,
+                "sol_type_to_ir_type parity mismatch on `{s}`"
+            );
+            for &ir_ty in &ir_types {
+                let ref_match = reference
+                    .as_ref()
+                    .is_some_and(|p| ir_type_matches_parsed_sol_type(ir_ty, p));
+                assert_eq!(
+                    ir_type_matches_sol_type(ir_ty, s),
+                    ref_match,
+                    "ir_type_matches_sol_type parity mismatch on ({ir_ty:?}, `{s}`)"
+                );
+            }
         }
     }
 }
