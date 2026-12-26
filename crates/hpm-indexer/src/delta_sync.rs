@@ -3296,12 +3296,12 @@ struct PoolAddressLookup {
     uni_v3: HashMap<Address, u32>,
     aero_cl: HashMap<Address, u32>,
     uni_v4_by_id: HashMap<B256, u32>,
-    uni_v4_managers: Vec<Address>,
+    uni_v4_managers: HashSet<Address>,
     curve_ng: HashMap<Address, u32>,
     balancer: HashMap<Address, u32>,
-    balancer_vaults: Vec<Address>,
+    balancer_vaults: HashSet<Address>,
     pendle: HashMap<Address, u32>,
-    pendle_sy_tokens: Vec<Address>,
+    pendle_sy_tokens: HashSet<Address>,
     erc4626: HashMap<Address, u32>,
     watched_factories: HashMap<Address, PoolKindTag>,
 }
@@ -3451,17 +3451,14 @@ impl PoolAddressLookup {
             }
         }
         let mut uni_v4_by_id = HashMap::with_capacity(snap.uni_v4.pool_keys.len());
-        let mut uni_v4_managers = Vec::new();
+        let mut uni_v4_managers = HashSet::new();
         for (idx, key) in snap.uni_v4.pool_keys.iter().enumerate() {
             let pid = compute_univ4_pool_id(key)?;
             if let Ok(r) = u32::try_from(idx) {
                 uni_v4_by_id.insert(pid, r);
             }
             if let Some(mgr) = snap.uni_v4.clmm.addresses.get(idx) {
-                let addr = mgr.to_address();
-                if !uni_v4_managers.contains(&addr) {
-                    uni_v4_managers.push(addr);
-                }
+                uni_v4_managers.insert(mgr.to_address());
             }
         }
         let mut curve_ng = HashMap::with_capacity(snap.curve_ng.addresses.len());
@@ -3471,7 +3468,7 @@ impl PoolAddressLookup {
             }
         }
         let mut balancer = HashMap::with_capacity(snap.balancer.addresses.len());
-        let mut balancer_vaults = Vec::new();
+        let mut balancer_vaults = HashSet::new();
         for (idx, addr) in snap.balancer.addresses.iter().enumerate() {
             let pool_addr = addr.to_address();
             if let Ok(r) = u32::try_from(idx) {
@@ -3482,14 +3479,11 @@ impl PoolAddressLookup {
                 .copied()
                 .and_then(PoolRefreshMeta::balancer_vault_binding)
             {
-                let vault = binding.vault_address();
-                if !balancer_vaults.contains(&vault) {
-                    balancer_vaults.push(vault);
-                }
+                balancer_vaults.insert(binding.vault_address());
             }
         }
         let mut pendle = HashMap::with_capacity(snap.pendle.addresses.len());
-        let mut pendle_sy_tokens = Vec::new();
+        let mut pendle_sy_tokens = HashSet::new();
         for (idx, (&pool_id, addr)) in snap
             .pendle
             .pool_ids
@@ -3508,10 +3502,7 @@ impl PoolAddressLookup {
                 && let Ok(sy_idx) = usize::try_from(sy_tid.0)
                 && let Some(token) = snap.tokens.get(sy_idx)
             {
-                let sy_addr = token.address.to_address();
-                if !pendle_sy_tokens.contains(&sy_addr) {
-                    pendle_sy_tokens.push(sy_addr);
-                }
+                pendle_sy_tokens.insert(token.address.to_address());
             }
         }
         let mut erc4626 = HashMap::with_capacity(snap.erc4626.vault_addresses.len());
@@ -3604,6 +3595,15 @@ impl PoolAddressLookup {
         set
     }
 
+    fn has_any_non_log_emitters(&self) -> bool {
+        !self.curve_ng.is_empty()
+            || !self.balancer.is_empty()
+            || !self.balancer_vaults.is_empty()
+            || !self.pendle.is_empty()
+            || !self.pendle_sy_tokens.is_empty()
+            || !self.erc4626.is_empty()
+    }
+
     fn log_only_watched_addresses(&self) -> Vec<Address> {
         let mut set: Vec<Address> = Vec::with_capacity(
             self.uni_v2
@@ -3620,11 +3620,32 @@ impl PoolAddressLookup {
         set.extend(self.aero_cl.keys().copied());
         set.extend(self.uni_v4_managers.iter().copied());
         set.extend(self.watched_factories.keys().copied());
-        set.retain(|addr| !self.is_non_log_emitter(*addr));
         set.sort_unstable();
         set.dedup();
+        if !set.is_empty() && self.has_any_non_log_emitters() {
+            let non_log = self.non_log_emitter_addresses();
+            subtract_sorted_in_place(&mut set, &non_log);
+        }
         set
     }
+}
+
+/// Removes all addresses present in sorted `excluded` from sorted `sorted` in `O(N + M)` time
+/// using a two-pointer slice cursor without unchecked indexing.
+fn subtract_sorted_in_place(sorted: &mut Vec<Address>, mut excluded: &[Address]) {
+    if excluded.is_empty() {
+        return;
+    }
+    sorted.retain(|addr| {
+        while let Some((&ex, rest)) = excluded.split_first() {
+            match ex.cmp(addr) {
+                std::cmp::Ordering::Less => excluded = rest,
+                std::cmp::Ordering::Equal => return false,
+                std::cmp::Ordering::Greater => return true,
+            }
+        }
+        true
+    });
 }
 
 fn group_canonical_logs_by_block(logs: Vec<Log>) -> BTreeMap<u64, Vec<Log>> {
@@ -7728,6 +7749,411 @@ mod seed_index_tests {
                 expected,
                 "after clear(), seed_index must reflect snapshot mutations for {seed:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod pool_address_lookup_tests {
+    use super::*;
+    use hpm_pool_state::{CustodyKind, PoolSnapshotHeader, TokenFlags, UniV4PoolKey};
+
+    fn lookup_addr(tag: u8, idx: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = tag;
+        let idx_bytes = idx.to_be_bytes();
+        bytes[16] = idx_bytes[0];
+        bytes[17] = idx_bytes[1];
+        bytes[18] = idx_bytes[2];
+        bytes[19] = idx_bytes[3];
+        Address::new(bytes)
+    }
+
+    fn build_synthetic_lookup_fixture(
+        log_pools: u32,
+        sy_tokens: u32,
+        bal_vaults: u32,
+        overlap_count: u32,
+    ) -> (
+        PoolSnapshot,
+        HashMap<Address, PoolRefreshMeta>,
+        Vec<WatchedFactory>,
+    ) {
+        let mut tokens =
+            Vec::with_capacity(usize::try_from(sy_tokens.saturating_add(1)).unwrap_or(1));
+        tokens.push(TokenMeta {
+            address: AddressBytes::from(lookup_addr(0xA0, 0)),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 0,
+        });
+        for i in 0..sy_tokens {
+            tokens.push(TokenMeta {
+                address: AddressBytes::from(lookup_addr(0xB1, i)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 0,
+            });
+        }
+
+        let pendle_count = sy_tokens.saturating_mul(2);
+        let pendle_cap = usize::try_from(pendle_count).unwrap_or(0);
+        let mut pool_token_lists: Vec<Vec<TokenId>> = Vec::with_capacity(pendle_cap);
+        let mut pendle_pool_ids = Vec::with_capacity(pendle_cap);
+        let mut pendle_addresses = Vec::with_capacity(pendle_cap);
+        for i in 0..pendle_count {
+            pendle_pool_ids.push(PoolId(i));
+            pendle_addresses.push(AddressBytes::from(lookup_addr(0xB0, i)));
+            pool_token_lists.push(vec![
+                TokenId(0),
+                TokenId(1u32.saturating_add(i % sy_tokens.max(1))),
+            ]);
+        }
+
+        let csr_slices: Vec<&[TokenId]> = pool_token_lists.iter().map(Vec::as_slice).collect();
+        let locators: Vec<PoolLocator> = (0..pendle_count)
+            .map(|row_index| PoolLocator {
+                protocol_tag: PoolKindTag::Pendle,
+                flags: PoolFlags::new(0),
+                row_index,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(
+            u32::try_from(tokens.len()).expect("token count"),
+            &csr_slices,
+            locators,
+        )
+        .expect("csr");
+
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 21_000_000,
+                block_hash: B256::repeat_byte(0x11).into(),
+                parent_hash: B256::repeat_byte(0x10).into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            PoolBitmaps::default(),
+        );
+        populate_synthetic_lookup_pools(
+            &mut snap,
+            log_pools,
+            sy_tokens,
+            bal_vaults,
+            overlap_count,
+            pendle_pool_ids,
+            pendle_addresses,
+        )
+    }
+
+    fn populate_synthetic_lookup_pools(
+        snap: &mut PoolSnapshot,
+        log_pools: u32,
+        sy_tokens: u32,
+        bal_vaults: u32,
+        overlap_count: u32,
+        pendle_pool_ids: Vec<PoolId>,
+        pendle_addresses: Vec<AddressBytes>,
+    ) -> (
+        PoolSnapshot,
+        HashMap<Address, PoolRefreshMeta>,
+        Vec<WatchedFactory>,
+    ) {
+        let per_quarter = log_pools / 4;
+        for i in 0..per_quarter {
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x01, i)));
+            snap.aero_v2
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x02, i)));
+            snap.uni_v3
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x03, i)));
+            snap.aero_cl
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x04, i)));
+        }
+        for i in (per_quarter.saturating_mul(4))..log_pools {
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0x01, i)));
+        }
+        for i in 0..overlap_count {
+            if sy_tokens > 0 {
+                snap.uni_v2
+                    .addresses
+                    .push(AddressBytes::from(lookup_addr(0xB1, i % sy_tokens)));
+            }
+            if bal_vaults > 0 {
+                snap.uni_v2
+                    .addresses
+                    .push(AddressBytes::from(lookup_addr(0xC1, i % bal_vaults)));
+            }
+        }
+        for i in 0..64u32 {
+            snap.uni_v4.pool_keys.push(UniV4PoolKey {
+                currency0: AddressBytes::from(lookup_addr(0xD0, i)),
+                currency1: AddressBytes::from(lookup_addr(0xD1, i)),
+                fee: 3_000,
+                tick_spacing: 60,
+                hooks: AddressBytes::from(Address::ZERO),
+            });
+            snap.uni_v4
+                .clmm
+                .addresses
+                .push(AddressBytes::from(lookup_addr(0xD2, i % 4)));
+        }
+
+        let mut refresh_meta = HashMap::new();
+        for i in 0..bal_vaults.saturating_mul(2) {
+            let pool_addr = lookup_addr(0xC0, i);
+            let vault_addr = lookup_addr(0xC1, i % bal_vaults.max(1));
+            snap.balancer.addresses.push(AddressBytes::from(pool_addr));
+            refresh_meta.insert(
+                pool_addr,
+                PoolRefreshMeta::BalancerVault(BalancerVaultBinding::V3 { vault: vault_addr }),
+            );
+        }
+        snap.pendle.pool_ids = pendle_pool_ids;
+        snap.pendle.addresses = pendle_addresses;
+
+        let mut factories = vec![
+            WatchedFactory {
+                address: lookup_addr(0xF0, 0),
+                pool_kind: PoolKindTag::UniV2,
+            },
+            WatchedFactory {
+                address: lookup_addr(0xF0, 1),
+                pool_kind: PoolKindTag::UniV3,
+            },
+        ];
+        if bal_vaults > 0 {
+            factories.push(WatchedFactory {
+                address: lookup_addr(0xC1, 0),
+                pool_kind: PoolKindTag::UniV2,
+            });
+        }
+        (
+            std::mem::replace(snap, empty_lookup_snapshot()),
+            refresh_meta,
+            factories,
+        )
+    }
+
+    fn digest_lookup(lookup: &PoolAddressLookup) -> blake3::Hash {
+        let mut h = blake3::Hasher::new();
+        for group in [
+            lookup.log_only_watched_addresses(),
+            lookup.watched_addresses(),
+            lookup.non_log_emitter_addresses(),
+        ] {
+            let len = u64::try_from(group.len()).unwrap_or(0);
+            h.update(&len.to_le_bytes());
+            for addr in group {
+                h.update(addr.as_slice());
+            }
+        }
+        h.finalize()
+    }
+
+    fn naive_log_only_watched_addresses(lookup: &PoolAddressLookup) -> Vec<Address> {
+        let mut set: Vec<Address> = Vec::new();
+        set.extend(lookup.uni_v2.keys().copied());
+        set.extend(lookup.aero_v2.keys().copied());
+        set.extend(lookup.uni_v3.keys().copied());
+        set.extend(lookup.aero_cl.keys().copied());
+        set.extend(lookup.uni_v4_managers.iter().copied());
+        set.extend(lookup.watched_factories.keys().copied());
+        set.retain(|addr| !lookup.is_non_log_emitter(*addr));
+        set.sort_unstable();
+        set.dedup();
+        set
+    }
+
+    fn empty_lookup_snapshot() -> PoolSnapshot {
+        PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 21_000_000,
+                block_hash: B256::repeat_byte(0x11).into(),
+                parent_hash: B256::repeat_byte(0x10).into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_750_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        )
+    }
+
+    #[test]
+    fn subtract_sorted_in_place_handles_empty_singleton_duplicate_overlap_and_disjoint_cases() {
+        let a1 = lookup_addr(0x01, 1);
+        let a2 = lookup_addr(0x01, 2);
+        let a3 = lookup_addr(0x01, 3);
+        let a4 = lookup_addr(0x01, 4);
+        let a5 = lookup_addr(0x01, 5);
+
+        // Empty sorted / empty excluded
+        let mut empty: Vec<Address> = Vec::new();
+        subtract_sorted_in_place(&mut empty, &[a1, a2]);
+        assert_eq!(empty, Vec::<Address>::new());
+
+        let mut keep_all = vec![a1, a2, a3];
+        subtract_sorted_in_place(&mut keep_all, &[]);
+        assert_eq!(keep_all, vec![a1, a2, a3]);
+
+        // Singleton match vs singleton miss
+        let mut single_hit = vec![a2];
+        subtract_sorted_in_place(&mut single_hit, &[a1, a2, a3]);
+        assert_eq!(single_hit, Vec::<Address>::new());
+
+        let mut single_miss = vec![a2];
+        subtract_sorted_in_place(&mut single_miss, &[a1, a3]);
+        assert_eq!(single_miss, vec![a2]);
+
+        // Duplicate entries in sorted input are all removed cleanly
+        let mut dupes = vec![a1, a2, a2, a3, a4, a4, a5];
+        subtract_sorted_in_place(&mut dupes, &[a2, a4]);
+        assert_eq!(dupes, vec![a1, a3, a5]);
+
+        // Complete overlap
+        let mut all_removed = vec![a1, a2, a3];
+        subtract_sorted_in_place(&mut all_removed, &[a1, a2, a3]);
+        assert_eq!(all_removed, Vec::<Address>::new());
+
+        // Strictly disjoint (excluded below, interleaved, and above)
+        let mut disjoint_hi = vec![a4, a5];
+        subtract_sorted_in_place(&mut disjoint_hi, &[a1, a2, a3]);
+        assert_eq!(disjoint_hi, vec![a4, a5]);
+
+        let mut disjoint_lo = vec![a1, a2];
+        subtract_sorted_in_place(&mut disjoint_lo, &[a3, a4, a5]);
+        assert_eq!(disjoint_lo, vec![a1, a2]);
+
+        let mut interleaved = vec![a1, a3, a5];
+        subtract_sorted_in_place(&mut interleaved, &[a2, a4]);
+        assert_eq!(interleaved, vec![a1, a3, a5]);
+    }
+
+    #[test]
+    fn pool_address_lookup_handles_empty_singleton_disjoint_and_overlapping_snapshots() {
+        // Empty snapshot
+        let empty_snap = empty_lookup_snapshot();
+        let empty_lookup = PoolAddressLookup::from_snapshot(&empty_snap, &HashMap::new(), &[])
+            .expect("empty lookup");
+        assert!(!empty_lookup.has_any_non_log_emitters());
+        assert_eq!(empty_lookup.watched_addresses(), Vec::<Address>::new());
+        assert_eq!(
+            empty_lookup.non_log_emitter_addresses(),
+            Vec::<Address>::new()
+        );
+        assert_eq!(
+            empty_lookup.log_only_watched_addresses(),
+            Vec::<Address>::new()
+        );
+
+        // Singleton log-only pool (no non-log emitters -> fast path skips non_log build)
+        let mut single_log = empty_lookup_snapshot();
+        let p0 = lookup_addr(0x11, 1);
+        single_log.uni_v2.addresses.push(AddressBytes::from(p0));
+        let single_lookup = PoolAddressLookup::from_snapshot(&single_log, &HashMap::new(), &[])
+            .expect("single lookup");
+        assert!(!single_lookup.has_any_non_log_emitters());
+        assert!(!single_lookup.is_non_log_emitter(p0));
+        assert_eq!(single_lookup.watched_addresses(), vec![p0]);
+        assert_eq!(
+            single_lookup.non_log_emitter_addresses(),
+            Vec::<Address>::new()
+        );
+        assert_eq!(single_lookup.log_only_watched_addresses(), vec![p0]);
+
+        // Singleton overlap: address appears in both log-watched (uni_v2 + factory) and non-log (erc4626)
+        let mut overlap_snap = empty_lookup_snapshot();
+        overlap_snap.uni_v2.addresses.push(AddressBytes::from(p0));
+        overlap_snap
+            .erc4626
+            .vault_addresses
+            .push(AddressBytes::from(p0));
+        let overlap_factories = vec![WatchedFactory {
+            address: p0,
+            pool_kind: PoolKindTag::UniV2,
+        }];
+        let overlap_lookup =
+            PoolAddressLookup::from_snapshot(&overlap_snap, &HashMap::new(), &overlap_factories)
+                .expect("overlap lookup");
+        assert!(overlap_lookup.has_any_non_log_emitters());
+        assert!(overlap_lookup.is_non_log_emitter(p0));
+        assert_eq!(overlap_lookup.watched_addresses(), vec![p0]);
+        assert_eq!(overlap_lookup.non_log_emitter_addresses(), vec![p0]);
+        assert_eq!(
+            overlap_lookup.log_only_watched_addresses(),
+            Vec::<Address>::new()
+        );
+
+        // Disjoint log-only vs non-log snapshot
+        let (disjoint_snap, disjoint_meta, disjoint_factories) =
+            build_synthetic_lookup_fixture(32, 8, 4, 0);
+        let disjoint_lookup =
+            PoolAddressLookup::from_snapshot(&disjoint_snap, &disjoint_meta, &disjoint_factories)
+                .expect("disjoint lookup");
+        assert_eq!(
+            disjoint_lookup.log_only_watched_addresses(),
+            naive_log_only_watched_addresses(&disjoint_lookup)
+        );
+    }
+
+    #[test]
+    fn pool_address_lookup_is_deterministic_and_matches_naive_filter_at_scale() {
+        for (log_pools, sy_tokens, bal_vaults, overlap) in
+            [(256u32, 32u32, 8u32, 8u32), (4_000u32, 64u32, 16u32, 16u32)]
+        {
+            let (snap, refresh_meta, factories) =
+                build_synthetic_lookup_fixture(log_pools, sy_tokens, bal_vaults, overlap);
+
+            let first =
+                PoolAddressLookup::from_snapshot(&snap, &refresh_meta, &factories).expect("first");
+            let expected_log_only = naive_log_only_watched_addresses(&first);
+            let actual_log_only = first.log_only_watched_addresses();
+            let watched = first.watched_addresses();
+            let non_log = first.non_log_emitter_addresses();
+
+            assert_eq!(actual_log_only, expected_log_only);
+            assert!(watched.windows(2).all(|w| w.first() < w.get(1)));
+            assert!(non_log.windows(2).all(|w| w.first() < w.get(1)));
+            assert!(actual_log_only.windows(2).all(|w| w.first() < w.get(1)));
+            assert!(
+                actual_log_only
+                    .iter()
+                    .all(|addr| !first.is_non_log_emitter(*addr))
+            );
+            assert!(non_log.iter().all(|addr| first.is_non_log_emitter(*addr)));
+            assert_eq!(first.uni_v4_managers.len(), 4);
+            assert_eq!(
+                first.balancer_vaults.len(),
+                usize::try_from(bal_vaults).expect("bal_vaults")
+            );
+            assert_eq!(
+                first.pendle_sy_tokens.len(),
+                usize::try_from(sy_tokens).expect("sy_tokens")
+            );
+
+            // Repeated reconstructions must yield bit-identical digests despite HashSet randomization.
+            let baseline_digest = digest_lookup(&first);
+            for _ in 0..8 {
+                let rebuilt = PoolAddressLookup::from_snapshot(&snap, &refresh_meta, &factories)
+                    .expect("rebuilt");
+                assert_eq!(digest_lookup(&rebuilt), baseline_digest);
+                assert_eq!(rebuilt.log_only_watched_addresses(), actual_log_only);
+                assert_eq!(rebuilt.watched_addresses(), watched);
+                assert_eq!(rebuilt.non_log_emitter_addresses(), non_log);
+            }
         }
     }
 }
