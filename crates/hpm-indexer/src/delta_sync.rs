@@ -8306,6 +8306,769 @@ fn merge_clmm_soa(dst: &mut ClmmSoA, src: ClmmSoA, base_pools: u32) -> Result<()
     Ok(())
 }
 
+const SMALL_TOKEN_BATCH_LIMIT: usize = 32;
+
+fn merge_token_tables_incremental(
+    merged_tokens: &mut Vec<TokenMeta>,
+    addition_tokens: Vec<TokenMeta>,
+) -> Result<Vec<TokenId>, IndexerError> {
+    let add_len = addition_tokens.len();
+    let mut token_remap: Vec<TokenId> = Vec::with_capacity(add_len);
+    if add_len == 0 {
+        return Ok(token_remap);
+    }
+
+    if add_len <= SMALL_TOKEN_BATCH_LIMIT {
+        let mut add_addrs = [AddressBytes::default(); SMALL_TOKEN_BATCH_LIMIT];
+        let mut found: [Option<TokenId>; SMALL_TOKEN_BATCH_LIMIT] = [None; SMALL_TOKEN_BATCH_LIMIT];
+        for (i, meta) in addition_tokens.iter().enumerate() {
+            if let Some(slot) = add_addrs.get_mut(i) {
+                *slot = meta.address;
+            }
+        }
+        // Single forward scan over existing `merged_tokens`: hub tokens (`WETH`, `USDC`, ...)
+        // live at low indices so `unresolved == 0` exits early without allocating a HashMap.
+        let mut unresolved = add_len;
+        for (idx, meta) in merged_tokens.iter().enumerate() {
+            if unresolved == 0 {
+                break;
+            }
+            let existing_addr = meta.address;
+            let mut tid_cache: Option<TokenId> = None;
+            for (slot, &query_addr) in found.iter_mut().zip(add_addrs.iter()).take(add_len) {
+                if slot.is_none() && query_addr == existing_addr {
+                    let tid = if let Some(cached) = tid_cache {
+                        cached
+                    } else {
+                        let computed = TokenId(
+                            u32::try_from(idx)
+                                .map_err(|_| IndexerError::Overflow("token id u32"))?,
+                        );
+                        tid_cache = Some(computed);
+                        computed
+                    };
+                    *slot = Some(tid);
+                    unresolved = unresolved.saturating_sub(1);
+                }
+            }
+        }
+
+        for (i, meta) in addition_tokens.into_iter().enumerate() {
+            if let Some(existing_tid) = found.get(i).copied().flatten() {
+                token_remap.push(existing_tid);
+            } else {
+                let new_tid = TokenId(
+                    u32::try_from(merged_tokens.len())
+                        .map_err(|_| IndexerError::Overflow("merged token count u32"))?,
+                );
+                let new_addr = meta.address;
+                merged_tokens.push(meta);
+                token_remap.push(new_tid);
+                // Deduplicate any later duplicate token address within `addition_tokens`.
+                if let (Some(rem_found), Some(rem_addrs)) = (
+                    found.get_mut(i.saturating_add(1)..add_len),
+                    add_addrs.get(i.saturating_add(1)..add_len),
+                ) {
+                    for (slot, &addr) in rem_found.iter_mut().zip(rem_addrs.iter()) {
+                        if slot.is_none() && addr == new_addr {
+                            *slot = Some(new_tid);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(token_remap);
+    }
+
+    let mut addr_to_tid: HashMap<AddressBytes, TokenId> =
+        HashMap::with_capacity(merged_tokens.len().saturating_add(add_len));
+    for (idx, meta) in merged_tokens.iter().enumerate() {
+        let tid = TokenId(u32::try_from(idx).map_err(|_| IndexerError::Overflow("token id u32"))?);
+        addr_to_tid.insert(meta.address, tid);
+    }
+    for meta in addition_tokens {
+        if let Some(&existing_tid) = addr_to_tid.get(&meta.address) {
+            token_remap.push(existing_tid);
+        } else {
+            let new_tid = TokenId(
+                u32::try_from(merged_tokens.len())
+                    .map_err(|_| IndexerError::Overflow("merged token count u32"))?,
+            );
+            addr_to_tid.insert(meta.address, new_tid);
+            merged_tokens.push(meta);
+            token_remap.push(new_tid);
+        }
+    }
+    Ok(token_remap)
+}
+
+fn is_canonical_base_csr(csr: &PoolGraphCsr, base_num_tokens_u32: u32) -> bool {
+    let Ok(base_pools_us) = usize::try_from(csr.num_pools) else {
+        return false;
+    };
+    let Ok(base_tokens_us) = usize::try_from(base_num_tokens_u32) else {
+        return false;
+    };
+    csr.num_tokens == base_num_tokens_u32
+        && csr.pool_locator.len() == base_pools_us
+        && csr.pool_offsets.len() == base_pools_us.saturating_add(1)
+        && csr.token_offsets.len() == base_tokens_us.saturating_add(1)
+        && csr.pool_offsets.first() == Some(&0)
+        && csr.token_offsets.first() == Some(&0)
+        && csr
+            .pool_offsets
+            .last()
+            .copied()
+            .and_then(|v| usize::try_from(v).ok())
+            == Some(csr.pool_token_indices.len())
+        && csr
+            .token_offsets
+            .last()
+            .copied()
+            .and_then(|v| usize::try_from(v).ok())
+            == Some(csr.token_pool_indices.len())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass incremental CSR token incidence merge with zero-copy new-token fast path and contiguous bulk-run splice"
+)]
+fn merge_token_pool_indices_incremental(
+    old_token_offsets: Vec<u32>,
+    old_token_pool_indices: Vec<PoolId>,
+    base_num_tokens_u32: u32,
+    num_tokens_u32: u32,
+    added_edges: &[(u32, PoolId)],
+) -> Result<(Vec<u32>, Vec<PoolId>), IndexerError> {
+    let base_tokens_us = usize::try_from(base_num_tokens_u32)
+        .map_err(|_| IndexerError::Overflow("base num_tokens us"))?;
+    let num_tokens_us = usize::try_from(num_tokens_u32)
+        .map_err(|_| IndexerError::Overflow("merged num_tokens us"))?;
+
+    // Fast path: all added edges touch only newly appended tokens -> reuse existing
+    // `token_offsets` and `token_pool_indices` completely in place with zero copy!
+    if added_edges
+        .first()
+        .is_none_or(|&(tok, _)| tok >= base_num_tokens_u32)
+    {
+        let mut token_offsets = old_token_offsets;
+        let mut token_pool_indices = old_token_pool_indices;
+        token_offsets.reserve(num_tokens_us.saturating_sub(base_tokens_us));
+        token_pool_indices.reserve(added_edges.len());
+        let mut edge_idx = 0usize;
+        for t_u32 in base_num_tokens_u32..num_tokens_u32 {
+            while let Some(&(tok, pid)) = added_edges.get(edge_idx) {
+                if tok != t_u32 {
+                    break;
+                }
+                token_pool_indices.push(pid);
+                edge_idx = edge_idx.saturating_add(1);
+            }
+            let off = u32::try_from(token_pool_indices.len())
+                .map_err(|_| IndexerError::Overflow("merged token_offsets u32"))?;
+            token_offsets.push(off);
+        }
+        return Ok((token_offsets, token_pool_indices));
+    }
+
+    // General path: copy untouched existing token incidence runs via contiguous
+    // `extend_from_slice` bulk copies and splice in the small sorted `added_edges`.
+    let mut new_token_offsets = Vec::with_capacity(num_tokens_us.saturating_add(1));
+    let mut new_token_pool_indices = Vec::with_capacity(
+        old_token_pool_indices
+            .len()
+            .saturating_add(added_edges.len()),
+    );
+    new_token_offsets.push(0u32);
+
+    let mut prev_tok = 0usize;
+    let mut delta_offset = 0u32;
+    let mut edge_idx = 0usize;
+
+    while let Some(&(t_u32, _)) = added_edges.get(edge_idx) {
+        if t_u32 >= base_num_tokens_u32 {
+            break;
+        }
+        let t = usize::try_from(t_u32).map_err(|_| IndexerError::Overflow("touched token us"))?;
+        let copy_start_u32 = *old_token_offsets
+            .get(prev_tok)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "working CSR token_offsets start out of bounds",
+            )))?;
+        let copy_end_u32 =
+            *old_token_offsets
+                .get(t.saturating_add(1))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR token_offsets end out of bounds",
+                )))?;
+        let copy_start = usize::try_from(copy_start_u32)
+            .map_err(|_| IndexerError::Overflow("token_offsets start us"))?;
+        let copy_end = usize::try_from(copy_end_u32)
+            .map_err(|_| IndexerError::Overflow("token_offsets end us"))?;
+        let existing_run =
+            old_token_pool_indices
+                .get(copy_start..copy_end)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR token_pool_indices run out of bounds",
+                )))?;
+        new_token_pool_indices.extend_from_slice(existing_run);
+
+        for &old_off in old_token_offsets
+            .get(prev_tok.saturating_add(1)..=t)
+            .unwrap_or(&[])
+        {
+            new_token_offsets.push(
+                old_off
+                    .checked_add(delta_offset)
+                    .ok_or(IndexerError::Overflow("merged token_offsets u32"))?,
+            );
+        }
+
+        while let Some(&(tok, pid)) = added_edges.get(edge_idx) {
+            if tok != t_u32 {
+                break;
+            }
+            new_token_pool_indices.push(pid);
+            delta_offset = delta_offset
+                .checked_add(1)
+                .ok_or(IndexerError::Overflow("merged token_offsets delta u32"))?;
+            edge_idx = edge_idx.saturating_add(1);
+        }
+
+        new_token_offsets.push(
+            copy_end_u32
+                .checked_add(delta_offset)
+                .ok_or(IndexerError::Overflow("merged token_offsets end u32"))?,
+        );
+        prev_tok = t.saturating_add(1);
+    }
+
+    if prev_tok < base_tokens_us {
+        let tail_start_u32 = *old_token_offsets
+            .get(prev_tok)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "working CSR tail token_offsets start out of bounds",
+            )))?;
+        let tail_end_u32 =
+            *old_token_offsets
+                .get(base_tokens_us)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR tail token_offsets end out of bounds",
+                )))?;
+        let tail_start = usize::try_from(tail_start_u32)
+            .map_err(|_| IndexerError::Overflow("tail token_offsets start us"))?;
+        let tail_end = usize::try_from(tail_end_u32)
+            .map_err(|_| IndexerError::Overflow("tail token_offsets end us"))?;
+        let tail_run =
+            old_token_pool_indices
+                .get(tail_start..tail_end)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR tail token_pool_indices run out of bounds",
+                )))?;
+        new_token_pool_indices.extend_from_slice(tail_run);
+        for &old_off in old_token_offsets
+            .get(prev_tok.saturating_add(1)..=base_tokens_us)
+            .unwrap_or(&[])
+        {
+            new_token_offsets.push(
+                old_off
+                    .checked_add(delta_offset)
+                    .ok_or(IndexerError::Overflow("merged tail token_offsets u32"))?,
+            );
+        }
+    }
+
+    for t_u32 in base_num_tokens_u32..num_tokens_u32 {
+        while let Some(&(tok, pid)) = added_edges.get(edge_idx) {
+            if tok != t_u32 {
+                break;
+            }
+            new_token_pool_indices.push(pid);
+            edge_idx = edge_idx.saturating_add(1);
+        }
+        let off = u32::try_from(new_token_pool_indices.len())
+            .map_err(|_| IndexerError::Overflow("merged new token_offsets u32"))?;
+        new_token_offsets.push(off);
+    }
+
+    Ok((new_token_offsets, new_token_pool_indices))
+}
+
+fn build_csr_full_fallback(
+    working_csr: &PoolGraphCsr,
+    addition_csr: &PoolGraphCsr,
+    token_remap: &[TokenId],
+    locators: Vec<PoolLocator>,
+    num_tokens_u32: u32,
+) -> Result<PoolGraphCsr, IndexerError> {
+    let base_num_pools = working_csr.num_pools;
+    let total_pools_u32 = base_num_pools
+        .checked_add(addition_csr.num_pools)
+        .ok_or(IndexerError::Overflow("merged pool count u32"))?;
+    let total_pools_us =
+        usize::try_from(total_pools_u32).map_err(|_| IndexerError::Overflow("merged pools us"))?;
+    let add_pools_us = usize::try_from(addition_csr.num_pools)
+        .map_err(|_| IndexerError::Overflow("addition pools us"))?;
+
+    let mut addition_remapped: Vec<TokenId> =
+        Vec::with_capacity(addition_csr.pool_token_indices.len());
+    let mut addition_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(add_pools_us);
+    for add_raw in 0..addition_csr.num_pools {
+        let toks =
+            addition_csr
+                .tokens_for_pool(PoolId(add_raw))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "addition CSR pool tokens missing during merge",
+                )))?;
+        let start = addition_remapped.len();
+        for &tid in toks {
+            let idx =
+                usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("addition token idx"))?;
+            let mapped = *token_remap
+                .get(idx)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "addition token remap out of bounds",
+                )))?;
+            addition_remapped.push(mapped);
+        }
+        addition_ranges.push(start..addition_remapped.len());
+    }
+
+    let mut pool_token_slices: Vec<&[TokenId]> = Vec::with_capacity(total_pools_us);
+    for pid_raw in 0..base_num_pools {
+        let toks =
+            working_csr
+                .tokens_for_pool(PoolId(pid_raw))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR pool tokens missing during merge",
+                )))?;
+        pool_token_slices.push(toks);
+    }
+    for range in addition_ranges {
+        let slice = addition_remapped
+            .get(range)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "remapped addition token range out of bounds",
+            )))?;
+        pool_token_slices.push(slice);
+    }
+
+    Ok(PoolGraphCsr::build(
+        num_tokens_u32,
+        &pool_token_slices,
+        locators,
+    )?)
+}
+
+fn append_csr_incremental(
+    working_csr: &mut PoolGraphCsr,
+    base_num_tokens_u32: u32,
+    num_tokens_u32: u32,
+    mut addition_csr: PoolGraphCsr,
+    token_remap: &[TokenId],
+    base_rows: &[u32; 14],
+) -> Result<PoolGraphCsr, IndexerError> {
+    let base_num_pools = working_csr.num_pools;
+    let total_pools_u32 = base_num_pools
+        .checked_add(addition_csr.num_pools)
+        .ok_or(IndexerError::Overflow("merged pool count u32"))?;
+    let total_pools_us =
+        usize::try_from(total_pools_u32).map_err(|_| IndexerError::Overflow("merged pools us"))?;
+    let canonical = is_canonical_base_csr(working_csr, base_num_tokens_u32);
+
+    let addition_locators = std::mem::take(&mut addition_csr.pool_locator);
+    let mut locators: Vec<PoolLocator> = std::mem::take(&mut working_csr.pool_locator);
+    locators.reserve(addition_locators.len());
+    for mut loc in addition_locators {
+        let row_offset =
+            *base_rows
+                .get(loc.protocol_tag.index())
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "protocol tag index out of bounds during merge",
+                )))?;
+        loc.row_index = row_offset
+            .checked_add(loc.row_index)
+            .ok_or(IndexerError::Overflow("merged PoolLocator row_index"))?;
+        locators.push(loc);
+    }
+
+    if !canonical || locators.len() != total_pools_us {
+        return build_csr_full_fallback(
+            working_csr,
+            &addition_csr,
+            token_remap,
+            locators,
+            num_tokens_u32,
+        );
+    }
+
+    let mut pool_offsets = std::mem::take(&mut working_csr.pool_offsets);
+    let mut pool_token_indices = std::mem::take(&mut working_csr.pool_token_indices);
+    pool_offsets.reserve(addition_csr.pool_offsets.len());
+    pool_token_indices.reserve(addition_csr.pool_token_indices.len());
+    let mut added_edges: Vec<(u32, PoolId)> =
+        Vec::with_capacity(addition_csr.pool_token_indices.len());
+
+    for add_raw in 0..addition_csr.num_pools {
+        let toks =
+            addition_csr
+                .tokens_for_pool(PoolId(add_raw))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "addition CSR pool tokens missing during merge",
+                )))?;
+        let new_pid = PoolId(
+            base_num_pools
+                .checked_add(add_raw)
+                .ok_or(IndexerError::Overflow("merged pool id u32"))?,
+        );
+        for &tid in toks {
+            let idx =
+                usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("addition token idx"))?;
+            let mapped = *token_remap
+                .get(idx)
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "addition token remap out of bounds",
+                )))?;
+            pool_token_indices.push(mapped);
+            added_edges.push((mapped.0, new_pid));
+        }
+        let off = u32::try_from(pool_token_indices.len())
+            .map_err(|_| IndexerError::Overflow("merged pool_offsets u32"))?;
+        pool_offsets.push(off);
+    }
+
+    added_edges.sort_unstable_by_key(|&(tok, pid)| (tok, pid.0));
+    let old_token_offsets = std::mem::take(&mut working_csr.token_offsets);
+    let old_token_pool_indices = std::mem::take(&mut working_csr.token_pool_indices);
+    let (token_offsets, token_pool_indices) = merge_token_pool_indices_incremental(
+        old_token_offsets,
+        old_token_pool_indices,
+        base_num_tokens_u32,
+        num_tokens_u32,
+        &added_edges,
+    )?;
+
+    Ok(PoolGraphCsr {
+        num_tokens: num_tokens_u32,
+        num_pools: total_pools_u32,
+        token_offsets,
+        token_pool_indices,
+        pool_offsets,
+        pool_token_indices,
+        pool_locator: locators,
+    })
+}
+
+#[cfg(test)]
+mod incremental_csr_merge_tests {
+    use alloy_primitives::Address;
+    use hpm_pool_state::{
+        AddressBytes, B256Bytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
+        PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, TokenFlags, TokenId, TokenMeta,
+        UniV2SoA,
+    };
+
+    use super::merge_hydrated_pools_into_snapshot;
+
+    fn test_addr(seed: u32) -> AddressBytes {
+        let mut raw = [0u8; 20];
+        let b = seed.to_be_bytes();
+        raw[16] = b[0];
+        raw[17] = b[1];
+        raw[18] = b[2];
+        raw[19] = b[3];
+        AddressBytes::from(Address::from(raw))
+    }
+
+    fn make_token(seed: u32) -> TokenMeta {
+        TokenMeta {
+            address: test_addr(seed),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        }
+    }
+
+    fn make_header() -> PoolSnapshotHeader {
+        PoolSnapshotHeader {
+            chain_id: 1,
+            block_number: 20_000_000,
+            block_hash: B256Bytes([0x11; 32]),
+            parent_hash: B256Bytes([0x10; 32]),
+            state_root: B256Bytes([0x22; 32]),
+            timestamp: 1_720_000_000,
+        }
+    }
+
+    fn build_univ2_snapshot(
+        token_seeds: &[u32],
+        pool_specs: &[(u32, usize, usize, bool, bool, bool, bool)],
+    ) -> PoolSnapshot {
+        let tokens: Vec<TokenMeta> = token_seeds.iter().copied().map(make_token).collect();
+        let mut uni_v2 = UniV2SoA::default();
+        let mut locators = Vec::with_capacity(pool_specs.len());
+        let mut pairs: Vec<[TokenId; 2]> = Vec::with_capacity(pool_specs.len());
+        let mut active_ids = Vec::new();
+        let mut liquid_ids = Vec::new();
+        let mut hub_ids = Vec::new();
+
+        for (idx, &(pool_seed, t0, t1, active, hook_safe, liquid, hub)) in
+            pool_specs.iter().enumerate()
+        {
+            let pid = PoolId(u32::try_from(idx).expect("pool id fits u32"));
+            let tid0 = TokenId(u32::try_from(t0).expect("t0 fits u32"));
+            let tid1 = TokenId(u32::try_from(t1).expect("t1 fits u32"));
+            uni_v2.pool_ids.push(pid);
+            uni_v2.addresses.push(test_addr(pool_seed));
+            uni_v2.reserve0.push(1_000_000_u128 + u128::from(pool_seed));
+            uni_v2.reserve1.push(2_000_000_u128 + u128::from(pool_seed));
+            uni_v2.fee_bps.push(30);
+            uni_v2.gas_overhead.push(110_000);
+            pairs.push([tid0, tid1]);
+
+            let mut flags_bits = PoolFlags::VERIFIED_CODEHASH;
+            if active {
+                flags_bits |= PoolFlags::ACTIVE;
+                active_ids.push(pid.0);
+            }
+            if hook_safe {
+                flags_bits |= PoolFlags::HOOK_SAFE;
+            }
+            if liquid {
+                liquid_ids.push(pid.0);
+            }
+            if hub {
+                hub_ids.push(pid.0);
+            }
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: PoolFlags::new(flags_bits),
+                row_index: pid.0,
+            });
+        }
+
+        let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let num_tokens = u32::try_from(tokens.len()).expect("tokens fit u32");
+        let csr = PoolGraphCsr::build(num_tokens, &slices, locators).expect("valid csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.active_pools.clear();
+        for pid in active_ids {
+            bitmaps.active_pools.insert(pid);
+        }
+        for pid in liquid_ids {
+            bitmaps.liquid_tier_pools.insert(pid);
+        }
+        for pid in hub_ids {
+            bitmaps.touching_hubs.insert(pid);
+        }
+
+        let mut snap = PoolSnapshot::new(make_header(), tokens, csr, bitmaps);
+        snap.uni_v2 = uni_v2;
+        snap
+    }
+
+    fn reference_merge_full_rebuild(working: &mut PoolSnapshot, mut addition: PoolSnapshot) {
+        if addition.csr.num_pools == 0 {
+            return;
+        }
+        let base_num_pools = working.csr.num_pools;
+        let mut merged_tokens = std::mem::take(&mut working.tokens);
+        let mut addr_to_tid = std::collections::HashMap::new();
+        for (idx, meta) in merged_tokens.iter().enumerate() {
+            addr_to_tid.insert(
+                meta.address,
+                TokenId(u32::try_from(idx).expect("tid fits u32")),
+            );
+        }
+        let mut token_remap = Vec::with_capacity(addition.tokens.len());
+        for meta in addition.tokens {
+            if let Some(&tid) = addr_to_tid.get(&meta.address) {
+                token_remap.push(tid);
+            } else {
+                let tid = TokenId(u32::try_from(merged_tokens.len()).expect("tid fits u32"));
+                addr_to_tid.insert(meta.address, tid);
+                merged_tokens.push(meta);
+                token_remap.push(tid);
+            }
+        }
+        let base_v2_rows = u32::try_from(working.uni_v2.pool_ids.len()).expect("rows fit u32");
+        let mut locators = std::mem::take(&mut working.csr.pool_locator);
+        let mut add_locators = std::mem::take(&mut addition.csr.pool_locator);
+        for loc in &mut add_locators {
+            loc.row_index += base_v2_rows;
+        }
+        locators.extend(add_locators);
+        let mut add_remapped = Vec::new();
+        let mut add_ranges = Vec::new();
+        for raw in 0..addition.csr.num_pools {
+            let toks = addition.csr.tokens_for_pool(PoolId(raw)).expect("toks");
+            let start = add_remapped.len();
+            for &t in toks {
+                let idx = usize::try_from(t.0).expect("idx");
+                add_remapped.push(*token_remap.get(idx).expect("mapped"));
+            }
+            add_ranges.push(start..add_remapped.len());
+        }
+        let mut slices: Vec<&[TokenId]> = Vec::new();
+        for raw in 0..base_num_pools {
+            slices.push(working.csr.tokens_for_pool(PoolId(raw)).expect("base toks"));
+        }
+        for r in add_ranges {
+            slices.push(add_remapped.get(r).expect("range"));
+        }
+        let num_tokens = u32::try_from(merged_tokens.len()).expect("tokens");
+        let merged_csr =
+            PoolGraphCsr::build(num_tokens, &slices, locators).expect("valid reference csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&merged_csr);
+        bitmaps.active_pools = std::mem::take(&mut working.bitmaps.active_pools);
+        for pid in addition.bitmaps.active_pools {
+            bitmaps.active_pools.insert(base_num_pools + pid);
+        }
+        let old_bitmaps = std::mem::take(&mut working.bitmaps);
+        bitmaps.liquid_tier_pools = old_bitmaps.liquid_tier_pools;
+        bitmaps.touching_hubs = old_bitmaps.touching_hubs;
+        for pid in &addition.bitmaps.liquid_tier_pools {
+            bitmaps.liquid_tier_pools.insert(base_num_pools + pid);
+        }
+        for pid in &addition.bitmaps.touching_hubs {
+            bitmaps.touching_hubs.insert(base_num_pools + pid);
+        }
+        let mut uni_v2 = std::mem::take(&mut working.uni_v2);
+        for pid in addition.uni_v2.pool_ids {
+            uni_v2.pool_ids.push(PoolId(base_num_pools + pid.0));
+        }
+        uni_v2.addresses.extend(addition.uni_v2.addresses);
+        uni_v2.reserve0.extend(addition.uni_v2.reserve0);
+        uni_v2.reserve1.extend(addition.uni_v2.reserve1);
+        uni_v2.fee_bps.extend(addition.uni_v2.fee_bps);
+        uni_v2.gas_overhead.extend(addition.uni_v2.gas_overhead);
+
+        let mut merged = PoolSnapshot::new(working.header, merged_tokens, merged_csr, bitmaps);
+        merged.uni_v2 = uni_v2;
+        merged
+            .validate_invariants()
+            .expect("valid reference snapshot");
+        *working = merged;
+    }
+
+    fn assert_merge_parity(label: &str, base: &PoolSnapshot, addition: &PoolSnapshot) {
+        let mut inc = base.clone();
+        let mut ref_snap = base.clone();
+        merge_hydrated_pools_into_snapshot(&mut inc, addition.clone())
+            .expect("incremental merge must succeed");
+        reference_merge_full_rebuild(&mut ref_snap, addition.clone());
+        inc.validate_invariants()
+            .expect("incremental snapshot must pass validate_invariants");
+        let inc_bytes = inc.to_rkyv_bytes().expect("inc rkyv");
+        let ref_bytes = ref_snap.to_rkyv_bytes().expect("ref rkyv");
+        assert_eq!(
+            blake3::hash(&inc_bytes),
+            blake3::hash(&ref_bytes),
+            "BLAKE3 mismatch on case: {label}"
+        );
+        assert_eq!(
+            inc_bytes.as_slice(),
+            ref_bytes.as_slice(),
+            "rkyv bytes mismatch on case: {label}"
+        );
+    }
+
+    #[test]
+    fn incremental_csr_merge_matches_full_rebuild_across_all_edge_cases() {
+        // Build a 64-pool base snapshot with 40 tokens (including hubs 0..4 and unused token 39).
+        let base_tokens: Vec<u32> = (1u32..=40u32).collect();
+        let base_pools: Vec<(u32, usize, usize, bool, bool, bool, bool)> = (0usize..64usize)
+            .map(|i| {
+                let seed = u32::try_from(10_000 + i).expect("seed");
+                let t0 = i % 8;
+                let t1 = 8 + (i % 31);
+                (seed, t0, t1, i % 5 != 0, i % 2 == 0, i % 3 == 0, i % 4 == 0)
+            })
+            .collect();
+        let base = build_univ2_snapshot(&base_tokens, &base_pools);
+        base.validate_invariants().expect("valid base");
+
+        // 1. K = 0 empty addition batch.
+        let empty_add = build_univ2_snapshot(&[], &[]);
+        assert_merge_parity("k0_empty_batch", &base, &empty_add);
+
+        // 2. All-new tokens (exercises zero-copy in-place `token_pool_indices` append).
+        let all_new_add = build_univ2_snapshot(
+            &[501, 502, 503, 504, 505, 506, 507],
+            &[
+                (20_001, 0, 1, true, true, true, false),
+                (20_002, 2, 3, false, true, false, false),
+                (20_003, 4, 5, true, false, false, true),
+                (20_004, 0, 5, true, true, true, true),
+            ],
+        );
+        assert_merge_parity("all_new_tokens_zero_copy", &base, &all_new_add);
+
+        // 3. All-existing hub tokens (exercises bulk-run `extend_from_slice` merge at token 0..3).
+        let all_hubs_add = build_univ2_snapshot(
+            &[1, 2, 3, 4],
+            &[
+                (30_001, 0, 1, true, true, true, true),
+                (30_002, 0, 2, true, false, false, true),
+                (30_003, 1, 3, false, true, true, false),
+                (30_004, 2, 3, true, true, false, true),
+            ],
+        );
+        assert_merge_parity("all_existing_hubs", &base, &all_hubs_add);
+
+        // 4. Mixed existing + new tokens + multiple pools sharing same token (ascending pid order)
+        //    + duplicate token inside `addition.tokens` (remapped to identical new TokenId!).
+        let mut mixed_add = build_univ2_snapshot(
+            &[1, 701, 20, 702, 701, 40],
+            &[
+                (40_001, 0, 1, true, true, true, true),
+                (40_002, 2, 3, true, false, false, false),
+                (40_003, 0, 4, true, true, false, true),
+                (40_004, 1, 5, false, false, true, false),
+            ],
+        );
+        // Ensure `mixed_add` carries a deliberate duplicate token address in `addition.tokens`
+        // (indices 1 and 4 both equal seed 701) to verify in-batch dedup matches HashMap.
+        assert_eq!(
+            mixed_add.tokens.get(1).map(|t| t.address),
+            mixed_add.tokens.get(4).map(|t| t.address)
+        );
+        // Touch the non-empty base + mixed addition.
+        mixed_add.header = make_header();
+        assert_merge_parity("mixed_tokens_and_in_batch_dup", &base, &mixed_add);
+
+        // 5. Large batch (> 32 addition tokens) exercising the `HashMap` fallback path.
+        let large_toks: Vec<u32> = (1u32..=10u32).chain(800u32..834u32).collect();
+        let large_pools: Vec<(u32, usize, usize, bool, bool, bool, bool)> = (0usize..22usize)
+            .map(|i| {
+                let seed = u32::try_from(50_000 + i).expect("seed");
+                (
+                    seed,
+                    i % 10,
+                    10 + i,
+                    true,
+                    i % 2 == 0,
+                    i % 3 == 0,
+                    i % 5 == 0,
+                )
+            })
+            .collect();
+        let large_add = build_univ2_snapshot(&large_toks, &large_pools);
+        assert!(large_add.tokens.len() > super::SMALL_TOKEN_BATCH_LIMIT);
+        assert_merge_parity("large_batch_hashmap_fallback", &base, &large_add);
+
+        // 6. Empty default base snapshot (exercises non-canonical empty-CSR fallback cleanly).
+        let default_base = PoolSnapshot::new(
+            make_header(),
+            Vec::new(),
+            PoolGraphCsr::default(),
+            PoolBitmaps::default(),
+        );
+        assert_merge_parity("empty_default_base_fallback", &default_base, &all_new_add);
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "merges tokens, CSR hypergraph, bitmaps, and all 9 SoA tables with zero clones and strict invariant checks"
@@ -8319,31 +9082,13 @@ fn merge_hydrated_pools_into_snapshot(
     }
 
     let base_num_pools = working.csr.num_pools;
+    let base_num_tokens_u32 = u32::try_from(working.tokens.len())
+        .map_err(|_| IndexerError::Overflow("base num_tokens u32"))?;
     let header = working.header;
 
     // 1. Merge token metadata table, preserving every existing `TokenId(0..working.tokens.len())`.
     let mut merged_tokens: Vec<TokenMeta> = std::mem::take(&mut working.tokens);
-    let mut addr_to_tid: HashMap<Address, TokenId> =
-        HashMap::with_capacity(merged_tokens.len().saturating_add(addition.tokens.len()));
-    for (idx, meta) in merged_tokens.iter().enumerate() {
-        let tid = TokenId(u32::try_from(idx).map_err(|_| IndexerError::Overflow("token id u32"))?);
-        addr_to_tid.insert(meta.address.to_address(), tid);
-    }
-    let mut token_remap: Vec<TokenId> = Vec::with_capacity(addition.tokens.len());
-    for meta in addition.tokens {
-        let addr = meta.address.to_address();
-        if let Some(&existing_tid) = addr_to_tid.get(&addr) {
-            token_remap.push(existing_tid);
-        } else {
-            let new_tid = TokenId(
-                u32::try_from(merged_tokens.len())
-                    .map_err(|_| IndexerError::Overflow("merged token count u32"))?,
-            );
-            addr_to_tid.insert(addr, new_tid);
-            merged_tokens.push(meta);
-            token_remap.push(new_tid);
-        }
-    }
+    let token_remap = merge_token_tables_incremental(&mut merged_tokens, addition.tokens)?;
 
     // 2. Capture per-family starting row offsets before appending `addition`'s SoA rows.
     let base_rows = [
@@ -8377,92 +9122,58 @@ fn merge_hydrated_pools_into_snapshot(
             .map_err(|_| IndexerError::Overflow("shifted_cp base rows"))?,
     ];
 
-    // 3. Rebuild combined CSR hypergraph (existing pools keep PoolId 0..base_num_pools) without
-    //    cloning existing pool token slices (`Vec<&[TokenId]>` borrows directly from `working.csr`).
-    let total_pools_u32 = base_num_pools
-        .checked_add(addition.csr.num_pools)
-        .ok_or(IndexerError::Overflow("merged pool count u32"))?;
-    let total_pools_us =
-        usize::try_from(total_pools_u32).map_err(|_| IndexerError::Overflow("merged pools us"))?;
-    let add_pools_us = usize::try_from(addition.csr.num_pools)
-        .map_err(|_| IndexerError::Overflow("addition pools us"))?;
-
-    let mut addition_remapped: Vec<TokenId> =
-        Vec::with_capacity(addition.csr.pool_token_indices.len());
-    let mut addition_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(add_pools_us);
-    for add_raw in 0..addition.csr.num_pools {
-        let toks =
-            addition
-                .csr
-                .tokens_for_pool(PoolId(add_raw))
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "addition CSR pool tokens missing during merge",
-                )))?;
-        let start = addition_remapped.len();
-        for &tid in toks {
-            let idx =
-                usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("addition token idx"))?;
-            let mapped = *token_remap
-                .get(idx)
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "addition token remap out of bounds",
-                )))?;
-            addition_remapped.push(mapped);
-        }
-        addition_ranges.push(start..addition_remapped.len());
-    }
-
-    let mut locators: Vec<PoolLocator> = std::mem::take(&mut working.csr.pool_locator);
-    locators.reserve(addition.csr.pool_locator.len());
-    for mut loc in addition.csr.pool_locator {
-        let row_offset =
-            *base_rows
-                .get(loc.protocol_tag.index())
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "protocol tag index out of bounds during merge",
-                )))?;
-        loc.row_index = row_offset
-            .checked_add(loc.row_index)
-            .ok_or(IndexerError::Overflow("merged PoolLocator row_index"))?;
-        locators.push(loc);
-    }
-
-    let mut pool_token_slices: Vec<&[TokenId]> = Vec::with_capacity(total_pools_us);
-    for pid_raw in 0..base_num_pools {
-        let toks =
-            working
-                .csr
-                .tokens_for_pool(PoolId(pid_raw))
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "working CSR pool tokens missing during merge",
-                )))?;
-        pool_token_slices.push(toks);
-    }
-    for range in addition_ranges {
-        let slice = addition_remapped
-            .get(range)
-            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                "remapped addition token range out of bounds",
-            )))?;
-        pool_token_slices.push(slice);
-    }
-
+    // 3. Incrementally extend CSR hypergraph in place (falling back to full build if non-canonical).
     let num_tokens_u32 = u32::try_from(merged_tokens.len())
         .map_err(|_| IndexerError::Overflow("merged num_tokens u32"))?;
-    let merged_csr = PoolGraphCsr::build(num_tokens_u32, &pool_token_slices, locators)?;
+    let merged_csr = append_csr_incremental(
+        &mut working.csr,
+        base_num_tokens_u32,
+        num_tokens_u32,
+        addition.csr,
+        &token_remap,
+        &base_rows,
+    )?;
 
-    // 4. Rebuild combined Roaring bitmaps preserving existing + newly hydrated liquid/hub flags.
-    let mut bitmaps = PoolBitmaps::from_csr(&merged_csr);
-    bitmaps.active_pools = std::mem::take(&mut working.bitmaps.active_pools);
+    // 4. Extend combined Roaring bitmaps incrementally over only the newly added pools.
+    let mut bitmaps: PoolBitmaps = std::mem::take(&mut working.bitmaps);
+    let mut base_by_proto_total = 0u64;
+    for bm in &bitmaps.by_protocol {
+        base_by_proto_total = base_by_proto_total.saturating_add(bm.len());
+    }
+    if base_num_pools > 0 && base_by_proto_total != u64::from(base_num_pools) {
+        let rebuilt = PoolBitmaps::from_csr(&merged_csr);
+        bitmaps.by_protocol = rebuilt.by_protocol;
+        bitmaps.hook_safe_pools = rebuilt.hook_safe_pools;
+    } else {
+        let base_pools_us = usize::try_from(base_num_pools)
+            .map_err(|_| IndexerError::Overflow("base num_pools us"))?;
+        for (offset, locator) in merged_csr
+            .pool_locator
+            .get(base_pools_us..)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let pid = base_num_pools
+                .checked_add(
+                    u32::try_from(offset)
+                        .map_err(|_| IndexerError::Overflow("merged bitmap pool ID"))?,
+                )
+                .ok_or(IndexerError::Overflow("merged bitmap pool ID"))?;
+            if let Some(proto_bm) = bitmaps.by_protocol.get_mut(locator.protocol_tag.index()) {
+                proto_bm.insert(pid);
+            }
+            if locator.flags.contains(PoolFlags::HOOK_SAFE) {
+                bitmaps.hook_safe_pools.insert(pid);
+            }
+        }
+    }
     for pid in addition.bitmaps.active_pools {
         let rebased = base_num_pools
             .checked_add(pid)
             .ok_or(IndexerError::Overflow("merged active pool ID"))?;
         bitmaps.active_pools.insert(rebased);
     }
-    let old_bitmaps = std::mem::take(&mut working.bitmaps);
-    bitmaps.liquid_tier_pools = old_bitmaps.liquid_tier_pools;
-    bitmaps.touching_hubs = old_bitmaps.touching_hubs;
     for pid in &addition.bitmaps.liquid_tier_pools {
         let shifted = base_num_pools
             .checked_add(pid)
