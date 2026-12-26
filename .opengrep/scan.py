@@ -174,30 +174,40 @@ def markdown_code(lines: list[tuple[int, str]]) -> dict[int, str]:
         line = raw.rstrip("\r\n")
         if fence is not None:
             char, length, executable = fence
-            body = BLOCKQUOTE.sub("", line)
+            body = BLOCKQUOTE.sub("", line) if ">" in line[:4] else line
             stripped = body.strip()
-            if stripped and set(stripped) == {char} and len(stripped) >= length:
+            if len(stripped) >= length and stripped[0] == char and stripped.strip(char) == "":
                 fence = None
             elif executable:
                 code[number] = hidden_line(body)
             previous_blank = False
             previous_code = False
             continue
-        body = BLOCKQUOTE.sub("", line)
+        body = BLOCKQUOTE.sub("", line) if ">" in line[:4] else line
         blank = not body.strip()
-        opener = FENCE_OPEN.match(body)
-        if opener:
-            marker = opener.group("fence")
-            fence = (marker[0], len(marker), executable_rust(opener.group("info").strip(), marker))
-            previous_blank = previous_code = False
-            continue
-        item = LIST_ITEM.match(body)
+        if "```" in body or "~~~" in body:
+            opener = FENCE_OPEN.match(body)
+            if opener:
+                marker = opener.group("fence")
+                fence = (
+                    marker[0],
+                    len(marker),
+                    executable_rust(opener.group("info").strip(), marker),
+                )
+                previous_blank = previous_code = False
+                continue
+        item = None
+        if not blank:
+            body_stripped = body.lstrip(" \t")
+            if body_stripped[0] in "-+*0123456789":
+                item = LIST_ITEM.match(body)
+        body_col = columns(body) if (body and (body[0] == " " or body[0] == "\t")) else 0
         if item:
             gap = len(item.group("gap"))
             list_indent = columns(item.group("lead")) + (gap if gap <= 4 else 1)
-        elif not blank and previous_blank and columns(body) < list_indent:
+        elif not blank and previous_blank and body_col < list_indent:
             list_indent = 0
-        indented = not blank and columns(body) >= list_indent + 4
+        indented = not blank and body_col >= list_indent + 4
         if indented and (previous_blank or previous_code) and not item:
             code[number] = hidden_line(body.lstrip(" \t"))
             previous_code = True
@@ -214,6 +224,17 @@ BLOCK_DOC_OPEN = re.compile(r"/\*(?P<kind>\*(?![*/])|!)")
 PLAIN_COMMENT = re.compile(r"^[ \t]*//(?![/!])|^[ \t]*////")
 ATTRIBUTE = re.compile(r"^[ \t]*#!?\[.*\][ \t]*$")
 
+_BINARY_PROBE_BYTES = 8192
+# Sound byte-level prefilter for non-Markdown files: a file cannot yield any executable Rust
+# doctest unless it contains a fence (` ``` ` / `~~~`), a line-doc line with >=4 leading columns
+# or a blockquote (`>`), or a real block-doc opener (`/**` not followed by `*`/`/`, or `/*!`).
+_DOC_PREFILTER = re.compile(
+    rb"```|~~~|///(?:    | {0,3}\t|[ \t]*>)|//!(?:    | {0,3}\t|[ \t]*>)|/\*(?:\*(?![*/])|!)"
+)
+_BLOCK_DOC_OPEN_BYTES = re.compile(rb"/\*(?P<kind>\*(?![*/])|!)")
+_BLOCK_STAR_BYTES = re.compile(rb"^[ \t]*\*(?!/)")
+_ATTRIBUTE_BYTES = re.compile(rb"^[ \t]*#!?\[.*\][ \t]*$")
+
 
 def unindented(block: list[tuple[int, str]]) -> list[tuple[int, str]]:
     """Doc text with the indentation every non-blank line shares removed, as rustdoc does."""
@@ -226,52 +247,128 @@ def unindented(block: list[tuple[int, str]]) -> list[tuple[int, str]]:
     return out
 
 
+def _flush_doc_block(block: list[tuple[int, bytes]], code: dict[int, str]) -> None:
+    """Decode and parse a raw doc-comment block only when it can emit executable Rust."""
+    needs_parse = False
+    min_w = -1
+    max_w = 0
+    for _, btext in block:
+        if b"```" in btext or b"~~~" in btext:
+            needs_parse = True
+            break
+        if b"\t" not in btext:
+            rest = btext.lstrip(b" ")
+            w = len(btext) - len(rest)
+        else:
+            w = 0
+            idx = 0
+            n = len(btext)
+            while idx < n:
+                ch = btext[idx]
+                if ch == 32:
+                    w += 1
+                    idx += 1
+                elif ch == 9:
+                    w += 4 - w % 4
+                    idx += 1
+                else:
+                    break
+            rest = btext[idx:]
+        if rest:
+            first = rest[0]
+            if first == 62:  # '>' blockquote
+                needs_parse = True
+                break
+            if first < 33 or first >= 128:
+                if not rest.strip() or (
+                    not rest.isascii() and not rest.decode("utf-8", errors="replace").strip()
+                ):
+                    continue
+            if min_w < 0 or w < min_w:
+                min_w = w
+            if w > max_w:
+                max_w = w
+    if needs_parse or (min_w >= 0 and max_w - min_w >= 4):
+        decoded = [(num, raw_line.decode("utf-8", errors="replace")) for num, raw_line in block]
+        code.update(markdown_code(unindented(decoded)))
+
+
+def doc_comment_code_bytes(raw: bytes) -> dict[int, str]:
+    """The executable Rust lines of a file's doc comments, scanned directly on UTF-8 bytes."""
+    code: dict[int, str] = {}
+    lines = raw.split(b"\n")
+    block: list[tuple[int, bytes]] = []
+    kind = 0  # 0 = none, 47 = b'/', 33 = b'!'
+    has_block_doc = b"/**" in raw or b"/*!" in raw
+    n_lines = len(lines)
+    index = 0
+    while index < n_lines:
+        line = lines[index]
+        s = line.lstrip(b" \t")
+        if not s:
+            index += 1
+            continue
+        first = s[0]
+        if first == 47 and len(s) >= 2 and s[1] == 47:  # '//'
+            if len(s) >= 3 and s[2] == 47 and not (len(s) >= 4 and s[3] == 47):
+                if kind and kind != 47:
+                    _flush_doc_block(block, code)
+                    block = []
+                kind = 47
+                block.append((index + 1, s[3:]))
+                index += 1
+                continue
+            if len(s) >= 3 and s[2] == 33:
+                if kind and kind != 33:
+                    _flush_doc_block(block, code)
+                    block = []
+                kind = 33
+                block.append((index + 1, s[3:]))
+                index += 1
+                continue
+            # Plain comment (`//` or `////`): rustdoc joins doc comments across these.
+            index += 1
+            continue
+        if first < 33 or first >= 128:
+            if not s.strip() or (
+                not s.isascii() and not s.decode("utf-8", errors="replace").strip()
+            ):
+                index += 1
+                continue
+        if first == 35 and _ATTRIBUTE_BYTES.match(line):  # '#'
+            index += 1
+            continue
+        if block:
+            _flush_doc_block(block, code)
+            block = []
+        kind = 0
+        if has_block_doc and b"/*" in line:
+            opened = _BLOCK_DOC_OPEN_BYTES.search(line)
+            if opened:
+                before = line[: opened.start()]
+                if b"//" not in before and b'"' not in before:
+                    rest = line[opened.end() :]
+                    inner: list[tuple[int, bytes]] = []
+                    while True:
+                        end = rest.find(b"*/")
+                        piece = rest if end < 0 else rest[:end]
+                        if inner:
+                            piece = _BLOCK_STAR_BYTES.sub(b"", piece)
+                        inner.append((index + 1, piece))
+                        if end >= 0 or index + 1 >= n_lines:
+                            break
+                        index += 1
+                        rest = lines[index]
+                    _flush_doc_block(inner, code)
+        index += 1
+    if block:
+        _flush_doc_block(block, code)
+    return code
+
+
 def doc_comment_code(text: str) -> dict[int, str]:
     """The executable Rust lines of a Rust file's doc comments, by line number."""
-    code: dict[int, str] = {}
-    lines = text.split("\n")
-    block: list[tuple[int, str]] = []
-    kind = ""
-
-    def flush() -> None:
-        nonlocal block
-        if block:
-            code.update(markdown_code(unindented(block)))
-        block = []
-
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        number = index + 1
-        doc = LINE_DOC.match(line)
-        if doc:
-            if kind and doc.group("kind") != kind:
-                flush()
-            kind = doc.group("kind")
-            block.append((number, doc.group("text")))
-        elif not line.strip() or PLAIN_COMMENT.match(line) or ATTRIBUTE.match(line):
-            pass  # rustdoc joins the doc comments of one item across these
-        else:
-            flush()
-            kind = ""
-            opened = BLOCK_DOC_OPEN.search(line)
-            before = line[: opened.start()] if opened else ""
-            if opened and "//" not in before and '"' not in before:
-                rest = line[opened.end() :]
-                inner: list[tuple[int, str]] = []
-                while True:
-                    end = rest.find("*/")
-                    piece = rest if end < 0 else rest[:end]
-                    piece = re.sub(r"^[ \t]*\*(?!/)", "", piece) if inner else piece
-                    inner.append((index + 1, piece))
-                    if end >= 0 or index + 1 >= len(lines):
-                        break
-                    index += 1
-                    rest = lines[index]
-                code.update(markdown_code(unindented(inner)))
-        index += 1
-    flush()
-    return code
+    return doc_comment_code_bytes(text.encode("utf-8"))
 
 
 def doctests(root: Path, files: list[str], overlay: Path) -> dict[str, str]:
@@ -281,19 +378,42 @@ def doctests(root: Path, files: list[str], overlay: Path) -> dict[str, str]:
     written: dict[str, str] = {}
     for rel in files:
         path = root / rel
+        is_md = rel.endswith(".md")
         try:
-            text = path.read_bytes().decode("utf-8", errors="replace")
+            if is_md:
+                raw = path.read_bytes()
+            else:
+                with path.open("rb") as fh:
+                    head = fh.read(_BINARY_PROBE_BYTES)
+                    if b"\x00" in head:
+                        continue
+                    raw = head if len(head) < _BINARY_PROBE_BYTES else head + fh.read()
         except OSError as err:
             raise SystemExit(f"{rel}: cannot read: {err}") from err
-        if rel.endswith(".md"):
+        if is_md:
+            if (
+                b"```" not in raw
+                and b"~~~" not in raw
+                and b"    " not in raw
+                and b"\t" not in raw
+            ):
+                continue
+            text = raw.decode("utf-8", errors="replace")
             code = markdown_code(list(enumerate(text.split("\n"), start=1)))
-        elif "///" in text or "//!" in text or "/**" in text or "/*!" in text:
-            code = doc_comment_code(text)
         else:
-            continue
+            if (
+                b"///" not in raw
+                and b"//!" not in raw
+                and b"/**" not in raw
+                and b"/*!" not in raw
+            ):
+                continue
+            if _DOC_PREFILTER.search(raw) is None:
+                continue
+            code = doc_comment_code_bytes(raw)
         if not code:
             continue
-        count = text.count("\n") + 1
+        count = raw.count(b"\n") + 1
         target = overlay / (rel + DOCTEST_SUFFIX)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
@@ -358,18 +478,33 @@ def opengrep_scan(
         "--quiet",
     ]
     outputs = [("--json", json_out)] + ([("--sarif", sarif_out)] if sarif_out else [])
-    for fmt, out in outputs:
-        result = subprocess.run(
-            [*command, fmt, "--output", str(out), "."],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if not out.is_file():
-            raise SystemExit(
-                f"opengrep exited with {result.returncode} and no report:\n{result.stderr}"
+    procs: list[tuple[Path, subprocess.Popen[str]]] = []
+    try:
+        for fmt, out in outputs:
+            procs.append(
+                (
+                    out,
+                    subprocess.Popen(
+                        [*command, fmt, "--output", str(out), "."],
+                        cwd=root,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ),
+                )
             )
+        results: list[tuple[Path, int, str]] = []
+        for out, proc in procs:
+            _, stderr = proc.communicate()
+            results.append((out, proc.returncode, stderr))
+    finally:
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    for out, returncode, stderr in results:
+        if not out.is_file():
+            raise SystemExit(f"opengrep exited with {returncode} and no report:\n{stderr}")
     return json.loads(json_out.read_text(encoding="utf-8"))
 
 
