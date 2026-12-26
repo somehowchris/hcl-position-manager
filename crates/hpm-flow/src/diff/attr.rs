@@ -17,6 +17,7 @@ use hpm_execution_ir::model::{
     RequestQuantity, ResourceObservation, ResourceSpec, TransitionKey, WeightMap,
 };
 use hpm_kernel::{KernelMathError, deviation_exceeds, share_within_tolerance, split_exact_u128};
+use smallvec::SmallVec;
 
 use crate::error::{Amount, AttrProblem, DiffError, ShapeProblem};
 
@@ -531,25 +532,25 @@ fn weights_drift(
     declared: &WeightMap,
     observed: &ObservedWeights,
 ) -> Result<bool, DiffError> {
+    let decl_entries = declared.entries();
     if !observed.unassigned.is_zero()
         || !observed.foreign.is_empty()
-        || observed
-            .entries
-            .keys()
-            .any(|key| declared.share(key).is_none())
+        || observed.entries.len() > decl_entries.len()
+        || has_undeclared_weight_key(decl_entries, &observed.entries)
     {
         return Ok(true);
     }
     let total = narrow(attr, Amount::WeightsTotal, observed.total)?;
-    let shares: Vec<u128> = declared
-        .entries()
-        .iter()
-        .map(|&(_, share)| u128::from(share.raw()))
-        .collect();
-    let mut split = vec![0_u128; shares.len()];
+    let mut shares: SmallVec<[u128; 16]> = SmallVec::with_capacity(decl_entries.len());
+    for &(_, share) in decl_entries {
+        shares.push(u128::from(share.raw()));
+    }
+    let mut split: SmallVec<[u128; 16]> = SmallVec::with_capacity(shares.len());
+    split.resize(shares.len(), 0_u128);
     split_exact_u128(total, &shares, &mut split).map_err(|error| kernel(attr, error))?;
-    for (&(key, share), &exact) in declared.entries().iter().zip(&split) {
-        let Some(&amount) = observed.entries.get(&key) else {
+    let mut obs_iter = observed.entries.iter().peekable();
+    for (&(key, share), &exact) in decl_entries.iter().zip(&split) {
+        let Some((_, &amount)) = obs_iter.next_if(|&(obs_key, _)| *obs_key == key) else {
             return Ok(true);
         };
         let amount = narrow(attr, Amount::Weight, amount)?;
@@ -561,6 +562,24 @@ fn weights_drift(
         }
     }
     Ok(false)
+}
+
+/// Returns `true` when `observed` contains any key absent from the sorted `declared` slice.
+fn has_undeclared_weight_key<K: Ord, V>(declared: &[(K, V)], observed: &BTreeMap<K, U256>) -> bool {
+    let mut decl_iter = declared.iter().map(|(k, _)| k);
+    for obs_key in observed.keys() {
+        let matched = loop {
+            match decl_iter.next() {
+                Some(dk) if dk < obs_key => {}
+                Some(dk) if dk == obs_key => break true,
+                _ => break false,
+            }
+        };
+        if !matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// Applies a provider `drift` verdict (design §5.4.1, "`CustomDrift.blocked` → `Blocked(E6103,
@@ -643,5 +662,136 @@ fn attr_error(attr: &AttrName, problem: AttrProblem) -> DiffError {
     DiffError::Attr {
         attr: attr.clone(),
         problem,
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests combine ? propagation with assert_eq! diagnostics"
+)]
+mod weights_drift_tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, U256};
+    use hpm_domain::Bps;
+    use hpm_execution_ir::model::{AttrName, ObservedWeights, WeightMap};
+
+    use super::weights_drift;
+    use crate::error::{Amount, AttrProblem, DiffError};
+
+    fn gauge(id: u64) -> Address {
+        let mut bytes = [0u8; 20];
+        if let Some(tail) = bytes.get_mut(12..20) {
+            tail.copy_from_slice(&id.to_be_bytes());
+        }
+        Address::from(bytes)
+    }
+
+    fn bps(raw: u32) -> Result<Bps, String> {
+        Bps::new(raw).map_err(|e| format!("{e:?}"))
+    }
+
+    fn attr(name: &str) -> Result<AttrName, String> {
+        AttrName::new(name).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn weights_drift_boundary_and_smallvec_spill_cases() -> Result<(), String> {
+        let name = attr("votes")?;
+        let g1 = gauge(10);
+        let g2 = gauge(20);
+        let g3 = gauge(30);
+        let declared = WeightMap::new(vec![(g1, bps(3_000)?), (g2, bps(7_000)?)])
+            .map_err(|e| format!("{e:?}"))?;
+
+        // 1. Pigeonhole extra observed key + error precedence: must return Ok(true) BEFORE
+        //    narrowing an overflowing `observed.total`.
+        let extra = ObservedWeights {
+            total: U256::MAX,
+            entries: BTreeMap::from([
+                (g1, U256::from(300u64)),
+                (g2, U256::from(700u64)),
+                (g3, U256::from(1u64)),
+            ]),
+            unassigned: U256::ZERO,
+            foreign: BTreeMap::new(),
+        };
+        assert_eq!(weights_drift(&name, bps(10)?, &declared, &extra), Ok(true));
+
+        // 2. Undeclared key strictly before, between, and after declared keys (same cardinality).
+        for undeclared in [gauge(5), gauge(15), gauge(35)] {
+            let obs = ObservedWeights {
+                total: U256::MAX,
+                entries: BTreeMap::from([
+                    (g1, U256::from(300u64)),
+                    (undeclared, U256::from(700u64)),
+                ]),
+                unassigned: U256::ZERO,
+                foreign: BTreeMap::new(),
+            };
+            assert_eq!(weights_drift(&name, bps(10)?, &declared, &obs), Ok(true));
+        }
+
+        // 3. Missing declared key after an in-range key returns Ok(true).
+        let missing_second = ObservedWeights {
+            total: U256::from(1_000u64),
+            entries: BTreeMap::from([(g1, U256::from(300u64))]),
+            unassigned: U256::ZERO,
+            foreign: BTreeMap::new(),
+        };
+        assert_eq!(
+            weights_drift(&name, bps(10)?, &declared, &missing_second),
+            Ok(true)
+        );
+
+        // 4. Missing second declared key after an overflowing first key still reports OutOfRange.
+        let overflow_before_missing = ObservedWeights {
+            total: U256::from(1_000u64),
+            entries: BTreeMap::from([(g1, U256::MAX)]),
+            unassigned: U256::ZERO,
+            foreign: BTreeMap::new(),
+        };
+        assert_eq!(
+            weights_drift(&name, bps(10)?, &declared, &overflow_before_missing),
+            Err(DiffError::Attr {
+                attr: name.clone(),
+                problem: AttrProblem::OutOfRange(Amount::Weight),
+            })
+        );
+
+        // 5. SmallVec<[u128; 16]> heap spill path (25 gauges -> 400 bps each).
+        let mut pairs = Vec::with_capacity(25);
+        let mut entries = BTreeMap::new();
+        for idx in 1u64..=25 {
+            let g = gauge(idx);
+            pairs.push((g, bps(400)?));
+            entries.insert(g, U256::from(40_000u64));
+        }
+        let wide_declared = WeightMap::new(pairs).map_err(|e| format!("{e:?}"))?;
+        let wide_converged = ObservedWeights {
+            total: U256::from(1_000_000u64),
+            entries: entries.clone(),
+            unassigned: U256::ZERO,
+            foreign: BTreeMap::new(),
+        };
+        assert_eq!(
+            weights_drift(&name, bps(0)?, &wide_declared, &wide_converged),
+            Ok(false)
+        );
+
+        let mut drifted_entries = entries;
+        drifted_entries.insert(gauge(25), U256::from(39_000u64));
+        let wide_drifted = ObservedWeights {
+            total: U256::from(1_000_000u64),
+            entries: drifted_entries,
+            unassigned: U256::ZERO,
+            foreign: BTreeMap::new(),
+        };
+        assert_eq!(
+            weights_drift(&name, bps(1)?, &wide_declared, &wide_drifted),
+            Ok(true)
+        );
+        Ok(())
     }
 }
