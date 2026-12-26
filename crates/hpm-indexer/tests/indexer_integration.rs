@@ -1838,6 +1838,29 @@ async fn live_multicall3_hydration_covers_all_9_pool_families_ticks_and_registry
 
 #[tokio::test]
 async fn delta_sync_adaptive_logs_reorg_unwind_and_crash_recovery() {
+    Box::pin(adaptive_logs_reorg_and_crash(
+        NonLogRefreshMode::EveryBlock,
+        1_002,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn adaptive_logs_reorg_and_crash_when_refreshing_only_published_blocks() {
+    Box::pin(adaptive_logs_reorg_and_crash(
+        NonLogRefreshMode::PublishedBlockOnly,
+        1_000,
+    ))
+    .await;
+}
+
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::missing_assert_message,
+    reason = "body shared by the tests of the two refresh modes"
+)]
+async fn adaptive_logs_reorg_and_crash(mode: NonLogRefreshMode, restored_block: u64) {
     let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
     let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
     let share_tok = address!("0000000000000000000000000000000000005001");
@@ -2158,7 +2181,8 @@ async fn delta_sync_adaptive_logs_reorg_unwind_and_crash_recovery() {
             initial_log_chunk_size: 8,
             max_reorg_depth: 128,
         },
-    );
+    )
+    .with_non_log_refresh_mode(mode);
     let rep_a = engine.sync_to_head(Chain::EthereumMainnet).await.unwrap();
     assert_eq!(rep_a.synced_to_block, 1_004);
     assert_eq!(rep_a.blocks_applied, 4);
@@ -2229,9 +2253,17 @@ async fn delta_sync_adaptive_logs_reorg_unwind_and_crash_recovery() {
         .as_ref()
         .expect("reorg recovery must trigger on parent-hash divergence");
     assert_eq!(rec.rolled_back_from_block, 1_004);
-    assert_eq!(rec.common_ancestor_block, 1_002);
-    assert_eq!(rec.common_ancestor_hash, b1002.hash);
-    assert_eq!(rec.unwound_blocks, 2);
+    assert_eq!(rec.common_ancestor_block, restored_block);
+    let restored = if restored_block == 1_002 {
+        &b1002
+    } else {
+        &b1000
+    };
+    assert_eq!(rec.common_ancestor_hash, restored.hash);
+    assert_eq!(
+        u64::try_from(rec.unwound_blocks).unwrap(),
+        1_004 - restored_block
+    );
 
     // Fork B reserves applied on top of unwound 1_002; UniV3 tick restored to block 1_001 state (5)!
     assert_eq!(rep_b.synced_to_block, 1_004);
@@ -2288,7 +2320,8 @@ async fn delta_sync_adaptive_logs_reorg_unwind_and_crash_recovery() {
             initial_log_chunk_size: 4,
             max_reorg_depth: 2,
         },
-    );
+    )
+    .with_non_log_refresh_mode(mode);
     let deep_err = shallow_engine
         .sync_to_head(Chain::EthereumMainnet)
         .await
@@ -5094,6 +5127,28 @@ async fn history_cashflow_missing_block_header_fails_closed_never_fabricates_fro
 
 #[tokio::test]
 async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_parent_mismatch() {
+    Box::pin(m8_interrupted_sync_and_crash(
+        NonLogRefreshMode::EveryBlock,
+        1_001,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn m8_interrupted_sync_and_crash_when_refreshing_only_published_blocks() {
+    Box::pin(m8_interrupted_sync_and_crash(
+        NonLogRefreshMode::PublishedBlockOnly,
+        1_000,
+    ))
+    .await;
+}
+
+#[expect(
+    clippy::unwrap_used,
+    clippy::missing_assert_message,
+    reason = "body shared by the tests of the two refresh modes"
+)]
+async fn m8_interrupted_sync_and_crash(mode: NonLogRefreshMode, tip_after_failure: u64) {
     let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
     let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
     let vault = address!("000000000000000000000000000000000000E101");
@@ -5262,15 +5317,17 @@ async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_pare
         )
         .unwrap();
 
-    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(mode);
 
     // Scenario A: Multi-block sync 1000 -> 1002 commits block 1001, then fails closed on block 1002!
+    // (`PublishedBlockOnly` never refreshed block 1001, so it keeps block 1000 instead.)
     let err_1002 = engine
         .sync_to_block(Chain::EthereumMainnet, 1_002)
         .await
         .unwrap_err();
     assert!(matches!(err_1002, IndexerError::InvalidInput(_)));
-    // Journal is now at block 1001 while in-memory scc::HashMap is still at 1000!
+    // Per block, the journal is now at 1001 while the in-memory scc::HashMap is still at 1000!
     assert_eq!(
         store
             .journal()
@@ -5278,7 +5335,7 @@ async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_pare
             .unwrap()
             .unwrap()
             .block_number,
-        1_001
+        tip_after_failure
     );
 
     // Now restore block 1002 ERC-4626 responses and retry `sync_to_block(1002)` IN-PROCESS!
@@ -5439,7 +5496,8 @@ async fn m8_interrupted_sync_and_crash_ahead_of_snapshot_reconciles_without_pare
             .encode_data(),
         });
     }
-    let engine2 = DeltaSyncEngine::new(&client, &reopened, DeltaSyncConfig::default());
+    let engine2 = DeltaSyncEngine::new(&client, &reopened, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(mode);
     let (sync_first, sync_second) = tokio::join!(
         engine2.sync_to_block(Chain::EthereumMainnet, 1_005),
         engine2.sync_to_block(Chain::EthereumMainnet, 1_005),

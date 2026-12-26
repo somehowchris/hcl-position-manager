@@ -3,6 +3,9 @@
 
 #![expect(
     clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::large_futures,
+    clippy::missing_assert_message,
     clippy::too_many_lines,
     clippy::too_many_arguments,
     clippy::indexing_slicing,
@@ -22,9 +25,9 @@ use hpm_indexer::abi_ext::{
 };
 use hpm_indexer::{
     BalancerVaultBinding, DeltaSyncConfig, DeltaSyncEngine, HubTokenClass, HydrationConfig,
-    HydrationStrictness, IndexerStore, PoolFeeCapKey, PoolSeed, TickHydrationMode, TokenSeed,
-    WatchedFactory, compute_univ4_pool_id, delta_sync_topic0s, factory_creation_topic0s,
-    hydrate_pool_snapshot_with_fee_cap_keys,
+    HydrationStrictness, IndexerStore, NonLogRefreshMode, PoolFeeCapKey, PoolSeed,
+    TickHydrationMode, TokenSeed, WatchedFactory, compute_univ4_pool_id, delta_sync_topic0s,
+    factory_creation_topic0s, hydrate_pool_snapshot_with_fee_cap_keys,
 };
 use hpm_pool_state::{
     AddressBytes, CustodyKind, HookPolicy, PoolKindTag, SolidlyCurveKind, TokenFlags, UniV4PoolKey,
@@ -714,6 +717,15 @@ fn delta_sync_topic0s_cover_all_nine_families_and_factory_creations() {
 
 #[tokio::test]
 async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
+    nine_family_creations_and_reorg(NonLogRefreshMode::EveryBlock).await;
+}
+
+#[tokio::test]
+async fn nine_family_creations_and_reorg_when_refreshing_only_published_blocks() {
+    nine_family_creations_and_reorg(NonLogRefreshMode::PublishedBlockOnly).await;
+}
+
+async fn nine_family_creations_and_reorg(mode: NonLogRefreshMode) {
     let base_ts = 1_795_000_000u64;
     let expiry = base_ts + 86_400;
     let v4_key = UniV4PoolKey {
@@ -1137,6 +1149,7 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
 
     // 2. Sync forward to block 1001 (Fork A) across all 9 families + 3 watched factories
     let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(mode)
         .with_watched_factories(vec![
             WatchedFactory {
                 address: FACTORY_V2,
@@ -1282,6 +1295,15 @@ async fn nine_family_delta_sync_with_factory_creations_and_reorg_rollback() {
 #[tokio::test]
 async fn w7_incremental_factory_hydration_tracks_subsequent_swaps_pins_unhydrated_watermark_and_rolls_back_inductively()
  {
+    w7_incremental_factory_hydration(NonLogRefreshMode::EveryBlock).await;
+}
+
+#[tokio::test]
+async fn w7_incremental_factory_hydration_when_refreshing_only_published_blocks() {
+    w7_incremental_factory_hydration(NonLogRefreshMode::PublishedBlockOnly).await;
+}
+
+async fn w7_incremental_factory_hydration(mode: NonLogRefreshMode) {
     let base_ts = 1_795_000_000u64;
     let one_e18 = 1_000_000_000_000_000_000u128;
     let h1000 = B256::repeat_byte(0x40);
@@ -1475,6 +1497,7 @@ async fn w7_incremental_factory_hydration_tracks_subsequent_swaps_pins_unhydrate
         .unwrap();
 
     let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(mode)
         .with_watched_factories(vec![
             WatchedFactory {
                 address: FACTORY_V2,
@@ -1533,6 +1556,7 @@ async fn w7_incremental_factory_hydration_tracks_subsequent_swaps_pins_unhydrate
     assert_eq!(replayed.uni_v2.reserve1[1], 42_000_000);
 
     let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(mode)
         .with_watched_factories(vec![
             WatchedFactory {
                 address: FACTORY_V2,
@@ -1666,6 +1690,15 @@ fn seed_curve_pool_calls(rpc: &mut MockRpc, block_hash: B256, pool: Address) {
 
 #[tokio::test]
 async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_five_advances() {
+    w7b_curve_ng_five_creations(NonLogRefreshMode::EveryBlock).await;
+}
+
+#[tokio::test]
+async fn w7b_curve_ng_five_creations_when_refreshing_only_published_blocks() {
+    w7b_curve_ng_five_creations(NonLogRefreshMode::PublishedBlockOnly).await;
+}
+
+async fn w7b_curve_ng_five_creations(mode: NonLogRefreshMode) {
     let base_ts = 1_750_000_000u64;
     let one_e18 = 1_000_000_000_000_000_000u128;
     let h1000 = B256::repeat_byte(0x30);
@@ -1913,6 +1946,7 @@ async fn w7b_curve_ng_five_creations_partial_hydration_pins_watermark_and_full_f
         .unwrap();
 
     let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(mode)
         .with_watched_factories(vec![
             WatchedFactory {
                 address: factory_partial,
