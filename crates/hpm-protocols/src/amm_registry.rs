@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
 use alloy_primitives::{Address, address};
@@ -3344,30 +3345,140 @@ pub const fn distinct_protocol_family_count() -> usize {
     count
 }
 
+const CHAIN_SLOT_COUNT: usize = 4;
+
+/// Maps each supported [`Chain`] variant to its fixed slot in [`AmmVenueIndex::chains`].
+///
+/// Exhaustive match ensures adding a new [`Chain`] fails to compile rather than panicking or
+/// silently missing an entry.
+#[inline]
+const fn chain_slot(chain: Chain) -> usize {
+    match chain {
+        Chain::EthereumMainnet => 0,
+        Chain::Base => 1,
+        Chain::Optimism => 2,
+        Chain::ArbitrumOne => 3,
+    }
+}
+
+/// Fast zero-dependency multiplicative hasher for static compile-time [`AMM_VENUES`] tables.
+///
+/// All keys originate strictly from the 145 compile-time entries in [`AMM_VENUES`], built once
+/// into a read-only `OnceLock`, so randomized cryptographic `SipHash` protection is unnecessary.
+#[derive(Default)]
+struct VenueBuildHasher;
+
+impl BuildHasher for VenueBuildHasher {
+    type Hasher = VenueHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        VenueHasher {
+            state: VenueHasher::K,
+        }
+    }
+}
+
+struct VenueHasher {
+    state: u64,
+}
+
+impl VenueHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    const fn mix(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for VenueHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state ^ (self.state >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_ne_bytes(chunk));
+        }
+        if !tail.is_empty() {
+            let mut padded = [0u8; 8];
+            if let Some(dst) = padded.get_mut(..tail.len()) {
+                dst.copy_from_slice(tail);
+            }
+            self.mix(u64::from_ne_bytes(padded));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(u64::try_from(i).unwrap_or(u64::MAX));
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, VenueBuildHasher>;
+
 /// Per-chain pre-indexed O(1) lookup tables built lazily once from [`AMM_VENUES`].
 #[derive(Default)]
 struct ChainVenueIndex {
-    by_factory: HashMap<Address, &'static AmmVenueDescriptor>,
-    router_by_venue_exact: HashMap<(u8, Address), Address>,
-    router_by_protocol_fallback: HashMap<u8, Address>,
-    router_by_venue_wire: HashMap<(u8, Address, u8), Address>,
-    router_by_protocol_wire: HashMap<(u8, u8), Option<Address>>,
-    factory_registry_by_protocol_wire: HashMap<(u8, u8), Address>,
+    by_factory: FastMap<Address, &'static AmmVenueDescriptor>,
+    by_factory_all: FastMap<Address, Box<[&'static AmmVenueDescriptor]>>,
+    router_by_venue_exact: FastMap<(u8, Address), Address>,
+    router_by_protocol_fallback: FastMap<u8, Address>,
+    router_by_venue_wire: FastMap<(u8, Address, u8), Address>,
+    router_by_protocol_wire: FastMap<(u8, u8), Option<Address>>,
+    factory_registry_by_protocol_wire: FastMap<(u8, u8), Address>,
 }
 
 struct AmmVenueIndex {
-    by_chain: HashMap<u64, ChainVenueIndex>,
+    chains: [ChainVenueIndex; CHAIN_SLOT_COUNT],
 }
 
 impl AmmVenueIndex {
     fn build() -> Self {
-        let mut by_chain: HashMap<u64, ChainVenueIndex> = HashMap::new();
+        let mut chains: [ChainVenueIndex; CHAIN_SLOT_COUNT] =
+            std::array::from_fn(|_| ChainVenueIndex::default());
+        let mut by_factory_vecs: [FastMap<Address, Vec<&'static AmmVenueDescriptor>>;
+            CHAIN_SLOT_COUNT] = std::array::from_fn(|_| FastMap::default());
+
         for desc in AMM_VENUES {
-            let entry = by_chain.entry(desc.chain.chain_id().0).or_default();
+            let slot = chain_slot(desc.chain);
+            let Some(entry) = chains.get_mut(slot) else {
+                continue;
+            };
             entry
                 .by_factory
                 .entry(desc.factory_or_vault)
                 .or_insert(desc);
+            if let Some(factory_vecs) = by_factory_vecs.get_mut(slot) {
+                factory_vecs
+                    .entry(desc.factory_or_vault)
+                    .or_default()
+                    .push(desc);
+            }
 
             if is_executable_descriptor(desc) {
                 let proto = desc.protocol_id.as_u8();
@@ -3407,11 +3518,20 @@ impl AmmVenueIndex {
                 }
             }
         }
-        Self { by_chain }
+
+        for (entry, factory_vecs) in chains.iter_mut().zip(by_factory_vecs) {
+            entry.by_factory_all = factory_vecs
+                .into_iter()
+                .map(|(addr, vec)| (addr, vec.into_boxed_slice()))
+                .collect();
+        }
+
+        Self { chains }
     }
 
+    #[inline]
     fn for_chain(&self, chain: Chain) -> Option<&ChainVenueIndex> {
-        self.by_chain.get(&chain.chain_id().0)
+        self.chains.get(chain_slot(chain))
     }
 }
 
@@ -3433,6 +3553,19 @@ pub fn venue_by_factory_indexed(
         .by_factory
         .get(&factory_or_vault)
         .copied()
+}
+
+/// O(1) runtime-indexed counterpart to [`venues_by_factory`], returning every verified AMM venue
+/// anchored at `(chain, factory_or_vault)` in canonical [`AMM_VENUES`] order.
+#[must_use]
+pub fn venues_by_factory_indexed(
+    chain: Chain,
+    factory_or_vault: Address,
+) -> &'static [&'static AmmVenueDescriptor] {
+    venue_index()
+        .for_chain(chain)
+        .and_then(|idx| idx.by_factory_all.get(&factory_or_vault))
+        .map_or(&[], AsRef::as_ref)
 }
 
 /// O(1) runtime-indexed counterpart to [`router_for_venue`].
@@ -3676,11 +3809,64 @@ mod tests {
                 factory_registry_for_protocol_wire(chain, proto, wire),
                 factory_registry_for_protocol_wire_indexed(chain, proto, wire),
             );
+            let linear_all: Vec<_> = venues_by_factory(chain, anchor)
+                .map(|v| (v.protocol_id, v.factory_or_vault, v.wire_abi, v.router))
+                .collect();
+            let indexed_all: Vec<_> = venues_by_factory_indexed(chain, anchor)
+                .iter()
+                .map(|v| (v.protocol_id, v.factory_or_vault, v.wire_abi, v.router))
+                .collect();
+            assert_eq!(linear_all, indexed_all);
         }
         // Verify cross-chain miss parity as well.
         assert_eq!(
             venue_by_factory(Chain::Optimism, unknown_anchor).is_some(),
             venue_by_factory_indexed(Chain::Optimism, unknown_anchor).is_some()
+        );
+        assert!(
+            venues_by_factory_indexed(Chain::Optimism, unknown_anchor).is_empty(),
+            "unknown anchor must resolve to an empty venue slice"
+        );
+    }
+
+    #[test]
+    fn venues_by_factory_indexed_matches_linear_iterator_for_all_chains_and_anchors() {
+        let unknown_anchors = [
+            Address::ZERO,
+            Address::repeat_byte(0x42),
+            Address::repeat_byte(0xee),
+        ];
+        let mut all_anchors: Vec<Address> = AMM_VENUES
+            .iter()
+            .map(|desc| desc.factory_or_vault)
+            .collect();
+        all_anchors.extend_from_slice(&unknown_anchors);
+        all_anchors.sort();
+        all_anchors.dedup();
+
+        let mut total_matched = 0usize;
+        for chain in Chain::ALL {
+            for &anchor in &all_anchors {
+                let expected: Vec<*const AmmVenueDescriptor> = venues_by_factory(chain, anchor)
+                    .map(std::ptr::from_ref)
+                    .collect();
+                let actual: Vec<*const AmmVenueDescriptor> =
+                    venues_by_factory_indexed(chain, anchor)
+                        .iter()
+                        .copied()
+                        .map(std::ptr::from_ref)
+                        .collect();
+                assert_eq!(
+                    expected, actual,
+                    "venues_by_factory_indexed mismatch for chain={chain:?} anchor={anchor:#x}"
+                );
+                total_matched += actual.len();
+            }
+        }
+        assert_eq!(
+            total_matched,
+            AMM_VENUES.len(),
+            "venues_by_factory_indexed must cover every descriptor in AMM_VENUES"
         );
     }
 
