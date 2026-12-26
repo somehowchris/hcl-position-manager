@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::thread;
 
+use hpm_cli::workspace::WorkspaceRegistries;
 use sha2::{Digest as _, Sha256};
 
 /// Map of paths relative to `apps/docs/` -> exact UTF-8 file contents produced by Stage 1.
@@ -92,16 +94,92 @@ pub(super) fn insert_unique(
     Ok(())
 }
 
+fn join_scoped<T>(
+    handle: thread::ScopedJoinHandle<'_, Result<T, String>>,
+    stage: &str,
+) -> Result<T, String> {
+    handle
+        .join()
+        .map_err(|_| format!("docs generator thread '{stage}' panicked"))?
+}
+
+fn merge_unique(target: &mut GeneratedFiles, source: GeneratedFiles) -> Result<(), String> {
+    for (key, content) in source {
+        insert_unique(target, key, content)?;
+    }
+    Ok(())
+}
+
+/// Runs all non-`crates` Stage-1 generators while loading [`WorkspaceRegistries`] once and
+/// overlapping static generators (`hcl`, `theme`, `openapi`) with `cli` and `protocols`.
+fn collect_non_crates_files(
+    workspace_root: &Path,
+) -> Result<(Vec<String>, GeneratedFiles), String> {
+    let (cli_entries, cli_files, protocols_files, static_files) =
+        thread::scope(|outer| -> Result<_, String> {
+            let static_handle = outer.spawn(|| {
+                let mut out = GeneratedFiles::new();
+                hcl::generate(&mut out)?;
+                theme::generate(workspace_root, &mut out)?;
+                openapi::generate(workspace_root, &mut out)?;
+                Ok::<_, String>(out)
+            });
+
+            let regs_res = WorkspaceRegistries::load(Some(workspace_root))
+                .map_err(|e| format!("failed loading workspace registries: {e}"));
+
+            let (cli_and_protocols, static_res) = match regs_res {
+                Ok(regs) => {
+                    let inner_res = thread::scope(|inner| {
+                        let protocols_handle = inner.spawn(|| {
+                            let mut out = GeneratedFiles::new();
+                            protocols::generate(workspace_root, &regs, &mut out)?;
+                            Ok::<_, String>(out)
+                        });
+                        let mut cli_out = GeneratedFiles::new();
+                        let cli_res = cli::generate(workspace_root, &regs, &mut cli_out)
+                            .map(|entries| (entries, cli_out));
+                        let protocols_res = join_scoped(protocols_handle, "protocols");
+                        (cli_res, protocols_res)
+                    });
+                    let static_res = join_scoped(static_handle, "static docs");
+                    (Ok(inner_res), static_res)
+                }
+                Err(err) => {
+                    let static_res = join_scoped(static_handle, "static docs");
+                    (Err(err), static_res)
+                }
+            };
+
+            let (cli_res, protocols_res) = cli_and_protocols?;
+            let (cli_entries, cli_files) = cli_res?;
+            let static_files = static_res?;
+            let protocols_files = protocols_res?;
+            Ok((cli_entries, cli_files, protocols_files, static_files))
+        })?;
+
+    let mut files = GeneratedFiles::new();
+    merge_unique(&mut files, cli_files)?;
+    merge_unique(&mut files, static_files)?;
+    merge_unique(&mut files, protocols_files)?;
+    Ok((cli_entries, files))
+}
+
 #[expect(clippy::redundant_pub_crate, reason = "shared across docs submodules")]
 pub(super) fn collect_generated_files(workspace_root: &Path) -> Result<GeneratedFiles, String> {
-    let mut files = GeneratedFiles::new();
+    let ((cli_entries, mut files), (crate_entries, crates_files)) =
+        thread::scope(|scope| -> Result<_, String> {
+            let crates_handle = scope.spawn(|| {
+                let mut out = GeneratedFiles::new();
+                let entries = crates::generate(workspace_root, &mut out)?;
+                Ok::<_, String>((entries, out))
+            });
+            let non_crates_res = collect_non_crates_files(workspace_root);
+            let crates_res = join_scoped(crates_handle, "crates");
+            Ok((non_crates_res?, crates_res?))
+        })?;
 
-    let cli_entries = cli::generate(workspace_root, &mut files)?;
-    hcl::generate(&mut files)?;
-    protocols::generate(workspace_root, &mut files)?;
-    theme::generate(workspace_root, &mut files)?;
-    let crate_entries = crates::generate(workspace_root, &mut files)?;
-    openapi::generate(workspace_root, &mut files)?;
+    merge_unique(&mut files, crates_files)?;
 
     let sidebar_ts = render_sidebar_ts(&cli_entries, &crate_entries);
     insert_unique(&mut files, String::from("sidebar-generated.ts"), sidebar_ts)?;
@@ -271,7 +349,14 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchIndexing, page_frontmatter};
+    use std::path::Path;
+
+    use hpm_cli::workspace::WorkspaceRegistries;
+
+    use super::{
+        GeneratedFiles, SearchIndexing, cli, collect_non_crates_files, hcl, merge_unique, openapi,
+        page_frontmatter, protocols, theme,
+    };
 
     #[test]
     fn page_frontmatter_turns_off_ask_ai() {
@@ -289,6 +374,47 @@ mod tests {
             page_frontmatter("T", None, SearchIndexing::Unindexed),
             "---\ntitle: T\nshowAskAi: false\nsearchPriority: 0\n---\n\n",
             "kept out of search"
+        );
+    }
+
+    #[test]
+    fn merge_unique_rejects_duplicate_paths() {
+        let mut target = GeneratedFiles::new();
+        target.insert(String::from("a.mdx"), String::from("one"));
+        let mut source = GeneratedFiles::new();
+        source.insert(String::from("a.mdx"), String::from("two"));
+        let err = merge_unique(&mut target, source).expect_err("duplicate path fails closed");
+        assert!(
+            err.contains("duplicate generated docs file path collision"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn collect_non_crates_files_matches_sequential_generation() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives under workspace root");
+
+        let (par_cli_entries, par_files) =
+            collect_non_crates_files(workspace_root).expect("parallel non-crates generation");
+
+        let regs = WorkspaceRegistries::load(Some(workspace_root)).expect("load registries");
+        let mut seq_files = GeneratedFiles::new();
+        let seq_cli_entries =
+            cli::generate(workspace_root, &regs, &mut seq_files).expect("sequential cli");
+        hcl::generate(&mut seq_files).expect("sequential hcl");
+        protocols::generate(workspace_root, &regs, &mut seq_files).expect("sequential protocols");
+        theme::generate(workspace_root, &mut seq_files).expect("sequential theme");
+        openapi::generate(workspace_root, &mut seq_files).expect("sequential openapi");
+
+        assert_eq!(
+            par_cli_entries, seq_cli_entries,
+            "CLI sidebar entries match sequential order"
+        );
+        assert_eq!(
+            par_files, seq_files,
+            "parallel non-crates Stage-1 files are bit-exact with sequential generation"
         );
     }
 }

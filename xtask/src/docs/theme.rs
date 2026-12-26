@@ -5,7 +5,8 @@
 //! The rustdoc bar cannot load that file, so its four colours are spliced into a marked region
 //! of `rustdoc/head.html` and inlined into the generated `/rustdoc/index.html`.
 
-use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -114,36 +115,27 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
 fn parse_palette(source: &str) -> Result<Palette, String> {
     let clean = strip_comments(source)?;
     let layer = layer_body(&clean, TOKEN_LAYER)?;
-    let root = rule_bodies(layer, |prelude| {
-        matches!(prelude, ":root" | r#"[data-night="true"], :root"#)
-    })?
-    .into_iter()
-    .find(|body| body.contains(TOKEN_BLOCK_MARKER))
-    .ok_or_else(|| {
+    let rules = scan_layer_rules(layer)?;
+    let root = rules.root.ok_or_else(|| {
         format!("no `:root` block in `@layer {TOKEN_LAYER}` declares `{TOKEN_BLOCK_MARKER}`")
     })?;
     // Without the dark rules, the CTA aliases would silently lose their dark half.
-    let lookalikes = rule_bodies(layer, |prelude| {
-        prelude.contains("data-scheme")
-            && prelude.contains("dark")
-            && !is_dark_scheme_selector(prelude)
-    })?;
-    if !lookalikes.is_empty() {
+    if rules.lookalikes > 0 {
         return Err(format!(
             "{} rule(s) in `@layer {TOKEN_LAYER}` name `data-scheme` and `dark` but are not `{DARK_SELECTOR}`; the generator reads dark overrides only from that selector, so extend `is_dark_scheme_selector` (selector renamed?)",
-            lookalikes.len()
+            rules.lookalikes
         ));
     }
-    let dark_rules = rule_bodies(layer, is_dark_scheme_selector)?;
-    if dark_rules.is_empty() {
+    if rules.dark_rules.is_empty() {
         return Err(format!(
             "no `{DARK_SELECTOR}` rule in `@layer {TOKEN_LAYER}`; the dark half of the CTA aliases comes from it (selector renamed?)"
         ));
     }
-    let dark = dark_rules.join(";");
+    let dark = rules.dark_rules.join(";");
 
-    let tokens = parse_tokens(&declarations(root)?)?;
-    let aliases = fold_aliases(root, &dark, &tokens)?;
+    let root_decls = declarations(root)?;
+    let tokens = parse_tokens(&root_decls)?;
+    let aliases = fold_aliases(&root_decls, &dark, &tokens)?;
     let palette = Palette { tokens, aliases };
     for (variable, token) in BAR_TOKENS {
         if palette.get(token).is_none() {
@@ -159,43 +151,58 @@ fn parse_palette(source: &str) -> Result<Palette, String> {
 /// backslash escapes). Emits a single space for each removed comment so adjacent tokens never
 /// merge, and fails closed on an unterminated comment (`#582` #10).
 pub(super) fn strip_comments(source: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(ch) = chars.next() {
-        if let Some(open) = quote {
-            out.push(ch);
-            if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut copy_start = 0_usize;
+    let mut i = 0_usize;
+
+    while let Some(rest) = bytes.get(i..) {
+        let Some(offset) = rest.iter().position(|&b| matches!(b, b'"' | b'\'' | b'/')) else {
+            break;
+        };
+        i = i.saturating_add(offset);
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        match b {
+            b'"' | b'\'' => {
+                let open = b;
+                i = i.saturating_add(1);
+                while let Some(qrest) = bytes.get(i..) {
+                    let Some(qoff) = qrest.iter().position(|&c| c == open || c == b'\\') else {
+                        i = len;
+                        break;
+                    };
+                    i = i.saturating_add(qoff);
+                    if bytes.get(i) == Some(&b'\\') {
+                        i = i.saturating_add(2).min(len);
+                    } else {
+                        i = i.saturating_add(1);
+                        break;
+                    }
                 }
-            } else if ch == open {
-                quote = None;
             }
-            continue;
-        }
-        if matches!(ch, '"' | '\'') {
-            quote = Some(ch);
-            out.push(ch);
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'*') {
-            let _ = chars.next();
-            let mut closed = false;
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    let _ = chars.next();
-                    closed = true;
-                    break;
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => {
+                if let Some(chunk) = source.get(copy_start..i) {
+                    out.push_str(chunk);
                 }
+                out.push(' ');
+                let body_start = i.saturating_add(2);
+                let Some(rel_end) = source.get(body_start..).and_then(|s| s.find("*/")) else {
+                    return Err(String::from("unterminated `/*` comment"));
+                };
+                i = body_start.saturating_add(rel_end).saturating_add(2);
+                copy_start = i;
             }
-            if !closed {
-                return Err(String::from("unterminated `/*` comment"));
+            _ => {
+                i = i.saturating_add(1);
             }
-            out.push(' ');
-            continue;
         }
-        out.push(ch);
+    }
+
+    if let Some(tail) = source.get(copy_start..) {
+        out.push_str(tail);
     }
     Ok(out)
 }
@@ -203,10 +210,16 @@ pub(super) fn strip_comments(source: &str) -> Result<String, String> {
 /// Byte index of the `}` that closes the block whose body starts at `body_start`.
 fn block_end(text: &str, body_start: usize) -> Result<usize, String> {
     let mut depth = 0_usize;
-    for (idx, ch) in text.get(body_start..).unwrap_or("").char_indices() {
-        match ch {
-            '{' => depth = depth.saturating_add(1),
-            '}' => match depth.checked_sub(1) {
+    for (idx, &b) in text
+        .as_bytes()
+        .get(body_start..)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        match b {
+            b'{' => depth = depth.saturating_add(1),
+            b'}' => match depth.checked_sub(1) {
                 Some(outer) => depth = outer,
                 None => return Ok(body_start.saturating_add(idx)),
             },
@@ -239,38 +252,65 @@ fn layer_body<'a>(source: &'a str, layer: &str) -> Result<&'a str, String> {
 /// True for [`DARK_SELECTOR`] in any quote style (or none), with any whitespace, and with or
 /// without a `:root` qualifier.
 fn is_dark_scheme_selector(prelude: &str) -> bool {
-    let bare: String = prelude
+    if !prelude.contains("data-scheme") || !prelude.contains("dark") {
+        return false;
+    }
+    let stripped = prelude
         .chars()
-        .filter(|c| !(c.is_whitespace() || matches!(c, '"' | '\'')))
-        .collect();
-    bare.strip_prefix(":root").unwrap_or(&bare) == "[data-scheme=dark]"
+        .filter(|c| !(c.is_whitespace() || matches!(c, '"' | '\'')));
+    stripped.clone().eq("[data-scheme=dark]".chars())
+        || stripped.eq(":root[data-scheme=dark]".chars())
 }
 
-/// Every top-level rule body inside `layer` whose whitespace-collapsed selector satisfies
-/// `matches`, in source order. Nested rules (such as those inside `@media`) are not descended into.
-fn rule_bodies(layer: &str, matches: impl Fn(&str) -> bool) -> Result<Vec<&str>, String> {
-    let mut bodies = Vec::new();
+struct LayerRules<'a> {
+    root: Option<&'a str>,
+    lookalikes: usize,
+    dark_rules: Vec<&'a str>,
+}
+
+/// Scans top-level rule bodies inside `layer` once, extracting the palette `:root` block,
+/// dark-scheme override bodies, and any lookalike dark selectors. Nested rules (such as those
+/// inside `@media`) are not descended into.
+fn scan_layer_rules(layer: &str) -> Result<LayerRules<'_>, String> {
+    let mut out = LayerRules {
+        root: None,
+        lookalikes: 0,
+        dark_rules: Vec::new(),
+    };
     let mut pos = 0_usize;
     while let Some(rest) = layer.get(pos..) {
         let Some(stop) = rest.find(['{', ';', '}']) else {
             break;
         };
         let prelude = rest.get(..stop).unwrap_or("");
-        match rest.get(stop..).and_then(|s| s.chars().next()) {
-            Some('{') => {
+        match rest.as_bytes().get(stop) {
+            Some(&b'{') => {
                 let body_start = pos.saturating_add(stop).saturating_add(1);
                 let end = block_end(layer, body_start)
                     .map_err(|e| format!("`{}`: {e}", collapse_whitespace(prelude)))?;
-                if matches(&collapse_whitespace(prelude)) {
-                    bodies.push(layer.get(body_start..end).unwrap_or(""));
+                let body = layer.get(body_start..end).unwrap_or("");
+                let collapsed = collapse_whitespace(prelude);
+                if out.root.is_none()
+                    && matches!(
+                        collapsed.as_str(),
+                        ":root" | r#"[data-night="true"], :root"#
+                    )
+                    && body.contains(TOKEN_BLOCK_MARKER)
+                {
+                    out.root = Some(body);
+                }
+                if is_dark_scheme_selector(&collapsed) {
+                    out.dark_rules.push(body);
+                } else if collapsed.contains("data-scheme") && collapsed.contains("dark") {
+                    out.lookalikes = out.lookalikes.saturating_add(1);
                 }
                 pos = end.saturating_add(1);
             }
-            Some(';') => pos = pos.saturating_add(stop).saturating_add(1),
+            Some(&b';') => pos = pos.saturating_add(stop).saturating_add(1),
             _ => return Err(String::from("unbalanced `}` in a cascade layer")),
         }
     }
-    Ok(bodies)
+    Ok(out)
 }
 
 /// Splits `text` at every `sep` outside `()`, `[]` and `{}`. Fails on unbalanced brackets.
@@ -278,19 +318,39 @@ fn split_top_level(text: &str, sep: char) -> Result<Vec<&str>, String> {
     let mut parts = Vec::new();
     let mut depth = 0_usize;
     let mut start = 0_usize;
-    for (idx, ch) in text.char_indices() {
-        match ch {
-            '(' | '[' | '{' => depth = depth.saturating_add(1),
-            ')' | ']' | '}' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| format!("unbalanced `{ch}` in `{}`", text.trim()))?;
+    if let Ok(sep_byte) = u8::try_from(u32::from(sep))
+        && sep_byte.is_ascii()
+    {
+        for (idx, &b) in text.as_bytes().iter().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth = depth.saturating_add(1),
+                b')' | b']' | b'}' => {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        format!("unbalanced `{}` in `{}`", char::from(b), text.trim())
+                    })?;
+                }
+                c if c == sep_byte && depth == 0 => {
+                    parts.push(text.get(start..idx).unwrap_or(""));
+                    start = idx.saturating_add(1);
+                }
+                _ => {}
             }
-            c if c == sep && depth == 0 => {
-                parts.push(text.get(start..idx).unwrap_or(""));
-                start = idx.saturating_add(c.len_utf8());
+        }
+    } else {
+        for (idx, ch) in text.char_indices() {
+            match ch {
+                '(' | '[' | '{' => depth = depth.saturating_add(1),
+                ')' | ']' | '}' => {
+                    depth = depth
+                        .checked_sub(1)
+                        .ok_or_else(|| format!("unbalanced `{ch}` in `{}`", text.trim()))?;
+                }
+                c if c == sep && depth == 0 => {
+                    parts.push(text.get(start..idx).unwrap_or(""));
+                    start = idx.saturating_add(c.len_utf8());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if depth != 0 {
@@ -329,7 +389,7 @@ fn declarations(body: &str) -> Result<Vec<(&str, &str)>, String> {
 
 /// The `light-dark()` declarations of the palette block. Fails on a duplicate name.
 fn parse_tokens(decls: &[(&str, &str)]) -> Result<Vec<PaletteToken>, String> {
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::with_capacity(decls.len());
     let mut tokens = Vec::new();
     for &(name, value) in decls {
         if !seen.insert(name) {
@@ -362,14 +422,23 @@ fn light_dark_halves(value: &str) -> Result<Option<(String, String)>, String> {
             collapse_whitespace(value)
         )),
         [light, dark] => Ok(Some((
-            prefix_var_references(&collapse_whitespace(light)),
-            prefix_var_references(&collapse_whitespace(dark)),
+            normalize_light_dark_half(light),
+            normalize_light_dark_half(dark),
         ))),
         parts => Err(format!(
             "`light-dark()` takes exactly 2 arguments, found {} in `{}`",
             parts.len(),
             collapse_whitespace(value)
         )),
+    }
+}
+
+fn normalize_light_dark_half(half: &str) -> String {
+    let collapsed = collapse_whitespace(half);
+    if collapsed.contains("var(--") {
+        prefix_var_references(&collapsed)
+    } else {
+        collapsed
     }
 }
 
@@ -383,31 +452,115 @@ fn plain_var_target(value: &str) -> Option<&str> {
     is_ident.then_some(name)
 }
 
-/// Resolves [`ALIASES`]: each must be a plain `var(--token)` in the palette block, and its dark
-/// half follows a plain `var(--token)` override in the dark rules, which a
-/// [`DarkOverride::Required`] alias must have.
-fn fold_aliases(
-    root: &str,
-    dark: &str,
-    tokens: &[PaletteToken],
-) -> Result<Vec<PaletteToken>, String> {
-    let root_decls = declarations(root)?;
-    let dark_decls = declarations(dark)?;
-    // Also expose plain references (including chains such as signal-ink →
-    // tone-signal-fg → tone-signal-border). Only carry aliases rooted in
-    // palette colours. Shadows, geometry and component CSS stay private.
-    let mut aliases = Vec::new();
-    let mut known: BTreeSet<_> = tokens.iter().map(|token| token.name.as_str()).collect();
-    loop {
-        let before = known.len();
-        for &(name, value) in &root_decls {
-            if ALIASES.iter().any(|(alias, _)| name == *alias) || known.contains(name) {
-                continue;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasPassState {
+    Unvisited,
+    Visiting,
+    Unresolved,
+    Resolved(usize),
+}
+
+fn is_special_alias(name: &str) -> bool {
+    ALIASES.iter().any(|(alias, _)| name == *alias)
+}
+
+/// Computes the exact fixed-point resolution pass index for every candidate alias in `O(N)`
+/// via iterative DFS memoization.
+///
+/// In the fixed-point loop over `root_decls`, a candidate pointing at a base token resolves in
+/// pass 1; a candidate at index `i` pointing at candidate `j` resolves in `pass(j)` when `j < i`
+/// (already inserted earlier in the same pass) and `pass(j) + 1` when `j > i`.
+fn compute_alias_passes(
+    candidates: &[(&str, &str)],
+    candidate_idx: &HashMap<&str, usize>,
+    base_tokens: &HashSet<&str>,
+) -> (Vec<AliasPassState>, usize, usize) {
+    let mut states = vec![AliasPassState::Unvisited; candidates.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut max_pass = 0_usize;
+    let mut resolved_count = 0_usize;
+
+    for start in 0..candidates.len() {
+        if states.get(start) != Some(&AliasPassState::Unvisited) {
+            continue;
+        }
+        stack.clear();
+        let mut cur = start;
+        let resolved_anchor: Option<(usize, usize)> = loop {
+            match states.get(cur).copied() {
+                Some(AliasPassState::Unvisited) => {
+                    if let Some(slot) = states.get_mut(cur) {
+                        *slot = AliasPassState::Visiting;
+                    }
+                    stack.push(cur);
+                    let Some(&(_, target)) = candidates.get(cur) else {
+                        break None;
+                    };
+                    if base_tokens.contains(target) {
+                        let _ = stack.pop();
+                        if let Some(slot) = states.get_mut(cur) {
+                            *slot = AliasPassState::Resolved(1);
+                        }
+                        max_pass = max_pass.max(1);
+                        resolved_count = resolved_count.saturating_add(1);
+                        break Some((cur, 1));
+                    }
+                    if let Some(&next) = candidate_idx.get(target) {
+                        cur = next;
+                    } else {
+                        break None;
+                    }
+                }
+                Some(AliasPassState::Resolved(target_pass)) => {
+                    break Some((cur, target_pass));
+                }
+                Some(AliasPassState::Visiting | AliasPassState::Unresolved) | None => {
+                    break None;
+                }
             }
-            if let Some(target) = plain_var_target(value)
-                && known.contains(target)
+        };
+
+        if let Some((mut child_idx, mut child_pass)) = resolved_anchor {
+            while let Some(parent_idx) = stack.pop() {
+                let parent_pass = if child_idx < parent_idx {
+                    child_pass
+                } else {
+                    child_pass.saturating_add(1)
+                };
+                if let Some(slot) = states.get_mut(parent_idx) {
+                    *slot = AliasPassState::Resolved(parent_pass);
+                }
+                max_pass = max_pass.max(parent_pass);
+                resolved_count = resolved_count.saturating_add(1);
+                child_idx = parent_idx;
+                child_pass = parent_pass;
+            }
+        } else {
+            while let Some(node) = stack.pop() {
+                if let Some(slot) = states.get_mut(node) {
+                    *slot = AliasPassState::Unresolved;
+                }
+            }
+        }
+    }
+
+    (states, max_pass, resolved_count)
+}
+
+/// Emits resolved candidate aliases in exact `(pass, source_index)` ascending order in `O(N)` via
+/// counting-sort bucketing.
+fn emit_resolved_aliases(
+    candidates: &[(&str, &str)],
+    states: &[AliasPassState],
+    max_pass: usize,
+    resolved_count: usize,
+    aliases: &mut Vec<PaletteToken>,
+) {
+    if max_pass == 1 {
+        for (idx, &state) in states.iter().enumerate() {
+            if matches!(state, AliasPassState::Resolved(_))
+                && let Some(&(name, target)) = candidates.get(idx)
             {
-                known.insert(name);
                 let reference = format!("var(--gl-{target})");
                 aliases.push(PaletteToken {
                     name: name.to_owned(),
@@ -416,14 +569,86 @@ fn fold_aliases(
                 });
             }
         }
-        if before == known.len() {
-            break;
+    } else if max_pass > 1 {
+        let mut counts = vec![0_usize; max_pass];
+        for &state in states {
+            if let AliasPassState::Resolved(pass) = state
+                && let Some(slot) = counts.get_mut(pass.saturating_sub(1))
+            {
+                *slot = slot.saturating_add(1);
+            }
+        }
+        let mut next_offset = 0_usize;
+        for count in &mut counts {
+            let start = next_offset;
+            next_offset = next_offset.saturating_add(*count);
+            *count = start;
+        }
+        let mut ordered = vec![0_usize; resolved_count];
+        for (idx, &state) in states.iter().enumerate() {
+            if let AliasPassState::Resolved(pass) = state
+                && let Some(cursor) = counts.get_mut(pass.saturating_sub(1))
+            {
+                if let Some(dst) = ordered.get_mut(*cursor) {
+                    *dst = idx;
+                }
+                *cursor = cursor.saturating_add(1);
+            }
+        }
+        for idx in ordered {
+            if let Some(&(name, target)) = candidates.get(idx) {
+                let reference = format!("var(--gl-{target})");
+                aliases.push(PaletteToken {
+                    name: name.to_owned(),
+                    light: reference.clone(),
+                    dark: reference,
+                });
+            }
         }
     }
+}
+
+/// Resolves [`ALIASES`] and plain palette alias chains in `O(N)` via iterative DFS pass-index
+/// memoization, preserving the exact emission order and cycle/missing-ref semantics of iterative
+/// fixed-point folding.
+fn fold_aliases(
+    root_decls: &[(&str, &str)],
+    dark: &str,
+    tokens: &[PaletteToken],
+) -> Result<Vec<PaletteToken>, String> {
+    let dark_decls = declarations(dark)?;
+    let mut base_tokens: HashSet<&str> = HashSet::with_capacity(tokens.len());
+    for token in tokens {
+        base_tokens.insert(token.name.as_str());
+    }
+
+    let candidate_cap = root_decls.len().saturating_sub(tokens.len());
+    let mut candidates: Vec<(&str, &str)> = Vec::with_capacity(candidate_cap);
+    let mut candidate_idx: HashMap<&str, usize> = HashMap::with_capacity(candidate_cap);
+    for &(name, value) in root_decls {
+        if is_special_alias(name) || base_tokens.contains(name) {
+            continue;
+        }
+        if let Some(target) = plain_var_target(value)
+            && let Entry::Vacant(entry) = candidate_idx.entry(name)
+        {
+            entry.insert(candidates.len());
+            candidates.push((name, target));
+        }
+    }
+
+    let (states, max_pass, resolved_count) =
+        compute_alias_passes(&candidates, &candidate_idx, &base_tokens);
+    let mut aliases = Vec::with_capacity(resolved_count.saturating_add(ALIASES.len()));
+    emit_resolved_aliases(&candidates, &states, max_pass, resolved_count, &mut aliases);
+
     for (alias, dark_override) in ALIASES {
-        let light = alias_target(&root_decls, alias, tokens)?
+        let light = alias_target(root_decls, alias, &base_tokens)?
             .ok_or_else(|| format!("missing alias `--{alias}` in the palette block"))?;
-        let dark_target = match (alias_target(&dark_decls, alias, tokens)?, dark_override) {
+        let dark_target = match (
+            alias_target(&dark_decls, alias, &base_tokens)?,
+            dark_override,
+        ) {
             (Some(target), _) => target,
             (None, DarkOverride::Optional) => light,
             (None, DarkOverride::Required) => {
@@ -446,14 +671,14 @@ fn fold_aliases(
 fn alias_target<'a>(
     decls: &[(&'a str, &'a str)],
     alias: &str,
-    tokens: &[PaletteToken],
+    base_tokens: &HashSet<&str>,
 ) -> Result<Option<&'a str>, String> {
     let Some(&(_, value)) = decls.iter().rev().find(|(name, _)| *name == alias) else {
         return Ok(None);
     };
     let target = plain_var_target(value)
         .ok_or_else(|| format!("alias `--{alias}: {value}` is not a plain `var(--token)`"))?;
-    if tokens.iter().any(|token| token.name == target) {
+    if base_tokens.contains(target) {
         Ok(Some(target))
     } else {
         Err(format!(
@@ -463,7 +688,14 @@ fn alias_target<'a>(
 }
 
 fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for (idx, word) in text.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// `var(--x)` -> `var(--gl-x)`.
@@ -473,7 +705,14 @@ fn prefix_var_references(text: &str) -> String {
 
 /// The generated docs palette (`docs/glacier-tokens.generated.css`).
 fn render_tokens_css(palette: &Palette) -> String {
-    let mut out = String::with_capacity(4096);
+    let cap = palette
+        .tokens
+        .len()
+        .saturating_mul(80)
+        .saturating_add(palette.aliases.len().saturating_mul(48))
+        .saturating_add(128)
+        .max(4096);
+    let mut out = String::with_capacity(cap);
     let _ = writeln!(
         out,
         "/* Generated by `cargo run -p xtask -- docs generate` from {TOKENS_SOURCE}. Do not edit. */"
@@ -1002,6 +1241,227 @@ mod tests {
         assert!(
             rustdoc_bar_css(&referencing).is_err(),
             "a token reference cannot reach rustdoc"
+        );
+    }
+
+    fn reference_fixed_point_aliases(
+        root_decls: &[(&str, &str)],
+        tokens: &[PaletteToken],
+    ) -> Vec<PaletteToken> {
+        let mut aliases = Vec::new();
+        let mut known: std::collections::BTreeSet<&str> =
+            tokens.iter().map(|t| t.name.as_str()).collect();
+        loop {
+            let before = known.len();
+            for &(name, value) in root_decls {
+                if ALIASES.iter().any(|(alias, _)| name == *alias) || known.contains(name) {
+                    continue;
+                }
+                if let Some(target) = plain_var_target(value)
+                    && known.contains(target)
+                {
+                    known.insert(name);
+                    let reference = format!("var(--gl-{target})");
+                    aliases.push(PaletteToken {
+                        name: name.to_owned(),
+                        light: reference.clone(),
+                        dark: reference,
+                    });
+                }
+            }
+            if before == known.len() {
+                break;
+            }
+        }
+        aliases
+    }
+
+    fn reference_strip_comments(source: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(source.len());
+        let mut chars = source.chars().peekable();
+        let mut quote: Option<char> = None;
+        while let Some(ch) = chars.next() {
+            if let Some(open) = quote {
+                out.push(ch);
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if ch == open {
+                    quote = None;
+                }
+                continue;
+            }
+            if matches!(ch, '"' | '\'') {
+                quote = Some(ch);
+                out.push(ch);
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'*') {
+                let _ = chars.next();
+                let mut closed = false;
+                while let Some(next) = chars.next() {
+                    if next == '*' && chars.peek() == Some(&'/') {
+                        let _ = chars.next();
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err(String::from("unterminated `/*` comment"));
+                }
+                out.push(' ');
+                continue;
+            }
+            out.push(ch);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn fold_aliases_matches_fixed_point_on_reverse_chains_cycles_and_missing_refs() {
+        let mut body = String::from(
+            "\
+    --canvas: light-dark(oklch(0.96 0.01 82), oklch(0.16 0.02 262));
+    --ink: light-dark(oklch(0.19 0.02 262), oklch(0.96 0.01 84));
+    --line-hair: light-dark(oklch(0.86 0.01 82), oklch(0.30 0.02 262));
+    --glacier: light-dark(oklch(0.43 0.19 264), oklch(0.72 0.13 258));
+    --on-glacier: light-dark(oklch(0.98 0.01 85), oklch(0.97 0.01 84));
+    --glow: 0 0 0 2px var(--glacier);
+",
+        );
+        // Reverse chain of 32 aliases (`--rev-00` -> `--rev-01` -> ... -> `--rev-31` -> `--canvas`).
+        for idx in 0_usize..31 {
+            let _ = writeln!(body, "    --rev-{idx:02}: var(--rev-{:02});", idx + 1);
+        }
+        body.push_str("    --rev-31: var(--canvas);\n");
+        // Mixed forward + backward diamond chain to exercise within-pass propagation.
+        body.push_str(
+            "\
+    --mix-a: var(--mix-b);
+    --mix-b: var(--mix-c);
+    --mix-c: var(--ink);
+    --mix-d: var(--mix-a);
+    --mix-e: var(--mix-b);
+    --mix-f: var(--mix-c);
+    --mix-g: var(--mix-d);
+    --self-cycle: var(--self-cycle);
+    --cyc-a: var(--cyc-b);
+    --cyc-b: var(--cyc-a);
+    --into-cyc: var(--cyc-a);
+    --tri-1: var(--tri-2);
+    --tri-2: var(--tri-3);
+    --tri-3: var(--tri-1);
+    --missing-leaf: var(--does-not-exist);
+    --missing-chain: var(--missing-leaf);
+    --ref-special: var(--cta-bg);
+    --ref-shadow: var(--glow);
+    --cta-bg: var(--glacier);
+    --cta-fg: var(--on-glacier);
+",
+        );
+        let css = format!(
+            "@layer tokens {{\n  :root {{\n{body}  }}\n  [data-scheme=\"dark\"] {{\n    --cta-fg: var(--canvas);\n  }}\n}}\n"
+        );
+
+        let palette = parse_palette(&css).expect("complex alias graph parses");
+        let root_decls = declarations(&body).expect("root declarations parse");
+        let expected_chain = reference_fixed_point_aliases(&root_decls, &palette.tokens);
+        let actual_chain = palette
+            .aliases
+            .get(..palette.aliases.len().saturating_sub(ALIASES.len()))
+            .expect("chain prefix");
+
+        assert_eq!(
+            actual_chain,
+            expected_chain.as_slice(),
+            "O(N) DFS pass-index folding must preserve exact fixed-point emission order"
+        );
+        for excluded in [
+            "self-cycle",
+            "cyc-a",
+            "cyc-b",
+            "into-cyc",
+            "tri-1",
+            "tri-2",
+            "tri-3",
+            "missing-leaf",
+            "missing-chain",
+            "ref-special",
+            "ref-shadow",
+        ] {
+            assert!(
+                !palette.contains(excluded),
+                "unresolved/cyclic/non-palette alias `--{excluded}` must not be emitted"
+            );
+        }
+        assert_eq!(
+            palette
+                .aliases
+                .iter()
+                .rev()
+                .take(2)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cta-fg", "cta-bg"],
+            "special ALIASES remain last in declared order"
+        );
+
+        // Also assert exact alias order parity on the real workspace tokens.css.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/web/src/styles/tokens.css");
+        let real_source = fs::read_to_string(path).expect("tokens.css readable");
+        let clean = strip_comments(&real_source).expect("strip comments");
+        let layer = layer_body(&clean, TOKEN_LAYER).expect("layer body");
+        let rules = scan_layer_rules(layer).expect("scan layer rules");
+        let real_root = rules.root.expect("root block");
+        let real_decls = declarations(real_root).expect("real root decls");
+        let real_palette = parse_palette(&real_source).expect("real palette");
+        let real_expected = reference_fixed_point_aliases(&real_decls, &real_palette.tokens);
+        let real_actual = real_palette
+            .aliases
+            .get(..real_palette.aliases.len().saturating_sub(ALIASES.len()))
+            .expect("real chain aliases");
+        assert_eq!(
+            real_actual,
+            real_expected.as_slice(),
+            "real tokens.css alias emission order matches fixed-point reference"
+        );
+    }
+
+    #[test]
+    fn strip_comments_matches_reference_on_quotes_escapes_utf8_and_errors() {
+        let cases = [
+            "",
+            "a { color: oklch(0.5 0.1 200 / 0.4); }",
+            "/* lead */a/**/b/***/c/* tail */",
+            "/* it's a \"quoted\" comment */ :root { --x: \"/* keep */\"; --y: '/* keep */'; }",
+            "a { content: \"esc \\\" /* keep */ \\\\\"; content: 'esc \\' /* keep */'; }",
+            "/* multi-byte — é */ a { content: \"é /* — */ \\—\"; } /* ok */",
+            "/* a *//* b */--x: 1;",
+            "\"unterminated quote\\",
+        ];
+        for case in cases {
+            assert_eq!(
+                strip_comments(case),
+                reference_strip_comments(case),
+                "bulk strip_comments must match char-by-char reference on: {case:?}"
+            );
+        }
+        for bad in ["/*", "/*/", "a /* unterminated", "a /* * / still open"] {
+            assert_eq!(
+                strip_comments(bad),
+                reference_strip_comments(bad),
+                "unterminated comment must fail identically on: {bad:?}"
+            );
+            assert!(strip_comments(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/web/src/styles/tokens.css");
+        let real_source = fs::read_to_string(path).expect("tokens.css readable");
+        assert_eq!(
+            strip_comments(&real_source),
+            reference_strip_comments(&real_source),
+            "real tokens.css comment stripping must be byte-exact"
         );
     }
 }
