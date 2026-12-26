@@ -3084,8 +3084,10 @@ impl<'a> HclCursor<'a> {
                 let _ = self.parse_ident()?;
                 let saved = self.pos;
                 self.skip_expr_trivia(mode)?;
+                let mut consumed_namespace = false;
                 // Namespaced function call `ns::fn(...)` or direct function call `fn(...)`.
                 while self.peek() == Some(b':') && self.peek_at(1) == Some(b':') {
+                    consumed_namespace = true;
                     self.advance(2);
                     self.skip_expr_trivia(mode)?;
                     let _ = self.parse_ident()?;
@@ -3096,16 +3098,12 @@ impl<'a> HclCursor<'a> {
                     self.skip_func_args()?;
                     return Ok(());
                 }
-                if self.pos != saved {
-                    // Check if we consumed `::` without a `(` -> syntax error.
-                    let between = self.slice(saved, self.pos);
-                    if between.contains("::") {
-                        return Err(syntax_err(
-                            "namespaced function call missing argument list `(...)`",
-                        ));
-                    }
-                    self.pos = saved;
+                if consumed_namespace {
+                    return Err(syntax_err(
+                        "namespaced function call missing argument list `(...)`",
+                    ));
                 }
+                self.pos = saved;
                 Ok(())
             }
             _ => Err(syntax_err("unexpected token in HCL expression")),
@@ -3594,11 +3592,30 @@ const fn is_ascii_ident_continue(b: u8) -> bool {
 }
 
 fn is_unicode_ident_start(ch: char) -> bool {
-    ch == '_' || ch.is_alphabetic()
+    if ch.is_ascii() {
+        return ch.is_ascii_alphabetic() || ch == '_';
+    }
+    let mut buf = [0u8; 4];
+    let encoded: &str = ch.encode_utf8(&mut buf);
+    hcl_edit::Ident::try_new(encoded).is_ok()
 }
 
 fn is_unicode_ident_continue(ch: char) -> bool {
-    ch == '_' || ch == '-' || ch.is_alphanumeric()
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+    }
+    let mut buf = [b'_', 0, 0, 0, 0];
+    let Some(tail) = buf.get_mut(1..) else {
+        return false;
+    };
+    let len = ch.encode_utf8(tail).len().saturating_add(1);
+    let Some(encoded) = buf
+        .get(..len)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+    else {
+        return false;
+    };
+    hcl_edit::Ident::try_new(encoded).is_ok()
 }
 
 fn syntax_err(msg: &str) -> SentinelError {
@@ -5259,6 +5276,161 @@ tail_doc = <<-END
         ];
         for (name, src) in boundary_cases {
             assert_differential_parity(name, src);
+        }
+    }
+
+    #[test]
+    fn differential_parity_comments_with_namespace_colons_and_unicode_continuations() {
+        // P2 #1 regression: comments containing `::` after bare identifiers must never be
+        // mistaken for namespaced function calls.
+        let comment_colons = format!(
+            r#"
+ignored_block_comment = foo /* provider::fn */
+ignored_slash_comment = bar // provider::fn
+ignored_hash_comment  = baz # provider::fn
+ignored_expr_comment  = alpha /* ns::call */ + beta // ns::other
+ignored_call_comment  = fn_call /* a::b */ (1, 2)
+skipped_block "with_comments" {{
+  ref_a = some_ident /* provider::ns::fn */
+  ref_b = other_ident // a::b
+  ref_c = third_ident # c::d
+  arr   = [item_a /* x::y */, item_b // z::w
+  ]
+}}
+{SAMPLE_POLICY_HCL}
+"#
+        );
+        assert_differential_parity("comments_with_namespace_colons", &comment_colons);
+
+        // Actual missing `(` after real namespace operator must still fail with E9100.
+        let real_missing_args = format!("bad_ns = provider::fn\n{SAMPLE_POLICY_HCL}");
+        assert_differential_parity("real_namespace_missing_args", &real_missing_args);
+        let err = parse_protect_policies_hcl(&real_missing_args)
+            .expect_err("bare provider::fn must fail");
+        assert_eq!(err.diag_code(), DiagCode::E9100);
+
+        // P2 #2 regression: decomposed Unicode identifiers (combining marks Mn/Mc, connector
+        // punctuation Pc, non-ASCII digits Nd) in both skipped blocks and protect references.
+        let unicode_ident_hcl = concat!(
+            "skipped_cafe\u{0301} \"label\" {\n",
+            "  combining_mn\u{0301}\u{0308} = 1\n",
+            "  combining_mc_\u{0903} = 2\n",
+            "  connector_pc\u{203F}end = 3\n",
+            "  digit_nd_\u{0660} = 4\n",
+            "  for\u{0301} = 5\n",
+            "}\n",
+            "policy \"protect\" \"cafe\u{0301}_shield\" {\n",
+            "  version      = \"1.0.0\"\n",
+            "  risk_mandate = risk_mandate.guard_cafe\u{0301}\n",
+            "  scope {\n",
+            "    positions       = [position.vault_cafe\u{0301}, position.pool\u{203F}\u{0660}]\n",
+            "    base_currency   = asset.usdc_cafe\u{0301}\n",
+            "    exit_sink_asset = asset.usdc_cafe\u{0301}\n",
+            "    exit_recipient  = \"holder\"\n",
+            "  }\n",
+            "  triggers {\n",
+            "    pool_reserve_drain {\n",
+            "      max_reserve_drain_bps = bps(1500)\n",
+            "    }\n",
+            "  }\n",
+            "}\n",
+        );
+        assert_differential_parity("unicode_combining_and_connector_idents", unicode_ident_hcl);
+        let parsed = parse_protect_policies_hcl(unicode_ident_hcl)
+            .expect("decomposed Unicode identifiers must parse");
+        let policy = parsed.first().expect("one policy");
+        assert_eq!(policy.risk_mandate_ref, "risk_mandate.guard_cafe\u{0301}");
+        assert_eq!(
+            policy.scope.positions,
+            vec![
+                "position.vault_cafe\u{0301}".to_owned(),
+                "position.pool\u{203F}\u{0660}".to_owned(),
+            ]
+        );
+
+        // Combining mark at identifier start is NOT valid XID_Start -> must fail E9100 matching hcl-edit.
+        let invalid_start = format!("\u{0301}bad = 1\n{SAMPLE_POLICY_HCL}");
+        assert_differential_parity("combining_mark_at_ident_start", &invalid_start);
+        assert_eq!(
+            parse_protect_policies_hcl(&invalid_start)
+                .expect_err("combining mark at ident start must fail")
+                .diag_code(),
+            DiagCode::E9100
+        );
+    }
+
+    #[test]
+    fn exhaustive_unicode_ident_predicates_match_hcl_edit() {
+        // Exhaustively verify all 1,112,064 Unicode scalar values match `hcl_edit::Ident::try_new`.
+        let mut buf = [0u8; 4];
+        let mut cont_buf = [b'_', 0, 0, 0, 0];
+        for ch in '\0'..=char::MAX {
+            let start_str: &str = ch.encode_utf8(&mut buf);
+            let expected_start = hcl_edit::Ident::try_new(start_str).is_ok();
+            assert_eq!(
+                is_unicode_ident_start(ch),
+                expected_start,
+                "is_unicode_ident_start mismatch for U+{:04X}",
+                u32::from(ch)
+            );
+            if ch.is_ascii() {
+                assert_eq!(
+                    is_ascii_ident_start(u8::try_from(u32::from(ch)).expect("ascii byte")),
+                    expected_start,
+                    "is_ascii_ident_start mismatch for U+{:04X}",
+                    u32::from(ch)
+                );
+            }
+
+            let tail = cont_buf.get_mut(1..).expect("tail slice");
+            let cont_len = ch.encode_utf8(tail).len().saturating_add(1);
+            let cont_str = core::str::from_utf8(cont_buf.get(..cont_len).expect("cont slice"))
+                .expect("valid utf8");
+            let expected_continue = hcl_edit::Ident::try_new(cont_str).is_ok();
+            assert_eq!(
+                is_unicode_ident_continue(ch),
+                expected_continue,
+                "is_unicode_ident_continue mismatch for U+{:04X}",
+                u32::from(ch)
+            );
+            if ch.is_ascii() {
+                assert_eq!(
+                    is_ascii_ident_continue(u8::try_from(u32::from(ch)).expect("ascii byte")),
+                    expected_continue,
+                    "is_ascii_ident_continue mismatch for U+{:04X}",
+                    u32::from(ch)
+                );
+            }
+        }
+
+        // Spot-check tricky Unicode classes directly through `hcl_edit::parser::parse_body`.
+        for (ch, expect_start, expect_continue) in [
+            ('\u{0301}', false, true),   // Mn combining acute accent
+            ('\u{0903}', false, true),   // Mc Devanagari visarga
+            ('\u{203F}', false, true),   // Pc undertie connector punctuation
+            ('\u{0660}', false, true),   // Nd Arabic-Indic digit zero
+            ('\u{03B1}', true, true),    // Ll Greek alpha
+            ('\u{00A0}', false, false),  // Zs non-breaking space
+            ('\u{2014}', false, false),  // Pd em-dash
+            ('\u{1F680}', false, false), // So rocket emoji
+        ] {
+            let start_doc = format!("{ch}x = 1\n");
+            assert_eq!(
+                hcl_edit::parser::parse_body(&start_doc).is_ok(),
+                expect_start,
+                "parse_body start parity for U+{:04X}",
+                u32::from(ch)
+            );
+            assert_eq!(is_unicode_ident_start(ch), expect_start);
+
+            let cont_doc = format!("x{ch} = 1\n");
+            assert_eq!(
+                hcl_edit::parser::parse_body(&cont_doc).is_ok(),
+                expect_continue,
+                "parse_body continue parity for U+{:04X}",
+                u32::from(ch)
+            );
+            assert_eq!(is_unicode_ident_continue(ch), expect_continue);
         }
     }
 }
