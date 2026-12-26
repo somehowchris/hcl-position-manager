@@ -1,14 +1,64 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { StrataNodeData } from "@/lib/api/types";
 import { strataPortfolio } from "../../../../stories/studio/shared/studioFixtures";
 import { type Candidate, claimName, claims, focusInView, Num, Page, Ruler } from "./Portfolio";
 import "./claims.css";
 
 type Node = StrataNodeData;
-type Branch = { node: Node; parents: Node[] };
+export type ClaimBranch = { node: Node; parents: Node[] };
 
-function flatten(nodes: readonly Node[], parents: Node[] = []): Branch[] {
+function flatten(nodes: readonly Node[], parents: Node[] = []): ClaimBranch[] {
   return nodes.flatMap(node => [{ node, parents }, ...flatten(node.children, [...parents, node])]);
+}
+
+export function computeExpandableSet(branches: readonly ClaimBranch[]): Set<Node> {
+  const directParents = new Set<Node>();
+  for (let i = 0; i < branches.length; i++) {
+    const parents = branches[i]!.parents;
+    if (parents.length > 0) {
+      directParents.add(parents[parents.length - 1]!);
+    }
+  }
+  const expandable = new Set<Node>();
+  for (let i = 0; i < branches.length; i++) {
+    const node = branches[i]!.node;
+    if (directParents.has(node)) {
+      expandable.add(node);
+    }
+  }
+  return expandable;
+}
+
+export function computeVisibleBranches(
+  branches: readonly ClaimBranch[],
+  collapsedSet: ReadonlySet<Node>,
+): readonly ClaimBranch[] {
+  if (collapsedSet.size === 0) return branches;
+  const result: ClaimBranch[] = [];
+  for (let i = 0; i < branches.length; i++) {
+    const branch = branches[i]!;
+    const parents = branch.parents;
+    let hidden = false;
+    for (let j = 0; j < parents.length; j++) {
+      if (collapsedSet.has(parents[j]!)) {
+        hidden = true;
+        break;
+      }
+    }
+    if (!hidden) result.push(branch);
+  }
+  return result;
+}
+
+export function buildBranchIndex(branches: readonly ClaimBranch[]): Map<Node, ClaimBranch> {
+  const index = new Map<Node, ClaimBranch>();
+  for (let i = 0; i < branches.length; i++) {
+    const branch = branches[i]!;
+    if (!index.has(branch.node)) {
+      index.set(branch.node, branch);
+    }
+  }
+  return index;
 }
 
 const layers = flatten(claims);
@@ -19,18 +69,28 @@ const groups = owned.flatMap(({ node, parents }) => {
   const path = [node, ...parents.toReversed()];
   return path.map((layer, depth) => ({ node: layer, parents: path.slice(0, depth) }));
 });
+const expandableLayers = computeExpandableSet(layers);
+const expandableGroups = computeExpandableSet(groups);
+const expandableLayerNodes: readonly Node[] = [...expandableLayers];
+const expandableGroupNodes: readonly Node[] = [...expandableGroups];
+const layerBranchByNode = buildBranchIndex(layers);
+const groupBranchByNode = buildBranchIndex(groups);
 const totals = strataPortfolio.valuation;
 
 export function ClaimTree({ option }: Candidate) {
-  const branches = option === "B" ? groups : layers;
-  const [collapsed, setCollapsed] = useState<Node[]>([]);
+  const isGroups = option === "B";
+  const branches = isGroups ? groups : layers;
+  const expandableSet = isGroups ? expandableGroups : expandableLayers;
+  const expandableNodes = isGroups ? expandableGroupNodes : expandableLayerNodes;
+  const branchByNode = isGroups ? groupBranchByNode : layerBranchByNode;
+  const [collapsed, setCollapsed] = useState<readonly Node[]>([]);
   const [selected, select] = useState(owned[0]!.node);
   const grid = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
-  const current = branches.find(entry => entry.node === selected)!;
+  const collapsedSet = useMemo(() => new Set(collapsed), [collapsed]);
+  const current = branchByNode.get(selected)!;
   const path = [...current.parents, selected];
-  const expandable = branches.filter(({ node }) => branches.some(b => b.parents.at(-1) === node));
-  const visible = branches.filter(({ parents }) => !parents.some(parent => collapsed.includes(parent)));
+  const visible = useMemo(() => computeVisibleBranches(branches, collapsedSet), [branches, collapsedSet]);
   const focusSelected = () => focusInView(grid.current?.querySelector<HTMLElement>('[aria-selected="true"]') ?? null);
   useLayoutEffect(() => {
     if (restoreFocus.current) focusSelected();
@@ -44,12 +104,12 @@ export function ClaimTree({ option }: Candidate) {
     }
   }
   function toggle(node: Node) {
-    if (!expandable.some(entry => entry.node === node)) return;
-    if (collapsed.includes(node)) setCollapsed(collapsed.filter(n => n !== node));
+    if (!expandableSet.has(node)) return;
+    if (collapsedSet.has(node)) setCollapsed(collapsed.filter(n => n !== node));
     else setCollapsed([...collapsed, node]);
     focus(node);
   }
-  function navigate(event: KeyboardEvent, branch: Branch, index: number) {
+  function navigate(event: KeyboardEvent, branch: ClaimBranch, index: number) {
     const { node, parents } = branch;
     const next = visible[index + 1];
     const dest = { Home: visible[0], End: visible.at(-1), ArrowUp: visible[index - 1], ArrowDown: next }[event.key];
@@ -59,7 +119,7 @@ export function ClaimTree({ option }: Candidate) {
       if (next?.parents.at(-1) === node) toggle(node);
       else if (parent) focus(parent);
     } else if (event.key === "ArrowRight") {
-      if (collapsed.includes(node)) toggle(node);
+      if (collapsedSet.has(node)) toggle(node);
       else if (next?.parents.at(-1) === node) focus(next.node);
     } else if (event.key === "Enter" || event.key === " ") toggle(node);
     else if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
@@ -69,7 +129,7 @@ export function ClaimTree({ option }: Candidate) {
   return <Page section="Strata" title={option === "B" ? "Owned claims" : "Claim structure"} actions={<>
     <button onClick={() => {
       focus(current.parents[0] ?? selected);
-      setCollapsed(expandable.map(entry => entry.node));
+      setCollapsed(expandableNodes);
     }}>Collapse all</button>
     <button onClick={() => setCollapsed([])}>Expand all</button>
   </>}>
@@ -92,7 +152,7 @@ export function ClaimTree({ option }: Candidate) {
         {visible.map((branch, i) => {
           const { node, parents } = branch;
           const maturity = node.maturityDate?.match(/maturity_(\d+)d$/)?.[1];
-          const open = expandable.some(b => b.node === node) ? !collapsed.includes(node) : undefined;
+          const open = expandableSet.has(node) ? !collapsedSet.has(node) : undefined;
           return <div role="row" key={node.positionId} data-claim={node.positionId}
             aria-level={parents.length + 1} aria-expanded={open} aria-selected={node === selected}
             className="pf-branch" tabIndex={node === selected ? 0 : -1}
