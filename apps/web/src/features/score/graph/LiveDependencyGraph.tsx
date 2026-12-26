@@ -1,5 +1,12 @@
 "use client";
 
+import {
+  computeListVirtualWindow,
+  GraphNodeButton,
+  LIST_ROW_ESTIMATE_PX,
+  LIST_VIEWPORT_FALLBACK_PX,
+} from "./LiveGraphLeaves";
+
 /**
  * Live Solved Dependency Graph for `/score` (ADR-026 / Glacier Ledger Flat Swiss Schematic).
  *
@@ -281,17 +288,100 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     }
   }, [layout, viewMode, fitBounds, reset, viewport.containerRef]);
 
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingKeyboardFocusRef = useRef<number | null>(null);
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [listViewportHeight, setListViewportHeight] = useState(LIST_VIEWPORT_FALLBACK_PX);
+
+  const nodeIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!layout) return map;
+    for (let i = 0; i < layout.nodes.length; i += 1) {
+      map.set(layout.nodes[i]!.node.id, i);
+    }
+    return map;
+  }, [layout]);
+
+  const bundleIdsByNodeId = useMemo(() => {
+    const map = new Map<string, number[]>();
+    if (!layout) return map;
+    for (const pb of layout.bundles) {
+      for (const nid of pb.bundle.node_ids) {
+        let list = map.get(nid);
+        if (!list) {
+          list = [];
+          map.set(nid, list);
+        }
+        list.push(pb.bundle.bundle_id);
+      }
+    }
+    return map;
+  }, [layout]);
+
+  const selectedBundleIds = useMemo(() => {
+    if (!effectiveSelectedId) return null;
+    const ids = bundleIdsByNodeId.get(effectiveSelectedId);
+    return ids && ids.length > 0 ? new Set(ids) : null;
+  }, [bundleIdsByNodeId, effectiveSelectedId]);
+
+  const listWindow = useMemo(
+    () =>
+      layout
+        ? computeListVirtualWindow(layout.nodes, listScrollTop, listViewportHeight, focusedIndex)
+        : null,
+    [layout, listScrollTop, listViewportHeight, focusedIndex],
+  );
+
+  const handleListScroll = useCallback((ev: React.UIEvent<HTMLDivElement>) => {
+    setListScrollTop(ev.currentTarget.scrollTop);
+  }, []);
+
   useEffect(() => {
-    if (!layout || !effectiveSelectedId || viewMode !== "graph") return;
-    const pn = layout.nodes.find((n) => n.node.id === effectiveSelectedId);
+    if (viewMode !== "list" || !listWindow?.virtualized) return;
+    const el = listScrollRef.current;
+    if (!el) return;
+    if (el.clientHeight > 0 && el.clientHeight !== listViewportHeight) {
+      setListViewportHeight(el.clientHeight);
+    }
+    const targetTop = focusedIndex * LIST_ROW_ESTIMATE_PX;
+    const targetBottom = targetTop + LIST_ROW_ESTIMATE_PX;
+    const viewH = el.clientHeight || listViewportHeight;
+    if (targetTop < el.scrollTop) {
+      el.scrollTop = targetTop;
+      setListScrollTop(targetTop);
+    } else if (targetBottom > el.scrollTop + viewH) {
+      const nextTop = Math.max(0, targetBottom - viewH);
+      el.scrollTop = nextTop;
+      setListScrollTop(nextTop);
+    }
+    if (pendingKeyboardFocusRef.current === focusedIndex) {
+      const btn = nodeRefs.current[focusedIndex];
+      if (btn) {
+        pendingKeyboardFocusRef.current = null;
+        btn.focus();
+      }
+    }
+  }, [focusedIndex, listViewportHeight, listWindow?.virtualized, viewMode]);
+
+  useEffect(() => {
+    if (!layout || !effectiveSelectedId) return;
+    const idx = nodeIndexById.get(effectiveSelectedId);
+    if (idx === undefined) return;
+    setFocusedIndex(idx);
+    if (viewMode !== "graph") return;
+    const pn = layout.nodes[idx];
     if (!pn) return;
-    const idx = layout.nodes.indexOf(pn);
-    if (idx >= 0) setFocusedIndex(idx);
     revealBounds(
       { minX: pn.x - 16, minY: pn.y - 16, maxX: pn.x + pn.width + 16, maxY: pn.y + pn.height + 16 },
       24,
     );
-  }, [effectiveSelectedId, layout, viewMode, revealBounds]);
+  }, [effectiveSelectedId, layout, nodeIndexById, viewMode, revealBounds]);
+
+  const handleRegisterNodeRef = useCallback((index: number, el: HTMLButtonElement | null) => {
+    nodeRefs.current[index] = el;
+  }, []);
 
   const handleFit = useCallback(() => {
     if (!layout || layout.nodes.length === 0) return;
@@ -319,8 +409,9 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
   const handleNodeKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-      if (!layout || layout.nodes.length === 0) return;
-      const total = layout.nodes.length;
+      const curLayout = layoutRef.current;
+      if (!curLayout || curLayout.nodes.length === 0) return;
+      const total = curLayout.nodes.length;
       let nextIdx: number | null = null;
 
       switch (event.key) {
@@ -344,13 +435,19 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
       event.preventDefault();
       setFocusedIndex(nextIdx);
-      const nextNode = layout.nodes[nextIdx];
+      const nextNode = curLayout.nodes[nextIdx];
       if (nextNode) {
         setSelectedId(nextNode.node.id);
       }
-      nodeRefs.current[nextIdx]?.focus();
+      const targetBtn = nodeRefs.current[nextIdx];
+      if (targetBtn) {
+        pendingKeyboardFocusRef.current = null;
+        targetBtn.focus();
+      } else {
+        pendingKeyboardFocusRef.current = nextIdx;
+      }
     },
-    [layout],
+    [],
   );
 
   const nodeCount = graph?.summary.node_count ?? 0;
@@ -528,15 +625,23 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
         </div>
       ) : viewMode === "list" ? (
         <div
+          ref={listWindow?.virtualized ? listScrollRef : undefined}
+          onScroll={listWindow?.virtualized ? handleListScroll : undefined}
           data-testid="score-graph-list"
           data-stale-graph={isStale ? "true" : "false"}
           className="score-graph-list-wrap"
+          style={listWindow?.virtualized ? { maxHeight: "26rem", overflowY: "auto" } : undefined}
         >
           <ul
             aria-label={t("score.graph.listAria")}
             className="score-graph-list divide-y divide-rule"
+            style={
+              listWindow?.virtualized
+                ? { paddingTop: `${listWindow.topPad}px`, paddingBottom: `${listWindow.bottomPad}px` }
+                : undefined
+            }
           >
-            {layout.nodes.map((pn, index) => {
+            {(listWindow?.items ?? []).map(({ pn, index }) => {
               const { node } = pn;
               const relation = relations?.nodeRelations.get(node.id) ?? "remote";
               const isSelected = relation === "selected";
@@ -544,7 +649,12 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
               const flowDetail = node.inputs[0] ?? node.outputs[0] ?? null;
               const listSubtitle = [callDetail, flowDetail].filter(Boolean).join(" · ");
               return (
-                <li key={node.id} className="score-graph-list-item">
+                <li
+                  key={node.id}
+                  className="score-graph-list-item"
+                  aria-setsize={listWindow?.virtualized ? layout.nodes.length : undefined}
+                  aria-posinset={listWindow?.virtualized ? index + 1 : undefined}
+                >
                   <button
                     type="button"
                     ref={(el) => {
@@ -750,8 +860,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
                 const x2 = pb.x + pb.width;
                 const y2 = pb.y + pb.height;
                 const isBundleSelected =
-                  effectiveSelectedId !== null &&
-                  pb.bundle.node_ids.includes(effectiveSelectedId);
+                  selectedBundleIds !== null && selectedBundleIds.has(pb.bundle.bundle_id);
                 return (
                   <g
                     key={pb.bundle.bundle_id}
@@ -827,80 +936,21 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
             ))}
 
             {/* 5. Interactive Roving-Tabindex Graph Nodes */}
-            {layout.nodes.map((pn, index) => {
-              const { node } = pn;
-              const relation = relations?.nodeRelations.get(node.id) ?? "remote";
-              const isSelected = relation === "selected";
-              const { title, callDetail } = splitNodeLabel(node.label);
-              const flowPart = node.inputs[0] ?? node.outputs[0] ?? null;
-              const flowSummary =
-                [callDetail, flowPart].filter(Boolean).join(" · ") ||
-                node.protocol ||
-                node.stage;
-
-              return (
-                <button
-                  key={node.id}
-                  type="button"
-                  ref={(el) => {
-                    nodeRefs.current[index] = el;
-                  }}
-                  data-testid={`score-graph-node-${node.id}`}
-                  data-node-id={node.id}
-                  data-relation={relation}
-                  data-category={node.category}
-                  data-diag={node.diagnostic_severity ?? undefined}
-                  aria-current={isSelected ? "true" : undefined}
-                  tabIndex={index === focusedIndex ? 0 : -1}
-                  onKeyDown={(ev) => handleNodeKeyDown(ev, index)}
-                  onClick={() => handleActivateNode(node, index)}
-                  className="score-graph-node"
-                  style={{
-                    left: `${pn.x}px`,
-                    top: `${pn.y}px`,
-                    width: `${pn.width}px`,
-                    height: `${pn.height}px`,
-                  }}
-                >
-                  <span className="score-graph-node-top">
-                    <span className="score-graph-node-kind">
-                      <StatusGlyph state={glyphForNode(node)} size={14} decorative />
-                      <span className="score-graph-cat-tag type-hash">
-                        {formatCategoryCode(node.category)}
-                      </span>
-                    </span>
-                    <span className="score-graph-node-badges">
-                      {node.diagnostic_count > 0 && (
-                        <span
-                          className={`score-graph-diag-pill type-hash ${
-                            node.diagnostic_severity === "error"
-                              ? "score-graph-diag-pill-error"
-                              : "score-graph-diag-pill-warn"
-                          }`}
-                          data-ui-number="true"
-                        >
-                          {formatInteger(node.diagnostic_count, locale)}{" "}
-                          {node.diagnostic_severity === "error"
-                            ? t("score.graph.errShort")
-                            : t("score.graph.warnShort")}
-                        </span>
-                      )}
-                      {node.span && (
-                        <span className="score-graph-line-tag type-hash" data-ui-number="true">
-                          L{node.span.line}
-                        </span>
-                      )}
-                    </span>
-                  </span>
-                  <span className="score-graph-node-label type-body-sm" title={node.label}>
-                    {title}
-                  </span>
-                  <span className="score-graph-node-sub type-caption" title={flowSummary}>
-                    {flowSummary}
-                  </span>
-                </button>
-              );
-            })}
+            {layout.nodes.map((pn, index) => (
+              <GraphNodeButton
+                key={pn.node.id}
+                pn={pn}
+                index={index}
+                relation={relations?.nodeRelations.get(pn.node.id) ?? "remote"}
+                isFocused={index === focusedIndex}
+                locale={locale}
+                errShort={t("score.graph.errShort")}
+                warnShort={t("score.graph.warnShort")}
+                onActivate={handleActivateNode}
+                onKeyDown={handleNodeKeyDown}
+                onRegisterRef={handleRegisterNodeRef}
+              />
+            ))}
           </div>
         </div>
       )}

@@ -689,6 +689,52 @@ export function computeNodeRelations(
   return { nodeRelations, edgeRelations };
 }
 
+interface CursorSpanEntry {
+  readonly id: string;
+  readonly start: number;
+  readonly end: number;
+  readonly len: number;
+  readonly order: number;
+}
+
+interface CursorSpanIndex {
+  readonly entries: readonly CursorSpanEntry[];
+  readonly prefixMaxEnd: readonly number[];
+}
+
+const cursorSpanIndexCache = new WeakMap<LiveGraphDto, CursorSpanIndex>();
+
+function getCursorSpanIndex(graph: LiveGraphDto): CursorSpanIndex {
+  const cached = cursorSpanIndexCache.get(graph);
+  if (cached) return cached;
+
+  const entries: CursorSpanEntry[] = [];
+  for (let i = 0; i < graph.nodes.length; i += 1) {
+    const n = graph.nodes[i]!;
+    if (!n.span) continue;
+    entries.push({
+      id: n.id,
+      start: n.span.start_utf16,
+      end: n.span.end_utf16,
+      len: n.span.end_utf16 - n.span.start_utf16,
+      order: i,
+    });
+  }
+  entries.sort((a, b) => a.start - b.start || a.order - b.order);
+
+  const prefixMaxEnd: number[] = [];
+  let runningMax = -1;
+  for (let i = 0; i < entries.length; i += 1) {
+    const end = entries[i]!.end;
+    if (end > runningMax) runningMax = end;
+    prefixMaxEnd.push(runningMax);
+  }
+
+  const index: CursorSpanIndex = { entries, prefixMaxEnd };
+  cursorSpanIndexCache.set(graph, index);
+  return index;
+}
+
 /**
  * Finds the most specific graph node whose `FileId(0)` editor span encloses `cursorUtf16`.
  */
@@ -697,16 +743,36 @@ export function findActiveNodeForCursor(
   cursorUtf16: number | null,
 ): string | null {
   if (cursorUtf16 === null || cursorUtf16 < 0) return null;
+  const { entries, prefixMaxEnd } = getCursorSpanIndex(graph);
+  const count = entries.length;
+  if (count === 0) return null;
+
+  let lo = 0;
+  let hi = count - 1;
+  let right = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid]!.start <= cursorUtf16) {
+      right = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (right < 0) return null;
+
   let bestId: string | null = null;
   let bestSpanLen = Number.POSITIVE_INFINITY;
+  let bestOrder = Number.POSITIVE_INFINITY;
 
-  for (const n of graph.nodes) {
-    if (!n.span) continue;
-    if (cursorUtf16 >= n.span.start_utf16 && cursorUtf16 <= n.span.end_utf16) {
-      const len = n.span.end_utf16 - n.span.start_utf16;
-      if (len < bestSpanLen) {
-        bestSpanLen = len;
-        bestId = n.id;
+  for (let i = right; i >= 0; i -= 1) {
+    if (prefixMaxEnd[i]! < cursorUtf16) break;
+    const entry = entries[i]!;
+    if (cursorUtf16 <= entry.end) {
+      if (entry.len < bestSpanLen || (entry.len === bestSpanLen && entry.order < bestOrder)) {
+        bestSpanLen = entry.len;
+        bestOrder = entry.order;
+        bestId = entry.id;
       }
     }
   }
