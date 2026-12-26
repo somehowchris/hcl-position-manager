@@ -8,7 +8,7 @@ usage: replay_diff.py --cast /path/to/base-aware/cast --rpc URL --txs b20-txs.js
        [--sample N] [--max-per-kind N] [--workers N] [--seed N] [--timeout SECS] [--full-on-mismatch]
        [--meta-rpc URL]   (comma-separated endpoints for transaction metadata; rotated on failure)
 """
-import argparse, collections, concurrent.futures as cf, json, random, re, subprocess, sys, time, urllib.request
+import argparse, base64, collections, concurrent.futures as cf, http.client, json, random, re, ssl, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 TOKENS = {
     "0xb200000000000000000000c2e324d24d7eecd1fb": "AAPLc", "0xb200000000000000000000d9192b6b456483c2e8": "AMZNc",
@@ -24,30 +24,202 @@ MAKINA_DEPOSITORS = {a.lower() for a in (
 AERO_VOTER = "0x49d7d4f17ec56ef8fa04e464af5d1a4942cc31e6"
 
 
-def rpc_batch(urls, calls, chunk=10):
-    """JSON-RPC over small batches, rotating through `urls` with backoff. Public endpoints differ in
-    batch limits and rate limits, so a failed chunk is retried on the next endpoint."""
-    urls = urls.split(",") if isinstance(urls, str) else list(urls)
-    results = []
-    for i in range(0, len(calls), chunk):
-        part = calls[i:i + chunk]
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+)
+
+
+class _KeepAlivePool:
+    """Thread-local persistent HTTP/HTTPS keep-alive connection pool (stdlib only).
+
+    Preserves environment/system proxy discovery (`http_proxy`, `https_proxy`, `all_proxy`,
+    `no_proxy` / `NO_PROXY`, proxy credentials, and HTTPS CONNECT tunneling) by delegating
+    proxied targets to `urllib.request` while keeping direct/bypassed targets on persistent
+    keep-alive `http.client` connections.
+    """
+
+    def __init__(self, timeout=60):
+        self._timeout = timeout
+        self._ssl_ctx = ssl.create_default_context()
+        self._proxies = urllib.request.getproxies()
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all_conns = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        with self._lock:
+            conns = self._all_conns
+            self._all_conns = []
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 - best-effort socket teardown
+                pass
+
+    def _get_thread_conns(self):
+        conns = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._local.conns = conns
+        return conns
+
+    def _proxy_opener_for(self, scheme, hostport):
+        if not self._proxies:
+            return None
+        proxy_url = self._proxies.get(scheme)
+        if not proxy_url:
+            all_proxy = self._proxies.get("all")
+            if all_proxy and (
+                "://" not in all_proxy
+                or urllib.parse.urlsplit(all_proxy).scheme.lower() in ("http", "https")
+            ):
+                proxy_url = all_proxy
+        if not proxy_url or urllib.request.proxy_bypass(hostport):
+            return None
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({scheme: proxy_url}),
+            urllib.request.HTTPSHandler(context=self._ssl_ctx),
+        )
+
+    def _open_conn(self, scheme, host, port):
+        if scheme == "http":
+            conn = http.client.HTTPConnection(host, port, timeout=self._timeout)
+        elif scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self._timeout, context=self._ssl_ctx)
+        else:
+            raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
+        with self._lock:
+            self._all_conns.append(conn)
+        return conn
+
+    def post_json(self, url, body, headers):
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"missing hostname in RPC URL: {url!r}")
+        if scheme not in ("http", "https"):
+            raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
+        hostport = parsed.netloc.rsplit("@", 1)[-1]
+        proxy_opener = self._proxy_opener_for(scheme, hostport)
+        if proxy_opener is not None:
+            req = urllib.request.Request(url, data=body, headers=headers)
+            with proxy_opener.open(req, timeout=self._timeout) as resp:
+                return json.loads(resp.read())
+
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        req_headers = dict(headers)
+        req_headers.setdefault("connection", "keep-alive")
+        if parsed.username is not None or parsed.password is not None:
+            creds = f"{parsed.username or ''}:{parsed.password or ''}".encode()
+            req_headers.setdefault("authorization", "Basic " + base64.b64encode(creds).decode("ascii"))
+
+        key = (scheme, host, port)
+        conns = self._get_thread_conns()
+        for retry in range(2):
+            conn = conns.get(key)
+            reused = conn is not None
+            if conn is None:
+                conn = self._open_conn(scheme, host, port)
+                conns[key] = conn
+            try:
+                conn.request("POST", target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.will_close:
+                    conns.pop(key, None)
+                    conn.close()
+                if resp.status < 200 or resp.status >= 300:
+                    raise RuntimeError(f"HTTP {resp.status} {resp.reason}")
+                return json.loads(raw)
+            except _STALE_CONN_ERRORS:
+                conns.pop(key, None)
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup before reconnect
+                    pass
+                if reused and retry == 0:
+                    continue
+                raise
+            except Exception:
+                conns.pop(key, None)
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup after transport error
+                    pass
+                raise
+        raise RuntimeError("unreachable keep-alive retry state")
+
+
+def _normalize_urls(urls):
+    raw = urls.split(",") if isinstance(urls, str) else list(urls)
+    cleaned = [u.strip() for u in raw if u.strip()]
+    if not cleaned:
+        raise SystemExit("metadata fetch failed: no RPC URLs provided")
+    return cleaned
+
+
+def rpc_batch(urls, calls, chunk=10, max_workers=6):
+    """JSON-RPC over bounded parallel keep-alive batches, rotating through `urls` with backoff.
+    Public endpoints differ in batch limits and rate limits, so a failed chunk is retried on the
+    next endpoint while preserving exact call order."""
+    urls = _normalize_urls(urls)
+    if chunk <= 0:
+        raise ValueError(f"chunk must be positive (got {chunk})")
+    if not calls:
+        return []
+    chunks = [calls[i:i + chunk] for i in range(0, len(calls), chunk)]
+    headers = {"content-type": "application/json", "user-agent": "b20-replay-diff"}
+
+    def fetch_chunk(pool, part):
         body = json.dumps([{"jsonrpc": "2.0", "id": n, "method": m, "params": p} for n, (m, p) in enumerate(part)]).encode()
         last = None
         for attempt in range(8):
             url = urls[attempt % len(urls)]
             try:
-                req = urllib.request.Request(url, data=body, headers={"content-type": "application/json", "user-agent": "b20-replay-diff"})
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    out = json.loads(r.read())
-                if isinstance(out, list) and len(out) == len(part) and all("result" in o for o in out):
-                    results += [o["result"] for o in sorted(out, key=lambda x: x["id"])]
-                    break
+                out = pool.post_json(url, body, headers)
+                if isinstance(out, list) and len(out) == len(part) and all(
+                    isinstance(o, dict) and "result" in o and "id" in o for o in out
+                ):
+                    return [o["result"] for o in sorted(out, key=lambda x: x["id"])]
                 last = str(out)[:120]
             except Exception as e:                    # noqa: BLE001 - any transport error means "try the next endpoint"
                 last = str(e)[:120]
             time.sleep(1.5 * (attempt + 1))
-        else:
-            raise SystemExit(f"metadata fetch failed after retries: {last}")
+        raise RuntimeError(f"metadata fetch failed after retries: {last}")
+
+    results = []
+    try:
+        with _KeepAlivePool(timeout=60) as pool:
+            workers = max(1, min(max_workers, len(chunks)))
+            if workers == 1:
+                for part in chunks:
+                    results.extend(fetch_chunk(pool, part))
+            else:
+                with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+                    futures = [ex.submit(fetch_chunk, pool, part) for part in chunks]
+                    try:
+                        for fut in futures:
+                            results.extend(fut.result())
+                    except Exception:
+                        for fut in futures:
+                            fut.cancel()
+                        raise
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None
     return results
 
 
