@@ -91,10 +91,23 @@ class HpmCoreRepository(
     fun dispatchImmediate(command: AppCommand): DispatchResult {
         val result: DispatchResult
         synchronized(dispatchLock) {
+            val prevSnapshot = _snapshot.value
             val prevRevs = lastRevs
             result = client.dispatch(command)
-            val next = client.snapshotIfChanged(_snapshot.value.revision) ?: client.snapshot()
-            publishDirtySlicesLocked(prevRevs, next)
+            val revisionChanged =
+                result.revision != prevSnapshot.revision || result.sliceRevs != prevRevs
+            val walletOverrideCommand =
+                command is AppCommand.SelectSigningWallet || command is AppCommand.InitiateSigningHandoff
+            if (revisionChanged || walletOverrideCommand) {
+                val next = if (result.revision > prevSnapshot.revision) {
+                    client.snapshotIfChanged(prevSnapshot.revision)
+                } else {
+                    client.snapshot()
+                }
+                if (next != null) {
+                    publishDirtySlicesLocked(prevRevs, next, forceHandoff = walletOverrideCommand)
+                }
+            }
         }
         for (effect in result.effects) {
             _effects.tryEmit(effect)
@@ -146,7 +159,11 @@ class HpmCoreRepository(
     fun buildOvernightSummary(events: List<OvernightHandledEvent>, generatedAtUnixMs: Long): OvernightSummary =
         client.buildOvernightSummary(events, generatedAtUnixMs)
 
-    private fun publishDirtySlicesLocked(prev: SliceRevisions, next: ViewModelSnapshot) {
+    private fun publishDirtySlicesLocked(
+        prev: SliceRevisions,
+        next: ViewModelSnapshot,
+        forceHandoff: Boolean = false,
+    ) {
         val r = next.sliceRevs
         _snapshot.value = next
         if (r.reviewRev != prev.reviewRev) _review.value = next.review
@@ -157,7 +174,7 @@ class HpmCoreRepository(
         if (r.scoreRev != prev.scoreRev) _score.value = next.score
         if (r.sentinelRev != prev.sentinelRev) _sentinel.value = next.sentinel
         if (r.sagaRev != prev.sagaRev) _sagas.value = next.sagas
-        if (r.handoffRev != prev.handoffRev) _handoff.value = next.handoff
+        if (forceHandoff || r.handoffRev != prev.handoffRev) _handoff.value = next.handoff
         if (r.shellRev != prev.shellRev) _shell.value = next.shell
         lastRevs = r
     }

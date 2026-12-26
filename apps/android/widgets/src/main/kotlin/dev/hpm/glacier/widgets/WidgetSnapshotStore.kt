@@ -11,7 +11,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.nio.charset.StandardCharsets
 
 private val Context.glacierWidgetDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "glacier_widget_snapshots",
@@ -35,10 +34,66 @@ object WidgetSnapshotStore {
     private val KEY_GLOBAL_PRIVACY_ENFORCED = booleanPreferencesKey("widget_global_privacy_enforced")
     private val KEY_PRIVACY_REHIDE_AT_MS = longPreferencesKey("widget_privacy_auto_rehide_at_ms")
     private val KEY_LAST_PUSH_MS = longPreferencesKey("widget_last_push_unix_ms")
+    private val KEY_PENDING_WIDGET_PUSH = booleanPreferencesKey("widget_pending_push")
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+    }
+
+    /** Exact UTF-8 encoded byte length matching `String.toByteArray(UTF_8).size` without allocation. */
+    internal fun utf8ByteLength(value: String): Int {
+        var bytes = 0
+        var i = 0
+        val len = value.length
+        while (i < len) {
+            val c = value[i]
+            when {
+                c.code < 0x80 -> bytes += 1
+                c.code < 0x800 -> bytes += 2
+                Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(value[i + 1]) -> {
+                    bytes += 4
+                    i += 1
+                }
+                Character.isSurrogate(c) -> bytes += 1
+                else -> bytes += 3
+            }
+            i += 1
+        }
+        return bytes
+    }
+
+    private fun isWriteRedundant(
+        prefs: Preferences,
+        encoded: String,
+        snapshot: GlacierWidgetSnapshot,
+        nowUnixMs: Long,
+        forceImmediate: Boolean,
+    ): Boolean {
+        if (forceImmediate) return false
+        if (prefs[KEY_SNAPSHOT_JSON] != encoded) return false
+        val prevGlobal = prefs[KEY_GLOBAL_PRIVACY_ENFORCED] ?: false
+        if (prevGlobal != snapshot.globalPrivacyEnforced) return false
+        if (snapshot.globalPrivacyEnforced) {
+            if (prefs[KEY_PRIVACY_REDACTED] != true || prefs[KEY_PRIVACY_REHIDE_AT_MS] != null) {
+                return false
+            }
+        } else if (prefs[KEY_PRIVACY_REDACTED] == null) {
+            return false
+        }
+        val pendingPush = prefs[KEY_PENDING_WIDGET_PUSH] ?: false
+        if (!pendingPush) {
+            // Identical payload & privacy state are already persisted AND pushed to Glance.
+            return true
+        }
+        // Payload was persisted while debounced: skip if still inside debounce window, otherwise flush.
+        val lastPush = prefs[KEY_LAST_PUSH_MS] ?: 0L
+        return !shouldDispatchGlanceUpdate(
+            lastPushUnixMs = lastPush,
+            nowUnixMs = nowUnixMs,
+            severityLevel = snapshot.sentinelSeverityLevel,
+            forceImmediate = false,
+        )
     }
 
     /** Pure debounce check suitable for JVM unit testing. */
@@ -60,8 +115,14 @@ object WidgetSnapshotStore {
     suspend fun read(
         context: Context,
         nowUnixMs: Long = System.currentTimeMillis(),
+    ): GlacierWidgetSnapshot = read(context.glacierWidgetDataStore, nowUnixMs)
+
+    /** Reads the latest persisted snapshot directly from [dataStore]. */
+    suspend fun read(
+        dataStore: DataStore<Preferences>,
+        nowUnixMs: Long = System.currentTimeMillis(),
     ): GlacierWidgetSnapshot {
-        val prefs = context.glacierWidgetDataStore.data.first()
+        val prefs = dataStore.data.first()
         val raw = prefs[KEY_SNAPSHOT_JSON]
         val parsed = if (raw.isNullOrBlank()) {
             GlacierWidgetSnapshot()
@@ -90,6 +151,9 @@ object WidgetSnapshotStore {
      * Persists a bounded `<= 32 KiB` snapshot and returns `true` when callers should invoke
      * `GlanceAppWidget.updateAll()` (honoring the 60s `SessionWorker` lock budget).
      *
+     * Skips redundant DataStore disk writes when the serialized snapshot and effective privacy
+     * flags already match the persisted state.
+     *
      * Preserves widget-local redaction unless app-wide [GlacierWidgetSnapshot.globalPrivacyEnforced]
      * is active (in which case masking takes effect immediately).
      */
@@ -98,13 +162,29 @@ object WidgetSnapshotStore {
         snapshot: GlacierWidgetSnapshot,
         nowUnixMs: Long = System.currentTimeMillis(),
         forceImmediate: Boolean = false,
+    ): Boolean = write(context.glacierWidgetDataStore, snapshot, nowUnixMs, forceImmediate)
+
+    /** Persists [snapshot] directly to [dataStore], skipping redundant writes when unchanged. */
+    suspend fun write(
+        dataStore: DataStore<Preferences>,
+        snapshot: GlacierWidgetSnapshot,
+        nowUnixMs: Long = System.currentTimeMillis(),
+        forceImmediate: Boolean = false,
     ): Boolean {
         val encoded = json.encodeToString(snapshot)
-        require(encoded.toByteArray(StandardCharsets.UTF_8).size <= GlacierWidgetSnapshot.MAX_SERIALIZED_BYTES) {
+        require(utf8ByteLength(encoded) <= GlacierWidgetSnapshot.MAX_SERIALIZED_BYTES) {
             "WidgetSnapshotV1 exceeded ${GlacierWidgetSnapshot.MAX_SERIALIZED_BYTES} byte ceiling"
         }
+        val current = dataStore.data.first()
+        if (isWriteRedundant(current, encoded, snapshot, nowUnixMs, forceImmediate)) {
+            return false
+        }
         var shouldUpdate = false
-        context.glacierWidgetDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
+            if (isWriteRedundant(prefs, encoded, snapshot, nowUnixMs, forceImmediate)) {
+                shouldUpdate = false
+                return@edit
+            }
             val lastPush = prefs[KEY_LAST_PUSH_MS] ?: 0L
             val prevGlobal = prefs[KEY_GLOBAL_PRIVACY_ENFORCED] ?: false
             val privacyEscalated = snapshot.globalPrivacyEnforced && !prevGlobal
@@ -130,6 +210,9 @@ object WidgetSnapshotStore {
             }
             if (shouldUpdate) {
                 prefs[KEY_LAST_PUSH_MS] = nowUnixMs
+                prefs[KEY_PENDING_WIDGET_PUSH] = false
+            } else {
+                prefs[KEY_PENDING_WIDGET_PUSH] = true
             }
         }
         return shouldUpdate
