@@ -53,9 +53,7 @@
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-domain",
-        "hpm-execution-ir",
-        "hpm-kernel",
-        "hpm-protocols"
+        "hpm-kernel"
       ]
     },
     {

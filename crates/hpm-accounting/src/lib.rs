@@ -11,12 +11,6 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use blake3 as _;
-use hpm_execution_ir as _;
-use hpm_protocols as _;
-use smallvec as _;
-use tracing as _;
-
 pub mod claim_graph;
 pub mod dual_valuation;
 pub mod error;
