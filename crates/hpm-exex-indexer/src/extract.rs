@@ -115,7 +115,7 @@ const WATCH_ANY_SECURITY_MASK: u16 = WATCH_POOL
 
 /// Landed `HpmPostConditionGuardV2` predicted CREATE2 address (`ADR-030`, `SPEC-15 §2.1`).
 pub const HPM_POST_CONDITION_GUARD_V2_ADDRESS: Address =
-    address!("fbdDE09c03A02449384592A24C4E40D1DAB99698");
+    address!("3b13FF960418bB284F0B62dA668ecB853E688D36");
 
 mod topic_sol {
     use alloy_sol_types::sol;

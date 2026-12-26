@@ -322,7 +322,10 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         if (expectedOldCodehash == bytes32(0)) {
             revert InvalidExpectedCodehash(target);
         }
-        bytes32 actual = target.code.length == 0 ? EMPTY_CODEHASH : target.codehash;
+        bytes32 actual = target.codehash;
+        if (actual == bytes32(0)) {
+            actual = EMPTY_CODEHASH;
+        }
         if (actual == expectedOldCodehash) {
             revert CodehashUnchanged(target, expectedOldCodehash);
         }
@@ -335,8 +338,9 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         if (token == address(0) || account == address(0)) {
             revert ZeroAddressNotAllowed();
         }
-        uint256 actual =
-            _staticCallSingleUint(token, abi.encodeCall(IERC20View.balanceOf, (account)));
+        uint256 actual = _staticCallSingleUint36(
+            token, IERC20View.balanceOf.selector, uint256(uint160(account))
+        );
         if (actual > maxBalance) {
             revert Erc20BalanceAboveMax(token, account, maxBalance, actual);
         }
@@ -352,9 +356,8 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         if (scaleShares == 0) {
             revert ZeroScaleSharesNotAllowed(vault);
         }
-        uint256 actualAssetsOut = _staticCallSingleUint(
-            vault, abi.encodeCall(IERC4626View.convertToAssets, (scaleShares))
-        );
+        uint256 actualAssetsOut =
+            _staticCallSingleUint36(vault, IERC4626View.convertToAssets.selector, scaleShares);
         if (actualAssetsOut > maxAssetsOut) {
             revert Erc4626ShareRateAboveMax(vault, scaleShares, maxAssetsOut, actualAssetsOut);
         }
@@ -406,7 +409,7 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         }
     }
 
-    function _staticCallSingleUint(address target, bytes memory callData)
+    function _staticCallSingleUint36(address target, bytes4 selector, uint256 arg)
         internal
         view
         returns (uint256 word)
@@ -418,19 +421,17 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         uint256 retLen;
         /// @solidity memory-safe-assembly
         assembly {
-            ok := staticcall(gas(), target, add(callData, 0x20), mload(callData), 0, 0)
+            mstore(0x00, selector)
+            mstore(0x04, arg)
+            ok := staticcall(gas(), target, 0x00, 0x24, 0x00, 0x20)
             retLen := returndatasize()
+            word := mload(0x00)
         }
         if (!ok) {
             revert StaticCallFailed(target);
         }
         if (retLen != 32) {
             revert StaticCallInvalidReturnDataLength(target, retLen);
-        }
-        /// @solidity memory-safe-assembly
-        assembly {
-            returndatacopy(0x00, 0, 32)
-            word := mload(0x00)
         }
     }
 
@@ -461,7 +462,11 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
             revert StaticCallInvalidReturnDataLength(target, retLen);
         }
         uint256 byteOffset = uint256(wordOffset) << 5;
-        if (retLen < byteOffset + 32) {
+        uint256 endOffset;
+        unchecked {
+            endOffset = byteOffset + 32;
+        }
+        if (retLen < endOffset) {
             revert StaticCallReturnDataOutOfBounds(target, wordOffset, retLen);
         }
         /// @solidity memory-safe-assembly
@@ -474,10 +479,12 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
     /// @dev Exact, overflow-free `|int256(rawA) - int256(rawB)|` across the full two's-complement
     ///      `int256` domain (`[type(int256).min, type(int256).max]`, yielding `[0, type(uint256).max]`).
     ///      Flipping the sign bit (`^ (1 << 255)`) maps `int256` strictly monotonically onto
-    ///      `uint256`, so the larger value minus the smaller never underflows under checked math.
+    ///      `uint256`, so the larger value minus the smaller never underflows.
     function _absDiffSignedWords(uint256 rawA, uint256 rawB) internal pure returns (uint256) {
         uint256 ordA = rawA ^ _INT256_SIGN_BIT;
         uint256 ordB = rawB ^ _INT256_SIGN_BIT;
-        return ordA >= ordB ? ordA - ordB : ordB - ordA;
+        unchecked {
+            return ordA >= ordB ? ordA - ordB : ordB - ordA;
+        }
     }
 }
