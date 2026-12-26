@@ -48,8 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use alloy_primitives::{B256, b256};
@@ -203,6 +205,98 @@ struct Tracked {
 
 /// The attributes that make the working tree differ from the commit, which `check-attr` reports.
 const CONTENT_ATTRIBUTES: [&str; 2] = ["working-tree-encoding", "filter"];
+
+/// All attributes that can make working-tree bytes differ from the staged index blob even when
+/// `git diff-files` reports the path clean.
+const TRANSFORM_ATTRIBUTES: [&str; 5] = ["working-tree-encoding", "filter", "ident", "text", "eol"];
+
+/// Whether repository Git config (`core.autocrlf` / `core.eol`) may transform line endings on
+/// checkout or clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EolConfig {
+    /// Default LF-preserving config (`core.autocrlf` unset/`false`, `core.eol` unset/`lf`/unix `native`).
+    Clean,
+    /// Config may rewrite line endings between index and working tree.
+    MayTransform,
+}
+
+/// Cap worker concurrency to avoid SMT cache thrashing and per-thread allocator arena bloat.
+const MAX_WORKERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextAttr {
+    #[default]
+    SetOrUnspecified,
+    Auto,
+    Unset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileNulPresence {
+    NoNul,
+    HasNul,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileCrPresence {
+    NoCr,
+    HasCr,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EolAttr {
+    #[default]
+    UnspecifiedOrUnset,
+    Lf,
+    Other,
+}
+
+/// Combined result of inspecting [`TRANSFORM_ATTRIBUTES`] across tracked regular files.
+#[derive(Debug, Default)]
+struct AttributeInspection {
+    /// Hard policy violations (`working-tree-encoding` and `filter` set on a tracked path).
+    forbidden: Vec<Attribute>,
+    /// Tracked paths whose attributes or repo EOL config can make worktree bytes differ from the
+    /// index blob even when `git diff-files` reports them clean.
+    always_fetch_index: BTreeSet<String>,
+    /// Tracked paths marked `-text` (such as `binary`) with no non-LF `eol` override, where Git
+    /// never runs CRLF/LF normalization.
+    text_unset: BTreeSet<String>,
+    /// Tracked paths marked `text=auto` with no non-LF `eol` override, where Git skips EOL
+    /// normalization whenever the file contains a NUL byte (`convert.c:is_binary`).
+    text_auto: BTreeSet<String>,
+}
+
+impl AttributeInspection {
+    /// Whether Git's clean filter may normalize CRLF in `path` when the worktree file holds CR.
+    fn eol_may_normalize(&self, path: &str, nul: FileNulPresence) -> bool {
+        if self.text_unset.contains(path) {
+            return false;
+        }
+        if nul == FileNulPresence::HasNul && self.text_auto.contains(path) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Per-file scan result returned from parallel workers.
+struct FileScanResult {
+    nul_presence: FileNulPresence,
+    cr_presence: FileCrPresence,
+    allowlisted_holders: BTreeSet<&'static str>,
+    violations: Vec<Violation>,
+    /// BLAKE3 digest of the raw working-tree bytes when pre-hashed in the worker so Phase 3 can
+    /// skip re-scanning staged blobs that match the worktree byte-for-byte.
+    worktree_hash: Option<blake3::Hash>,
+}
+
+/// Outcome of reading and scanning one tracked regular file in the working tree.
+enum WorkOutcome {
+    Symlink,
+    Missing,
+    Scanned(Box<FileScanResult>),
+}
 
 /// A tracked path whose working-tree text differs from its committed text by an attribute.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,68 +503,133 @@ fn check_tree(
     held_out: &[HeldOut],
     allowlist: &[Holder],
 ) -> Result<String, HeldoutError> {
-    let mut scan = Scan::default();
-    let tracked = tracked_files(root)?;
-    let attributes = content_attributes(
-        root,
-        tracked
-            .iter()
-            .filter(|tracked| tracked.entry == Entry::File)
-            .map(|tracked| tracked.path.as_str()),
-    )?;
-    let all_blob_oids: BTreeSet<&str> = tracked
-        .iter()
-        .filter(|t| t.entry == Entry::File)
-        .flat_map(|t| t.blob_oids.iter().map(String::as_str))
-        .collect();
-    let staged_blobs = read_staged_blobs(root, &all_blob_oids)?;
+    let git_meta = collect_git_metadata(root)?;
 
-    for Tracked {
-        path,
-        entry,
-        blob_oids,
-    } in tracked
-    {
-        match entry {
-            Entry::Symlink => scan.symlinks.push(path),
-            Entry::Gitlink => scan.submodules.push(path),
-            Entry::File => match read_tracked(root, &path)? {
-                WorkTree::Content(bytes) => {
-                    scan.file(&path, &bytes, held_out, allowlist);
-                    for oid in &blob_oids {
-                        if let Some(blob) = staged_blobs.get(oid.as_str())
-                            && blob.as_slice() != bytes.as_slice()
-                        {
-                            scan.scan_bytes_only(&path, blob, held_out, allowlist);
+    // Phase 2: overlap `git check-attr` with parallel LPT worktree scanning so attribute
+    // inspection finishes behind the file scan at zero wall-clock cost.
+    let (attr_info, outcomes) = thread::scope(|scope| {
+        let attr_h = scope.spawn(|| {
+            inspect_attributes(
+                root,
+                git_meta
+                    .tracked
+                    .iter()
+                    .filter(|item| item.entry == Entry::File)
+                    .map(|item| item.path.as_str()),
+                git_meta.eol_config,
+            )
+        });
+        let outcomes = scan_worktree_parallel(
+            root,
+            &git_meta.tracked,
+            &git_meta.dirty_paths,
+            &git_meta.normal_index,
+            held_out,
+            allowlist,
+        );
+        let attr_info = join_git_task(attr_h, "inspect_attributes")?;
+        Ok::<_, HeldoutError>((attr_info, outcomes))
+    })?;
+
+    let mut scan = Scan::default();
+    let mut missing_indices: Vec<usize> = Vec::new();
+    let mut extra_checks: Vec<(usize, Option<blake3::Hash>)> = Vec::new();
+    let mut needed_blob_oids: BTreeSet<&str> = BTreeSet::new();
+
+    for (idx, item) in git_meta.tracked.iter().enumerate() {
+        match item.entry {
+            Entry::Symlink => scan.symlinks.push(item.path.clone()),
+            Entry::Gitlink => scan.submodules.push(item.path.clone()),
+            Entry::File => {
+                let outcome = outcomes
+                    .get(idx)
+                    .and_then(|slot| slot.as_ref())
+                    .ok_or_else(|| HeldoutError::Read {
+                        path: item.path.clone(),
+                        source: io::Error::other("missing parallel worktree scan outcome"),
+                    })?;
+                match outcome {
+                    Err(err) => return Err(clone_read_error(err)),
+                    Ok(WorkOutcome::Symlink) => scan.symlinks.push(item.path.clone()),
+                    Ok(WorkOutcome::Missing) => {
+                        missing_indices.push(idx);
+                        needed_blob_oids.extend(item.blob_oids.iter().map(String::as_str));
+                    }
+                    Ok(WorkOutcome::Scanned(res)) => {
+                        scan.files = scan.files.saturating_add(1);
+                        if res.nul_presence == FileNulPresence::HasNul {
+                            scan.files_with_nul = scan.files_with_nul.saturating_add(1);
+                        }
+                        scan.allowlisted_holders
+                            .extend(res.allowlisted_holders.iter().copied());
+                        scan.violations.extend(res.violations.iter().cloned());
+                        let path = item.path.as_str();
+                        let needs_index_blob = item.blob_oids.len() != 1
+                            || git_meta.dirty_paths.contains(path)
+                            || !git_meta.normal_index.contains(path)
+                            || attr_info.always_fetch_index.contains(path)
+                            || (res.cr_presence == FileCrPresence::HasCr
+                                && attr_info.eol_may_normalize(path, res.nul_presence));
+                        if needs_index_blob {
+                            extra_checks.push((idx, res.worktree_hash));
+                            needed_blob_oids.extend(item.blob_oids.iter().map(String::as_str));
                         }
                     }
                 }
-                WorkTree::Symlink => scan.symlinks.push(path),
-                WorkTree::Missing => {
-                    let mut scanned_staged = false;
-                    for oid in &blob_oids {
-                        if let Some(blob) = staged_blobs.get(oid.as_str()) {
-                            if scanned_staged {
-                                scan.scan_bytes_only(&path, blob, held_out, allowlist);
-                            } else {
-                                scan.file(&path, blob, held_out, allowlist);
-                                scanned_staged = true;
-                            }
-                        }
-                    }
-                    if !scanned_staged {
-                        return Err(HeldoutError::Read {
-                            path,
-                            source: io::Error::new(
-                                io::ErrorKind::NotFound,
-                                "tracked file missing from working tree and staged object store",
-                            ),
-                        });
-                    }
-                }
-            },
+            }
         }
     }
+
+    // Phase 3: fetch and scan ONLY the staged index blobs for missing, dirty, non-normal-flag,
+    // multi-stage, transform-attributed, or CR-containing text files.
+    if !missing_indices.is_empty() || !extra_checks.is_empty() {
+        let staged_blobs = read_staged_blobs(root, &needed_blob_oids)?;
+        scan_staged_differences(
+            &git_meta.tracked,
+            &missing_indices,
+            &extra_checks,
+            &staged_blobs,
+            held_out,
+            allowlist,
+            &mut scan,
+        )?;
+    }
+
+    finish_check(scan, attr_info.forbidden, held_out.len(), allowlist.len())
+}
+
+struct GitMetadata {
+    tracked: Vec<Tracked>,
+    dirty_paths: BTreeSet<String>,
+    normal_index: BTreeSet<String>,
+    eol_config: EolConfig,
+}
+
+fn collect_git_metadata(root: &Path) -> Result<GitMetadata, HeldoutError> {
+    thread::scope(|scope| {
+        let tracked_h = scope.spawn(|| tracked_files(root));
+        let dirty_h = scope.spawn(|| diff_files_paths(root));
+        let normal_h = scope.spawn(|| normal_index_paths(root));
+        let eol_h = scope.spawn(|| git_eol_config(root));
+        let tracked = join_git_task(tracked_h, "tracked_files")?;
+        let dirty_paths = join_git_task(dirty_h, "diff_files_paths")?;
+        let normal_index = join_git_task(normal_h, "normal_index_paths")?;
+        let eol_config = join_git_task(eol_h, "git_eol_config")?;
+        Ok(GitMetadata {
+            tracked,
+            dirty_paths,
+            normal_index,
+            eol_config,
+        })
+    })
+}
+
+fn finish_check(
+    mut scan: Scan,
+    attributes: Vec<Attribute>,
+    held_out_len: usize,
+    allowlist_len: usize,
+) -> Result<String, HeldoutError> {
     scan.violations.sort();
     scan.violations.dedup();
     if !scan.violations.is_empty()
@@ -492,31 +651,501 @@ fn check_tree(
          accounts it may",
         scan.files,
         scan.files_with_nul,
-        held_out.len(),
+        held_out_len,
         scan.allowlisted_holders.len(),
-        allowlist.len(),
+        allowlist_len,
     ))
 }
 
-/// Every [`CONTENT_ATTRIBUTES`] entry that `git check-attr` reports set for one of `paths`.
-fn content_attributes<'a>(
+fn join_git_task<T>(
+    handle: thread::ScopedJoinHandle<'_, Result<T, HeldoutError>>,
+    name: &str,
+) -> Result<T, HeldoutError> {
+    handle.join().unwrap_or_else(|_| {
+        Err(HeldoutError::GitSpawn(io::Error::other(format!(
+            "git worker thread `{name}` panicked"
+        ))))
+    })
+}
+
+fn clone_read_error(err: &HeldoutError) -> HeldoutError {
+    match err {
+        HeldoutError::Read { path, source } => HeldoutError::Read {
+            path: path.clone(),
+            source: io::Error::new(source.kind(), source.to_string()),
+        },
+        other => HeldoutError::GitSpawn(io::Error::other(other.to_string())),
+    }
+}
+
+fn scan_readable_text(
+    path: &str,
+    text: &[u8],
+    held_out: &[HeldOut],
+    allowlist: &[Holder],
+) -> (BTreeSet<&'static str>, Vec<Violation>) {
+    let holder = allowlist.iter().find(|holder| holder.path == path);
+    let mut allowlisted_holders = BTreeSet::new();
+    let mut violations = Vec::new();
+    for sighting in sightings(text, held_out) {
+        match holder {
+            Some(holder) if holder.names.permits(sighting.id) => {
+                allowlisted_holders.insert(holder.path);
+            }
+            _ => violations.push(Violation {
+                path: String::from(path),
+                sighting,
+            }),
+        }
+    }
+    (allowlisted_holders, violations)
+}
+
+/// Scans all tracked regular files in the working tree in parallel using LPT (largest-file-first)
+/// dynamic scheduling and returns results indexed by position in `tracked`.
+fn scan_worktree_parallel(
+    root: &Path,
+    tracked: &[Tracked],
+    dirty_paths: &BTreeSet<String>,
+    normal_index: &BTreeSet<String>,
+    held_out: &[HeldOut],
+    allowlist: &[Holder],
+) -> Vec<Option<Result<WorkOutcome, HeldoutError>>> {
+    let mut jobs: Vec<(usize, u64)> = Vec::new();
+    for (idx, item) in tracked.iter().enumerate() {
+        if item.entry == Entry::File {
+            let size = fs::symlink_metadata(root.join(&item.path)).map_or(0, |meta| meta.len());
+            jobs.push((idx, size));
+        }
+    }
+    // LPT: largest files first to minimize tail latency across CPU cores; break ties by index.
+    jobs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let scan_one = |idx: usize| -> Result<WorkOutcome, HeldoutError> {
+        let Some(item) = tracked.get(idx) else {
+            return Ok(WorkOutcome::Missing);
+        };
+        match read_tracked(root, &item.path)? {
+            WorkTree::Symlink => Ok(WorkOutcome::Symlink),
+            WorkTree::Missing => Ok(WorkOutcome::Missing),
+            WorkTree::Content(mut bytes) => {
+                let path = item.path.as_str();
+                let nul_presence = if bytes.contains(&0) {
+                    FileNulPresence::HasNul
+                } else {
+                    FileNulPresence::NoNul
+                };
+                let cr_presence = if bytes.contains(&b'\r') {
+                    FileCrPresence::HasCr
+                } else {
+                    FileCrPresence::NoCr
+                };
+                let should_prehash = item.blob_oids.len() != 1
+                    || dirty_paths.contains(path)
+                    || !normal_index.contains(path)
+                    || (cr_presence == FileCrPresence::HasCr
+                        && nul_presence == FileNulPresence::NoNul);
+                let worktree_hash = should_prehash.then(|| blake3::hash(&bytes));
+                // Strip NULs in place to avoid allocating a second multi-megabyte buffer for
+                // wide-encoded or binary assets.
+                if nul_presence == FileNulPresence::HasNul {
+                    bytes.retain(|&byte| byte != 0);
+                }
+                let (allowlisted_holders, violations) =
+                    scan_readable_text(path, &bytes, held_out, allowlist);
+                Ok(WorkOutcome::Scanned(Box::new(FileScanResult {
+                    nul_presence,
+                    cr_presence,
+                    allowlisted_holders,
+                    violations,
+                    worktree_hash,
+                })))
+            }
+        }
+    };
+
+    let mut outcomes: Vec<Option<Result<WorkOutcome, HeldoutError>>> =
+        (0..tracked.len()).map(|_| None).collect();
+
+    if jobs.len() <= 1 {
+        for (idx, _) in jobs {
+            if let Some(slot) = outcomes.get_mut(idx) {
+                *slot = Some(scan_one(idx));
+            }
+        }
+        return outcomes;
+    }
+
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_WORKERS)
+        .min(jobs.len());
+    let next_job = AtomicUsize::new(0);
+    let jobs_ref = jobs.as_slice();
+    let scan_one_ref = &scan_one;
+
+    let per_worker: Vec<Vec<(usize, Result<WorkOutcome, HeldoutError>)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(idx, _)) = jobs_ref.get(pos) else {
+                        break;
+                    };
+                    local.push((idx, scan_one_ref(idx)));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+
+    for batch in per_worker {
+        for (idx, outcome) in batch {
+            if let Some(slot) = outcomes.get_mut(idx) {
+                *slot = Some(outcome);
+            }
+        }
+    }
+    outcomes
+}
+
+/// Scans staged blobs for missing working-tree files and for files whose staged index blob
+/// differs from the already-scanned working-tree bytes.
+fn scan_staged_differences(
+    tracked: &[Tracked],
+    missing_indices: &[usize],
+    extra_checks: &[(usize, Option<blake3::Hash>)],
+    staged_blobs: &BTreeMap<String, Vec<u8>>,
+    held_out: &[HeldOut],
+    allowlist: &[Holder],
+    scan: &mut Scan,
+) -> Result<(), HeldoutError> {
+    for &idx in missing_indices {
+        let Some(item) = tracked.get(idx) else {
+            continue;
+        };
+        let mut scanned_staged = false;
+        for oid in &item.blob_oids {
+            if let Some(blob) = staged_blobs.get(oid.as_str()) {
+                if scanned_staged {
+                    scan.scan_bytes_only(&item.path, blob, held_out, allowlist);
+                } else {
+                    scan.file(&item.path, blob, held_out, allowlist);
+                    scanned_staged = true;
+                }
+            }
+        }
+        if !scanned_staged {
+            return Err(HeldoutError::Read {
+                path: item.path.clone(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "tracked file missing from working tree and staged object store",
+                ),
+            });
+        }
+    }
+
+    let mut diff_blobs: Vec<(&str, &[u8])> = Vec::new();
+    for &(idx, wt_hash) in extra_checks {
+        let Some(item) = tracked.get(idx) else {
+            continue;
+        };
+        for oid in &item.blob_oids {
+            if let Some(blob) = staged_blobs.get(oid.as_str())
+                && wt_hash.is_none_or(|hash| blake3::hash(blob) != hash)
+            {
+                diff_blobs.push((item.path.as_str(), blob.as_slice()));
+            }
+        }
+    }
+
+    if diff_blobs.len() <= 1 {
+        for (path, blob) in diff_blobs {
+            scan.scan_bytes_only(path, blob, held_out, allowlist);
+        }
+        return Ok(());
+    }
+
+    diff_blobs.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_WORKERS)
+        .min(diff_blobs.len());
+    let next_job = AtomicUsize::new(0);
+    let jobs_ref = diff_blobs.as_slice();
+    let results: Vec<Vec<(BTreeSet<&'static str>, Vec<Violation>)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(path, blob)) = jobs_ref.get(pos) else {
+                        break;
+                    };
+                    let text = readable(blob);
+                    local.push(scan_readable_text(path, &text, held_out, allowlist));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    for batch in results {
+        for (holders, violations) in batch {
+            scan.allowlisted_holders.extend(holders);
+            scan.violations.extend(violations);
+        }
+    }
+    Ok(())
+}
+
+/// Inspects [`TRANSFORM_ATTRIBUTES`] via one `git check-attr -z --stdin` invocation.
+fn inspect_attributes<'a>(
     root: &Path,
     paths: impl Iterator<Item = &'a str>,
-) -> Result<Vec<Attribute>, HeldoutError> {
+    eol_config: EolConfig,
+) -> Result<AttributeInspection, HeldoutError> {
     let mut input = Vec::new();
     for path in paths {
         input.extend_from_slice(path.as_bytes());
         input.push(0);
+    }
+    if input.is_empty() {
+        return Ok(AttributeInspection::default());
     }
     let output = git_batch(
         Command::new("git")
             .arg("-C")
             .arg(root)
             .args(["check-attr", "-z", "--stdin"])
-            .args(CONTENT_ATTRIBUTES),
+            .args(TRANSFORM_ATTRIBUTES),
         &input,
     )?;
-    parse_check_attr(&output)
+    parse_transform_attributes(&output, eol_config)
+}
+
+/// Parses `git check-attr -z` output for [`TRANSFORM_ATTRIBUTES`] into policy-forbidden
+/// attributes (`working-tree-encoding`, `filter`) plus per-path transform classifications.
+fn parse_transform_attributes(
+    stdout: &[u8],
+    eol_config: EolConfig,
+) -> Result<AttributeInspection, HeldoutError> {
+    let text = String::from_utf8(stdout.to_vec())
+        .map_err(|err| HeldoutError::AttrOutput(String::from_utf8_lossy(err.as_bytes()).into()))?;
+    if text.is_empty() {
+        return Ok(AttributeInspection::default());
+    }
+    let fields: Vec<&str> = text
+        .strip_suffix('\0')
+        .unwrap_or(&text)
+        .split('\0')
+        .collect();
+    let (records, remainder) = fields.as_chunks::<3>();
+    if !remainder.is_empty() {
+        return Err(HeldoutError::AttrOutput(text.replace('\0', "\\0")));
+    }
+
+    let mut inspection = AttributeInspection::default();
+    let mut per_path: BTreeMap<&str, (TextAttr, EolAttr)> = BTreeMap::new();
+
+    for &[path, name, value] in records {
+        let is_set = !matches!(value, "unspecified" | "unset");
+        if CONTENT_ATTRIBUTES.contains(&name) {
+            if is_set {
+                inspection.forbidden.push(Attribute {
+                    path: String::from(path),
+                    name: String::from(name),
+                    value: String::from(value),
+                });
+                inspection.always_fetch_index.insert(String::from(path));
+            }
+        } else if name == "ident" {
+            if is_set {
+                inspection.always_fetch_index.insert(String::from(path));
+            }
+        } else if name == "text" {
+            let entry = per_path.entry(path).or_default();
+            entry.0 = match value {
+                "unset" => TextAttr::Unset,
+                "auto" => TextAttr::Auto,
+                _ => TextAttr::SetOrUnspecified,
+            };
+        } else if name == "eol" {
+            let entry = per_path.entry(path).or_default();
+            entry.1 = match value {
+                "unspecified" | "unset" => EolAttr::UnspecifiedOrUnset,
+                "lf" => EolAttr::Lf,
+                _ => {
+                    inspection.always_fetch_index.insert(String::from(path));
+                    EolAttr::Other
+                }
+            };
+        }
+    }
+
+    for (path, (text_attr, eol_attr)) in per_path {
+        if text_attr == TextAttr::Unset && eol_attr != EolAttr::Other {
+            inspection.text_unset.insert(String::from(path));
+        } else {
+            if text_attr == TextAttr::Auto && eol_attr != EolAttr::Other {
+                inspection.text_auto.insert(String::from(path));
+            }
+            if eol_config == EolConfig::MayTransform && eol_attr != EolAttr::Lf {
+                inspection.always_fetch_index.insert(String::from(path));
+            }
+        }
+    }
+    Ok(inspection)
+}
+
+/// Paths where working-tree bytes differ from the staged index (or are deleted / unmerged),
+/// queried with `fsmonitor` disabled and `trustctime`/`checkStat` enabled so stat shortcuts
+/// cannot hide edits.
+fn diff_files_paths(workspace_root: &Path) -> Result<BTreeSet<String>, HeldoutError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.trustctime=true",
+            "-c",
+            "core.checkStat=default",
+            "diff-files",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+        ])
+        .output()
+        .map_err(HeldoutError::GitSpawn)?;
+    if !output.status.success() {
+        return Err(HeldoutError::GitFailed {
+            status: output.status.to_string(),
+            stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
+        });
+    }
+    let mut dirty = BTreeSet::new();
+    for record in output.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8(record.to_vec())
+            .map_err(|err| HeldoutError::NonUtf8Path(err.into_bytes()))?;
+        dirty.insert(path);
+    }
+    Ok(dirty)
+}
+
+/// Tracked paths that `git ls-files -z -v` reports exclusively with the normal cached tag `H`
+/// (excluding `assume-unchanged` `h`, `skip-worktree` `S`, unmerged `M`, etc.). Fail-closed:
+/// any path absent from this set is always fetched from the index via `git cat-file`.
+fn normal_index_paths(workspace_root: &Path) -> Result<BTreeSet<String>, HeldoutError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["ls-files", "-z", "-v"])
+        .output()
+        .map_err(HeldoutError::GitSpawn)?;
+    if !output.status.success() {
+        return Err(HeldoutError::GitFailed {
+            status: output.status.to_string(),
+            stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
+        });
+    }
+    let mut normal = BTreeSet::new();
+    let mut abnormal = BTreeSet::new();
+    for record in output.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tag) = record.first().copied() else {
+            continue;
+        };
+        if record.get(1) != Some(&b' ') {
+            continue;
+        }
+        let path_bytes = record.get(2..).unwrap_or_default();
+        let path = String::from_utf8(path_bytes.to_vec())
+            .map_err(|err| HeldoutError::NonUtf8Path(err.into_bytes()))?;
+        if tag == b'H' {
+            normal.insert(path);
+        } else {
+            abnormal.insert(path);
+        }
+    }
+    for path in &abnormal {
+        normal.remove(path);
+    }
+    Ok(normal)
+}
+
+/// Checks `core.autocrlf` and `core.eol` in effective Git config; fails closed to
+/// [`EolConfig::MayTransform`] on any unexpected value or error.
+fn git_eol_config(workspace_root: &Path) -> Result<EolConfig, HeldoutError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^core\.(autocrlf|eol)$",
+        ])
+        .output()
+        .map_err(HeldoutError::GitSpawn)?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        return Ok(if cfg!(unix) {
+            EolConfig::Clean
+        } else {
+            EolConfig::MayTransform
+        });
+    }
+    if !output.status.success() {
+        return Ok(EolConfig::MayTransform);
+    }
+    Ok(parse_eol_config(&output.stdout))
+}
+
+fn parse_eol_config(stdout: &[u8]) -> EolConfig {
+    let mut autocrlf: Option<&str> = None;
+    let mut eol: Option<&str> = None;
+    for record in stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(record) else {
+            return EolConfig::MayTransform;
+        };
+        let (key, val) = text.split_once('\n').unwrap_or((text, "true"));
+        if key.eq_ignore_ascii_case("core.autocrlf") {
+            autocrlf = Some(val.trim());
+        } else if key.eq_ignore_ascii_case("core.eol") {
+            eol = Some(val.trim());
+        }
+    }
+    let autocrlf_clean = autocrlf.is_none_or(|val| val.eq_ignore_ascii_case("false"));
+    let eol_clean = eol.map_or(cfg!(unix), |val| {
+        val.eq_ignore_ascii_case("lf") || (cfg!(unix) && val.eq_ignore_ascii_case("native"))
+    });
+    if autocrlf_clean && eol_clean {
+        EolConfig::Clean
+    } else {
+        EolConfig::MayTransform
+    }
 }
 
 /// Both check-attr and cat-file answer while reading. Drain stdout and stderr
@@ -554,6 +1183,7 @@ fn git_batch(command: &mut Command, input: &[u8]) -> Result<Vec<u8>, HeldoutErro
 
 /// The set attributes in `git check-attr -z` output: `<path> NUL <attribute> NUL <value> NUL`
 /// records, where `unspecified` and `unset` mean the attribute does not apply.
+#[cfg(test)]
 fn parse_check_attr(stdout: &[u8]) -> Result<Vec<Attribute>, HeldoutError> {
     let text = String::from_utf8(stdout.to_vec())
         .map_err(|err| HeldoutError::AttrOutput(String::from_utf8_lossy(err.as_bytes()).into()))?;
@@ -2040,6 +2670,210 @@ mod tests {
         assert!(
             !super::page_sightings(noscript.as_bytes(), &reg).is_empty(),
             "noscript HTML must be tokenized/decoded through page_text: {noscript}"
+        );
+    }
+
+    #[test]
+    fn heldout_parse_transform_attributes_and_eol_config() {
+        use super::{EolConfig, FileNulPresence, parse_eol_config, parse_transform_attributes};
+
+        assert_eq!(
+            parse_eol_config(b""),
+            if cfg!(unix) {
+                EolConfig::Clean
+            } else {
+                EolConfig::MayTransform
+            }
+        );
+        assert_eq!(
+            parse_eol_config(b"core.autocrlf\nfalse\0core.eol\nlf\0"),
+            EolConfig::Clean
+        );
+        assert_eq!(
+            parse_eol_config(b"core.autocrlf\ntrue\0"),
+            EolConfig::MayTransform
+        );
+        assert_eq!(
+            parse_eol_config(b"core.autocrlf\ninput\0"),
+            EolConfig::MayTransform
+        );
+        assert_eq!(
+            parse_eol_config(b"core.autocrlf\ntrue\0core.autocrlf\nfalse\0core.eol\nlf\0"),
+            EolConfig::Clean,
+            "later git config entry overrides earlier one"
+        );
+        assert_eq!(
+            parse_eol_config(b"core.eol\ncrlf\0"),
+            EolConfig::MayTransform
+        );
+
+        let attr_out = b"\
+a.rs\0working-tree-encoding\0unspecified\0a.rs\0filter\0unspecified\0a.rs\0ident\0unspecified\0a.rs\0text\0set\0a.rs\0eol\0lf\0\
+b.png\0working-tree-encoding\0unspecified\0b.png\0filter\0unspecified\0b.png\0ident\0unspecified\0b.png\0text\0unset\0b.png\0eol\0lf\0\
+c.txt\0working-tree-encoding\0unspecified\0c.txt\0filter\0unspecified\0c.txt\0ident\0set\0c.txt\0text\0auto\0c.txt\0eol\0lf\0\
+d.bat\0working-tree-encoding\0unspecified\0d.bat\0filter\0unspecified\0d.bat\0ident\0unspecified\0d.bat\0text\0set\0d.bat\0eol\0crlf\0\
+e.rs\0working-tree-encoding\0unspecified\0e.rs\0filter\0lfs\0e.rs\0ident\0unspecified\0e.rs\0text\0set\0e.rs\0eol\0lf\0\
+f.txt\0working-tree-encoding\0unspecified\0f.txt\0filter\0unspecified\0f.txt\0ident\0unspecified\0f.txt\0text\0unspecified\0f.txt\0eol\0unspecified\0";
+
+        let clean = parse_transform_attributes(attr_out, EolConfig::Clean).expect("valid attrs");
+        assert_eq!(clean.forbidden.len(), 1);
+        assert_eq!(
+            clean.forbidden.first().map(|a| a.path.as_str()),
+            Some("e.rs")
+        );
+        assert!(!clean.always_fetch_index.contains("a.rs"));
+        assert!(!clean.always_fetch_index.contains("b.png"));
+        assert!(clean.text_unset.contains("b.png"));
+        assert!(!clean.text_unset.contains("a.rs"));
+        assert!(
+            clean.always_fetch_index.contains("c.txt"),
+            "ident must force index fetch"
+        );
+        assert!(
+            clean.always_fetch_index.contains("d.bat"),
+            "eol=crlf must force index fetch"
+        );
+        assert!(
+            clean.always_fetch_index.contains("e.rs"),
+            "filter must force index fetch"
+        );
+        assert!(!clean.always_fetch_index.contains("f.txt"));
+        assert!(
+            !clean.eol_may_normalize("b.png", FileNulPresence::NoNul),
+            "-text never normalizes"
+        );
+        assert!(
+            !clean.eol_may_normalize("c.txt", FileNulPresence::HasNul),
+            "text=auto with NUL is treated as binary by git"
+        );
+        assert!(
+            clean.eol_may_normalize("c.txt", FileNulPresence::NoNul),
+            "text=auto without NUL may normalize CRLF"
+        );
+        assert!(
+            clean.eol_may_normalize("a.rs", FileNulPresence::HasNul),
+            "explicit text=set may normalize even with NUL"
+        );
+
+        let transform =
+            parse_transform_attributes(attr_out, EolConfig::MayTransform).expect("valid attrs");
+        assert!(
+            transform.always_fetch_index.contains("f.txt"),
+            "MayTransform EOL config must force index fetch when eol != lf and text != unset"
+        );
+        assert!(
+            !transform.always_fetch_index.contains("b.png"),
+            "-text binary file with eol=lf does not transform"
+        );
+    }
+
+    #[test]
+    fn heldout_traversal_clean_dirty_staged_deleted_and_attr_parity() {
+        // 1. Clean multi-file tree (exercises parallel LPT scanning with skipped clean blobs).
+        let scratch = tracked_tree("heldout-parity-clean");
+        for idx in 0..8usize {
+            let pad = "a".repeat(idx.saturating_mul(512).saturating_add(64));
+            scratch.write(
+                &format!("crates/hpm-domain/src/f{idx}.rs"),
+                &format!("pub const PAD_{idx}: &str = \"{pad}\";\n"),
+            );
+        }
+        git(scratch.root(), &["add", "--all"]);
+        let pass = check_tree(scratch.root(), &registry(), &ALLOWLIST);
+        assert!(pass.is_ok(), "clean multi-file tree must pass: {pass:?}");
+
+        // 2. Dirty worktree violation (staged index clean, worktree modified with heldout).
+        scratch.write(
+            "crates/hpm-domain/src/f3.rs",
+            &format!("pub const LEAK: &str = \"{PLANTED}\";\n"),
+        );
+        let dirty_err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("dirty worktree violation must be caught");
+        assert!(
+            dirty_err
+                .to_string()
+                .contains("crates/hpm-domain/src/f3.rs:1: held-out benchmark address HO-02"),
+            "{dirty_err}"
+        );
+
+        // 3. Staged-only violation (index has heldout, worktree overwritten with clean same-len text).
+        git(scratch.root(), &["add", "crates/hpm-domain/src/f3.rs"]);
+        let clean_same_len = format!("pub const LEAK: &str = \"0x{}\";\n", "0".repeat(40));
+        scratch.write("crates/hpm-domain/src/f3.rs", &clean_same_len);
+        let staged_err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("staged-only violation must be caught even when worktree is clean");
+        assert!(
+            staged_err
+                .to_string()
+                .contains("crates/hpm-domain/src/f3.rs:1: held-out benchmark address HO-02"),
+            "{staged_err}"
+        );
+
+        // 4. `assume-unchanged` attempt hiding the staged-only violation from `git diff-files`.
+        git(
+            scratch.root(),
+            &[
+                "update-index",
+                "--assume-unchanged",
+                "crates/hpm-domain/src/f3.rs",
+            ],
+        );
+        let assume_err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("assume-unchanged must not hide a staged-only violation");
+        assert!(
+            assume_err
+                .to_string()
+                .contains("crates/hpm-domain/src/f3.rs:1: held-out benchmark address HO-02"),
+            "{assume_err}"
+        );
+        git(
+            scratch.root(),
+            &[
+                "update-index",
+                "--no-assume-unchanged",
+                "crates/hpm-domain/src/f3.rs",
+            ],
+        );
+
+        // 5. Deleted worktree file whose staged blob still holds the violation.
+        std::fs::remove_file(scratch.root().join("crates/hpm-domain/src/f3.rs"))
+            .expect("delete tracked file from worktree");
+        let deleted_err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("deleted worktree file with staged violation must be caught");
+        assert!(
+            deleted_err
+                .to_string()
+                .contains("crates/hpm-domain/src/f3.rs:1: held-out benchmark address HO-02"),
+            "{deleted_err}"
+        );
+
+        // Restore f3.rs cleanly and verify CRLF worktree + text attribute + ident + filter.
+        scratch.write("crates/hpm-domain/src/f3.rs", "pub const OK: u8 = 1;\n");
+        git(scratch.root(), &["add", "crates/hpm-domain/src/f3.rs"]);
+        assert!(check_tree(scratch.root(), &registry(), &ALLOWLIST).is_ok());
+
+        // 6. `.gitattributes` `filter=probe` alongside a staged-only heldout violation reports BOTH.
+        scratch.write(
+            ".gitattributes",
+            "crates/hpm-domain/src/f3.rs filter=probe\n",
+        );
+        scratch.write(
+            "crates/hpm-domain/src/f3.rs",
+            &format!("pub const LEAK: &str = \"{PLANTED}\";\n"),
+        );
+        git(
+            scratch.root(),
+            &["add", ".gitattributes", "crates/hpm-domain/src/f3.rs"],
+        );
+        scratch.write("crates/hpm-domain/src/f3.rs", "pub const CLEAN: u8 = 0;\n");
+        let filtered_err = check_tree(scratch.root(), &registry(), &ALLOWLIST)
+            .expect_err("filtered path with staged violation must report both")
+            .to_string();
+        assert!(
+            filtered_err
+                .contains("crates/hpm-domain/src/f3.rs:1: held-out benchmark address HO-02")
+                && filtered_err.contains("crates/hpm-domain/src/f3.rs: filter=probe"),
+            "{filtered_err}"
         );
     }
 
