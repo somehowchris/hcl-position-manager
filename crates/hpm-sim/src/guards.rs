@@ -406,13 +406,15 @@ fn check_valuation_spread(
         let mark = ctx
             .dual_valuation
             .onchain_mark_base
-            .clone()
-            .unwrap_or_else(|| "0".to_owned());
+            .as_deref()
+            .unwrap_or("0")
+            .to_owned();
         let realizable = ctx
             .dual_valuation
             .swap_realizable_base
-            .clone()
-            .unwrap_or_else(|| "0".to_owned());
+            .as_deref()
+            .unwrap_or("0")
+            .to_owned();
         let spread_bps = ctx
             .dual_valuation
             .inefficiency_gap_bps

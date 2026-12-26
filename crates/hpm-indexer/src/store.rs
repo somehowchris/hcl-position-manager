@@ -1908,6 +1908,11 @@ impl IndexerStore {
         Ok(arc)
     }
 
+    pub(crate) fn latest_snapshot_path(&self, chain: Chain) -> PathBuf {
+        let cid = chain.chain_id().0;
+        self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"))
+    }
+
     pub(crate) fn write_snapshot_files(
         &self,
         chain: Chain,
@@ -1917,7 +1922,76 @@ impl IndexerStore {
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
         write_versioned_and_latest_files(&versioned_path, &latest_path, bytes.as_slice())?;
+        self.prune_unpinned_versioned_snapshots(
+            chain,
+            &versioned_path,
+            DEFAULT_RETAINED_SNAPSHOT_GENERATIONS,
+        );
         Ok(versioned_path)
+    }
+
+    fn prune_unpinned_versioned_snapshots(
+        &self,
+        chain: Chain,
+        newly_written_path: &Path,
+        max_unpinned: usize,
+    ) {
+        let cid = chain.chain_id().0;
+        let prefix = format!("chain-{cid}-block-");
+        let mut pinned_names: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        if let Some(name) = newly_written_path.file_name().and_then(|n| n.to_str()) {
+            pinned_names.insert(name.to_owned());
+        }
+        if let Ok(Some(generation)) = self.journal.current_generation(chain)
+            && !generation.snapshot_file.is_empty()
+        {
+            pinned_names.insert(generation.snapshot_file);
+        }
+        if let Some(active) = self.active_snapshot(chain) {
+            let hash_hex = format!("{:x}", active.header.block_hash.to_b256());
+            let hash_prefix = hash_hex.get(..16).unwrap_or(hash_hex.as_str());
+            pinned_names.insert(format!(
+                "chain-{cid}-block-{}-{hash_prefix}.rkyv",
+                active.header.block_number
+            ));
+        }
+
+        let Ok(entries) = fs::read_dir(&self.snapshot_dir) else {
+            return;
+        };
+        let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(&prefix)
+                || !Path::new(name_str)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
+            {
+                continue;
+            }
+            if pinned_names.contains(name_str) {
+                continue;
+            }
+            let rest = name_str.strip_prefix(&prefix).unwrap_or_default();
+            let block_num = rest
+                .split('-')
+                .next()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .unwrap_or(0);
+            candidates.push((block_num, name_str.to_owned(), entry.path()));
+        }
+
+        if candidates.len() <= max_unpinned {
+            return;
+        }
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, path) in candidates.into_iter().skip(max_unpinned) {
+            let _ = remove_file_if_exists(&path);
+        }
     }
 
     fn prepare_snapshot_write(
@@ -2531,6 +2605,108 @@ impl IndexerStore {
         record.extend_from_slice(encoded_aux.as_slice());
         self.journal
             .append_block_delta_with_aux(chain, header, delta, &record)?;
+        Ok(())
+    }
+
+    /// Atomically appends a contiguous batch of `(header, delta, aux)` entries inside a single
+    /// durable `RedbJournal` write transaction with zero `ReversibleBlockDelta` clones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on header/aux mismatch, `rkyv` serialization failure, or
+    /// journal continuity/commit failure.
+    pub fn append_block_deltas_batch_atomic(
+        &self,
+        chain: Chain,
+        entries: &[(
+            BlockHeaderRecord,
+            ReversibleBlockDelta,
+            ReversibleAuxiliaryDelta,
+        )],
+    ) -> Result<(), IndexerError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut encoded_auxs = Vec::with_capacity(entries.len());
+        for (header, _, aux) in entries {
+            if aux.block_number != header.block_number || aux.block_hash != header.block_hash {
+                return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                    format!(
+                        "auxiliary delta ({}, {}) disagrees with header ({}, {})",
+                        aux.block_number, aux.block_hash, header.block_number, header.block_hash
+                    ),
+                )));
+            }
+            let encoded_aux = rkyv::to_bytes::<RkyvError>(aux)
+                .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode aux delta: {e}"))))?;
+            let mut record = Vec::with_capacity(AUX_DELTA_V8_PREFIX.len() + encoded_aux.len());
+            record.extend_from_slice(AUX_DELTA_V8_PREFIX);
+            record.extend_from_slice(encoded_aux.as_slice());
+            encoded_auxs.push(record);
+        }
+        let mut batch = Vec::with_capacity(entries.len());
+        for ((header, delta, _), record) in entries.iter().zip(encoded_auxs.iter()) {
+            batch.push((*header, delta, record.as_slice()));
+        }
+        self.journal
+            .append_block_deltas_batch_with_aux(chain, &batch)?;
+        Ok(())
+    }
+
+    /// Commits both factory watermark advances and cached block headers in a single durable
+    /// `meta_db` write transaction, amortizing per-block `fdatasync` overhead across sync windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on `rkyv` serialization or `redb` commit failure.
+    pub fn commit_sync_meta_batch(
+        &self,
+        chain: Chain,
+        watermark_updates: &[(Address, u64)],
+        headers: &[SnapshotHeader],
+    ) -> Result<(), IndexerError> {
+        if watermark_updates.is_empty() && headers.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let mut encoded_headers = Vec::with_capacity(headers.len());
+        for header in headers {
+            let record = CachedHeaderRecord::from_snapshot_header(header);
+            let encoded = rkyv::to_bytes::<RkyvError>(&record).map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}")))
+            })?;
+            encoded_headers.push((header.block_number, encoded));
+        }
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin sync meta batch write: {e}")))
+        })?;
+        if !watermark_updates.is_empty() {
+            let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+            })?;
+            for &(factory_address, last_scanned_block) in watermark_updates {
+                table
+                    .insert((cid, factory_address.into_array()), last_scanned_block)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
+                    })?;
+            }
+        }
+        if !encoded_headers.is_empty() {
+            let mut blk_table = write_txn
+                .open_table(BLOCK_HEADER_CACHE_TABLE)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
+            for (block_number, encoded) in &encoded_headers {
+                blk_table
+                    .insert((cid, *block_number), encoded.as_slice())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert header cache: {e}")))
+                    })?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit sync meta batch: {e}"))))?;
         Ok(())
     }
 
@@ -4138,6 +4314,10 @@ fn write_versioned_and_latest_files(
     Ok(())
 }
 
+/// Default number of unpinned historical versioned `.rkyv` snapshots retained on disk per chain
+/// in addition to actively pinned (`latest`, journal generation, replay base) snapshots.
+pub const DEFAULT_RETAINED_SNAPSHOT_GENERATIONS: usize = 4;
+
 fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -4765,5 +4945,180 @@ mod cursor_tests {
             Some(v4_view)
         );
         assert!(!meta.contains_key(&other_chain_pool));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies empty no-op, linkage failure atomicity, valid 3-block batch, and reopen persistence"
+    )]
+    fn batch_journal_and_sync_meta_commit_atomicity_and_linkage_rejection() {
+        use super::{B256Bytes, IndexerError, ReversibleAuxiliaryDelta};
+        use hpm_pool_state::{BlockHeaderRecord, PoolStateError, ReversibleBlockDelta};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+
+        // Empty batch calls are clean no-ops.
+        store.append_block_deltas_batch_atomic(chain, &[]).unwrap();
+        store.commit_sync_meta_batch(chain, &[], &[]).unwrap();
+        assert!(store.journal().latest_block(chain).unwrap().is_none());
+
+        let make_entry = |num: u64, parent: B256| {
+            let hash = B256::with_last_byte(u8::try_from(num % 250).unwrap_or(1));
+            let hdr = BlockHeaderRecord {
+                block_number: num,
+                block_hash: B256Bytes::from(hash),
+                parent_hash: B256Bytes::from(parent),
+                state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                timestamp: 1_750_000_000 + num * 2,
+                base_fee_per_gas: 1_000_000_000,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: num,
+                block_hash: hdr.block_hash,
+                parent_hash: hdr.parent_hash,
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let aux = ReversibleAuxiliaryDelta {
+                block_number: num,
+                block_hash: hdr.block_hash,
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
+                structural_swap: None,
+            };
+            (hdr, delta, aux, hash)
+        };
+
+        let p0 = B256::repeat_byte(0xAA);
+        let (h1, d1, a1, hash1) = make_entry(101, p0);
+        let (h2, d2, a2, hash2) = make_entry(102, hash1);
+        let (h3_bad, d3_bad, a3_bad, _) = make_entry(103, B256::repeat_byte(0xFF));
+
+        // Broken inter-batch parent linkage fails closed atomically with ZERO rows written.
+        let err = store
+            .append_block_deltas_batch_atomic(
+                chain,
+                &[
+                    (h1, d1.clone(), a1.clone()),
+                    (h2, d2.clone(), a2.clone()),
+                    (h3_bad, d3_bad, a3_bad),
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IndexerError::PoolState(PoolStateError::ParentHashMismatch {
+                block_number: 103,
+                ..
+            })
+        ));
+        assert!(store.journal().latest_block(chain).unwrap().is_none());
+
+        // Valid contiguous 3-block batch commits atomically in one transaction.
+        let (h3, d3, a3, hash3) = make_entry(103, hash2);
+        store
+            .append_block_deltas_batch_atomic(chain, &[(h1, d1, a1), (h2, d2, a2), (h3, d3, a3)])
+            .unwrap();
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(chain)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            103
+        );
+        for bn in 101..=103 {
+            let raw = store.journal().aux_delta_bytes(chain, bn).unwrap().unwrap();
+            let decoded = IndexerStore::decode_auxiliary_delta_bytes(&raw).unwrap();
+            assert_eq!(decoded.block_number, bn);
+        }
+
+        // Single-transaction meta batch persists both watermarks and block headers across reopen.
+        let factory = Address::repeat_byte(0xF1);
+        let snap_hdrs = vec![
+            SnapshotHeader {
+                chain,
+                block_number: 102,
+                block_hash: hash2,
+                parent_hash: hash1,
+                state_root: B256::repeat_byte(0x22),
+                timestamp: 1_750_000_204,
+                base_fee_per_gas: 1_000_000_000,
+                excess_blob_gas: None,
+                prevrandao: None,
+            },
+            SnapshotHeader {
+                chain,
+                block_number: 103,
+                block_hash: hash3,
+                parent_hash: hash2,
+                state_root: B256::repeat_byte(0x22),
+                timestamp: 1_750_000_206,
+                base_fee_per_gas: 1_000_000_000,
+                excess_blob_gas: None,
+                prevrandao: None,
+            },
+        ];
+        store
+            .commit_sync_meta_batch(chain, &[(factory, 103)], &snap_hdrs)
+            .unwrap();
+        assert_eq!(
+            store.get_factory_watermark(chain, factory).unwrap(),
+            Some(103)
+        );
+        assert_eq!(
+            store
+                .get_cached_block_header(chain, 102)
+                .unwrap()
+                .unwrap()
+                .block_hash,
+            hash2
+        );
+        assert_eq!(
+            store
+                .get_cached_block_header(chain, 103)
+                .unwrap()
+                .unwrap()
+                .block_hash,
+            hash3
+        );
+        // Write a fresh store without orphan journal blocks to verify reopen persistence of
+        // `commit_sync_meta_batch` across database reopen.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        {
+            let s2 = IndexerStore::open(dir2.path()).unwrap();
+            s2.commit_sync_meta_batch(chain, &[(factory, 103)], &snap_hdrs)
+                .unwrap();
+        }
+        let reopened = IndexerStore::open(dir2.path()).unwrap();
+        assert_eq!(
+            reopened.get_factory_watermark(chain, factory).unwrap(),
+            Some(103)
+        );
+        assert_eq!(
+            reopened
+                .get_cached_block_header(chain, 102)
+                .unwrap()
+                .unwrap()
+                .block_hash,
+            hash2
+        );
+        assert_eq!(
+            reopened
+                .get_cached_block_header(chain, 103)
+                .unwrap()
+                .unwrap()
+                .block_hash,
+            hash3
+        );
     }
 }

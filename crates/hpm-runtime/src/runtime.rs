@@ -553,6 +553,10 @@ pub struct WalletAnalyticsBundle {
     pub json: String,
 }
 
+/// Maximum number of pinned [`ErpcForkDb`] instances retained across operations on one
+/// [`HpmRuntime`] (one per active EVM chain: Ethereum Mainnet, Base, Optimism, Arbitrum One).
+const MAX_CACHED_FORK_DBS: usize = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForkErpcSource {
     Derived,
@@ -571,6 +575,7 @@ pub struct HpmRuntime {
     fork_erpc: OnceLock<Arc<ErpcClient>>,
     fork_erpc_source: ForkErpcSource,
     fork_erpc_init: Mutex<()>,
+    fork_db_cache: Mutex<Vec<(SnapshotHeader, ErpcForkDb)>>,
     indexer_store: Option<Arc<IndexerStore>>,
     saga_store: Option<Arc<CrossChainSagaStore>>,
     #[cfg(feature = "execution")]
@@ -585,6 +590,7 @@ impl fmt::Debug for HpmRuntime {
         dbg.field("config", &self.config)
             .field("has_erpc", &self.erpc.is_some())
             .field("has_fork_erpc", &self.fork_erpc.get().is_some())
+            .field("cached_fork_dbs", &self.fork_db_cache.lock().len())
             .field("has_indexer_store", &self.indexer_store.is_some())
             .field("has_saga_store", &self.saga_store.is_some());
         #[cfg(feature = "execution")]
@@ -604,6 +610,7 @@ impl HpmRuntime {
             fork_erpc: OnceLock::new(),
             fork_erpc_source: ForkErpcSource::Derived,
             fork_erpc_init: Mutex::new(()),
+            fork_db_cache: Mutex::new(Vec::new()),
             indexer_store: None,
             saga_store: None,
             #[cfg(feature = "execution")]
@@ -614,22 +621,28 @@ impl HpmRuntime {
     }
 
     /// Attaches a strictly RPC-only [`ErpcClient`], invalidating any previously cached derived
-    /// fork client so subsequent fork reads target the new client.
+    /// fork client and cached [`ErpcForkDb`] handles so subsequent fork reads target the new
+    /// client.
     #[must_use]
     pub fn with_erpc(mut self, erpc: Arc<ErpcClient>) -> Self {
         self.erpc = Some(erpc);
         if self.fork_erpc_source == ForkErpcSource::Derived {
             self.fork_erpc = OnceLock::new();
+            let evicted = std::mem::take(self.fork_db_cache.get_mut());
+            drop(evicted);
         }
         self
     }
 
     /// Attaches an independent dedicated [`ErpcClient`] pool for `ErpcForkDb`'s OS-thread Tokio
-    /// runtime so live REVM fork DBs reuse a single isolated HTTP client without cloning config.
+    /// runtime so live REVM fork DBs reuse a single isolated HTTP client without cloning config,
+    /// invalidating any previously cached [`ErpcForkDb`] handles.
     #[must_use]
     pub fn with_fork_erpc(mut self, fork_erpc: Arc<ErpcClient>) -> Self {
         self.fork_erpc = OnceLock::from(fork_erpc);
         self.fork_erpc_source = ForkErpcSource::Explicit;
+        let evicted = std::mem::take(self.fork_db_cache.get_mut());
+        drop(evicted);
         self
     }
 
@@ -747,17 +760,62 @@ impl HpmRuntime {
         self.broadcaster.as_deref()
     }
 
-    /// Constructs a live EIP-1898 block-hash-pinned [`SimBackendDb::ErpcFork`] backed by this
-    /// runtime's [`ErpcClient`] with ZERO caller nonce overrides (`FC-08` compliant).
+    /// Constructs or reuses a live EIP-1898 block-hash-pinned [`SimBackendDb::ErpcFork`] backed by
+    /// this runtime's [`ErpcClient`] with ZERO caller nonce overrides (`FC-08` compliant).
+    ///
+    /// Maintains a bounded 4-entry LRU cache keyed by exact [`SnapshotHeader`] equality so
+    /// repeated operations pinned to the same block share warm bytecode/account/storage/gas-quote
+    /// caches via `O(1)` [`ErpcForkDb::share`] without spawning redundant RPC bridge threads.
+    /// Live `M15` canonicality verification (`verify_header_canonical`) is never cached.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::MissingComponent`] if `erpc` is not attached, or
     /// [`RuntimeError::Sim`] if spawning the fork DB bridge fails.
     pub fn build_live_fork_db(&self, header: SnapshotHeader) -> Result<SimBackendDb, RuntimeError> {
+        {
+            let mut cache = self.fork_db_cache.lock();
+            if let Some(pos) = cache
+                .iter()
+                .position(|(cached_hdr, _)| *cached_hdr == header)
+            {
+                let entry = cache.remove(pos);
+                let shared = entry.1.share();
+                cache.push(entry);
+                return Ok(SimBackendDb::ErpcFork(shared));
+            }
+        }
+        // Build outside `fork_db_cache` lock so client init or bridge thread spawn never stalls
+        // concurrent cache lookups for other pinned headers.
         let dedicated_erpc = self.resolve_fork_erpc(header.chain)?;
         let fork_db = ErpcForkDb::new(dedicated_erpc, header, BTreeMap::new())?;
-        Ok(SimBackendDb::ErpcFork(fork_db))
+        let mut evicted: Option<(SnapshotHeader, ErpcForkDb)> = None;
+        let mut duplicate_new: Option<ErpcForkDb> = None;
+        let returned = {
+            let mut cache = self.fork_db_cache.lock();
+            if let Some(pos) = cache
+                .iter()
+                .position(|(cached_hdr, _)| *cached_hdr == header)
+            {
+                let entry = cache.remove(pos);
+                let shared = entry.1.share();
+                cache.push(entry);
+                duplicate_new = Some(fork_db);
+                shared
+            } else {
+                if cache.len() >= MAX_CACHED_FORK_DBS {
+                    evicted = Some(cache.remove(0));
+                }
+                let shared = fork_db.share();
+                cache.push((header, fork_db));
+                shared
+            }
+        };
+        // Drop evicted or redundant `ErpcForkDb` strictly outside the mutex lock so background
+        // RPC bridge shutdown never executes under `fork_db_cache`.
+        drop(evicted);
+        drop(duplicate_new);
+        Ok(SimBackendDb::ErpcFork(returned))
     }
 
     fn resolve_fork_erpc(&self, chain: Chain) -> Result<Arc<ErpcClient>, RuntimeError> {
@@ -1472,35 +1530,23 @@ impl HpmRuntime {
         }
 
         let active_sagas = saga_store.list_active_sagas()?;
-        let mut claims: Vec<BoundarySubmissionClaim> =
-            Vec::with_capacity(bundle.required_boundaries.len());
-        let acquire_res: Result<(), RuntimeError> = (|| {
-            for &boundary_id in &bundle.required_boundaries {
-                let saga = find_unique_approved_saga(&active_sagas, boundary_id)?;
-                let attestation = sim_output
-                    .certify_wave_spend_for_recipient(
-                        bundle,
-                        saga.expected_dst_asset,
-                        saga.recipient,
-                    )
-                    .map_err(|_| RuntimeError::ApprovalRejected {
-                        detail: Cow::Borrowed(
-                            "R3-B2/FC-07: SimulationOutput failed sealed CertifiedWaveSpendAttestation verification",
-                        ),
-                    })?;
-                let claim =
-                    saga_store.acquire_submission_claim(boundary_id, &attestation, live_now)?;
-                claims.push(claim);
-            }
-            Ok(())
-        })();
-        if let Err(err) = acquire_res {
-            for acquired in claims {
-                let _ = saga_store.release_submission_claim(acquired);
-            }
-            return Err(err);
+        let mut batch_reqs = Vec::with_capacity(bundle.required_boundaries.len());
+        for &boundary_id in &bundle.required_boundaries {
+            let saga = find_unique_approved_saga(&active_sagas, boundary_id)?;
+            let attestation = sim_output
+                .certify_wave_spend_for_recipient(
+                    bundle,
+                    saga.expected_dst_asset,
+                    saga.recipient,
+                )
+                .map_err(|_| RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "R3-B2/FC-07: SimulationOutput failed sealed CertifiedWaveSpendAttestation verification",
+                    ),
+                })?;
+            batch_reqs.push((boundary_id, attestation));
         }
-        Ok(claims)
+        Ok(saga_store.acquire_submission_claims_batch(&batch_reqs, live_now)?)
     }
 
     /// Reconciles a durable journal entry against live canonical chain state via
@@ -2088,6 +2134,25 @@ fn build_reservation_grant_from_saga(saga: &SagaRecord) -> Result<ReservationGra
     })
 }
 
+fn format_erc20_position_key(addr: Address) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const PREFIX: &[u8; 13] = b"wallet_erc20_";
+    let mut buf = [0u8; 53];
+    if let Some(dst) = buf.get_mut(..13) {
+        dst.copy_from_slice(PREFIX);
+    }
+    for (i, &byte) in addr.as_slice().iter().enumerate() {
+        let offset = 13usize.saturating_add(i.saturating_mul(2));
+        if let Some(hi) = buf.get_mut(offset) {
+            *hi = HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
+        }
+        if let Some(lo) = buf.get_mut(offset.saturating_add(1)) {
+            *lo = HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0');
+        }
+    }
+    String::from(std::str::from_utf8(&buf).unwrap_or("wallet_erc20_invalid"))
+}
+
 const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option<U256> {
     match val {
         Known::Known(v) => Some(*v),
@@ -2194,7 +2259,7 @@ pub fn populate_wallet_lot_ledger(
                 continue;
             }
             if let Some(cost_base) = known_u256_accepted(&bal.value_base, max_stale_blocks) {
-                if let Ok(pos_id) = PositionId::new(format!("wallet_erc20_{:x}", bal.contract))
+                if let Ok(pos_id) = PositionId::new(format_erc20_position_key(bal.contract))
                     && let Err(err) = ledger.record_acquisition(AcquisitionRequest {
                         lot_id: format!("opening_{:x}_{start_blk}_{idx}", bal.contract),
                         position_id: pos_id,
@@ -2236,7 +2301,7 @@ pub fn populate_wallet_lot_ledger(
         } else {
             (
                 AssetId::erc20(history.chain, cf.asset),
-                format!("wallet_erc20_{:x}", cf.asset),
+                format_erc20_position_key(cf.asset),
             )
         };
         let Ok(pos_id) = PositionId::new(pos_key) else {
@@ -5334,5 +5399,320 @@ mod venue_resolution_tests {
 
         srv_a.abort();
         srv_b.abort();
+    }
+
+    struct ForkMockCounters {
+        block_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        code_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reorg_hash: std::sync::Arc<parking_lot::Mutex<Option<B256>>>,
+    }
+
+    async fn spawn_stateful_fork_rpc(
+        canonical_hash: B256,
+        parent_hash: B256,
+        code_hex: &'static str,
+    ) -> (String, ForkMockCounters, tokio::task::JoinHandle<()>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Json;
+        use axum::routing::post;
+        use serde_json::{Value, json};
+        use tokio::net::TcpListener;
+
+        let block_hits = Arc::new(AtomicUsize::new(0));
+        let code_hits = Arc::new(AtomicUsize::new(0));
+        let reorg_hash: Arc<parking_lot::Mutex<Option<B256>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let bh = Arc::clone(&block_hits);
+        let ch = Arc::clone(&code_hits);
+        let rh = Arc::clone(&reorg_hash);
+        let parent_hex = format!("{parent_hash:#x}");
+
+        let app = axum::Router::new().fallback(post(move |Json(req): Json<Value>| {
+            let bh = Arc::clone(&bh);
+            let ch = Arc::clone(&ch);
+            let rh = Arc::clone(&rh);
+            let parent_hex = parent_hex.clone();
+            async move {
+                let handle_one = |item: &Value| -> Value {
+                    let id = item.get("id").cloned().unwrap_or_else(|| Value::from(1));
+                    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "eth_getCode" => {
+                            let _ = ch.fetch_add(1, Ordering::SeqCst);
+                            json!({ "jsonrpc": "2.0", "id": id, "result": code_hex })
+                        }
+                        "eth_getBlockByNumber" => {
+                            let _ = bh.fetch_add(1, Ordering::SeqCst);
+                            let effective_hash = rh.lock().unwrap_or(canonical_hash);
+                            let req_num = item
+                                .get("params")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x64");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": req_num,
+                                    "hash": format!("{effective_hash:#x}"),
+                                    "parentHash": parent_hex,
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "extraData": "0x",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x5208",
+                                    "timestamp": "0x6553f100",
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": "0x0" }),
+                    }
+                };
+                req.as_array().map_or_else(
+                    || Json(handle_one(&req)),
+                    |batch| Json(Value::Array(batch.iter().map(handle_one).collect())),
+                )
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stateful fork rpc");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (
+            format!("http://{addr}"),
+            ForkMockCounters {
+                block_hits,
+                code_hits,
+                reorg_hash,
+            },
+            handle,
+        )
+    }
+
+    fn mk_fork_header(
+        block_number: u64,
+        block_hash: B256,
+        parent_hash: B256,
+    ) -> hpm_rpc::SnapshotHeader {
+        hpm_rpc::SnapshotHeader {
+            chain: Chain::Base,
+            block_number,
+            block_hash,
+            parent_hash,
+            state_root: B256::ZERO,
+            timestamp: 1_700_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_db_lru_shares_warm_state_enforces_live_m15_and_evicts_lru() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use super::{ErpcClient, ErpcConfig, HpmRuntime, RuntimeConfig};
+
+        let hash0 = B256::repeat_byte(0x10);
+        let parent = B256::repeat_byte(0x01);
+        let (url, counters, srv) = spawn_stateful_fork_rpc(hash0, parent, "0x6001600052").await;
+
+        let base = AssetId::native(Chain::Base);
+        let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = Arc::new(ContractRegistry::load_from_dir(&contracts_dir).expect("registry"));
+        let erpc = Arc::new(
+            ErpcClient::new(ErpcConfig::from_base_url(&url, &[Chain::Base]).expect("erpc cfg"))
+                .expect("erpc client"),
+        );
+        let runtime = HpmRuntime::new(config, registry).with_erpc(erpc);
+        let contract = Address::repeat_byte(0x42);
+
+        let h0 = mk_fork_header(100, hash0, parent);
+        let b0_first = runtime.build_live_fork_db(h0).expect("build h0 first");
+        let b0_second = runtime.build_live_fork_db(h0).expect("build h0 cached");
+
+        // 1. Same SnapshotHeader shares warm ForkStateCache (code read hits RPC ONCE, not twice).
+        let (c1, c2) = tokio::task::spawn_blocking(move || {
+            let r1 = b0_first.runtime_codehash(contract).expect("code 1");
+            let r2 = b0_second.runtime_codehash(contract).expect("code 2");
+            // 2. Live M15 canonicality MUST STILL execute on EVERY cached hit!
+            b0_first
+                .verify_canonical_before_certification()
+                .expect("m15 check 1");
+            b0_second
+                .verify_canonical_before_certification()
+                .expect("m15 check 2");
+            (r1, r2)
+        })
+        .await
+        .expect("join warm check");
+        assert!(c1.is_some());
+        assert_eq!(c1, c2);
+        assert_eq!(
+            counters.code_hits.load(Ordering::SeqCst),
+            1,
+            "cached ErpcForkDb must share warm bytecode cache across calls"
+        );
+        assert_eq!(
+            counters.block_hits.load(Ordering::SeqCst),
+            2,
+            "M15 live canonicality check must NEVER be cached or skipped"
+        );
+
+        // Simulated reorg: cached fork DB MUST detect post-cache reorg immediately!
+        *counters.reorg_hash.lock() = Some(B256::repeat_byte(0xEE));
+        let b0_reorg = runtime.build_live_fork_db(h0).expect("cached h0");
+        let reorg_res =
+            tokio::task::spawn_blocking(move || b0_reorg.verify_canonical_before_certification())
+                .await
+                .expect("join reorg check");
+        assert!(
+            reorg_res.is_err(),
+            "cached ErpcForkDb must fail closed on live M15 reorg"
+        );
+        *counters.reorg_hash.lock() = None;
+
+        // 3. LRU eviction beyond MAX_CACHED_FORK_DBS (4): insert h1, h2, h3 -> cache=[h0,h1,h2,h3].
+        let h1 = mk_fork_header(101, B256::repeat_byte(0x11), parent);
+        let h2 = mk_fork_header(102, B256::repeat_byte(0x12), parent);
+        let h3 = mk_fork_header(103, B256::repeat_byte(0x13), parent);
+        let h4 = mk_fork_header(104, B256::repeat_byte(0x14), parent);
+        let _ = runtime.build_live_fork_db(h1).expect("h1");
+        let _ = runtime.build_live_fork_db(h2).expect("h2");
+        let _ = runtime.build_live_fork_db(h3).expect("h3");
+        assert_eq!(
+            runtime.fork_db_cache.lock().len(),
+            super::MAX_CACHED_FORK_DBS
+        );
+
+        // Touch h0 -> promotes h0 to MRU so h1 becomes the LRU victim.
+        let _ = runtime.build_live_fork_db(h0).expect("touch h0");
+        // Insert h4 -> evicts h1 while keeping h0, h2, h3, h4.
+        let _ = runtime.build_live_fork_db(h4).expect("h4");
+        {
+            let guard = runtime.fork_db_cache.lock();
+            assert_eq!(guard.len(), super::MAX_CACHED_FORK_DBS);
+            let cached_blocks: Vec<u64> = guard.iter().map(|(h, _)| h.block_number).collect();
+            assert_eq!(cached_blocks, vec![102, 103, 100, 104]);
+        }
+
+        // h0 is still resident and still serves warm bytecode with 0 extra RPCs.
+        let b0_still_warm = runtime.build_live_fork_db(h0).expect("h0 still warm");
+        let _ = tokio::task::spawn_blocking(move || b0_still_warm.runtime_codehash(contract))
+            .await
+            .expect("join h0 warm")
+            .expect("h0 code ok");
+        assert_eq!(counters.code_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn with_erpc_and_with_fork_erpc_invalidate_fork_db_cache_immediately() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use super::{ErpcClient, ErpcConfig, HpmRuntime, RuntimeConfig};
+
+        let hash_x = B256::repeat_byte(0x77);
+        let parent = B256::repeat_byte(0x02);
+        let (url_a, cnt_a, srv_a) = spawn_stateful_fork_rpc(hash_x, parent, "0x6001").await;
+        let (url_b, cnt_b, srv_b) = spawn_stateful_fork_rpc(hash_x, parent, "0x6002").await;
+
+        let base = AssetId::native(Chain::Base);
+        let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = Arc::new(ContractRegistry::load_from_dir(&contracts_dir).expect("registry"));
+        let erpc_a = Arc::new(
+            ErpcClient::new(ErpcConfig::from_base_url(&url_a, &[Chain::Base]).expect("cfg A"))
+                .expect("client A"),
+        );
+        let erpc_b = Arc::new(
+            ErpcClient::new(ErpcConfig::from_base_url(&url_b, &[Chain::Base]).expect("cfg B"))
+                .expect("client B"),
+        );
+
+        let header = mk_fork_header(300, hash_x, parent);
+        let contract = Address::repeat_byte(0x55);
+
+        // Warm cache on server A.
+        let runtime = HpmRuntime::new(config, registry).with_erpc(Arc::clone(&erpc_a));
+        let db_a = runtime.build_live_fork_db(header).expect("db A");
+        let code_a = tokio::task::spawn_blocking(move || db_a.runtime_codehash(contract))
+            .await
+            .expect("join A")
+            .expect("code A");
+        assert_eq!(cnt_a.code_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.fork_db_cache.lock().len(), 1);
+
+        // Swapping `with_erpc` (Derived mode) MUST clear `fork_db_cache` and hit server B.
+        let runtime = runtime.with_erpc(Arc::clone(&erpc_b));
+        assert!(runtime.fork_db_cache.lock().is_empty());
+        let db_b = runtime.build_live_fork_db(header).expect("db B");
+        let code_b = tokio::task::spawn_blocking(move || db_b.runtime_codehash(contract))
+            .await
+            .expect("join B")
+            .expect("code B");
+        assert_eq!(cnt_b.code_hits.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            code_a, code_b,
+            "must observe server B bytecode after with_erpc"
+        );
+
+        // Swapping `with_fork_erpc` MUST unconditionally clear `fork_db_cache` and hit server A.
+        let runtime = runtime.with_fork_erpc(Arc::clone(&erpc_a));
+        assert!(runtime.fork_db_cache.lock().is_empty());
+        let db_a2 = runtime.build_live_fork_db(header).expect("db A2");
+        let code_a2 = tokio::task::spawn_blocking(move || db_a2.runtime_codehash(contract))
+            .await
+            .expect("join A2")
+            .expect("code A2");
+        assert_eq!(cnt_a.code_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            code_a2, code_a,
+            "must observe server A bytecode after with_fork_erpc"
+        );
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[test]
+    fn format_erc20_position_key_matches_lower_hex_format_exactly() {
+        for addr in [
+            Address::ZERO,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0xab),
+            Address::repeat_byte(0xff),
+            Address::new([
+                0x00, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b,
+                0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5,
+            ]),
+        ] {
+            assert_eq!(
+                super::format_erc20_position_key(addr),
+                format!("wallet_erc20_{addr:x}")
+            );
+        }
     }
 }

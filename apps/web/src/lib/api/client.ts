@@ -46,6 +46,7 @@ export interface PlanApiResult {
 }
 
 export interface SimulateApiResult {
+  readonly blocksApproval: boolean;
   readonly passed: boolean;
   readonly planId: string;
   readonly executionId: string;
@@ -103,7 +104,12 @@ export async function fetchLatestReview(): Promise<ApiResult<LatestReviewPayload
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
-    const data = normalizeLatestReviewResponse({ ...body, source });
+    const headerSource = res.headers.get("x-hpm-source");
+    const data = normalizeLatestReviewResponse({
+      ...body,
+      source: headerSource !== null && headerSource !== "live" ? headerSource :
+        Object.hasOwn(body, "source") ? body.source : source,
+    });
     return { ok: true, source, data };
   } catch {
     return networkOfflineResult();
@@ -316,19 +322,26 @@ export async function simulateHclSource(
     const data = (await res.json()) as {
       source?: string;
       can_approve?: boolean;
+      confirmation_tier?: string;
       passed?: boolean;
       plan_id?: string;
       execution_id?: string;
       approval_digest?: string;
       simulation_mode?: string;
       report?: {
+        readonly risk_alerts?: readonly { blocks_approval?: boolean }[];
+        readonly success?: boolean;
         readonly gas_breakdown?: { readonly tx_gas_used?: number };
       };
       dual_valuation?: { readonly inefficiency_gap_bps?: number | null };
     };
     const source = sourceFromResponse(res, data as Record<string, unknown>);
     // Strictly fail-closed: NEVER default passed to true!
-    const passed = data.can_approve === true || data.passed === true;
+    const blocksApproval = data.confirmation_tier === "blocked_hazard" ||
+      data.report?.risk_alerts?.some(alert => alert.blocks_approval === true) === true;
+    const passed = !blocksApproval && data.report?.success !== false &&
+      data.can_approve !== false && data.passed !== false &&
+      (data.can_approve === true || data.passed === true);
     const gasUsed = data.report?.gas_breakdown?.tx_gas_used ?? 0;
     const spreadBps =
       typeof data.dual_valuation?.inefficiency_gap_bps === "number"
@@ -339,6 +352,7 @@ export async function simulateHclSource(
       source,
       data: {
         passed,
+        blocksApproval,
         planId: data.plan_id ?? "—",
         executionId: data.execution_id ?? "",
         approvalDigest: data.approval_digest ?? "",
@@ -384,6 +398,7 @@ export interface VerifiedUnsignedExecution {
   readonly approvalDigest: string;
   /** Finite certificate expiry echoed by the backend (verified equal to expected and unexpired). */
   readonly expiresAtUnixSecs: number;
+  readonly remainingValiditySecs?: number;
 }
 
 const HEX_32_BYTES = /^0x[0-9a-f]{64}$/;
@@ -930,6 +945,7 @@ export async function requestUnsignedExecution(params: {
         executionId: boundExecutionId,
         approvalDigest: boundDigest,
         expiresAtUnixSecs: expiresAt,
+        remainingValiditySecs: verifiedRemaining,
       },
     };
   } catch {

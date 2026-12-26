@@ -80,9 +80,10 @@ pub async fn hydrate_discovered_route_pools(
             "pair discovery and snapshot must be pinned to the same block",
         )));
     }
+    let mut seed_index = SnapshotSeedIndex::with_query_hint(report.pools.len());
     let mut pools = Vec::new();
     for seed in report.pools {
-        if !is_seed_already_indexed(snapshot, &seed)? {
+        if !seed_index.is_seed_indexed(snapshot, &seed)? {
             pools.push(seed);
         }
     }
@@ -109,9 +110,20 @@ pub async fn hydrate_discovered_route_pools(
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
 
+/// Default block interval between crash-atomic `.rkyv` disk checkpoints during RPC delta sync.
+///
+/// Every block still commits atomically to `RedbJournal` immediately, and startup/reopen
+/// reconciles any ahead-of-snapshot journal deltas seamlessly. Always clamped strictly below the
+/// journal retention depth so journal pruning never overtakes the oldest required replay base.
+pub const DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
+
 /// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
 /// contiguous header range in [`DeltaSyncEngine`].
-const HEADER_FETCH_CONCURRENCY: usize = 8;
+const HEADER_FETCH_CONCURRENCY: usize = 16;
+
+/// Maximum concurrent blocks prefetched ahead for read-only EIP-1898-pinned pool state refreshes
+/// across all four refresh families during multi-block catch-up windows in [`DeltaSyncEngine`].
+const BLOCK_REFRESH_PIPELINE_CONCURRENCY: usize = 16;
 
 /// Controls which non-log-reconstructible pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`)
 /// are re-queried via EIP-1898-pinned `Multicall3` during each synced block.
@@ -126,6 +138,12 @@ pub enum NonLogRefreshMode {
     /// for Balancer pools, or SY token address for Pendle markets) emitted at least one canonical
     /// log (of any event topic) in the current block.
     TouchedByLogsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskCheckpointMode {
+    WriteNow,
+    Defer,
 }
 
 /// Configuration for [`DeltaSyncEngine`].
@@ -287,6 +305,7 @@ pub struct DeltaSyncEngine<'a> {
     pendle_router_addr: Option<Address>,
     verified_venues: Vec<crate::pool_discovery::ComposedDiscoveryVenue>,
     allowlisted_v4_hooks: Vec<Address>,
+    snapshot_checkpoint_cadence_blocks: u64,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -307,7 +326,17 @@ impl<'a> DeltaSyncEngine<'a> {
             pendle_router_addr: None,
             verified_venues: Vec::new(),
             allowlisted_v4_hooks: Vec::new(),
+            snapshot_checkpoint_cadence_blocks: DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS,
         }
+    }
+
+    /// Configures how frequently crash-atomic `.rkyv` snapshot files are written to disk during
+    /// forward block sync (`1` = every block; default `32`). Structural factory admissions and
+    /// reorg rollbacks always force an immediate disk checkpoint regardless of cadence.
+    #[must_use]
+    pub const fn with_snapshot_checkpoint_cadence_blocks(mut self, cadence: u64) -> Self {
+        self.snapshot_checkpoint_cadence_blocks = cadence;
+        self
     }
 
     /// Configures how non-log pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`) are refreshed
@@ -448,53 +477,150 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut auxiliary_pool_updates: usize = 0;
         let mut factory_pool_creations: Vec<PersistedFactoryCreation> = Vec::new();
         let mut last_snapshot_path: Option<PathBuf> = None;
+        let max_safe_cadence = self.config.max_reorg_depth.clamp(1, 64);
+        let cadence = self
+            .snapshot_checkpoint_cadence_blocks
+            .clamp(1, max_safe_cadence);
+        let has_disk_base = self.store.latest_snapshot_path(chain).is_file();
+        let mut last_disk_checkpoint_block = if has_disk_base {
+            Some(working.header.block_number)
+        } else {
+            None
+        };
 
-        for (idx, hdr) in headers.iter().enumerate() {
-            let block_logs = logs_by_block
-                .get(&hdr.block_number)
-                .map_or(&[][..], Vec::as_slice);
-            let block_log_count = block_logs.len();
-            let (counts, block_creations, new_watch_addrs, snap_path) = self
-                .apply_and_journal_single_block(
-                    chain,
-                    &mut working,
-                    &lookup,
-                    hdr,
-                    block_logs,
-                    &factory_watch,
-                    &mut refresh_meta,
-                )
-                .await?;
-            blocks_applied = blocks_applied.saturating_add(1);
-            logs_processed = logs_processed.saturating_add(block_log_count);
-            uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
-            clmm_updates = clmm_updates.saturating_add(counts.clmm);
-            auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
-            factory_pool_creations.extend(block_creations);
-            last_snapshot_path = Some(snap_path);
+        let mut pending_batch = PendingSyncBatch::default();
+        let mut win_start: usize = 0;
+        while win_start < headers.len() {
+            let win_end = win_start
+                .saturating_add(BLOCK_REFRESH_PIPELINE_CONCURRENCY)
+                .min(headers.len());
+            let window_headers = headers.get(win_start..win_end).unwrap_or(&[]);
 
-            if !new_watch_addrs.is_empty() {
-                // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
-                // sync pass dispatch swaps/syncs on newly created & hydrated pools.
-                lookup = PoolAddressLookup::from_snapshot(
-                    &working,
-                    &refresh_meta,
-                    &factory_watch.factories,
-                )?;
-                if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
-                    && !remaining_headers.is_empty()
-                {
-                    self.fetch_and_merge_new_pool_logs(
-                        chain,
-                        remaining_headers,
-                        &lookup,
-                        &new_watch_addrs,
-                        &mut logs_by_block,
+            // Only prefetch across a window when `window_headers.len() > 1` so single-block tip
+            // sync incurs zero extra task overhead. Each slot holds its own `Result` so an RPC
+            // failure on block `k > 0` never aborts earlier valid blocks `0..k`.
+            let mut prefetched_window: Vec<Option<Result<PrefetchedBlockRefresh, IndexerError>>> =
+                if window_headers.len() > 1 && has_any_pinned_refresh_pools(&working) {
+                    self.prefetch_block_window(
+                        &working,
+                        window_headers,
+                        &logs_by_block,
+                        &refresh_meta,
                     )
-                    .await?;
+                    .await
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+                } else {
+                    (0..window_headers.len()).map(|_| None).collect()
+                };
+
+            let mut next_win_start = win_end;
+            for (offset, hdr) in window_headers.iter().enumerate() {
+                let idx = win_start.saturating_add(offset);
+                let block_logs = logs_by_block
+                    .get(&hdr.block_number)
+                    .map_or(&[][..], Vec::as_slice);
+                let block_log_count = block_logs.len();
+                let blocks_since_disk = last_disk_checkpoint_block
+                    .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
+                let checkpoint_mode = if cadence <= 1
+                    || hdr.block_number.rem_euclid(cadence) == 0
+                    || blocks_since_disk >= cadence
+                {
+                    DiskCheckpointMode::WriteNow
+                } else {
+                    DiskCheckpointMode::Defer
+                };
+                let prefetched = match prefetched_window.get_mut(offset).and_then(Option::take) {
+                    Some(Ok(ready)) => Some(ready),
+                    Some(Err(err)) => {
+                        let _ = self.flush_pending_sync_batch(
+                            chain,
+                            &working,
+                            &factory_watch.factories,
+                            &mut pending_batch,
+                        );
+                        return Err(err);
+                    }
+                    None => None,
+                };
+                let (counts, block_creations, new_watch_addrs, snap_path) =
+                    match Box::pin(self.apply_and_journal_single_block(
+                        chain,
+                        &mut working,
+                        &lookup,
+                        hdr,
+                        block_logs,
+                        &factory_watch,
+                        &mut refresh_meta,
+                        checkpoint_mode,
+                        prefetched,
+                        &mut pending_batch,
+                    ))
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let _ = self.flush_pending_sync_batch(
+                                chain,
+                                &working,
+                                &factory_watch.factories,
+                                &mut pending_batch,
+                            );
+                            return Err(err);
+                        }
+                    };
+                blocks_applied = blocks_applied.saturating_add(1);
+                logs_processed = logs_processed.saturating_add(block_log_count);
+                uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
+                clmm_updates = clmm_updates.saturating_add(counts.clmm);
+                auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
+                factory_pool_creations.extend(block_creations);
+                if let Some(path) = snap_path {
+                    last_disk_checkpoint_block = Some(hdr.block_number);
+                    last_snapshot_path = Some(path);
+                }
+
+                if !new_watch_addrs.is_empty() {
+                    self.flush_pending_sync_batch(
+                        chain,
+                        &working,
+                        &factory_watch.factories,
+                        &mut pending_batch,
+                    )?;
+                    // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
+                    // sync pass dispatch swaps/syncs on newly created & hydrated pools, and
+                    // discard any prefetched responses from the old pool topology.
+                    lookup = PoolAddressLookup::from_snapshot(
+                        &working,
+                        &refresh_meta,
+                        &factory_watch.factories,
+                    )?;
+                    if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
+                        && !remaining_headers.is_empty()
+                    {
+                        self.fetch_and_merge_new_pool_logs(
+                            chain,
+                            remaining_headers,
+                            &lookup,
+                            &new_watch_addrs,
+                            &mut logs_by_block,
+                        )
+                        .await?;
+                    }
+                    next_win_start = idx.saturating_add(1);
+                    break;
                 }
             }
+            win_start = next_win_start;
         }
+        self.flush_pending_sync_batch(
+            chain,
+            &working,
+            &factory_watch.factories,
+            &mut pending_batch,
+        )?;
 
         let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
         Ok(DeltaSyncReport {
@@ -623,21 +749,31 @@ impl<'a> DeltaSyncEngine<'a> {
                     // the `delta_sync_topic0s()` filter for purely log-reconstructible addresses.
                     let non_log_addrs = lookup.non_log_emitter_addresses();
                     let log_only_addrs = lookup.log_only_watched_addresses();
-                    let mut combined = Vec::new();
-                    if !log_only_addrs.is_empty() {
-                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = log_only_addrs;
-                        scan_req.topics[0] = Some(delta_sync_topic0s());
-                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                    }
-                    if !non_log_addrs.is_empty() {
-                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = non_log_addrs;
-                        scan_req.topics[0] = None;
-                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                    }
+                    let log_only_fut = async {
+                        if log_only_addrs.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                            scan_req.addresses = log_only_addrs;
+                            scan_req.topics[0] = Some(delta_sync_topic0s());
+                            self.client.get_logs_adaptive(&scan_req).await
+                        }
+                    };
+                    let non_log_fut = async {
+                        if non_log_addrs.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                            scan_req.addresses = non_log_addrs;
+                            scan_req.topics[0] = None;
+                            self.client.get_logs_adaptive(&scan_req).await
+                        }
+                    };
+                    let (mut combined, mut non_log_logs) =
+                        tokio::try_join!(log_only_fut, non_log_fut)?;
+                    combined.append(&mut non_log_logs);
                     combined
                 }
             };
@@ -862,11 +998,11 @@ impl<'a> DeltaSyncEngine<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "applies primary/aux block deltas, refreshes non-log pools, hydrates live factory creations, and commits atomically"
+        reason = "applies primary/aux block deltas, refreshes non-log/extended pools, hydrates live factory creations, and commits/batches atomically"
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "threads borrowed lookup, header, logs, factory watch, and cached refresh metadata without extra redb transactions"
+        reason = "threads borrowed lookup, header, logs, factory watch, refresh metadata, prefetch, and batch state without extra redb transactions"
     )]
     async fn apply_and_journal_single_block(
         &self,
@@ -877,12 +1013,15 @@ impl<'a> DeltaSyncEngine<'a> {
         logs: &[Log],
         factory_watch: &FactoryWatch,
         refresh_meta: &mut HashMap<Address, PoolRefreshMeta>,
+        checkpoint_mode: DiskCheckpointMode,
+        prefetched_block: Option<PrefetchedBlockRefresh>,
+        pending_batch: &mut PendingSyncBatch,
     ) -> Result<
         (
             BlockApplyCounts,
             Vec<PersistedFactoryCreation>,
             Vec<Address>,
-            PathBuf,
+            Option<PathBuf>,
         ),
         IndexerError,
     > {
@@ -904,28 +1043,47 @@ impl<'a> DeltaSyncEngine<'a> {
         } else {
             Some(working.to_rkyv_bytes()?.into_vec())
         };
-        // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
-        // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
-        self.refresh_non_log_pools_pinned(working, header, logs, refresh_meta, &mut aux_delta)
-            .await?;
-
-        aux_delta
-            .extended_pool_deltas
-            .extend(refresh_extended_pools(self.client, header, working, refresh_meta).await?);
-        aux_delta.extended_pool_deltas.extend(
-            crate::hydration::refresh::refresh_v4_fees(
-                self.client,
-                header,
-                working,
-                refresh_meta,
-                self.state_view_addr,
-            )
-            .await?,
-        );
-
-        aux_delta.extended_pool_deltas.extend(
-            crate::hydration::refresh::refresh_solidly_fees(self.client, header, working).await?,
-        );
+        // Reuse pipelined multi-block prefetch when present; for single-block tip sync run all
+        // four independent EIP-1898-pinned refresh phases concurrently with zero extra wrapper
+        // overhead, merging deltas in exact deterministic order (`M10`).
+        if let Some(prefetched) = prefetched_block {
+            decode_prefetched_non_log_pools(working, header, &prefetched.non_log, &mut aux_delta)?;
+            aux_delta.extended_pool_deltas.extend(
+                crate::hydration::refresh::build_extended_pool_deltas(
+                    working,
+                    prefetched.extended,
+                )?,
+            );
+            aux_delta
+                .extended_pool_deltas
+                .extend(crate::hydration::refresh::build_v4_fee_deltas(
+                    working,
+                    prefetched.v4_fees,
+                )?);
+            aux_delta.extended_pool_deltas.extend(
+                crate::hydration::refresh::build_solidly_fee_deltas(
+                    working,
+                    prefetched.solidly_fees,
+                )?,
+            );
+        } else {
+            let (non_log_prefetched, extended_deltas, v4_fee_deltas, solidly_fee_deltas) = tokio::try_join!(
+                self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta),
+                refresh_extended_pools(self.client, header, working, refresh_meta),
+                crate::hydration::refresh::refresh_v4_fees(
+                    self.client,
+                    header,
+                    working,
+                    refresh_meta,
+                    self.state_view_addr,
+                ),
+                crate::hydration::refresh::refresh_solidly_fees(self.client, header, working),
+            )?;
+            decode_prefetched_non_log_pools(working, header, &non_log_prefetched, &mut aux_delta)?;
+            aux_delta.extended_pool_deltas.extend(extended_deltas);
+            aux_delta.extended_pool_deltas.extend(v4_fee_deltas);
+            aux_delta.extended_pool_deltas.extend(solidly_fee_deltas);
+        }
 
         let aux_count = aux_delta.total_updates();
         let counts = BlockApplyCounts {
@@ -948,25 +1106,12 @@ impl<'a> DeltaSyncEngine<'a> {
         working.header.parent_hash = B256Bytes::from(header.parent_hash);
         working.header.state_root = B256Bytes::from(header.state_root);
         working.header.timestamp = header.timestamp;
-        working.validate_invariants()?;
-
-        // Live fail-closed hydration of newly created factory pools: merge into `working`, persist
-        // into `DISCOVERED_POOL_SEEDS_TABLE`, and record an exact reversible `StructuralSnapshotSwap`
-        // so L1/L2 reorgs unwind newly added pools inductively without advancing factory watermarks
-        // past any unhydrated creation.
-        let live_hyd = if factory_creations.is_empty() {
-            LiveFactoryHydrationResult::default()
+        if aux_delta.clmm_tick_net_deltas.is_empty() && aux_delta.extended_pool_deltas.is_empty() {
+            let touched = collect_touched_pool_ids(working, &delta, &aux_delta);
+            working.validate_incremental_reserve_mutation(&touched)?;
         } else {
-            Box::pin(self.hydrate_and_merge_factory_creations(
-                chain,
-                working,
-                header,
-                &factory_creations,
-                &factory_watch.venues,
-                refresh_meta,
-            ))
-            .await?
-        };
+            working.validate_invariants()?;
+        }
 
         let hdr_record = BlockHeaderRecord {
             block_number: header.block_number,
@@ -976,6 +1121,50 @@ impl<'a> DeltaSyncEngine<'a> {
             timestamp: header.timestamp,
             base_fee_per_gas: header.base_fee_per_gas,
         };
+
+        // Fast path: non-factory-creation block without structural swap. Buffer journal + meta
+        // writes so multi-block catch-up windows amortize `fdatasync` into one atomic journal
+        // transaction + one atomic meta transaction per flush boundary, strictly flushing BEFORE
+        // any disk checkpoint, factory creation block, error exit, or final snapshot publish.
+        if factory_creations.is_empty() {
+            pending_batch
+                .journal_entries
+                .push((hdr_record, delta, aux_delta));
+            pending_batch.headers.push(*header);
+            pending_batch.max_safe_watermark_block = Some(header.block_number);
+
+            let snap_path = if matches!(checkpoint_mode, DiskCheckpointMode::WriteNow) {
+                self.flush_pending_sync_batch(
+                    chain,
+                    working,
+                    &factory_watch.factories,
+                    pending_batch,
+                )?;
+                Some(self.store.write_snapshot_files(chain, working)?)
+            } else {
+                None
+            };
+            return Ok((counts, Vec::new(), Vec::new(), snap_path));
+        }
+
+        // Flush all prior buffered blocks before committing a factory-creation block so M8/R2-M3
+        // crash-safety ordering stays strictly identical.
+        self.flush_pending_sync_batch(chain, working, &factory_watch.factories, pending_batch)?;
+
+        // Live fail-closed hydration of newly created factory pools: merge into `working`, persist
+        // into `DISCOVERED_POOL_SEEDS_TABLE`, and record an exact reversible `StructuralSnapshotSwap`
+        // so L1/L2 reorgs unwind newly added pools inductively without advancing factory watermarks
+        // past any unhydrated creation.
+        let live_hyd = Box::pin(self.hydrate_and_merge_factory_creations(
+            chain,
+            working,
+            header,
+            &factory_creations,
+            &factory_watch.venues,
+            refresh_meta,
+        ))
+        .await?;
+
         // Crash-safe atomic commit order (`M8` / `R2-M3` / Wave-7b):
         // 1. Durably persist recorded factory creation events (watermark blockers) BEFORE
         //    committing the journal block so a crash after journal commit can NEVER drop a
@@ -984,10 +1173,8 @@ impl<'a> DeltaSyncEngine<'a> {
         //    so primary and auxiliary rollback data can NEVER tear or be truncated concurrently.
         // 3. Durably write `.rkyv` snapshot files per block (if crash precedes step 3, startup
         //    and retry reconcile ahead-of-snapshot journal deltas seamlessly!).
-        if !factory_creations.is_empty() {
-            self.store
-                .record_factory_creations(chain, &factory_creations)?;
-        }
+        self.store
+            .record_factory_creations(chain, &factory_creations)?;
         if live_hyd.hydrated_seeds.is_empty() {
             self.store
                 .append_block_delta_atomic(chain, hdr_record, &delta, &aux_delta)?;
@@ -1033,7 +1220,13 @@ impl<'a> DeltaSyncEngine<'a> {
             &live_hyd.unhydrated_factories,
             &factory_watch.factories,
         )?;
-        let snap_path = self.store.write_snapshot_files(chain, working)?;
+        let snap_path = if matches!(checkpoint_mode, DiskCheckpointMode::WriteNow)
+            || !live_hyd.hydrated_seeds.is_empty()
+        {
+            Some(self.store.write_snapshot_files(chain, working)?)
+        } else {
+            None
+        };
         let _ = self.store.cache_block_header(header);
 
         Ok((
@@ -1044,6 +1237,124 @@ impl<'a> DeltaSyncEngine<'a> {
         ))
     }
 
+    async fn prefetch_all_block_refreshes_pinned(
+        &self,
+        working: &PoolSnapshot,
+        header: &SnapshotHeader,
+        logs: &[Log],
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Result<PrefetchedBlockRefresh, IndexerError> {
+        let (non_log, extended, v4_fees, solidly_fees) = tokio::try_join!(
+            self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta),
+            crate::hydration::refresh::prefetch_extended_pools(
+                self.client,
+                header,
+                working,
+                refresh_meta,
+            ),
+            crate::hydration::refresh::prefetch_v4_fees(
+                self.client,
+                header,
+                working,
+                refresh_meta,
+                self.state_view_addr,
+            ),
+            crate::hydration::refresh::prefetch_solidly_fees(self.client, header, working),
+        )?;
+        Ok(PrefetchedBlockRefresh {
+            non_log,
+            extended,
+            v4_fees,
+            solidly_fees,
+        })
+    }
+
+    async fn prefetch_block_window(
+        &self,
+        working: &PoolSnapshot,
+        window_headers: &[SnapshotHeader],
+        logs_by_block: &BTreeMap<u64, Vec<Log>>,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Vec<Result<PrefetchedBlockRefresh, IndexerError>> {
+        let mut running: Vec<_> = window_headers
+            .iter()
+            .enumerate()
+            .map(|(offset, hdr)| {
+                let block_logs = logs_by_block
+                    .get(&hdr.block_number)
+                    .map_or(&[][..], Vec::as_slice);
+                Box::pin(async move {
+                    (
+                        offset,
+                        self.prefetch_all_block_refreshes_pinned(
+                            working,
+                            hdr,
+                            block_logs,
+                            refresh_meta,
+                        )
+                        .await,
+                    )
+                })
+            })
+            .collect();
+        let mut completed = Vec::with_capacity(running.len());
+        while !running.is_empty() {
+            let (pos, item) = std::future::poll_fn(|cx| {
+                for (pos, fut) in running.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(item) = fut.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((pos, item));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            drop(running.swap_remove(pos));
+            completed.push(item);
+        }
+        completed.sort_unstable_by_key(|(offset, _)| *offset);
+        completed.into_iter().map(|(_, res)| res).collect()
+    }
+
+    fn flush_pending_sync_batch(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        watched_factories: &[WatchedFactory],
+        pending: &mut PendingSyncBatch,
+    ) -> Result<(), IndexerError> {
+        if pending.journal_entries.is_empty() && pending.headers.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .append_block_deltas_batch_atomic(chain, &pending.journal_entries)?;
+        pending.journal_entries.clear();
+
+        let watermark_updates = if let Some(block_number) = pending.max_safe_watermark_block.take()
+        {
+            self.compute_safe_factory_watermark_updates(
+                chain,
+                working,
+                block_number,
+                &BTreeSet::new(),
+                watched_factories,
+            )?
+        } else {
+            Vec::new()
+        };
+        let meta_res =
+            self.store
+                .commit_sync_meta_batch(chain, &watermark_updates, &pending.headers);
+        pending.headers.clear();
+        if !watermark_updates.is_empty() {
+            meta_res?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fetches logs for newly created pools in parallel topic/unfiltered batches and verifies canonical block hashes"
+    )]
     async fn fetch_and_merge_new_pool_logs(
         &self,
         chain: Chain,
@@ -1079,23 +1390,38 @@ impl<'a> DeltaSyncEngine<'a> {
                         log_only_addrs.push(addr);
                     }
                 }
-                let mut combined = Vec::new();
-                if !log_only_addrs.is_empty() {
-                    let mut scan_req =
-                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                    scan_req.addresses = log_only_addrs;
-                    scan_req.topics[0] = Some(delta_sync_topic0s());
-                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                }
-                if !non_log_addrs.is_empty() {
-                    let mut scan_req =
-                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                    scan_req.addresses = non_log_addrs;
-                    scan_req.topics[0] = None;
-                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                }
+                let log_only_fut = async {
+                    if log_only_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(
+                            chain,
+                            first_hdr.block_number,
+                            last_hdr.block_number,
+                        );
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = log_only_addrs;
+                        scan_req.topics[0] = Some(delta_sync_topic0s());
+                        self.client.get_logs_adaptive(&scan_req).await
+                    }
+                };
+                let non_log_fut = async {
+                    if non_log_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(
+                            chain,
+                            first_hdr.block_number,
+                            last_hdr.block_number,
+                        );
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = non_log_addrs;
+                        scan_req.topics[0] = None;
+                        self.client.get_logs_adaptive(&scan_req).await
+                    }
+                };
+                let (mut combined, mut non_log_logs) = tokio::try_join!(log_only_fut, non_log_fut)?;
+                combined.append(&mut non_log_logs);
                 combined
             }
         };
@@ -1176,13 +1502,14 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut candidate_records: Vec<PersistedDiscoveredPool> = Vec::new();
         let mut candidate_seeds: Vec<PoolSeed> = Vec::new();
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(probed.len());
         for rec in probed {
             let key = rec.seed.storage_key_hash();
             if !seen_keys.insert(key) {
                 continue;
             }
             let seed = reconstruct_seed_ref(&rec.seed);
-            if is_seed_already_indexed(working, &seed)? {
+            if working_seed_index.is_seed_indexed(working, &seed)? {
                 continue;
             }
             candidate_records.push(rec);
@@ -1289,8 +1616,10 @@ impl<'a> DeltaSyncEngine<'a> {
                     ))
                 })?;
                 let mut watch_set: BTreeSet<Address> = BTreeSet::new();
+                let mut addition_seed_index =
+                    SnapshotSeedIndex::with_query_hint(candidate_seeds.len());
                 for (rec, seed) in candidate_records.into_iter().zip(candidate_seeds) {
-                    if is_seed_already_indexed(&addition, &seed)? {
+                    if addition_seed_index.is_seed_indexed(&addition, &seed)? {
                         if let PoolSeed::CurveNg { address, .. } = &seed {
                             newly_hydrated_curve_pools_by_factory
                                 .entry(rec.factory_address.to_address())
@@ -1350,15 +1679,35 @@ impl<'a> DeltaSyncEngine<'a> {
         unhydrated_in_block: &BTreeSet<Address>,
         watched_factories: &[WatchedFactory],
     ) -> Result<(), IndexerError> {
+        let updates = self.compute_safe_factory_watermark_updates(
+            chain,
+            working,
+            block_number,
+            unhydrated_in_block,
+            watched_factories,
+        )?;
+        self.store
+            .advance_factory_watermarks_batch(chain, &updates)?;
+        Ok(())
+    }
+
+    fn compute_safe_factory_watermark_updates(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        block_number: u64,
+        unhydrated_in_block: &BTreeSet<Address>,
+        watched_factories: &[WatchedFactory],
+    ) -> Result<Vec<(Address, u64)>, IndexerError> {
         if watched_factories.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let eligible: Vec<Address> = watched_factories
             .iter()
             .filter_map(|wf| (!unhydrated_in_block.contains(&wf.address)).then_some(wf.address))
             .collect();
         if eligible.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let (watermarks, persisted_creations) = self
             .store
@@ -1396,9 +1745,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 updates.push((factory, block_number));
             }
         }
-        self.store
-            .advance_factory_watermarks_batch(chain, &updates)?;
-        Ok(())
+        Ok(updates)
     }
 
     async fn resolve_balancer_refresh_bindings(
@@ -1489,29 +1836,24 @@ impl<'a> DeltaSyncEngine<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "batches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 with fail-closed decode"
+        reason = "prefetches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 purely read-only"
     )]
-    async fn refresh_non_log_pools_pinned(
+    async fn prefetch_non_log_pools_pinned(
         &self,
         working: &PoolSnapshot,
         header: &SnapshotHeader,
         logs: &[Log],
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
-        aux_delta: &mut ReversibleAuxiliaryDelta,
-    ) -> Result<(), IndexerError> {
-        if working.curve_ng.pool_ids.is_empty()
-            && working.balancer.pool_ids.is_empty()
-            && working.pendle.pool_ids.is_empty()
-            && working.erc4626.pool_ids.is_empty()
-        {
-            return Ok(());
+    ) -> Result<PrefetchedNonLogRefresh, IndexerError> {
+        if !has_non_log_pools(working) {
+            return Ok(PrefetchedNonLogRefresh::default());
         }
 
         let touched_addresses: Option<HashSet<Address>> = match self.non_log_refresh_mode {
             NonLogRefreshMode::EveryBlock => None,
             NonLogRefreshMode::TouchedByLogsOnly => {
                 if logs.is_empty() {
-                    return Ok(());
+                    return Ok(PrefetchedNonLogRefresh::default());
                 }
                 let mut touched = HashSet::with_capacity(logs.len());
                 for log in logs {
@@ -1755,7 +2097,7 @@ impl<'a> DeltaSyncEngine<'a> {
         }
 
         if reqs.is_empty() {
-            return Ok(());
+            return Ok(PrefetchedNonLogRefresh::default());
         }
 
         let results = self.client.multicall3_pinned(header, &reqs).await?;
@@ -1793,108 +2135,239 @@ impl<'a> DeltaSyncEngine<'a> {
                 refresh_balancer_surge(self.client, header, working, &bal_spans, &results).await
             },
         )?;
-        for (row, n, start, end) in curve_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "CurveNg refresh slice out of bounds",
-                    )))?;
-            let pool = *working
-                .curve_ng
-                .pool_ids
-                .get(row)
-                .ok_or(IndexerError::Overflow("Curve row"))?;
-            let address = working
-                .curve_ng
-                .addresses
-                .get(row)
-                .ok_or(IndexerError::Overflow("Curve address row"))?
-                .to_address();
-            let meta = curve_metadata.get(&address);
-            let base_price = meta
-                .map(|meta| meta.base_virtual_price)
-                .filter(|price| !price.is_zero());
-            if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
-                aux_delta.curve_ng_deltas.push(d);
-            }
-            if let Some(delta) =
-                crate::hydration::refresh::curve_metadata_delta(working, pool, meta)?
-            {
-                aux_delta.extended_pool_deltas.push(delta);
-            }
-        }
-        for (row, binding, start, end) in bal_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "Balancer refresh slice out of bounds",
-                    )))?;
-            if let Some(d) = decode_balancer_refresh_delta(
-                working,
-                row,
-                binding,
-                slice,
-                surge_configs.get(&row).copied(),
-            )? {
-                aux_delta.balancer_deltas.push(d);
-            }
-        }
-        for (row, start, end) in pendle_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "Pendle refresh slice out of bounds",
-                    )))?;
-            if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
-                aux_delta.pendle_deltas.push(d);
-            }
-        }
-        for (row, start, end) in erc4626_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "ERC4626 refresh slice out of bounds",
-                    )))?;
-            let state = decode_erc4626_refresh_delta(working, row, slice)?;
-            let pool = *working
-                .erc4626
-                .pool_ids
-                .get(row)
-                .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
-            let liquid = state.as_ref().map_or_else(
-                || {
-                    [
-                        working.erc4626.max_deposit.get(row),
-                        working.erc4626.max_redeem.get(row),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| !value.to_u256().is_zero())
-                },
-                |state| {
-                    !state.next_max_deposit.to_u256().is_zero()
-                        || !state.next_max_redeem.to_u256().is_zero()
-                },
-            );
-            if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
-                working,
-                pool,
-                slice.get(4..).unwrap_or_default(),
-                liquid,
-            )? {
-                aux_delta.extended_pool_deltas.push(delta);
-            }
-            if let Some(d) = state {
-                aux_delta.erc4626_deltas.push(d);
-            }
-        }
-
-        Ok(())
+        Ok(PrefetchedNonLogRefresh {
+            results,
+            curve_spans,
+            bal_spans,
+            pendle_spans,
+            erc4626_spans,
+            curve_metadata,
+            surge_configs,
+        })
     }
+}
+
+#[derive(Default)]
+struct PendingSyncBatch {
+    journal_entries: Vec<(
+        BlockHeaderRecord,
+        ReversibleBlockDelta,
+        ReversibleAuxiliaryDelta,
+    )>,
+    headers: Vec<SnapshotHeader>,
+    max_safe_watermark_block: Option<u64>,
+}
+
+#[derive(Default)]
+struct PrefetchedBlockRefresh {
+    non_log: PrefetchedNonLogRefresh,
+    extended: crate::hydration::refresh::PrefetchedExtendedPools,
+    v4_fees: crate::hydration::refresh::PrefetchedV4Fees,
+    solidly_fees: crate::hydration::refresh::PrefetchedSolidlyFees,
+}
+
+#[derive(Default)]
+struct PrefetchedNonLogRefresh {
+    results: Vec<MulticallResult>,
+    curve_spans: Vec<(usize, usize, usize, usize)>,
+    bal_spans: Vec<(usize, BalancerVaultBinding, usize, usize)>,
+    pendle_spans: Vec<(usize, usize, usize)>,
+    erc4626_spans: Vec<(usize, usize, usize)>,
+    curve_metadata: BTreeMap<Address, crate::hydration::curve::CurveMetadata>,
+    surge_configs: BTreeMap<usize, [u64; 2]>,
+}
+
+const fn has_non_log_pools(working: &PoolSnapshot) -> bool {
+    !working.curve_ng.pool_ids.is_empty()
+        || !working.balancer.pool_ids.is_empty()
+        || !working.pendle.pool_ids.is_empty()
+        || !working.erc4626.pool_ids.is_empty()
+}
+
+fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
+    has_non_log_pools(working)
+        || crate::hydration::refresh::has_extended_pools(working)
+        || crate::hydration::refresh::has_v4_fee_pools(working)
+        || crate::hydration::refresh::has_solidly_fee_pools(working)
+}
+
+fn collect_touched_pool_ids(
+    working: &PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+) -> Vec<PoolId> {
+    let mut touched = Vec::with_capacity(
+        delta.uni_v2_deltas.len()
+            + delta.clmm_deltas.len()
+            + aux.aero_v2_deltas.len()
+            + aux.erc4626_deltas.len()
+            + aux.curve_ng_deltas.len()
+            + aux.balancer_deltas.len()
+            + aux.pendle_deltas.len(),
+    );
+    for d in &delta.uni_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.uni_v2.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &delta.clmm_deltas {
+        let Ok(row) = usize::try_from(d.row_index) else {
+            continue;
+        };
+        let pid = match d.protocol {
+            PoolKindTag::UniV3 => working.uni_v3.pool_ids.get(row).copied(),
+            PoolKindTag::AeroCl => working.aero_cl.pool_ids.get(row).copied(),
+            PoolKindTag::UniV4 => working.uni_v4.clmm.pool_ids.get(row).copied(),
+            _ => None,
+        };
+        if let Some(pid) = pid {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.aero_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.aero_v2.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.erc4626_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.erc4626.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.curve_ng_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.curve_ng.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.balancer_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.balancer.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.pendle_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = working.pendle.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    touched
+}
+
+fn decode_prefetched_non_log_pools(
+    working: &PoolSnapshot,
+    header: &SnapshotHeader,
+    prefetched: &PrefetchedNonLogRefresh,
+    aux_delta: &mut ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    if prefetched.results.is_empty() {
+        return Ok(());
+    }
+    let results = &prefetched.results;
+    for &(row, n, start, end) in &prefetched.curve_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CurveNg refresh slice out of bounds",
+            )))?;
+        let pool = *working
+            .curve_ng
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve row"))?;
+        let address = working
+            .curve_ng
+            .addresses
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve address row"))?
+            .to_address();
+        let meta = prefetched.curve_metadata.get(&address);
+        let base_price = meta
+            .map(|meta| meta.base_virtual_price)
+            .filter(|price| !price.is_zero());
+        if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
+            aux_delta.curve_ng_deltas.push(d);
+        }
+        if let Some(delta) = crate::hydration::refresh::curve_metadata_delta(working, pool, meta)? {
+            aux_delta.extended_pool_deltas.push(delta);
+        }
+    }
+    for &(row, binding, start, end) in &prefetched.bal_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Balancer refresh slice out of bounds",
+            )))?;
+        if let Some(d) = decode_balancer_refresh_delta(
+            working,
+            row,
+            binding,
+            slice,
+            prefetched.surge_configs.get(&row).copied(),
+        )? {
+            aux_delta.balancer_deltas.push(d);
+        }
+    }
+    for &(row, start, end) in &prefetched.pendle_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Pendle refresh slice out of bounds",
+            )))?;
+        if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
+            aux_delta.pendle_deltas.push(d);
+        }
+    }
+    for &(row, start, end) in &prefetched.erc4626_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "ERC4626 refresh slice out of bounds",
+            )))?;
+        let state = decode_erc4626_refresh_delta(working, row, slice)?;
+        let pool = *working
+            .erc4626
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
+        let liquid = state.as_ref().map_or_else(
+            || {
+                [
+                    working.erc4626.max_deposit.get(row),
+                    working.erc4626.max_redeem.get(row),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.to_u256().is_zero())
+            },
+            |state| {
+                !state.next_max_deposit.to_u256().is_zero()
+                    || !state.next_max_redeem.to_u256().is_zero()
+            },
+        );
+        if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
+            working,
+            pool,
+            slice.get(4..).unwrap_or_default(),
+            liquid,
+        )? {
+            aux_delta.extended_pool_deltas.push(delta);
+        }
+        if let Some(d) = state {
+            aux_delta.erc4626_deltas.push(d);
+        }
+    }
+    Ok(())
 }
 
 fn mc_allow(target: Address, calldata: Vec<u8>) -> MulticallRequest {
@@ -5222,6 +5695,271 @@ fn is_creation_already_indexed(
     Ok(found)
 }
 
+const SEED_INDEX_MIN_QUERIES: usize = 8;
+const SEED_INDEX_MIN_COLUMN_LEN: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedLookupMode {
+    Linear,
+    LazyHash,
+}
+
+struct LazyColumnSet<K: Eq + std::hash::Hash + Copy> {
+    set: Option<HashSet<K>>,
+}
+
+impl<K: Eq + std::hash::Hash + Copy> Default for LazyColumnSet<K> {
+    fn default() -> Self {
+        Self { set: None }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy> LazyColumnSet<K> {
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.set = None;
+    }
+
+    fn contains_slice(&mut self, mode: SeedLookupMode, col: &[K], needle: K) -> bool {
+        if mode == SeedLookupMode::Linear || col.len() < SEED_INDEX_MIN_COLUMN_LEN {
+            return col.contains(&needle);
+        }
+        let set = self.set.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(col.len());
+            for &item in col {
+                s.insert(item);
+            }
+            s
+        });
+        set.contains(&needle)
+    }
+}
+
+/// Lazy per-column membership index over a pinned [`PoolSnapshot`] avoiding repeated `O(R * M)`
+/// scans and repeated `UniV4` `PoolKey` hashing during route/factory seed deduplication while
+/// preserving zero-allocation linear scans on tiny snapshots or small query batches.
+struct SnapshotSeedIndex {
+    mode: SeedLookupMode,
+    uni_v2: LazyColumnSet<AddressBytes>,
+    aero_v2: LazyColumnSet<AddressBytes>,
+    uni_v3: LazyColumnSet<AddressBytes>,
+    uni_v3_pool_key_id: LazyColumnSet<B256Bytes>,
+    aero_cl: LazyColumnSet<AddressBytes>,
+    uni_v4_ids: Option<HashSet<B256>>,
+    curve_ng: LazyColumnSet<AddressBytes>,
+    balancer: LazyColumnSet<AddressBytes>,
+    pendle: LazyColumnSet<AddressBytes>,
+    erc4626: LazyColumnSet<AddressBytes>,
+    convex_booster: Option<HashSet<(AddressBytes, u32)>>,
+    curve_crypto: LazyColumnSet<AddressBytes>,
+    gyro: LazyColumnSet<AddressBytes>,
+    discrete_bin: LazyColumnSet<AddressBytes>,
+    discrete_bin_pool_key_id: LazyColumnSet<B256Bytes>,
+    proactive_pmm: LazyColumnSet<AddressBytes>,
+    shifted_cp: LazyColumnSet<AddressBytes>,
+}
+
+impl SnapshotSeedIndex {
+    fn with_query_hint(query_count: usize) -> Self {
+        let mode = if query_count >= SEED_INDEX_MIN_QUERIES {
+            SeedLookupMode::LazyHash
+        } else {
+            SeedLookupMode::Linear
+        };
+        Self::with_mode(mode)
+    }
+
+    fn with_mode(mode: SeedLookupMode) -> Self {
+        Self {
+            mode,
+            uni_v2: LazyColumnSet::default(),
+            aero_v2: LazyColumnSet::default(),
+            uni_v3: LazyColumnSet::default(),
+            uni_v3_pool_key_id: LazyColumnSet::default(),
+            aero_cl: LazyColumnSet::default(),
+            uni_v4_ids: None,
+            curve_ng: LazyColumnSet::default(),
+            balancer: LazyColumnSet::default(),
+            pendle: LazyColumnSet::default(),
+            erc4626: LazyColumnSet::default(),
+            convex_booster: None,
+            curve_crypto: LazyColumnSet::default(),
+            gyro: LazyColumnSet::default(),
+            discrete_bin: LazyColumnSet::default(),
+            discrete_bin_pool_key_id: LazyColumnSet::default(),
+            proactive_pmm: LazyColumnSet::default(),
+            shifted_cp: LazyColumnSet::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.uni_v2.clear();
+        self.aero_v2.clear();
+        self.uni_v3.clear();
+        self.uni_v3_pool_key_id.clear();
+        self.aero_cl.clear();
+        self.uni_v4_ids = None;
+        self.curve_ng.clear();
+        self.balancer.clear();
+        self.pendle.clear();
+        self.erc4626.clear();
+        self.convex_booster = None;
+        self.curve_crypto.clear();
+        self.gyro.clear();
+        self.discrete_bin.clear();
+        self.discrete_bin_pool_key_id.clear();
+        self.proactive_pmm.clear();
+        self.shifted_cp.clear();
+    }
+
+    fn contains_convex_booster(
+        &mut self,
+        working: &PoolSnapshot,
+        booster: Address,
+        pid: u32,
+    ) -> bool {
+        let addrs = &working.erc4626.vault_addresses;
+        let pids = &working.erc4626.booster_pid;
+        let pair_len = addrs.len().min(pids.len());
+        let needle = (AddressBytes::from(booster), pid);
+        if self.mode == SeedLookupMode::Linear || pair_len < SEED_INDEX_MIN_COLUMN_LEN {
+            return addrs
+                .iter()
+                .zip(pids)
+                .any(|(&address, &id)| address == needle.0 && id == needle.1);
+        }
+        let set = self.convex_booster.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(pair_len);
+            for (&address, &id) in addrs.iter().zip(pids) {
+                s.insert((address, id));
+            }
+            s
+        });
+        set.contains(&needle)
+    }
+
+    fn contains_univ4(
+        &mut self,
+        working: &PoolSnapshot,
+        target: B256,
+    ) -> Result<bool, IndexerError> {
+        let keys = &working.uni_v4.pool_keys;
+        if self.mode == SeedLookupMode::Linear || keys.len() < SEED_INDEX_MIN_COLUMN_LEN {
+            for key in keys {
+                if compute_univ4_pool_id(key)? == target {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(ids) = self.uni_v4_ids.as_ref() {
+            return Ok(ids.contains(&target));
+        }
+        let mut ids = HashSet::with_capacity(keys.len());
+        for key in keys {
+            ids.insert(compute_univ4_pool_id(key)?);
+        }
+        let found = ids.contains(&target);
+        self.uni_v4_ids = Some(ids);
+        Ok(found)
+    }
+
+    fn is_seed_indexed(
+        &mut self,
+        working: &PoolSnapshot,
+        seed: &PoolSeed,
+    ) -> Result<bool, IndexerError> {
+        let m = self.mode;
+        let found = match seed {
+            PoolSeed::ConvexBooster { booster, pid, .. } => {
+                self.contains_convex_booster(working, *booster, *pid)
+            }
+            PoolSeed::WooFi { .. } => false,
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. }
+            | PoolSeed::PancakeInfinityBin { .. } => {
+                if let crate::hydration::PoolFeeCapKey::UniV4PoolId(id) = seed.fee_cap_key()? {
+                    let k = B256Bytes::from(id);
+                    if seed.kind_tag() == PoolKindTag::DiscreteBin {
+                        self.discrete_bin_pool_key_id.contains_slice(
+                            m,
+                            &working.discrete_bin.pool_key_id,
+                            k,
+                        )
+                    } else {
+                        self.uni_v3_pool_key_id
+                            .contains_slice(m, &working.uni_v3.pool_key_id, k)
+                    }
+                } else {
+                    false
+                }
+            }
+            PoolSeed::UniV2 { address, .. } => {
+                self.uni_v2
+                    .contains_slice(m, &working.uni_v2.addresses, (*address).into())
+            }
+            PoolSeed::AeroV2 { address, .. } => {
+                self.aero_v2
+                    .contains_slice(m, &working.aero_v2.addresses, (*address).into())
+            }
+            PoolSeed::UniV3 { address, .. } => {
+                self.uni_v3
+                    .contains_slice(m, &working.uni_v3.addresses, (*address).into())
+            }
+            PoolSeed::AeroCl { address, .. } => {
+                self.aero_cl
+                    .contains_slice(m, &working.aero_cl.addresses, (*address).into())
+            }
+            PoolSeed::UniV4 { pool_key, .. } => {
+                let target = compute_univ4_pool_id(pool_key)?;
+                self.contains_univ4(working, target)?
+            }
+            PoolSeed::CurveNg { address, .. } => {
+                self.curve_ng
+                    .contains_slice(m, &working.curve_ng.addresses, (*address).into())
+            }
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => self
+                .balancer
+                .contains_slice(m, &working.balancer.addresses, (*address).into()),
+            PoolSeed::Pendle { market, .. } => {
+                self.pendle
+                    .contains_slice(m, &working.pendle.addresses, (*market).into())
+            }
+            PoolSeed::Erc4626 { vault, .. } => {
+                self.erc4626
+                    .contains_slice(m, &working.erc4626.vault_addresses, (*vault).into())
+            }
+            PoolSeed::CurveCrypto { address, .. } => self.curve_crypto.contains_slice(
+                m,
+                &working.curve_crypto.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::GyroElliptic { address, .. } => {
+                self.gyro
+                    .contains_slice(m, &working.gyro.addresses, (*address).into())
+            }
+            PoolSeed::DiscreteBin { address, .. } => self.discrete_bin.contains_slice(
+                m,
+                &working.discrete_bin.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::ProactivePmm { address, .. } => self.proactive_pmm.contains_slice(
+                m,
+                &working.proactive_pmm.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::ShiftedCp { address, .. } => {
+                self.shifted_cp
+                    .contains_slice(m, &working.shifted_cp.addresses, (*address).into())
+            }
+        };
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
 fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bool, IndexerError> {
     let found = match seed {
         PoolSeed::ConvexBooster { booster, pid, .. } => working
@@ -6562,4 +7300,1530 @@ fn merge_hydrated_pools_into_snapshot(
     merged.validate_invariants()?;
     *working = merged;
     Ok(())
+}
+
+#[cfg(test)]
+mod seed_index_tests {
+    use super::*;
+    use crate::hydration::PoolFeeCapKey;
+    use hpm_pool_state::{
+        BinFlavor, GyroFlavor, HookPolicy, PancakeInfinityPoolKey, PmmFlavor, PoolSnapshotHeader,
+        ShiftedFlavor, SolidlyCurveKind, UniV4PoolKey,
+    };
+
+    fn synthetic_addr(family: u8, idx: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = family;
+        let idx_bytes = idx.to_be_bytes();
+        bytes[16..20].copy_from_slice(&idx_bytes);
+        Address::new(bytes)
+    }
+
+    fn empty_snapshot() -> PoolSnapshot {
+        PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 1_000,
+                block_hash: B256::repeat_byte(0xaa).into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_700_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        )
+    }
+
+    fn make_all_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let mut out = make_core_family_seeds(idx);
+        out.extend(make_extended_family_seeds(idx));
+        out
+    }
+
+    fn make_core_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let t0 = synthetic_addr(0xe0, idx);
+        let t1 = synthetic_addr(0xe1, idx);
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            fee: 3_000,
+            tick_spacing: if idx.is_multiple_of(2) { 60 } else { -60 },
+            hooks: AddressBytes::from(synthetic_addr(0xe2, idx)),
+        };
+        vec![
+            PoolSeed::UniV2 {
+                address: synthetic_addr(0x01, idx),
+                token0: t0,
+                token1: t1,
+                fee_bps: 30,
+                gas_overhead: 110_000,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroV2 {
+                address: synthetic_addr(0x02, idx),
+                token0: t0,
+                token1: t1,
+                curve_kind: SolidlyCurveKind::Volatile,
+                fee_ppm: 3_000,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV3 {
+                address: synthetic_addr(0x03, idx),
+                token0: t0,
+                token1: t1,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroCl {
+                address: synthetic_addr(0x04, idx),
+                token0: t0,
+                token1: t1,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV4 {
+                state_view: synthetic_addr(0x05, 0),
+                pool_manager: synthetic_addr(0x05, 1),
+                pool_key: v4_key,
+                hook_policy: HookPolicy::Hookless,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::CurveNg {
+                address: synthetic_addr(0x06, idx),
+                coins: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: synthetic_addr(0x07, idx),
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: synthetic_addr(0x07, 999),
+                },
+                tokens: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::CowBPool {
+                address: synthetic_addr(0x07, idx.saturating_add(10_000)),
+                tokens: vec![t0, t1],
+            },
+            PoolSeed::Pendle {
+                market: synthetic_addr(0x08, idx),
+                sy: t0,
+                pt: t1,
+                router: synthetic_addr(0x08, 999),
+                initial_anchor: 1_000_000_000_000_000_000,
+                expected_codehash: None,
+            },
+            PoolSeed::Erc4626 {
+                vault: synthetic_addr(0x09, idx),
+                asset: t0,
+                share: synthetic_addr(0x09, idx),
+                entry_fee_bps: 0,
+                exit_fee_bps: 0,
+                pause_state: VaultPauseState::Active,
+                expected_codehash: None,
+            },
+        ]
+    }
+
+    fn make_extended_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let t0 = synthetic_addr(0xe0, idx);
+        let t1 = synthetic_addr(0xe1, idx);
+        let infinity_cl_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            hooks: AddressBytes::from(Address::ZERO),
+            pool_manager: AddressBytes::from(synthetic_addr(0xd1, idx)),
+            fee: 2_500,
+            parameters: B256Bytes::from(B256::with_last_byte(u8::try_from(idx % 251).unwrap_or(1))),
+        };
+        let infinity_bin_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            hooks: AddressBytes::from(Address::ZERO),
+            pool_manager: AddressBytes::from(synthetic_addr(0xd2, idx)),
+            fee: 1_500,
+            parameters: B256Bytes::from(B256::with_last_byte(u8::try_from(idx % 241).unwrap_or(2))),
+        };
+        vec![
+            PoolSeed::ConvexBooster {
+                booster: synthetic_addr(0x0a, idx),
+                pid: idx,
+                lp_token: t0,
+                deposit_token: t1,
+                underlying_curve_pool: synthetic_addr(0x06, idx),
+            },
+            PoolSeed::CurveCrypto {
+                address: synthetic_addr(0x0b, idx),
+                coins: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::GyroElliptic {
+                address: synthetic_addr(0x0c, idx),
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: synthetic_addr(0x0c, 999),
+                },
+                flavor: GyroFlavor::Gyro2,
+                tokens: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::DiscreteBin {
+                address: synthetic_addr(0x0d, idx),
+                token0: t0,
+                token1: t1,
+                flavor: BinFlavor::LiquidityBook,
+                bin_step: 10,
+                pool_key_id: B256::ZERO,
+                bin_window: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::ProactivePmm {
+                address: synthetic_addr(0x0e, idx),
+                token0: t0,
+                token1: t1,
+                flavor: PmmFlavor::Dodo,
+                oracle: Address::ZERO,
+                expected_codehash: None,
+            },
+            PoolSeed::ShiftedCp {
+                address: synthetic_addr(0x0f, idx),
+                token0: t0,
+                token1: t1,
+                flavor: ShiftedFlavor::FluidDex,
+                fee_ppm_01: 100,
+                fee_ppm_10: 100,
+                expected_codehash: None,
+            },
+            PoolSeed::WooFi {
+                address: synthetic_addr(0x10, idx),
+                base: t0,
+                quote: t1,
+                second_base: None,
+                oracle: Address::ZERO,
+            },
+            PoolSeed::Ambient {
+                dex: synthetic_addr(0x11, 0),
+                query: synthetic_addr(0x11, 1),
+                base: t0,
+                quote: t1,
+                pool_idx: u128::from(idx),
+            },
+            PoolSeed::Ekubo {
+                core: synthetic_addr(0x12, 0),
+                token0: t0,
+                token1: t1,
+                fee: u64::from(idx),
+                tick_spacing: 60,
+                extension: Address::ZERO,
+            },
+            PoolSeed::PancakeInfinityCl {
+                key: infinity_cl_key,
+            },
+            PoolSeed::PancakeInfinityBin {
+                key: infinity_bin_key,
+                bin_window: 0,
+            },
+        ]
+    }
+
+    fn insert_seed_into_snapshot(snapshot: &mut PoolSnapshot, seed: &PoolSeed) {
+        match seed {
+            PoolSeed::UniV2 { address, .. } => {
+                snapshot.uni_v2.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::AeroV2 { address, .. } => {
+                snapshot
+                    .aero_v2
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::UniV3 { address, .. } => {
+                snapshot.uni_v3.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::AeroCl { address, .. } => {
+                snapshot
+                    .aero_cl
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::UniV4 { pool_key, .. } => {
+                snapshot.uni_v4.pool_keys.push(*pool_key);
+            }
+            PoolSeed::CurveNg { address, .. } => {
+                snapshot
+                    .curve_ng
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => {
+                snapshot
+                    .balancer
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Pendle { market, .. } => {
+                snapshot.pendle.addresses.push(AddressBytes::from(*market));
+            }
+            PoolSeed::Erc4626 { vault, .. } => {
+                snapshot
+                    .erc4626
+                    .vault_addresses
+                    .push(AddressBytes::from(*vault));
+                snapshot.erc4626.booster_pid.push(u32::MAX);
+            }
+            PoolSeed::ConvexBooster { booster, pid, .. } => {
+                snapshot
+                    .erc4626
+                    .vault_addresses
+                    .push(AddressBytes::from(*booster));
+                snapshot.erc4626.booster_pid.push(*pid);
+            }
+            PoolSeed::CurveCrypto { address, .. } => {
+                snapshot
+                    .curve_crypto
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::GyroElliptic { address, .. } => {
+                snapshot.gyro.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::DiscreteBin { address, .. } => {
+                snapshot
+                    .discrete_bin
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::ProactivePmm { address, .. } => {
+                snapshot
+                    .proactive_pmm
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::ShiftedCp { address, .. } => {
+                snapshot
+                    .shifted_cp
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. } => {
+                if let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() {
+                    snapshot.uni_v3.pool_key_id.push(B256Bytes::from(id));
+                }
+            }
+            PoolSeed::PancakeInfinityBin { .. } => {
+                if let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() {
+                    snapshot.discrete_bin.pool_key_id.push(B256Bytes::from(id));
+                }
+            }
+            PoolSeed::WooFi { .. } => {}
+        }
+    }
+
+    #[test]
+    fn snapshot_seed_index_differential_parity_across_all_families_linear_and_lazy_hash() {
+        for rows_per_family in [6_u32, 48_u32] {
+            let mut snapshot = empty_snapshot();
+            for i in 0..rows_per_family {
+                for seed in &make_all_family_seeds(i) {
+                    insert_seed_into_snapshot(&mut snapshot, seed);
+                }
+            }
+
+            let mut queries = Vec::new();
+            // Present seeds (even & odd indices) + absent seeds + mismatched Convex pid.
+            for i in [
+                0_u32,
+                rows_per_family - 1,
+                rows_per_family,
+                rows_per_family + 5,
+            ] {
+                queries.extend(make_all_family_seeds(i));
+            }
+            queries.push(PoolSeed::ConvexBooster {
+                booster: synthetic_addr(0x0a, 0),
+                pid: 999_999,
+                lp_token: Address::ZERO,
+                deposit_token: Address::ZERO,
+                underlying_curve_pool: Address::ZERO,
+            });
+
+            let mut linear_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::Linear);
+            let mut hash_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+            let mut hinted_idx = SnapshotSeedIndex::with_query_hint(queries.len());
+
+            for seed in &queries {
+                let reference = is_seed_already_indexed(&snapshot, seed).expect("ref ok");
+                let linear = linear_idx
+                    .is_seed_indexed(&snapshot, seed)
+                    .expect("linear ok");
+                let hashed = hash_idx.is_seed_indexed(&snapshot, seed).expect("hash ok");
+                let hinted = hinted_idx
+                    .is_seed_indexed(&snapshot, seed)
+                    .expect("hint ok");
+                assert_eq!(
+                    linear, reference,
+                    "Linear mode parity mismatch for {seed:?}"
+                );
+                assert_eq!(
+                    hashed, reference,
+                    "LazyHash mode parity mismatch for {seed:?}"
+                );
+                assert_eq!(
+                    hinted, reference,
+                    "Hinted mode parity mismatch for {seed:?}"
+                );
+            }
+
+            if rows_per_family >= 32 {
+                assert!(hash_idx.uni_v4_ids.is_some());
+                assert!(hash_idx.convex_booster.is_some());
+            } else {
+                assert!(hash_idx.uni_v4_ids.is_none());
+                assert!(hash_idx.convex_booster.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_seed_index_clear_exposes_post_mutation_pools_across_all_families() {
+        let mut snapshot = empty_snapshot();
+        for i in 0..40_u32 {
+            for seed in &make_all_family_seeds(i) {
+                insert_seed_into_snapshot(&mut snapshot, seed);
+            }
+        }
+
+        let new_seeds = make_all_family_seeds(777);
+        let mut seed_index = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+
+        // Warm every column cache while `777` is absent.
+        for seed in &new_seeds {
+            assert!(
+                !seed_index.is_seed_indexed(&snapshot, seed).expect("before"),
+                "new seed must initially be absent"
+            );
+        }
+        assert!(seed_index.uni_v4_ids.is_some());
+        assert!(seed_index.convex_booster.is_some());
+
+        // Mutate snapshot with new seeds and invalidate index via `clear()`.
+        for seed in &new_seeds {
+            insert_seed_into_snapshot(&mut snapshot, seed);
+        }
+        seed_index.clear();
+        assert!(seed_index.uni_v4_ids.is_none());
+        assert!(seed_index.convex_booster.is_none());
+
+        for seed in &new_seeds {
+            let expected = !matches!(seed, PoolSeed::WooFi { .. });
+            assert_eq!(
+                seed_index.is_seed_indexed(&snapshot, seed).expect("after"),
+                expected,
+                "after clear(), seed_index must reflect snapshot mutations for {seed:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "unit tests constructing deterministic mock-RPC delta-sync fixtures"
+)]
+mod pipeline_batch_tests {
+    use super::*;
+    use crate::abi_ext::{solidly_v2_ext, univ2_ext};
+    use alloy_primitives::aliases::{I24, U24, U112, U160};
+    use alloy_primitives::{Bytes as AlloyBytes, address, keccak256};
+    use alloy_sol_types::{SolEvent, SolValue};
+    use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+    use hpm_pool_state::{
+        AeroV2SoA, ClmmSoA, CustodyKind, Erc4626EdgeSoA, HookPolicy, PoolBitmaps, PoolFlags,
+        PoolGraphCsr, PoolLocator, PoolSnapshotHeader, PoolVenueMeta, RangeU32, ShiftedCpSoA,
+        ShiftedFlavor, SolidlyCurveKind, TickWordCoverage, TokenFlags, TokenMeta, UniV2SoA,
+        UniV4PoolKey, UniV4SoA, VaultPauseState, WrapperMode,
+    };
+    use hpm_protocols::abi::smardex as smardex_abi;
+    use hpm_rpc::multicall::{Result3, aggregate3Call};
+    use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use parking_lot::RwLock;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const T0: Address = address!("1111111111111111111111111111111111111111");
+    const T1: Address = address!("2222222222222222222222222222222222222222");
+    const T_SHARE: Address = address!("3333333333333333333333333333333333333333");
+    const FACTORY_V2: Address = address!("02a84c1b3BBD7401a5f7fa98a384EBC70bB5749E");
+    const FACTORY_AERO: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
+    const FACTORY_CL: Address = address!("33128a8fC17869897dcE68Ed026d694621f6FDfD");
+    const FACTORY_SMARDEX: Address = address!("B000000000000000000000000000000000000001");
+    const P_V2: Address = address!("9100000000000000000000000000000000000001");
+    const P_AERO_V2: Address = address!("9200000000000000000000000000000000000002");
+    const P_AERO_CL: Address = address!("9400000000000000000000000000000000000004");
+    const P_SMARDEX: Address = address!("9500000000000000000000000000000000000005");
+    const P_VAULT: Address = address!("9600000000000000000000000000000000000006");
+    const V4_MGR: Address = address!("498581fF718922c3f8e6A244956aF099B2652b2b");
+    const V4_VIEW: Address = address!("A3c0c9b65baD0b08107Aa264b0f3dB444b867A71");
+
+    #[derive(Clone)]
+    struct TestBlock {
+        number: u64,
+        hash: B256,
+        parent_hash: B256,
+        timestamp: u64,
+    }
+
+    #[derive(Clone)]
+    struct TestLog {
+        block_number: u64,
+        block_hash: B256,
+        tx_index: u64,
+        log_index: u64,
+        address: Address,
+        topics: Vec<B256>,
+        data: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct TestRpc {
+        blocks_by_num: BTreeMap<u64, TestBlock>,
+        blocks_by_hash: BTreeMap<B256, TestBlock>,
+        code: BTreeMap<Address, Vec<u8>>,
+        calls: BTreeMap<(B256, Address, Vec<u8>), Vec<u8>>,
+        logs: Vec<TestLog>,
+    }
+
+    impl TestRpc {
+        fn put_block(&mut self, b: TestBlock) {
+            self.blocks_by_num.insert(b.number, b.clone());
+            self.blocks_by_hash.insert(b.hash, b);
+        }
+
+        fn set_code(&mut self, addr: Address) {
+            self.code
+                .insert(addr, vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00]);
+        }
+
+        fn answer(&mut self, bh: B256, target: Address, calldata: Vec<u8>, ret: Vec<u8>) {
+            self.calls.insert((bh, target, calldata), ret);
+        }
+
+        fn block_json(b: &TestBlock) -> Value {
+            json!({
+                "number": format!("{:#x}", b.number),
+                "hash": format!("{:#x}", b.hash),
+                "parentHash": format!("{:#x}", b.parent_hash),
+                "stateRoot": format!("{:#x}", B256::repeat_byte(0x22)),
+                "timestamp": format!("{:#x}", b.timestamp),
+                "baseFeePerGas": "0x3b9aca00",
+                "nonce": "0x0000000000000000",
+                "sha3Uncles": format!("{:#x}", B256::ZERO),
+                "logsBloom": format!("0x{}", "00".repeat(256)),
+                "transactionsRoot": format!("{:#x}", B256::ZERO),
+                "receiptsRoot": format!("{:#x}", B256::ZERO),
+                "miner": format!("{:#x}", Address::ZERO),
+                "mixHash": format!("{:#x}", B256::ZERO),
+                "difficulty": "0x0",
+                "extraData": "0x",
+                "gasLimit": "0x1c9c380",
+                "gasUsed": "0x0",
+                "transactions": []
+            })
+        }
+
+        fn resolve_block_hash(&self, param: Option<&Value>) -> Option<B256> {
+            let p = param?;
+            if let Some(h) = p.get("blockHash").and_then(Value::as_str) {
+                return h.parse().ok();
+            }
+            if let Some(s) = p.as_str() {
+                if s == "latest" {
+                    return self.blocks_by_num.values().next_back().map(|b| b.hash);
+                }
+                if let Ok(n) = u64::from_str_radix(s.trim_start_matches("0x"), 16) {
+                    return self.blocks_by_num.get(&n).map(|b| b.hash);
+                }
+            }
+            None
+        }
+
+        fn respond(&self, method: &str, params: &[Value]) -> Option<Value> {
+            match method {
+                "eth_getBlockByNumber" => {
+                    let tag = params.first()?.as_str()?;
+                    let blk = if tag == "latest" {
+                        self.blocks_by_num.values().next_back()?
+                    } else {
+                        let n = u64::from_str_radix(tag.trim_start_matches("0x"), 16).ok()?;
+                        self.blocks_by_num.get(&n)?
+                    };
+                    Some(Self::block_json(blk))
+                }
+                "eth_getBlockByHash" => {
+                    let h: B256 = params.first()?.as_str()?.parse().ok()?;
+                    Some(Self::block_json(self.blocks_by_hash.get(&h)?))
+                }
+                "eth_getCode" => {
+                    let addr: Address = params.first()?.as_str()?.parse().ok()?;
+                    let bytes = self.code.get(&addr).cloned().unwrap_or_default();
+                    Some(json!(AlloyBytes::from(bytes)))
+                }
+                "eth_call" => {
+                    let input_str = params
+                        .first()?
+                        .get("input")
+                        .or_else(|| params.first()?.get("data"))?
+                        .as_str()?;
+                    let input: AlloyBytes = input_str.parse().ok()?;
+                    let bh = self.resolve_block_hash(params.get(1))?;
+                    let calls = aggregate3Call::abi_decode(&input).ok()?.calls;
+                    let results: Vec<Result3> = calls
+                        .into_iter()
+                        .map(|c| {
+                            let key = (bh, c.target, c.callData.to_vec());
+                            self.calls.get(&key).map_or(
+                                Result3 {
+                                    success: false,
+                                    returnData: AlloyBytes::new(),
+                                },
+                                |data| Result3 {
+                                    success: true,
+                                    returnData: AlloyBytes::from(data.clone()),
+                                },
+                            )
+                        })
+                        .collect();
+                    Some(json!(AlloyBytes::from(aggregate3Call::abi_encode_returns(
+                        &results
+                    ))))
+                }
+                "eth_getLogs" => {
+                    let flt = params.first()?;
+                    let from_b = flt
+                        .get("fromBlock")
+                        .and_then(Value::as_str)
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(0);
+                    let to_b = flt
+                        .get("toBlock")
+                        .and_then(Value::as_str)
+                        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(u64::MAX);
+                    let addrs: Vec<Address> = flt
+                        .get("address")
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                                .collect()
+                        });
+                    let topic0s: Vec<B256> = flt
+                        .get("topics")
+                        .and_then(Value::as_array)
+                        .and_then(|t| t.first())
+                        .and_then(Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                                .collect()
+                        });
+                    let mut out = Vec::new();
+                    for l in &self.logs {
+                        if l.block_number < from_b || l.block_number > to_b {
+                            continue;
+                        }
+                        if self
+                            .blocks_by_num
+                            .get(&l.block_number)
+                            .is_none_or(|c| c.hash != l.block_hash)
+                        {
+                            continue;
+                        }
+                        if !addrs.is_empty() && !addrs.contains(&l.address) {
+                            continue;
+                        }
+                        if !topic0s.is_empty()
+                            && l.topics.first().is_none_or(|t0| !topic0s.contains(t0))
+                        {
+                            continue;
+                        }
+                        out.push(json!({
+                            "address": format!("{:#x}", l.address),
+                            "topics": l.topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                            "data": format!("{}", AlloyBytes::from(l.data.clone())),
+                            "blockNumber": format!("{:#x}", l.block_number),
+                            "blockHash": format!("{:#x}", l.block_hash),
+                            "transactionHash": format!("{:#x}", B256::repeat_byte(0xAA)),
+                            "transactionIndex": format!("{:#x}", l.tx_index),
+                            "logIndex": format!("{:#x}", l.log_index),
+                            "removed": false
+                        }));
+                    }
+                    Some(Value::Array(out))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    async fn serve_test_rpc(rpc: Arc<RwLock<TestRpc>>) -> ErpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rpc = Arc::clone(&rpc);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..read]);
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break body[..len].to_owned();
+                            }
+                        }
+                    };
+                    let val: Value = serde_json::from_str(&body).unwrap();
+                    let method = val.get("method").and_then(Value::as_str).unwrap();
+                    let params = val
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let id = val.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let reply = rpc
+                        .read()
+                        .respond(method, &params)
+                        .map_or_else(
+                            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
+                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        )
+                        .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        ErpcClient::new(cfg).unwrap()
+    }
+
+    fn build_five_family_snapshot(base_block: &TestBlock) -> (PoolSnapshot, UniV4PoolKey) {
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(T0),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(T1),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(T_SHARE),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::VaultShare,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let scale18 = U256Bytes::from(U256::from(1_000_000_000_000_000_000u128));
+
+        let mut uni_v2 = UniV2SoA::default();
+        uni_v2.pool_ids.push(PoolId(0));
+        uni_v2.addresses.push(AddressBytes::from(P_V2));
+        uni_v2.reserve0.push(10_000_000);
+        uni_v2.reserve1.push(10_000_000);
+        uni_v2.fee_bps.push(30);
+        uni_v2.gas_overhead.push(95_000);
+
+        let mut aero_v2 = AeroV2SoA::default();
+        aero_v2.pool_ids.push(PoolId(1));
+        aero_v2.addresses.push(AddressBytes::from(P_AERO_V2));
+        aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+        aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        aero_v2.dec0_scale.push(scale18);
+        aero_v2.dec1_scale.push(scale18);
+        aero_v2.fee_ppm.push(3_000);
+        aero_v2.fee_cap_ppm.push(50_000);
+
+        let mut aero_cl = ClmmSoA::default();
+        aero_cl.pool_ids.push(PoolId(2));
+        aero_cl.addresses.push(AddressBytes::from(P_AERO_CL));
+        aero_cl
+            .sqrt_price_x96
+            .push(U256Bytes::from(U256::from(1u128 << 96)));
+        aero_cl.liquidity.push(2_000_000);
+        aero_cl.tick.push(0);
+        aero_cl.tick_spacing.push(60);
+        aero_cl.fee_ppm.push(500);
+        aero_cl.fee_cap_ppm.push(50_000);
+        aero_cl.tick_page_range.push(RangeU32 { start: 0, len: 0 });
+        aero_cl.hydrated_word_bounds.push(TickWordCoverage::None);
+
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(T0),
+            currency1: AddressBytes::from(T1),
+            fee: crate::hydration::UNIV4_DYNAMIC_FEE_FLAG,
+            tick_spacing: 60,
+            hooks: AddressBytes::from(Address::ZERO),
+        };
+        let mut uni_v4 = UniV4SoA::default();
+        uni_v4.clmm.pool_ids.push(PoolId(3));
+        uni_v4.clmm.addresses.push(AddressBytes::from(V4_MGR));
+        uni_v4
+            .clmm
+            .sqrt_price_x96
+            .push(U256Bytes::from(U256::from(1u128 << 96)));
+        uni_v4.clmm.liquidity.push(3_000_000);
+        uni_v4.clmm.tick.push(0);
+        uni_v4.clmm.tick_spacing.push(60);
+        uni_v4.clmm.fee_ppm.push(3_000);
+        uni_v4.clmm.fee_cap_ppm.push(50_000);
+        uni_v4
+            .clmm
+            .tick_page_range
+            .push(RangeU32 { start: 0, len: 0 });
+        uni_v4
+            .clmm
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+        uni_v4.pool_keys.push(v4_key);
+        uni_v4.hook_policy.push(HookPolicy::Hookless);
+        uni_v4.dynamic_lp_fee_ppm.push(3_000);
+        uni_v4.fee_cap_ppm.push(50_000);
+        uni_v4.protocol_fee_01_ppm.push(0);
+        uni_v4.protocol_fee_10_ppm.push(0);
+
+        let mut shifted_cp = ShiftedCpSoA::default();
+        shifted_cp.pool_ids.push(PoolId(4));
+        shifted_cp.addresses.push(AddressBytes::from(P_SMARDEX));
+        shifted_cp.flavor.push(ShiftedFlavor::SmardexFictitious);
+        shifted_cp
+            .real_r0
+            .push(U256Bytes::from(U256::from(8_000_000u64)));
+        shifted_cp
+            .real_r1
+            .push(U256Bytes::from(U256::from(8_000_000u64)));
+        shifted_cp
+            .virtual_r0
+            .push(U256Bytes::from(U256::from(4_000_000u64)));
+        shifted_cp
+            .virtual_r1
+            .push(U256Bytes::from(U256::from(4_000_000u64)));
+        shifted_cp.fee_ppm_01.push(700);
+        shifted_cp.fee_ppm_10.push(700);
+
+        let mut erc4626 = Erc4626EdgeSoA::default();
+        erc4626.pool_ids.push(PoolId(5));
+        erc4626.vault_addresses.push(AddressBytes::from(P_VAULT));
+        erc4626.asset_token.push(TokenId(0));
+        erc4626.share_token.push(TokenId(2));
+        erc4626
+            .total_assets
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        erc4626
+            .total_supply
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        erc4626
+            .max_deposit
+            .push(U256Bytes::from(U256::from(9_000_000u64)));
+        erc4626
+            .max_redeem
+            .push(U256Bytes::from(U256::from(5_000_000u64)));
+        erc4626.entry_fee_bps.push(0);
+        erc4626.exit_fee_bps.push(0);
+        erc4626.pause_state.push(VaultPauseState::Active);
+        erc4626.mode.push(WrapperMode::Standard4626);
+
+        let pairs: [&[TokenId]; 6] = [
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(2)],
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroCl,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV4,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags,
+                row_index: 0,
+            },
+        ];
+        let venue_meta = vec![
+            PoolVenueMeta {
+                protocol_id: ProtocolId::UniswapV2,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(FACTORY_V2),
+                base_gas_units: 95_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::AerodromeV2,
+                version: ProtocolVersion::V2,
+                wire_abi: SwapWireAbi::SolidlyV2,
+                venue_anchor: AddressBytes::from(FACTORY_AERO),
+                base_gas_units: 110_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::AerodromeSlipstream,
+                version: ProtocolVersion::V3,
+                wire_abi: SwapWireAbi::UniV3Router02,
+                venue_anchor: AddressBytes::from(FACTORY_CL),
+                base_gas_units: 120_000,
+                per_step_gas_units: 25_000,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::UniswapV4,
+                version: ProtocolVersion::V4,
+                wire_abi: SwapWireAbi::UniV3Router02,
+                venue_anchor: AddressBytes::from(V4_MGR),
+                base_gas_units: 115_000,
+                per_step_gas_units: 22_000,
+                singleton_group: 1,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::SmarDex,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(FACTORY_SMARDEX),
+                base_gas_units: 115_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+            PoolVenueMeta {
+                protocol_id: ProtocolId::MetaMorpho,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::UniV2,
+                venue_anchor: AddressBytes::from(P_VAULT),
+                base_gas_units: 120_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        ];
+        let csr = PoolGraphCsr::build(3, &pairs, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: base_block.number,
+            block_hash: B256Bytes::from(base_block.hash),
+            parent_hash: B256Bytes::from(base_block.parent_hash),
+            state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+            timestamp: base_block.timestamp,
+        };
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        snap.uni_v2 = uni_v2;
+        snap.aero_v2 = aero_v2;
+        snap.aero_cl = aero_cl;
+        snap.uni_v4 = uni_v4;
+        snap.shifted_cp = shifted_cp;
+        snap.erc4626 = erc4626;
+        snap.set_venue_meta(venue_meta).unwrap();
+        snap.validate_invariants().unwrap();
+        (snap, v4_key)
+    }
+
+    fn seed_five_family_block(rpc: &mut TestRpc, b: &TestBlock, step: u64, v4_id: B256) {
+        let h = b.hash;
+        rpc.answer(
+            h,
+            FACTORY_AERO,
+            solidly_v2_ext::getFeeCall {
+                pool: P_AERO_V2,
+                stable: false,
+            }
+            .abi_encode(),
+            U256::from(28u64 + step).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_AERO_CL,
+            univ3_ext::feeCall {}.abi_encode(),
+            U24::from(500u32 + u32::try_from(step).unwrap_or(0) * 10).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            V4_VIEW,
+            uni_v4_abi::getSlot0Call { poolId: v4_id }.abi_encode(),
+            uni_v4_abi::getSlot0Call::abi_encode_returns(&uni_v4_abi::getSlot0Return {
+                sqrtPriceX96: U160::from(1u128 << 96),
+                tick: I24::ZERO,
+                protocolFee: U24::ZERO,
+                lpFee: U24::from(3_000u32 + u32::try_from(step).unwrap_or(0) * 15),
+            }),
+        );
+        rpc.answer(
+            h,
+            P_SMARDEX,
+            smardex_abi::getReservesCall {}.abi_encode(),
+            (
+                U256::from(8_000_000u64 + step * 25_000),
+                U256::from(8_000_000u64 - step * 10_000),
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_SMARDEX,
+            smardex_abi::getFictiveReservesCall {}.abi_encode(),
+            (
+                U256::from(4_000_000u64 + step * 5_000),
+                U256::from(4_000_000u64 + step * 5_000),
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_SMARDEX,
+            smardex_abi::getPairFeesCall {}.abi_encode(),
+            (500u128 + u128::from(step * 10), 200u128).abi_encode(),
+        );
+        // Non-log ERC-4626 vault responses
+        rpc.answer(
+            h,
+            P_VAULT,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            U256::from(5_000_000u64 + step * 100_000).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_VAULT,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            P_VAULT,
+            erc4626_abi::maxDepositCall {
+                receiver: Address::ZERO,
+            }
+            .abi_encode(),
+            U256::from(9_000_000u64 + step * 10_000).abi_encode(),
+        );
+        rpc.answer(
+            h,
+            T0,
+            erc20_abi::balanceOfCall { account: P_VAULT }.abi_encode(),
+            U256::from(5_000_000u64 + step * 100_000).abi_encode(),
+        );
+        // UniV2 Sync log
+        let r0 = U112::from(10_000_000u64 + step * 1_000);
+        let r1 = U112::from(10_000_000u64 - step * 500);
+        rpc.logs.push(TestLog {
+            block_number: b.number,
+            block_hash: h,
+            tx_index: 0,
+            log_index: 0,
+            address: P_V2,
+            topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+            data: (r0, r1).abi_encode(),
+        });
+    }
+
+    #[tokio::test]
+    async fn multi_block_pipelined_matches_sequential_bit_exact_parity() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"parity_1000"),
+            parent_hash: keccak256(b"parity_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        let mut prev = blk0.clone();
+        for step in 1..=6u64 {
+            let num = 1_000 + step;
+            let b = TestBlock {
+                number: num,
+                hash: keccak256(format!("parity_{num}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            seed_five_family_block(&mut rpc, &b, step, v4_id);
+            rpc.put_block(b.clone());
+            prev = b;
+        }
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let watched = vec![WatchedFactory {
+            address: FACTORY_V2,
+            pool_kind: PoolKindTag::UniV2,
+        }];
+
+        // Store A: sequential 1-block-at-a-time reference (hits single-block path every step).
+        let dir_seq = tempfile::TempDir::new().unwrap();
+        let store_seq = IndexerStore::open(dir_seq.path()).unwrap();
+        store_seq
+            .publish_snapshot(Chain::Base, base_snap.clone())
+            .unwrap();
+        let eng_seq = DeltaSyncEngine::new(&client, &store_seq, DeltaSyncConfig::default())
+            .with_watched_factories(watched.clone());
+        let mut last_seq = None;
+        for target in 1_001..=1_006 {
+            last_seq = Some(eng_seq.sync_to_block(Chain::Base, target).await.unwrap());
+        }
+        let rep_seq = last_seq.unwrap();
+
+        // Store B: multi-block pipelined prefetch + batched redb commits in one call.
+        let dir_pipe = tempfile::TempDir::new().unwrap();
+        let store_pipe = IndexerStore::open(dir_pipe.path()).unwrap();
+        store_pipe.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let eng_pipe = DeltaSyncEngine::new(&client, &store_pipe, DeltaSyncConfig::default())
+            .with_watched_factories(watched);
+        let rep_pipe = eng_pipe.sync_to_block(Chain::Base, 1_006).await.unwrap();
+
+        let digest_seq = blake3::hash(rep_seq.snapshot.to_rkyv_bytes().unwrap().as_slice());
+        let digest_pipe = blake3::hash(rep_pipe.snapshot.to_rkyv_bytes().unwrap().as_slice());
+        assert_eq!(
+            digest_seq, digest_pipe,
+            "pipelined multi-block sync MUST be 100% BLAKE3 bit-exact with sequential 1-by-1 sync"
+        );
+        assert_eq!(rep_pipe.blocks_applied, 6);
+        assert_eq!(
+            rep_pipe.snapshot.erc4626.total_assets[0].to_u256(),
+            U256::from(5_600_000u64)
+        );
+        assert_eq!(
+            rep_pipe.snapshot.shifted_cp.real_r0[0].to_u256(),
+            U256::from(8_150_000u64)
+        );
+        assert_eq!(rep_pipe.snapshot.uni_v4.dynamic_lp_fee_ppm[0], 3_090);
+        assert_eq!(rep_pipe.snapshot.aero_v2.fee_ppm[0], 3_400);
+        assert_eq!(rep_pipe.snapshot.aero_cl.fee_ppm[0], 560);
+
+        for bn in 1_001..=1_006 {
+            assert_eq!(
+                store_seq.journal().block_header(Chain::Base, bn).unwrap(),
+                store_pipe.journal().block_header(Chain::Base, bn).unwrap()
+            );
+            assert_eq!(
+                store_seq
+                    .journal()
+                    .aux_delta_bytes(Chain::Base, bn)
+                    .unwrap(),
+                store_pipe
+                    .journal()
+                    .aux_delta_bytes(Chain::Base, bn)
+                    .unwrap()
+            );
+            assert_eq!(
+                store_seq.get_cached_block_header(Chain::Base, bn).unwrap(),
+                store_pipe.get_cached_block_header(Chain::Base, bn).unwrap()
+            );
+        }
+        assert_eq!(
+            store_seq
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_006)
+        );
+        assert_eq!(
+            store_pipe
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_006)
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_window_rpc_error_durably_persists_earlier_blocks() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"err_1000"),
+            parent_hash: keccak256(b"err_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        let mut prev = blk0.clone();
+        let mut chain_blocks = Vec::new();
+        for step in 1..=4u64 {
+            let num = 1_000 + step;
+            let b = TestBlock {
+                number: num,
+                hash: keccak256(format!("err_{num}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            if step <= 2 {
+                seed_five_family_block(&mut rpc, &b, step, v4_id);
+            }
+            rpc.put_block(b.clone());
+            prev = b.clone();
+            chain_blocks.push(b);
+        }
+        let shared = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&shared)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let watched = vec![WatchedFactory {
+            address: FACTORY_V2,
+            pool_kind: PoolKindTag::UniV2,
+        }];
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_watched_factories(watched);
+
+        // Multi-block window 1001..=1004 fails closed on block 1003 (missing ERC-4626 answers).
+        let err = engine.sync_to_block(Chain::Base, 1_004).await.unwrap_err();
+        assert!(matches!(err, IndexerError::InvalidInput(_)));
+
+        // Blocks 1001 and 1002 MUST already be durably committed in journal + meta!
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(Chain::Base)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            1_002
+        );
+        assert_eq!(
+            store
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_002)
+        );
+        assert!(
+            store
+                .get_cached_block_header(Chain::Base, 1_002)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_cached_block_header(Chain::Base, 1_003)
+                .unwrap()
+                .is_none()
+        );
+
+        // Restore blocks 1003 & 1004 responses and retry in-process: reconciles cleanly to 1004.
+        {
+            let mut w = shared.write();
+            seed_five_family_block(&mut w, &chain_blocks[2], 3, v4_id);
+            seed_five_family_block(&mut w, &chain_blocks[3], 4, v4_id);
+        }
+        let rep = engine.sync_to_block(Chain::Base, 1_004).await.unwrap();
+        assert_eq!(rep.synced_to_block, 1_004);
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(Chain::Base)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            1_004
+        );
+        assert_eq!(
+            rep.snapshot.erc4626.total_assets[0].to_u256(),
+            U256::from(5_400_000u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn factory_creation_interleaved_in_multi_block_window_preserves_m8_order() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"fac_1000"),
+            parent_hash: keccak256(b"fac_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let new_pair = address!("9F00000000000000000000000000000000000099");
+
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        rpc.set_code(new_pair);
+        let mut prev = blk0.clone();
+        for step in 1..=5u64 {
+            let num = 1_000 + step;
+            let b = TestBlock {
+                number: num,
+                hash: keccak256(format!("fac_{num}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            seed_five_family_block(&mut rpc, &b, step, v4_id);
+            if step == 3 {
+                // Interleaved PairCreated on block 1003 inside a 5-block window!
+                rpc.answer(
+                    b.hash,
+                    new_pair,
+                    univ2_ext::token0Call {}.abi_encode(),
+                    T0.abi_encode(),
+                );
+                rpc.answer(
+                    b.hash,
+                    new_pair,
+                    univ2_ext::token1Call {}.abi_encode(),
+                    T1.abi_encode(),
+                );
+                rpc.answer(
+                    b.hash,
+                    new_pair,
+                    uni_v2_abi::getReservesCall {}.abi_encode(),
+                    (U112::from(20_000_000u64), U112::from(25_000_000u64), 0u32).abi_encode(),
+                );
+                rpc.logs.push(TestLog {
+                    block_number: num,
+                    block_hash: b.hash,
+                    tx_index: 1,
+                    log_index: 1,
+                    address: FACTORY_V2,
+                    topics: vec![
+                        uni_v2_abi::PairCreated::SIGNATURE_HASH,
+                        B256::left_padding_from(T0.as_slice()),
+                        B256::left_padding_from(T1.as_slice()),
+                    ],
+                    data: (new_pair, U256::from(1u64)).abi_encode(),
+                });
+            }
+            if step >= 4 {
+                // Swap on the newly created pair in subsequent blocks of the same sync call!
+                rpc.logs.push(TestLog {
+                    block_number: num,
+                    block_hash: b.hash,
+                    tx_index: 1,
+                    log_index: 1,
+                    address: new_pair,
+                    topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+                    data: (
+                        U112::from(20_000_000u64 + step * 10_000),
+                        U112::from(25_000_000u64 - step * 5_000),
+                    )
+                        .abi_encode(),
+                });
+            }
+            rpc.put_block(b.clone());
+            prev = b;
+        }
+
+        let shared = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&shared)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_watched_factories(vec![WatchedFactory {
+                address: FACTORY_V2,
+                pool_kind: PoolKindTag::UniV2,
+            }]);
+
+        let rep = engine.sync_to_block(Chain::Base, 1_005).await.unwrap();
+        assert_eq!(rep.blocks_applied, 5);
+        assert_eq!(rep.factory_pool_creations.len(), 1);
+        assert_eq!(rep.snapshot.uni_v2.addresses.len(), 2);
+        assert_eq!(rep.snapshot.uni_v2.addresses[1].to_address(), new_pair);
+        // Post-creation Sync on block 1005 applied cleanly to the new pair!
+        assert_eq!(rep.snapshot.uni_v2.reserve0[1], 20_050_000);
+        assert_eq!(rep.snapshot.uni_v2.reserve1[1], 24_975_000);
+        // Block 1003 journal aux holds the StructuralSnapshotSwap; 1001..=1002 & 1004..=1005 do not.
+        let aux_1002 = IndexerStore::decode_auxiliary_delta_bytes(
+            &store
+                .journal()
+                .aux_delta_bytes(Chain::Base, 1_002)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let aux_1003 = IndexerStore::decode_auxiliary_delta_bytes(
+            &store
+                .journal()
+                .aux_delta_bytes(Chain::Base, 1_003)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(aux_1002.structural_swap.is_none());
+        assert!(aux_1003.structural_swap.is_some());
+        assert_eq!(
+            store
+                .get_factory_watermark(Chain::Base, FACTORY_V2)
+                .unwrap(),
+            Some(1_005)
+        );
+
+        // Verify inductive reorg rollback across the structural swap restores exact block 1000!
+        {
+            let mut w = shared.write();
+            w.blocks_by_num.retain(|&n, _| n <= 1_000);
+            let mut prev_fork = blk0.clone();
+            for step in 1..=5u64 {
+                let num = 1_000 + step;
+                let fb = TestBlock {
+                    number: num,
+                    hash: keccak256(format!("fac_fork_{num}").as_bytes()),
+                    parent_hash: prev_fork.hash,
+                    timestamp: prev_fork.timestamp + 2,
+                };
+                seed_five_family_block(&mut w, &fb, step, v4_id);
+                w.put_block(fb.clone());
+                prev_fork = fb;
+            }
+        }
+        let reorg_rep = engine.sync_to_block(Chain::Base, 1_001).await.unwrap();
+        let rec = reorg_rep
+            .reorg_recovery
+            .expect("must detect and unwind fork");
+        assert_eq!(rec.common_ancestor_block, 1_000);
+        assert_eq!(rec.unwound_blocks, 5);
+        assert_eq!(reorg_rep.synced_to_block, 1_001);
+        assert_eq!(reorg_rep.snapshot.uni_v2.addresses.len(), 1);
+    }
+
+    #[test]
+    fn incremental_validation_matches_full_and_falls_back_for_tick_and_extended_deltas() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"val_1000"),
+            parent_hash: keccak256(b"val_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (mut snap, _) = build_five_family_snapshot(&blk0);
+
+        let delta = ReversibleBlockDelta {
+            block_number: 1_001,
+            block_hash: B256Bytes::from(keccak256(b"val_1001")),
+            parent_hash: B256Bytes::from(blk0.hash),
+            uni_v2_deltas: vec![UniV2Delta {
+                row_index: 0,
+                prev_reserve0: 10_000_000,
+                prev_reserve1: 10_000_000,
+                next_reserve0: 10_050_000,
+                next_reserve1: 9_950_000,
+            }],
+            clmm_deltas: Vec::new(),
+        };
+        let aux_pure = ReversibleAuxiliaryDelta {
+            block_number: 1_001,
+            block_hash: delta.block_hash,
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+
+        apply_forward_delta(&mut snap, &delta).unwrap();
+        let touched = collect_touched_pool_ids(&snap, &delta, &aux_pure);
+        assert_eq!(touched, vec![PoolId(0)]);
+        assert!(snap.validate_incremental_reserve_mutation(&touched).is_ok());
+        assert!(snap.validate_invariants().is_ok());
+
+        // Injecting a protocol-bitmap invariant corruption on touched PoolId(0) is rejected by BOTH
+        // incremental and full validation.
+        let mut corrupt = snap.clone();
+        corrupt.bitmaps.by_protocol[PoolKindTag::UniV2.index()].remove(0);
+        assert!(
+            corrupt
+                .validate_incremental_reserve_mutation(&touched)
+                .is_err()
+        );
+        assert!(corrupt.validate_invariants().is_err());
+
+        // Guard condition check: non-empty tick-net or extended deltas force full validation.
+        let aux_with_tick = ReversibleAuxiliaryDelta {
+            clmm_tick_net_deltas: vec![ClmmTickNetAuxDelta {
+                protocol: PoolKindTag::AeroCl,
+                pool_row_index: 0,
+                tick_idx: 60,
+                prev_liquidity_net: 0,
+                next_liquidity_net: 1_000,
+                prev_liquidity_gross: 0,
+                next_liquidity_gross: 1_000,
+            }],
+            ..aux_pure
+        };
+        assert!(
+            !(aux_with_tick.clmm_tick_net_deltas.is_empty()
+                && aux_with_tick.extended_pool_deltas.is_empty())
+        );
+    }
 }

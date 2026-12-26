@@ -1008,29 +1008,131 @@ impl PoolSnapshot {
     }
 
     fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, PoolStateError> {
-        let (archive, migrated) =
-            match rkyv::access::<ArchivedPoolSnapshotArchive, RkyvError>(bytes) {
-                Ok(archived) if archived.format_version.to_native() == Self::FORMAT_VERSION => {
-                    let archive = rkyv::deserialize::<PoolSnapshotArchive, RkyvError>(archived)
-                        .map_err(|error| PoolStateError::Archive(error.to_string()))?;
-                    (archive, false)
-                }
-                previous => (
-                    legacy::decode(bytes).map_err(|legacy_error| {
-                        previous.map_or(legacy_error, |archived| {
-                            PoolStateError::Archive(format!(
-                                "unsupported archived snapshot format_version {}",
-                                archived.format_version.to_native()
-                            ))
-                        })
-                    })?,
-                    true,
-                ),
-            };
-        let mut snapshot = Self::from_archive(archive)?;
-        if migrated {
-            legacy::clear_incomplete_eligibility(&mut snapshot);
+        match rkyv::access::<ArchivedPoolSnapshotArchive, RkyvError>(bytes) {
+            Ok(archived) if archived.format_version.to_native() == Self::FORMAT_VERSION => {
+                Self::from_archived_v8(archived)
+            }
+            previous => {
+                let archive = legacy::decode(bytes).map_err(|legacy_error| {
+                    previous.map_or(legacy_error, |archived| {
+                        PoolStateError::Archive(format!(
+                            "unsupported archived snapshot format_version {}",
+                            archived.format_version.to_native()
+                        ))
+                    })
+                })?;
+                let mut snapshot = Self::from_archive(archive)?;
+                legacy::clear_incomplete_eligibility(&mut snapshot);
+                Ok(snapshot)
+            }
         }
+    }
+
+    fn from_archived_v8(archived: &ArchivedPoolSnapshotArchive) -> Result<Self, PoolStateError> {
+        let header: PoolSnapshotHeader =
+            rkyv::api::low::deserialize::<PoolSnapshotHeader, RkyvError>(&archived.header)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let _chain = Chain::from_chain_id(header.chain_id)?;
+        let num_tokens = usize::try_from(archived.csr.num_tokens.to_native())
+            .map_err(|_| PoolStateError::CapacityExceeded)?;
+        if archived.tokens.len() != num_tokens {
+            return Err(PoolStateError::Archive(format!(
+                "tokens length {} != csr.num_tokens {num_tokens}",
+                archived.tokens.len()
+            )));
+        }
+
+        // Decode all 18 Roaring bitmaps directly from archived byte slices without allocating
+        // temporary `Vec<u8>` copies, and deserialize non-bitmap SoA fields using `api::low`
+        // (`&mut ()` deserializer: zero shared-pointer `Pool` setup).
+        let bitmaps = PoolBitmaps {
+            active_pools: decode_bitmap(archived.active_pools_bytes.as_slice())?,
+            by_protocol: [
+                decode_bitmap(archived.by_protocol_bytes[0].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[1].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[2].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[3].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[4].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[5].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[6].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[7].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[8].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[9].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[10].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[11].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[12].as_slice())?,
+                decode_bitmap(archived.by_protocol_bytes[13].as_slice())?,
+            ],
+            hook_safe_pools: decode_bitmap(archived.hook_safe_pools_bytes.as_slice())?,
+            liquid_tier_pools: decode_bitmap(archived.liquid_tier_pools_bytes.as_slice())?,
+            touching_hubs: decode_bitmap(archived.touching_hubs_bytes.as_slice())?,
+        };
+
+        let tokens: Vec<TokenMeta> =
+            rkyv::api::low::deserialize::<Vec<TokenMeta>, RkyvError>(&archived.tokens)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let token_index = build_token_index_unique(&tokens)?;
+        let csr = rkyv::api::low::deserialize::<PoolGraphCsr, RkyvError>(&archived.csr)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let venue_meta =
+            rkyv::api::low::deserialize::<Vec<PoolVenueMeta>, RkyvError>(&archived.venue_meta)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let uni_v2 = rkyv::api::low::deserialize::<UniV2SoA, RkyvError>(&archived.uni_v2)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let aero_v2 = rkyv::api::low::deserialize::<AeroV2SoA, RkyvError>(&archived.aero_v2)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let uni_v3 = rkyv::api::low::deserialize::<ClmmSoA, RkyvError>(&archived.uni_v3)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let aero_cl = rkyv::api::low::deserialize::<ClmmSoA, RkyvError>(&archived.aero_cl)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let uni_v4 = rkyv::api::low::deserialize::<UniV4SoA, RkyvError>(&archived.uni_v4)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let curve_ng = rkyv::api::low::deserialize::<CurveNgSoA, RkyvError>(&archived.curve_ng)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let balancer = rkyv::api::low::deserialize::<BalancerSoA, RkyvError>(&archived.balancer)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let pendle = rkyv::api::low::deserialize::<PendleLogitSoA, RkyvError>(&archived.pendle)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let erc4626 = rkyv::api::low::deserialize::<Erc4626EdgeSoA, RkyvError>(&archived.erc4626)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let curve_crypto =
+            rkyv::api::low::deserialize::<CurveCryptoSoA, RkyvError>(&archived.curve_crypto)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let gyro = rkyv::api::low::deserialize::<GyroSoA, RkyvError>(&archived.gyro)
+            .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let discrete_bin =
+            rkyv::api::low::deserialize::<DiscreteBinSoA, RkyvError>(&archived.discrete_bin)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let proactive_pmm =
+            rkyv::api::low::deserialize::<ProactivePmmSoA, RkyvError>(&archived.proactive_pmm)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+        let shifted_cp =
+            rkyv::api::low::deserialize::<ShiftedCpSoA, RkyvError>(&archived.shifted_cp)
+                .map_err(|error| PoolStateError::Archive(error.to_string()))?;
+
+        let snapshot = Self {
+            header,
+            tokens,
+            token_index,
+            csr,
+            venue_meta,
+            uni_v2,
+            aero_v2,
+            uni_v3,
+            aero_cl,
+            uni_v4,
+            curve_ng,
+            balancer,
+            pendle,
+            erc4626,
+            curve_crypto,
+            gyro,
+            discrete_bin,
+            proactive_pmm,
+            shifted_cp,
+            bitmaps,
+        };
+        snapshot.validate_invariants_inner(TokenUniqueness::AlreadyVerified)?;
         Ok(snapshot)
     }
 
@@ -2347,6 +2449,18 @@ fn validate_owned_locators_and_bitmaps(snap: &PoolSnapshot) -> Result<(), PoolSt
             validate_bitmap_bounds(bm, snap.csr.num_pools, "by_protocol")?;
             let expected = u64::try_from(tables.get(tag.index()).map_or(0, |ids| ids.len()))
                 .map_err(|_| PoolStateError::CapacityExceeded)?;
+            if bm.len() != expected {
+                return Err(PoolStateError::Archive(format!(
+                    "by_protocol[{tag:?}] cardinality {} != SoA row count {expected}",
+                    bm.len()
+                )));
+            }
+            // Fast path: if this single protocol owns all `num_pools` rows, Loop 1 already
+            // proved every locator targets this table (all other tables are empty), and
+            // `validate_bitmap_bounds` + `bm.len() == num_pools` prove `bm == 0..num_pools`.
+            if expected == 0 || expected == u64::from(snap.csr.num_pools) {
+                continue;
+            }
             for pid in bm {
                 let idx = usize::try_from(pid).map_err(|_| PoolStateError::CapacityExceeded)?;
                 let Some(loc) = snap.csr.pool_locator.get(idx) else {
@@ -2360,12 +2474,6 @@ fn validate_owned_locators_and_bitmaps(snap: &PoolSnapshot) -> Result<(), PoolSt
                         loc.protocol_tag
                     )));
                 }
-            }
-            if bm.len() != expected {
-                return Err(PoolStateError::Archive(format!(
-                    "by_protocol[{tag:?}] cardinality {} != SoA row count {expected}",
-                    bm.len()
-                )));
             }
         }
     }
@@ -3974,14 +4082,23 @@ fn validate_archived_locators_and_bitmaps(
     let locators = archive.csr.pool_locator.as_slice();
     for tag in PoolKindTag::ALL {
         if let Some(raw_bm) = archive.by_protocol_bytes.get(tag.index()) {
+            let expected = u64::try_from(tables.get(tag.index()).map_or(0, |ids| ids.len()))
+                .map_err(|_| PoolStateError::CapacityExceeded)?;
+            // Fast path: when a single protocol owns all `num_pools_u32` rows (every other table
+            // is empty), the locator bijection loop above already proved every locator carries
+            // `protocol_tag == tag`, so in-place Roaring validation only needs structural format
+            // and `< num_pools` bounds checks.
+            let tag_check = if expected == u64::from(num_pools_u32) {
+                None
+            } else {
+                Some((tag, locators))
+            };
             let card = validate_roaring_bytes_in_place(
                 raw_bm.as_slice(),
                 num_pools_u32,
                 "archived by_protocol",
-                Some((tag, locators)),
+                tag_check,
             )?;
-            let expected = u64::try_from(tables.get(tag.index()).map_or(0, |ids| ids.len()))
-                .map_err(|_| PoolStateError::CapacityExceeded)?;
             if card != expected {
                 return Err(PoolStateError::Archive(format!(
                     "archived by_protocol[{tag:?}] cardinality {card} != SoA row count {expected}"

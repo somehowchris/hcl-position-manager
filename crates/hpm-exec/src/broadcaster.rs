@@ -6,22 +6,23 @@
 //! [`hpm_rpc::build_strict_erpc_http_client`] (no redirects, no ambient proxies).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U64, keccak256};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
-use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, SagaRecord};
+use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore, PostAsyncReceiptProbe, SagaRecord};
 use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId};
 use hpm_execution_ir::model::FeeCeiling;
 use hpm_execution_ir::{LoweredBundle, SealedTxEnvelope};
 use hpm_rpc::{CanonicalReceipt, ErpcClient, RpcError, build_strict_erpc_http_client};
+use url::Url;
 
 use crate::error::{CeilingBreach, ExecError, ExpiryWitness, GateFailureReason};
 use crate::gate::{
@@ -36,9 +37,216 @@ use crate::journal::{
 };
 use crate::signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx, SignedEnvelope, TxFees,
-    UnsignedEip1559Envelope, build_unsigned_eip1559_envelope, sign_sealed_tx_to_raw_rlp,
+    UnsignedEip1559Envelope, build_unsigned_eip1559_envelope, sign_sealed_bundle_to_raw_rlp,
     verify_signed_tx_matches_sealed,
 };
+
+/// Default maximum number of signed bundle transactions dispatched in a single ordered JSON-RPC
+/// 2.0 `eth_sendRawTransaction` batch (`N -> 1` HTTP round-trip for typical bundles).
+const DEFAULT_MAX_RAW_TX_BATCH_SIZE: usize = 64;
+
+/// Minimum remaining approval lifetime (in seconds) required to dispatch multiple bundle
+/// transactions together in one JSON-RPC batch; within this near-expiry safety margin,
+/// transactions fall back to per-transaction live-clock checks before each send (`M1`).
+const BATCH_DEADLINE_SAFETY_MARGIN_SECS: u64 = 2;
+
+/// Number of supported chains tracked in per-chain atomic capability arrays.
+pub(crate) const CHAIN_SLOT_COUNT: usize = 4;
+
+/// Atomic JSON-RPC batch capability state: not yet probed.
+pub(crate) const BATCH_CAPABILITY_UNKNOWN: u8 = 0;
+
+/// Atomic JSON-RPC batch capability state: gateway verified to accept 2+ element JSON-RPC arrays.
+pub(crate) const BATCH_CAPABILITY_SUPPORTED: u8 = 1;
+
+/// Atomic JSON-RPC batch capability state: gateway rejects JSON-RPC arrays; use singleton calls.
+pub(crate) const BATCH_CAPABILITY_UNSUPPORTED: u8 = 2;
+
+/// Static zero-allocation read-only 2-element `eth_chainId` JSON-RPC 2.0 batch probe.
+///
+/// Uses 2 elements (not 1) because some gateways accept single-element arrays while rejecting
+/// multi-element batches, and strictly avoids mutating state before any `eth_sendRawTransaction`.
+const BATCH_CAPABILITY_PROBE_BODY: &[u8] = br#"[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]"#;
+
+#[inline]
+pub(crate) const fn chain_slot(chain: Chain) -> usize {
+    match chain {
+        Chain::EthereumMainnet => 0,
+        Chain::Base => 1,
+        Chain::Optimism => 2,
+        Chain::ArbitrumOne => 3,
+    }
+}
+
+/// Resolved per-chain JSON-RPC array batching capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchSupport {
+    Supported,
+    Unsupported,
+}
+
+/// Outcome of the strictly read-only 2-element `eth_chainId` JSON-RPC batch capability probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BatchProbeOutcome {
+    Supported,
+    Unsupported,
+    TransientFailure(String),
+}
+
+/// Probes whether `url` supports JSON-RPC 2.0 array batching using a strictly read-only 2-element
+/// `eth_chainId` array before transmitting any state-mutating `eth_sendRawTransaction`.
+pub(crate) async fn probe_json_rpc_batch_support(
+    http: &reqwest::Client,
+    url: &Url,
+) -> BatchProbeOutcome {
+    let response = match http
+        .post(url.as_str())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(Bytes::from_static(BATCH_CAPABILITY_PROBE_BODY))
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return BatchProbeOutcome::TransientFailure(format!("HTTP transport error: {err}"));
+        }
+    };
+    let status = response.status();
+    let text = match response.text().await {
+        Ok(body) => body,
+        Err(err) => {
+            return BatchProbeOutcome::TransientFailure(format!("failed reading HTTP body: {err}"));
+        }
+    };
+    if !status.is_success() {
+        if is_batch_rejection_http_status(status, &text) {
+            return BatchProbeOutcome::Unsupported;
+        }
+        return BatchProbeOutcome::TransientFailure(format!("HTTP {status}: {text}"));
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(val) => val,
+        Err(err) => {
+            if is_batch_rejection_text(&text) {
+                return BatchProbeOutcome::Unsupported;
+            }
+            return BatchProbeOutcome::TransientFailure(format!(
+                "invalid JSON-RPC batch probe response: {err}"
+            ));
+        }
+    };
+    classify_batch_probe_json(&parsed, &text)
+}
+
+fn is_batch_rejection_http_status(status: reqwest::StatusCode, body: &str) -> bool {
+    if is_batch_rejection_text(body) {
+        return true;
+    }
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            | reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    )
+}
+
+fn is_batch_rejection_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "batch",
+        "cannot unmarshal array",
+        "expected a sequence",
+        "invalid type: sequence",
+        "invalid type: map",
+        "invalid request",
+        "missing field",
+        "deserialization",
+        "incorrect call context",
+        "-32600",
+        "-32700",
+        "-32602",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn classify_batch_probe_json(parsed: &serde_json::Value, raw_text: &str) -> BatchProbeOutcome {
+    let Some(items) = parsed.as_array() else {
+        // Distinguish explicit JSON-RPC batch rejection (-32600/-32700/-32602 or batch text) and
+        // non-error singleton replies from transient HTTP-200 upstream/rate-limit RPC errors
+        // (e.g. -32005 / -32603), so transient blips fail closed without poisoning the cache.
+        if let Some(rpc_err) = parsed.get("error")
+            && !rpc_err.is_null()
+        {
+            let code = rpc_err.get("code").and_then(serde_json::Value::as_i64);
+            if matches!(code, Some(-32600 | -32700 | -32602)) || is_batch_rejection_text(raw_text) {
+                return BatchProbeOutcome::Unsupported;
+            }
+            return BatchProbeOutcome::TransientFailure(format!(
+                "JSON-RPC error during batch probe: {rpc_err}"
+            ));
+        }
+        return BatchProbeOutcome::Unsupported;
+    };
+    if items.len() != 2 {
+        return BatchProbeOutcome::Unsupported;
+    }
+    let mut saw_id_1 = false;
+    let mut saw_id_2 = false;
+    for item in items {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) else {
+            return BatchProbeOutcome::Unsupported;
+        };
+        match id {
+            1 if !saw_id_1 => saw_id_1 = true,
+            2 if !saw_id_2 => saw_id_2 = true,
+            _ => return BatchProbeOutcome::Unsupported,
+        }
+        match classify_chain_id_probe_item(item) {
+            BatchProbeOutcome::Supported => {}
+            other => return other,
+        }
+    }
+    if saw_id_1 && saw_id_2 {
+        BatchProbeOutcome::Supported
+    } else {
+        BatchProbeOutcome::Unsupported
+    }
+}
+
+fn classify_chain_id_probe_item(item: &serde_json::Value) -> BatchProbeOutcome {
+    if let Some(rpc_err) = item.get("error")
+        && !rpc_err.is_null()
+    {
+        let code = rpc_err.get("code").and_then(serde_json::Value::as_i64);
+        // A `-32601` (method not found) on both per-id entries inside a 2-element JSON array
+        // proves the gateway parsed and dispatched each batch item individually even if a minimal
+        // upstream/mock does not expose `eth_chainId`.
+        if code == Some(-32601) {
+            return BatchProbeOutcome::Supported;
+        }
+        let msg = rpc_err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if matches!(code, Some(-32600 | -32700 | -32602)) || is_batch_rejection_text(msg) {
+            return BatchProbeOutcome::Unsupported;
+        }
+        return BatchProbeOutcome::TransientFailure(format!(
+            "JSON-RPC error inside batch probe item: {rpc_err}"
+        ));
+    }
+    if item
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|hex_str| hex_str.parse::<U64>().is_ok())
+    {
+        BatchProbeOutcome::Supported
+    } else {
+        BatchProbeOutcome::Unsupported
+    }
+}
 
 /// Single signed and broadcast transaction record returned inside [`BroadcastReceipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,9 +396,12 @@ impl BroadcastClock {
 /// (`M1`), and hardened `hpm-rpc` JSON-RPC submission.
 pub struct Broadcaster {
     erpc: ErpcClient,
+    http: reqwest::Client,
     tx_clients: BTreeMap<Chain, RpcClient>,
     journal: ExecutionJournal,
     clock: BroadcastClock,
+    max_send_batch_size: usize,
+    batch_capability: [AtomicU8; CHAIN_SLOT_COUNT],
 }
 
 impl fmt::Debug for Broadcaster {
@@ -199,6 +410,7 @@ impl fmt::Debug for Broadcaster {
             .field("erpc", &self.erpc)
             .field("journal", &self.journal)
             .field("clock", &self.clock)
+            .field("max_send_batch_size", &self.max_send_batch_size)
             .finish_non_exhaustive()
     }
 }
@@ -235,10 +447,21 @@ impl Broadcaster {
         }
         Ok(Self {
             erpc,
+            http,
             tx_clients,
             journal,
             clock,
+            max_send_batch_size: DEFAULT_MAX_RAW_TX_BATCH_SIZE,
+            batch_capability: [const { AtomicU8::new(BATCH_CAPABILITY_UNKNOWN) }; CHAIN_SLOT_COUNT],
         })
+    }
+
+    /// Overrides the maximum number of signed bundle transactions sent per ordered JSON-RPC 2.0
+    /// `eth_sendRawTransaction` batch (clamped to `>= 1`; setting `1` disables multi-tx batching).
+    #[must_use]
+    pub fn with_max_send_batch_size(mut self, max_batch_size: usize) -> Self {
+        self.max_send_batch_size = max_batch_size.max(1);
+        self
     }
 
     /// Borrows the underlying [`ErpcClient`].
@@ -379,20 +602,16 @@ impl Broadcaster {
             gas_limit: auth.bundle.gas_limit,
         };
 
-        let mut signed_txs: Vec<SignedEip1559Tx> =
-            Vec::with_capacity(auth.bundle.transactions.len());
-        for sealed in &auth.bundle.transactions {
-            let signed_tx = sign_sealed_tx_to_raw_rlp(signer, ticket.chain(), sealed, fees)?;
-            signed_txs.push(signed_tx);
-        }
+        let signed_txs =
+            sign_sealed_bundle_to_raw_rlp(signer, ticket.chain(), &auth.bundle.transactions, fees)?;
 
-        let raw_envelopes: Vec<Bytes> = signed_txs
-            .into_iter()
-            .map(|item| item.raw_eip2718)
-            .collect();
-
-        self.verify_journal_and_submit_raw(auth, &ticket, &raw_envelopes, *approved_fee_ceiling)
-            .await
+        self.verify_journal_and_submit_raw(
+            auth,
+            &ticket,
+            EnvelopeVerificationInput::InProcessSigned(&signed_txs),
+            *approved_fee_ceiling,
+        )
+        .await
     }
 
     /// Broadcasts externally signed EIP-2718 raw RLP transactions (produced by EIP-1193,
@@ -440,8 +659,13 @@ impl Broadcaster {
             auth.bundle,
             approved_fee_ceiling,
         )?;
-        self.verify_journal_and_submit_raw(auth, &ticket, raw_eip2718_txs, *approved_fee_ceiling)
-            .await
+        self.verify_journal_and_submit_raw(
+            auth,
+            &ticket,
+            EnvelopeVerificationInput::ExternallySigned(raw_eip2718_txs),
+            *approved_fee_ceiling,
+        )
+        .await
     }
 
     /// Resumes an unsubmitted `ReservedPendingBroadcast` journal entry directly from its durable
@@ -913,15 +1137,18 @@ impl Broadcaster {
         Ok(())
     }
 
-    /// Journal-backed, multi-envelope destination settlement verifier (`R2-M1`, `M2`).
+    /// Journal-backed, multi-envelope destination settlement verifier (`R2-M1`, `M2`, `R3-M1`).
     ///
     /// Loads ALL journal entries for `execution_id` (`0..total_bundle_txs`), verifies EVERY
     /// envelope was journaled under a persisted [`crate::PersistedBoundaryClaimRef`] for `saga_id`,
-    /// reconciles EVERY envelope canonically via [`Self::reconcile_journal_entry`] requiring
-    /// `ReconciliationOutcome::Confirmed { evm_succeeded: true, .. }`, and delegates to
-    /// [`CrossChainSagaStore::verify_and_commit_post_async_settled`] (which independently verifies
-    /// every canonical receipt via `self.erpc` and derives the settled spend strictly from the
-    /// store's active `PostAsyncApprovalRecord`, NEVER from a caller parameter!).
+    /// probes ALL store-authoritative bound transaction hashes ONCE via
+    /// [`CrossChainSagaStore::probe_post_async_settlement_receipts`] (2 batched RPC roundtrips
+    /// total instead of `6N` serial receipt fetches!), atomically commits all newly confirmed
+    /// journal entries in ONE `Durability::Immediate` transaction via
+    /// [`ExecutionJournal::mark_confirmed_batch`], requires every envelope to be canonically
+    /// confirmed with `evm_succeeded == true`, and atomically settles via
+    /// [`CrossChainSagaStore::commit_probed_post_async_settled`] (deriving the settled spend
+    /// strictly from the store's active `PostAsyncApprovalRecord`, NEVER from a caller parameter!).
     ///
     /// # Errors
     ///
@@ -956,32 +1183,77 @@ impl Broadcaster {
 
         let claim_id =
             extract_consistent_saga_claim_id(execution_id, saga_id, total_txs, &entries)?;
+        let probe = saga_store
+            .probe_post_async_settlement_receipts(saga_id, claim_id, &self.erpc)
+            .await?;
+
+        self.reconcile_entries_for_post_async_settlement(
+            execution_id,
+            &probe,
+            entries,
+            now_unix_secs,
+        )
+        .await?;
+
+        let settled = saga_store.commit_probed_post_async_settled(probe, now_unix_secs)?;
+        Ok(settled)
+    }
+
+    async fn reconcile_entries_for_post_async_settlement(
+        &self,
+        execution_id: ExecutionId,
+        probe: &PostAsyncReceiptProbe,
+        entries: Vec<JournalEntry>,
+        now_unix_secs: u64,
+    ) -> Result<(), ExecError> {
+        let dst_chain = probe.dst_chain();
+        let (fallback_headers, extra_receipts) = self
+            .fetch_post_async_fallback_data(execution_id, probe, &entries)
+            .await?;
+
+        let mut reorgs_to_commit: Vec<(ExecutionId, u32, B256, u64)> = Vec::new();
+        let mut confirmations_to_commit: Vec<(ExecutionId, u32, TxConfirmation)> = Vec::new();
+        let mut statuses: Vec<(u32, PostAsyncEntryCheck)> = Vec::with_capacity(entries.len());
+
         for entry in &entries {
-            let recon = self
-                .reconcile_journal_entry(execution_id, entry.tx_index, now_unix_secs)
-                .await?;
-            match recon {
-                ReconciliationOutcome::Confirmed {
-                    tx_hash,
-                    evm_succeeded: true,
-                    ..
-                } if entry.attempt_of(tx_hash).is_some() => {}
-                ReconciliationOutcome::Confirmed {
-                    evm_succeeded: false,
-                    ..
-                } => {
+            let tx_index = entry.tx_index;
+            let check = classify_post_async_entry(
+                execution_id,
+                dst_chain,
+                probe,
+                &fallback_headers,
+                &extra_receipts,
+                entry,
+                now_unix_secs,
+                &mut reorgs_to_commit,
+                &mut confirmations_to_commit,
+            )?;
+            statuses.push((tx_index, check));
+        }
+
+        if !reorgs_to_commit.is_empty() {
+            let _ = self.journal.mark_reorged_batch(reorgs_to_commit)?;
+        }
+        if !confirmations_to_commit.is_empty() {
+            let _ = self.journal.mark_confirmed_batch(confirmations_to_commit)?;
+        }
+
+        for (tx_index, check) in statuses {
+            match check {
+                PostAsyncEntryCheck::ConfirmedSucceeded => {}
+                PostAsyncEntryCheck::Reverted => {
                     return Err(ExecError::JournalTransitionError {
                         execution_id,
-                        tx_index: entry.tx_index,
+                        tx_index,
                         detail: Cow::Borrowed(
                             "destination envelope reverted onchain (status == 0); cannot settle saga",
                         ),
                     });
                 }
-                _ => {
+                PostAsyncEntryCheck::NotConfirmed => {
                     return Err(ExecError::JournalTransitionError {
                         execution_id,
-                        tx_index: entry.tx_index,
+                        tx_index,
                         detail: Cow::Borrowed(
                             "destination envelope not canonically confirmed; cannot settle saga",
                         ),
@@ -989,18 +1261,93 @@ impl Broadcaster {
                 }
             }
         }
-
-        let settled = saga_store
-            .verify_and_commit_post_async_settled(saga_id, claim_id, &self.erpc, now_unix_secs)
-            .await?;
-        Ok(settled)
+        Ok(())
     }
 
+    async fn fetch_post_async_fallback_data(
+        &self,
+        execution_id: ExecutionId,
+        probe: &PostAsyncReceiptProbe,
+        entries: &[JournalEntry],
+    ) -> Result<
+        (
+            BTreeMap<u64, hpm_rpc::SnapshotHeader>,
+            BTreeMap<B256, Option<CanonicalReceipt>>,
+        ),
+        ExecError,
+    > {
+        let dst_chain = probe.dst_chain();
+        let mut fallback_confirmed_blocks: Vec<u64> = Vec::new();
+        let mut unqueried_attempts: Vec<B256> = Vec::new();
+
+        for entry in entries {
+            if entry.chain != dst_chain {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id,
+                    tx_index: entry.tx_index,
+                    detail: Cow::Borrowed(
+                        "journaled destination entry chain disagrees with saga dst_chain",
+                    ),
+                });
+            }
+            match entry.state {
+                TxJournalState::Confirmed {
+                    tx_hash,
+                    block_number,
+                    ..
+                } if probe.receipt(tx_hash).is_none() => {
+                    fallback_confirmed_blocks.push(block_number);
+                }
+                TxJournalState::ReservedPendingBroadcast
+                | TxJournalState::Broadcasted { .. }
+                | TxJournalState::Reorged { .. } => {
+                    for tx_hash in attempt_hashes(entry) {
+                        if !probe.was_queried(tx_hash) {
+                            unqueried_attempts.push(tx_hash);
+                        }
+                    }
+                }
+                TxJournalState::Confirmed { .. } | TxJournalState::Replaced { .. } => {}
+            }
+        }
+
+        if fallback_confirmed_blocks.is_empty() && unqueried_attempts.is_empty() {
+            return Ok((BTreeMap::new(), BTreeMap::new()));
+        }
+
+        let headers_fut = async {
+            if fallback_confirmed_blocks.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                self.erpc
+                    .fetch_headers_by_number_batch(dst_chain, &fallback_confirmed_blocks)
+                    .await
+            }
+        };
+        let extra_fut = async {
+            if unqueried_attempts.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                self.erpc
+                    .get_receipts_canonical_batch(dst_chain, &unqueried_attempts)
+                    .await
+            }
+        };
+        let (h_res, r_res) = tokio::join!(headers_fut, extra_fut);
+        let headers = h_res?;
+        let receipts = map_batch_receipt_error_slice(r_res, dst_chain, entries)?;
+        Ok((headers, receipts))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "staged atomic journal-before-broadcast, claim binding, ordered JSON-RPC batch send, and partial-failure journal commit"
+    )]
     async fn verify_journal_and_submit_raw(
         &self,
         auth: &BroadcastAuthorization<'_>,
         ticket: &VerifiedExecutionTicket,
-        raw_eip2718_txs: &[Bytes],
+        envelopes: EnvelopeVerificationInput<'_>,
         approved_fee_ceiling: FeeCeiling,
     ) -> Result<BroadcastReceipt, ExecError> {
         let fees = Eip1559FeeParams {
@@ -1008,7 +1355,7 @@ impl Broadcaster {
             max_priority_fee_per_gas: auth.bundle.max_priority_fee_per_gas,
             gas_limit: auth.bundle.gas_limit,
         };
-        let verified_hashes = verify_all_signed_envelopes(auth, ticket, raw_eip2718_txs, fees)?;
+        let verified_envelopes = verify_envelopes_for_broadcast(auth, ticket, envelopes, fees)?;
 
         // Phase 1.5 (`R4-M1`): Atomically journal ALL `0..N` signed envelopes (`redb` Immediate
         // durability) BEFORE binding any Wave 1+ submission claim and BEFORE sending tx #0 to RPC!
@@ -1025,14 +1372,20 @@ impl Broadcaster {
             pre_journal_now,
             ClaimBindingCheck::AllowUnbound,
         )?;
-        let mut reservations = Vec::with_capacity(raw_eip2718_txs.len());
-        let mut raw_vecs = Vec::with_capacity(raw_eip2718_txs.len());
-        for (idx, ((sealed, raw_bytes), &expected_tx_hash)) in auth
+        let need_claim_bind =
+            auth.saga_store.is_some() && !auth.bundle.required_boundaries.is_empty();
+        let mut reservations = Vec::with_capacity(verified_envelopes.len());
+        let mut raw_vecs = if need_claim_bind {
+            Vec::with_capacity(verified_envelopes.len())
+        } else {
+            Vec::new()
+        };
+        let mut prepared = Vec::with_capacity(verified_envelopes.len());
+        for (idx, (sealed, (raw_bytes, expected_tx_hash))) in auth
             .bundle
             .transactions
             .iter()
-            .zip(raw_eip2718_txs.iter())
-            .zip(verified_hashes.iter())
+            .zip(verified_envelopes.iter().copied())
             .enumerate()
         {
             let tx_index = u32::try_from(idx).map_err(|_| {
@@ -1049,7 +1402,16 @@ impl Broadcaster {
                 approved_fee_ceiling,
                 now_unix_secs: pre_journal_now,
             });
-            raw_vecs.push(raw_bytes.to_vec());
+            if need_claim_bind {
+                raw_vecs.push(raw_bytes.to_vec());
+            }
+            prepared.push(PreparedBatchTx {
+                tx_index,
+                nonce: sealed.nonce,
+                tx_envelope_hash,
+                raw_bytes,
+                expected_tx_hash,
+            });
         }
         let _leases = self
             .journal
@@ -1068,32 +1430,225 @@ impl Broadcaster {
 
         let rpc_client = self.tx_client_for(ticket.chain())?;
 
-        // Phase 3: Per-tx live-clock & live-bound-claim check -> eth_sendRawTransaction -> mark_broadcasted.
-        let mut broadcasted = Vec::with_capacity(raw_eip2718_txs.len());
-        for (idx, ((sealed, raw_bytes), &expected_tx_hash)) in auth
-            .bundle
-            .transactions
-            .iter()
-            .zip(raw_eip2718_txs.iter())
-            .zip(verified_hashes.iter())
-            .enumerate()
-        {
-            let tx_index = u32::try_from(idx).map_err(|_| {
-                ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded)
-            })?;
-            let submitted = self
-                .send_journaled_single_tx(
+        // Phase 3: Live-clock deadline (with near-expiry safety margin), read-only batch
+        // capability detection (zero retries on `eth_sendRawTransaction`!), live-bound-claim
+        // check -> ordered JSON-RPC batch (or singleton fallback on non-batch gateways) -> single
+        // atomic `mark_broadcasted_batch` fsync (including partial-failure persistence).
+        let mut broadcasted = Vec::with_capacity(prepared.len());
+        let mut succeeded_marks: Vec<(u32, B256)> = Vec::with_capacity(prepared.len());
+        let mut last_send_now = pre_journal_now;
+        let effective_deadline = ticket.effective_approval_expires_at();
+        let mut cursor: usize = 0;
+
+        while cursor < prepared.len() {
+            let mut pre_send_now = match self.effective_now_unix_secs(auth.now_unix_secs) {
+                Ok(ts) => ts,
+                Err(err) => {
+                    self.flush_partial_broadcasted_marks(
+                        ticket.execution_id(),
+                        &succeeded_marks,
+                        last_send_now,
+                    )?;
+                    return Err(err);
+                }
+            };
+            if let Err(err) = ticket.verify_not_expired(pre_send_now) {
+                self.flush_partial_broadcasted_marks(
+                    ticket.execution_id(),
+                    &succeeded_marks,
+                    last_send_now,
+                )?;
+                return Err(err);
+            }
+
+            let remaining = prepared.len().saturating_sub(cursor);
+            let want_batch = remaining > 1
+                && self.max_send_batch_size > 1
+                && effective_deadline.saturating_sub(pre_send_now)
+                    > BATCH_DEADLINE_SAFETY_MARGIN_SECS;
+            let chunk_limit = if want_batch {
+                let (support, probed) = match self
+                    .resolve_batch_support(
+                        ticket.chain(),
+                        prepared.get(cursor).map_or(0, |tx| tx.tx_index),
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.flush_partial_broadcasted_marks(
+                            ticket.execution_id(),
+                            &succeeded_marks,
+                            last_send_now,
+                        )?;
+                        return Err(err);
+                    }
+                };
+                if probed {
+                    // Re-check live clock after a cold read-only capability probe (`M1`),
+                    // whether the gateway proved batch-capable or fell back to singletons.
+                    pre_send_now = match self.effective_now_unix_secs(auth.now_unix_secs) {
+                        Ok(ts) => ts,
+                        Err(err) => {
+                            self.flush_partial_broadcasted_marks(
+                                ticket.execution_id(),
+                                &succeeded_marks,
+                                last_send_now,
+                            )?;
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) = ticket.verify_not_expired(pre_send_now) {
+                        self.flush_partial_broadcasted_marks(
+                            ticket.execution_id(),
+                            &succeeded_marks,
+                            last_send_now,
+                        )?;
+                        return Err(err);
+                    }
+                }
+                match support {
+                    BatchSupport::Supported
+                        if effective_deadline.saturating_sub(pre_send_now)
+                            > BATCH_DEADLINE_SAFETY_MARGIN_SECS =>
+                    {
+                        self.max_send_batch_size.max(1)
+                    }
+                    BatchSupport::Supported | BatchSupport::Unsupported => 1,
+                }
+            } else {
+                1
+            };
+            let chunk_end = cursor.saturating_add(chunk_limit).min(prepared.len());
+            let Some(chunk) = prepared.get(cursor..chunk_end) else {
+                break;
+            };
+
+            let chunk_claim_pairs: Vec<(u32, B256)> = chunk
+                .iter()
+                .map(|tx| (tx.tx_index, tx.expected_tx_hash))
+                .collect();
+            if let Err(err) = verify_persisted_claims_live(
+                ticket.execution_id(),
+                ticket.wave(),
+                &auth.bundle.required_boundaries,
+                ticket.boundary_claim_refs(),
+                auth.saga_store,
+                pre_send_now,
+                ClaimBindingCheck::RequireBoundTxs(&chunk_claim_pairs),
+            ) {
+                self.flush_partial_broadcasted_marks(
+                    ticket.execution_id(),
+                    &succeeded_marks,
+                    last_send_now,
+                )?;
+                return Err(err);
+            }
+
+            last_send_now = pre_send_now;
+
+            if let [single] = chunk {
+                tracing::info!(
+                    execution_id = %ticket.execution_id(),
+                    tx_index = single.tx_index,
+                    chain = %ticket.chain(),
+                    sender = %ticket.sender(),
+                    nonce = single.nonce,
+                    tx_hash = %single.expected_tx_hash,
+                    "journaled ReservedPendingBroadcast; submitting eth_sendRawTransaction"
+                );
+                match send_raw_tx_and_verify_hash(
                     rpc_client,
-                    auth,
-                    ticket,
-                    tx_index,
-                    sealed,
-                    raw_bytes,
-                    expected_tx_hash,
+                    ticket.chain(),
+                    single.tx_index,
+                    single.raw_bytes,
+                    single.expected_tx_hash,
                 )
-                .await?;
-            broadcasted.push(submitted);
+                .await
+                {
+                    Ok(rpc_tx_hash) => {
+                        succeeded_marks.push((single.tx_index, rpc_tx_hash));
+                        broadcasted.push(BroadcastedTx {
+                            tx_index: single.tx_index,
+                            nonce: single.nonce,
+                            tx_hash: rpc_tx_hash,
+                            tx_envelope_hash: single.tx_envelope_hash,
+                            raw_eip2718: single.raw_bytes.slice(..),
+                        });
+                    }
+                    Err(err) => {
+                        self.flush_partial_broadcasted_marks(
+                            ticket.execution_id(),
+                            &succeeded_marks,
+                            pre_send_now,
+                        )?;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let first_idx = chunk.first().map_or(0, |tx| tx.tx_index);
+                let last_idx = chunk.last().map_or(first_idx, |tx| tx.tx_index);
+                tracing::info!(
+                    execution_id = %ticket.execution_id(),
+                    tx_index_start = first_idx,
+                    tx_index_end = last_idx,
+                    batch_len = chunk.len(),
+                    chain = %ticket.chain(),
+                    sender = %ticket.sender(),
+                    "journaled ReservedPendingBroadcast; submitting ordered eth_sendRawTransaction batch"
+                );
+                let per_tx_results =
+                    match send_raw_txs_batch_and_verify_hashes(rpc_client, ticket.chain(), chunk)
+                        .await
+                    {
+                        Ok(results) => results,
+                        Err(err) => {
+                            self.flush_partial_broadcasted_marks(
+                                ticket.execution_id(),
+                                &succeeded_marks,
+                                pre_send_now,
+                            )?;
+                            return Err(err);
+                        }
+                    };
+                let mut first_error: Option<ExecError> = None;
+                for (tx, outcome) in chunk.iter().zip(per_tx_results) {
+                    match outcome {
+                        Ok(rpc_tx_hash) => {
+                            succeeded_marks.push((tx.tx_index, rpc_tx_hash));
+                            broadcasted.push(BroadcastedTx {
+                                tx_index: tx.tx_index,
+                                nonce: tx.nonce,
+                                tx_hash: rpc_tx_hash,
+                                tx_envelope_hash: tx.tx_envelope_hash,
+                                raw_eip2718: tx.raw_bytes.slice(..),
+                            });
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_error {
+                    self.flush_partial_broadcasted_marks(
+                        ticket.execution_id(),
+                        &succeeded_marks,
+                        pre_send_now,
+                    )?;
+                    return Err(err);
+                }
+            }
+
+            cursor = chunk_end;
         }
+
+        self.flush_partial_broadcasted_marks(
+            ticket.execution_id(),
+            &succeeded_marks,
+            last_send_now,
+        )?;
 
         Ok(BroadcastReceipt {
             execution_id: ticket.execution_id(),
@@ -1104,71 +1659,20 @@ impl Broadcaster {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal single-tx send helper with explicit typed fields"
-    )]
-    async fn send_journaled_single_tx(
+    fn flush_partial_broadcasted_marks(
         &self,
-        rpc_client: &RpcClient,
-        auth: &BroadcastAuthorization<'_>,
-        ticket: &VerifiedExecutionTicket,
-        tx_index: u32,
-        sealed: &SealedTxEnvelope,
-        raw_bytes: &Bytes,
-        expected_tx_hash: B256,
-    ) -> Result<BroadcastedTx, ExecError> {
-        let tx_envelope_hash = sealed.tx_digest(ticket.chain(), ticket.sender());
-
-        // Re-check live clock AND live bound CrossChainSagaStore claims IMMEDIATELY BEFORE send (`M1`, `R2-B2`, `R4-M1`).
-        let pre_send_now = self.effective_now_unix_secs(auth.now_unix_secs)?;
-        ticket.verify_not_expired(pre_send_now)?;
-        verify_persisted_claims_live(
-            ticket.execution_id(),
-            ticket.wave(),
-            &auth.bundle.required_boundaries,
-            ticket.boundary_claim_refs(),
-            auth.saga_store,
-            pre_send_now,
-            ClaimBindingCheck::RequireBoundTx {
-                tx_index,
-                expected_tx_hash,
-            },
-        )?;
-
-        tracing::info!(
-            execution_id = %ticket.execution_id(),
-            tx_index,
-            chain = %ticket.chain(),
-            sender = %ticket.sender(),
-            nonce = sealed.nonce,
-            tx_hash = %expected_tx_hash,
-            "journaled ReservedPendingBroadcast; submitting eth_sendRawTransaction"
-        );
-
-        let rpc_tx_hash = send_raw_tx_and_verify_hash(
-            rpc_client,
-            ticket.chain(),
-            tx_index,
-            raw_bytes,
-            expected_tx_hash,
-        )
-        .await?;
-
-        let _entry = self.journal.mark_broadcasted(
-            ticket.execution_id(),
-            tx_index,
-            rpc_tx_hash,
-            pre_send_now,
-        )?;
-
-        Ok(BroadcastedTx {
-            tx_index,
-            nonce: sealed.nonce,
-            tx_hash: rpc_tx_hash,
-            tx_envelope_hash,
-            raw_eip2718: raw_bytes.slice(..),
-        })
+        execution_id: ExecutionId,
+        succeeded_marks: &[(u32, B256)],
+        now_unix_secs: u64,
+    ) -> Result<(), ExecError> {
+        if !succeeded_marks.is_empty() {
+            let _ = self.journal.mark_broadcasted_batch(
+                execution_id,
+                succeeded_marks,
+                now_unix_secs,
+            )?;
+        }
+        Ok(())
     }
 
     /// Reconciles a durable journal entry against live canonical chain state via `hpm-rpc`
@@ -1237,6 +1741,349 @@ impl Broadcaster {
 
         self.reconcile_unconfirmed_entry(&entry, now_unix_secs)
             .await
+    }
+
+    /// Reconciles ALL durable journal entries belonging to `execution_id` in ascending `tx_index`
+    /// order using batched JSON-RPC receipt & canonicality verification (`2` RTTs total),
+    /// deduplicated per-sender EIP-1898 nonce checks for pending rows, and single-fsync
+    /// [`ExecutionJournal::mark_confirmed_batch`] / [`ExecutionJournal::mark_reorged_batch`]
+    /// commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if `execution_id` has no journal entries, any receipt fails
+    /// validation, or RPC/journal calls fail.
+    pub async fn reconcile_execution_batch(
+        &self,
+        execution_id: ExecutionId,
+        now_unix_secs: u64,
+    ) -> Result<Vec<(u32, ReconciliationOutcome)>, ExecError> {
+        let entries = self.journal.load_entries_for_execution(execution_id)?;
+        if entries.is_empty() {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index: 0,
+                detail: Cow::Borrowed("cannot reconcile missing journal entries for execution_id"),
+            });
+        }
+        let mut tx_indices = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            tx_indices.push(entry.tx_index);
+        }
+        let outcomes = self
+            .reconcile_loaded_entries(entries, now_unix_secs)
+            .await?;
+        Ok(tx_indices.into_iter().zip(outcomes).collect())
+    }
+
+    /// Reconciles an arbitrary batch of `(execution_id, tx_index)` journal entries in exact input
+    /// order, grouping RPC calls per chain, batching receipt/canonicality checks into 2 RTTs,
+    /// fetching `Latest` and each distinct pending sender's nonce once per sender, and committing
+    /// all journal confirmations/reorgs in single `Durability::Immediate` transactions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if any target entry is missing, any receipt fails validation, or
+    /// RPC/journal calls fail.
+    pub async fn reconcile_journal_entries_batch(
+        &self,
+        targets: &[(ExecutionId, u32)],
+        now_unix_secs: u64,
+    ) -> Result<Vec<ReconciliationOutcome>, ExecError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let loaded = self.journal.load_entries_batch(targets)?;
+        let mut entries = Vec::with_capacity(targets.len());
+        for (&(execution_id, tx_index), maybe_entry) in targets.iter().zip(loaded) {
+            let Some(entry) = maybe_entry else {
+                return Err(ExecError::JournalTransitionError {
+                    execution_id,
+                    tx_index,
+                    detail: Cow::Borrowed("cannot reconcile missing journal entry"),
+                });
+            };
+            entries.push(entry);
+        }
+        self.reconcile_loaded_entries(entries, now_unix_secs).await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched multi-chain reconciliation partitioning replaced, confirmed, and pending rows into 2-RTT RPC batches and 1-fsync redb commits"
+    )]
+    async fn reconcile_loaded_entries(
+        &self,
+        entries: Vec<JournalEntry>,
+        now_unix_secs: u64,
+    ) -> Result<Vec<ReconciliationOutcome>, ExecError> {
+        let count = entries.len();
+        let mut outcomes: Vec<Option<ReconciliationOutcome>> = (0..count).map(|_| None).collect();
+        let mut confirmed_by_chain: BTreeMap<Chain, Vec<ConfirmedEntryRow>> = BTreeMap::new();
+        let mut unconfirmed_by_chain: BTreeMap<Chain, Vec<(usize, JournalEntry)>> = BTreeMap::new();
+        let mut all_chains: BTreeSet<Chain> = BTreeSet::new();
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            match entry.state {
+                TxJournalState::Replaced {
+                    replacement_tx_hash,
+                    ..
+                } => {
+                    if let Some(slot) = outcomes.get_mut(idx) {
+                        *slot = Some(ReconciliationOutcome::AlreadyReplaced {
+                            replacement_tx_hash,
+                        });
+                    }
+                }
+                TxJournalState::Confirmed {
+                    tx_hash,
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    logs,
+                } => {
+                    all_chains.insert(entry.chain);
+                    confirmed_by_chain
+                        .entry(entry.chain)
+                        .or_default()
+                        .push(ConfirmedEntryRow {
+                            slot_idx: idx,
+                            execution_id: entry.execution_id,
+                            tx_index: entry.tx_index,
+                            tx_hash,
+                            block_hash,
+                            block_number,
+                            execution_status,
+                            logs,
+                        });
+                }
+                TxJournalState::ReservedPendingBroadcast
+                | TxJournalState::Broadcasted { .. }
+                | TxJournalState::Reorged { .. } => {
+                    all_chains.insert(entry.chain);
+                    unconfirmed_by_chain
+                        .entry(entry.chain)
+                        .or_default()
+                        .push((idx, entry));
+                }
+            }
+        }
+
+        let mut reorgs_to_commit: Vec<(ExecutionId, u32, B256, u64)> = Vec::new();
+        let mut confirmations_to_commit: Vec<(usize, ExecutionId, u32, TxConfirmation)> =
+            Vec::new();
+
+        for chain in all_chains {
+            let confirmed_rows = confirmed_by_chain.remove(&chain).unwrap_or_default();
+            let unconfirmed_rows = unconfirmed_by_chain.remove(&chain).unwrap_or_default();
+
+            let confirmed_block_nums: Vec<u64> =
+                confirmed_rows.iter().map(|row| row.block_number).collect();
+            let mut attempt_tx_hashes: Vec<B256> = Vec::with_capacity(unconfirmed_rows.len());
+            for (_, entry) in &unconfirmed_rows {
+                attempt_tx_hashes.extend(attempt_hashes(entry));
+            }
+
+            let confirmed_headers_fut = async {
+                if confirmed_block_nums.is_empty() {
+                    Ok(BTreeMap::new())
+                } else {
+                    self.erpc
+                        .fetch_headers_by_number_batch(chain, &confirmed_block_nums)
+                        .await
+                }
+            };
+            let receipts_fut = async {
+                if attempt_tx_hashes.is_empty() {
+                    Ok(BTreeMap::new())
+                } else {
+                    self.erpc
+                        .get_receipts_canonical_batch(chain, &attempt_tx_hashes)
+                        .await
+                }
+            };
+            let latest_hdr_fut = async {
+                if unconfirmed_rows.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.erpc
+                            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+                            .await,
+                    )
+                }
+            };
+
+            let (confirmed_headers_res, receipts_res, latest_hdr_res) =
+                tokio::join!(confirmed_headers_fut, receipts_fut, latest_hdr_fut);
+
+            let confirmed_headers = confirmed_headers_res?;
+            for row in confirmed_rows {
+                let Some(live_header) = confirmed_headers.get(&row.block_number) else {
+                    return Err(ExecError::Rpc(RpcError::BlockNotFound {
+                        chain,
+                        selector: row.block_number.to_string(),
+                    }));
+                };
+                if live_header.block_hash != row.block_hash {
+                    reorgs_to_commit.push((
+                        row.execution_id,
+                        row.tx_index,
+                        row.block_hash,
+                        now_unix_secs,
+                    ));
+                    if let Some(slot) = outcomes.get_mut(row.slot_idx) {
+                        *slot = Some(ReconciliationOutcome::Reorged {
+                            tx_hash: row.tx_hash,
+                            evicted_block_hash: row.block_hash,
+                        });
+                    }
+                } else if let Some(slot) = outcomes.get_mut(row.slot_idx) {
+                    *slot = Some(ReconciliationOutcome::Confirmed {
+                        tx_hash: row.tx_hash,
+                        block_hash: row.block_hash,
+                        block_number: row.block_number,
+                        evm_succeeded: row.execution_status.is_succeeded(),
+                        logs: row.logs,
+                    });
+                }
+            }
+
+            if unconfirmed_rows.is_empty() {
+                continue;
+            }
+            let receipts = map_batch_receipt_error_indexed(receipts_res, chain, &unconfirmed_rows)?;
+            let mut pending_rows: Vec<(usize, Address, u64)> = Vec::new();
+            let mut pending_senders: Vec<Address> = Vec::new();
+
+            for (idx, entry) in unconfirmed_rows {
+                let matched = attempt_hashes(&entry).find_map(|tx_hash| {
+                    receipts
+                        .get(&tx_hash)
+                        .and_then(Option::as_ref)
+                        .map(|canonical| (tx_hash, canonical))
+                });
+                if let Some((tx_hash, canonical)) = matched {
+                    if canonical.receipt.from != entry.sender {
+                        return Err(ExecError::SenderMismatch {
+                            expected: entry.sender,
+                            signer: canonical.receipt.from,
+                        });
+                    }
+                    let block_hash = canonical.header.block_hash;
+                    let block_number = canonical.header.block_number;
+                    let logs = receipt_logs(&canonical.receipt, &entry, block_hash)?;
+                    let execution_status = if canonical.receipt.status() {
+                        ReceiptExecutionStatus::Succeeded
+                    } else {
+                        ReceiptExecutionStatus::Reverted
+                    };
+                    confirmations_to_commit.push((
+                        idx,
+                        entry.execution_id,
+                        entry.tx_index,
+                        TxConfirmation {
+                            tx_hash,
+                            block_hash,
+                            block_number,
+                            execution_status,
+                            now_unix_secs,
+                            logs,
+                        },
+                    ));
+                } else {
+                    pending_rows.push((idx, entry.sender, entry.nonce));
+                    pending_senders.push(entry.sender);
+                }
+            }
+
+            if !pending_rows.is_empty() {
+                let latest_header = match latest_hdr_res {
+                    Some(res) => res?,
+                    None => {
+                        self.erpc
+                            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+                            .await?
+                    }
+                };
+                let nonces = self
+                    .erpc
+                    .get_transaction_counts_pinned_batch(&latest_header, &pending_senders)
+                    .await?;
+                for (idx, sender, leased_nonce) in pending_rows {
+                    let Some(&onchain_nonce) = nonces.get(&sender) else {
+                        return Err(ExecError::Rpc(RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getTransactionCount",
+                            detail: format!("missing batched nonce result for sender {sender}"),
+                        }));
+                    };
+                    let outcome = if onchain_nonce > leased_nonce {
+                        ReconciliationOutcome::NonceConsumedByOtherTx {
+                            leased_nonce,
+                            onchain_nonce,
+                        }
+                    } else {
+                        ReconciliationOutcome::StillPending {
+                            leased_nonce,
+                            onchain_nonce,
+                        }
+                    };
+                    if let Some(slot) = outcomes.get_mut(idx) {
+                        *slot = Some(outcome);
+                    }
+                }
+            }
+        }
+
+        if !reorgs_to_commit.is_empty() {
+            let _ = self.journal.mark_reorged_batch(reorgs_to_commit)?;
+        }
+        if !confirmations_to_commit.is_empty() {
+            let mut confirm_indices = Vec::with_capacity(confirmations_to_commit.len());
+            let mut batch = Vec::with_capacity(confirmations_to_commit.len());
+            for (idx, exec_id, tx_idx, confirmation) in confirmations_to_commit {
+                confirm_indices.push(idx);
+                batch.push((exec_id, tx_idx, confirmation));
+            }
+            let committed = self.journal.mark_confirmed_batch(batch)?;
+            for (idx, entry) in confirm_indices.into_iter().zip(committed) {
+                let TxJournalState::Confirmed {
+                    tx_hash,
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    logs,
+                } = entry.state
+                else {
+                    return Err(ExecError::JournalTransitionError {
+                        execution_id: entry.execution_id,
+                        tx_index: entry.tx_index,
+                        detail: Cow::Borrowed("mark_confirmed_batch returned an unconfirmed row"),
+                    });
+                };
+                if let Some(slot) = outcomes.get_mut(idx) {
+                    *slot = Some(ReconciliationOutcome::Confirmed {
+                        tx_hash,
+                        block_hash,
+                        block_number,
+                        evm_succeeded: execution_status.is_succeeded(),
+                        logs,
+                    });
+                }
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(count);
+        for outcome in outcomes {
+            let Some(item) = outcome else {
+                return Err(ExecError::JournalStorage(
+                    "internal error: missing reconciliation outcome slot".to_owned(),
+                ));
+            };
+            resolved.push(item);
+        }
+        Ok(resolved)
     }
 
     /// Looks for a receipt of every attempt `entry` sent (its current bytes first, then, for an
@@ -1486,6 +2333,77 @@ impl Broadcaster {
             .get(&chain)
             .ok_or(ExecError::Rpc(RpcError::UnconfiguredChain(chain)))
     }
+
+    /// Resolves whether the configured gateway for `chain` accepts JSON-RPC 2.0 array batches,
+    /// honoring `ErpcClient::is_json_rpc_batch_supported` and caching a one-time read-only
+    /// 2-element `eth_chainId` probe per chain (`0` extra RTTs on subsequent bundles).
+    ///
+    /// Returns `(support, probed)` where `probed` is `true` only when a live network probe ran.
+    async fn resolve_batch_support(
+        &self,
+        chain: Chain,
+        first_tx_index: u32,
+    ) -> Result<(BatchSupport, bool), ExecError> {
+        let slot = self.batch_capability.get(chain_slot(chain));
+        if !self.erpc.is_json_rpc_batch_supported(chain) {
+            if let Some(flag) = slot {
+                flag.store(BATCH_CAPABILITY_UNSUPPORTED, Ordering::Release);
+            }
+            return Ok((BatchSupport::Unsupported, false));
+        }
+        if let Some(flag) = slot {
+            match flag.load(Ordering::Acquire) {
+                BATCH_CAPABILITY_SUPPORTED => return Ok((BatchSupport::Supported, false)),
+                BATCH_CAPABILITY_UNSUPPORTED => return Ok((BatchSupport::Unsupported, false)),
+                _ => {}
+            }
+        }
+        let Some(url) = self.erpc.config().endpoints().get(&chain) else {
+            return Err(ExecError::Rpc(RpcError::UnconfiguredChain(chain)));
+        };
+        match probe_json_rpc_batch_support(&self.http, url).await {
+            BatchProbeOutcome::Supported => {
+                if let Some(flag) = slot {
+                    flag.store(BATCH_CAPABILITY_SUPPORTED, Ordering::Release);
+                }
+                Ok((BatchSupport::Supported, true))
+            }
+            BatchProbeOutcome::Unsupported => {
+                if let Some(flag) = slot {
+                    flag.store(BATCH_CAPABILITY_UNSUPPORTED, Ordering::Release);
+                }
+                tracing::debug!(
+                    %chain,
+                    "gateway rejected read-only JSON-RPC batch probe; falling back to singleton eth_sendRawTransaction calls"
+                );
+                Ok((BatchSupport::Unsupported, true))
+            }
+            BatchProbeOutcome::TransientFailure(detail) => Err(ExecError::BroadcastFailed {
+                chain,
+                tx_index: first_tx_index,
+                detail: format!("pre-broadcast JSON-RPC batch capability probe failed: {detail}"),
+            }),
+        }
+    }
+}
+
+struct PreparedBatchTx<'a> {
+    tx_index: u32,
+    nonce: u64,
+    tx_envelope_hash: B256,
+    raw_bytes: &'a Bytes,
+    expected_tx_hash: B256,
+}
+
+#[derive(Clone, Copy)]
+enum EnvelopeVerificationInput<'a> {
+    /// Envelopes signed in-process during the current `broadcast_bundle` call: ECDSA recovery
+    /// already ran inside signing; verify all structural & hash invariants without repeating a
+    /// second redundant `k256` public-key recovery.
+    InProcessSigned(&'a [SignedEip1559Tx]),
+    /// Externally signed raw EIP-2718 bytes: run full EIP-2718 RLP decode + `k256` ECDSA recovery
+    /// + byte-identity verification against every [`SealedTxEnvelope`].
+    ExternallySigned(&'a [Bytes]),
 }
 
 async fn send_raw_tx_and_verify_hash(
@@ -1514,6 +2432,216 @@ async fn send_raw_tx_and_verify_hash(
         });
     }
     Ok(rpc_tx_hash)
+}
+
+/// Submits an ordered JSON-RPC 2.0 batch of `eth_sendRawTransaction` calls AT MOST ONCE (zero
+/// automatic retries on transport or RPC errors!), returning exact per-transaction verification
+/// outcomes in 1:1 input order so partial batch successes can be committed atomically while
+/// unacknowledged transactions remain `ReservedPendingBroadcast` for deterministic reconciliation.
+async fn send_raw_txs_batch_and_verify_hashes(
+    rpc_client: &RpcClient,
+    chain: Chain,
+    chunk: &[PreparedBatchTx<'_>],
+) -> Result<Vec<Result<B256, ExecError>>, ExecError> {
+    let mut batch = rpc_client.new_batch();
+    let mut waiters = Vec::with_capacity(chunk.len());
+    for tx in chunk {
+        let raw_hex_param = AlloyBytes::from(Bytes::clone(tx.raw_bytes));
+        let waiter = batch
+            .add_call::<_, B256>("eth_sendRawTransaction", &(raw_hex_param,))
+            .map_err(|e| ExecError::BroadcastFailed {
+                chain,
+                tx_index: tx.tx_index,
+                detail: e.to_string(),
+            })?;
+        waiters.push(waiter);
+    }
+
+    let first_tx_index = chunk.first().map_or(0, |tx| tx.tx_index);
+    batch.send().await.map_err(|e| ExecError::BroadcastFailed {
+        chain,
+        tx_index: first_tx_index,
+        detail: e.to_string(),
+    })?;
+
+    let mut outcomes = Vec::with_capacity(chunk.len());
+    for (tx, waiter) in chunk.iter().zip(waiters) {
+        let outcome = match waiter.await {
+            Ok(rpc_tx_hash) if rpc_tx_hash == tx.expected_tx_hash => Ok(rpc_tx_hash),
+            Ok(rpc_tx_hash) => Err(ExecError::BroadcastFailed {
+                chain,
+                tx_index: tx.tx_index,
+                detail: format!(
+                    "RPC returned mismatched tx_hash {rpc_tx_hash} != expected {}",
+                    tx.expected_tx_hash
+                ),
+            }),
+            Err(e) => Err(ExecError::BroadcastFailed {
+                chain,
+                tx_index: tx.tx_index,
+                detail: e.to_string(),
+            }),
+        };
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+#[derive(Clone, Copy)]
+enum PostAsyncEntryCheck {
+    ConfirmedSucceeded,
+    Reverted,
+    NotConfirmed,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper classifying one destination journal row against store-verified receipts"
+)]
+fn classify_post_async_entry(
+    execution_id: ExecutionId,
+    dst_chain: Chain,
+    probe: &PostAsyncReceiptProbe,
+    fallback_headers: &BTreeMap<u64, hpm_rpc::SnapshotHeader>,
+    extra_receipts: &BTreeMap<B256, Option<CanonicalReceipt>>,
+    entry: &JournalEntry,
+    now_unix_secs: u64,
+    reorgs_to_commit: &mut Vec<(ExecutionId, u32, B256, u64)>,
+    confirmations_to_commit: &mut Vec<(ExecutionId, u32, TxConfirmation)>,
+) -> Result<PostAsyncEntryCheck, ExecError> {
+    let tx_index = entry.tx_index;
+    match &entry.state {
+        TxJournalState::Replaced { .. } => Ok(PostAsyncEntryCheck::NotConfirmed),
+        &TxJournalState::Confirmed {
+            tx_hash,
+            block_hash,
+            block_number,
+            execution_status,
+            ..
+        } => {
+            let is_canonical = if let Some(canonical) = probe.receipt(tx_hash) {
+                canonical.header.block_hash == block_hash
+                    && canonical.header.block_number == block_number
+            } else if let Some(live_hdr) = fallback_headers.get(&block_number) {
+                live_hdr.block_hash == block_hash
+            } else {
+                return Err(ExecError::Rpc(RpcError::BlockNotFound {
+                    chain: dst_chain,
+                    selector: block_number.to_string(),
+                }));
+            };
+            if !is_canonical {
+                reorgs_to_commit.push((execution_id, tx_index, block_hash, now_unix_secs));
+                Ok(PostAsyncEntryCheck::NotConfirmed)
+            } else if !execution_status.is_succeeded() {
+                Ok(PostAsyncEntryCheck::Reverted)
+            } else if entry.attempt_of(tx_hash).is_some() {
+                Ok(PostAsyncEntryCheck::ConfirmedSucceeded)
+            } else {
+                Ok(PostAsyncEntryCheck::NotConfirmed)
+            }
+        }
+        TxJournalState::ReservedPendingBroadcast
+        | TxJournalState::Broadcasted { .. }
+        | TxJournalState::Reorged { .. } => {
+            let matched = attempt_hashes(entry).find_map(|tx_hash| {
+                probe
+                    .receipt(tx_hash)
+                    .or_else(|| extra_receipts.get(&tx_hash).and_then(Option::as_ref))
+                    .map(|canonical| (tx_hash, canonical))
+            });
+            let Some((tx_hash, canonical)) = matched else {
+                return Ok(PostAsyncEntryCheck::NotConfirmed);
+            };
+            if canonical.receipt.from != entry.sender {
+                return Err(ExecError::SenderMismatch {
+                    expected: entry.sender,
+                    signer: canonical.receipt.from,
+                });
+            }
+            let block_hash = canonical.header.block_hash;
+            let block_number = canonical.header.block_number;
+            let logs = receipt_logs(&canonical.receipt, entry, block_hash)?;
+            let execution_status = if canonical.receipt.status() {
+                ReceiptExecutionStatus::Succeeded
+            } else {
+                ReceiptExecutionStatus::Reverted
+            };
+            let check = if execution_status.is_succeeded() {
+                PostAsyncEntryCheck::ConfirmedSucceeded
+            } else {
+                PostAsyncEntryCheck::Reverted
+            };
+            confirmations_to_commit.push((
+                execution_id,
+                tx_index,
+                TxConfirmation {
+                    tx_hash,
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    now_unix_secs,
+                    logs,
+                },
+            ));
+            Ok(check)
+        }
+    }
+}
+
+struct ConfirmedEntryRow {
+    slot_idx: usize,
+    execution_id: ExecutionId,
+    tx_index: u32,
+    tx_hash: B256,
+    block_hash: B256,
+    block_number: u64,
+    execution_status: ReceiptExecutionStatus,
+    logs: Vec<ReceiptLog>,
+}
+
+fn map_batch_receipt_error_indexed(
+    res: Result<BTreeMap<B256, Option<CanonicalReceipt>>, RpcError>,
+    chain: Chain,
+    entries: &[(usize, JournalEntry)],
+) -> Result<BTreeMap<B256, Option<CanonicalReceipt>>, ExecError> {
+    res.map_err(|error| match error {
+        RpcError::InvalidReceipt { tx_hash, .. } => {
+            let tx_index = entries
+                .iter()
+                .find(|(_, entry)| attempt_hashes(entry).any(|h| h == tx_hash))
+                .or_else(|| entries.first())
+                .map_or(0, |(_, entry)| entry.tx_index);
+            ExecError::BroadcastFailed {
+                chain,
+                tx_index,
+                detail: error.to_string(),
+            }
+        }
+        _ => error.into(),
+    })
+}
+
+fn map_batch_receipt_error_slice(
+    res: Result<BTreeMap<B256, Option<CanonicalReceipt>>, RpcError>,
+    chain: Chain,
+    entries: &[JournalEntry],
+) -> Result<BTreeMap<B256, Option<CanonicalReceipt>>, ExecError> {
+    res.map_err(|error| match error {
+        RpcError::InvalidReceipt { tx_hash, .. } => {
+            let tx_index = entries
+                .iter()
+                .find(|entry| attempt_hashes(entry).any(|h| h == tx_hash))
+                .or_else(|| entries.first())
+                .map_or(0, |entry| entry.tx_index);
+            ExecError::BroadcastFailed {
+                chain,
+                tx_index,
+                detail: error.to_string(),
+            }
+        }
+        _ => error.into(),
+    })
 }
 
 /// The hashes of every attempt `entry` sent: its current signed bytes, then the attempts they
@@ -1892,9 +3020,7 @@ fn validate_entry_recovery_metadata(entry: &JournalEntry) -> Result<(), ExecErro
             ),
         });
     }
-    if entry.raw_eip2718.is_empty()
-        || alloy_primitives::keccak256(&entry.raw_eip2718) != entry.raw_tx_digest
-    {
+    if entry.raw_eip2718.is_empty() || keccak256(&entry.raw_eip2718) != entry.raw_tx_digest {
         return Err(ExecError::RlpDecodeError(Cow::Borrowed(
             "journaled raw_eip2718 missing or does not match raw_tx_digest",
         )));
@@ -2093,9 +3219,7 @@ fn collect_recovery_bundle_raw_txs(
                 ),
             });
         }
-        if row.raw_eip2718.is_empty()
-            || alloy_primitives::keccak256(&row.raw_eip2718) != row.raw_tx_digest
-        {
+        if row.raw_eip2718.is_empty() || keccak256(&row.raw_eip2718) != row.raw_tx_digest {
             return Err(ExecError::RlpDecodeError(Cow::Borrowed(
                 "journaled raw_eip2718 missing or does not match raw_tx_digest during recovery binding",
             )));
@@ -2182,12 +3306,126 @@ fn verify_entry_deadlines(entry: &JournalEntry, now_unix_secs: u64) -> Result<()
     Ok(())
 }
 
-fn verify_all_signed_envelopes(
+fn verify_envelopes_for_broadcast<'a>(
     auth: &BroadcastAuthorization<'_>,
     ticket: &VerifiedExecutionTicket,
-    raw_eip2718_txs: &[Bytes],
+    input: EnvelopeVerificationInput<'a>,
     fees: Eip1559FeeParams,
-) -> Result<Vec<B256>, ExecError> {
+) -> Result<Vec<(&'a Bytes, B256)>, ExecError> {
+    match input {
+        EnvelopeVerificationInput::InProcessSigned(signed_txs) => {
+            verify_in_process_signed_envelopes(auth, ticket, signed_txs, fees)
+        }
+        EnvelopeVerificationInput::ExternallySigned(raw_eip2718_txs) => {
+            verify_all_signed_envelopes(auth, ticket, raw_eip2718_txs, fees)
+        }
+    }
+}
+
+fn verify_in_process_signed_envelopes<'a>(
+    auth: &BroadcastAuthorization<'_>,
+    ticket: &VerifiedExecutionTicket,
+    signed_txs: &'a [SignedEip1559Tx],
+    fees: Eip1559FeeParams,
+) -> Result<Vec<(&'a Bytes, B256)>, ExecError> {
+    if signed_txs.len() != auth.bundle.transactions.len() {
+        return Err(ExecError::RlpDecodeError(Cow::Owned(format!(
+            "signed tx count {} != sealed bundle tx count {}",
+            signed_txs.len(),
+            auth.bundle.transactions.len()
+        ))));
+    }
+
+    let expected_chain_id = ticket.chain().chain_id().0;
+    let expected_sender = ticket.sender();
+    let mut verified = Vec::with_capacity(signed_txs.len());
+    for (idx, (sealed, signed_tx)) in auth
+        .bundle
+        .transactions
+        .iter()
+        .zip(signed_txs.iter())
+        .enumerate()
+    {
+        let tx_index = u32::try_from(idx)
+            .map_err(|_| ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded))?;
+        if signed_tx.sender != expected_sender {
+            return Err(ExecError::SenderMismatch {
+                expected: expected_sender,
+                signer: signed_tx.sender,
+            });
+        }
+        if signed_tx.tx.chain_id != expected_chain_id {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "chain_id",
+            });
+        }
+        if signed_tx.tx.nonce != sealed.nonce {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "nonce",
+            });
+        }
+        if signed_tx.tx.to != TxKind::Call(sealed.to) {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "to",
+            });
+        }
+        if signed_tx.tx.value != sealed.value {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "value",
+            });
+        }
+        if signed_tx.tx.input.as_ref() != sealed.data.as_ref() {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "input",
+            });
+        }
+        if signed_tx.tx.max_fee_per_gas != fees.max_fee_per_gas {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "max_fee_per_gas",
+            });
+        }
+        if signed_tx.tx.max_priority_fee_per_gas != fees.max_priority_fee_per_gas {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "max_priority_fee_per_gas",
+            });
+        }
+        if signed_tx.tx.gas_limit != fees.gas_limit {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "gas_limit",
+            });
+        }
+        if !signed_tx.tx.access_list.0.is_empty() {
+            return Err(ExecError::EnvelopeTampered {
+                tx_index,
+                field: "access_list",
+            });
+        }
+        if signed_tx.raw_eip2718.is_empty()
+            || keccak256(signed_tx.raw_eip2718.as_ref()) != signed_tx.tx_hash
+        {
+            return Err(ExecError::RlpDecodeError(Cow::Borrowed(
+                "in-process signed raw EIP-2718 buffer empty or disagreed with tx_hash",
+            )));
+        }
+        verified.push((&signed_tx.raw_eip2718, signed_tx.tx_hash));
+    }
+    Ok(verified)
+}
+
+fn verify_all_signed_envelopes<'a>(
+    auth: &BroadcastAuthorization<'_>,
+    ticket: &VerifiedExecutionTicket,
+    raw_eip2718_txs: &'a [Bytes],
+    fees: Eip1559FeeParams,
+) -> Result<Vec<(&'a Bytes, B256)>, ExecError> {
     if raw_eip2718_txs.len() != auth.bundle.transactions.len() {
         return Err(ExecError::RlpDecodeError(Cow::Owned(format!(
             "signed tx count {} != sealed bundle tx count {}",
@@ -2196,7 +3434,7 @@ fn verify_all_signed_envelopes(
         ))));
     }
 
-    let mut verified_hashes: Vec<B256> = Vec::with_capacity(raw_eip2718_txs.len());
+    let mut verified = Vec::with_capacity(raw_eip2718_txs.len());
     for (idx, (sealed, raw_bytes)) in auth
         .bundle
         .transactions
@@ -2214,7 +3452,7 @@ fn verify_all_signed_envelopes(
             sealed,
             fees,
         )?;
-        verified_hashes.push(tx_hash);
+        verified.push((raw_bytes, tx_hash));
     }
-    Ok(verified_hashes)
+    Ok(verified)
 }

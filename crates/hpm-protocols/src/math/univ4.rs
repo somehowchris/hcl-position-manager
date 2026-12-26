@@ -12,7 +12,7 @@ use hpm_pool_state::{HookPolicy, SingletonVariant, UniV4PoolKey};
 use crate::abi::uniswap_v4 as v4_abi;
 use crate::error::ProtocolError;
 use crate::math::clmm::{
-    ClmmFeeSplit, ClmmPoolView, ClmmSwapQuote, ComputePostTick, SwapDirection,
+    ClmmFeeSplit, ClmmPoolView, ClmmSwapQuote, ComputePostTick, PreparedClmmQ96, SwapDirection,
     composite_swap_fee_ppm, quote_clmm_with_fee_split,
 };
 
@@ -285,6 +285,43 @@ pub fn quote_univ4_with_fees(
         clmm,
         (direction, amount_in, ComputePostTick::Compute),
     )
+}
+
+pub(super) fn prepare_univ4_with_fees<'a>(
+    key: &UniV4PoolKey,
+    policy: HookPolicy,
+    variant: SingletonVariant,
+    (lp_ppm, protocol_ppm): (u32, u32),
+    clmm: ClmmPoolView<'a>,
+    direction: SwapDirection,
+) -> Result<PreparedClmmQ96<'a>, ProtocolError> {
+    let hooks = key.hooks.to_address();
+    let flags = HookPermissionFlags::from_address(hooks).bits();
+    match policy {
+        HookPolicy::Hookless | HookPolicy::AllowlistedDeterministic(_) => {
+            let swap_ppm = composite_swap_fee_ppm(protocol_ppm, lp_ppm)?;
+            let effective_view = ClmmPoolView {
+                fee_ppm: swap_ppm,
+                ..clmm
+            };
+            let gas_base_override = (variant == SingletonVariant::PancakeInfinityCl)
+                .then_some(PANCAKE_INFINITY_CL_BASE_GAS);
+            PreparedClmmQ96::prepare(
+                effective_view,
+                direction,
+                ClmmFeeSplit::Singleton {
+                    protocol_ppm,
+                    swap_ppm,
+                },
+                0,
+                gas_base_override,
+            )
+        }
+        HookPolicy::SimulationBounded => {
+            Err(ProtocolError::HookRequiresSimulation { hooks, flags })
+        }
+        HookPolicy::Denied => Err(ProtocolError::HookDenied { hooks, flags }),
+    }
 }
 
 pub(super) fn quote_univ4_with_fees_and_post_tick(

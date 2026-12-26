@@ -40,8 +40,8 @@ use hpm_protocols::abi::{
     uniswap_v4 as uni_v4_abi,
 };
 use hpm_protocols::amm_registry::{
-    AERO_DYNAMIC_SWAP_FEE_HOOK_BASE, gas_profile_for_wire_abi, venue_by_factory,
-    venues_for_pool_kind,
+    AERO_DYNAMIC_SWAP_FEE_HOOK_BASE, clmm_tick_lens_for_chain, gas_profile_for_wire_abi,
+    venue_by_factory, venues_for_pool_kind,
 };
 use hpm_registry::{
     ContractRegistry, extract_eip7702_delegate, is_empty_or_zero_codehash,
@@ -82,6 +82,13 @@ pub const DEFAULT_ACTIVE_BIN_WINDOW: u16 = 32;
 
 /// Bounded concurrency for `ErpcClient::multicall3_pinned_concurrent` hydration chunks.
 const HYDRATION_MULTICALL_CONCURRENCY: usize = 8;
+
+/// Conservative `TickLens.getPopulatedTicksInWord` word count per `Multicall3` batch.
+///
+/// Dense CLMM pools can hold 100–200+ initialized ticks per 256-bit word (~400k–650k EVM gas per
+/// `TickLens` subcall); chunking by 36 words keeps each `eth_call` comfortably below typical node
+/// gas caps while executing up to `HYDRATION_MULTICALL_CONCURRENCY` chunks concurrently in 1 RTT.
+const TICK_LENS_WORDS_PER_BATCH: usize = 36;
 
 /// EIP-1167 minimal proxy prefix (`363d3d373d3d3d363d73`, 10 bytes).
 const EIP1167_PREFIX: [u8; 10] = [0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
@@ -860,25 +867,48 @@ pub struct HydrationReport {
     pub rejected_pools: Vec<RejectedPoolRecord>,
 }
 
+const UNIV4_MAX_UINT24: u32 = 0x00FF_FFFF;
+const UNIV4_MIN_INT24: i32 = -8_388_608;
+const UNIV4_MAX_INT24: i32 = 8_388_607;
+
 /// Computes the canonical Uniswap v4 32-byte `PoolId = keccak256(abi.encode(PoolKey))`.
+///
+/// Encodes the fixed 5-word static Solidity tuple `(address, address, uint24, int24, address)`
+/// directly into a 160-byte stack buffer with zero heap allocations.
 ///
 /// # Errors
 ///
 /// Returns [`IndexerError::Overflow`] if `key.fee` exceeds `uint24` or `key.tick_spacing`
 /// exceeds `int24`.
 pub fn compute_univ4_pool_id(key: &UniV4PoolKey) -> Result<B256, IndexerError> {
-    let fee = Uint::<24, 1>::try_from(key.fee)
-        .map_err(|_| IndexerError::Overflow("UniV4 fee exceeds uint24"))?;
-    let tick_spacing = Signed::<24, 1>::try_from(key.tick_spacing)
-        .map_err(|_| IndexerError::Overflow("UniV4 tick_spacing exceeds int24"))?;
-    let sol_key = uni_v4_abi::PoolKey {
-        currency0: key.currency0.to_address(),
-        currency1: key.currency1.to_address(),
-        fee,
-        tickSpacing: tick_spacing,
-        hooks: key.hooks.to_address(),
-    };
-    Ok(keccak256(sol_key.abi_encode()))
+    if key.fee > UNIV4_MAX_UINT24 {
+        return Err(IndexerError::Overflow("UniV4 fee exceeds uint24"));
+    }
+    if !(UNIV4_MIN_INT24..=UNIV4_MAX_INT24).contains(&key.tick_spacing) {
+        return Err(IndexerError::Overflow("UniV4 tick_spacing exceeds int24"));
+    }
+    let mut buf = [0u8; 160];
+    if let Some(dst) = buf.get_mut(12..32) {
+        dst.copy_from_slice(&key.currency0.0);
+    }
+    if let Some(dst) = buf.get_mut(44..64) {
+        dst.copy_from_slice(&key.currency1.0);
+    }
+    if let Some(dst) = buf.get_mut(92..96) {
+        dst.copy_from_slice(&key.fee.to_be_bytes());
+    }
+    if key.tick_spacing < 0
+        && let Some(sign_ext) = buf.get_mut(96..124)
+    {
+        sign_ext.fill(0xFF);
+    }
+    if let Some(dst) = buf.get_mut(124..128) {
+        dst.copy_from_slice(&key.tick_spacing.to_be_bytes());
+    }
+    if let Some(dst) = buf.get_mut(140..160) {
+        dst.copy_from_slice(&key.hooks.0);
+    }
+    Ok(keccak256(buf))
 }
 
 /// Convenience wrapper pinning the latest head block via [`ErpcClient::fetch_snapshot_header`]
@@ -1111,15 +1141,17 @@ pub async fn hydrate_pool_snapshot_with_store(
         });
     }
 
-    let pass1_results = client
-        .multicall3_pinned_concurrent(
-            header,
-            &requests,
-            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-        )
-        .await?;
-
-    let (bancor, solidly_fees, curve_metadata, hook_reads) = tokio::try_join!(
+    let (pass1_results, bancor, solidly_fees, curve_metadata) = tokio::try_join!(
+        async {
+            client
+                .multicall3_pinned_concurrent(
+                    header,
+                    &requests,
+                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                )
+                .await
+                .map_err(IndexerError::Rpc)
+        },
         native::read_bancor_states(
             client,
             header,
@@ -1161,8 +1193,8 @@ pub async fn hydrate_pool_snapshot_with_store(
                 ))
             }),
         ),
-        hydrate_balancer_hooks(client, header, &spans, &pass1_results),
     )?;
+    let hook_reads = hydrate_balancer_hooks(client, header, &spans, &pass1_results).await?;
 
     // 5. Decode Pass 1 responses into intermediate hydrated pool records + orthogonal PoolVenueMeta.
     let tables = TokenTables {
@@ -5569,36 +5601,608 @@ pub(crate) fn is_native_clmm(table: &ClmmSoA, row: usize) -> bool {
         .is_some_and(Option::is_some)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ClmmPageTarget {
+    tag: PoolKindTag,
+    flavor: ClmmFlavor,
+    address: Address,
+    uni_v4_pool_id: Option<B256>,
+    infinity_pool_id: Option<B256>,
+    tick: i32,
+    tick_spacing: i32,
+    tick_window_words: u16,
+}
+
+enum ClmmPageOutcome {
+    Hydrated {
+        coverage: TickWordCoverage,
+        ticks: Vec<(i32, i128, u128)>,
+    },
+    Failed(Cow<'static, str>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TickLensWordMeta {
+    target_idx: usize,
+    pool_address: Address,
+    word_pos: i16,
+    tick_spacing: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BitmapCallMeta {
+    target_idx: usize,
+    word_pos: i16,
+    tick_spacing: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TickCallMeta {
+    target_idx: usize,
+    tick_idx: i32,
+    tag: PoolKindTag,
+    infinity: bool,
+}
+
+/// Checks whether every tick bit `0..=255` in `word_pos` maps to a non-wrapping Solidity `int24`
+/// inside `TickLens.sol` (`((int24(word_pos) << 8) + int24(bit)) * tick_spacing`).
+fn word_fits_in_int24(word_pos: i16, tick_spacing: i32) -> bool {
+    let lo_compressed = i32::from(word_pos).saturating_mul(256);
+    let hi_compressed = lo_compressed.saturating_add(255);
+    lo_compressed
+        .checked_mul(tick_spacing)
+        .is_some_and(|t| Signed::<24, 1>::try_from(t).is_ok())
+        && hi_compressed
+            .checked_mul(tick_spacing)
+            .is_some_and(|t| Signed::<24, 1>::try_from(t).is_ok())
+}
+
+/// Decodes and validates a `TickLens.getPopulatedTicksInWord(pool, word_pos)` return payload.
+///
+/// Returns `None` on ABI decode failure (including empty 0-byte returns from an undeployed
+/// address), excessive tick count (`> 256`), or any tick misaligned with `(word_pos, tick_spacing)`,
+/// signaling automatic fallback to the canonical 2-pass `tickBitmap + ticks` path.
+fn decode_tick_lens_word(
+    return_data: &[u8],
+    word_pos: i16,
+    tick_spacing: i32,
+) -> Option<Vec<(i32, i128, u128)>> {
+    let populated = univ3_ext::getPopulatedTicksInWordCall::abi_decode_returns(return_data).ok()?;
+    if populated.len() > 256 {
+        return None;
+    }
+    let expected_word = i32::from(word_pos);
+    let mut ticks = Vec::with_capacity(populated.len());
+    for pt in populated {
+        let tick_idx = pt.tick.as_i32();
+        if tick_idx.rem_euclid(tick_spacing) != 0
+            || tick_to_word_pos(tick_idx, tick_spacing) != expected_word
+        {
+            return None;
+        }
+        if pt.liquidityGross > 0 {
+            ticks.push((tick_idx, pt.liquidityNet, pt.liquidityGross));
+        }
+    }
+    Some(ticks)
+}
+
+async fn run_opt_tick_lens_chunk(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    chunk: Option<&[MulticallRequest]>,
+) -> Result<Vec<hpm_rpc::MulticallResult>, IndexerError> {
+    match chunk {
+        Some(slice) if !slice.is_empty() => Ok(client.multicall3_pinned(header, slice).await?),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Executes `TickLens` subcalls in conservative [`TICK_LENS_WORDS_PER_BATCH`]-word `Multicall3`
+/// chunks with bounded wave concurrency (`HYDRATION_MULTICALL_CONCURRENCY = 8`), preserving exact
+/// 1:1 deterministic result ordering and `ErpcClient`'s automatic split-on-gas-limit behavior.
+async fn execute_tick_lens_batches(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    reqs: &[MulticallRequest],
+) -> Result<(Vec<hpm_rpc::MulticallResult>, usize), IndexerError> {
+    if reqs.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let chunks: Vec<&[MulticallRequest]> = reqs.chunks(TICK_LENS_WORDS_PER_BATCH).collect();
+    let batch_count = chunks.len();
+    if let [only] = chunks.as_slice() {
+        let outputs = client.multicall3_pinned(header, only).await?;
+        return Ok((outputs, 1));
+    }
+
+    let mut all_outputs = Vec::with_capacity(reqs.len());
+    for wave in chunks.chunks(HYDRATION_MULTICALL_CONCURRENCY) {
+        let batches = tokio::try_join!(
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.first().copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(1).copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(2).copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(3).copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(4).copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(5).copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(6).copied()
+            )),
+            Box::pin(run_opt_tick_lens_chunk(
+                client,
+                header,
+                wave.get(7).copied()
+            )),
+        )?;
+        for mut batch in <[Vec<hpm_rpc::MulticallResult>; 8]>::from(batches) {
+            all_outputs.append(&mut batch);
+        }
+    }
+    Ok((all_outputs, batch_count))
+}
+
+fn enqueue_ticks_from_bitmap_outputs(
+    targets: &[ClmmPageTarget],
+    bitmap_meta: &[BitmapCallMeta],
+    bitmap_outputs: &[hpm_rpc::MulticallResult],
+    pool_errors: &mut [Option<Cow<'static, str>>],
+    tick_reqs: &mut Vec<MulticallRequest>,
+    tick_meta: &mut Vec<TickCallMeta>,
+) -> Result<(), IndexerError> {
+    if bitmap_outputs.len() != bitmap_meta.len() {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Multicall3 tickBitmap response count mismatch",
+        )));
+    }
+    for (meta, res) in bitmap_meta.iter().zip(bitmap_outputs.iter()) {
+        if pool_errors
+            .get(meta.target_idx)
+            .is_some_and(Option::is_some)
+        {
+            continue;
+        }
+        if !res.succeeded {
+            if let Some(slot) = pool_errors.get_mut(meta.target_idx) {
+                *slot = Some(Cow::Borrowed(
+                    "CLMM tickBitmap read failed — refusing partial tick window",
+                ));
+            }
+            continue;
+        }
+        let Ok(word_val) = univ3_ext::tickBitmapCall::abi_decode_returns(res.return_data.as_ref())
+        else {
+            if let Some(slot) = pool_errors.get_mut(meta.target_idx) {
+                *slot = Some(Cow::Borrowed(
+                    "CLMM tickBitmap ABI decode failed — refusing partial tick window",
+                ));
+            }
+            continue;
+        };
+        if word_val.is_zero() {
+            continue;
+        }
+        let Some(target) = targets.get(meta.target_idx) else {
+            continue;
+        };
+        for bit in 0u16..256u16 {
+            if !word_val.bit(usize::from(bit)) {
+                continue;
+            }
+            let compressed = i32::from(meta.word_pos)
+                .saturating_mul(256)
+                .saturating_add(i32::from(bit));
+            let Some(tick_idx) = compressed.checked_mul(meta.tick_spacing) else {
+                continue;
+            };
+            let Ok(tick_i24) = Signed::<24, 1>::try_from(tick_idx) else {
+                continue;
+            };
+            if let Some(id) = target.infinity_pool_id {
+                tick_reqs.push(mc_allow(
+                    target.address,
+                    singleton_ext::getPoolTickInfoCall { id, tick: tick_i24 }.abi_encode(),
+                ));
+                tick_meta.push(TickCallMeta {
+                    target_idx: meta.target_idx,
+                    tick_idx,
+                    tag: target.tag,
+                    infinity: true,
+                });
+            } else if let Some(v4_pid) = target.uni_v4_pool_id {
+                tick_reqs.push(mc_allow(
+                    target.address,
+                    uni_v4_abi::getTickInfoCall {
+                        poolId: v4_pid,
+                        tick: tick_i24,
+                    }
+                    .abi_encode(),
+                ));
+                tick_meta.push(TickCallMeta {
+                    target_idx: meta.target_idx,
+                    tick_idx,
+                    tag: PoolKindTag::UniV4,
+                    infinity: false,
+                });
+            } else {
+                tick_reqs.push(mc_allow(
+                    target.address,
+                    univ3_ext::ticksCall { tick: tick_i24 }.abi_encode(),
+                ));
+                tick_meta.push(TickCallMeta {
+                    target_idx: meta.target_idx,
+                    tick_idx,
+                    tag: target.tag,
+                    infinity: false,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_tick_outputs(
+    tick_meta: &[TickCallMeta],
+    tick_outputs: &[hpm_rpc::MulticallResult],
+    pool_errors: &mut [Option<Cow<'static, str>>],
+    per_pool_ticks: &mut [Vec<(i32, i128, u128)>],
+) -> Result<(), IndexerError> {
+    if tick_outputs.len() != tick_meta.len() {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Multicall3 ticks response count mismatch",
+        )));
+    }
+    for (meta, res) in tick_meta.iter().zip(tick_outputs.iter()) {
+        if pool_errors
+            .get(meta.target_idx)
+            .is_some_and(Option::is_some)
+        {
+            continue;
+        }
+        if !res.succeeded {
+            if let Some(slot) = pool_errors.get_mut(meta.target_idx) {
+                *slot = Some(Cow::Borrowed(
+                    "CLMM tick read failed — refusing partial tick window",
+                ));
+            }
+            continue;
+        }
+        let tick_liq_opt = match meta.tag {
+            PoolKindTag::UniV3 if meta.infinity => {
+                singleton_ext::getPoolTickInfoCall::abi_decode_returns(&res.return_data)
+                    .ok()
+                    .map(|t| (t.liquidityNet, t.liquidityGross))
+            }
+            PoolKindTag::UniV3 => {
+                univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                    .ok()
+                    .map(|t| (t.liquidityNet, t.liquidityGross))
+            }
+            PoolKindTag::AeroCl => {
+                slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                    .ok()
+                    .map(|t| (t.liquidityNet, t.liquidityGross))
+                    .or_else(|| {
+                        univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                            .ok()
+                            .map(|t| (t.liquidityNet, t.liquidityGross))
+                    })
+            }
+            PoolKindTag::UniV4 => {
+                uni_v4_abi::getTickInfoCall::abi_decode_returns(res.return_data.as_ref())
+                    .ok()
+                    .map(|t| (t.liquidityNet, t.liquidityGross))
+            }
+            _ => None,
+        };
+        let Some((liq_net, liq_gross)) = tick_liq_opt else {
+            if let Some(slot) = pool_errors.get_mut(meta.target_idx) {
+                *slot = Some(Cow::Borrowed(
+                    "CLMM tick ABI decode failed — refusing partial tick window",
+                ));
+            }
+            continue;
+        };
+        if liq_gross == 0 {
+            continue;
+        }
+        if let Some(ticks) = per_pool_ticks.get_mut(meta.target_idx) {
+            ticks.push((meta.tick_idx, liq_net, liq_gross));
+        }
+    }
+    Ok(())
+}
+
+/// Hydrates initialized tick pages across `UniV3`, `AeroCL`, `PancakeInfinity` CL, and `UniV4`
+/// targets.
+///
+/// Uses single-pass `TickLens.getPopulatedTicksInWord(pool, word)` word-batching (chunked by
+/// [`TICK_LENS_WORDS_PER_BATCH`] words per `Multicall3` call) for compatible `PoolKindTag::UniV3`
+/// pools whenever a canonical `TickLens` is configured for `header.chain`, automatically falling
+/// back per failed word to the canonical 2-pass `tickBitmap(int16)` + `ticks(int24)` path and
+/// sorting ticks ascending for 100% bit-exact parity.
 #[expect(
     clippy::too_many_lines,
-    reason = "two-pass batched Multicall3 tickBitmap + ticks/getTickInfo hydration across UniV3, AeroCL, and UniV4 with fail-closed gap rejection"
+    reason = "coordinates single-pass TickLens word-batching, concurrent direct tickBitmap reads, automatic per-word fallback, and fail-closed gap rejection"
 )]
+async fn fetch_clmm_tick_pages_batch(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    targets: &[ClmmPageTarget],
+) -> Result<(Vec<ClmmPageOutcome>, usize), IndexerError> {
+    if targets.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let mut coverages = vec![TickWordCoverage::None; targets.len()];
+    let mut per_pool_ticks: Vec<Vec<(i32, i128, u128)>> = vec![Vec::new(); targets.len()];
+    let mut pool_errors: Vec<Option<Cow<'static, str>>> = vec![None; targets.len()];
+
+    let mut tick_lens_reqs = Vec::new();
+    let mut tick_lens_meta = Vec::new();
+    let mut direct_bitmap_reqs = Vec::new();
+    let mut direct_bitmap_meta = Vec::new();
+
+    for (t_idx, target) in targets.iter().enumerate() {
+        if target.tick_window_words == 0 || target.tick_spacing <= 0 {
+            continue;
+        }
+        let tick_lens_addr = (target.tag == PoolKindTag::UniV3
+            && target.flavor == ClmmFlavor::UniV3Q96
+            && target.infinity_pool_id.is_none()
+            && target.uni_v4_pool_id.is_none())
+        .then(|| clmm_tick_lens_for_chain(header.chain, target.tag))
+        .flatten();
+
+        let center_word = tick_to_word_pos(target.tick, target.tick_spacing);
+        let half = i32::from(target.tick_window_words);
+        let mut min_w = i32::MAX;
+        let mut max_w = i32::MIN;
+        for offset in -half..=half {
+            let Some(word_i32) = center_word.checked_add(offset) else {
+                continue;
+            };
+            let Ok(word_i16) = i16::try_from(word_i32) else {
+                continue;
+            };
+            min_w = min_w.min(word_i32);
+            max_w = max_w.max(word_i32);
+
+            if let Some(lens_addr) = tick_lens_addr
+                && word_fits_in_int24(word_i16, target.tick_spacing)
+            {
+                tick_lens_reqs.push(mc_allow(
+                    lens_addr,
+                    univ3_ext::getPopulatedTicksInWordCall {
+                        pool: target.address,
+                        tickBitmapIndex: word_i16,
+                    }
+                    .abi_encode(),
+                ));
+                tick_lens_meta.push(TickLensWordMeta {
+                    target_idx: t_idx,
+                    pool_address: target.address,
+                    word_pos: word_i16,
+                    tick_spacing: target.tick_spacing,
+                });
+            } else {
+                if let Some(id) = target.infinity_pool_id {
+                    direct_bitmap_reqs.push(mc_allow(
+                        target.address,
+                        singleton_ext::getPoolBitmapInfoCall { id, word: word_i16 }.abi_encode(),
+                    ));
+                } else if let Some(v4_pid) = target.uni_v4_pool_id {
+                    direct_bitmap_reqs.push(mc_allow(
+                        target.address,
+                        uni_v4_abi::getTickBitmapCall {
+                            poolId: v4_pid,
+                            tick: word_i16,
+                        }
+                        .abi_encode(),
+                    ));
+                } else {
+                    direct_bitmap_reqs.push(mc_allow(
+                        target.address,
+                        univ3_ext::tickBitmapCall {
+                            wordPosition: word_i16,
+                        }
+                        .abi_encode(),
+                    ));
+                }
+                direct_bitmap_meta.push(BitmapCallMeta {
+                    target_idx: t_idx,
+                    word_pos: word_i16,
+                    tick_spacing: target.tick_spacing,
+                });
+            }
+        }
+        if min_w <= max_w
+            && let Some(slot) = coverages.get_mut(t_idx)
+        {
+            *slot = TickWordCoverage::inclusive(min_w, max_w);
+        }
+    }
+
+    let concurrency = HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY);
+    let ((tick_lens_outputs, tick_lens_batches), direct_bitmap_outputs) = tokio::try_join!(
+        execute_tick_lens_batches(client, header, &tick_lens_reqs),
+        async {
+            if direct_bitmap_reqs.is_empty() {
+                Ok(Vec::new())
+            } else {
+                client
+                    .multicall3_pinned_concurrent(header, &direct_bitmap_reqs, concurrency)
+                    .await
+                    .map_err(IndexerError::Rpc)
+            }
+        },
+    )?;
+
+    let mut multicalls =
+        tick_lens_batches.saturating_add(usize::from(!direct_bitmap_reqs.is_empty()));
+
+    if tick_lens_outputs.len() != tick_lens_meta.len() {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Multicall3 TickLens response count mismatch",
+        )));
+    }
+
+    let mut fallback_bitmap_reqs = Vec::new();
+    let mut fallback_bitmap_meta = Vec::new();
+    for (meta, res) in tick_lens_meta.iter().zip(tick_lens_outputs.iter()) {
+        if res.succeeded
+            && let Some(mut decoded_ticks) =
+                decode_tick_lens_word(res.return_data.as_ref(), meta.word_pos, meta.tick_spacing)
+        {
+            if let Some(pool_ticks) = per_pool_ticks.get_mut(meta.target_idx) {
+                pool_ticks.append(&mut decoded_ticks);
+            }
+            continue;
+        }
+        // Automatic graceful fallback: queue only the failed word onto canonical tickBitmap + ticks.
+        fallback_bitmap_reqs.push(mc_allow(
+            meta.pool_address,
+            univ3_ext::tickBitmapCall {
+                wordPosition: meta.word_pos,
+            }
+            .abi_encode(),
+        ));
+        fallback_bitmap_meta.push(BitmapCallMeta {
+            target_idx: meta.target_idx,
+            word_pos: meta.word_pos,
+            tick_spacing: meta.tick_spacing,
+        });
+    }
+
+    let mut direct_tick_reqs = Vec::new();
+    let mut direct_tick_meta = Vec::new();
+    enqueue_ticks_from_bitmap_outputs(
+        targets,
+        &direct_bitmap_meta,
+        &direct_bitmap_outputs,
+        &mut pool_errors,
+        &mut direct_tick_reqs,
+        &mut direct_tick_meta,
+    )?;
+
+    if !direct_tick_reqs.is_empty() || !fallback_bitmap_reqs.is_empty() {
+        let (direct_tick_outputs, fallback_bitmap_outputs) = tokio::try_join!(
+            async {
+                if direct_tick_reqs.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    client
+                        .multicall3_pinned_concurrent(header, &direct_tick_reqs, concurrency)
+                        .await
+                        .map_err(IndexerError::Rpc)
+                }
+            },
+            async {
+                if fallback_bitmap_reqs.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    client
+                        .multicall3_pinned_concurrent(header, &fallback_bitmap_reqs, concurrency)
+                        .await
+                        .map_err(IndexerError::Rpc)
+                }
+            },
+        )?;
+        multicalls = multicalls
+            .saturating_add(usize::from(!direct_tick_reqs.is_empty()))
+            .saturating_add(usize::from(!fallback_bitmap_reqs.is_empty()));
+
+        if !direct_tick_reqs.is_empty() {
+            decode_tick_outputs(
+                &direct_tick_meta,
+                &direct_tick_outputs,
+                &mut pool_errors,
+                &mut per_pool_ticks,
+            )?;
+        }
+
+        if !fallback_bitmap_reqs.is_empty() {
+            let mut fallback_tick_reqs = Vec::new();
+            let mut fallback_tick_meta = Vec::new();
+            enqueue_ticks_from_bitmap_outputs(
+                targets,
+                &fallback_bitmap_meta,
+                &fallback_bitmap_outputs,
+                &mut pool_errors,
+                &mut fallback_tick_reqs,
+                &mut fallback_tick_meta,
+            )?;
+            if !fallback_tick_reqs.is_empty() {
+                let fallback_tick_outputs = client
+                    .multicall3_pinned_concurrent(header, &fallback_tick_reqs, concurrency)
+                    .await?;
+                multicalls = multicalls.saturating_add(1);
+                decode_tick_outputs(
+                    &fallback_tick_meta,
+                    &fallback_tick_outputs,
+                    &mut pool_errors,
+                    &mut per_pool_ticks,
+                )?;
+            }
+        }
+    }
+
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for ((cov, mut ticks), err) in coverages.into_iter().zip(per_pool_ticks).zip(pool_errors) {
+        if let Some(reason) = err {
+            outcomes.push(ClmmPageOutcome::Failed(reason));
+        } else {
+            ticks.sort_unstable_by_key(|&(t, _, _)| t);
+            ticks.dedup_by_key(|(t, _, _)| *t);
+            outcomes.push(ClmmPageOutcome::Hydrated {
+                coverage: cov,
+                ticks,
+            });
+        }
+    }
+
+    Ok((outcomes, multicalls))
+}
+
 async fn hydrate_clmm_tick_pages(
     client: &ErpcClient,
     header: &SnapshotHeader,
     hydrated: &mut [HydratedPoolData],
 ) -> Result<BTreeMap<usize, Cow<'static, str>>, IndexerError> {
-    struct BitmapCallMeta {
-        hydrated_idx: usize,
-        word_pos: i16,
-        tick_spacing: i32,
-    }
-    struct TickCallMeta {
-        hydrated_idx: usize,
-        tick_idx: i32,
-        tag: PoolKindTag,
-        infinity: bool,
-    }
-
-    let mut bitmap_reqs = Vec::new();
-    let mut bitmap_meta = Vec::new();
     let mut ekubo_pages = Vec::new();
     let mut ekubo_indices = Vec::new();
-    let mut expected_coverage: BTreeMap<usize, TickWordCoverage> = BTreeMap::new();
+    let mut clmm_targets = Vec::new();
+    let mut clmm_indices = Vec::new();
 
     for (idx, item) in hydrated.iter().enumerate() {
         match item {
             HydratedPoolData::Clmm {
+                tag,
                 address,
                 identity,
                 tick,
@@ -5615,44 +6219,21 @@ async fn hydrate_clmm_tick_pages(
                         spacing: *tick_spacing,
                         radius: *tick_window_words,
                     });
-                    continue;
-                }
-                let center_word = tick_to_word_pos(*tick, *tick_spacing);
-                let half = i32::from(*tick_window_words);
-                let mut min_w = i32::MAX;
-                let mut max_w = i32::MIN;
-                for offset in -half..=half {
-                    let Some(word_i32) = center_word.checked_add(offset) else {
-                        continue;
-                    };
-                    let Ok(word_i16) = i16::try_from(word_i32) else {
-                        continue;
-                    };
-                    min_w = min_w.min(word_i32);
-                    max_w = max_w.max(word_i32);
-                    bitmap_reqs.push(mc_allow(
-                        *address,
-                        if identity.infinity_key.is_some() {
-                            singleton_ext::getPoolBitmapInfoCall {
-                                id: identity.pool_id,
-                                word: word_i16,
-                            }
-                            .abi_encode()
-                        } else {
-                            univ3_ext::tickBitmapCall {
-                                wordPosition: word_i16,
-                            }
-                            .abi_encode()
-                        },
-                    ));
-                    bitmap_meta.push(BitmapCallMeta {
-                        hydrated_idx: idx,
-                        word_pos: word_i16,
+                } else {
+                    clmm_indices.push(idx);
+                    clmm_targets.push(ClmmPageTarget {
+                        tag: *tag,
+                        flavor: identity.flavor,
+                        address: *address,
+                        uni_v4_pool_id: None,
+                        infinity_pool_id: identity
+                            .infinity_key
+                            .is_some()
+                            .then_some(identity.pool_id),
+                        tick: *tick,
                         tick_spacing: *tick_spacing,
+                        tick_window_words: *tick_window_words,
                     });
-                }
-                if min_w <= max_w {
-                    expected_coverage.insert(idx, TickWordCoverage::inclusive(min_w, max_w));
                 }
             }
             HydratedPoolData::UniV4 {
@@ -5663,43 +6244,53 @@ async fn hydrate_clmm_tick_pages(
                 tick_window_words,
                 ..
             } if *tick_window_words > 0 && *tick_spacing > 0 => {
-                let center_word = tick_to_word_pos(*tick, *tick_spacing);
-                let half = i32::from(*tick_window_words);
-                let mut min_w = i32::MAX;
-                let mut max_w = i32::MIN;
-                for offset in -half..=half {
-                    let Some(word_i32) = center_word.checked_add(offset) else {
-                        continue;
-                    };
-                    let Ok(word_i16) = i16::try_from(word_i32) else {
-                        continue;
-                    };
-                    min_w = min_w.min(word_i32);
-                    max_w = max_w.max(word_i32);
-                    bitmap_reqs.push(mc_allow(
-                        *state_view,
-                        uni_v4_abi::getTickBitmapCall {
-                            poolId: *pool_id,
-                            tick: word_i16,
-                        }
-                        .abi_encode(),
-                    ));
-                    bitmap_meta.push(BitmapCallMeta {
-                        hydrated_idx: idx,
-                        word_pos: word_i16,
-                        tick_spacing: *tick_spacing,
-                    });
-                }
-                if min_w <= max_w {
-                    expected_coverage.insert(idx, TickWordCoverage::inclusive(min_w, max_w));
-                }
+                clmm_indices.push(idx);
+                clmm_targets.push(ClmmPageTarget {
+                    tag: PoolKindTag::UniV4,
+                    flavor: ClmmFlavor::UniV3Q96,
+                    address: *state_view,
+                    uni_v4_pool_id: Some(*pool_id),
+                    infinity_pool_id: None,
+                    tick: *tick,
+                    tick_spacing: *tick_spacing,
+                    tick_window_words: *tick_window_words,
+                });
             }
             _ => {}
         }
     }
 
+    let ((native_pages, _), (clmm_outcomes, _)) = tokio::try_join!(
+        Box::pin(async {
+            if ekubo_pages.is_empty() {
+                Ok((Vec::new(), 0usize))
+            } else {
+                singleton::hydrate_ekubo_pages(client, header, &ekubo_pages).await
+            }
+        }),
+        Box::pin(fetch_clmm_tick_pages_batch(client, header, &clmm_targets)),
+    )?;
+
     let mut failed_pools: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
-    let (native_pages, _) = singleton::hydrate_ekubo_pages(client, header, &ekubo_pages).await?;
+    apply_clmm_page_outcomes(
+        hydrated,
+        ekubo_indices,
+        native_pages,
+        clmm_indices,
+        clmm_outcomes,
+        &mut failed_pools,
+    );
+    Ok(failed_pools)
+}
+
+fn apply_clmm_page_outcomes(
+    hydrated: &mut [HydratedPoolData],
+    ekubo_indices: Vec<usize>,
+    native_pages: Vec<Option<singleton::ClmmPage>>,
+    clmm_indices: Vec<usize>,
+    clmm_outcomes: Vec<ClmmPageOutcome>,
+    failed_pools: &mut BTreeMap<usize, Cow<'static, str>>,
+) {
     for (idx, result) in ekubo_indices.into_iter().zip(native_pages) {
         if let Some((coverage, page)) = result {
             if let Some(HydratedPoolData::Clmm {
@@ -5715,213 +6306,32 @@ async fn hydrate_clmm_tick_pages(
             failed_pools.insert(idx, Cow::Borrowed("Ekubo native tick page read failed"));
         }
     }
-    if bitmap_reqs.is_empty() {
-        return Ok(failed_pools);
-    }
 
-    let bitmap_outputs = client
-        .multicall3_pinned_concurrent(
-            header,
-            &bitmap_reqs,
-            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-        )
-        .await?;
-    if bitmap_outputs.len() != bitmap_meta.len() {
-        return Err(IndexerError::InvalidInput(Cow::Borrowed(
-            "Multicall3 tickBitmap response count mismatch",
-        )));
-    }
-
-    let mut tick_reqs = Vec::new();
-    let mut tick_meta = Vec::new();
-
-    for (meta, res) in bitmap_meta.iter().zip(bitmap_outputs.iter()) {
-        if failed_pools.contains_key(&meta.hydrated_idx) {
-            continue;
-        }
-        if !res.succeeded {
-            failed_pools.insert(
-                meta.hydrated_idx,
-                Cow::Borrowed("CLMM tickBitmap read failed — refusing partial tick window"),
-            );
-            continue;
-        }
-        let Ok(word_val) = univ3_ext::tickBitmapCall::abi_decode_returns(res.return_data.as_ref())
-        else {
-            failed_pools.insert(
-                meta.hydrated_idx,
-                Cow::Borrowed("CLMM tickBitmap ABI decode failed — refusing partial tick window"),
-            );
-            continue;
-        };
-        if word_val.is_zero() {
-            continue;
-        }
-        let Some(pool) = hydrated.get(meta.hydrated_idx) else {
-            continue;
-        };
-        for bit in 0u16..256u16 {
-            if !word_val.bit(usize::from(bit)) {
-                continue;
+    for (idx, outcome) in clmm_indices.into_iter().zip(clmm_outcomes) {
+        match outcome {
+            ClmmPageOutcome::Hydrated { coverage, ticks } => {
+                if let Some(
+                    HydratedPoolData::Clmm {
+                        hydrated_word_bounds,
+                        ticks: slot_ticks,
+                        ..
+                    }
+                    | HydratedPoolData::UniV4 {
+                        hydrated_word_bounds,
+                        ticks: slot_ticks,
+                        ..
+                    },
+                ) = hydrated.get_mut(idx)
+                {
+                    *hydrated_word_bounds = coverage;
+                    *slot_ticks = ticks;
+                }
             }
-            let compressed = i32::from(meta.word_pos)
-                .saturating_mul(256)
-                .saturating_add(i32::from(bit));
-            let Some(tick_idx) = compressed.checked_mul(meta.tick_spacing) else {
-                continue;
-            };
-            let Ok(tick_i24) = Signed::<24, 1>::try_from(tick_idx) else {
-                continue;
-            };
-            match pool {
-                HydratedPoolData::Clmm {
-                    tag,
-                    address,
-                    identity,
-                    ..
-                } => {
-                    let infinity = identity.infinity_key.is_some();
-                    tick_reqs.push(mc_allow(
-                        *address,
-                        if infinity {
-                            singleton_ext::getPoolTickInfoCall {
-                                id: identity.pool_id,
-                                tick: tick_i24,
-                            }
-                            .abi_encode()
-                        } else {
-                            univ3_ext::ticksCall { tick: tick_i24 }.abi_encode()
-                        },
-                    ));
-                    tick_meta.push(TickCallMeta {
-                        hydrated_idx: meta.hydrated_idx,
-                        tick_idx,
-                        tag: *tag,
-                        infinity,
-                    });
-                }
-                HydratedPoolData::UniV4 {
-                    state_view,
-                    pool_id,
-                    ..
-                } => {
-                    tick_reqs.push(mc_allow(
-                        *state_view,
-                        uni_v4_abi::getTickInfoCall {
-                            poolId: *pool_id,
-                            tick: tick_i24,
-                        }
-                        .abi_encode(),
-                    ));
-                    tick_meta.push(TickCallMeta {
-                        hydrated_idx: meta.hydrated_idx,
-                        tick_idx,
-                        tag: PoolKindTag::UniV4,
-                        infinity: false,
-                    });
-                }
-                _ => {}
+            ClmmPageOutcome::Failed(reason) => {
+                failed_pools.insert(idx, reason);
             }
         }
     }
-
-    if !tick_reqs.is_empty() {
-        let tick_outputs = client
-            .multicall3_pinned_concurrent(
-                header,
-                &tick_reqs,
-                HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-            )
-            .await?;
-        if tick_outputs.len() != tick_meta.len() {
-            return Err(IndexerError::InvalidInput(Cow::Borrowed(
-                "Multicall3 ticks response count mismatch",
-            )));
-        }
-        for (meta, res) in tick_meta.iter().zip(tick_outputs.iter()) {
-            if failed_pools.contains_key(&meta.hydrated_idx) {
-                continue;
-            }
-            if !res.succeeded {
-                failed_pools.insert(
-                    meta.hydrated_idx,
-                    Cow::Borrowed("CLMM tick read failed — refusing partial tick window"),
-                );
-                continue;
-            }
-            let tick_liq_opt = match meta.tag {
-                PoolKindTag::UniV3 if meta.infinity => {
-                    singleton_ext::getPoolTickInfoCall::abi_decode_returns(&res.return_data)
-                        .ok()
-                        .map(|t| (t.liquidityNet, t.liquidityGross))
-                }
-                PoolKindTag::UniV3 => {
-                    univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                        .ok()
-                        .map(|t| (t.liquidityNet, t.liquidityGross))
-                }
-                PoolKindTag::AeroCl => {
-                    slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                        .ok()
-                        .map(|t| (t.liquidityNet, t.liquidityGross))
-                        .or_else(|| {
-                            univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                                .ok()
-                                .map(|t| (t.liquidityNet, t.liquidityGross))
-                        })
-                }
-                PoolKindTag::UniV4 => {
-                    uni_v4_abi::getTickInfoCall::abi_decode_returns(res.return_data.as_ref())
-                        .ok()
-                        .map(|t| (t.liquidityNet, t.liquidityGross))
-                }
-                _ => None,
-            };
-            let Some((liq_net, liq_gross)) = tick_liq_opt else {
-                failed_pools.insert(
-                    meta.hydrated_idx,
-                    Cow::Borrowed("CLMM tick ABI decode failed — refusing partial tick window"),
-                );
-                continue;
-            };
-            if liq_gross == 0 {
-                continue;
-            }
-            if let Some(
-                HydratedPoolData::Clmm { ticks, .. } | HydratedPoolData::UniV4 { ticks, .. },
-            ) = hydrated.get_mut(meta.hydrated_idx)
-            {
-                ticks.push((meta.tick_idx, liq_net, liq_gross));
-            }
-        }
-    }
-
-    for (idx, item) in hydrated.iter_mut().enumerate() {
-        if failed_pools.contains_key(&idx) {
-            continue;
-        }
-        match item {
-            HydratedPoolData::Clmm {
-                hydrated_word_bounds,
-                ticks,
-                ..
-            }
-            | HydratedPoolData::UniV4 {
-                hydrated_word_bounds,
-                ticks,
-                ..
-            } => {
-                if let Some(&cov) = expected_coverage.get(&idx) {
-                    *hydrated_word_bounds = cov;
-                }
-                ticks.sort_unstable_by_key(|&(t, _, _)| t);
-                ticks.dedup_by_key(|(t, _, _)| *t);
-            }
-            _ => {}
-        }
-    }
-
-    Ok(failed_pools)
 }
 
 #[expect(
@@ -7169,6 +7579,7 @@ pub struct LazyPageHydrationReport {
 struct PendingClmm {
     key: LazyPageKey,
     tag: PoolKindTag,
+    flavor: ClmmFlavor,
     row: usize,
     address: Address,
     uni_v4_pool_id: Option<B256>,
@@ -7341,6 +7752,7 @@ pub async fn hydrate_candidate_pages(
                             pending_clmm.push(PendingClmm {
                                 key: cache_key,
                                 tag: PoolKindTag::UniV3,
+                                flavor: table.flavor_at(row).unwrap_or_default(),
                                 row,
                                 address: addr.to_address(),
                                 uni_v4_pool_id: None,
@@ -7364,6 +7776,7 @@ pub async fn hydrate_candidate_pages(
                             pending_clmm.push(PendingClmm {
                                 key: cache_key,
                                 tag: PoolKindTag::AeroCl,
+                                flavor: ClmmFlavor::UniV3Q96,
                                 row,
                                 address: addr.to_address(),
                                 uni_v4_pool_id: None,
@@ -7387,6 +7800,7 @@ pub async fn hydrate_candidate_pages(
                             pending_clmm.push(PendingClmm {
                                 key: cache_key,
                                 tag: PoolKindTag::UniV4,
+                                flavor: ClmmFlavor::UniV3Q96,
                                 row,
                                 address: sv,
                                 uni_v4_pool_id: Some(v4_pid),
@@ -7432,398 +7846,198 @@ pub async fn hydrate_candidate_pages(
         }
     }
 
-    let requests: Vec<_> = pending_ekubo
+    let ekubo_requests: Vec<_> = pending_ekubo
         .iter()
         .map(|&(_, _, request)| request)
         .collect();
-    if !requests.is_empty() {
-        let (pages, multicalls) = singleton::hydrate_ekubo_pages(client, header, &requests).await?;
-        report.rpc_multicalls = report.rpc_multicalls.saturating_add(multicalls);
-        for ((key, row, _), page) in pending_ekubo.into_iter().zip(pages) {
-            if let Some((coverage, ticks)) = page {
-                splice_clmm_page_into_snapshot(
-                    snapshot,
-                    PoolKindTag::UniV3,
-                    row,
-                    coverage,
-                    &ticks,
-                )?;
-                cache_write.insert(key, CachedPoolPage::Clmm { coverage, ticks });
-                report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
+    let clmm_targets: Vec<ClmmPageTarget> = pending_clmm
+        .iter()
+        .map(|p| ClmmPageTarget {
+            tag: p.tag,
+            flavor: p.flavor,
+            address: p.address,
+            uni_v4_pool_id: p.uni_v4_pool_id,
+            infinity_pool_id: p.infinity_pool_id,
+            tick: p.tick,
+            tick_spacing: p.tick_spacing,
+            tick_window_words,
+        })
+        .collect();
+
+    // Hydrate Ekubo, UniV3/AeroCL/UniV4 (via TickLens + fallback), and DiscreteBin pages
+    // concurrently, then splice all hydrated pages in exact deterministic order.
+    let (
+        (ekubo_pages, ekubo_multicalls),
+        (clmm_outcomes, clmm_multicalls),
+        (bin_pages, bin_multicalls),
+    ) = tokio::try_join!(
+        Box::pin(async {
+            if ekubo_requests.is_empty() {
+                Ok((Vec::new(), 0usize))
+            } else {
+                singleton::hydrate_ekubo_pages(client, header, &ekubo_requests).await
             }
+        }),
+        Box::pin(fetch_clmm_tick_pages_batch(client, header, &clmm_targets)),
+        Box::pin(fetch_lazy_bin_pages_batch(
+            client,
+            header,
+            &pending_bin,
+            bin_window
+        )),
+    )?;
+
+    report.rpc_multicalls = report
+        .rpc_multicalls
+        .saturating_add(ekubo_multicalls)
+        .saturating_add(clmm_multicalls)
+        .saturating_add(bin_multicalls);
+
+    for ((key, row, _), page) in pending_ekubo.into_iter().zip(ekubo_pages) {
+        if let Some((coverage, ticks)) = page {
+            splice_clmm_page_into_snapshot(snapshot, PoolKindTag::UniV3, row, coverage, &ticks)?;
+            cache_write.insert(key, CachedPoolPage::Clmm { coverage, ticks });
+            report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
         }
     }
-    hydrate_lazy_clmm_pages(
-        client,
-        header,
-        snapshot,
-        &cache_write,
-        pending_clmm,
-        tick_window_words,
-        &mut report,
-    )
-    .await?;
-    hydrate_lazy_bin_pages(
-        client,
-        header,
-        snapshot,
-        &cache_write,
-        pending_bin,
-        bin_window,
-        &mut report,
-    )
-    .await?;
+    for (p, outcome) in pending_clmm.into_iter().zip(clmm_outcomes) {
+        if let ClmmPageOutcome::Hydrated { coverage, ticks } = outcome {
+            splice_clmm_page_into_snapshot(snapshot, p.tag, p.row, coverage, &ticks)?;
+            cache_write.insert(p.key, CachedPoolPage::Clmm { coverage, ticks });
+            report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
+        }
+    }
+    for (b, bins_opt) in pending_bin.into_iter().zip(bin_pages) {
+        if let Some(bins) = bins_opt {
+            splice_bin_page_into_snapshot(snapshot, b.row, &bins)?;
+            cache_write.insert(b.key, CachedPoolPage::DiscreteBin { bins });
+            report.hydrated_bin_pools = report.hydrated_bin_pools.saturating_add(1);
+        }
+    }
     snapshot.validate_invariants()?;
     Ok(report)
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "hydrates bitmap coverage then initialized CLMM ticks"
-)]
-async fn hydrate_lazy_clmm_pages(
-    client: &ErpcClient,
-    header: &SnapshotHeader,
-    snapshot: &mut PoolSnapshot,
-    cache_write: &PageCacheWrite<'_>,
-    pending: Vec<PendingClmm>,
-    tick_window_words: u16,
-    report: &mut LazyPageHydrationReport,
-) -> Result<(), IndexerError> {
-    // Hydrate uncached CLMM candidates in 2 batched Multicall3 passes (bitmaps -> ticks).
-    if !pending.is_empty() {
-        let mut bm_reqs = Vec::new();
-        let mut bm_meta: Vec<(usize, i16, i32)> = Vec::new();
-        let mut coverages: Vec<TickWordCoverage> = vec![TickWordCoverage::None; pending.len()];
-        let half = i32::from(tick_window_words);
-
-        for (p_idx, p) in pending.iter().enumerate() {
-            let center = tick_to_word_pos(p.tick, p.tick_spacing);
-            let mut min_w = i32::MAX;
-            let mut max_w = i32::MIN;
-            for offset in -half..=half {
-                let Some(word_i32) = center.checked_add(offset) else {
-                    continue;
-                };
-                let Ok(word_i16) = i16::try_from(word_i32) else {
-                    continue;
-                };
-                min_w = min_w.min(word_i32);
-                max_w = max_w.max(word_i32);
-                if let Some(id) = p.infinity_pool_id {
-                    bm_reqs.push(mc_allow(
-                        p.address,
-                        singleton_ext::getPoolBitmapInfoCall { id, word: word_i16 }.abi_encode(),
-                    ));
-                } else if let Some(v4_pid) = p.uni_v4_pool_id {
-                    bm_reqs.push(mc_allow(
-                        p.address,
-                        uni_v4_abi::getTickBitmapCall {
-                            poolId: v4_pid,
-                            tick: word_i16,
-                        }
-                        .abi_encode(),
-                    ));
-                } else {
-                    bm_reqs.push(mc_allow(
-                        p.address,
-                        univ3_ext::tickBitmapCall {
-                            wordPosition: word_i16,
-                        }
-                        .abi_encode(),
-                    ));
-                }
-                bm_meta.push((p_idx, word_i16, p.tick_spacing));
-            }
-            if min_w <= max_w
-                && let Some(slot) = coverages.get_mut(p_idx)
-            {
-                *slot = TickWordCoverage::inclusive(min_w, max_w);
-            }
-        }
-
-        if !bm_reqs.is_empty() {
-            let bm_out = client
-                .multicall3_pinned_concurrent(
-                    header,
-                    &bm_reqs,
-                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-                )
-                .await?;
-            report.rpc_multicalls = report.rpc_multicalls.saturating_add(1);
-
-            let mut tick_reqs = Vec::new();
-            let mut tick_meta: Vec<(usize, i32)> = Vec::new();
-            let mut pool_failed = vec![false; pending.len()];
-
-            for (&(p_idx, word_pos, tick_spacing), res) in bm_meta.iter().zip(bm_out.iter()) {
-                if !res.succeeded {
-                    if let Some(flag) = pool_failed.get_mut(p_idx) {
-                        *flag = true;
-                    }
-                    continue;
-                }
-                let Ok(word_val) =
-                    univ3_ext::tickBitmapCall::abi_decode_returns(res.return_data.as_ref())
-                else {
-                    if let Some(flag) = pool_failed.get_mut(p_idx) {
-                        *flag = true;
-                    }
-                    continue;
-                };
-                if word_val.is_zero() {
-                    continue;
-                }
-                let Some(p) = pending.get(p_idx) else {
-                    continue;
-                };
-                for bit in 0u16..256u16 {
-                    if !word_val.bit(usize::from(bit)) {
-                        continue;
-                    }
-                    let compressed = i32::from(word_pos)
-                        .saturating_mul(256)
-                        .saturating_add(i32::from(bit));
-                    let Some(tick_idx) = compressed.checked_mul(tick_spacing) else {
-                        continue;
-                    };
-                    let Ok(tick_i24) = Signed::<24, 1>::try_from(tick_idx) else {
-                        continue;
-                    };
-                    if let Some(id) = p.infinity_pool_id {
-                        tick_reqs.push(mc_allow(
-                            p.address,
-                            singleton_ext::getPoolTickInfoCall { id, tick: tick_i24 }.abi_encode(),
-                        ));
-                    } else if let Some(v4_pid) = p.uni_v4_pool_id {
-                        tick_reqs.push(mc_allow(
-                            p.address,
-                            uni_v4_abi::getTickInfoCall {
-                                poolId: v4_pid,
-                                tick: tick_i24,
-                            }
-                            .abi_encode(),
-                        ));
-                    } else {
-                        tick_reqs.push(mc_allow(
-                            p.address,
-                            univ3_ext::ticksCall { tick: tick_i24 }.abi_encode(),
-                        ));
-                    }
-                    tick_meta.push((p_idx, tick_idx));
-                }
-            }
-
-            let mut per_pool_ticks: Vec<Vec<(i32, i128, u128)>> = vec![Vec::new(); pending.len()];
-            if !tick_reqs.is_empty() {
-                let tick_out = client
-                    .multicall3_pinned_concurrent(
-                        header,
-                        &tick_reqs,
-                        HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-                    )
-                    .await?;
-                report.rpc_multicalls = report.rpc_multicalls.saturating_add(1);
-
-                for (&(p_idx, tick_idx), res) in tick_meta.iter().zip(tick_out.iter()) {
-                    let Some(p) = pending.get(p_idx) else {
-                        continue;
-                    };
-                    if !res.succeeded {
-                        if let Some(flag) = pool_failed.get_mut(p_idx) {
-                            *flag = true;
-                        }
-                        continue;
-                    }
-                    let parsed = match p.tag {
-                        PoolKindTag::UniV3 if p.infinity_pool_id.is_some() => {
-                            singleton_ext::getPoolTickInfoCall::abi_decode_returns(&res.return_data)
-                                .ok()
-                                .map(|t| (t.liquidityNet, t.liquidityGross))
-                        }
-                        PoolKindTag::UniV3 => {
-                            univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                                .ok()
-                                .map(|t| (t.liquidityNet, t.liquidityGross))
-                        }
-                        PoolKindTag::AeroCl => {
-                            slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                                .ok()
-                                .map(|t| (t.liquidityNet, t.liquidityGross))
-                                .or_else(|| {
-                                    univ3_ext::ticksCall::abi_decode_returns(
-                                        res.return_data.as_ref(),
-                                    )
-                                    .ok()
-                                    .map(|t| (t.liquidityNet, t.liquidityGross))
-                                })
-                        }
-                        PoolKindTag::UniV4 => uni_v4_abi::getTickInfoCall::abi_decode_returns(
-                            res.return_data.as_ref(),
-                        )
-                        .ok()
-                        .map(|t| (t.liquidityNet, t.liquidityGross)),
-                        _ => None,
-                    };
-                    if let Some((liq_net, liq_gross)) = parsed {
-                        if liq_gross > 0
-                            && let Some(vec_ref) = per_pool_ticks.get_mut(p_idx)
-                        {
-                            vec_ref.push((tick_idx, liq_net, liq_gross));
-                        }
-                    } else if let Some(flag) = pool_failed.get_mut(p_idx) {
-                        *flag = true;
-                    }
-                }
-            }
-
-            for ((p, cov), (mut ticks, failed)) in pending
-                .into_iter()
-                .zip(coverages)
-                .zip(per_pool_ticks.into_iter().zip(pool_failed))
-            {
-                if failed {
-                    continue;
-                }
-                ticks.sort_unstable_by_key(|&(t, _, _)| t);
-                ticks.dedup_by_key(|(t, _, _)| *t);
-                splice_clmm_page_into_snapshot(snapshot, p.tag, p.row, cov, &ticks)?;
-                cache_write.insert(
-                    p.key,
-                    CachedPoolPage::Clmm {
-                        coverage: cov,
-                        ticks,
-                    },
-                );
-                report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_lines,
     reason = "batches active-bin pages across three ABI families"
 )]
-async fn hydrate_lazy_bin_pages(
+async fn fetch_lazy_bin_pages_batch(
     client: &ErpcClient,
     header: &SnapshotHeader,
-    snapshot: &mut PoolSnapshot,
-    cache_write: &PageCacheWrite<'_>,
-    pending: Vec<PendingBin>,
+    pending: &[PendingBin],
     bin_window: u16,
-    report: &mut LazyPageHydrationReport,
-) -> Result<(), IndexerError> {
-    // Hydrate uncached DiscreteBin candidates (`±bin_window` bins around `active_id`).
-    if !pending.is_empty() {
-        let mut bin_reqs = Vec::new();
-        let mut bin_meta: Vec<(usize, i32, BinFlavor)> = Vec::new();
-        let half = i32::from(bin_window);
-        for (b_idx, b) in pending.iter().enumerate() {
-            match b.flavor {
-                BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
-                    for offset in -half..=half {
-                        let Some(bid) = b.active_id.checked_add(offset) else {
-                            continue;
-                        };
-                        let Ok(bid_u32) = u32::try_from(bid) else {
-                            continue;
-                        };
-                        let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
-                            continue;
-                        };
-                        bin_reqs.push(mc_allow(
-                            b.address,
-                            if b.flavor == BinFlavor::PancakeInfinityBin {
-                                singleton_ext::getBinCall {
-                                    id: b.key.2.pool_key_id,
-                                    binId: bid_u24,
-                                }
-                                .abi_encode()
-                            } else {
-                                discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
-                            },
-                        ));
-                        bin_meta.push((b_idx, bid, b.flavor));
-                    }
-                }
-                BinFlavor::MaverickV1V2 => {
-                    let step = i32::from(b.bin_step.max(1));
-                    for offset in -half..=half {
-                        let Some(delta) = offset.checked_mul(step) else {
-                            continue;
-                        };
-                        let Some(tid) = b.active_id.checked_add(delta) else {
-                            continue;
-                        };
-                        bin_reqs.push(mc_allow(
-                            b.address,
-                            discrete_bin_ext::getTickCall { tick: tid }.abi_encode(),
-                        ));
-                        bin_meta.push((b_idx, tid, b.flavor));
-                    }
+) -> Result<(Vec<Option<Vec<(i32, u128, u128)>>>, usize), IndexerError> {
+    if pending.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut bin_reqs = Vec::new();
+    let mut bin_meta: Vec<(usize, i32, BinFlavor)> = Vec::new();
+    let half = i32::from(bin_window);
+    for (b_idx, b) in pending.iter().enumerate() {
+        match b.flavor {
+            BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
+                for offset in -half..=half {
+                    let Some(bid) = b.active_id.checked_add(offset) else {
+                        continue;
+                    };
+                    let Ok(bid_u32) = u32::try_from(bid) else {
+                        continue;
+                    };
+                    let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
+                        continue;
+                    };
+                    bin_reqs.push(mc_allow(
+                        b.address,
+                        if b.flavor == BinFlavor::PancakeInfinityBin {
+                            singleton_ext::getBinCall {
+                                id: b.key.2.pool_key_id,
+                                binId: bid_u24,
+                            }
+                            .abi_encode()
+                        } else {
+                            discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
+                        },
+                    ));
+                    bin_meta.push((b_idx, bid, b.flavor));
                 }
             }
-        }
-        if !bin_reqs.is_empty() {
-            let bin_out = client
-                .multicall3_pinned_concurrent(
-                    header,
-                    &bin_reqs,
-                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-                )
-                .await?;
-            report.rpc_multicalls = report.rpc_multicalls.saturating_add(1);
-            let mut per_pool_bins: Vec<Vec<(i32, u128, u128)>> = vec![Vec::new(); pending.len()];
-            let mut failed = BTreeSet::new();
-            for (&(b_idx, bin_id, flavor), res) in bin_meta.iter().zip(bin_out.iter()) {
-                if !res.succeeded {
-                    failed.insert(b_idx);
-                    continue;
+            BinFlavor::MaverickV1V2 => {
+                let step = i32::from(b.bin_step.max(1));
+                for offset in -half..=half {
+                    let Some(delta) = offset.checked_mul(step) else {
+                        continue;
+                    };
+                    let Some(tid) = b.active_id.checked_add(delta) else {
+                        continue;
+                    };
+                    bin_reqs.push(mc_allow(
+                        b.address,
+                        discrete_bin_ext::getTickCall { tick: tid }.abi_encode(),
+                    ));
+                    bin_meta.push((b_idx, tid, b.flavor));
                 }
-                let parsed = match flavor {
-                    BinFlavor::PancakeInfinityBin => {
-                        singleton_ext::getBinCall::abi_decode_returns(&res.return_data)
-                            .ok()
-                            .map(|b| (b.binReserveX, b.binReserveY))
-                    }
-                    BinFlavor::LiquidityBook => {
-                        discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|b| (b.binReserveX, b.binReserveY))
-                    }
-                    BinFlavor::MaverickV1V2 => {
-                        discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|t| (t.reserveA, t.reserveB))
-                    }
-                };
-                let Some((rx, ry)) = parsed else {
-                    failed.insert(b_idx);
-                    continue;
-                };
-                if (rx > 0 || ry > 0)
-                    && let Some(vec_ref) = per_pool_bins.get_mut(b_idx)
-                {
-                    vec_ref.push((bin_id, rx, ry));
-                }
-            }
-            for (idx, (b, mut bins)) in pending.into_iter().zip(per_pool_bins).enumerate() {
-                if failed.contains(&idx) {
-                    continue;
-                }
-                bins.sort_unstable_by_key(|&(id, _, _)| id);
-                bins.dedup_by_key(|(id, _, _)| *id);
-                splice_bin_page_into_snapshot(snapshot, b.row, &bins)?;
-                cache_write.insert(b.key, CachedPoolPage::DiscreteBin { bins });
-                report.hydrated_bin_pools = report.hydrated_bin_pools.saturating_add(1);
             }
         }
     }
-
-    Ok(())
+    if bin_reqs.is_empty() {
+        return Ok((vec![None; pending.len()], 0));
+    }
+    let bin_out = client
+        .multicall3_pinned_concurrent(
+            header,
+            &bin_reqs,
+            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+        )
+        .await?;
+    let mut per_pool_bins: Vec<Vec<(i32, u128, u128)>> = vec![Vec::new(); pending.len()];
+    let mut failed = BTreeSet::new();
+    for (&(b_idx, bin_id, flavor), res) in bin_meta.iter().zip(bin_out.iter()) {
+        if !res.succeeded {
+            failed.insert(b_idx);
+            continue;
+        }
+        let parsed = match flavor {
+            BinFlavor::PancakeInfinityBin => {
+                singleton_ext::getBinCall::abi_decode_returns(&res.return_data)
+                    .ok()
+                    .map(|b| (b.binReserveX, b.binReserveY))
+            }
+            BinFlavor::LiquidityBook => {
+                discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
+                    .ok()
+                    .map(|b| (b.binReserveX, b.binReserveY))
+            }
+            BinFlavor::MaverickV1V2 => {
+                discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
+                    .ok()
+                    .map(|t| (t.reserveA, t.reserveB))
+            }
+        };
+        let Some((rx, ry)) = parsed else {
+            failed.insert(b_idx);
+            continue;
+        };
+        if (rx > 0 || ry > 0)
+            && let Some(vec_ref) = per_pool_bins.get_mut(b_idx)
+        {
+            vec_ref.push((bin_id, rx, ry));
+        }
+    }
+    let pages = per_pool_bins
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut bins)| {
+            if failed.contains(&idx) {
+                None
+            } else {
+                bins.sort_unstable_by_key(|&(id, _, _)| id);
+                bins.dedup_by_key(|(id, _, _)| *id);
+                Some(bins)
+            }
+        })
+        .collect();
+    Ok((pages, 1))
 }
 
 /// Hydrates candidate pages using the block header carried by a routing snapshot.
@@ -10127,5 +10341,95 @@ mod tests {
         assert_eq!(snap.pendle.pool_ids.len(), 1);
         assert_eq!(snap.erc4626.pool_ids.len(), 1);
         assert_eq!(snap.uni_v4.clmm.fee_cap_ppm, vec![2_500]);
+    }
+
+    #[test]
+    fn compute_univ4_pool_id_stack_encoding_matches_alloy_abi_encode_across_boundaries() {
+        use crate::IndexerError;
+        use alloy_primitives::{Signed, Uint, keccak256};
+
+        let fees: [u32; 10] = [
+            0,
+            1,
+            100,
+            500,
+            3_000,
+            10_000,
+            0x007F_FFFF,
+            UNIV4_DYNAMIC_FEE_FLAG,
+            0x00FF_FFFE,
+            0x00FF_FFFF,
+        ];
+        let tick_spacings: [i32; 13] = [
+            -8_388_608, -8_388_607, -65_536, -200, -1, 0, 1, 10, 60, 200, 65_536, 8_388_606,
+            8_388_607,
+        ];
+        let address_sets: [(Address, Address, Address); 3] = [
+            (Address::ZERO, T0, Address::ZERO),
+            (T0, T1, Address::repeat_byte(0x9a)),
+            (
+                Address::repeat_byte(0xff),
+                Address::repeat_byte(0x01),
+                Address::repeat_byte(0xde),
+            ),
+        ];
+
+        let mut verified_count = 0usize;
+        for &(currency0, currency1, hooks) in &address_sets {
+            for &fee in &fees {
+                for &tick_spacing in &tick_spacings {
+                    let key = UniV4PoolKey {
+                        currency0: AddressBytes::from(currency0),
+                        currency1: AddressBytes::from(currency1),
+                        fee,
+                        tick_spacing,
+                        hooks: AddressBytes::from(hooks),
+                    };
+                    let fast = compute_univ4_pool_id(&key).expect("in-range PoolKey must succeed");
+                    let sol_key = uni_v4_abi::PoolKey {
+                        currency0,
+                        currency1,
+                        fee: Uint::<24, 1>::try_from(fee).expect("valid uint24"),
+                        tickSpacing: Signed::<24, 1>::try_from(tick_spacing).expect("valid int24"),
+                        hooks,
+                    };
+                    let reference = keccak256(sol_key.abi_encode());
+                    assert_eq!(
+                        fast, reference,
+                        "UniV4 PoolId mismatch for fee={fee:#x}, tick_spacing={tick_spacing}"
+                    );
+                    verified_count += 1;
+                }
+            }
+        }
+        assert_eq!(verified_count, 390);
+
+        // Out-of-range fee and tick_spacing values must fail closed identically with Overflow.
+        for bad_fee in [0x0100_0000_u32, 0x0100_0001, u32::MAX] {
+            let key = UniV4PoolKey {
+                currency0: AddressBytes::from(T0),
+                currency1: AddressBytes::from(T1),
+                fee: bad_fee,
+                tick_spacing: 60,
+                hooks: AddressBytes::from(Address::ZERO),
+            };
+            assert!(
+                matches!(compute_univ4_pool_id(&key), Err(IndexerError::Overflow(_))),
+                "out-of-range fee {bad_fee:#x} must be rejected"
+            );
+        }
+        for bad_ts in [i32::MIN, -8_388_609, 8_388_608, i32::MAX] {
+            let key = UniV4PoolKey {
+                currency0: AddressBytes::from(T0),
+                currency1: AddressBytes::from(T1),
+                fee: 3_000,
+                tick_spacing: bad_ts,
+                hooks: AddressBytes::from(Address::ZERO),
+            };
+            assert!(
+                matches!(compute_univ4_pool_id(&key), Err(IndexerError::Overflow(_))),
+                "out-of-range tick_spacing {bad_ts} must be rejected"
+            );
+        }
     }
 }

@@ -1,0 +1,24 @@
+# Standalone clippy configuration for integrations/hpm-app-ffi.
+# Mirrors root security & safety guardrails (zero poisoned std mutexes, zero unwrap/expect in lib).
+max-fn-params-bools = 0
+max-struct-bools = 2
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = false
+
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7
+enum-variant-size-threshold = 128
+
+disallowed-types = [
+  { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex; never risk poison panics across FFI boundaries" },
+  { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock; never risk poison panics across FFI boundaries" },
+  { path = "anyhow::Error", reason = "Use typed HpmFfiError enum preserving stable HPM error codes" },
+]
+
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "Unsound in multi-threaded Rust 2024 processes" },
+  { path = "std::env::remove_var", reason = "Unsound in multi-threaded Rust 2024 processes" },
+]

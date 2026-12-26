@@ -1,0 +1,4522 @@
+//! Application store bridging in-process [`hpm_app_core::AppCore`] (zero FFI) with the
+//! `hpm-desktop-ui` facade, real async `hpm serve` HTTP/SSE backend (`ADR-001`), durable `redb`
+//! [`SigningIntentJournal`] (`NAT-004`), live AccessKit bridge (`P0-09`), and System Tray.
+//!
+//! Uses [`parking_lot::Mutex`] strictly (zero standard-library poisoning mutex). Zero key custody (`INV-CLI-06`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+use accesskit::ActionRequest;
+use accesskit::TreeUpdate;
+use hpm_app_core::engine::{LiveSnapshotPayload, SimulationResultPayload};
+use hpm_app_core::signing_journal::{
+    SigningIntentRecord, SigningIntentStatus, VerifiedUnsignedExecution,
+};
+use hpm_app_core::{
+    AppCommand, AppCore, AppEffect, ConnectivityState, ContrastMode, CvdMode, DemoScenario,
+    DirtySlices, DynamicTypeSize, ExternalSignerTransport, FleetRowView, FleetSortBy,
+    HistoryQueryStatus, InitiateHandoffParams, LinkPeerHandshakeParams, Locale, NonceObservation,
+    OnboardingStage, OpStackWithdrawalPhase, OperatingMode, PairingStartParams, PanelVisibility,
+    PrivacyMode, Route, SentinelSeverity, SignGateState, StatusTone, TestHarnessConfig, ThemeMode,
+    VerdictKind, ViewModelSnapshot, Wave1ResimReceipt, abbreviate_hex_id, derive_visual_sas,
+    is_valid_evm_address,
+};
+use hpm_desktop_theme::{
+    ContrastPreference, CvdPreference, DesktopPlatform, DesktopTheme, GlacierAppearance,
+    GlowArbitrator, GlowClaimant, HOLD_TO_ARM_MS, MotionPolicy, ThemeConfig,
+    TransparencyPreference, TypeScalePreset,
+};
+#[cfg(test)]
+use hpm_desktop_ui::ResolvedA11yAction;
+use hpm_desktop_ui::command_palette::{
+    MAX_PALETTE_RESULTS, PALETTE_SCROLL_ID, PALETTE_SEARCH_INPUT_ID,
+};
+use hpm_desktop_ui::handoff_sheet::{
+    format_visual_sas, humanize_intent_id, humanize_pairing_state, humanize_platform,
+    humanize_signing_status,
+};
+use hpm_desktop_ui::{
+    A11yNodeSpec, A11yRect, A11yTree, A11yTreeBuilder, AccessKitBridge, ContrastSample,
+    HandoffSheetProps, LiveRegion, TrayAction, TrayIconSeverity, TrayStatusModel,
+    current_platform_label, filter_palette_entries, is_valid_canonical_id,
+    present_sign_gate_with_auth, redact_monetary_tokens,
+};
+use iced::widget::{Id, qr_code, text_editor};
+use iced::{Task, clipboard};
+use iced_runtime::widget::operation;
+use parking_lot::Mutex;
+
+use crate::backend::{self, BackendHealthInfo, FetchedHistoryBundle, ParsedHttpUrl, SsePollResult};
+use crate::journal;
+
+/// Synthetic deterministic initiator transport key for offline `HPM-LINK/1` DEMO preview sessions
+/// ONLY (never used in Live/Unconfigured/WatchOnly mode; strictly transport auth, 0 EVM keys!).
+const DEMO_INITIATOR_PK: [u8; 32] = [0x2A; 32];
+const DEMO_RESPONDER_PK: [u8; 32] = [0x5C; 32];
+const DEMO_SAS_SALT: [u8; 16] = [0x7E; 16];
+
+/// Default self-hosted `hpm serve` base URL (`ADR-001` local RPC-only plane).
+pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8787";
+
+/// Default windowed virtual-table rows rendered per frame in Fleet Ledger Wall (`120 Hz` budget).
+pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
+
+/// Responsive desktop width classes (`Fable 5.2 F4`, `13"` laptop friendly):
+/// - `Wide` (`>= 1440px`): slim collapsible sidebar + inline inspector coexist
+/// - `Compact13` (`1180..1440px`): auto-hide sidebar whenever inspector opens
+/// - `Narrow` (`< 1180px`): overlay inspector (`Esc` dismisses)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WidthClass {
+    /// `>= 1440px` desktop display: sidebar + inline inspector can sit side-by-side.
+    Wide,
+    /// `1180–1439px` 13" workstation: opening inspector auto-hides sidebar.
+    Compact13,
+    /// `< 1180px` split window: inspector floats as an `e3` overlay dismissed with `Esc`.
+    Narrow,
+}
+
+impl WidthClass {
+    /// Classify a logical window width in pixels into its F4 width class.
+    #[must_use]
+    pub fn from_width_px(width_px: f32) -> Self {
+        if width_px >= 1_440.0 {
+            Self::Wide
+        } else if width_px >= 1_180.0 {
+            Self::Compact13
+        } else {
+            Self::Narrow
+        }
+    }
+}
+
+/// Live local `hpm serve` `/healthz` discovery status surfaced during Onboarding (`P0-01`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BackendProbeStatus {
+    /// No local probe has run yet.
+    #[default]
+    Idle,
+    /// Actively probing `GET /healthz`.
+    Probing,
+    /// Local `hpm serve` answered healthy.
+    Healthy(BackendHealthInfo),
+    /// Local `hpm serve` could not be reached or rejected the probe.
+    Unreachable(String),
+}
+
+/// Closed static Elm message enum driving the desktop shell.
+#[derive(Clone, Debug)]
+pub enum DesktopMessage {
+    /// Absorb pointer clicks inside modal surfaces without mutating state.
+    Noop,
+    /// Switch active top-level route.
+    Navigate(Route),
+    /// Toggle optional left navigation sidebar visibility.
+    ToggleSidebar,
+    /// Toggle right forensic Inspector pane (auto-hides sidebar on `1180–1439px`).
+    ToggleInspector,
+    /// Toggle the escaping `e3` `View ▾` preferences popover.
+    ToggleViewMenu,
+    /// Dismiss ONLY the topmost active escaping overlay (`Esc`: Handoff > Palette > Tray > View > Narrow Inspector).
+    DismissOverlays,
+    /// Track live window width for F4 responsive width classes.
+    WindowResized(f32),
+    /// Main desktop window lost OS focus — immediately cancels any active Hold-to-Arm gesture (`P0-09`).
+    WindowUnfocused,
+    /// Advance keyboard focus to the next focusable widget (`Tab`).
+    FocusNextWidget,
+    /// Move keyboard focus to the previous focusable widget (`Shift+Tab`).
+    FocusPreviousWidget,
+    /// Directional keyboard selection movement inside the active route (`Up`/`Down`/`Left`/`Right`).
+    RouteStepSelection(i8),
+    /// Contextual `Enter` activation on the currently selected route row/node.
+    RouteActivateSelection,
+
+    // --- Onboarding & Operational Provenance (`P0-01`) ---
+    /// Show or hide the `<60s` First-Run Onboarding screen.
+    SetOnboardingVisible(bool),
+    /// Advance or pick a stage in `<60s` First-Run Onboarding (`OnboardingStage`).
+    SetOnboardingStage(OnboardingStage),
+    /// Edit watch-only EVM address during onboarding (`ADR-010`).
+    OnboardingAddressChanged(String),
+    /// Submit watch-only EVM address (`AppCommand::SetWatchOnlyAddress`, read-only).
+    SubmitOnboardingWatchAddress,
+    /// Edit self-hosted `hpm serve` base URL in onboarding.
+    OnboardingApiUrlChanged(String),
+    /// Probe local `hpm serve` `/healthz` asynchronously.
+    ProbeLocalBackend,
+    /// Async result of `/healthz` discovery probe.
+    BackendProbeFinished(Result<BackendHealthInfo, String>),
+    /// Connect to the configured self-hosted `hpm serve` backend (`OperatingMode::Live`).
+    ConnectLiveBackend,
+    /// Explicitly enter read-only offline demo mode (`OperatingMode::DemoLocked`).
+    EnterDemoMode,
+    /// Exit offline demo mode back to clean [`OperatingMode::OfflineUnconfigured`] onboarding.
+    ExitDemoMode,
+    /// Trigger an explicit live portfolio snapshot refresh (`AppCommand::RefreshSnapshot`).
+    RefreshLiveSnapshot,
+
+    // --- Appearance & Preferences ---
+    /// Set explicit Light / Dark theme mode from View menu.
+    SetThemeMode(ThemeMode),
+    /// Cycle Light / Dark theme.
+    ToggleTheme,
+    /// Toggle `CVD+` high-lightness-separation palette & mandatory patterns.
+    ToggleCvd,
+    /// Toggle Increase Contrast (`opaque` Layer A chrome collapse + `1.5px` strokes).
+    ToggleContrast,
+    /// Toggle `PrivacyMode` monetary redaction (`••••`).
+    TogglePrivacy,
+    /// Cycle display locale (`en-US` <-> `de-CH`).
+    ToggleLocale,
+    /// Switch active deterministic fixture demo scenario (demo mode only).
+    LoadDemoScenario(DemoScenario),
+    /// Open or close the `Ctrl/Cmd+K` Command Palette.
+    SetCommandPalette(bool),
+    /// Update search query inside the Command Palette.
+    UpdatePaletteQuery(String),
+    /// Move the highlighted row in the Command Palette (`-1` = Up, `+1` = Down).
+    PaletteMoveSelection(i8),
+    /// Activate the currently highlighted row inside the Command Palette (`Enter`).
+    PaletteConfirmSelection,
+    /// Activate a specific filtered result index inside the Command Palette (mouse click parity).
+    PaletteActivateIndex(usize),
+    /// Toggle the `340px` System Tray status popover.
+    ToggleTrayPopover,
+    /// Trigger a safe non-custodial System Tray action.
+    RunTrayAction(TrayAction),
+    /// Advance deterministic/live clock tick (`1s` interval).
+    ClockTick,
+    /// Poll self-hosted `hpm serve` `/v1/events` SSE stream in Live mode.
+    SsePollTick,
+    /// Clear inline non-blocking status banner.
+    ClearBanner,
+
+    // --- Async Effect Completion Messages (`P0-01`, `P0-02`, `P0-06`, `P0-07`, `P0-08`) ---
+    /// Durable `redb` journal boot recovery completed (`AppCommand::RestorePendingIntents`).
+    JournalBootLoaded(Result<Vec<SigningIntentRecord>, String>),
+    /// Live portfolio snapshot (`GET /v1/positions` + `/v1/sagas`) completed.
+    LiveSnapshotLoaded {
+        /// Monotonic request sequence.
+        request_seq: u64,
+        /// Hydrated snapshot payload or error detail.
+        result: Result<LiveSnapshotPayload, String>,
+    },
+    /// Local `POST /v1/simulate` (+ `/v1/execute`) completed.
+    SimulationFinished {
+        /// Monotonic request sequence.
+        request_seq: u64,
+        /// Certified simulation payload or error detail (boxed to keep `DesktopMessage` compact).
+        result: Result<Box<SimulationResultPayload>, String>,
+    },
+    /// Arbitrary-wallet `POST /v1/analyze` history analytics completed.
+    HistoryLoaded {
+        /// Monotonic request sequence.
+        request_seq: u64,
+        /// Completed history bundle bound to `completed_address`, or error detail.
+        result: Result<FetchedHistoryBundle, String>,
+    },
+    /// Durable `redb` write-ahead commit result for `PersistSigningIntent`.
+    SigningIntentPersistedResult {
+        /// Target signing intent ID.
+        intent_id: String,
+        /// `Ok(())` when fsynced to `redb`, or storage/conflict error detail.
+        result: Result<(), String>,
+    },
+    /// Real RPC on-chain nonce reconciliation completed (`AppCommand::ReconcileSigningIntent`).
+    NonceReconciled {
+        /// Target signing intent ID.
+        intent_id: String,
+        /// Authentic on-chain observation (never fabricated!).
+        observation: NonceObservation,
+    },
+    /// Remote disarm-only Sentinel policy pause confirmation or failure.
+    PolicyPauseResult {
+        /// Policy identifier.
+        policy_id: String,
+        /// Optional concrete single position scope.
+        position_id: Option<String>,
+        /// Confirmed pause expiry Unix ms or failure reason.
+        result: Result<u64, String>,
+    },
+    /// Wave-1 destination re-simulation result from `hpm serve`.
+    SagaWave1ResimCompleted {
+        /// Target bridge saga ID.
+        saga_id: String,
+        /// Fresh destination re-simulation receipt or error detail.
+        result: Result<Wave1ResimReceipt, String>,
+    },
+    /// Bounded SSE `/v1/events` batch arrived.
+    SseEventsReceived(Result<SsePollResult, String>),
+
+    // --- Review Desk & Signing (`P0-04`, `P0-05`, `P0-06`) ---
+    /// Update 6-hex plan tail confirmation field (paste supported; synced with `AppCore`).
+    UpdateDigestInput(String),
+    /// Begin a `720 ms` **Hold-to-Arm** press (or advance reduced-motion accessible confirmation).
+    HoldToArmPress,
+    /// Release or exit a **Hold-to-Arm** gesture before completion (silently resets to `0`).
+    HoldToArmRelease,
+    /// Advance active **Hold-to-Arm** progress (`~16 ms` tick subscription while held).
+    HoldToArmTick,
+    /// Dismiss inline Hold-to-Arm confirmation panel on Clean verdict.
+    CancelHoldToArm,
+    /// Copy verified unsigned transaction JSON to OS clipboard (strictly gated on `can_export_unsigned_json`).
+    CopyUnsignedJson,
+    /// Copy shareable Safe `CoSignerBrief` to OS clipboard during `CollectingSignatures`.
+    CopyCoSignerBrief,
+    /// Initiate an explicit same-nonce replacement (`AppCommand::ReplaceAtSameNonce`).
+    ReplaceMultisigAtNonce(u64),
+    /// Request local Tier-2 `evm2` REVM simulation.
+    RequestSimulation,
+    /// Open the Certificate & Signing Preflight sheet in **read-only inspect mode** (NEVER auto-dispatches!).
+    OpenCertificateInspect,
+    /// Explicitly confirm & initiate durable signing handoff (`AppCommand::InitiateSigningHandoff`, gated on `can_launch_wallet`).
+    ConfirmSigningExport,
+    /// Close the signing handoff / certificate sheet (honors `signing_handoff.can_dismiss`).
+    CloseHandoffSheet,
+    /// Toggle the collapsible raw serialized payload drawer in the handoff sheet.
+    ToggleHandoffRawPayload,
+    /// Trigger honest on-chain status check (`AppCommand::RequestSigningReconciliation`, zero fabrication!).
+    ReconcileHandoffNonce,
+    /// Cancel active signing handoff (fail-closed if unverified on-chain!).
+    CancelHandoff,
+
+    // --- Rail Map ---
+    /// Select a node in the Lonser Rail Map DAG.
+    SelectRailNode(String),
+    /// Adjust Rail Map zoom delta.
+    ZoomRailMap(f32),
+    /// Reset Rail Map zoom to `100%`.
+    ResetRailZoom,
+
+    // --- Strata ---
+    /// Expand or collapse a nested Strata claim node.
+    ToggleStrataNode(String),
+    /// Select a Strata claim row for Inspector detail.
+    SelectStrataNode(String),
+
+    // --- Fleet (Virtualized Table) ---
+    /// Update Fleet search substring.
+    FleetSearchChanged(String),
+    /// Filter Fleet by chain (`None` = All).
+    FleetChainFilter(Option<String>),
+    /// Change Fleet sort order (queued when Still Water freeze is active!).
+    FleetSort(FleetSortBy),
+    /// Step Fleet virtualized table window page.
+    FleetWindowStep(isize),
+    /// Select a Fleet row for scatter highlight & Inspector linkage.
+    SelectFleetRow(String),
+    /// Toggle **Still Water** row-order freeze on hover/pointer-down.
+    SetFleetStillWater(bool),
+    /// Flush queued Still Water row sort/moves and unfreeze.
+    FlushFleetPendingMoves,
+
+    // --- History (`P0-02`) ---
+    /// Update arbitrary EVM wallet query field (`ADR-010`).
+    HistoryAddressChanged(String),
+    /// Submit arbitrary EVM wallet history query.
+    SubmitHistoryQuery(u16),
+    /// Select/scrub a specific History checkpoint index.
+    SelectHistoryPoint(Option<usize>),
+    /// Copy deterministic RFC 4180 CSV export strictly bound to `history.completed_address`.
+    ExportHistoryCsv,
+    /// Copy canonical JSON export strictly bound to `history.completed_address`.
+    ExportHistoryJson,
+
+    // --- Strategy Score (Live HCL Editor, `P0-03`) ---
+    /// Apply a `text_editor::Action` and run synchronous `<5ms` `hpm-app-core::intel` analysis!
+    ScoreEditorAction(text_editor::Action),
+    /// Insert a completion snippet at the current editor caret.
+    InsertScoreSnippet(String),
+    /// Jump Strategy Score caret & highlight to a 1-based line number.
+    FocusScoreLine(u32),
+
+    // --- Sentinel Shield (`P0-07`) ---
+    /// Prepare an incident-bound emergency exit (`AppCommand::PrepareSentinelExit`).
+    PrepareSentinelExit(String),
+    /// Expand or collapse forensic detail panel for a Sentinel threat alert.
+    ToggleSentinelDetails(String),
+    /// Acknowledge a Sentinel threat alert (never clears unresolved risk!).
+    AckSentinelAlert(String),
+    /// Mark a Sentinel threat alert resolved (`AppCommand::ResolveSentinelAlert`).
+    ResolveSentinelAlert(String),
+    /// Silence a non-critical Sentinel alert locally for 1 hour (`3600s`; refuses Critical!).
+    SilenceSentinelAlert(String),
+    /// Scoped disarm-only pause of an automation policy (`(policy_id, position_id)`, `3600s`).
+    PausePolicy {
+        /// Target policy identifier.
+        policy_id: String,
+        /// Optional concrete single position scope.
+        position_id: Option<String>,
+    },
+    /// Toggle waking operator on Guardian-handled saves.
+    ToggleWakeOnHandledGuardian,
+
+    // --- Cross-Chain Sagas (`P0-08`) ---
+    /// Select a tracked Bridge Saga for Inspector detail.
+    SelectSaga(Option<String>),
+    /// Toggle visibility of the Cross-Chain Saga destination reorg drill controls.
+    ToggleSagaReorgDrill,
+    /// Advance source confirmation (`Wave0Pending -> SourceConfirmed`).
+    SagaConfirmSource(String),
+    /// Observe destination fill (`SourceConfirmed -> DestObservedUnfinalized`).
+    SagaObserveFill(String),
+    /// Exercise destination reorg rollback (`DestObservedUnfinalized -> SourceConfirmed`).
+    SagaSimulateReorg(String),
+    /// Finalize destination fill (`DestObservedUnfinalized -> SettledReserved`) using actual observed hash.
+    SagaFinalizeDest(String),
+    /// Request fresh destination-chain Wave-1 re-simulation (`SettledReserved` or `Wave1ResimRequired`).
+    ResimulateSagaWave1(String),
+    /// Bind verified Wave-1 execution directly into Review Desk (`AppCommand::PrepareSagaWave1Review`).
+    PrepareSagaWave1Review(String),
+    /// Explicitly approve Wave 1 after fresh re-sim.
+    SagaApproveWave1(String),
+    /// Advance an OP Stack 3-signature withdrawal phase (`AppCommand::TransitionOpStackPhase`).
+    TransitionOpStackPhase {
+        /// Target OP Stack withdrawal saga ID.
+        saga_id: String,
+        /// Target OP Stack phase.
+        next_phase: OpStackWithdrawalPhase,
+        /// Optional verified on-chain tx hash (`0x` + 64 hex).
+        tx_hash: Option<String>,
+        /// Optional observed block height.
+        evidence_block: Option<u64>,
+    },
+}
+
+/// Root desktop application state wrapping [`AppCore`] directly in-process (zero FFI).
+pub struct HpmDesktopApp {
+    /// Shared sans-IO `AppCore` protected by `parking_lot::Mutex` (poison-free).
+    pub core: Arc<Mutex<AppCore>>,
+    /// Cached immutable snapshot matching `core.revision()`.
+    pub snapshot: ViewModelSnapshot,
+    /// Last dirty slice bitmask from `AppCore::dispatch`.
+    pub last_dirty: DirtySlices,
+    /// Pending typed effects emitted by the latest dispatch (audited / logged; zero third-party HTTP).
+    pub recorded_effects: Vec<AppEffect>,
+    /// Live AccessKit semantic tree synchronizer and AT action router (`P0-09`).
+    pub accesskit_bridge: AccessKitBridge,
+    /// Durable `redb` signing-intent journal file path (`NAT-004`).
+    pub journal_path: PathBuf,
+    /// Active abort handles for in-flight cancellable async requests keyed by `request_seq`.
+    in_flight_requests: BTreeMap<u64, iced::task::Handle>,
+    /// Monotonic process start instant for server-anchored clock interpolation (`P1-06`).
+    monotonic_boot: Instant,
+    /// Live HCL code editor buffer synchronized with `snapshot.score.buffer`.
+    pub hcl_editor: text_editor::Content,
+    /// Measured synchronous offline HCL analysis time in microseconds (`< 5,000 µs` target).
+    pub last_intel_micros: u128,
+    /// Optional deep-linked 1-based line highlighted in `focus_line_wash` inside Strategy Score.
+    pub score_focus_line: Option<u32>,
+    /// User's explicit sidebar open preference (preserved independently of responsive auto-collapse).
+    pub sidebar_preferred_open: bool,
+    /// Effective sidebar open state for current width class.
+    pub sidebar_open: bool,
+    /// Legacy alias retained internally; matches `!sidebar_open`.
+    pub sidebar_collapsed: bool,
+    /// Whether the escaping `e3` `View ▾` preferences popover is open.
+    pub view_menu_open: bool,
+    /// Whether the `340px` System Tray status popover is open.
+    pub tray_popover_open: bool,
+    /// Current logical viewport width in px (drives F4 width classes).
+    pub viewport_width_px: f32,
+    /// Current logical viewport height in px (used for live AccessKit sync).
+    pub viewport_height_px: f32,
+    /// Whether `<60s` First-Run Onboarding screen is shown.
+    pub show_onboarding: bool,
+    /// Watch-only address input during onboarding (`ADR-010`).
+    pub onboarding_watch_address: String,
+    /// Configurable self-hosted `hpm serve` URL edited during onboarding.
+    pub onboarding_api_url: String,
+    /// Latest `/healthz` discovery probe result for local node onboarding.
+    pub backend_probe_status: BackendProbeStatus,
+    /// Whether **Hold-to-Arm (`720ms`)** 6-char reveal is currently open on Clean Review Desk.
+    pub arming_revealed: bool,
+    /// Whether a live `720 ms` press-and-hold gesture is actively ticking.
+    pub hold_to_arm_active: bool,
+    /// Monotonic start instant of the active `720 ms` Hold-to-Arm gesture.
+    pub hold_to_arm_started_at: Option<Instant>,
+    /// `(execution_id, approval_digest)` bound when Hold-to-Arm began (invalidates on plan change!).
+    pub hold_to_arm_bound_key: Option<(String, String)>,
+    /// Linear integer Hold-to-Arm progress in basis points (`0..=10_000`, `10_000` = `720 ms`).
+    pub hold_to_arm_progress_bps: u16,
+    /// Reduced-motion accessible two-step confirmation flag (`"Arm export"` -> `"Confirm handoff"`).
+    pub hold_to_arm_confirm_step: bool,
+    /// Set of Sentinel alert IDs with expanded forensic call-frame details.
+    pub expanded_sentinel_details: BTreeSet<String>,
+    /// Whether the Handoff Sheet raw JSON payload drawer is expanded (`false` default).
+    pub handoff_show_raw_payload: bool,
+    /// Whether the Cross-Chain Saga reorg drill section is expanded (`false` default).
+    pub saga_show_reorg_drill: bool,
+    /// Highlighted result row index inside the `Ctrl/Cmd+K` Command Palette.
+    pub palette_selected_index: usize,
+    /// Visual confirmation flag after copying a Safe `CoSignerBrief`.
+    pub co_signer_copied: bool,
+    /// Visual confirmation flag after copying verified unsigned transaction JSON.
+    pub unsigned_json_copied: bool,
+    /// **Still Water** freeze flag: freezes Fleet row reorders & hover washes while reading.
+    pub fleet_still_water_frozen: bool,
+    /// Count of buffered row moves accumulated while Still Water freeze is active.
+    pub fleet_pending_moves: u32,
+    /// Queued sort column accumulated while Still Water freeze is active (applied on flush!).
+    pub fleet_pending_sort: Option<FleetSortBy>,
+    /// Stable frozen Fleet row order retained while Still Water freeze is active.
+    pub fleet_frozen_rows: Vec<FleetRowView>,
+    /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
+    pub all_known_chains: Vec<String>,
+    /// Selected Fleet row ID highlighted in the scatter plot and table.
+    pub fleet_selected_row_id: Option<String>,
+    /// Active Rail Map DAG zoom factor (`0.4..=1.8`).
+    pub rail_zoom: f32,
+    /// Windowed virtual-table start row offset for Fleet Ledger Wall.
+    pub fleet_window_start: usize,
+    /// Arbitrary EVM address input buffer on History route (`ADR-010`).
+    pub history_address_input: String,
+    /// Canonical RFC 4180 CSV reconciliation export strictly bound to `(completed_address, csv)`.
+    pub history_export_csv: Option<(String, String)>,
+    /// Canonical JSON reconciliation export strictly bound to `(completed_address, json)`.
+    pub history_export_json: Option<(String, String)>,
+    /// Tier-2 6-hex `approval_digest` verification input (WCAG 3.3.8 paste enabled; max 6 hex chars).
+    pub digest_confirm_input: String,
+    /// True if operator entered non-hex characters in the 6-hex plan tail box.
+    pub digest_input_warning: Option<String>,
+    /// Current `HPM-LINK/1` serialized pairing QR payload string (empty when unpaired in Live mode).
+    pub link_qr_payload: String,
+    /// Pre-encoded scannable QR code matrix rendered natively by `iced::widget::qr_code`.
+    pub link_qr_data: Option<qr_code::Data>,
+    /// Verified 6-char BLAKE3 visual SAS (empty when unpaired in Live/Unconfigured mode!).
+    pub link_sas_code: String,
+    /// True when frozen clock (`HPM_TEST_FROZEN_CLOCK_MS`) was configured at startup.
+    pub clock_is_frozen: bool,
+    /// Whether the active host compositor allows Layer A translucency hints.
+    pub compositor_blur: bool,
+    /// Configured self-hosted `hpm serve` base URL (`ADR-001`).
+    pub api_base_url: String,
+}
+
+impl std::fmt::Debug for HpmDesktopApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HpmDesktopApp")
+            .field("revision", &self.snapshot.revision)
+            .field("route", &self.snapshot.shell.route)
+            .field("operating_mode", &self.snapshot.shell.operating_mode)
+            .field("fixture_mode", &self.snapshot.shell.fixture_mode)
+            .field("api_base_url", &self.api_base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HpmDesktopApp {
+    /// Construct a new desktop app from an explicit [`TestHarnessConfig`].
+    ///
+    /// Operational provenance law (`P0-01`):
+    /// - If `config.fixture_mode` (`HPM_TEST_FIXTURE_MODE=1` or `--demo`): boots
+    ///   [`OperatingMode::DemoLocked`] with deterministic offline Glacier Ledger fixtures.
+    /// - Else if `explicit_api_url` is `Some(url)` (`--api-url` or `HPM_API_URL`): boots
+    ///   [`OperatingMode::Live`] directly against that self-hosted `hpm serve` URL (zero fixtures!).
+    /// - Else (default production boot): boots clean [`OperatingMode::OfflineUnconfigured`]
+    ///   showing `<60s` Onboarding with zero fake demo portfolio or fake SAS!
+    #[must_use]
+    pub fn from_config(
+        config: TestHarnessConfig,
+        explicit_api_url: Option<String>,
+        compositor_blur: bool,
+    ) -> Self {
+        let clock_is_frozen = config.frozen_clock_ms.is_some();
+        let cleaned_url = explicit_api_url
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty());
+
+        let (mut core, show_onboarding, api_base_url) = if config.fixture_mode {
+            let url = cleaned_url.unwrap_or_else(|| DEFAULT_API_BASE_URL.to_owned());
+            (AppCore::with_fixture_demo(config), false, url)
+        } else if let Some(url) = cleaned_url {
+            let mut c = AppCore::with_live_backend(config, url.clone());
+            if !clock_is_frozen {
+                let _ = c.dispatch(AppCommand::Tick {
+                    now_unix_ms: host_unix_ms(),
+                });
+            }
+            (c, false, url)
+        } else {
+            let mut c = AppCore::new(config);
+            if !clock_is_frozen {
+                let _ = c.dispatch(AppCommand::Tick {
+                    now_unix_ms: host_unix_ms(),
+                });
+            }
+            (c, true, DEFAULT_API_BASE_URL.to_owned())
+        };
+
+        // ONLY prime synthetic `HPM-LINK/1` demo pairing in explicit `DemoLocked` mode (`P0-05`)!
+        // Production Live / Unconfigured / WatchOnly startup MUST NEVER invent a fake peer or SAS!
+        let (qr_payload, link_qr_data, sas_code) =
+            if core.snapshot().shell.operating_mode == OperatingMode::DemoLocked {
+                prime_demo_link_pairing(&mut core, &api_base_url)
+            } else {
+                (String::new(), None, String::new())
+            };
+
+        let snapshot = core.snapshot().clone();
+        let hcl_editor = text_editor::Content::with_text(&snapshot.score.buffer);
+        let history_address_input = snapshot.history.queried_address.clone();
+        let initial_fleet_row_id = snapshot.fleet.rows.first().map(|r| r.id.clone());
+        let all_known_chains = extract_sorted_chains(&snapshot.fleet.rows);
+
+        let mut app = Self {
+            core: Arc::new(Mutex::new(core)),
+            snapshot,
+            last_dirty: DirtySlices::empty(),
+            recorded_effects: Vec::new(),
+            accesskit_bridge: AccessKitBridge::new(),
+            journal_path: journal::default_journal_path(),
+            in_flight_requests: BTreeMap::new(),
+            monotonic_boot: Instant::now(),
+            hcl_editor,
+            last_intel_micros: 0,
+            score_focus_line: None,
+            sidebar_preferred_open: false,
+            sidebar_open: false,
+            sidebar_collapsed: true,
+            view_menu_open: false,
+            tray_popover_open: false,
+            viewport_width_px: 1_440.0,
+            viewport_height_px: 900.0,
+            show_onboarding,
+            onboarding_watch_address: String::new(),
+            onboarding_api_url: api_base_url.clone(),
+            backend_probe_status: BackendProbeStatus::Idle,
+            arming_revealed: false,
+            hold_to_arm_active: false,
+            hold_to_arm_started_at: None,
+            hold_to_arm_bound_key: None,
+            hold_to_arm_progress_bps: 0,
+            hold_to_arm_confirm_step: false,
+            expanded_sentinel_details: BTreeSet::new(),
+            handoff_show_raw_payload: false,
+            saga_show_reorg_drill: false,
+            palette_selected_index: 0,
+            co_signer_copied: false,
+            unsigned_json_copied: false,
+            fleet_still_water_frozen: false,
+            fleet_pending_moves: 0,
+            fleet_pending_sort: None,
+            fleet_frozen_rows: Vec::new(),
+            all_known_chains,
+            fleet_selected_row_id: initial_fleet_row_id,
+            rail_zoom: 1.0,
+            fleet_window_start: 0,
+            history_address_input,
+            history_export_csv: None,
+            history_export_json: None,
+            digest_confirm_input: String::new(),
+            digest_input_warning: None,
+            link_qr_payload: qr_payload,
+            link_qr_data,
+            link_sas_code: sas_code,
+            clock_is_frozen,
+            compositor_blur,
+            api_base_url,
+        };
+        app.sync_live_accesskit();
+        app
+    }
+
+    /// Construct a production Live-mode desktop app bound explicitly to `api_base_url` (`P0-01`).
+    #[must_use]
+    pub fn with_live_backend(
+        config: TestHarnessConfig,
+        api_base_url: String,
+        compositor_blur: bool,
+    ) -> Self {
+        Self::from_config(
+            TestHarnessConfig {
+                fixture_mode: false,
+                ..config
+            },
+            Some(api_base_url),
+            compositor_blur,
+        )
+    }
+
+    /// Construct from all 9 canonical `HPM_TEST_*` environment variables (`SPEC-16 §7.1`) plus
+    /// optional `--demo` / `--api-url` CLI flags.
+    #[must_use]
+    pub fn from_env(
+        explicit_api_url: Option<String>,
+        force_demo: bool,
+        compositor_blur: bool,
+    ) -> Self {
+        let mut cfg = TestHarnessConfig::from_env();
+        if force_demo {
+            cfg.fixture_mode = true;
+        }
+        Self::from_config(cfg, explicit_api_url, compositor_blur)
+    }
+
+    /// Spawn asynchronous boot tasks: durable `redb` `SigningIntentJournal` pending-intent
+    /// recovery (`AppCommand::RestorePendingIntents`) + initial live snapshot & SSE poll if Live.
+    pub fn boot_tasks(&mut self) -> Task<DesktopMessage> {
+        let mut tasks = Vec::new();
+        let jpath = self.journal_path.clone();
+        tasks.push(Task::perform(
+            async move {
+                match tokio::task::spawn_blocking(move || journal::load_pending_intents(&jpath))
+                    .await
+                {
+                    Ok(Ok(intents)) => Ok(intents),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(join_err) => Err(format!("journal boot task failed: {join_err}")),
+                }
+            },
+            DesktopMessage::JournalBootLoaded,
+        ));
+
+        if self.snapshot.shell.operating_mode == OperatingMode::Live {
+            tasks.push(self.dispatch_core(AppCommand::RefreshSnapshot));
+            tasks.push(self.spawn_sse_poll_task());
+        }
+        Task::batch(tasks)
+    }
+
+    /// Override the durable `redb` journal path (primarily for isolated tests & headless runs).
+    pub fn set_journal_path(&mut self, path: PathBuf) {
+        self.journal_path = path;
+    }
+
+    /// Synchronize the live [`AccessKitBridge`] with the current desktop semantic tree (`P0-09`).
+    pub fn sync_live_accesskit(&mut self) {
+        let snap_id = format!("live{:08}", self.snapshot.revision);
+        let w = f64::from(self.viewport_width_px.max(640.0));
+        let h = f64::from(self.viewport_height_px.max(480.0));
+        let (tree, update) = self.build_a11y_snapshot(&snap_id, w, h);
+        self.accesskit_bridge.sync_tree(&tree, update);
+    }
+
+    /// Route an incoming [`accesskit::ActionRequest`] from Orca / NVDA / Narrator to the
+    /// corresponding [`DesktopMessage`] (`P0-09`).
+    #[cfg(test)]
+    pub fn handle_accesskit_action(&mut self, req: &ActionRequest) -> Task<DesktopMessage> {
+        let Some(resolved) = self.accesskit_bridge.resolve_action(req) else {
+            return Task::none();
+        };
+        match resolved {
+            ResolvedA11yAction::Click { author_id } => self.dispatch_a11y_click(&author_id),
+            ResolvedA11yAction::Focus { author_id } => {
+                if author_id == "hpm.shell.palette-search" {
+                    operation::focus(Id::new(PALETTE_SEARCH_INPUT_ID))
+                } else {
+                    Task::none()
+                }
+            }
+            ResolvedA11yAction::SetValue { author_id, value } => match author_id.as_str() {
+                "hpm.review.digest-input" => self.update(DesktopMessage::UpdateDigestInput(value)),
+                "hpm.history.address-bar" => {
+                    self.update(DesktopMessage::HistoryAddressChanged(value))
+                }
+                "hpm.shell.palette-search" => {
+                    self.update(DesktopMessage::UpdatePaletteQuery(value))
+                }
+                "hpm.shell.onboarding-watch-input" => {
+                    self.update(DesktopMessage::OnboardingAddressChanged(value))
+                }
+                _ => Task::none(),
+            },
+            ResolvedA11yAction::Expand { author_id }
+            | ResolvedA11yAction::Collapse { author_id } => {
+                if let Some(slug) = author_id.strip_prefix("hpm.strata.row.")
+                    && let Some(node_id) = self
+                        .snapshot
+                        .strata
+                        .nodes
+                        .iter()
+                        .find(|n| sanitize_id_segment(&n.id) == slug)
+                        .map(|n| n.id.clone())
+                {
+                    return self.update(DesktopMessage::ToggleStrataNode(node_id));
+                }
+                Task::none()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn dispatch_a11y_click(&mut self, author_id: &str) -> Task<DesktopMessage> {
+        match author_id {
+            "hpm.shell.nav-review" => self.update(DesktopMessage::Navigate(Route::Review)),
+            "hpm.shell.nav-fleet" => self.update(DesktopMessage::Navigate(Route::Fleet)),
+            "hpm.shell.nav-score" => self.update(DesktopMessage::Navigate(Route::Score)),
+            "hpm.shell.nav-sentinel" => self.update(DesktopMessage::Navigate(Route::Sentinel)),
+            "hpm.shell.command-palette-trigger" => {
+                self.update(DesktopMessage::SetCommandPalette(true))
+            }
+            "hpm.shell.view-menu-trigger" => self.update(DesktopMessage::ToggleViewMenu),
+            "hpm.shell.inspector-toggle" => self.update(DesktopMessage::ToggleInspector),
+            "hpm.shell.onboarding-demo" => self.update(DesktopMessage::EnterDemoMode),
+            "hpm.shell.onboarding-connect" => self.update(DesktopMessage::ConnectLiveBackend),
+            "hpm.review.export-cta" => self.update(DesktopMessage::HoldToArmPress),
+            "hpm.score.simulate-btn" => self.update(DesktopMessage::RequestSimulation),
+            "hpm.sentinel.pause-policy-btn" => {
+                if let Some(pol) = self.snapshot.sentinel.policies.first() {
+                    let pid = pol.policy_id.clone();
+                    let pos = pol.position_id.clone();
+                    self.update(DesktopMessage::PausePolicy {
+                        policy_id: pid,
+                        position_id: pos,
+                    })
+                } else {
+                    Task::none()
+                }
+            }
+            "hpm.signing.confirm-handoff-btn" => self.update(DesktopMessage::ConfirmSigningExport),
+            "hpm.signing.check-status-btn" => self.update(DesktopMessage::ReconcileHandoffNonce),
+            "hpm.signing.cancel-btn" => self.update(DesktopMessage::CancelHandoff),
+            other => {
+                if let Some(slug) = other.strip_prefix("hpm.strata.row.")
+                    && let Some(node_id) = self
+                        .snapshot
+                        .strata
+                        .nodes
+                        .iter()
+                        .find(|n| sanitize_id_segment(&n.id) == slug)
+                        .map(|n| n.id.clone())
+                {
+                    return self.update(DesktopMessage::SelectStrataNode(node_id));
+                }
+                if let Some(slug) = other.strip_prefix("hpm.fleet.row.")
+                    && let Some(row_id) = self
+                        .snapshot
+                        .fleet
+                        .rows
+                        .iter()
+                        .find(|r| sanitize_id_segment(&r.id) == slug)
+                        .map(|r| r.id.clone())
+                {
+                    return self.update(DesktopMessage::SelectFleetRow(row_id));
+                }
+                if let Some(slug) = other.strip_prefix("hpm.railmap.node.")
+                    && let Some(node_id) = self
+                        .snapshot
+                        .rail_map
+                        .nodes
+                        .iter()
+                        .find(|n| sanitize_id_segment(&n.id) == slug)
+                        .map(|n| n.id.clone())
+                {
+                    return self.update(DesktopMessage::SelectRailNode(node_id));
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// Dispatch a single [`AppCommand`] into the in-process sans-IO [`AppCore`] AND execute all
+    /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
+    pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
+        let output = {
+            let mut guard = self.core.lock();
+            let out = guard.dispatch(cmd);
+            if !out.dirty.is_empty() {
+                self.snapshot = guard.snapshot().clone();
+            }
+            out
+        };
+        self.last_dirty = output.dirty;
+        if self.snapshot.fleet.chain_filter.is_none()
+            && self.snapshot.fleet.search_query.trim().is_empty()
+            && !self.snapshot.fleet.rows.is_empty()
+        {
+            self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
+        }
+        // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
+        if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
+            && (!self.is_sign_gate_armed()
+                || self.hold_to_arm_bound_key != self.current_ready_execution_key())
+        {
+            self.reset_hold_to_arm();
+        }
+        if !output.dirty.is_empty() {
+            self.sync_live_accesskit();
+        }
+        if output.effects.is_empty() {
+            Task::none()
+        } else {
+            self.recorded_effects.clone_from(&output.effects);
+            self.execute_effects(output.effects)
+        }
+    }
+
+    fn execute_effects(&mut self, effects: Vec<AppEffect>) -> Task<DesktopMessage> {
+        let mut tasks = Vec::new();
+        for eff in effects {
+            match eff {
+                AppEffect::CancelRequest { request_seq } => {
+                    if let Some(handle) = self.in_flight_requests.remove(&request_seq) {
+                        handle.abort();
+                    }
+                }
+                AppEffect::RefreshPortfolioSnapshot { request_seq } => {
+                    if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                        continue;
+                    }
+                    let base = self.api_base_url.clone();
+                    let (task, handle) = Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                backend::fetch_live_snapshot(&base)
+                            })
+                            .await
+                            {
+                                Ok(Ok(payload)) => Ok(payload),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => Err(format!("snapshot task failed: {join_err}")),
+                            }
+                        },
+                        move |result| DesktopMessage::LiveSnapshotLoaded {
+                            request_seq,
+                            result,
+                        },
+                    )
+                    .abortable();
+                    self.in_flight_requests.insert(request_seq, handle);
+                    tasks.push(task);
+                }
+                AppEffect::SimulateStrategy {
+                    request_seq,
+                    file_path,
+                    source_blake3_hex,
+                    hcl_source,
+                } => {
+                    if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                        continue;
+                    }
+                    let base = self.api_base_url.clone();
+                    let (task, handle) = Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                backend::simulate_strategy(
+                                    &base,
+                                    request_seq,
+                                    &file_path,
+                                    &source_blake3_hex,
+                                    &hcl_source,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(payload)) => Ok(Box::new(payload)),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => Err(format!("simulation task failed: {join_err}")),
+                            }
+                        },
+                        move |result| DesktopMessage::SimulationFinished {
+                            request_seq,
+                            result,
+                        },
+                    )
+                    .abortable();
+                    self.in_flight_requests.insert(request_seq, handle);
+                    tasks.push(task);
+                }
+                AppEffect::SimulateSentinelExit {
+                    request_seq,
+                    event_id,
+                    policy_id,
+                    chain_id,
+                } => {
+                    if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                        continue;
+                    }
+                    let base = self.api_base_url.clone();
+                    let (task, handle) = Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                backend::simulate_sentinel_exit(
+                                    &base,
+                                    request_seq,
+                                    &event_id,
+                                    &policy_id,
+                                    chain_id,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(payload)) => Ok(Box::new(payload)),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => {
+                                    Err(format!("sentinel exit simulation failed: {join_err}"))
+                                }
+                            }
+                        },
+                        move |result| DesktopMessage::SimulationFinished {
+                            request_seq,
+                            result,
+                        },
+                    )
+                    .abortable();
+                    self.in_flight_requests.insert(request_seq, handle);
+                    tasks.push(task);
+                }
+                AppEffect::FetchHistoryAnalytics {
+                    request_seq,
+                    address,
+                    window_days,
+                } => {
+                    let base = self.api_base_url.clone();
+                    let now_ms = self.snapshot.shell.now_unix_ms;
+                    let (task, handle) = Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                backend::fetch_history_analytics(
+                                    &base,
+                                    request_seq,
+                                    &address,
+                                    window_days,
+                                    now_ms,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(bundle)) => Ok(bundle),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => Err(format!("history query failed: {join_err}")),
+                            }
+                        },
+                        move |result| DesktopMessage::HistoryLoaded {
+                            request_seq,
+                            result,
+                        },
+                    )
+                    .abortable();
+                    self.in_flight_requests.insert(request_seq, handle);
+                    tasks.push(task);
+                }
+                AppEffect::ResyncSseStream { last_event_id } => {
+                    if self.snapshot.shell.operating_mode == OperatingMode::Live {
+                        let base = self.api_base_url.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    backend::poll_sse_events(&base, last_event_id.as_deref())
+                                })
+                                .await
+                                {
+                                    Ok(Ok(res)) => Ok(res),
+                                    Ok(Err(err)) => Err(err.to_string()),
+                                    Err(join_err) => Err(format!("SSE task failed: {join_err}")),
+                                }
+                            },
+                            DesktopMessage::SseEventsReceived,
+                        ));
+                    }
+                }
+                AppEffect::PersistSigningIntent(record) => {
+                    let intent_id = record.intent_id.clone();
+                    let jpath = self.journal_path.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                journal::persist_prepared_intent(&jpath, *record).map(|_| ())
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => {
+                                    Err(format!("signing journal write failed: {join_err}"))
+                                }
+                            }
+                        },
+                        move |result| DesktopMessage::SigningIntentPersistedResult {
+                            intent_id,
+                            result,
+                        },
+                    ));
+                }
+                AppEffect::LaunchExternalWalletHandoff { intent_id, .. } => {
+                    let jpath = self.journal_path.clone();
+                    let now_ms = self.snapshot.shell.now_unix_ms;
+                    if let Some(unsigned) = self.snapshot.review.unsigned_execution.as_ref()
+                        && self.snapshot.review.export_authorization.can_display_qr
+                    {
+                        self.link_qr_payload = unsigned.unsigned_payload_json.clone();
+                        self.link_qr_data =
+                            qr_code::Data::new(self.link_qr_payload.as_bytes()).ok();
+                    }
+                    tasks.push(Task::perform(
+                        async move {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                journal::persist_handoff_launched(&jpath, &intent_id, now_ms)
+                            })
+                            .await;
+                        },
+                        |()| DesktopMessage::Noop,
+                    ));
+                }
+                AppEffect::ReconcileNonceOnChain {
+                    intent_id,
+                    chain_id,
+                    submitter,
+                    nonce,
+                    safe_tx_hash,
+                } => {
+                    let base = self.api_base_url.clone();
+                    let jpath = self.journal_path.clone();
+                    let now_ms = self.snapshot.shell.now_unix_ms;
+                    tasks.push(Task::perform(
+                        async move {
+                            let intent_for_block = intent_id.clone();
+                            let obs = match tokio::task::spawn_blocking(move || {
+                                let obs = backend::reconcile_nonce_on_chain(
+                                    &base,
+                                    &intent_for_block,
+                                    chain_id,
+                                    &submitter,
+                                    nonce,
+                                    safe_tx_hash.as_deref(),
+                                    now_ms,
+                                );
+                                let _ = journal::persist_reconciliation(
+                                    &jpath,
+                                    &intent_for_block,
+                                    &obs,
+                                );
+                                obs
+                            })
+                            .await
+                            {
+                                Ok(obs) => obs,
+                                Err(_) => NonceObservation {
+                                    now_unix_ms: now_ms,
+                                    account: hpm_app_core::AccountNonceObservation::Eoa {
+                                        pending_nonce: nonce,
+                                        tx_at_leased_nonce: None,
+                                    },
+                                    wallet_feedback: hpm_app_core::WalletFeedback::None,
+                                },
+                            };
+                            DesktopMessage::NonceReconciled {
+                                intent_id,
+                                observation: obs,
+                            }
+                        },
+                        |msg| msg,
+                    ));
+                }
+                AppEffect::RequestWave1Resimulation {
+                    saga_id,
+                    dst_chain_id,
+                    dst_block_hash,
+                    actual_delivered_amount_raw,
+                } => {
+                    if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                        continue;
+                    }
+                    let base = self.api_base_url.clone();
+                    let sid = saga_id.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                backend::request_wave1_resimulation(
+                                    &base,
+                                    &sid,
+                                    dst_chain_id,
+                                    &dst_block_hash,
+                                    &actual_delivered_amount_raw,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(receipt)) => Ok(receipt),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => {
+                                    Err(format!("Wave-1 re-sim task failed: {join_err}"))
+                                }
+                            }
+                        },
+                        move |result| DesktopMessage::SagaWave1ResimCompleted { saga_id, result },
+                    ));
+                }
+                AppEffect::PausePolicyRemote {
+                    policy_id,
+                    position_id,
+                    pause_ttl_secs,
+                } => {
+                    let base = self.api_base_url.clone();
+                    let pid = policy_id.clone();
+                    let pos = position_id.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                backend::pause_policy_remote(
+                                    &base,
+                                    &pid,
+                                    pos.as_deref(),
+                                    pause_ttl_secs,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(until_ms)) => Ok(until_ms),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(join_err) => {
+                                    Err(format!("policy pause task failed: {join_err}"))
+                                }
+                            }
+                        },
+                        move |result| DesktopMessage::PolicyPauseResult {
+                            policy_id,
+                            position_id,
+                            result,
+                        },
+                    ));
+                }
+                AppEffect::DisplayLinkPairingQr(qr) => {
+                    if let Ok(json) = serde_json::to_string(&qr) {
+                        self.link_qr_data = qr_code::Data::new(json.as_bytes()).ok();
+                        self.link_qr_payload = json;
+                    }
+                }
+                AppEffect::RequestSameNonceReplacement { .. }
+                | AppEffect::SendLinkHandoff { .. }
+                | AppEffect::UpdateLiveActivity { .. }
+                | AppEffect::PushWatchSnapshot(_)
+                | AppEffect::EmitCompanionHandoff { .. } => {}
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn spawn_sse_poll_task(&self) -> Task<DesktopMessage> {
+        let base = self.api_base_url.clone();
+        let last_id = self.snapshot.shell.last_event_id.clone();
+        Task::perform(
+            async move {
+                match tokio::task::spawn_blocking(move || {
+                    backend::poll_sse_events(&base, last_id.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(res)) => Ok(res),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(join_err) => Err(format!("SSE poll failed: {join_err}")),
+                }
+            },
+            DesktopMessage::SseEventsReceived,
+        )
+    }
+
+    /// Resolve the active [`DesktopTheme`] strictly from `snapshot.shell` and generated 66 tokens.
+    #[must_use]
+    pub fn desktop_theme(&self) -> DesktopTheme {
+        let sh = &self.snapshot.shell;
+        let appearance = match sh.theme {
+            ThemeMode::Dark => GlacierAppearance::Dark,
+            ThemeMode::Light | ThemeMode::System => GlacierAppearance::Light,
+        };
+        let contrast = match sh.contrast {
+            ContrastMode::More => ContrastPreference::More,
+            ContrastMode::Standard => ContrastPreference::Standard,
+        };
+        let cvd = match sh.cvd {
+            CvdMode::Plus => CvdPreference::Plus,
+            CvdMode::Off => CvdPreference::Off,
+        };
+        let transparency = if matches!(contrast, ContrastPreference::More)
+            || matches!(cvd, CvdPreference::Plus)
+            || !self.compositor_blur
+        {
+            TransparencyPreference::Reduce
+        } else {
+            TransparencyPreference::Allow
+        };
+
+        let type_preset = match sh.dynamic_type {
+            DynamicTypeSize::XSmall | DynamicTypeSize::Small => TypeScalePreset::XSmall,
+            DynamicTypeSize::Ax1 | DynamicTypeSize::Ax2 | DynamicTypeSize::Ax3 => {
+                TypeScalePreset::Ax3
+            }
+            DynamicTypeSize::Ax4 | DynamicTypeSize::Ax5 => TypeScalePreset::Ax5,
+            _ => TypeScalePreset::Default,
+        };
+
+        let forced_phase = sh
+            .motion_phase_bps
+            .map(|bps| f32::from(bps.min(10_000)) / 10_000.0);
+        let motion = MotionPolicy {
+            disable_motion: sh.motion_disabled,
+            forced_phase,
+        };
+
+        DesktopTheme::resolve(
+            ThemeConfig {
+                appearance,
+                contrast,
+                cvd,
+                transparency,
+            },
+            DesktopPlatform::current(),
+            self.compositor_blur,
+            type_preset,
+            motion,
+        )
+    }
+
+    /// Compute the deterministic Single-Glow Arbitrator for the current viewport (`<= 1` claimant).
+    #[must_use]
+    pub const fn glow_arbitrator(&self) -> GlowArbitrator {
+        let mut arb = GlowArbitrator::new();
+        if self.snapshot.review.export_authorization.can_launch_wallet {
+            arb.register(GlowClaimant::ArmedSign);
+        }
+        if self.snapshot.saga.active_count > 0 {
+            arb.register(GlowClaimant::LiveNode);
+        }
+        if self.snapshot.rail_map.selected_node_id.is_some()
+            || self.snapshot.strata.selected_node_id.is_some()
+        {
+            arb.register(GlowClaimant::ActiveSelection);
+        }
+        arb
+    }
+
+    /// Project the live [`TrayStatusModel`] strictly from `self.snapshot` (respects `PrivacyMode`).
+    #[must_use]
+    pub fn tray_model(&self) -> TrayStatusModel {
+        let sh = &self.snapshot.shell;
+        let rev = &self.snapshot.review;
+        let sent = &self.snapshot.sentinel;
+        let saga = &self.snapshot.saga;
+        let ho = &self.snapshot.signing_handoff;
+
+        let severity = if sh.connectivity == ConnectivityState::Offline503 {
+            TrayIconSeverity::Offline
+        } else if matches!(rev.verdict, VerdictKind::HazardSlab | VerdictKind::Expired)
+            || matches!(sent.overall_severity, SentinelSeverity::Critical)
+            || (sent.unresolved_count > 0 && sent.overall_severity >= SentinelSeverity::High)
+        {
+            TrayIconSeverity::Critical
+        } else if matches!(rev.verdict, VerdictKind::Caution | VerdictKind::Stale)
+            || sent.unresolved_count > 0
+            || matches!(
+                sent.overall_severity,
+                SentinelSeverity::Caution | SentinelSeverity::High
+            )
+            || saga.awaiting_wave1_count > 0
+        {
+            TrayIconSeverity::Caution
+        } else {
+            TrayIconSeverity::Nominal
+        };
+
+        let saga_summary = saga.sagas.first().map_or_else(
+            || "No active cross-chain sagas".to_owned(),
+            |s| {
+                format!(
+                    "{} · {} -> {} · {}/{}",
+                    s.bridge_protocol,
+                    s.src_chain_label,
+                    s.dst_chain_label,
+                    s.current_confirmations,
+                    s.target_confirmations
+                )
+            },
+        );
+
+        let signing_summary = ho
+            .active_intent
+            .as_ref()
+            .map(|rec| format!("…{} · {}", rec.approval_digest_short, ho.ttl_clock_display));
+
+        let pin_line = format!(
+            "{} · {} · {}s",
+            sh.block_pin.block_display, sh.block_pin.chain_label, sh.block_pin.age_secs
+        );
+
+        let redacted = sh.privacy == PrivacyMode::Redacted;
+        let net_real = self.snapshot.fleet.total_ice_realizable.display.clone();
+
+        TrayStatusModel::build(
+            severity,
+            sent.summary.clone(),
+            saga_summary,
+            net_real.trim(),
+            redacted,
+            signing_summary,
+            rev.export_authorization.can_launch_wallet,
+            pin_line,
+        )
+    }
+
+    /// Return active F4 responsive width class for the current window width.
+    #[must_use]
+    pub fn width_class(&self) -> WidthClass {
+        WidthClass::from_width_px(self.viewport_width_px)
+    }
+
+    /// Returns `true` strictly when [`hpm_app_core::ExportAuthorization::can_launch_wallet`]
+    /// permits external wallet launch (`Live` mode + `SignGateState::Ready` + verified unsigned
+    /// execution + exact caution digest confirmation if required + zero blocking active intent).
+    #[must_use]
+    pub const fn is_sign_gate_armed(&self) -> bool {
+        self.snapshot.review.export_authorization.can_launch_wallet
+    }
+
+    /// Returns `true` when any advisory caution 6-hex confirmation is satisfied (`AppCore` authoritative).
+    #[must_use]
+    pub const fn is_caution_digest_matched(&self) -> bool {
+        self.snapshot.review.export_authorization.caution_confirmed
+    }
+
+    /// Returns `true` if any modal overlay (Handoff, Palette, Tray, View menu, Narrow Inspector) is open.
+    #[must_use]
+    pub fn has_modal_overlay_open(&self) -> bool {
+        self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open
+            || self.snapshot.shell.command_palette == PanelVisibility::Open
+            || self.tray_popover_open
+            || self.view_menu_open
+            || (self.width_class() == WidthClass::Narrow
+                && self.snapshot.shell.inspector == PanelVisibility::Open)
+    }
+
+    fn current_ready_execution_key(&self) -> Option<(String, String)> {
+        match &self.snapshot.review.sign_gate {
+            SignGateState::Ready {
+                execution_id,
+                approval_digest,
+                ..
+            } => Some((execution_id.clone(), approval_digest.clone())),
+            _ => None,
+        }
+    }
+
+    /// Reset all transient `720 ms` Hold-to-Arm timer and two-step fallback fields to idle.
+    pub fn reset_hold_to_arm(&mut self) {
+        self.hold_to_arm_active = false;
+        self.hold_to_arm_started_at = None;
+        self.hold_to_arm_bound_key = None;
+        self.hold_to_arm_progress_bps = 0;
+        self.hold_to_arm_confirm_step = false;
+    }
+
+    /// Deterministically advance an active `720 ms` Hold-to-Arm gesture to monotonic instant `now`.
+    ///
+    /// Never completes unless [`Self::is_sign_gate_armed`] holds and the bound `(execution_id,
+    /// approval_digest)` matches (fail-closed across TTL expiry, hazards, HCL edits, offline state,
+    /// and Demo/WatchOnly/Unconfigured modes).
+    pub fn advance_hold_to_arm_at(&mut self, now: Instant) -> Task<DesktopMessage> {
+        if !self.hold_to_arm_active {
+            return Task::none();
+        }
+        if !self.is_sign_gate_armed()
+            || self.hold_to_arm_bound_key != self.current_ready_execution_key()
+        {
+            self.reset_hold_to_arm();
+            return Task::none();
+        }
+        let Some(started) = self.hold_to_arm_started_at else {
+            self.reset_hold_to_arm();
+            return Task::none();
+        };
+        let elapsed_ms = now.saturating_duration_since(started).as_millis();
+        let hold_ms = u128::from(HOLD_TO_ARM_MS).max(1);
+        let scaled = elapsed_ms.saturating_mul(10_000) / hold_ms;
+        let clamped_bps = u16::try_from(scaled.min(10_000)).unwrap_or(10_000);
+        self.hold_to_arm_progress_bps = clamped_bps;
+        if elapsed_ms >= hold_ms {
+            self.hold_to_arm_active = false;
+            self.hold_to_arm_started_at = None;
+            self.hold_to_arm_bound_key = None;
+            self.hold_to_arm_progress_bps = 10_000;
+            self.hold_to_arm_confirm_step = false;
+            self.arming_revealed = true;
+            return self.update(DesktopMessage::ConfirmSigningExport);
+        }
+        Task::none()
+    }
+
+    /// Build [`HandoffSheetProps`] for the Certificate Preflight / External Signing Handoff modal.
+    ///
+    /// Strictly zero hardcoded fake nonces (`84`), addresses (`0x1111...`), or fallback wallet fields (`P0-05`)!
+    #[must_use]
+    pub fn handoff_sheet_props(&self) -> HandoffSheetProps {
+        let ho = &self.snapshot.signing_handoff;
+        let rev = &self.snapshot.review;
+        let sh = &self.snapshot.shell;
+        let auth = &rev.export_authorization;
+        let is_demo = sh.operating_mode == OperatingMode::DemoLocked;
+
+        let (remaining_secs, digest_hex6) = match &rev.sign_gate {
+            SignGateState::Ready {
+                remaining_secs,
+                approval_digest_short,
+                ..
+            } => (*remaining_secs, approval_digest_short.clone()),
+            SignGateState::Expired { .. } => (0, "000000".to_owned()),
+            _ => {
+                let d = ho
+                    .active_digest_short
+                    .clone()
+                    .or_else(|| {
+                        rev.certificate.as_ref().and_then(|c| {
+                            hpm_app_core::canonical_approval_digest_tail(&c.approval_digest)
+                        })
+                    })
+                    .unwrap_or_else(|| "locked".to_owned());
+                (0, d)
+            }
+        };
+
+        let plan_id_raw = ho
+            .plan_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(rev.plan_id.as_str());
+        let plan_id_display = if plan_id_raw.trim().is_empty() {
+            "\u{2014}".to_owned()
+        } else {
+            abbreviate_hex_id(plan_id_raw)
+        };
+
+        let unsigned_exec = rev.unsigned_execution.as_ref();
+        let wallet_verification = ho.wallet_verification.clone().or_else(|| {
+            unsigned_exec.and_then(|u| u.derive_wallet_verification(ho.preferred_transport))
+        });
+
+        let (intent_id, nonce, from_addr, to_addr, journal_status) =
+            ho.active_intent.as_ref().map_or_else(
+                || {
+                    let status_text = if ho.status_message.trim().is_empty() {
+                        "Preflight inspect only — not yet submitted to wallet".to_owned()
+                    } else {
+                        ho.status_message.clone()
+                    };
+                    (
+                        humanize_intent_id("preview_unsigned"),
+                        unsigned_exec.map(|u| u.nonce),
+                        unsigned_exec.map(|u| abbreviate_hex_id(&u.submitter)),
+                        unsigned_exec.map(|u| abbreviate_hex_id(&u.to)),
+                        status_text,
+                    )
+                },
+                |rec| {
+                    let status_label = humanize_signing_status(rec.status);
+                    let combined_status = if ho.status_message.trim().is_empty()
+                        || ho.status_message.trim() == status_label
+                    {
+                        status_label
+                    } else {
+                        format!("{status_label} · {}", ho.status_message)
+                    };
+                    (
+                        humanize_intent_id(&rec.intent_id),
+                        Some(rec.nonce),
+                        Some(abbreviate_hex_id(&rec.submitter)),
+                        unsigned_exec.map(|u| abbreviate_hex_id(&u.to)),
+                        combined_status,
+                    )
+                },
+            );
+
+        let paired_device = ho.link_session.as_ref().map_or_else(
+            || "Not paired — scan HPM-LINK/1 pairing QR".to_owned(),
+            |d| {
+                format!(
+                    "{} ({} · {})",
+                    d.label,
+                    humanize_platform(&d.platform),
+                    humanize_pairing_state(d.state)
+                )
+            },
+        );
+
+        let sas_display = if self.link_sas_code.trim().is_empty() {
+            String::new()
+        } else {
+            format_visual_sas(&self.link_sas_code)
+        };
+
+        let lock_notice = if is_demo {
+            Some("Offline demo mode: signing and unsigned transaction export are permanently locked; QR shows non-custodial pairing preview only.".to_owned())
+        } else {
+            auth.lock_reason
+                .clone()
+                .or_else(|| rev.sign_gate.recovery_hint().map(ToOwned::to_owned))
+        };
+
+        let (multisig_progress, shelf_life_label) = match &ho.status {
+            Some(SigningIntentStatus::CollectingSignatures {
+                signed_count,
+                threshold,
+                shelf_life_unix_ms,
+            }) => {
+                let rem_mins = shelf_life_unix_ms.saturating_sub(sh.now_unix_ms) / 60_000;
+                (
+                    Some((*signed_count, *threshold)),
+                    Some(format!("{rem_mins}m left")),
+                )
+            }
+            Some(
+                SigningIntentStatus::SignatureObserved {
+                    signed_count,
+                    threshold,
+                }
+                | SigningIntentStatus::ThresholdMet {
+                    signed_count,
+                    threshold,
+                },
+            ) => (Some((*signed_count, *threshold)), None),
+            _ => (None, None),
+        };
+
+        let show_pairing_qr = is_demo || ho.link_session.is_some();
+
+        HandoffSheetProps {
+            intent_id_short: intent_id,
+            sas_code: sas_display,
+            qr_payload: self.link_qr_payload.clone(),
+            plan_id_display,
+            approval_digest_hex6: digest_hex6,
+            transport_label: ho.preferred_transport.display_name().to_owned(),
+            chain_label: sh.block_pin.chain_label.clone(),
+            paired_device,
+            from_address: from_addr,
+            to_address: to_addr,
+            nonce,
+            journal_status,
+            remaining_secs,
+            total_secs: 120,
+            can_dispatch: auth.can_launch_wallet,
+            can_export_unsigned_json: auth.can_export_unsigned_json,
+            can_display_qr: auth.can_display_qr,
+            show_pairing_qr,
+            has_active_intent: ho.active_intent.is_some(),
+            can_dismiss: ho.can_dismiss,
+            retry_block_reason: ho.retry_block_reason.clone(),
+            lock_notice,
+            wallet_verification,
+            co_signer_brief: ho.co_signer_brief.clone(),
+            signer_chips: ho.signer_chips.clone(),
+            multisig_progress,
+            shelf_life_label,
+            show_raw_payload: self.handoff_show_raw_payload,
+            unsigned_payload_json: if auth.can_export_unsigned_json {
+                unsigned_exec.map(|u| u.unsigned_payload_json.clone())
+            } else {
+                None
+            },
+            privacy_redacted: sh.privacy == PrivacyMode::Redacted,
+            unsigned_json_copied: self.unsigned_json_copied,
+        }
+    }
+
+    /// Apply one [`DesktopMessage`] through [`AppCore`] and return any resulting async [`Task`]s.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive single-dispatch Elm reducer covering all 8 routes, modals, and async effect completions"
+    )]
+    pub fn update(&mut self, msg: DesktopMessage) -> Task<DesktopMessage> {
+        match msg {
+            DesktopMessage::Noop => Task::none(),
+            DesktopMessage::Navigate(route) => {
+                self.tray_popover_open = false;
+                self.view_menu_open = false;
+                self.show_onboarding = false;
+                self.palette_selected_index = 0;
+                self.reset_hold_to_arm();
+                let t1 = self.dispatch_core(AppCommand::SetCommandPalette {
+                    visibility: PanelVisibility::Closed,
+                });
+                let t2 = self.dispatch_core(AppCommand::Navigate { route });
+                Task::batch([t1, t2])
+            }
+            DesktopMessage::ToggleSidebar => {
+                self.sidebar_preferred_open = !self.sidebar_open;
+                self.sidebar_open = self.sidebar_preferred_open;
+                self.sidebar_collapsed = !self.sidebar_open;
+                self.view_menu_open = false;
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::ToggleInspector => {
+                self.view_menu_open = false;
+                self.tray_popover_open = false;
+                let next = match self.snapshot.shell.inspector {
+                    PanelVisibility::Open => PanelVisibility::Closed,
+                    PanelVisibility::Closed => PanelVisibility::Open,
+                };
+                // F4: 1180–1439px auto-hide sidebar whenever inspector opens
+                if next == PanelVisibility::Open && self.width_class() == WidthClass::Compact13 {
+                    self.sidebar_open = false;
+                    self.sidebar_collapsed = true;
+                } else if next == PanelVisibility::Closed
+                    && self.width_class() != WidthClass::Narrow
+                {
+                    self.sidebar_open = self.sidebar_preferred_open;
+                    self.sidebar_collapsed = !self.sidebar_open;
+                }
+                self.dispatch_core(AppCommand::SetInspector { visibility: next })
+            }
+            DesktopMessage::ToggleViewMenu => {
+                self.tray_popover_open = false;
+                self.reset_hold_to_arm();
+                self.view_menu_open = !self.view_menu_open;
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::DismissOverlays => {
+                // Single-layer modal stack pop (`P1-15`): Esc dismisses ONLY the topmost active overlay!
+                self.reset_hold_to_arm();
+                if self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open {
+                    if !self.snapshot.signing_handoff.can_dismiss {
+                        return Task::none();
+                    }
+                    self.handoff_show_raw_payload = false;
+                    self.arming_revealed = false;
+                    return self.dispatch_core(AppCommand::SetSigningSheetVisibility {
+                        visibility: PanelVisibility::Closed,
+                    });
+                }
+                if self.snapshot.shell.command_palette == PanelVisibility::Open {
+                    self.palette_selected_index = 0;
+                    return self.dispatch_core(AppCommand::SetCommandPalette {
+                        visibility: PanelVisibility::Closed,
+                    });
+                }
+                if self.tray_popover_open {
+                    self.tray_popover_open = false;
+                    self.sync_live_accesskit();
+                    return Task::none();
+                }
+                if self.view_menu_open {
+                    self.view_menu_open = false;
+                    self.sync_live_accesskit();
+                    return Task::none();
+                }
+                if self.width_class() == WidthClass::Narrow
+                    && self.snapshot.shell.inspector == PanelVisibility::Open
+                {
+                    return self.dispatch_core(AppCommand::SetInspector {
+                        visibility: PanelVisibility::Closed,
+                    });
+                }
+                if self.arming_revealed {
+                    self.arming_revealed = false;
+                    self.sync_live_accesskit();
+                }
+                Task::none()
+            }
+            DesktopMessage::WindowResized(w) => {
+                self.viewport_width_px = w.max(640.0);
+                match self.width_class() {
+                    WidthClass::Compact13
+                        if self.snapshot.shell.inspector == PanelVisibility::Open =>
+                    {
+                        self.sidebar_open = false;
+                        self.sidebar_collapsed = true;
+                    }
+                    WidthClass::Wide => {
+                        self.sidebar_open = self.sidebar_preferred_open;
+                        self.sidebar_collapsed = !self.sidebar_open;
+                    }
+                    _ => {}
+                }
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::WindowUnfocused => {
+                // Cancel any active Hold-to-Arm gesture immediately on window blur (`P0-09`)!
+                self.reset_hold_to_arm();
+                Task::none()
+            }
+            DesktopMessage::FocusNextWidget => operation::focus_next(),
+            DesktopMessage::FocusPreviousWidget => operation::focus_previous(),
+            DesktopMessage::RouteStepSelection(delta) => self.handle_route_step_selection(delta),
+            DesktopMessage::RouteActivateSelection => self.handle_route_activate_selection(),
+
+            // --- Onboarding & Operational Provenance (`P0-01`) ---
+            DesktopMessage::SetOnboardingVisible(visible) => {
+                self.view_menu_open = false;
+                self.tray_popover_open = false;
+                if visible {
+                    self.reset_hold_to_arm();
+                }
+                self.show_onboarding = visible;
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::SetOnboardingStage(stage) => {
+                self.show_onboarding = true;
+                let t1 = self.dispatch_core(AppCommand::SetOnboardingStage { stage });
+                if stage == OnboardingStage::DiscoveringLocalNode {
+                    let t2 = self.update(DesktopMessage::ProbeLocalBackend);
+                    return Task::batch([t1, t2]);
+                }
+                t1
+            }
+            DesktopMessage::OnboardingAddressChanged(addr) => {
+                self.onboarding_watch_address = addr;
+                Task::none()
+            }
+            DesktopMessage::SubmitOnboardingWatchAddress => {
+                let addr = self.onboarding_watch_address.trim().to_owned();
+                if addr.is_empty() {
+                    return Task::none();
+                }
+                self.history_address_input.clone_from(&addr);
+                self.history_export_csv = None;
+                self.history_export_json = None;
+                let valid = is_valid_evm_address(&addr);
+                let t1 = self.dispatch_core(AppCommand::SetWatchOnlyAddress { address: addr });
+                if valid {
+                    self.show_onboarding = false;
+                    let t2 = self.dispatch_core(AppCommand::Navigate {
+                        route: Route::History,
+                    });
+                    return Task::batch([t1, t2]);
+                }
+                t1
+            }
+            DesktopMessage::OnboardingApiUrlChanged(url) => {
+                self.onboarding_api_url = url;
+                self.backend_probe_status = BackendProbeStatus::Idle;
+                Task::none()
+            }
+            DesktopMessage::ProbeLocalBackend => {
+                let target = self.onboarding_api_url.trim().to_owned();
+                if let Err(err) = ParsedHttpUrl::parse(&target) {
+                    self.backend_probe_status = BackendProbeStatus::Unreachable(err.to_string());
+                    return Task::none();
+                }
+                self.backend_probe_status = BackendProbeStatus::Probing;
+                Task::perform(
+                    async move {
+                        match tokio::task::spawn_blocking(move || backend::probe_health(&target))
+                            .await
+                        {
+                            Ok(Ok(info)) => Ok(info),
+                            Ok(Err(err)) => Err(err.to_string()),
+                            Err(join_err) => Err(format!("probe task failed: {join_err}")),
+                        }
+                    },
+                    DesktopMessage::BackendProbeFinished,
+                )
+            }
+            DesktopMessage::BackendProbeFinished(res) => {
+                match res {
+                    Ok(info) => {
+                        self.backend_probe_status = BackendProbeStatus::Healthy(info);
+                    }
+                    Err(detail) => {
+                        self.backend_probe_status = BackendProbeStatus::Unreachable(detail);
+                    }
+                }
+                Task::none()
+            }
+            DesktopMessage::ConnectLiveBackend => {
+                let target = self
+                    .onboarding_api_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_owned();
+                if let Err(err) = ParsedHttpUrl::parse(&target) {
+                    self.backend_probe_status = BackendProbeStatus::Unreachable(err.to_string());
+                    return Task::none();
+                }
+                self.api_base_url.clone_from(&target);
+                self.show_onboarding = false;
+                self.link_qr_payload.clear();
+                self.link_qr_data = None;
+                self.link_sas_code.clear();
+                self.history_export_csv = None;
+                self.history_export_json = None;
+                let t1 = self.dispatch_core(AppCommand::ConnectLiveBackend {
+                    api_base_url: target,
+                });
+                self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                let t2 = self.spawn_sse_poll_task();
+                Task::batch([t1, t2])
+            }
+            DesktopMessage::EnterDemoMode => {
+                self.view_menu_open = false;
+                self.tray_popover_open = false;
+                self.show_onboarding = false;
+                self.reset_hold_to_arm();
+                self.history_export_csv = None;
+                self.history_export_json = None;
+                let t1 = self.dispatch_core(AppCommand::EnterDemoMode);
+                let (qr, qr_data, sas) = {
+                    let mut guard = self.core.lock();
+                    let primed = prime_demo_link_pairing(&mut guard, &self.api_base_url);
+                    self.snapshot = guard.snapshot().clone();
+                    primed
+                };
+                self.link_qr_payload = qr;
+                self.link_qr_data = qr_data;
+                self.link_sas_code = sas;
+                self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.history_address_input = self.snapshot.history.queried_address.clone();
+                self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
+                self.fleet_selected_row_id = self.snapshot.fleet.rows.first().map(|r| r.id.clone());
+                self.sync_live_accesskit();
+                t1
+            }
+            DesktopMessage::ExitDemoMode => {
+                self.view_menu_open = false;
+                self.tray_popover_open = false;
+                self.reset_hold_to_arm();
+                self.link_qr_payload.clear();
+                self.link_qr_data = None;
+                self.link_sas_code.clear();
+                self.history_export_csv = None;
+                self.history_export_json = None;
+                let t = self.dispatch_core(AppCommand::ExitDemoMode);
+                self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
+                self.history_address_input.clear();
+                self.all_known_chains.clear();
+                self.fleet_selected_row_id = None;
+                self.show_onboarding = true;
+                self.sync_live_accesskit();
+                t
+            }
+            DesktopMessage::RefreshLiveSnapshot => self.dispatch_core(AppCommand::RefreshSnapshot),
+
+            // --- Appearance & Preferences ---
+            DesktopMessage::SetThemeMode(theme) => {
+                self.dispatch_core(AppCommand::SetTheme { theme })
+            }
+            DesktopMessage::ToggleTheme => {
+                let next = match self.snapshot.shell.theme {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light | ThemeMode::System => ThemeMode::Dark,
+                };
+                self.dispatch_core(AppCommand::SetTheme { theme: next })
+            }
+            DesktopMessage::ToggleCvd => {
+                let next = match self.snapshot.shell.cvd {
+                    CvdMode::Off => CvdMode::Plus,
+                    CvdMode::Plus => CvdMode::Off,
+                };
+                self.dispatch_core(AppCommand::SetCvd { cvd: next })
+            }
+            DesktopMessage::ToggleContrast => {
+                let next = match self.snapshot.shell.contrast {
+                    ContrastMode::Standard => ContrastMode::More,
+                    ContrastMode::More => ContrastMode::Standard,
+                };
+                self.dispatch_core(AppCommand::SetContrast { contrast: next })
+            }
+            DesktopMessage::TogglePrivacy => self.dispatch_core(AppCommand::TogglePrivacyMode),
+            DesktopMessage::ToggleLocale => {
+                let next = match self.snapshot.shell.locale {
+                    Locale::EnUs => Locale::DeCh,
+                    Locale::DeCh | Locale::Pseudo => Locale::EnUs,
+                };
+                self.dispatch_core(AppCommand::SetLocale { locale: next })
+            }
+            DesktopMessage::LoadDemoScenario(scenario) => {
+                self.view_menu_open = false;
+                self.arming_revealed = false;
+                self.co_signer_copied = false;
+                self.unsigned_json_copied = false;
+                self.digest_confirm_input.clear();
+                self.digest_input_warning = None;
+                self.reset_hold_to_arm();
+                self.dispatch_core(AppCommand::LoadDemoScenario { scenario })
+            }
+            DesktopMessage::SetCommandPalette(open) => {
+                self.tray_popover_open = false;
+                self.view_menu_open = false;
+                if open {
+                    self.reset_hold_to_arm();
+                }
+                self.palette_selected_index = 0;
+                let t1 = self.dispatch_core(AppCommand::SetCommandPalette {
+                    visibility: if open {
+                        PanelVisibility::Open
+                    } else {
+                        PanelVisibility::Closed
+                    },
+                });
+                if open {
+                    let t2 = operation::focus(Id::new(PALETTE_SEARCH_INPUT_ID));
+                    return Task::batch([t1, t2]);
+                }
+                t1
+            }
+            DesktopMessage::UpdatePaletteQuery(query) => {
+                self.palette_selected_index = 0;
+                self.dispatch_core(AppCommand::UpdateCommandPaletteQuery { query })
+            }
+            DesktopMessage::PaletteMoveSelection(delta) => {
+                let entries = crate::shell::build_palette_entries(self);
+                let count =
+                    filter_palette_entries(&entries, &self.snapshot.shell.command_palette_query)
+                        .len()
+                        .min(MAX_PALETTE_RESULTS);
+                if count == 0 {
+                    self.palette_selected_index = 0;
+                    return Task::none();
+                }
+                let cur = self.palette_selected_index % count;
+                let step = usize::from(delta.unsigned_abs()) % count;
+                if delta < 0 {
+                    self.palette_selected_index = (cur + count - step) % count;
+                } else if delta > 0 {
+                    self.palette_selected_index = (cur + step) % count;
+                }
+                let denom = count.saturating_sub(1).max(1);
+                let rel_y = f32::from(u16::try_from(self.palette_selected_index).unwrap_or(0))
+                    / f32::from(u16::try_from(denom).unwrap_or(1));
+                operation::snap_to(
+                    Id::new(PALETTE_SCROLL_ID),
+                    operation::RelativeOffset {
+                        x: None,
+                        y: Some(rel_y),
+                    },
+                )
+            }
+            DesktopMessage::PaletteConfirmSelection => {
+                let idx = self.palette_selected_index;
+                self.update(DesktopMessage::PaletteActivateIndex(idx))
+            }
+            DesktopMessage::PaletteActivateIndex(idx) => {
+                if self.snapshot.shell.command_palette != PanelVisibility::Open {
+                    return Task::none();
+                }
+                let entries = crate::shell::build_palette_entries(self);
+                let matches =
+                    filter_palette_entries(&entries, &self.snapshot.shell.command_palette_query);
+                let visible_len = matches.len().min(MAX_PALETTE_RESULTS);
+                if visible_len == 0 {
+                    return Task::none();
+                }
+                let safe_idx = idx.min(visible_len.saturating_sub(1));
+                if let Some(action) = matches.get(safe_idx).map(|entry| entry.action.clone()) {
+                    self.palette_selected_index = 0;
+                    let t1 = self.dispatch_core(AppCommand::SetCommandPalette {
+                        visibility: PanelVisibility::Closed,
+                    });
+                    let t2 = self.update(action);
+                    return Task::batch([t1, t2]);
+                }
+                Task::none()
+            }
+            DesktopMessage::ToggleTrayPopover => {
+                self.view_menu_open = false;
+                self.reset_hold_to_arm();
+                self.tray_popover_open = !self.tray_popover_open;
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::RunTrayAction(action) => {
+                self.tray_popover_open = false;
+                match action {
+                    TrayAction::OpenReviewDesk => {
+                        self.update(DesktopMessage::Navigate(Route::Review))
+                    }
+                    TrayAction::OpenSentinel => {
+                        self.update(DesktopMessage::Navigate(Route::Sentinel))
+                    }
+                    TrayAction::OpenSagas => self.update(DesktopMessage::Navigate(Route::Sagas)),
+                    TrayAction::OpenPhoneHandoff => {
+                        self.update(DesktopMessage::OpenCertificateInspect)
+                    }
+                    TrayAction::TogglePrivacyRedaction => {
+                        self.dispatch_core(AppCommand::TogglePrivacyMode)
+                    }
+                }
+            }
+            DesktopMessage::ClockTick => {
+                if self.clock_is_frozen {
+                    return Task::none();
+                }
+                let now_ms = if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                    // Never jump from deterministic fixture epoch to host wall clock (`P1-06`)!
+                    self.snapshot.shell.now_unix_ms.saturating_add(1_000)
+                } else if let (Some(anchor_srv), Some(anchor_mono)) = (
+                    self.snapshot.shell.clock_anchor_server_ms,
+                    self.snapshot.shell.clock_anchor_monotonic_ms,
+                ) {
+                    let mono_now = u64::try_from(self.monotonic_boot.elapsed().as_millis())
+                        .unwrap_or(u64::MAX);
+                    anchor_srv.saturating_add(mono_now.saturating_sub(anchor_mono))
+                } else {
+                    host_unix_ms()
+                };
+                let t = self.dispatch_core(AppCommand::Tick {
+                    now_unix_ms: now_ms,
+                });
+                if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
+                    && !self.is_sign_gate_armed()
+                {
+                    self.reset_hold_to_arm();
+                }
+                t
+            }
+            DesktopMessage::SsePollTick => {
+                if self.snapshot.shell.operating_mode == OperatingMode::Live {
+                    self.spawn_sse_poll_task()
+                } else {
+                    Task::none()
+                }
+            }
+            DesktopMessage::ClearBanner => self.dispatch_core(AppCommand::ClearStatusBanner),
+
+            // --- Async Effect Completions ---
+            DesktopMessage::JournalBootLoaded(res) => match res {
+                Ok(intents) if !intents.is_empty() => {
+                    self.dispatch_core(AppCommand::RestorePendingIntents { intents })
+                }
+                Ok(_) | Err(_) => Task::none(),
+            },
+            DesktopMessage::LiveSnapshotLoaded {
+                request_seq,
+                result,
+            } => {
+                self.in_flight_requests.remove(&request_seq);
+                match result {
+                    Ok(payload) => {
+                        let server_ms = payload.server_now_unix_ms;
+                        let mono_ms =
+                            u64::try_from(self.monotonic_boot.elapsed().as_millis()).unwrap_or(0);
+                        let t1 = self.dispatch_core(AppCommand::SyncClock {
+                            server_now_unix_ms: server_ms,
+                            monotonic_elapsed_ms: mono_ms,
+                        });
+                        let t2 =
+                            self.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(payload)));
+                        Task::batch([t1, t2])
+                    }
+                    Err(reason) => self.dispatch_core(AppCommand::DisconnectBackend { reason }),
+                }
+            }
+            DesktopMessage::SimulationFinished {
+                request_seq,
+                result,
+            } => {
+                self.in_flight_requests.remove(&request_seq);
+                self.unsigned_json_copied = false;
+                match result {
+                    Ok(payload) => self.dispatch_core(AppCommand::SimulationCompleted(payload)),
+                    Err(detail) => self.dispatch_core(AppCommand::SimulationFailed {
+                        request_seq,
+                        detail,
+                    }),
+                }
+            }
+            DesktopMessage::HistoryLoaded {
+                request_seq,
+                result,
+            } => {
+                self.in_flight_requests.remove(&request_seq);
+                match result {
+                    Ok(bundle) => {
+                        let addr = bundle.payload.address.clone();
+                        let csv = bundle.reconciliation_csv;
+                        let json = bundle.reconciliation_json;
+                        let t = self.dispatch_core(AppCommand::HistoryQueryCompleted(Box::new(
+                            bundle.payload,
+                        )));
+                        if self.snapshot.history.query_status == HistoryQueryStatus::Loaded
+                            && self
+                                .snapshot
+                                .history
+                                .completed_address
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&addr))
+                        {
+                            self.history_export_csv = Some((addr.clone(), csv));
+                            self.history_export_json = Some((addr, json));
+                        }
+                        t
+                    }
+                    Err(detail) => {
+                        self.history_export_csv = None;
+                        self.history_export_json = None;
+                        self.dispatch_core(AppCommand::HistoryQueryFailed {
+                            request_seq,
+                            detail,
+                        })
+                    }
+                }
+            }
+            DesktopMessage::SigningIntentPersistedResult { intent_id, result } => match result {
+                Ok(()) => self.dispatch_core(AppCommand::SigningIntentPersisted { intent_id }),
+                Err(detail) => {
+                    self.dispatch_core(AppCommand::SigningIntentPersistFailed { intent_id, detail })
+                }
+            },
+            DesktopMessage::NonceReconciled {
+                intent_id,
+                observation,
+            } => self.dispatch_core(AppCommand::ReconcileSigningIntent {
+                intent_id,
+                observation: Box::new(observation),
+            }),
+            DesktopMessage::PolicyPauseResult {
+                policy_id,
+                position_id,
+                result,
+            } => match result {
+                Ok(paused_until_unix_ms) => self.dispatch_core(AppCommand::PolicyPauseConfirmed {
+                    policy_id,
+                    position_id,
+                    paused_until_unix_ms,
+                }),
+                Err(reason) => self.dispatch_core(AppCommand::PolicyPauseFailed {
+                    policy_id,
+                    position_id,
+                    reason,
+                }),
+            },
+            DesktopMessage::SagaWave1ResimCompleted { saga_id, result } => match result {
+                Ok(receipt) => self.dispatch_core(AppCommand::SagaRecordWave1Resim {
+                    saga_id,
+                    receipt: Box::new(receipt),
+                }),
+                Err(_err) => Task::none(),
+            },
+            DesktopMessage::SseEventsReceived(res) => match res {
+                Ok(poll) => {
+                    let mut tasks = Vec::new();
+                    for ev in poll.events {
+                        match ev.event.as_str() {
+                            "stream.resync_required" => {
+                                tasks.push(self.dispatch_core(
+                                    AppCommand::SseStreamResyncRequired { reason: ev.data },
+                                ));
+                            }
+                            "heartbeat" => {
+                                let ts = serde_json::from_str::<serde_json::Value>(&ev.data)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("unix_ms").and_then(serde_json::Value::as_u64)
+                                    })
+                                    .unwrap_or_else(host_unix_ms);
+                                tasks.push(self.dispatch_core(AppCommand::RecordHeartbeat {
+                                    observed_at_unix_ms: ts,
+                                }));
+                            }
+                            "block.head" => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.data) {
+                                    let chain_id = v
+                                        .get("chain_id")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .unwrap_or(self.snapshot.shell.block_pin.chain_id);
+                                    let block_number = v
+                                        .get("block_number")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .unwrap_or(0);
+                                    let block_hash = v
+                                        .get("block_hash")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let lag_ms = v
+                                        .get("lag_ms")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .unwrap_or(0);
+                                    if block_number > 0 {
+                                        tasks.push(self.dispatch_core(
+                                            AppCommand::BlockHeadObserved {
+                                                chain_id,
+                                                block_number,
+                                                block_hash,
+                                                observed_at_unix_ms: host_unix_ms(),
+                                                lag_ms,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                            "positions.updated" | "saga.updated" => {
+                                tasks.push(self.dispatch_core(AppCommand::RefreshSnapshot));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Task::batch(tasks)
+                }
+                Err(_) => Task::none(),
+            },
+
+            // --- Review Desk & Signing (`P0-04`, `P0-05`, `P0-06`) ---
+            DesktopMessage::UpdateDigestInput(val) => {
+                let stripped = val.trim().trim_start_matches("0x").trim_start_matches("0X");
+                let had_invalid = stripped.chars().any(|c| !c.is_ascii_hexdigit());
+                let cleaned: String = stripped
+                    .chars()
+                    .filter(char::is_ascii_hexdigit)
+                    .take(6)
+                    .collect();
+                self.digest_input_warning = if had_invalid {
+                    Some("Enter hex characters 0–9, a–f only (6 characters).".to_owned())
+                } else {
+                    None
+                };
+                self.digest_confirm_input.clone_from(&cleaned);
+                self.reset_hold_to_arm();
+                self.dispatch_core(AppCommand::UpdateDigestInput { input: cleaned })
+            }
+            DesktopMessage::HoldToArmPress => {
+                if !self.is_sign_gate_armed() {
+                    self.reset_hold_to_arm();
+                    return Task::none();
+                }
+                let bound = self.current_ready_execution_key();
+                if self.snapshot.shell.motion_disabled {
+                    // Reduced-motion accessible single-press two-step confirmation
+                    // ("Arm export" -> "Confirm handoff", zero timed hold needed!).
+                    if self.hold_to_arm_confirm_step && self.hold_to_arm_bound_key == bound {
+                        self.hold_to_arm_active = false;
+                        self.hold_to_arm_started_at = None;
+                        self.hold_to_arm_bound_key = None;
+                        self.hold_to_arm_progress_bps = 10_000;
+                        self.hold_to_arm_confirm_step = false;
+                        self.arming_revealed = true;
+                        return self.update(DesktopMessage::ConfirmSigningExport);
+                    }
+                    self.hold_to_arm_active = false;
+                    self.hold_to_arm_started_at = None;
+                    self.hold_to_arm_bound_key = bound;
+                    self.hold_to_arm_progress_bps = 5_000;
+                    self.hold_to_arm_confirm_step = true;
+                    self.arming_revealed = true;
+                    self.sync_live_accesskit();
+                } else if !self.hold_to_arm_active {
+                    self.hold_to_arm_active = true;
+                    self.hold_to_arm_started_at = Some(Instant::now());
+                    self.hold_to_arm_bound_key = bound;
+                    self.hold_to_arm_progress_bps = 0;
+                    self.hold_to_arm_confirm_step = false;
+                }
+                Task::none()
+            }
+            DesktopMessage::HoldToArmRelease => {
+                if !(self.snapshot.shell.motion_disabled && self.hold_to_arm_confirm_step)
+                    && self.hold_to_arm_active
+                {
+                    self.reset_hold_to_arm();
+                }
+                Task::none()
+            }
+            DesktopMessage::HoldToArmTick => self.advance_hold_to_arm_at(Instant::now()),
+            DesktopMessage::CancelHoldToArm => {
+                self.arming_revealed = false;
+                self.reset_hold_to_arm();
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::CopyUnsignedJson => {
+                if !self
+                    .snapshot
+                    .review
+                    .export_authorization
+                    .can_export_unsigned_json
+                {
+                    return Task::none();
+                }
+                let Some(unsigned) = self.snapshot.review.unsigned_execution.as_ref() else {
+                    return Task::none();
+                };
+                self.unsigned_json_copied = true;
+                clipboard::write(unsigned.unsigned_payload_json.clone())
+            }
+            DesktopMessage::CopyCoSignerBrief => {
+                let Some(brief) = self.snapshot.signing_handoff.co_signer_brief.as_ref() else {
+                    return Task::none();
+                };
+                self.co_signer_copied = true;
+                let text_payload = format!(
+                    "HPM Safe Co-Signer Brief\nSummary: {}\nSafe URL: {}\nSafe Nonce: #{}\nsafeTxHash: {}\nDomain Hash: {}\nMessage Hash: {}",
+                    brief.plain_summary,
+                    brief.safe_url,
+                    brief.fixed_nonce,
+                    brief.safe_tx_hash,
+                    brief.domain_hash,
+                    brief.message_hash
+                );
+                clipboard::write(text_payload)
+            }
+            DesktopMessage::ReplaceMultisigAtNonce(nonce) => {
+                self.co_signer_copied = false;
+                self.reset_hold_to_arm();
+                if let Some(intent) = self.snapshot.signing_handoff.active_intent.as_ref() {
+                    let intent_id = intent.intent_id.clone();
+                    return self.dispatch_core(AppCommand::ReplaceAtSameNonce {
+                        intent_id,
+                        reason: format!("Operator requested replacement at Safe nonce #{nonce}"),
+                    });
+                }
+                Task::none()
+            }
+            DesktopMessage::RequestSimulation => {
+                self.reset_hold_to_arm();
+                self.unsigned_json_copied = false;
+                let t1 = self.dispatch_core(AppCommand::RequestSimulation);
+                if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                    let scen = self.snapshot.review.active_scenario;
+                    let t2 = self.dispatch_core(AppCommand::LoadDemoScenario { scenario: scen });
+                    return Task::batch([t1, t2]);
+                }
+                t1
+            }
+            DesktopMessage::OpenCertificateInspect => {
+                // Strictly read-only preflight inspection (`P0-04`) — NEVER auto-dispatches `InitiateSigningHandoff`!
+                self.tray_popover_open = false;
+                self.view_menu_open = false;
+                self.dispatch_core(AppCommand::SetSigningSheetVisibility {
+                    visibility: PanelVisibility::Open,
+                })
+            }
+            DesktopMessage::ConfirmSigningExport => {
+                // Confirmed signing export (`P0-04`, `P0-05`): strictly gated on `ExportAuthorization::can_launch_wallet`
+                // and derives EVERY parameter exclusively from `VerifiedUnsignedExecution`!
+                if !self.snapshot.review.export_authorization.can_launch_wallet {
+                    return Task::none();
+                }
+                let Some(unsigned) = self.snapshot.review.unsigned_execution.clone() else {
+                    return Task::none();
+                };
+                if !unsigned.is_complete_and_valid() {
+                    return Task::none();
+                }
+                let transport = self.snapshot.signing_handoff.preferred_transport;
+                let wallet_name = match transport {
+                    ExternalSignerTransport::WalletConnectV2 => "WalletConnect v2".to_owned(),
+                    ExternalSignerTransport::DesktopEip6963Bridge => {
+                        "Desktop Browser Wallet".to_owned()
+                    }
+                    ExternalSignerTransport::Erc4527AirGapQr => "Air-Gap Hardware QR".to_owned(),
+                    ExternalSignerTransport::ExternalHardwareBridge => {
+                        "Hardware Companion".to_owned()
+                    }
+                    ExternalSignerTransport::PasskeySafeCosigner => {
+                        "Passkey Safe Co-Signer".to_owned()
+                    }
+                    ExternalSignerTransport::CrossDeviceHpmLink => {
+                        "Paired Companion (HPM-LINK/1)".to_owned()
+                    }
+                };
+                self.dispatch_core(AppCommand::InitiateSigningHandoff(Box::new(
+                    InitiateHandoffParams {
+                        transport,
+                        wallet_name,
+                        nonce: unsigned.nonce,
+                        safe_tx_hash: unsigned.safe_tx_hash,
+                        expected_calldata_keccak: unsigned.calldata_keccak,
+                        max_fee_ceiling_wei: unsigned.max_fee_ceiling_wei,
+                        gas_ceiling: unsigned.gas_ceiling,
+                    },
+                )))
+            }
+            DesktopMessage::CloseHandoffSheet => {
+                if !self.snapshot.signing_handoff.can_dismiss {
+                    return Task::none();
+                }
+                self.handoff_show_raw_payload = false;
+                self.reset_hold_to_arm();
+                self.dispatch_core(AppCommand::SetSigningSheetVisibility {
+                    visibility: PanelVisibility::Closed,
+                })
+            }
+            DesktopMessage::ToggleHandoffRawPayload => {
+                self.handoff_show_raw_payload = !self.handoff_show_raw_payload;
+                Task::none()
+            }
+            DesktopMessage::ReconcileHandoffNonce => {
+                // Honest on-chain reconciliation (`P0-06`) — NEVER fabricates WalletFeedback::Abandoned!
+                if let Some(intent) = self.snapshot.signing_handoff.active_intent.as_ref() {
+                    let intent_id = intent.intent_id.clone();
+                    return self
+                        .dispatch_core(AppCommand::RequestSigningReconciliation { intent_id });
+                }
+                Task::none()
+            }
+            DesktopMessage::CancelHandoff => {
+                if !self.snapshot.signing_handoff.can_dismiss {
+                    return Task::none();
+                }
+                if let Some(intent) = self.snapshot.signing_handoff.active_intent.clone() {
+                    self.dispatch_core(AppCommand::CancelSigningHandoff {
+                        intent_id: intent.intent_id,
+                    })
+                } else {
+                    self.dispatch_core(AppCommand::SetSigningSheetVisibility {
+                        visibility: PanelVisibility::Closed,
+                    })
+                }
+            }
+
+            // --- Rail Map ---
+            DesktopMessage::SelectRailNode(node_id) => {
+                let t1 = self.dispatch_core(AppCommand::SelectRailNode {
+                    node_id: Some(node_id),
+                });
+                let t2 = self.dispatch_core(AppCommand::SetInspector {
+                    visibility: PanelVisibility::Open,
+                });
+                Task::batch([t1, t2])
+            }
+            DesktopMessage::ZoomRailMap(delta) => {
+                self.rail_zoom = (self.rail_zoom + delta).clamp(0.4, 1.8);
+                Task::none()
+            }
+            DesktopMessage::ResetRailZoom => {
+                self.rail_zoom = 1.0;
+                Task::none()
+            }
+
+            // --- Strata ---
+            DesktopMessage::ToggleStrataNode(node_id) => {
+                self.dispatch_core(AppCommand::ToggleStrataNode { node_id })
+            }
+            DesktopMessage::SelectStrataNode(node_id) => {
+                self.dispatch_core(AppCommand::SelectStrataNode {
+                    node_id: Some(node_id),
+                })
+            }
+
+            // --- Fleet ---
+            DesktopMessage::FleetSearchChanged(search_query) => {
+                self.fleet_window_start = 0;
+                let chain_filter = self.snapshot.fleet.chain_filter.clone();
+                let sort_by = self.snapshot.fleet.sort_by;
+                self.dispatch_core(AppCommand::UpdateFleetFilter {
+                    search_query,
+                    chain_filter,
+                    sort_by,
+                })
+            }
+            DesktopMessage::FleetChainFilter(chain_filter) => {
+                self.fleet_window_start = 0;
+                let search_query = self.snapshot.fleet.search_query.clone();
+                let sort_by = self.snapshot.fleet.sort_by;
+                self.dispatch_core(AppCommand::UpdateFleetFilter {
+                    search_query,
+                    chain_filter,
+                    sort_by,
+                })
+            }
+            DesktopMessage::FleetSort(sort_by) => {
+                if self.fleet_still_water_frozen {
+                    self.fleet_pending_moves = self.fleet_pending_moves.saturating_add(1);
+                    self.fleet_pending_sort = Some(sort_by);
+                    Task::none()
+                } else {
+                    self.fleet_window_start = 0;
+                    let search_query = self.snapshot.fleet.search_query.clone();
+                    let chain_filter = self.snapshot.fleet.chain_filter.clone();
+                    self.dispatch_core(AppCommand::UpdateFleetFilter {
+                        search_query,
+                        chain_filter,
+                        sort_by,
+                    })
+                }
+            }
+            DesktopMessage::FleetWindowStep(delta) => {
+                let total = self.visible_fleet_rows().len();
+                let max_start = total.saturating_sub(DEFAULT_FLEET_WINDOW_ROWS);
+                let step = delta.unsigned_abs();
+                if delta < 0 {
+                    self.fleet_window_start = self.fleet_window_start.saturating_sub(step);
+                } else {
+                    self.fleet_window_start =
+                        self.fleet_window_start.saturating_add(step).min(max_start);
+                }
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::SelectFleetRow(id) => {
+                if let Some(pos) = self.visible_fleet_rows().iter().position(|r| r.id == id)
+                    && (pos < self.fleet_window_start
+                        || pos >= self.fleet_window_start + DEFAULT_FLEET_WINDOW_ROWS)
+                {
+                    self.fleet_window_start =
+                        (pos / DEFAULT_FLEET_WINDOW_ROWS) * DEFAULT_FLEET_WINDOW_ROWS;
+                }
+                self.fleet_selected_row_id = Some(id);
+                self.sync_live_accesskit();
+                Task::none()
+            }
+            DesktopMessage::SetFleetStillWater(frozen) => {
+                if frozen {
+                    self.fleet_still_water_frozen = true;
+                    self.fleet_frozen_rows = self.snapshot.fleet.rows.clone();
+                    Task::none()
+                } else {
+                    self.update(DesktopMessage::FlushFleetPendingMoves)
+                }
+            }
+            DesktopMessage::FlushFleetPendingMoves => {
+                self.fleet_still_water_frozen = false;
+                self.fleet_pending_moves = 0;
+                self.fleet_frozen_rows.clear();
+                if let Some(queued_sort) = self.fleet_pending_sort.take() {
+                    self.fleet_window_start = 0;
+                    let search_query = self.snapshot.fleet.search_query.clone();
+                    let chain_filter = self.snapshot.fleet.chain_filter.clone();
+                    return self.dispatch_core(AppCommand::UpdateFleetFilter {
+                        search_query,
+                        chain_filter,
+                        sort_by: queued_sort,
+                    });
+                }
+                Task::none()
+            }
+
+            // --- History (`P0-02`) ---
+            DesktopMessage::HistoryAddressChanged(addr) => {
+                self.history_address_input = addr;
+                Task::none()
+            }
+            DesktopMessage::SubmitHistoryQuery(window_days) => {
+                let address = self.history_address_input.trim().to_owned();
+                if address.is_empty() {
+                    return Task::none();
+                }
+                if !self
+                    .snapshot
+                    .history
+                    .completed_address
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&address))
+                {
+                    self.history_export_csv = None;
+                    self.history_export_json = None;
+                }
+                self.dispatch_core(AppCommand::QueryHistoryAddress {
+                    address,
+                    window_days,
+                })
+            }
+            DesktopMessage::SelectHistoryPoint(index) => {
+                self.dispatch_core(AppCommand::SelectHistoryPoint { index })
+            }
+            DesktopMessage::ExportHistoryCsv => {
+                let hi = &self.snapshot.history;
+                if hi.query_status != HistoryQueryStatus::Loaded || !hi.export_ready {
+                    return Task::none();
+                }
+                let Some(completed) = hi.completed_address.as_deref() else {
+                    return Task::none();
+                };
+                let csv = self
+                    .history_export_csv
+                    .as_ref()
+                    .filter(|(addr, data)| addr.eq_ignore_ascii_case(completed) && !data.is_empty())
+                    .map_or_else(
+                        || synthesize_history_csv(completed, &hi.points),
+                        |(_, data)| data.clone(),
+                    );
+                clipboard::write(csv)
+            }
+            DesktopMessage::ExportHistoryJson => {
+                let hi = &self.snapshot.history;
+                if hi.query_status != HistoryQueryStatus::Loaded || !hi.export_ready {
+                    return Task::none();
+                }
+                let Some(completed) = hi.completed_address.as_deref() else {
+                    return Task::none();
+                };
+                let json = self
+                    .history_export_json
+                    .as_ref()
+                    .filter(|(addr, data)| addr.eq_ignore_ascii_case(completed) && !data.is_empty())
+                    .map_or_else(
+                        || synthesize_history_json(completed, hi),
+                        |(_, data)| data.clone(),
+                    );
+                clipboard::write(json)
+            }
+
+            // --- Strategy Score (`P0-03`) ---
+            DesktopMessage::ScoreEditorAction(action) => {
+                let is_edit = action.is_edit();
+                self.hcl_editor.perform(action);
+                let buffer = self.hcl_editor.text();
+                let cursor_utf16 = compute_editor_cursor_utf16(&self.hcl_editor, &buffer);
+                if is_edit {
+                    let t0 = Instant::now();
+                    let t = self.dispatch_core(AppCommand::EditHclBuffer {
+                        buffer,
+                        cursor_utf16,
+                    });
+                    self.last_intel_micros = t0.elapsed().as_micros();
+                    return t;
+                }
+                self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 })
+            }
+            DesktopMessage::InsertScoreSnippet(snippet) => {
+                let to_insert = if snippet.ends_with('\n') {
+                    snippet
+                } else {
+                    format!("{snippet}\n")
+                };
+                self.hcl_editor
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        Arc::new(to_insert),
+                    )));
+                let buffer = self.hcl_editor.text();
+                let cursor_utf16 = compute_editor_cursor_utf16(&self.hcl_editor, &buffer);
+                let t0 = Instant::now();
+                let t = self.dispatch_core(AppCommand::EditHclBuffer {
+                    buffer,
+                    cursor_utf16,
+                });
+                self.last_intel_micros = t0.elapsed().as_micros();
+                t
+            }
+            DesktopMessage::FocusScoreLine(line) => {
+                self.score_focus_line = Some(line);
+                let zero_line = usize::try_from(line.saturating_sub(1)).unwrap_or(0);
+                let clamped_line = zero_line.min(self.hcl_editor.line_count().saturating_sub(1));
+                self.hcl_editor.move_to(text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: clamped_line,
+                        column: 0,
+                    },
+                    selection: None,
+                });
+                self.dispatch_core(AppCommand::FocusScoreLine { line })
+            }
+
+            // --- Sentinel Shield (`P0-07`) ---
+            DesktopMessage::PrepareSentinelExit(event_id) => {
+                self.reset_hold_to_arm();
+                self.dispatch_core(AppCommand::PrepareSentinelExit { event_id })
+            }
+            DesktopMessage::ToggleSentinelDetails(event_id) => {
+                if !self.expanded_sentinel_details.remove(&event_id) {
+                    self.expanded_sentinel_details.insert(event_id);
+                }
+                Task::none()
+            }
+            DesktopMessage::AckSentinelAlert(event_id) => {
+                self.dispatch_core(AppCommand::AcknowledgeSentinelAlert { event_id })
+            }
+            DesktopMessage::ResolveSentinelAlert(event_id) => {
+                self.dispatch_core(AppCommand::ResolveSentinelAlert {
+                    event_id,
+                    resolution_tx_hash: None,
+                    note: "Resolved after operator on-chain verification.".to_owned(),
+                })
+            }
+            DesktopMessage::SilenceSentinelAlert(event_id) => {
+                self.dispatch_core(AppCommand::SilenceSentinelAlert {
+                    event_id,
+                    duration_secs: 3_600,
+                })
+            }
+            DesktopMessage::PausePolicy {
+                policy_id,
+                position_id,
+            } => self.dispatch_core(AppCommand::PauseAutomationPolicy {
+                policy_id,
+                position_id,
+                pause_ttl_secs: 3_600,
+            }),
+            DesktopMessage::ToggleWakeOnHandledGuardian => {
+                self.dispatch_core(AppCommand::ToggleWakeOnHandledGuardian)
+            }
+
+            // --- Cross-Chain Sagas (`P0-08`) ---
+            DesktopMessage::SelectSaga(saga_id) => {
+                self.dispatch_core(AppCommand::SelectSaga { saga_id })
+            }
+            DesktopMessage::ToggleSagaReorgDrill => {
+                self.saga_show_reorg_drill = !self.saga_show_reorg_drill;
+                Task::none()
+            }
+            DesktopMessage::SagaConfirmSource(saga_id) => {
+                self.dispatch_core(AppCommand::SagaConfirmSource {
+                    saga_id,
+                    src_confirmed_block: 21_402_882,
+                })
+            }
+            DesktopMessage::SagaObserveFill(saga_id) => {
+                let delivered = self
+                    .snapshot
+                    .saga
+                    .sagas
+                    .iter()
+                    .find(|s| s.saga_id == saga_id)
+                    .map_or(49_985_000_000_u128, |s| {
+                        s.actual_delivered_amount_raw
+                            .unwrap_or(s.expected_amount_raw)
+                    });
+                self.dispatch_core(AppCommand::SagaObserveDestUnfinalized {
+                    saga_id,
+                    dst_block_number: 54_218_408,
+                    dst_block_hash:
+                        "0x7b9e000000000000000000000000000000000000000000000000000000009a21"
+                            .to_owned(),
+                    actual_delivered_amount_raw: delivered,
+                    confirmations: 3,
+                })
+            }
+            DesktopMessage::SagaSimulateReorg(saga_id) => {
+                self.dispatch_core(AppCommand::SagaRollbackDestReorg {
+                    saga_id,
+                    reason: "Destination reorg detected — awaiting canonical fill.".to_owned(),
+                })
+            }
+            DesktopMessage::SagaFinalizeDest(saga_id) => {
+                // Strictly use the saga's actual observed `dst_block_hash`, `actual_delivered_amount_raw`,
+                // and `target_confirmations` (fixes P0-08 hardcoded `0x8c1f...` hash mismatch!).
+                let Some(saga) = self
+                    .snapshot
+                    .saga
+                    .sagas
+                    .iter()
+                    .find(|s| s.saga_id == saga_id)
+                else {
+                    return Task::none();
+                };
+                let Some(dst_block_hash) = saga.dst_block_hash.clone() else {
+                    return Task::none();
+                };
+                let delivered = saga
+                    .actual_delivered_amount_raw
+                    .unwrap_or(saga.expected_amount_raw);
+                let confirmations = saga.target_confirmations.max(saga.current_confirmations);
+                self.dispatch_core(AppCommand::SagaSettleReserved {
+                    saga_id,
+                    dst_block_hash,
+                    actual_delivered_amount_raw: delivered,
+                    confirmations,
+                })
+            }
+            DesktopMessage::ResimulateSagaWave1(saga_id) => {
+                let t = self.dispatch_core(AppCommand::ResimulateSagaWave1 {
+                    saga_id: saga_id.clone(),
+                });
+                if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                    let t2 = self.dispatch_core(AppCommand::AdvanceSagaDemo { saga_id });
+                    return Task::batch([t, t2]);
+                }
+                t
+            }
+            DesktopMessage::PrepareSagaWave1Review(saga_id) => {
+                self.reset_hold_to_arm();
+                self.dispatch_core(AppCommand::PrepareSagaWave1Review { saga_id })
+            }
+            DesktopMessage::SagaApproveWave1(saga_id) => {
+                let digest = self
+                    .snapshot
+                    .saga
+                    .sagas
+                    .iter()
+                    .find(|s| s.saga_id == saga_id)
+                    .and_then(|s| s.wave1_resim.as_ref().map(|r| r.approval_digest.clone()))
+                    .unwrap_or_default();
+                self.dispatch_core(AppCommand::SagaApproveWave1 {
+                    saga_id,
+                    approval_digest: digest,
+                })
+            }
+            DesktopMessage::TransitionOpStackPhase {
+                saga_id,
+                next_phase,
+                tx_hash,
+                evidence_block,
+            } => self.dispatch_core(AppCommand::TransitionOpStackPhase {
+                saga_id,
+                next_phase,
+                tx_hash,
+                evidence_block,
+            }),
+        }
+    }
+
+    /// Borrow the active Fleet rows to render (stable frozen snapshot when Still Water is active).
+    #[must_use]
+    pub fn visible_fleet_rows(&self) -> &[FleetRowView] {
+        if self.fleet_still_water_frozen && !self.fleet_frozen_rows.is_empty() {
+            &self.fleet_frozen_rows
+        } else {
+            &self.snapshot.fleet.rows
+        }
+    }
+
+    fn handle_route_step_selection(&mut self, delta: i8) -> Task<DesktopMessage> {
+        if self.has_modal_overlay_open() || self.show_onboarding {
+            return Task::none();
+        }
+        match self.snapshot.shell.route {
+            Route::Fleet => {
+                let rows = self.visible_fleet_rows();
+                if rows.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .fleet_selected_row_id
+                    .as_deref()
+                    .and_then(|id| rows.iter().position(|r| r.id == id))
+                    .unwrap_or(0);
+                let next = step_index(cur, rows.len(), delta);
+                if let Some(id) = rows.get(next).map(|r| r.id.clone()) {
+                    return self.update(DesktopMessage::SelectFleetRow(id));
+                }
+                Task::none()
+            }
+            Route::Strata => {
+                let visible: Vec<String> = visible_strata_nodes(&self.snapshot.strata.nodes)
+                    .into_iter()
+                    .map(|n| n.id.clone())
+                    .collect();
+                if visible.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .snapshot
+                    .strata
+                    .selected_node_id
+                    .as_deref()
+                    .and_then(|id| visible.iter().position(|x| x == id))
+                    .unwrap_or(0);
+                let next = step_index(cur, visible.len(), delta);
+                if let Some(id) = visible.get(next).cloned() {
+                    return self.update(DesktopMessage::SelectStrataNode(id));
+                }
+                Task::none()
+            }
+            Route::RailMap => {
+                let nodes = &self.snapshot.rail_map.nodes;
+                if nodes.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .snapshot
+                    .rail_map
+                    .selected_node_id
+                    .as_deref()
+                    .and_then(|id| nodes.iter().position(|n| n.id == id))
+                    .unwrap_or(0);
+                let next = step_index(cur, nodes.len(), delta);
+                if let Some(id) = nodes.get(next).map(|n| n.id.clone()) {
+                    return self.update(DesktopMessage::SelectRailNode(id));
+                }
+                Task::none()
+            }
+            Route::History => {
+                let len = self.snapshot.history.points.len();
+                if len == 0 {
+                    return Task::none();
+                }
+                let cur = self.snapshot.history.selected_point_index.unwrap_or(0);
+                let next = step_index(cur, len, delta);
+                self.update(DesktopMessage::SelectHistoryPoint(Some(next)))
+            }
+            Route::Sagas => {
+                let sagas = &self.snapshot.saga.sagas;
+                if sagas.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .snapshot
+                    .saga
+                    .selected_saga_id
+                    .as_deref()
+                    .and_then(|id| sagas.iter().position(|s| s.saga_id == id))
+                    .unwrap_or(0);
+                let next = step_index(cur, sagas.len(), delta);
+                if let Some(id) = sagas.get(next).map(|s| s.saga_id.clone()) {
+                    return self.update(DesktopMessage::SelectSaga(Some(id)));
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_route_activate_selection(&mut self) -> Task<DesktopMessage> {
+        if self.has_modal_overlay_open() || self.show_onboarding {
+            return Task::none();
+        }
+        match self.snapshot.shell.route {
+            Route::Strata => {
+                if let Some(id) = self.snapshot.strata.selected_node_id.clone() {
+                    return self.update(DesktopMessage::ToggleStrataNode(id));
+                }
+                Task::none()
+            }
+            Route::Fleet | Route::Sagas | Route::History => {
+                self.dispatch_core(AppCommand::SetInspector {
+                    visibility: PanelVisibility::Open,
+                })
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Build both the `hpm-native-harness` [`A11yTree`] and the native [`accesskit::TreeUpdate`]
+    /// for the current desktop viewport (`width x height`), emitting canonical
+    /// `hpm.<surface>.<element>` IDs (`SPEC-16 §7.2`), `>= 24px` touch targets, single focus,
+    /// collapsed-subtree parity, and verified WCAG 2.2 `#RRGGBB` contrast pairs.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "authoritative 8-route + onboarding + modal accessibility tree projector matching rendered UI 1:1"
+    )]
+    pub fn build_a11y_snapshot(
+        &self,
+        snapshot_id: &str,
+        width: f64,
+        height: f64,
+    ) -> (A11yTree, TreeUpdate) {
+        let theme = self.desktop_theme();
+        let p = &theme.palette;
+        let sh = &self.snapshot.shell;
+        let sidebar_w = if self.sidebar_open { 214.0 } else { 0.0 };
+        let inspector_w = if sh.inspector == PanelVisibility::Open && width >= 1_180.0 {
+            296.0
+        } else {
+            0.0
+        };
+        let main_w = (width - sidebar_w - inspector_w).max(320.0);
+        let header_h = 58.0;
+
+        let mut b = A11yTreeBuilder::new(
+            snapshot_id,
+            current_platform_label(),
+            format!("Glacier Ledger — {}", sh.route.title()),
+            width,
+            height,
+        );
+        let root = b.root();
+
+        // Unified dark top navigation landmark (`hpm.shell.nav-sidebar`)
+        let nav = b.push(
+            root,
+            A11yNodeSpec {
+                identifier: "hpm.shell.nav-sidebar".to_owned(),
+                role: "navigation",
+                label: "Primary Navigation".to_owned(),
+                value: Some(sh.route.title().to_owned()),
+                description: None,
+                bounds: A11yRect::new(0.0, 0.0, width, header_h),
+                enabled: true,
+                focused: false,
+                interactive: false,
+                contrast: Some(ContrastSample {
+                    foreground_hex: p.on_glacier_field.hex.to_owned(),
+                    background_hex: p.glacier_field.hex.to_owned(),
+                    is_large_or_non_text: false,
+                }),
+                live: LiveRegion::Off,
+            },
+        );
+        let destinations = [
+            (Route::Review, "Review"),
+            (Route::Fleet, "Positions"),
+            (Route::Score, "Score"),
+            (Route::Sentinel, "Protection"),
+        ];
+        for (i, (r, label)) in destinations.iter().enumerate() {
+            let x = (width * 0.5 - 190.0) + f64::from(u16::try_from(i).unwrap_or(0)) * 96.0;
+            let active = !self.show_onboarding
+                && matches!(
+                    (*r, sh.route),
+                    (Route::Review, Route::Review)
+                        | (Route::Fleet, Route::Fleet | Route::Strata | Route::History)
+                        | (Route::Score, Route::Score | Route::RailMap)
+                        | (Route::Sentinel, Route::Sentinel | Route::Sagas)
+                );
+            b.push(
+                nav,
+                A11yNodeSpec {
+                    identifier: format!("hpm.shell.nav-{}", r.a11y_surface()),
+                    role: "button",
+                    label: format!("Navigate to {label}"),
+                    value: if active {
+                        Some("current".to_owned())
+                    } else {
+                        None
+                    },
+                    description: None,
+                    bounds: A11yRect::new(x.max(260.0), 12.0, 84.0, 34.0),
+                    enabled: true,
+                    focused: active,
+                    interactive: true,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.on_glacier_field.hex.to_owned(),
+                        background_hex: p.glacier_field.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+        }
+
+        if !self.show_onboarding {
+            let pin_text = format!(
+                "{}s ago · {} {}",
+                sh.block_pin.age_secs, sh.block_pin.chain_label, sh.block_pin.block_display
+            );
+            b.push(
+                root,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.snapshot-pin".to_owned(),
+                    role: "status",
+                    label: "Pinned Block Freshness".to_owned(),
+                    value: Some(pin_text),
+                    description: None,
+                    bounds: A11yRect::new(142.0, 12.0, 220.0, 34.0),
+                    enabled: true,
+                    focused: false,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.on_glacier_field.hex.to_owned(),
+                        background_hex: p.glacier_field.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Polite,
+                },
+            );
+        }
+        b.push(
+            root,
+            A11yNodeSpec {
+                identifier: "hpm.shell.command-palette-trigger".to_owned(),
+                role: "button",
+                label: "Open Command Palette (Ctrl+K)".to_owned(),
+                value: None,
+                description: None,
+                bounds: A11yRect::new(width - 246.0, 12.0, 74.0, 34.0),
+                enabled: true,
+                focused: false,
+                interactive: true,
+                contrast: Some(ContrastSample {
+                    foreground_hex: p.on_glacier_field.hex.to_owned(),
+                    background_hex: p.glacier_field.hex.to_owned(),
+                    is_large_or_non_text: false,
+                }),
+                live: LiveRegion::Off,
+            },
+        );
+        b.push(
+            root,
+            A11yNodeSpec {
+                identifier: "hpm.shell.view-menu-trigger".to_owned(),
+                role: "button",
+                label: "Open View and Preferences Menu".to_owned(),
+                value: Some(
+                    if self.view_menu_open {
+                        "open"
+                    } else {
+                        "closed"
+                    }
+                    .to_owned(),
+                ),
+                description: None,
+                bounds: A11yRect::new(width - 160.0, 12.0, 68.0, 34.0),
+                enabled: true,
+                focused: false,
+                interactive: true,
+                contrast: Some(ContrastSample {
+                    foreground_hex: p.on_glacier_field.hex.to_owned(),
+                    background_hex: p.glacier_field.hex.to_owned(),
+                    is_large_or_non_text: false,
+                }),
+                live: LiveRegion::Off,
+            },
+        );
+        b.push(
+            root,
+            A11yNodeSpec {
+                identifier: "hpm.shell.inspector-toggle".to_owned(),
+                role: "button",
+                label: "Toggle Inspector Pane".to_owned(),
+                value: Some(
+                    if sh.inspector == PanelVisibility::Open {
+                        "open"
+                    } else {
+                        "closed"
+                    }
+                    .to_owned(),
+                ),
+                description: None,
+                bounds: A11yRect::new(width - 80.0, 12.0, 36.0, 34.0),
+                enabled: true,
+                focused: false,
+                interactive: true,
+                contrast: Some(ContrastSample {
+                    foreground_hex: p.on_glacier_field.hex.to_owned(),
+                    background_hex: p.glacier_field.hex.to_owned(),
+                    is_large_or_non_text: true,
+                }),
+                live: LiveRegion::Off,
+            },
+        );
+
+        let main_x = sidebar_w + 24.0;
+        let main_y = header_h + 20.0;
+        let content_w = (main_w - 48.0).max(280.0);
+
+        // Onboarding A11y parity (`P1-16`): emit onboarding controls ONLY when onboarding is active!
+        if self.show_onboarding {
+            let ob = b.push(
+                root,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.onboarding-stage".to_owned(),
+                    role: "region",
+                    label: "First-Run Onboarding".to_owned(),
+                    value: Some(format!("{:?}", sh.onboarding_stage)),
+                    description: Some("Zero private keys. Local RPC-only verification.".to_owned()),
+                    bounds: A11yRect::new(main_x, main_y, content_w, 420.0),
+                    enabled: true,
+                    focused: false,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.canvas.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Polite,
+                },
+            );
+            b.push(
+                ob,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.onboarding-demo".to_owned(),
+                    role: "button",
+                    label: "Explore Demo Portfolio".to_owned(),
+                    value: None,
+                    description: Some(
+                        "Read-only offline fixture dataset; signing stays locked.".to_owned(),
+                    ),
+                    bounds: A11yRect::new(main_x + 16.0, main_y + 120.0, 220.0, 38.0),
+                    enabled: true,
+                    focused: true,
+                    interactive: true,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.on_action.hex.to_owned(),
+                        background_hex: p.action.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+            b.push(
+                ob,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.onboarding-watch-input".to_owned(),
+                    role: "text_input",
+                    label: "Watch-only public EVM address".to_owned(),
+                    value: Some(self.onboarding_watch_address.clone()),
+                    description: Some(
+                        "Inspect any public 0x address read-only via local RPC.".to_owned(),
+                    ),
+                    bounds: A11yRect::new(main_x + 16.0, main_y + 180.0, 360.0, 36.0),
+                    enabled: true,
+                    focused: false,
+                    interactive: true,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.raised.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+            b.push(
+                ob,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.onboarding-connect".to_owned(),
+                    role: "button",
+                    label: "Connect Live Local Node".to_owned(),
+                    value: Some(self.onboarding_api_url.clone()),
+                    description: Some(
+                        "Connect to self-hosted hpm serve over loopback/LAN.".to_owned(),
+                    ),
+                    bounds: A11yRect::new(main_x + 16.0, main_y + 236.0, 240.0, 38.0),
+                    enabled: true,
+                    focused: false,
+                    interactive: true,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.on_action.hex.to_owned(),
+                        background_hex: p.action.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+        } else {
+            self.emit_route_a11y_nodes(&mut b, root, main_x, main_y, content_w, &theme);
+        }
+
+        // Open overlays: Command Palette, Signing Handoff Sheet, Tray Popover
+        if sh.command_palette == PanelVisibility::Open {
+            let dlg = b.push(
+                root,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.command-palette".to_owned(),
+                    role: "dialog",
+                    label: "Command Palette".to_owned(),
+                    value: Some(sh.command_palette_query.clone()),
+                    description: Some(
+                        "Read-only jump menu; never executes blind signing.".to_owned(),
+                    ),
+                    bounds: A11yRect::new((width - 560.0).max(20.0) * 0.5, 56.0, 560.0, 466.0),
+                    enabled: true,
+                    focused: false,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.raised.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+            b.push(
+                dlg,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.palette-search".to_owned(),
+                    role: "text_input",
+                    label: "Command Palette Search".to_owned(),
+                    value: Some(sh.command_palette_query.clone()),
+                    description: None,
+                    bounds: A11yRect::new((width - 528.0).max(32.0) * 0.5, 72.0, 460.0, 38.0),
+                    enabled: true,
+                    focused: true,
+                    interactive: true,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.raised.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+            let entries = crate::shell::build_palette_entries(self);
+            for (idx, entry) in filter_palette_entries(&entries, &sh.command_palette_query)
+                .into_iter()
+                .take(MAX_PALETTE_RESULTS)
+                .enumerate()
+            {
+                let slug = sanitize_id_segment(&entry.id);
+                b.push(
+                    dlg,
+                    A11yNodeSpec {
+                        identifier: format!("hpm.shell.palette-item.{slug}"),
+                        role: "button",
+                        label: entry.title.clone(),
+                        value: Some(entry.subtitle.clone()),
+                        description: entry.shortcut.clone(),
+                        bounds: A11yRect::new(
+                            (width - 528.0).max(32.0) * 0.5,
+                            120.0 + f64::from(u16::try_from(idx).unwrap_or(0)) * 56.0,
+                            520.0,
+                            52.0,
+                        ),
+                        enabled: true,
+                        focused: false,
+                        interactive: true,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+            }
+        }
+
+        if self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open {
+            let hp = self.handoff_sheet_props();
+            let card_w = (width - 40.0).clamp(320.0, 790.0);
+            let card_h = (height - 40.0).clamp(320.0, 560.0);
+            let card_x = (width - card_w) * 0.5;
+            let card_y = (height - card_h) * 0.5;
+            let sheet = b.push(
+                root,
+                A11yNodeSpec {
+                    identifier: "hpm.signing.handoff-sheet".to_owned(),
+                    role: "dialog",
+                    label: "HPM-LINK/1 External Signing Handoff".to_owned(),
+                    value: Some(hp.sas_code.clone()),
+                    description: Some(
+                        "Zero-custody unsigned payload handoff (INV-CLI-06).".to_owned(),
+                    ),
+                    bounds: A11yRect::new(card_x, card_y, card_w, card_h),
+                    enabled: true,
+                    focused: true,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.surface.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Polite,
+                },
+            );
+            b.push(
+                sheet,
+                A11yNodeSpec {
+                    identifier: "hpm.signing.digest-fingerprint".to_owned(),
+                    role: "static_text",
+                    label: "Approval Digest Anti-Phishing Fingerprint".to_owned(),
+                    value: Some(hp.approval_digest_hex6.clone()),
+                    description: Some(format!("Plan {}", hp.plan_id_display)),
+                    bounds: A11yRect::new(
+                        card_x + 250.0,
+                        card_y + 90.0,
+                        (card_w - 270.0).max(120.0),
+                        40.0,
+                    ),
+                    enabled: true,
+                    focused: false,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.signal_wash.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Off,
+                },
+            );
+            if hp.has_active_intent {
+                b.push(
+                    sheet,
+                    A11yNodeSpec {
+                        identifier: "hpm.signing.check-status-btn".to_owned(),
+                        role: "button",
+                        label: "Check transaction status".to_owned(),
+                        value: Some(hp.journal_status.clone()),
+                        description: None,
+                        bounds: A11yRect::new(
+                            card_x + card_w - 310.0,
+                            card_y + card_h - 52.0,
+                            170.0,
+                            34.0,
+                        ),
+                        enabled: true,
+                        focused: false,
+                        interactive: true,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+            } else if hp.can_dispatch {
+                b.push(
+                    sheet,
+                    A11yNodeSpec {
+                        identifier: "hpm.signing.confirm-handoff-btn".to_owned(),
+                        role: "button",
+                        label: "Confirm and send to wallet".to_owned(),
+                        value: None,
+                        description: None,
+                        bounds: A11yRect::new(
+                            card_x + card_w - 310.0,
+                            card_y + card_h - 52.0,
+                            170.0,
+                            34.0,
+                        ),
+                        enabled: true,
+                        focused: false,
+                        interactive: true,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+            }
+            b.push(
+                sheet,
+                A11yNodeSpec {
+                    identifier: "hpm.signing.cancel-btn".to_owned(),
+                    role: "button",
+                    label: if hp.has_active_intent {
+                        "Cancel handoff".to_owned()
+                    } else {
+                        "Dismiss".to_owned()
+                    },
+                    value: None,
+                    description: hp.retry_block_reason,
+                    bounds: A11yRect::new(
+                        card_x + card_w - 130.0,
+                        card_y + card_h - 52.0,
+                        110.0,
+                        34.0,
+                    ),
+                    enabled: hp.can_dismiss,
+                    focused: false,
+                    interactive: true,
+                    contrast: None,
+                    live: LiveRegion::Off,
+                },
+            );
+        }
+
+        if self.tray_popover_open {
+            let tm = self.tray_model();
+            b.push(
+                root,
+                A11yNodeSpec {
+                    identifier: TrayStatusModel::POPOVER_A11Y_ID.to_owned(),
+                    role: "dialog",
+                    label: "Glacier Ledger System Tray Status".to_owned(),
+                    value: Some(tm.net_realizable_display),
+                    description: Some(tm.tooltip),
+                    bounds: A11yRect::new(
+                        width - f64::from(TrayStatusModel::POPOVER_WIDTH_PX) - 16.0,
+                        header_h + 6.0,
+                        f64::from(TrayStatusModel::POPOVER_WIDTH_PX),
+                        240.0,
+                    ),
+                    enabled: true,
+                    focused: true,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.ink.hex.to_owned(),
+                        background_hex: p.raised.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Polite,
+                },
+            );
+        }
+
+        let (tree, ak) = b.finish();
+        debug_assert!(
+            tree.nodes
+                .iter()
+                .filter_map(|n| n.identifier.as_deref())
+                .all(is_valid_canonical_id),
+            "every emitted desktop A11y identifier must match hpm.<surface>.<element>"
+        );
+        (tree, ak)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "emits semantic subtrees for all 8 desktop routes with exact visibility parity"
+    )]
+    fn emit_route_a11y_nodes(
+        &self,
+        b: &mut A11yTreeBuilder,
+        root: usize,
+        main_x: f64,
+        main_y: f64,
+        content_w: f64,
+        theme: &DesktopTheme,
+    ) {
+        let p = &theme.palette;
+        let sh = &self.snapshot.shell;
+
+        match sh.route {
+            Route::Review => {
+                let rev = &self.snapshot.review;
+                let is_offline = sh.connectivity == ConnectivityState::Offline503;
+                let is_hazard = !is_offline
+                    && matches!(rev.verdict, VerdictKind::HazardSlab | VerdictKind::Expired);
+                if is_hazard {
+                    b.push(
+                        root,
+                        A11yNodeSpec {
+                            identifier: "hpm.review.hazard-slab".to_owned(),
+                            role: "alert",
+                            label: rev.verdict_headline.clone(),
+                            value: Some(rev.verdict_detail.clone()),
+                            description: rev.sign_gate.recovery_hint().map(ToOwned::to_owned),
+                            bounds: A11yRect::new(main_x, main_y, content_w, 188.0),
+                            enabled: true,
+                            focused: false,
+                            interactive: false,
+                            contrast: Some(ContrastSample {
+                                foreground_hex: p.garnet_ink.hex.to_owned(),
+                                background_hex: p.garnet_wash.hex.to_owned(),
+                                is_large_or_non_text: false,
+                            }),
+                            live: LiveRegion::Assertive,
+                        },
+                    );
+                } else {
+                    let (fg, bg) = if rev.verdict == VerdictKind::Clean {
+                        (p.on_glacier.hex, p.glacier_field.hex)
+                    } else {
+                        (p.ink.hex, p.surface.hex)
+                    };
+                    let (label, description) = if is_offline {
+                        (
+                            "Offline \u{2014} Cached snapshot (read-only)".to_owned(),
+                            "Showing the last verified block snapshot; signing paused until local eRPC responds.".to_owned(),
+                        )
+                    } else {
+                        (rev.verdict_headline.clone(), rev.verdict_detail.clone())
+                    };
+                    b.push(
+                        root,
+                        A11yNodeSpec {
+                            identifier: "hpm.review.verdict-band".to_owned(),
+                            role: "region",
+                            label,
+                            value: Some(rev.ice_realizable.display.clone()),
+                            description: Some(description),
+                            bounds: A11yRect::new(main_x, main_y, content_w, 148.0),
+                            enabled: true,
+                            focused: false,
+                            interactive: false,
+                            contrast: Some(ContrastSample {
+                                foreground_hex: fg.to_owned(),
+                                background_hex: bg.to_owned(),
+                                is_large_or_non_text: false,
+                            }),
+                            live: LiveRegion::Polite,
+                        },
+                    );
+                }
+
+                let rail = b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.review.sign-rail".to_owned(),
+                        role: "region",
+                        label: "Sign Rail Export Sheet".to_owned(),
+                        value: Some(rev.sign_gate.primary_label()),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 204.0, content_w, 140.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.surface.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                if rev.has_active_ttl && !is_offline {
+                    b.push(
+                        rail,
+                        A11yNodeSpec {
+                            identifier: "hpm.review.ttl-meter".to_owned(),
+                            role: "progress_indicator",
+                            label: "Simulation Certificate TTL".to_owned(),
+                            value: Some(rev.ttl_clock_display.clone()),
+                            description: None,
+                            bounds: A11yRect::new(
+                                main_x + 16.0,
+                                main_y + 220.0,
+                                content_w - 32.0,
+                                28.0,
+                            ),
+                            enabled: true,
+                            focused: false,
+                            interactive: false,
+                            contrast: Some(ContrastSample {
+                                foreground_hex: p.ink.hex.to_owned(),
+                                background_hex: p.surface.hex.to_owned(),
+                                is_large_or_non_text: false,
+                            }),
+                            live: LiveRegion::Polite,
+                        },
+                    );
+                }
+                if !is_offline
+                    && !is_hazard
+                    && (rev.export_authorization.requires_caution_confirmation
+                        || matches!(rev.verdict, VerdictKind::Caution | VerdictKind::Stale)
+                        || self.arming_revealed)
+                {
+                    b.push(
+                        rail,
+                        A11yNodeSpec {
+                            identifier: "hpm.review.digest-input".to_owned(),
+                            role: "text_input",
+                            label: "Enter or paste 6-character plan tail".to_owned(),
+                            value: Some(self.digest_confirm_input.clone()),
+                            description: Some("Clipboard paste supported.".to_owned()),
+                            bounds: A11yRect::new(main_x + 16.0, main_y + 256.0, 260.0, 34.0),
+                            enabled: true,
+                            focused: false,
+                            interactive: true,
+                            contrast: Some(ContrastSample {
+                                foreground_hex: p.ink.hex.to_owned(),
+                                background_hex: p.raised.hex.to_owned(),
+                                is_large_or_non_text: false,
+                            }),
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+                let pres = present_sign_gate_with_auth(
+                    &rev.sign_gate,
+                    &rev.export_authorization,
+                    "Export unsigned payload",
+                    sh.operating_mode == OperatingMode::DemoLocked,
+                    self.glow_arbitrator(),
+                );
+                let (cta_fg, cta_bg) = if pres.enabled || rev.verdict == VerdictKind::Clean {
+                    (p.on_action.hex, p.action.hex)
+                } else if pres.tone_tag == "garnet" {
+                    (p.garnet_ink.hex, p.garnet_wash.hex)
+                } else {
+                    (p.ink_2.hex, p.well.hex)
+                };
+                b.push(
+                    rail,
+                    A11yNodeSpec {
+                        identifier: "hpm.review.export-cta".to_owned(),
+                        role: "button",
+                        label: pres.a11y_label,
+                        value: Some(pres.cta_label),
+                        description: Some(pres.recovery_sentence),
+                        bounds: A11yRect::new(main_x + 16.0, main_y + 298.0, 320.0, 40.0),
+                        enabled: pres.enabled,
+                        focused: false,
+                        interactive: true,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: cta_fg.to_owned(),
+                            background_hex: cta_bg.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.review.firn-ice-comparator".to_owned(),
+                        role: "region",
+                        label: "Firn and Ice Dual Valuation Comparator".to_owned(),
+                        value: Some(format!(
+                            "Mark {} vs Realizable {} ({})",
+                            rev.firn_mark.display, rev.ice_realizable.display, rev.gap_bps_display
+                        )),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 364.0, content_w, 128.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.canvas.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.review.gap-lens".to_owned(),
+                        role: "region",
+                        label: "Shared Log Exit-Gap Ruler (1 bps to 100%)".to_owned(),
+                        value: Some(rev.gap_bps_display.clone()),
+                        description: Some(
+                            "Fixed logarithmic scale plotting gap dot against 250 bps mandate cap."
+                                .to_owned(),
+                        ),
+                        bounds: A11yRect::new(main_x, main_y + 500.0, content_w, 56.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.canvas.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.review.proceeds-bridge".to_owned(),
+                        role: "region",
+                        label: "Proceeds and Friction Bridge".to_owned(),
+                        value: Some(rev.gap_amount.display.clone()),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 572.0, content_w, 130.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.canvas.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+            }
+            Route::RailMap => {
+                let rm = &self.snapshot.rail_map;
+                let redacted = sh.privacy == PrivacyMode::Redacted;
+                let cv = b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.railmap.canvas".to_owned(),
+                        role: "region",
+                        label: "Lonser Rail Map Execution DAG".to_owned(),
+                        value: Some(format!("{} steps · {}", rm.nodes.len(), rm.async_strategy)),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 310.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                for (i, n) in rm.nodes.iter().enumerate() {
+                    let slug = sanitize_id_segment(&n.id);
+                    let abi = if redacted {
+                        redact_monetary_tokens(&n.abi_summary)
+                    } else {
+                        n.abi_summary.clone()
+                    };
+                    b.push(
+                        cv,
+                        A11yNodeSpec {
+                            identifier: format!("hpm.railmap.node.{slug}"),
+                            role: "button",
+                            label: format!("Step {}: {} ({})", i + 1, n.label, n.chain),
+                            value: Some(n.status.clone()),
+                            description: Some(abi),
+                            bounds: A11yRect::new(
+                                main_x + 24.0 + f64::from(u16::try_from(i).unwrap_or(0)) * 180.0,
+                                main_y + 92.0,
+                                160.0,
+                                48.0,
+                            ),
+                            enabled: true,
+                            focused: rm.selected_node_id.as_deref() == Some(n.id.as_str()),
+                            interactive: true,
+                            contrast: Some(ContrastSample {
+                                foreground_hex: p.ink.hex.to_owned(),
+                                background_hex: p.raised.hex.to_owned(),
+                                is_large_or_non_text: false,
+                            }),
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.railmap.steps-grid".to_owned(),
+                        role: "grid",
+                        label: "Synchronized Execution Steps Table".to_owned(),
+                        value: Some(format!("{} rows", rm.nodes.len())),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 372.0, content_w, 240.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+            }
+            Route::Strata => {
+                let st = &self.snapshot.strata;
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.strata.owned-total".to_owned(),
+                        role: "static_text",
+                        label: "Owned Deduplicated Realizable Total".to_owned(),
+                        value: Some(st.owned_total_realizable.display.clone()),
+                        description: Some(format!(
+                            "{} look-through rows excluded from sum.",
+                            st.excluded_look_through_count
+                        )),
+                        bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 52.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.canvas.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                let visible = visible_strata_nodes(&st.nodes);
+                let tg = b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.strata.treegrid".to_owned(),
+                        role: "treegrid",
+                        label: "Strata 4-Layer Claim Graph".to_owned(),
+                        value: Some(format!("{} visible nodes", visible.len())),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 112.0, content_w, 420.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                // Collapsed subtree filtering parity (`P1-16`): emit ONLY visible non-collapsed nodes!
+                for (i, n) in visible.into_iter().enumerate() {
+                    let slug = sanitize_id_segment(&n.id);
+                    b.push(
+                        tg,
+                        A11yNodeSpec {
+                            identifier: format!("hpm.strata.row.{slug}"),
+                            role: "row",
+                            label: format!("{} ({})", n.label, n.layer_kind),
+                            value: Some(n.ice_realizable.display.clone()),
+                            description: if n.is_look_through_only {
+                                Some(
+                                    "Look-through exposure only; excluded from owned sum."
+                                        .to_owned(),
+                                )
+                            } else {
+                                None
+                            },
+                            bounds: A11yRect::new(
+                                main_x,
+                                main_y + 124.0 + f64::from(u16::try_from(i).unwrap_or(0)) * 38.0,
+                                content_w,
+                                36.0,
+                            ),
+                            enabled: true,
+                            focused: st.selected_node_id.as_deref() == Some(n.id.as_str()),
+                            interactive: true,
+                            contrast: None,
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+            }
+            Route::Fleet => {
+                let fl = &self.snapshot.fleet;
+                let rows = self.visible_fleet_rows();
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.fleet.kpi-strip".to_owned(),
+                        role: "region",
+                        label: "Fleet Dual Valuation Summary".to_owned(),
+                        value: Some(format!(
+                            "{} ({} bps gap)",
+                            fl.total_ice_realizable.display, fl.aggregate_exit_gap_bps
+                        )),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 64.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.canvas.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.fleet.needs-you-queue".to_owned(),
+                        role: "region",
+                        label: "Needs You Exception Queue".to_owned(),
+                        value: Some(format!("{} flagged", fl.needs_attention_count)),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 120.0, content_w, 54.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.fleet.gap-map".to_owned(),
+                        role: "image",
+                        label: "Exit Friction Gap Map".to_owned(),
+                        value: Some(format!("{} plotted positions", rows.len())),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 186.0, content_w, 112.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                let tbl = b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.fleet.table".to_owned(),
+                        role: "grid",
+                        label: "Virtualized Ledger Wall Table".to_owned(),
+                        value: Some(format!("{} of {} rows", rows.len(), fl.total_count)),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 318.0, content_w, 340.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                let start = self
+                    .fleet_window_start
+                    .min(rows.len().saturating_sub(DEFAULT_FLEET_WINDOW_ROWS));
+                let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(rows.len());
+                for (offset, r) in rows.get(start..end).unwrap_or(&[]).iter().enumerate() {
+                    let slug = sanitize_id_segment(&r.id);
+                    b.push(
+                        tbl,
+                        A11yNodeSpec {
+                            identifier: format!("hpm.fleet.row.{slug}"),
+                            role: "row",
+                            label: format!("{} ({} · {})", r.label, r.chain, r.protocol),
+                            value: Some(format!(
+                                "{} · {} bps",
+                                r.ice_realizable.display, r.exit_gap_bps
+                            )),
+                            description: r.attention_reason.clone(),
+                            bounds: A11yRect::new(
+                                main_x,
+                                main_y
+                                    + 336.0
+                                    + f64::from(u16::try_from(offset).unwrap_or(0)) * 34.0,
+                                content_w,
+                                32.0,
+                            ),
+                            enabled: true,
+                            focused: self.fleet_selected_row_id.as_deref() == Some(r.id.as_str()),
+                            interactive: true,
+                            contrast: None,
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+            }
+            Route::History => {
+                let hi = &self.snapshot.history;
+                let redacted = sh.privacy == PrivacyMode::Redacted;
+                let addr_val = if redacted && !hi.queried_address.is_empty() {
+                    "••••".to_owned()
+                } else {
+                    hi.queried_address.clone()
+                };
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.history.address-bar".to_owned(),
+                        role: "text_input",
+                        label: "Arbitrary EVM Wallet Address Query".to_owned(),
+                        value: Some(addr_val),
+                        description: Some(
+                            "RPC-only history reconstruction (ADR-001 / ADR-010).".to_owned(),
+                        ),
+                        bounds: A11yRect::new(main_x, main_y + 44.0, 420.0, 36.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: true,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.raised.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.history.fraction-progress".to_owned(),
+                        role: "progress_indicator",
+                        label: "History Backfill Progress".to_owned(),
+                        value: Some(format!("{}/{}", hi.backfill_completed, hi.backfill_total)),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 94.0, content_w, 28.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Polite,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.history.equity-chart".to_owned(),
+                        role: "image",
+                        label: "Dual-Valuation Equity Curve".to_owned(),
+                        value: Some(format!("TWR {} · MWR {}", hi.twr_display, hi.mwr_display)),
+                        description: Some(
+                            "Dashed mark vs solid realizable with honest unpriced gaps.".to_owned(),
+                        ),
+                        bounds: A11yRect::new(main_x, main_y + 136.0, content_w, 185.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.history.exit-gap-strip".to_owned(),
+                        role: "image",
+                        label: "Aligned Exit-Gap Basis Points Strip".to_owned(),
+                        value: Some(hi.snapshot_pin_label.clone()),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 332.0, content_w, 72.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+            }
+            Route::Score => {
+                let sc = &self.snapshot.score;
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.score.editor".to_owned(),
+                        role: "multiline_text_input",
+                        label: format!("HCL Strategy Score Editor ({})", sc.file_path),
+                        value: Some(format!(
+                            "{} bytes · {} errors · {} warnings",
+                            sc.buffer.len(),
+                            sc.analysis.error_count,
+                            sc.analysis.warning_count
+                        )),
+                        description: Some("Offline hpm-hcl::intel analysis under 5 ms.".to_owned()),
+                        bounds: A11yRect::new(main_x, main_y + 52.0, content_w, 320.0),
+                        enabled: true,
+                        focused: true,
+                        interactive: true,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.surface.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.score.diagnostics-list".to_owned(),
+                        role: "list",
+                        label: "HCL Compiler Diagnostics".to_owned(),
+                        value: Some(format!("{} diagnostics", sc.analysis.diagnostics.len())),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 388.0, content_w, 160.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Polite,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.score.module-catalog".to_owned(),
+                        role: "region",
+                        label: "Verified ADR-025 Protocol Module Catalog".to_owned(),
+                        value: Some(format!(
+                            "{} modules · {} contracts",
+                            sc.catalog_module_count, sc.catalog_contract_count
+                        )),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 560.0, content_w, 96.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Off,
+                    },
+                );
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.score.simulate-btn".to_owned(),
+                        role: "button",
+                        label: "Simulate Strategy Locally on evm2".to_owned(),
+                        value: None,
+                        description: None,
+                        bounds: A11yRect::new(main_x + content_w - 180.0, main_y, 180.0, 36.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: true,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.cta_fg.hex.to_owned(),
+                            background_hex: p.glacier.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Off,
+                    },
+                );
+            }
+            Route::Sentinel => {
+                let se = &self.snapshot.sentinel;
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.sentinel.shield-card".to_owned(),
+                        role: "status",
+                        label: "ExEx Sentinel Shield Overview".to_owned(),
+                        value: Some(format!(
+                            "{} ({} unresolved)",
+                            se.summary, se.unresolved_count
+                        )),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 84.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: Some(ContrastSample {
+                            foreground_hex: p.ink.hex.to_owned(),
+                            background_hex: p.surface.hex.to_owned(),
+                            is_large_or_non_text: false,
+                        }),
+                        live: LiveRegion::Polite,
+                    },
+                );
+                if let Some(alert) = se.alerts.first() {
+                    b.push(
+                        root,
+                        A11yNodeSpec {
+                            identifier: "hpm.sentinel.threat-alert".to_owned(),
+                            role: "alert",
+                            label: format!("{} ({})", alert.trigger_kind, alert.chain_label),
+                            value: Some(format!(
+                                "avoided {} bps vs cost {} bps",
+                                alert.avoided_loss_bps, alert.exit_cost_bps
+                            )),
+                            description: Some(alert.summary.clone()),
+                            bounds: A11yRect::new(main_x, main_y + 144.0, content_w, 130.0),
+                            enabled: true,
+                            focused: false,
+                            interactive: false,
+                            contrast: None,
+                            live: LiveRegion::Assertive,
+                        },
+                    );
+                    b.push(
+                        root,
+                        A11yNodeSpec {
+                            identifier: "hpm.sentinel.onnx-trace".to_owned(),
+                            role: "region",
+                            label: "ONNX Tier B Top Call Frames".to_owned(),
+                            value: Some(format!("{:?}", alert.top_frame_indices)),
+                            description: None,
+                            bounds: A11yRect::new(main_x, main_y + 286.0, content_w, 60.0),
+                            enabled: true,
+                            focused: false,
+                            interactive: false,
+                            contrast: None,
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+                if let Some(pol) = se.policies.first() {
+                    b.push(
+                        root,
+                        A11yNodeSpec {
+                            identifier: "hpm.sentinel.pause-policy-btn".to_owned(),
+                            role: "button",
+                            label: format!("Pause Policy {} (1h disarm-only)", pol.policy_id),
+                            value: Some(format!("{:?}", pol.pause_state)),
+                            description: Some("Non-custodial disarm-only capability.".to_owned()),
+                            bounds: A11yRect::new(main_x, main_y + 362.0, 260.0, 36.0),
+                            enabled: !pol.paused,
+                            focused: false,
+                            interactive: true,
+                            contrast: Some(ContrastSample {
+                                foreground_hex: p.ink.hex.to_owned(),
+                                background_hex: p.well.hex.to_owned(),
+                                is_large_or_non_text: false,
+                            }),
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+            }
+            Route::Sagas => {
+                let sg = &self.snapshot.saga;
+                b.push(
+                    root,
+                    A11yNodeSpec {
+                        identifier: "hpm.saga.pearl-chain".to_owned(),
+                        role: "region",
+                        label: "Cross-Chain Saga PearlChain Timeline".to_owned(),
+                        value: Some(format!("{} active sagas", sg.active_count)),
+                        description: None,
+                        bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 96.0),
+                        enabled: true,
+                        focused: false,
+                        interactive: false,
+                        contrast: None,
+                        live: LiveRegion::Polite,
+                    },
+                );
+                if let Some(s) = sg.sagas.first() {
+                    b.push(
+                        root,
+                        A11yNodeSpec {
+                            identifier: "hpm.saga.bridge-checkpoint".to_owned(),
+                            role: "status",
+                            label: format!(
+                                "{} {} to {}",
+                                s.bridge_protocol, s.src_chain_label, s.dst_chain_label
+                            ),
+                            value: Some(format!(
+                                "{} ({}/{})",
+                                s.state.label(),
+                                s.current_confirmations,
+                                s.target_confirmations
+                            )),
+                            description: Some(s.status_note.clone()),
+                            bounds: A11yRect::new(main_x, main_y + 156.0, content_w, 120.0),
+                            enabled: true,
+                            focused: false,
+                            interactive: false,
+                            contrast: None,
+                            live: LiveRegion::Polite,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Remaining seconds for the active Review Desk certificate TTL meter.
+    #[must_use]
+    pub const fn review_remaining_secs(&self) -> u64 {
+        match &self.snapshot.review.sign_gate {
+            SignGateState::Ready { remaining_secs, .. } => *remaining_secs,
+            SignGateState::Expired { .. } => 0,
+            _ => {
+                if let Some(c) = &self.snapshot.review.certificate {
+                    c.expires_at_unix_ms
+                        .saturating_sub(self.snapshot.shell.now_unix_ms)
+                        / 1_000
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Canonical [`GlacierSymbol`] for a [`StatusTone`].
+    #[must_use]
+    pub const fn symbol_for_tone(tone: StatusTone) -> hpm_desktop_theme::GlacierSymbol {
+        match tone {
+            StatusTone::Lagoon => hpm_desktop_theme::GlacierSymbol::Succeeded,
+            StatusTone::Active => hpm_desktop_theme::GlacierSymbol::Live,
+            StatusTone::Saffron => hpm_desktop_theme::GlacierSymbol::Caution,
+            StatusTone::Garnet => hpm_desktop_theme::GlacierSymbol::Critical,
+            StatusTone::Neutral => hpm_desktop_theme::GlacierSymbol::Queued,
+        }
+    }
+
+    /// Build a realistic verified unsigned execution fixture for Live unit tests & headless armed captures.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs explicit VerifiedUnsignedExecution fields without hidden fallbacks"
+    )]
+    pub fn build_verified_unsigned_execution(
+        execution_id: &str,
+        approval_digest: &str,
+        plan_id: &str,
+        chain_id: u64,
+        holder: &str,
+        submitter: &str,
+        to: &str,
+        nonce: u64,
+    ) -> VerifiedUnsignedExecution {
+        let payload_json = format!(
+            r#"{{"chainId":{chain_id},"from":"{submitter}","to":"{to}","nonce":{nonce},"value":"0","gasLimit":380000,"maxFeePerGas":"4000000000","data":"0x12345678"}}"#
+        );
+        VerifiedUnsignedExecution {
+            execution_id: execution_id.to_owned(),
+            approval_digest: approval_digest.to_owned(),
+            plan_id: plan_id.to_owned(),
+            chain_id,
+            holder: holder.to_owned(),
+            submitter: submitter.to_owned(),
+            to: to.to_owned(),
+            nonce,
+            value_wei: "0".to_owned(),
+            value_display: "0.0000 ETH".to_owned(),
+            gas_ceiling: 380_000,
+            max_fee_ceiling_wei: "4000000000".to_owned(),
+            calldata_keccak: "0x5555555555555555555555555555555555555555555555555555555555555555"
+                .to_owned(),
+            method_label: "executeBatch".to_owned(),
+            operation_label: "Call".to_owned(),
+            safe_tx_hash: None,
+            eip712_domain_hash: None,
+            eip712_message_hash: None,
+            passkey_rp_id: None,
+            unsigned_payload_json: payload_json,
+        }
+    }
+}
+
+fn prime_demo_link_pairing(
+    core: &mut AppCore,
+    api_base_url: &str,
+) -> (String, Option<qr_code::Data>, String) {
+    let now_ms = core.snapshot().shell.now_unix_ms;
+    let out_start = core.dispatch(AppCommand::StartLinkPairing(Box::new(PairingStartParams {
+        session_id: "link_demo_01".to_owned(),
+        local_device_id: "hpm-desktop-demo".to_owned(),
+        local_label: format!("Glacier Desktop Demo ({})", current_platform_label()),
+        local_platform: if cfg!(target_os = "windows") {
+            "windows".to_owned()
+        } else {
+            "linux".to_owned()
+        },
+        initiator_pk: DEMO_INITIATOR_PK,
+        sas_salt: DEMO_SAS_SALT,
+        self_hosted_relay_url: Some(format!("{api_base_url}/v1/link/relay")),
+        now_unix_ms: now_ms,
+        ttl_ms: 600_000,
+    })));
+    let qr_payload = out_start
+        .effects
+        .iter()
+        .find_map(|eff| match eff {
+            AppEffect::DisplayLinkPairingQr(qr) => serde_json::to_string(qr).ok(),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            r#"{"proto":"hpm-link/1","lan_mdns_service":"_hpm-link._tcp.local"}"#.to_owned()
+        });
+    let _ = core.dispatch(AppCommand::AcceptLinkPeerHandshake(Box::new(
+        LinkPeerHandshakeParams {
+            peer_device_id: "demo-companion-01".to_owned(),
+            peer_label: "Demo Mobile Companion".to_owned(),
+            peer_platform: "ios".to_owned(),
+            responder_pk: DEMO_RESPONDER_PK,
+        },
+    )));
+    let sas = derive_visual_sas(&DEMO_INITIATOR_PK, &DEMO_RESPONDER_PK, &DEMO_SAS_SALT)
+        .to_ascii_uppercase();
+    let qr_data = qr_code::Data::new(qr_payload.as_bytes()).ok();
+    (qr_payload, qr_data, sas)
+}
+
+fn host_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS)
+}
+
+fn extract_sorted_chains(rows: &[FleetRowView]) -> Vec<String> {
+    let mut chains = Vec::new();
+    for r in rows {
+        let slug = r.chain.trim().to_ascii_lowercase();
+        if !slug.is_empty() && !chains.contains(&slug) {
+            chains.push(slug);
+        }
+    }
+    chains.sort();
+    chains
+}
+
+/// Filter out descendants of collapsed Strata nodes (shared between UI and A11y tree for 1:1 parity!).
+#[must_use]
+pub fn visible_strata_nodes(
+    nodes: &[hpm_app_core::StrataNodeView],
+) -> Vec<&hpm_app_core::StrataNodeView> {
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut collapsed_ids: Vec<&str> = Vec::new();
+    for node in nodes {
+        if let Some(pid) = node.parent_id.as_deref()
+            && collapsed_ids.contains(&pid)
+        {
+            collapsed_ids.push(node.id.as_str());
+            continue;
+        }
+        if !node.expanded {
+            collapsed_ids.push(node.id.as_str());
+        }
+        out.push(node);
+    }
+    out
+}
+
+fn compute_editor_cursor_utf16(editor: &text_editor::Content, full_text: &str) -> usize {
+    let pos = editor.cursor().position;
+    let mut utf16 = 0_usize;
+    for (idx, line) in full_text.split('\n').enumerate() {
+        if idx == pos.line {
+            let col_utf16: usize = line.chars().take(pos.column).map(char::len_utf16).sum();
+            return utf16.saturating_add(col_utf16);
+        }
+        utf16 = utf16
+            .saturating_add(line.encode_utf16().count())
+            .saturating_add(1);
+    }
+    utf16
+}
+
+fn step_index(current: usize, len: usize, delta: i8) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let step = usize::from(delta.unsigned_abs());
+    if delta < 0 {
+        current.saturating_sub(step)
+    } else {
+        current.saturating_add(step).min(len.saturating_sub(1))
+    }
+}
+
+fn synthesize_history_csv(address: &str, points: &[hpm_app_core::HistoryPointView]) -> String {
+    let mut csv = String::from("address,date_utc,mark_raw,realizable_raw,exit_gap_bps\r\n");
+    for pt in points {
+        let mark = pt.mark_raw.map_or_else(String::new, |v| v.to_string());
+        let real = pt
+            .realizable_raw
+            .map_or_else(String::new, |v| v.to_string());
+        let gap = pt.exit_gap_bps.map_or_else(String::new, |v| v.to_string());
+        let _ = write!(csv, "{address},{},{mark},{real},{gap}\r\n", pt.date_label);
+    }
+    csv
+}
+
+fn synthesize_history_json(address: &str, hi: &hpm_app_core::HistorySlice) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "address": address,
+        "window_days": hi.window_days,
+        "snapshot_pin": hi.snapshot_pin_label,
+        "twr_bps": hi.twr_bps,
+        "mwr_bps": hi.mwr_bps,
+        "points": hi.points,
+    }))
+    .unwrap_or_default()
+}
+
+fn sanitize_id_segment(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.is_empty() { "item".to_owned() } else { s }
+}

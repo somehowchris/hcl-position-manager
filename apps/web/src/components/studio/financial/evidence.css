@@ -1,0 +1,113 @@
+.fin-proof { padding-block: .25rem; }
+.fin-proof + .fin-proof { border-top: var(--seam); }
+.fin button[data-proof] { display: flex; gap: .625rem; align-items: center; border: 0; color: var(--brand); padding-inline: 0; margin-left: auto; }
+.fin button[data-proof=A] bdi { text-decoration: underline var(--line-control) 1px; text-underline-offset: .2em; }
+.fin button[data-proof=B] > span:last-child {
+  display: grid;
+  place-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  color: var(--brand);
+  font: 650 .75rem/1rem var(--font-sans);
+}
+.fin button[data-proof=C] > span:last-child { font-size: 1.25rem; width: 1.5rem; }
+.fin-source { padding: .5rem 1rem; background: var(--tone-slate-bg); }
+.fin .fin-chip { background: var(--tone-cobalt-bg); color: var(--tone-cobalt-fg); border-radius: var(--studio-radius-control); }
+/* Keep pointer events on the disclosure while its abbreviated label is replaced. */
+.fin-chip > * { pointer-events: none; }
+:is(.fin-full, .fin-blocks) { display: block; user-select: all; line-height: 2rem; text-align: start; }
+.fin-half { display: inline-block; white-space: nowrap; }
+.fin-half > span { margin-inline-start: .5em; }
+.fin-half:nth-child(2) { padding-left: 2ch; }
+.fin-blocks .fin-half > span { padding: .25rem .125rem; background: var(--tone-slate-bg); }
+.fin-blocks .fin-half > span:nth-child(even) { background: var(--tone-cobalt-bg); color: var(--tone-cobalt-fg); }
+.fin-address + [role=status]:empty { display: none; }
+.fin-network { border-top: var(--seam); padding-top: 1rem; justify-content: flex-end; gap: 1rem; }
+.fin .fin-network button { padding-inline: .625rem; }
+.fin-manual { display: grid; flex: 1 1 22rem; gap: .5rem; min-width: 0; }
+.fin-recipient { font-size: .8125rem; }
+.fin-recipient .fin-blocks { margin-bottom: .5rem; }
+.fin-clipboard { font-size: .8125rem; justify-content: space-between; }
+.fin .fin-clipboard .fin-switch button[aria-pressed=true] {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--line-control);
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+.fin .fin-manual input {
+  padding-inline: .25rem;
+  font: 400 clamp(.625rem, 3.7cqi, .875rem)/1.25rem var(--font-mono);
+}
+@container (width >= 36rem) {
+  .fin-half:nth-child(2) { padding-left: 0; }
+}
+@container (width < 18rem) {
+  .fin-network { justify-content: flex-start; gap: .625rem; }
+  .fin-address .studio-type-code { font-size: .75rem; }
+  .fin .fin-chip { padding-inline: .375rem; }
+}
+.fin-figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.fin-figures > div { display: grid; align-content: baseline; padding: .5rem 1rem; gap: .375rem; text-align: end; }
+.fin-figures > div + div { border-left: var(--seam); }
+.fin-figures[data-format=B] { grid-template-columns: 1fr 1fr; }
+.fin-figures[data-format=B] > div:nth-child(odd) { border-left: 0; }
+.fin-figures[data-format=B] > div:nth-child(n+3) { border-top: var(--seam); padding-block: 1rem; margin-top: 1rem; }
+.fin-figures[data-format=B] > div:nth-child(n+3) bdi { font-size: 1.25rem; line-height: 1.75rem; }
+.fin-figures[data-format=C] { grid-template-columns: 1fr auto auto; column-gap: 1rem; }
+.fin-figures[data-format=C] > div {
+  grid-column: 1/-1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+  border-left: 0;
+  padding: .875rem 0;
+  column-gap: inherit;
+}
+.fin-figures[data-format=C] dt { text-align: start; font-weight: 500; }
+.fin-figures[data-format=C] > div + div { border-top: var(--seam); }
+.fin-figures[data-format=C] dd:first-of-type { order: 1; }
+.fin-figures[data-format=C] > div:first-child bdi { font-size: 1.375rem; line-height: 1.75rem; }
+.fin-figures[data-format=C] > div:nth-child(2) bdi { font-size: 2rem; }
+.fin-figures[data-format=C] > div:nth-child(3) bdi { font-size: 1.25rem; line-height: 1.75rem; }
+.fin-figures[data-format=C] > [data-subset=true] bdi { font-size: 1rem; line-height: 1.5rem; letter-spacing: 0; }
+.fin-figures[data-format=C] > [data-subset=true] dt { padding-left: 1.5rem; position: relative; }
+.fin-figures[data-format=C] > [data-subset=true] dt::before {
+  content: ""; position: absolute; top: 0; left: .25rem; width: .75rem; height: .75rem;
+  border-left: var(--edge); border-bottom: var(--edge);
+}
+@container (width < 60rem) {
+  .fin-figures[data-format=A][data-full=true] { grid-template-columns: 1fr 1fr; row-gap: 1rem; }
+  .fin-figures[data-format=A][data-full=true] > div:nth-child(3) { border: 0; }
+}
+@container (width < 44rem) {
+  .fin-figures[data-format=A] > div:nth-child(3) { border: 0; }
+  .fin-figures[data-format=A] { grid-template-columns: 1fr 1fr; row-gap: 1rem; }
+  .fin-figures[data-format=B] > div bdi { font-size: 1.75rem; line-height: 2.25rem; }
+}
+@container (width < 34rem) {
+  .fin .fin-figures:not([data-format=C]) { grid-template-columns: auto; row-gap: 0; }
+  .fin .fin-figures:not([data-format=C]) > div { padding: .875rem 0; margin: 0; border: 0; grid-template-columns: 1fr; }
+  .fin .fin-figures:not([data-format=C]) > div + div { border-top: var(--seam); }
+  .fin-figures[data-format=A] > div { text-align: left; }
+  .fin-figures[data-format=C] { grid-template-columns: 1fr auto; column-gap: .5rem; }
+  .fin-figures[data-format=C] > div { align-items: center; }
+  .fin-figures[data-format=C] dd:first-of-type { grid-column: 2; grid-row: 1/3; }
+  .fin-figures[data-format=C] dd:last-child { grid-column: 1; text-align: start; }
+  .fin-figures[data-format=C] [data-subset=true] dd:last-child { padding-left: 1.5rem; }
+  .fin-figures[data-format=C] > div:nth-child(2) bdi { font-size: 1.625rem; }
+}
+@container (width < 22rem) {
+  .fin-figures[data-format=C][data-full=true] dd:first-of-type { grid-column: 1/-1; grid-row: 2; }
+  .fin-figures[data-format=C][data-full=true] dd:last-child { grid-column: 2; padding: 0; }
+}
+@container (width < 18rem) {
+  .fin-figures[data-format=C] > div:nth-child(2) bdi { font-size: 1.25rem; }
+}
+/* Reserve room for the disclosure so the copy target never moves between pointer down and up. */
+.fin-address:has(.fin-chip) { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.fin-address:has(.fin-chip) button { justify-self: start; }
+@container (width < 34rem) {
+  .fin-address:has(.fin-chip) { grid-template-columns: 1fr; grid-template-rows: minmax(4rem, auto) auto; }
+}

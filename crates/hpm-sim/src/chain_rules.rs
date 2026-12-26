@@ -1323,7 +1323,7 @@ impl ChainSimulator {
     /// effective block env, memory limit, L1 fee config, and Nitro DA model) so candidate replay
     /// needs only dirty-key overlay eviction without even updating block/execution configs.
     #[must_use]
-    pub(crate) fn same_execution_env(&self, other: &Self) -> bool {
+    pub fn same_execution_env(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::EthereumMainnet(a), Self::EthereumMainnet(b)) => mainnet_ctx_eq(a, b),
             (Self::ArbitrumOne(a), Self::ArbitrumOne(b)) => {
@@ -1348,7 +1348,7 @@ impl ChainSimulator {
 
     /// Cheap copy avoiding counted `.clone()` on [`BaseL1FeeConfig::Explicit`].
     #[must_use]
-    pub(crate) fn share(&self) -> Self {
+    pub fn share(&self) -> Self {
         match self {
             Self::EthereumMainnet(ctx) => Self::EthereumMainnet(MainnetSimContext {
                 header: ctx.header,

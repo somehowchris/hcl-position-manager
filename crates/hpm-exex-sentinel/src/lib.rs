@@ -35,8 +35,9 @@ pub use engine::{
 pub use error::{OnnxTierLabel, SentinelError, SentinelWarning};
 pub use hot_exit::{HotExitCache, HotExitCacheKey, HotExitCallStep, HotExitPlan, NativeArgBounds};
 pub use onnx_client::{
-    DEFAULT_ONNX_HEALTH_TIMEOUT, DEFAULT_ONNX_MAX_FPR_BPS, DEFAULT_TIER_A_TIMEOUT,
-    DEFAULT_TIER_B_TIMEOUT, OnnxCallOutcome, OnnxChainQualification, OnnxClientConfig,
+    DEFAULT_ONNX_HEALTH_TIMEOUT, DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS, DEFAULT_ONNX_MAX_FPR_BPS,
+    DEFAULT_ONNX_POOL_CAPACITY, DEFAULT_TIER_A_TIMEOUT, DEFAULT_TIER_B_TIMEOUT,
+    OnnxBatchCallOutcome, OnnxCallOutcome, OnnxChainQualification, OnnxClientConfig,
     OnnxInferenceBackend, OnnxPolicyEffect, OnnxRolloutStage, OnnxSidecarClient,
     PINNED_TIER_A_MODEL_SHA256, PINNED_TIER_B_MODEL_SHA256, PinnedOnnxModelManifest,
     TierACodeCache, TierAFeatureInput, TierAFlags, TierBEconomicSignals, TierBFeatureInput,
@@ -70,13 +71,14 @@ pub use simulator::{
     CounterfactualSimSession, CounterfactualTxInput, DEFAULT_SENTINEL_MAX_CALL_FRAMES,
     DEFAULT_SIM_QUEUE_CAPACITY, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT,
     EIP1967_IMPLEMENTATION_SLOT, FiredTrigger, LendingHealthObservation, LpRangeObservation,
-    MAX_ORACLE_FEED_DECIMALS, OracleShockObservation, PoolReserveObservation, PositionStateProbe,
+    MAX_ORACLE_FEED_DECIMALS, OracleShockObservation, OwnedCounterfactualSimSession,
+    PoolReserveObservation, PositionProbeBatchItem, PositionStateProbe, PositionTriggerEval,
     PriceDepegObservation, ProbeReadFailure, ProbeReadFailureKind,
     SELECTOR_CHAINLINK_LATEST_ROUND_DATA, SELECTOR_ERC20_APPROVE, SELECTOR_ERC20_BALANCE_OF,
     SELECTOR_ERC4626_CONVERT_TO_ASSETS, SELECTOR_PROXY_ADMIN, SELECTOR_PROXY_BEACON,
-    SELECTOR_PROXY_IMPLEMENTATION, SELECTOR_SET_APPROVAL_FOR_ALL, SimCandidate, SimCandidateQueue,
-    SimPriority, StructuralDiffSignals, StructuralSignalFlags, TriggerObservations,
-    VaultShareRateObservation, evaluate_risk_signal, evaluate_triggers,
-    extract_structural_diff_signals, probe_coinbase_and_gasprice_bait, simulate_counterfactual_tx,
-    simulate_frontrun_preserving,
+    SELECTOR_PROXY_IMPLEMENTATION, SELECTOR_SET_APPROVAL_FOR_ALL, SentinelWatchSnapshot,
+    SharedCounterfactualBatch, SimCandidate, SimCandidateQueue, SimPriority, StructuralDiffSignals,
+    StructuralSignalFlags, TriggerObservations, VaultShareRateObservation, evaluate_risk_signal,
+    evaluate_triggers, extract_structural_diff_signals, probe_coinbase_and_gasprice_bait,
+    simulate_counterfactual_tx, simulate_frontrun_preserving,
 };

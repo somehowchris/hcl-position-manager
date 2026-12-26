@@ -1,19 +1,33 @@
 /*
  * hpm docs theme for Vocs 2.14.1, unified with the Glacier Ledger flat editorial visual language
- * in the canonical Velvet Dusk-Plum / Poppy-Coral / Sand palette.
+ * in the canonical Swiss ultramarine, paper and sand palette.
  *
  * Vocs loads this file (docs/pages/_root.css) and Vite bundles it after the Vocs stylesheet.
  * Every rule in Vocs' main stylesheet sits in a cascade layer, so the plain rules below win
  * without important flags, except against Vocs' own important declarations. `docs assemble`
  * checks that premise: the layering, the audited list of those declarations, and the Vocs version.
- * Colours come only from Glacier Ledger tokens (var(--gl-*), generated from
- * apps/web/src/styles/tokens.css) and Vocs tokens (var(--vocs-*)). The build compiles each
+ * Colours come from the generated Glacier Ledger and Vocs tokens. The build compiles each
  * light-dark() pair to var(--lightningcss-light, …) var(--lightningcss-dark, …) and defines
  * neither switch: Vocs' stylesheet flips them on :root, for a dark OS and for [data-vocs-theme].
  * `cargo run -p xtask -- docs check` lints this file; `docs assemble` checks the built site,
  * those switches included.
  */
 @import '../glacier-tokens.generated.css';
+
+@font-face {
+  font-family: 'Geist Mono';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../fonts/GeistMono-Variable.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Instrument Serif';
+  font-weight: 400;
+  font-style: italic;
+  font-display: optional;
+  src: url('../fonts/instrument-serif-400-italic-latin.woff2') format('woff2');
+}
 
 /* 1. Theme tokens: Vocs semantic tokens mapped onto Glacier Ledger -------------------------- */
 
@@ -23,29 +37,25 @@
   --vocs-background-color-surfaceMuted: var(--gl-well);
   --vocs-background-color-surfaceTint: light-dark(var(--gl-well), var(--gl-raised));
   --vocs-background-color-code-block: var(--gl-surface);
-  /* The quiet literal wash: ink at 5.5% in light and 7.5% in dark, visible on every surface. */
-  --vocs-background-color-inline-code: light-dark(
-    color-mix(in oklch, var(--gl-ink) 5.5%, transparent),
-    color-mix(in oklch, var(--gl-ink) 7.5%, transparent)
-  );
+  --vocs-font-family-mono: 'Geist Mono', ui-monospace, monospace;
+  --vocs-background-color-inline-code: var(--gl-well);
   --vocs-background-color-code-highlighted: var(--gl-signal-wash);
   /* The OpenAPI deep-link flash, a Vocs grey under 3.5:1 behind secondary text, as that wash. */
   --vocs-openapi-flash-bg: var(--gl-signal-wash);
 
   --vocs-text-color-primary: var(--gl-ink);
   --vocs-text-color-heading: var(--gl-ink);
-  --vocs-text-color-link: var(--gl-ink);
-  --vocs-text-color-link-hover: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  --vocs-text-color-link: var(--gl-brand);
   --vocs-text-color-secondary: var(--gl-ink-2);
   --vocs-text-color-quote: var(--gl-ink-2);
   --vocs-text-color-muted: var(--gl-ink-3);
 
   /* Status text & semantic tints on Vocs badges (OpenAPI methods, response codes, "Required"). */
-  --vocs-color-blue: var(--gl-signal-ink);
+  --vocs-color-blue: var(--gl-tone-cobalt-fg);
   --vocs-color-green: var(--gl-lagoon-ink);
   --vocs-color-yellow: var(--gl-saffron-ink);
   --vocs-color-red: var(--gl-ember-ink);
-  --vocs-color-info: var(--gl-signal-ink);
+  --vocs-color-info: var(--gl-tone-cobalt-fg);
   --vocs-color-success: var(--gl-lagoon-ink);
   --vocs-color-warning: var(--gl-saffron-ink);
   --vocs-color-destructive: var(--gl-ember-ink);
@@ -59,7 +69,7 @@
   --vocs-leading-h2: 1.25;
   --vocs-leading-h3: 1.25;
   --vocs-leading-table: 1.6;
-  --vocs-text-code-block: 13px;
+  --vocs-text-code-block: 0.8125rem;
 
   caret-color: var(--gl-signal-ink);
   accent-color: var(--gl-glacier);
@@ -87,14 +97,10 @@ body {
   overflow-x: clip;
 }
 
-/* 2. Chrome: Alpine Sunset Glass topbar, warm recessed sidebar, warm paper canvas ----------- */
-
-/* Frosted glass topbar with crisp Lonser architectural hairline across all viewports. */
+/* 2. Opaque masthead with a cobalt rule and recessed sidebar. */
 [data-v-gutter-top] {
-  background-color: color-mix(in oklch, var(--gl-canvas) 84%, transparent);
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
-  border-bottom: 1px solid var(--gl-line-hair);
+  background-color: var(--gl-canvas);
+  border-bottom: 2px solid var(--gl-brand);
 }
 
 [data-v-gutter-logo] {
@@ -124,7 +130,7 @@ body {
   display: none;
 }
 
-/* Active sidebar row: boxy dusk-plum / poppy-coral highlight + Vocs accent8 text. */
+/* Active sidebar row: cobalt selection. */
 [data-v-sidebar-item][data-active] {
   background-color: light-dark(
     color-mix(in oklch, var(--gl-glacier) 8%, transparent),
@@ -140,9 +146,9 @@ body {
   padding-top: 0.5rem;
 }
 
-/* Active topnav tab speaks in poppy-vermilion (light) and luminous poppy-coral (dark). */
+/* Active top navigation. */
 a[data-v-active='true'] {
-  border-bottom-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  border-bottom-color: var(--gl-brand);
   color: var(--gl-ink);
   font-weight: 600;
 }
@@ -172,14 +178,28 @@ article[data-v-content] > h2[data-v] {
 /* Running text stops at a readable measure; code, tables and figures keep the full column. */
 article[data-v-content] > :is(p, ul, ol, blockquote) {
   max-width: 68ch;
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
 }
 
-/* Editorial prose links: dusk-plum ink with warm poppy-vermilion/coral underline & hover. */
+article[data-v-content] :is(p, li)[data-v] {
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
+}
+
+:focus-visible {
+  outline: 2px solid var(--gl-action);
+  outline-offset: 3px;
+}
+
+/* Underlines keep links identifiable without relying on hue. */
 article[data-v-content] a[data-v],
 article[data-v-content] [data-v-link] {
+  color: var(--gl-brand);
+  text-decoration-line: underline;
   text-decoration-color: color-mix(
     in oklch,
-    light-dark(var(--gl-ember-ink), var(--gl-glacier)) 52%,
+    var(--gl-brand) 52%,
     var(--gl-line-hair)
   );
   text-underline-offset: 3px;
@@ -187,12 +207,18 @@ article[data-v-content] [data-v-link] {
 
 article[data-v-content] a[data-v]:hover,
 article[data-v-content] [data-v-link]:hover {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
   text-decoration-color: currentColor;
   text-decoration-style: solid;
 }
 
 /* Flat hairline code blocks: clean surface, subtle 1px rule, zero drop-shadow. */
+pre[data-v], pre[data-v] code {
+  font-family: var(--vocs-font-family-mono);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+}
+
 pre[data-v] {
   background-color: var(--gl-surface);
   border: 1px solid var(--gl-line-hair);
@@ -432,20 +458,20 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 .hpm-badge-supported {
   background-color: var(--gl-lagoon-wash);
   color: var(--gl-lagoon-ink);
-  border: 1px solid color-mix(in oklch, var(--gl-lagoon-ink) 24%, transparent);
+  border: 1px solid var(--gl-tone-lagoon-border);
 }
 
 .hpm-badge-roadmap {
   background-color: var(--gl-saffron-wash);
   color: var(--gl-saffron-ink);
-  border: 1px solid color-mix(in oklch, var(--gl-saffron-ink) 28%, transparent);
+  border: 1px solid var(--gl-tone-saffron-border);
 }
 
 [data-v-badge] {
   border-radius: 0.375rem;
 }
 
-/* Flat hairline OpenAPI panels in warm alabaster / dusk-plum surfaces. */
+/* Flat, opaque OpenAPI panels. */
 [data-v-openapi-overview] {
   background-color: var(--gl-surface);
   border-color: var(--gl-line-hair);
@@ -499,7 +525,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-outline-link:hover {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
 }
 
 /*
@@ -511,7 +537,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   font-style: italic;
 }
 
-/* 7. Landing: Full-Bleed Velvet Dusk-Plum Panorama Hero & Precision Framed Directory -------- */
+/* 7. Landing: Cobalt masthead and reference directory -------- */
 
 [data-layout='minimal'] article[data-v-content] {
   max-width: 68rem;
@@ -546,12 +572,19 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 .hpm-hero-title {
   margin: 0 auto 0.85rem;
   max-width: 20ch;
-  font-size: clamp(2.65rem, 5.2vw, 4.35rem);
-  font-weight: 400;
-  line-height: 1.02;
-  letter-spacing: -0.036em;
+  font-size: clamp(2.25rem, 5.2vw, 3.25rem);
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
   color: var(--gl-on-glacier);
   text-wrap: balance;
+}
+
+.hpm-hero-title em {
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: -0.025em;
 }
 
 .hpm-hero-desc {
@@ -559,7 +592,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   max-width: 50ch;
   font-size: clamp(0.9375rem, 1.35vw, 1.0625rem);
   line-height: 1.55;
-  color: color-mix(in oklch, var(--gl-on-glacier) 82%, var(--gl-glacier-field));
+  color: var(--gl-field-dim);
   text-wrap: pretty;
 }
 
@@ -573,7 +606,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   margin-bottom: -3.25rem;
 }
 
-/* Twin flat borderless CTAs seated directly astride the luminous curved horizon crest. */
+/* Invert the primary action on the cobalt field in both schemes. */
 .hpm-btn-primary,
 .hpm-btn-secondary {
   display: inline-flex;
@@ -581,35 +614,32 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   justify-content: center;
   min-height: 2.75rem;
   padding: 0 1.5rem;
-  border-radius: 0.375rem;
+  border-radius: 0.125rem;
   border: 0;
   font-size: 0.875rem;
   font-weight: 500;
   letter-spacing: -0.005em;
   text-decoration: none;
-  transition-property: opacity, background-color;
-  transition-duration: 140ms;
+  transition-property: box-shadow;
+  transition-duration: 120ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hpm-btn-primary {
-  background-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
-  color: light-dark(var(--gl-on-glacier), var(--gl-canvas));
-  box-shadow: none;
-}
-
-.hpm-btn-primary:hover {
-  opacity: 0.92;
+  background-color: var(--gl-field-ink);
+  color: var(--gl-field);
+  border: 1px solid var(--gl-field);
 }
 
 .hpm-btn-secondary {
-  background-color: var(--gl-on-glacier);
-  color: var(--gl-glacier-field);
-  box-shadow: none;
+  background-color: var(--gl-field);
+  color: var(--gl-field-ink);
+  border: 1px solid var(--gl-field-stroke);
 }
 
+.hpm-btn-primary:hover,
 .hpm-btn-secondary:hover {
-  opacity: 0.92;
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .hpm-btn-primary:focus-visible,
@@ -690,11 +720,11 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-hero-links a {
-  color: var(--gl-ink);
+  color: var(--gl-brand);
   text-decoration-line: underline;
   text-decoration-color: color-mix(
     in oklch,
-    light-dark(var(--gl-ember-ink), var(--gl-glacier)) 48%,
+    var(--gl-brand) 48%,
     var(--gl-line-hair)
   );
   text-decoration-thickness: 1px;
@@ -703,7 +733,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-hero-links a:hover {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
   text-decoration-color: currentColor;
 }
 
@@ -770,7 +800,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 
 .hpm-directory-item:hover,
 .hpm-directory-item:focus-within {
-  border-top-color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  border-top-color: var(--gl-brand);
   background-color: transparent;
   box-shadow: none;
 }
@@ -792,13 +822,14 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 }
 
 .hpm-directory-link {
-  color: var(--gl-ink);
-  text-decoration: none;
+  color: var(--gl-brand);
+  text-decoration: underline;
+  text-underline-offset: 3px;
   transition: color 140ms;
 }
 
 .hpm-directory-item:hover .hpm-directory-link {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
 }
 
 .hpm-directory-link::after {
@@ -806,10 +837,6 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   position: absolute;
   inset: 0;
   border-radius: 0;
-}
-
-.hpm-directory-link:focus-visible {
-  outline: none;
 }
 
 .hpm-directory-item:focus-within {
@@ -825,7 +852,7 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
 
 .hpm-directory-item:hover .hpm-directory-arrow,
 .hpm-directory-item:focus-within .hpm-directory-arrow {
-  color: light-dark(var(--gl-ember-ink), var(--gl-glacier));
+  color: var(--gl-brand);
   transform: translateX(3px);
 }
 
@@ -907,4 +934,22 @@ article[data-v-content] table[data-v] td > code[data-v]:only-child {
   .hpm-directory-item:hover .hpm-directory-arrow {
     transform: none;
   }
+}
+
+
+@media (prefers-contrast: more) {
+  :root {
+    --gl-ink-3: var(--gl-ink-2);
+    --gl-line-hair: var(--gl-ink-2);
+    --gl-line-control: var(--gl-ink-2);
+    --gl-tone-cobalt-fg: var(--gl-ink);
+    --gl-tone-signal-fg: var(--gl-ink);
+    --gl-tone-lagoon-fg: var(--gl-ink);
+    --gl-tone-saffron-fg: var(--gl-ink);
+    --gl-tone-ember-fg: var(--gl-ink);
+    --gl-tone-garnet-fg: var(--gl-ink);
+    --gl-tone-slate-fg: var(--gl-ink);
+    --gl-tone-lilac-fg: var(--gl-ink);
+  }
+  :is(.hpm-btn-primary, .hpm-btn-secondary, [data-v-badge]) { border-width: 2px; }
 }

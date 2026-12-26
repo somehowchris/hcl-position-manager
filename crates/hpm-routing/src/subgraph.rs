@@ -9,9 +9,10 @@
 use alloy_primitives::{U256, U512};
 use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
-use hpm_domain::{Chain, ProtocolId, ProtocolIdMask};
+use hpm_domain::{Chain, ProtocolId, ProtocolIdMask, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::{
-    ClmmFlavor, ClmmSoA, PoolFlags, PoolId, PoolKindTag, PoolSnapshot, SubgraphFilterFlags, TokenId,
+    AddressBytes, ClmmFlavor, ClmmSoA, PoolFlags, PoolId, PoolKindTag, PoolSnapshot,
+    SubgraphFilterFlags, TokenId,
 };
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
@@ -19,6 +20,7 @@ use smallvec::SmallVec;
 use crate::error::RoutingError;
 use crate::gas::{GasContext, ResolvedGasPricer, estimate_screen_fee};
 use crate::num::{pow10_u128, pow10_u256};
+use crate::replay::PreparedHopQuoteCache;
 use crate::types::{PathFamilies, ProtocolMask, default_protocol_id};
 
 /// Maximum candidate pools retained for Stage-2 convex optimization (`SPEC-06 §5.1`).
@@ -203,8 +205,7 @@ pub fn filter_eligible_pools_for_request(
         eligible &= allowed;
     }
     if !exclude_protocol_ids.is_empty() {
-        let mut filtered = RoaringBitmap::new();
-        for pid_u32 in &eligible {
+        eligible = RoaringBitmap::from_sorted_iter(eligible.iter().filter(|&pid_u32| {
             let pid = PoolId(pid_u32);
             let protocol_id = snapshot.venue_meta(pid).map_or_else(
                 || {
@@ -217,13 +218,21 @@ pub fn filter_eligible_pools_for_request(
                 },
                 |meta| meta.protocol_id,
             );
-            if !exclude_protocol_ids.contains(protocol_id) {
-                filtered.insert(pid_u32);
-            }
-        }
-        eligible = filtered;
+            !exclude_protocol_ids.contains(protocol_id)
+        }))
+        .unwrap_or_default();
     }
     eligible
+}
+
+#[derive(Clone, Copy)]
+struct VenueExecMemo {
+    venue_anchor: AddressBytes,
+    protocol_id: ProtocolId,
+    version: ProtocolVersion,
+    wire_abi: SwapWireAbi,
+    pool_kind: PoolKindTag,
+    executable: bool,
 }
 
 /// Keeps only pools with verified code and executable catalog provenance.
@@ -236,6 +245,11 @@ pub fn retain_executable_venues(snapshot: &PoolSnapshot, eligible: &mut RoaringB
         eligible.clear();
         return;
     };
+    if snapshot.venue_meta.is_empty() {
+        eligible.clear();
+        return;
+    }
+    let mut cache: SmallVec<[VenueExecMemo; 16]> = SmallVec::new();
     let rejected: RoaringBitmap = eligible
         .iter()
         .filter(|&raw| {
@@ -251,6 +265,15 @@ pub fn retain_executable_venues(snapshot: &PoolSnapshot, eligible: &mut RoaringB
                 return true;
             }
             let pool_tag = loc.protocol_tag;
+            if let Some(entry) = cache.iter().find(|entry| {
+                entry.venue_anchor == meta.venue_anchor
+                    && entry.protocol_id == meta.protocol_id
+                    && entry.version == meta.version
+                    && entry.wire_abi == meta.wire_abi
+                    && entry.pool_kind == pool_tag
+            }) {
+                return !entry.executable;
+            }
             let matches_meta = |venue: &hpm_protocols::amm_registry::AmmVenueDescriptor| {
                 venue.protocol_id == meta.protocol_id
                     && venue.version == meta.version
@@ -265,13 +288,24 @@ pub fn retain_executable_venues(snapshot: &PoolSnapshot, eligible: &mut RoaringB
                     venue.chain == chain && venue.factory_or_vault == anchor && matches_meta(venue)
                 }),
             };
-            !exact
-                && factory_registry_for_protocol_wire_indexed(
+            let is_exec = exact
+                || factory_registry_for_protocol_wire_indexed(
                     chain,
                     meta.protocol_id,
                     meta.wire_abi,
                 )
-                .is_none()
+                .is_some();
+            if cache.len() < 16 {
+                cache.push(VenueExecMemo {
+                    venue_anchor: meta.venue_anchor,
+                    protocol_id: meta.protocol_id,
+                    version: meta.version,
+                    wire_abi: meta.wire_abi,
+                    pool_kind: pool_tag,
+                    executable: is_exec,
+                });
+            }
+            !is_exec
         })
         .collect();
     core::ops::SubAssign::sub_assign(eligible, &rejected);
@@ -376,6 +410,7 @@ fn extract_candidate_subgraph_inner(
         query,
         scratch,
         owned_pricer.as_mut(),
+        None,
     )
 }
 
@@ -388,12 +423,13 @@ pub(crate) struct TradeSubgraphRequest {
     pub(crate) screen: Option<DirectScreenContext>,
 }
 
-pub(crate) fn extract_candidate_subgraph_for_trade_with_pricer(
-    snapshot: &PoolSnapshot,
+pub(crate) fn extract_candidate_subgraph_for_trade_with_pricer<'s>(
+    snapshot: &'s PoolSnapshot,
     eligible: &RoaringBitmap,
     req: TradeSubgraphRequest,
     scratch: &mut RoutingScratchpad,
     pricer: Option<&mut ResolvedGasPricer<'_>>,
+    hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> Result<CandidateSubgraph, RoutingError> {
     extract_candidate_subgraph_with_pricer(
         snapshot,
@@ -408,16 +444,18 @@ pub(crate) fn extract_candidate_subgraph_for_trade_with_pricer(
         },
         scratch,
         pricer,
+        hop_cache,
     )
 }
 
-fn extract_candidate_subgraph_with_pricer(
-    snapshot: &PoolSnapshot,
+fn extract_candidate_subgraph_with_pricer<'s>(
+    snapshot: &'s PoolSnapshot,
     eligible: &RoaringBitmap,
     families: PathFamilies,
     query: PathQuery,
     scratch: &mut RoutingScratchpad,
     mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+    mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> Result<CandidateSubgraph, RoutingError> {
     let PathQuery {
         src, dst, max_hops, ..
@@ -451,6 +489,7 @@ fn extract_candidate_subgraph_with_pricer(
                 query,
                 scratch,
                 pricer.as_deref_mut(),
+                hop_cache.as_deref_mut(),
                 &mut paths,
                 &mut pools_scanned,
             );
@@ -470,6 +509,7 @@ fn extract_candidate_subgraph_with_pricer(
                         query,
                         scratch,
                         pricer.as_deref_mut(),
+                        hop_cache.as_deref_mut(),
                         &mut paths,
                         &mut pools_scanned,
                     );
@@ -559,15 +599,17 @@ impl DepthMode {
 /// `paths` set, unioning Top-16 depth + Top-12 gas-adjusted net-rate direct pools (up to 24) and
 /// keeping `Top-3` parallel pools per `(mid -> dst)` hop token (`SPEC-06 §5.1`).
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single-pass arena-scoped bounded K-hop CSR traversal keeps all BumpVec lifetimes local"
 )]
-fn enumerate_paths(
-    snapshot: &PoolSnapshot,
+fn enumerate_paths<'s>(
+    snapshot: &'s PoolSnapshot,
     eligible: &RoaringBitmap,
     query: PathQuery,
     scratch: &mut RoutingScratchpad,
     mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+    mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
     paths: &mut SmallVec<[CandidatePath; MAX_CANDIDATE_PATHS]>,
     pools_scanned: &mut u32,
 ) {
@@ -628,6 +670,7 @@ fn enumerate_paths(
                     dst,
                     screen,
                     pricer.as_deref_mut(),
+                    hop_cache.as_deref_mut(),
                 );
                 if net_rate_score > 0 {
                     insert_top_k_rate_bump(
@@ -766,8 +809,15 @@ fn enumerate_paths(
                     if dscore == 0 {
                         continue;
                     }
-                    let rate =
-                        neighbor_net_rate(snapshot, dpid, tok, dst, screen, pricer.as_deref_mut());
+                    let rate = neighbor_net_rate(
+                        snapshot,
+                        dpid,
+                        tok,
+                        dst,
+                        screen,
+                        pricer.as_deref_mut(),
+                        hop_cache.as_deref_mut(),
+                    );
                     if rate > 0 {
                         let _ = insert_top3(&mut rate_slots, dpid, rate);
                     }
@@ -779,8 +829,15 @@ fn enumerate_paths(
                     if depth_slots.iter().any(|&(existing, _)| existing == ep_id) {
                         continue;
                     }
-                    let rate =
-                        neighbor_net_rate(snapshot, ep_id, tok, dst, screen, pricer.as_deref_mut());
+                    let rate = neighbor_net_rate(
+                        snapshot,
+                        ep_id,
+                        tok,
+                        dst,
+                        screen,
+                        pricer.as_deref_mut(),
+                        hop_cache.as_deref_mut(),
+                    );
                     if rate > 0 {
                         let _ = insert_top3(&mut rate_slots, ep_id, rate);
                         if best_extra
@@ -819,6 +876,7 @@ fn enumerate_paths(
             depth,
             screen,
             pricer.as_deref_mut(),
+            hop_cache.as_deref_mut(),
             None,
         );
 
@@ -892,6 +950,7 @@ fn enumerate_paths(
                         depth,
                         hop_screen,
                         pricer.as_deref_mut(),
+                        hop_cache.as_deref_mut(),
                         hop2_dst_filter,
                     );
                     let e = hop2_pool.len();
@@ -964,6 +1023,7 @@ fn enumerate_paths(
                                 depth,
                                 hop_screen,
                                 pricer.as_deref_mut(),
+                                hop_cache.as_deref_mut(),
                                 Some((dst_gen.as_slice(), dst_gen_cur)),
                             );
                             let e = hop3_pool.len();
@@ -1093,8 +1153,8 @@ fn sort_top3(slots: &mut [(PoolId, u64); TOP_DST_POOLS_PER_MID]) {
     clippy::too_many_lines,
     reason = "arena-scoped CSR frontier scan taking borrowed snapshot, bitmap, limits, pricer, and BumpVec"
 )]
-fn collect_best_outgoing_neighbors<'a>(
-    snapshot: &PoolSnapshot,
+fn collect_best_outgoing_neighbors<'a, 's>(
+    snapshot: &'s PoolSnapshot,
     eligible: &RoaringBitmap,
     from: TokenId,
     avoid_token: TokenId,
@@ -1105,6 +1165,7 @@ fn collect_best_outgoing_neighbors<'a>(
     depth: DepthMode,
     screen: Option<DirectScreenContext>,
     mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+    mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
     required_dst_gen: Option<(&[u32], u32)>,
 ) {
     const HUB_RATE_SHORTLIST_CAP: usize = 48;
@@ -1208,8 +1269,15 @@ fn collect_best_outgoing_neighbors<'a>(
                         }
                     }
                 } else {
-                    let rate =
-                        neighbor_net_rate(snapshot, pid, from, tok, screen, pricer.as_deref_mut());
+                    let rate = neighbor_net_rate(
+                        snapshot,
+                        pid,
+                        from,
+                        tok,
+                        screen,
+                        pricer.as_deref_mut(),
+                        hop_cache.as_deref_mut(),
+                    );
                     if rate != 0 {
                         insert_neighbor_with_depth(
                             &mut rated,
@@ -1225,7 +1293,15 @@ fn collect_best_outgoing_neighbors<'a>(
 
     if prefer_hubs && screen.is_some() {
         for &(tok, pid, _, base_score) in &rate_shortlist {
-            let rate = neighbor_net_rate(snapshot, pid, from, tok, screen, pricer.as_deref_mut());
+            let rate = neighbor_net_rate(
+                snapshot,
+                pid,
+                from,
+                tok,
+                screen,
+                pricer.as_deref_mut(),
+                hop_cache.as_deref_mut(),
+            );
             if rate != 0 {
                 insert_neighbor_with_depth(
                     &mut rated,
@@ -1356,13 +1432,14 @@ fn insert_neighbor(
     }
 }
 
-fn neighbor_net_rate(
-    snapshot: &PoolSnapshot,
+fn neighbor_net_rate<'s>(
+    snapshot: &'s PoolSnapshot,
     pool: PoolId,
     from: TokenId,
     to: TokenId,
     screen: Option<DirectScreenContext>,
     pricer: Option<&mut ResolvedGasPricer<'_>>,
+    hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> u64 {
     let Some(mut screen) = screen else {
         return 0;
@@ -1373,7 +1450,7 @@ fn neighbor_net_rate(
             .map_or(18, |meta| meta.decimals.min(36));
         screen.amount_in = pow10_u256(decimals).unwrap_or_else(|| U256::from(1_000_000_u64));
     }
-    direct_pool_net_rate_score(snapshot, pool, from, to, Some(screen), pricer)
+    direct_pool_net_rate_score(snapshot, pool, from, to, Some(screen), pricer, hop_cache)
 }
 
 fn insert_top_k_bump(buf: &mut BumpVec<'_, (PoolId, u64)>, item: (PoolId, u64), k: usize) {
@@ -1445,13 +1522,14 @@ fn push_bounded_path(
 
 /// Computes a direct-pool gas-adjusted net execution rate score (read-only `quote_pool_swap` at
 /// probe size minus estimated leg execution + L1 DA gas cost in `dst` units).
-fn direct_pool_net_rate_score(
-    snapshot: &PoolSnapshot,
+fn direct_pool_net_rate_score<'s>(
+    snapshot: &'s PoolSnapshot,
     pid: PoolId,
     src: TokenId,
     dst: TokenId,
     screen: Option<DirectScreenContext>,
     pricer: Option<&mut ResolvedGasPricer<'_>>,
+    mut hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
 ) -> u64 {
     let probes: [U256; 3] = match screen {
         Some(ctx) if !ctx.amount_in.is_zero() => [
@@ -1484,8 +1562,11 @@ fn direct_pool_net_rate_score(
         if probe.is_zero() {
             continue;
         }
-        if let Ok(q) =
-            hpm_protocols::math::quote_pool_swap_for_execution(snapshot, pid, src, dst, probe)
+        let res = hop_cache.as_deref_mut().map_or_else(
+            || hpm_protocols::math::quote_pool_swap_for_execution(snapshot, pid, src, dst, probe),
+            |cache| cache.quote_swap(pid, src, dst, probe),
+        );
+        if let Ok(q) = res
             && !q.amount_out.is_zero()
         {
             quoted = Some((probe, q));

@@ -1,5 +1,5 @@
 {
-  "crate_count": 25,
+  "crate_count": 26,
   "crates": [
     {
       "key_enums": [
@@ -35,16 +35,16 @@
         "ConsumedLot",
         "CustodyRootKey",
         "DeduplicatedNavSummary",
+        "DeduplicatedNavTotals",
         "DenomDisplaySpec",
-        "DisposalRequest",
-        "DisposalResult"
+        "DisposalRequest"
       ],
       "name": "hpm-accounting",
       "public_api_counts": {
         "consts": 2,
         "enums": 7,
         "functions": 22,
-        "structs": 30,
+        "structs": 32,
         "traits": 0,
         "type_aliases": 0
       },
@@ -131,6 +131,64 @@
     },
     {
       "key_enums": [
+        "AccountNonceObservation",
+        "AckState",
+        "AlertHandlingMode",
+        "AppCommand",
+        "AppEffect",
+        "AutoQuietSuggestion",
+        "BaseCurrency",
+        "BridgeSagaState",
+        "CapabilityOperation",
+        "ConfirmationGate"
+      ],
+      "key_functions": [
+        "abbreviate_hex_id",
+        "align_tabular_right",
+        "analyze_hcl_offline",
+        "apply_reconciliation_outcome",
+        "block_keyword_completions",
+        "build_a11y_id",
+        "canonical_approval_digest_tail",
+        "classify_live_activity_horizon",
+        "compute_rearm_threshold_bps",
+        "contains_currency_amount",
+        "contains_evm_address",
+        "critical_unhandled_realert_schedule"
+      ],
+      "key_structs": [
+        "AmountFormatSpec",
+        "AntiNagPolicyConfig",
+        "AppCore",
+        "B256",
+        "BlockPinView",
+        "BridgeSagaRecord",
+        "ChainFeedHealthView",
+        "CoSignerBrief",
+        "DirtySlices",
+        "DispatchOutput",
+        "ExportAuthInput",
+        "ExportAuthorization"
+      ],
+      "name": "hpm-app-core",
+      "public_api_counts": {
+        "consts": 78,
+        "enums": 70,
+        "functions": 46,
+        "structs": 91,
+        "traits": 0,
+        "type_aliases": 2
+      },
+      "rustdoc_path": "/rustdoc/hpm_app_core/index.html",
+      "summary": "Shared sans-IO native application core with view-model slices, fail-closed signing gate, HCL intel, and durable intent journal.",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-hcl"
+      ]
+    },
+    {
+      "key_enums": [
         "ArrivalCheckOutcome",
         "ArrivalProtocolProbe",
         "BridgeAdapter",
@@ -175,7 +233,7 @@
         "consts": 23,
         "enums": 17,
         "functions": 90,
-        "structs": 46,
+        "structs": 47,
         "traits": 0,
         "type_aliases": 0
       },
@@ -358,7 +416,7 @@
       "public_api_counts": {
         "consts": 7,
         "enums": 28,
-        "functions": 40,
+        "functions": 42,
         "structs": 55,
         "traits": 1,
         "type_aliases": 0
@@ -448,17 +506,17 @@
       ],
       "key_functions": [
         "access_rkyv_payload",
+        "access_tier_a_batch_request",
         "access_tier_a_request",
         "access_tier_b_request",
         "compute_intent_cancel_hmac",
         "compute_trigger_intent_hmac",
         "crc32c",
         "current_effective_uid",
+        "decode_onnx_tier_a_batch_verdicts",
+        "decode_onnx_tier_a_batch_verdicts_slice",
         "decode_onnx_verdict",
-        "decode_sidecar_error_response",
-        "decode_sidecar_health_response",
-        "deserialize_rkyv_payload",
-        "encode_head_tail_into"
+        "decode_onnx_verdict_slice"
       ],
       "key_structs": [
         "AccountDiff",
@@ -476,10 +534,10 @@
       ],
       "name": "hpm-exex-core",
       "public_api_counts": {
-        "consts": 57,
+        "consts": 59,
         "enums": 23,
-        "functions": 25,
-        "structs": 39,
+        "functions": 32,
+        "structs": 42,
         "traits": 0,
         "type_aliases": 1
       },
@@ -603,10 +661,10 @@
       ],
       "name": "hpm-exex-sentinel",
       "public_api_counts": {
-        "consts": 33,
-        "enums": 32,
+        "consts": 35,
+        "enums": 33,
         "functions": 34,
-        "structs": 71,
+        "structs": 76,
         "traits": 0,
         "type_aliases": 0
       },
@@ -795,7 +853,7 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 71,
-        "functions": 59,
+        "functions": 62,
         "structs": 105,
         "traits": 0,
         "type_aliases": 0
@@ -853,7 +911,7 @@
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 11,
+        "consts": 13,
         "enums": 21,
         "functions": 29,
         "structs": 54,
@@ -1116,11 +1174,11 @@
         "apply_exact_in_bps",
         "apply_pool_swap",
         "apply_twamm_virtual_offset",
+        "benefits_from_prepared_quote",
         "bin_price_x128",
         "build_chain_discovery_spec",
         "carbon_trade_by_source_amount",
-        "check_compound_error_code",
-        "classify_hook_policy"
+        "check_compound_error_code"
       ],
       "key_structs": [
         "AaveV4SpokeContext",
@@ -1138,10 +1196,10 @@
       ],
       "name": "hpm-protocols",
       "public_api_counts": {
-        "consts": 93,
+        "consts": 95,
         "enums": 17,
-        "functions": 184,
-        "structs": 65,
+        "functions": 186,
+        "structs": 66,
         "traits": 0,
         "type_aliases": 1
       },
@@ -1286,6 +1344,7 @@
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
         "is_log_limit_error",
+        "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
         "validate_erpc_url"
@@ -1306,7 +1365,7 @@
       "public_api_counts": {
         "consts": 12,
         "enums": 6,
-        "functions": 9,
+        "functions": 10,
         "structs": 10,
         "traits": 0,
         "type_aliases": 0

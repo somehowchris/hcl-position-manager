@@ -1,0 +1,110 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hpm-desktop-theme",
+    "crates/hpm-desktop-ui",
+    "crates/hpm-desktop-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# In-process shared sans-IO core (direct Rust linkage, zero FFI, ADR-031 §3.5)
+hpm-app-core = { path = "../../crates/hpm-app-core" }
+hpm-desktop-theme = { path = "crates/hpm-desktop-theme" }
+hpm-desktop-ui = { path = "crates/hpm-desktop-ui" }
+
+# Native GPU/CPU Rust desktop UI stack (ADR-031 §9 designated fallback: pure-Rust dlopen,
+# zero WebView/Tauri/Electron, zero missing OS C-library dev headers on Linux or Windows)
+iced = { version = "0.14.0", features = [
+    "wgpu",
+    "tiny-skia",
+    "canvas",
+    "image-without-codecs",
+    "qr_code",
+    "tokio",
+    "crisp",
+    "fira-sans",
+    "x11",
+    "wayland",
+    "advanced",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+iced_runtime = "0.14.0"
+iced_tiny_skia = { version = "0.14.1", features = ["geometry", "image"] }
+accesskit = { version = "0.25.2", features = ["serde"] }
+
+# CLI, concurrency, serialization, deterministic PNG snapshots & structured logging
+clap = { version = "4.5", features = ["derive", "env"] }
+parking_lot = "0.12"
+png = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2.0"
+tokio = { version = "1.48", default-features = false, features = ["rt-multi-thread", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Zero panics / zero unchecked indexing / zero raw `as` casts
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+exit = "deny"
+as_conversions = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+allow_attributes = "deny"
+disallowed_types = "deny"
+disallowed_methods = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+# Match root workspace pedantic/nursery allows so generated `glacier_theme.rs` has 0 warnings
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+significant_drop_tightening = "allow"
+too_many_lines = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+cast_precision_loss = "allow"
+suboptimal_flops = "allow"
+option_if_let_else = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+while_float = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

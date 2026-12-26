@@ -21,6 +21,7 @@
  */
 
 import React from "react";
+import { AlpineHorizonVignette } from "./AlpineHorizonVignette";
 import { Separator } from "@/components/affectui/separator-clean";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
@@ -135,7 +136,7 @@ export function VerdictHeroBand({
           )}
           {headline}
         </h1>
-        <p className={`type-body-lg ${isGlacier ? "text-on-glacier opacity-90" : "text-ink-2"}`}>
+        <p className={`type-body-lg ${isGlacier ? "text-on-glacier" : "text-ink-2"}`}>
           {summary}
         </p>
 
@@ -148,7 +149,7 @@ export function VerdictHeroBand({
           </div>
         )}
       </div>
-      {layout === "panorama" && <div className="viz-verdict-horizon" data-testid="review-horizon" aria-hidden="true" />}
+      {layout === "panorama" && <AlpineHorizonVignette variant="on-glacier" />}
     </section>
   );
 }
@@ -173,14 +174,14 @@ export function HazardSlab({
       role="alert"
       data-slot="hazard-slab"
       data-testid="hazard-slab"
-      className="rounded-2xl border-2 border-garnet-ink bg-garnet-wash overflow-hidden"
+      className="rounded-none border-2 border-garnet-ink bg-garnet-wash overflow-hidden"
     >
       <div className="glacier-hazard-band w-full" aria-hidden="true" />
       <div className="p-6 sm:p-7 space-y-5">
         <div className="flex items-start gap-3.5">
           <StatusGlyph state="critical" size={20} className="mt-1.5" />
           <div className="min-w-0 flex-1 space-y-2">
-            <h1 className="type-verdict text-ink">{title}</h1>
+            <h1 className="text-page-mobile font-sans text-garnet-ink">{title}</h1>
             <p className="type-body-lg text-garnet-ink font-medium">{summary}</p>
             <p className="type-body text-ink">
               <span className="font-medium text-garnet-ink">{counterfactualLabel}: </span>
@@ -482,7 +483,7 @@ export function FigureStrip({
             className={`min-w-0 py-4 pe-4 lg:pe-6 ${divider}`}
           >
             <dt className="type-caption text-ink-2">{item.label}</dt>
-            <dd className="mt-1 type-figure text-ink truncate" data-ui-number="true">
+            <dd className="mt-1 type-figure text-ink wrap-anywhere" data-ui-number="true">
               {item.value}
             </dd>
             {item.detail && (

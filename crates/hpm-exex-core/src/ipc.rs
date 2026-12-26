@@ -380,6 +380,160 @@ where
         .map_err(|err| ExExCoreError::Bytecheck(format!("rkyv deserialize failed: {err}")))
 }
 
+/// Reusable buffered `HPMX` frame reader with single-syscall fast path.
+///
+/// Receives the 16-byte header and payload in one `read()` syscall on the fast path while
+/// guaranteeing 16-byte alignment of the payload slice for zero-copy `rkyv::access`.
+/// Because [`HPMX_HEADER_LEN`] (`16`) is a multiple of 16 bytes, storing the raw frame at offset
+/// `0` of an [`AlignedVec<16>`] keeps `payload = &buf[16..16 + payload_len]` strictly 16-byte
+/// aligned without extra copies or per-frame allocations.
+#[derive(Debug)]
+pub struct HpmxFrameReader {
+    buf: AlignedVec<16>,
+    filled: usize,
+    consumed: usize,
+}
+
+impl HpmxFrameReader {
+    /// Creates an [`HpmxFrameReader`] with a pre-sized read window of at least
+    /// `initial_bytes.max(HPMX_HEADER_LEN)` bytes so typical frames arrive in one `read()` syscall.
+    #[must_use]
+    pub fn with_read_window(initial_bytes: usize) -> Self {
+        let cap = initial_bytes.max(HPMX_HEADER_LEN);
+        let mut buf = AlignedVec::<16>::with_capacity(cap);
+        buf.resize(cap, 0u8);
+        Self {
+            buf,
+            filled: 0,
+            consumed: 0,
+        }
+    }
+
+    /// Returns the allocated byte capacity of the underlying aligned read buffer.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Discards any buffered frame cursors while keeping the underlying heap allocation warm.
+    pub const fn reset(&mut self) {
+        self.filled = 0;
+        self.consumed = 0;
+    }
+
+    /// Returns the 16-byte-aligned payload slice of the most recently validated frame.
+    #[must_use]
+    pub fn current_payload(&self) -> &[u8] {
+        self.buf
+            .as_slice()
+            .get(HPMX_HEADER_LEN..self.consumed)
+            .unwrap_or_default()
+    }
+
+    /// Reads and validates one complete `HPMX` frame from `reader` against `max_frame_bytes`.
+    ///
+    /// Returns [`ExExCoreError::PeerClosed`] on a clean EOF before any header byte arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::IpcFraming`] (`E9007`) on truncated frames, invalid header
+    /// fields, oversized frames, or CRC32C mismatch, or [`ExExCoreError::Io`] on transport errors.
+    pub async fn read_next<R: AsyncRead + Unpin + Send>(
+        &mut self,
+        reader: &mut R,
+        max_frame_bytes: u32,
+    ) -> Result<HpmxHeader, ExExCoreError> {
+        if self.consumed > 0 {
+            if self.consumed >= self.filled {
+                self.filled = 0;
+            } else {
+                let remaining = self.filled.saturating_sub(self.consumed);
+                self.buf
+                    .as_mut_slice()
+                    .copy_within(self.consumed..self.filled, 0);
+                self.filled = remaining;
+            }
+            self.consumed = 0;
+        }
+
+        if self.buf.len() < HPMX_HEADER_LEN {
+            self.buf.resize(4_096, 0u8);
+        }
+
+        while self.filled < HPMX_HEADER_LEN {
+            let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
+                return Err(ExExCoreError::IpcFraming(
+                    "HPMX read window exhausted".to_owned(),
+                ));
+            };
+            let n = reader.read(dst).await?;
+            if n == 0 {
+                if self.filled == 0 {
+                    return Err(ExExCoreError::PeerClosed);
+                }
+                return Err(ExExCoreError::IpcFraming(
+                    "truncated HPMX header: unexpected EOF".to_owned(),
+                ));
+            }
+            self.filled = self.filled.saturating_add(n);
+        }
+
+        let header_slice = self
+            .buf
+            .as_slice()
+            .get(..HPMX_HEADER_LEN)
+            .ok_or_else(|| ExExCoreError::IpcFraming("header slice invalid".to_owned()))?;
+        let header_buf: [u8; HPMX_HEADER_LEN] = header_slice
+            .try_into()
+            .map_err(|_| ExExCoreError::IpcFraming("header array conversion failed".to_owned()))?;
+        let header = HpmxHeader::decode(&header_buf, max_frame_bytes)?;
+
+        let payload_len = usize::try_from(header.payload_len).map_err(|_| {
+            ExExCoreError::IpcFraming("HPMX payload_len overflows usize".to_owned())
+        })?;
+        let frame_end = HPMX_HEADER_LEN.checked_add(payload_len).ok_or_else(|| {
+            ExExCoreError::IpcFraming("HPMX frame_end overflows usize".to_owned())
+        })?;
+
+        if self.buf.len() < frame_end {
+            self.buf.resize(frame_end, 0u8);
+        }
+
+        while self.filled < frame_end {
+            let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
+                return Err(ExExCoreError::IpcFraming(
+                    "HPMX payload read window exhausted".to_owned(),
+                ));
+            };
+            let n = reader.read(dst).await?;
+            if n == 0 {
+                return Err(ExExCoreError::IpcFraming(
+                    "truncated HPMX payload: unexpected EOF".to_owned(),
+                ));
+            }
+            self.filled = self.filled.saturating_add(n);
+        }
+
+        let payload_slice = self
+            .buf
+            .as_slice()
+            .get(HPMX_HEADER_LEN..frame_end)
+            .ok_or_else(|| ExExCoreError::IpcFraming("payload slice invalid".to_owned()))?;
+        let actual_crc = crc32c(payload_slice);
+        if actual_crc != header.crc32c {
+            self.filled = 0;
+            self.consumed = 0;
+            return Err(ExExCoreError::IpcFraming(format!(
+                "HPMX CRC32C mismatch: header=0x{:08x}, computed=0x{:08x}",
+                header.crc32c, actual_crc
+            )));
+        }
+
+        self.consumed = frame_end;
+        Ok(header)
+    }
+}
+
 /// Reads and validates one complete `HPMX` frame (header + max length + Castagnoli CRC32C) from
 /// `reader` into a caller-supplied reusable 16-byte aligned `scratch` buffer.
 ///
@@ -525,6 +679,50 @@ pub async fn write_hpmx_frame_vectored<W: AsyncWrite + Unpin + Send>(
     };
     let header_bytes = header.encode();
     write_preencoded_hpmx_frame_vectored(writer, &header_bytes, payload).await
+}
+
+/// Coalesces an `HPMX` header and `payload` into a caller-provided reusable `write_buf` and
+/// emits the entire frame in a single `write_all` syscall, then flushes `writer`.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::IpcFraming`] (`E9007`) if `payload` is empty or exceeds
+/// `max_frame_bytes`, or [`ExExCoreError::Io`] on write failures.
+pub async fn write_hpmx_frame_with_buf<W: AsyncWrite + Unpin + Send>(
+    writer: &mut W,
+    write_buf: &mut Vec<u8>,
+    lane_id: u8,
+    flags: u8,
+    payload: &[u8],
+    max_frame_bytes: u32,
+) -> Result<(), ExExCoreError> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| ExExCoreError::IpcFraming("outbound payload exceeds u32::MAX".to_owned()))?;
+    if payload_len == 0 || payload_len > max_frame_bytes {
+        return Err(ExExCoreError::IpcFraming(format!(
+            "invalid outbound HPMX payload_len {payload_len} (allowed 1..={max_frame_bytes})"
+        )));
+    }
+
+    let header_bytes = HpmxHeader {
+        wire_ver: HPMX_WIRE_VERSION,
+        lane_id,
+        flags,
+        payload_len,
+        crc32c: crc32c(payload),
+    }
+    .encode();
+
+    let total_len = HPMX_HEADER_LEN.saturating_add(payload.len());
+    write_buf.clear();
+    if write_buf.capacity() < total_len {
+        write_buf.reserve(total_len.saturating_sub(write_buf.len()));
+    }
+    write_buf.extend_from_slice(&header_bytes);
+    write_buf.extend_from_slice(payload);
+    writer.write_all(write_buf.as_slice()).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Encodes and writes one complete `HPMX` frame (`header || payload`) to `writer` and flushes.
@@ -1449,6 +1647,54 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(eof, ExExCoreError::PeerClosed));
+    }
+
+    #[tokio::test]
+    async fn frame_reader_and_coalesced_write_with_buf_roundtrip_and_pipelining() {
+        let mut wire = Vec::new();
+        let mut write_buf = Vec::with_capacity(64);
+        let payloads: [&[u8]; 3] = [b"alpha", b"beta-0123456789abcdef", &[0x5Cu8; 2_055]];
+        for (idx, payload) in payloads.iter().enumerate() {
+            let lane = u8::try_from(idx).unwrap_or(0);
+            write_hpmx_frame_with_buf(
+                &mut wire,
+                &mut write_buf,
+                lane,
+                HPMX_FLAG_REQUEST,
+                payload,
+                DEFAULT_MAX_HPMX_FRAME_BYTES,
+            )
+            .await
+            .expect("coalesced write_hpmx_frame_with_buf");
+        }
+
+        let mut cursor = wire.as_slice();
+        let mut reader = HpmxFrameReader::with_read_window(4_096);
+        for (idx, expected) in payloads.iter().enumerate() {
+            let header = reader
+                .read_next(&mut cursor, DEFAULT_MAX_HPMX_FRAME_BYTES)
+                .await
+                .expect("read frame via HpmxFrameReader");
+            assert_eq!(header.lane_id, u8::try_from(idx).unwrap_or(0));
+            assert_eq!(reader.current_payload(), *expected);
+        }
+        let eof = reader
+            .read_next(&mut cursor, DEFAULT_MAX_HPMX_FRAME_BYTES)
+            .await
+            .unwrap_err();
+        assert!(matches!(eof, ExExCoreError::PeerClosed));
+
+        // Corrupt a single payload byte and verify E9007 CRC32C rejection.
+        let mut corrupted = wire;
+        if let Some(byte) = corrupted.get_mut(HPMX_HEADER_LEN) {
+            *byte ^= 0x80;
+        }
+        let mut bad_cursor = corrupted.as_slice();
+        let err = reader
+            .read_next(&mut bad_cursor, DEFAULT_MAX_HPMX_FRAME_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(err.diag_code(), DiagCode::E9007);
     }
 
     #[test]

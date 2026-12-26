@@ -14,7 +14,7 @@
     "build-storybook": "storybook build --output-dir dist/storybook",
     "check:storybook": "tsc --noEmit -p tsconfig.storybook.json && oxlint --deny-warnings .storybook stories",
     "test:storybook": "npm run build-storybook && playwright test --config .storybook/playwright.config.ts",
-    "test:cuj": "playwright test workbench-journey.spec.ts score-continuity.spec.ts rail-interaction.spec.ts history-integrity.spec.ts portfolio-integrity.spec.ts workbench-visual.spec.ts"
+    "test:cuj": "playwright test certificate-integrity.spec.ts workbench-journey.spec.ts score-continuity.spec.ts rail-interaction.spec.ts history-integrity.spec.ts portfolio-integrity.spec.ts workbench-visual.spec.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

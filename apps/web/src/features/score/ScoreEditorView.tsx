@@ -284,6 +284,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     planId: string;
     executionId: string;
     passed: boolean;
+    blocksApproval: boolean;
     gasUsed: number;
     spreadBps: number | null;
     simulationMode: string;
@@ -360,6 +361,8 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     activeRequestRef.current?.abort();
     activeRequestRef.current = null;
     setBusyAction(null);
+    setDiagnostics([]);
+    setLastCompileMeta(null);
     setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
     setPlanStale(true);
     setSimStale(true);
@@ -489,13 +492,18 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     const controller = new AbortController();
     activeRequestRef.current = controller;
     setBusyAction("compile");
+    setDiagnostics([]);
+    setCompileState("uncompiled");
+    setLastCompileMeta(null);
+    setPlanStale(true);
+    setSimStale(true);
     const res = await compileHclSource(hclSource, controller.signal);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
     } else {
       setDiagnostics(res.data.diagnostics);
-      setCompileState(res.data.ok && res.data.diagnostics.length === 0 ? "clean" : "diagnostics");
+      setCompileState(res.data.ok && !res.data.diagnostics.some(d => d.severity === "error") ? "clean" : "diagnostics");
       setLastCompileMeta({
         programId: res.data.programId,
         positions: res.data.positionsCount,
@@ -517,6 +525,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     const controller = new AbortController();
     activeRequestRef.current = controller;
     setBusyAction("plan");
+    setPlanStale(true);
     // Replanning invalidates any prior simulation & Review Desk handoff immediately.
     setSimStale(true);
     const res = await planHclSource(hclSource, controller.signal);
@@ -559,6 +568,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
         planId: res.data.planId,
         executionId: res.data.executionId,
         passed: res.data.passed,
+        blocksApproval: res.data.blocksApproval,
         gasUsed: res.data.gasUsed,
         spreadBps: res.data.spreadBps,
         simulationMode: res.data.simulationMode,
@@ -631,7 +641,8 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   })();
 
   const bannerGlyph =
-    busyAction ? "live" : statusBanner.kind === "ready"
+    busyAction ? "live" : statusBanner.kind === "sim" && lastSimMeta?.blocksApproval && !simStale
+      ? "critical" : statusBanner.kind === "ready"
       ? "queued"
       : statusBanner.kind === "modified" || statusBanner.kind === "inserted"
         ? "caution"

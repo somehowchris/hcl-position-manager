@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
 use hpm_accounting::{
     build_historical_analytics_export, export_historical_csv, export_historical_json,
 };
@@ -54,7 +55,7 @@ use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
 };
-use crate::state::ApiState;
+use crate::state::{ApiState, PortfolioClaimGraph};
 use crate::telemetry::{AuthenticatedSession, TraceContext};
 
 /// Optional query parameters for `GET /v1/positions`.
@@ -131,7 +132,7 @@ pub async fn get_positions(
         return Ok(Json(state.portfolio()).into_response());
     }
 
-    let (current, claim_graph) = state.portfolio_with_claim_graph();
+    let (current, claim_graph) = state.portfolio_with_claim_graph_state();
     let src = current.as_ref();
     let protocol_filter = query.protocol.as_deref();
     let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
@@ -157,7 +158,7 @@ pub async fn get_positions(
         && block_refs.len() == src.block_refs.len()
         && (!src.positions.is_empty() || !source_has_liabilities_or_haircut);
 
-    if claim_graph.is_none() && retained_entire_snapshot {
+    if matches!(claim_graph, PortfolioClaimGraph::Absent) && retained_entire_snapshot {
         return Ok(Json(current).into_response());
     }
 
@@ -173,7 +174,7 @@ pub async fn get_positions(
     let (computed_dual_valuation, filtered_claim_graph) =
         rebuild_filtered_valuation_and_claim_graph(
             src,
-            claim_graph.as_deref(),
+            &claim_graph,
             chain_filter,
             protocol_filter,
             &positions,
@@ -421,43 +422,63 @@ fn build_filtered_dual_valuation(
 
 fn rebuild_filtered_valuation_and_claim_graph(
     src: &PortfolioSnapshotDto,
-    accounting_graph: Option<&hpm_accounting::ClaimGraph>,
+    accounting_graph: &PortfolioClaimGraph,
     chain_filter: Option<hpm_domain::Chain>,
     protocol_filter: Option<&str>,
     positions: &[&PositionNodeDto],
     filtered_block_refs_len: usize,
 ) -> (Option<DualValuationDto>, Option<ClaimGraphSummaryDto>) {
     let acc = accumulate_filtered_totals(positions);
-    if let Some(graph) = accounting_graph {
-        return match graph.compute_scoped_nav(chain_filter, protocol_filter) {
-            Ok(nav) => {
-                let scoped_cg = ClaimGraphSummaryDto::from_accounting(graph.base_currency(), &nav);
-                let full_unchanged = positions.len() == src.positions.len()
-                    && filtered_block_refs_len == src.block_refs.len()
-                    && src
-                        .claim_graph
-                        .as_ref()
-                        .is_some_and(|orig| orig == &scoped_cg);
-                let dv = if full_unchanged {
-                    None
-                } else {
-                    Some(build_filtered_dual_valuation(
-                        src.base_currency.as_str(),
-                        &acc,
-                        Some(nav.deducted_liabilities_base),
-                    ))
-                };
-                (dv, Some(scoped_cg))
-            }
-            Err(_) => (
+    match accounting_graph {
+        PortfolioClaimGraph::Validated(graph) => {
+            return graph
+                .compute_scoped_nav_totals(chain_filter, protocol_filter)
+                .map_or_else(
+                    |_| {
+                        (
+                            Some(build_filtered_dual_valuation(
+                                src.base_currency.as_str(),
+                                &acc,
+                                None,
+                            )),
+                            None,
+                        )
+                    },
+                    |nav| {
+                        let scoped_cg = ClaimGraphSummaryDto::from_accounting_totals(
+                            graph.graph().base_currency(),
+                            &nav,
+                        );
+                        let full_unchanged = positions.len() == src.positions.len()
+                            && filtered_block_refs_len == src.block_refs.len()
+                            && src
+                                .claim_graph
+                                .as_ref()
+                                .is_some_and(|orig| orig == &scoped_cg);
+                        let dv = if full_unchanged {
+                            None
+                        } else {
+                            Some(build_filtered_dual_valuation(
+                                src.base_currency.as_str(),
+                                &acc,
+                                Some(nav.deducted_liabilities_base),
+                            ))
+                        };
+                        (dv, Some(scoped_cg))
+                    },
+                );
+        }
+        PortfolioClaimGraph::Invalid => {
+            return (
                 Some(build_filtered_dual_valuation(
                     src.base_currency.as_str(),
                     &acc,
                     None,
                 )),
                 None,
-            ),
-        };
+            );
+        }
+        PortfolioClaimGraph::Absent => {}
     }
 
     if has_source_liabilities_or_haircut(src) {
@@ -490,6 +511,29 @@ fn rebuild_filtered_valuation_and_claim_graph(
     (Some(dv), cg)
 }
 
+fn json_bytes_response(body: Bytes) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+static UNCONFIGURED_SAGAS_LIST_JSON: LazyLock<Bytes> = LazyLock::new(|| {
+    let resp = SagaListResponse {
+        schema_version: String::from(SCHEMA_VERSION),
+        store_configured: false,
+        sagas: Vec::new(),
+    };
+    serde_json::to_vec(&resp).map_or_else(
+        |_| {
+            Bytes::from_static(br#"{"schema_version":"1.0.0","store_configured":false,"sagas":[]}"#)
+        },
+        Bytes::from,
+    )
+});
+
 /// Live `ADR-025` declarative `.hcl` protocol & provider module registry (`GET /v1/protocols`).
 ///
 /// Exposes all SHA-256 `.hcl` modules (archetypes, v1 protocol bindings, root catalog, and
@@ -503,8 +547,8 @@ fn rebuild_filtered_valuation_and_claim_graph(
         (status = 200, description = "Verified ADR-025 protocol module catalog", body = ProtocolCatalogResponse)
     )
 )]
-pub async fn get_protocols(State(state): State<ApiState>) -> Json<Arc<ProtocolCatalogResponse>> {
-    Json(state.protocol_catalog_arc())
+pub async fn get_protocols(State(state): State<ApiState>) -> Response {
+    json_bytes_response(state.protocol_catalog_json_bytes())
 }
 
 /// List cross-chain sagas persisted in [`hpm_bridge::CrossChainSagaStore`] (`GET /v1/sagas`).
@@ -524,29 +568,76 @@ pub async fn get_protocols(State(state): State<ApiState>) -> Json<Arc<ProtocolCa
 pub async fn list_sagas(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
-) -> Result<Json<SagaListResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let Some(store) = state.runtime().saga_store() else {
-        return Ok(Json(SagaListResponse {
-            schema_version: String::from(SCHEMA_VERSION),
-            store_configured: false,
-            sagas: Vec::new(),
-        }));
+        return Ok(json_bytes_response(Bytes::clone(
+            &UNCONFIGURED_SAGAS_LIST_JSON,
+        )));
     };
-    let records = store
-        .list_active_sagas()
-        .map_err(|err| ApiError::Internal {
-            diag_code: DiagCode::E8001,
-            detail: format!("failed listing active sagas: {err}"),
-            instance: String::from("/v1/sagas"),
-            trace_id,
-        })?;
-    let sagas = records.iter().map(SagaRecordDto::from_bridge).collect();
-    Ok(Json(SagaListResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        store_configured: true,
-        sagas,
-    }))
+    let body = list_active_sagas_single_flight(&state, store, |store| {
+        let records = store
+            .list_active_sagas()
+            .map_err(|err| format!("failed listing active sagas: {err}"))?;
+        let sagas = records.iter().map(SagaRecordDto::from_bridge).collect();
+        let response = SagaListResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            store_configured: true,
+            sagas,
+        };
+        serde_json::to_vec(&response)
+            .map(Bytes::from)
+            .map_err(|err| format!("failed serializing active sagas: {err}"))
+    })
+    .await
+    .map_err(|detail| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail,
+        instance: String::from("/v1/sagas"),
+        trace_id,
+    })?;
+
+    Ok(json_bytes_response(body))
+}
+
+async fn list_active_sagas_single_flight<F>(
+    state: &ApiState,
+    store: &hpm_bridge::CrossChainSagaStore,
+    list_fn: F,
+) -> Result<Bytes, String>
+where
+    F: FnOnce(&hpm_bridge::CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
+{
+    let epoch = store.write_epoch();
+    if let Some(cached) = state.cached_sagas_list(epoch) {
+        return Ok(cached);
+    }
+
+    let flight = state.lock_sagas_list_flight().await;
+    let recheck_epoch = store.write_epoch();
+    if let Some(cached) = state.cached_sagas_list(recheck_epoch) {
+        return Ok(cached);
+    }
+
+    let worker_state = state.share();
+    // Move `flight` INTO the blocking worker so cancelling/timing out the outer HTTP handler
+    // future keeps the single-flight guard held until the scan finishes and populates the cache!
+    tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            drop(flight);
+            return Ok(Bytes::clone(&UNCONFIGURED_SAGAS_LIST_JSON));
+        };
+        let pre_epoch = store.write_epoch();
+        let encoded = list_fn(store)?;
+        let post_epoch = store.write_epoch();
+        if pre_epoch == post_epoch {
+            worker_state.store_sagas_list(pre_epoch, Bytes::clone(&encoded));
+        }
+        drop(flight);
+        Ok(encoded)
+    })
+    .await
+    .map_err(|err| format!("saga list worker failed: {err}"))?
 }
 
 /// Inspect a single durable cross-chain saga by 32-byte hex `saga_id` (`GET /v1/sagas/{saga_id}`).
@@ -577,7 +668,7 @@ pub async fn get_saga_by_id(
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = format!("/v1/sagas/{raw_saga_id}");
     let saga_id = parse_b256_hex(raw_saga_id.as_str(), "saga_id", &instance, &trace_id)?;
-    let Some(store) = state.runtime().saga_store() else {
+    if state.runtime().saga_store().is_none() {
         return Err(ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "CrossChainSagaStore Not Configured",
@@ -587,21 +678,36 @@ pub async fn get_saga_by_id(
             instance,
             trace_id,
         });
-    };
-    let record = store
-        .load_saga(saga_id)
-        .map_err(|err| ApiError::Internal {
-            diag_code: DiagCode::E8001,
-            detail: format!("failed loading saga: {err}"),
-            instance: String::from(instance.as_str()),
-            trace_id: String::from(trace_id.as_str()),
-        })?
-        .ok_or_else(|| ApiError::NotFound {
-            detail: format!("cross-chain saga {saga_id:#x} not found"),
-            instance,
-            trace_id,
-        })?;
-    Ok(Json(SagaRecordDto::from_bridge(&record)))
+    }
+    let worker_state = state.share();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            return Ok(None);
+        };
+        store
+            .load_saga(saga_id)
+            .map(|opt| opt.map(|record| SagaRecordDto::from_bridge(&record)))
+            .map_err(|err| format!("failed loading saga: {err}"))
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("saga load worker failed: {err}"),
+        instance: String::from(instance.as_str()),
+        trace_id: String::from(trace_id.as_str()),
+    })?
+    .map_err(|detail| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail,
+        instance: String::from(instance.as_str()),
+        trace_id: String::from(trace_id.as_str()),
+    })?;
+    let dto = loaded.ok_or_else(|| ApiError::NotFound {
+        detail: format!("cross-chain saga {saga_id:#x} not found"),
+        instance,
+        trace_id,
+    })?;
+    Ok(Json(dto))
 }
 
 /// 100% general RPC-only historical wallet reconstruction & CSV/JSON reconciliation export
@@ -1159,32 +1265,56 @@ async fn resolve_exact_analyze_window(
     })?;
 
     // M8: Resolve BOTH exact timestamp boundaries (`start_block` from `from_unix_secs`,
-    // `end_block` from `to_unix_secs`) BEFORE discovery so discovery scans strictly
+    // `end_block` from `to_unix_secs`) concurrently BEFORE discovery so discovery scans strictly
     // `start_block..=end_block` instead of `bracket_start..=head`!
-    let start_res = resolve_block_by_timestamp_cached(
-        erpc,
-        store,
-        chain,
-        from_unix_secs,
-        bracket_low,
-        bracket_high,
-    )
-    .await
-    .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?;
+    let (start_res, end_res) = if from_unix_secs == to_unix_secs {
+        let resolved = resolve_block_by_timestamp_cached(
+            erpc,
+            store,
+            chain,
+            from_unix_secs,
+            bracket_low,
+            bracket_high,
+        )
+        .await
+        .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?;
+        (resolved, resolved)
+    } else {
+        tokio::try_join!(
+            resolve_block_by_timestamp_cached(
+                erpc,
+                store,
+                chain,
+                from_unix_secs,
+                bracket_low,
+                bracket_high,
+            ),
+            resolve_block_by_timestamp_cached(
+                erpc,
+                store,
+                chain,
+                to_unix_secs,
+                bracket_low,
+                bracket_high,
+            ),
+        )
+        .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?
+    };
 
     let start_block = start_res.header.block_number;
-    let end_res = resolve_block_by_timestamp_cached(
-        erpc,
-        store,
-        chain,
-        to_unix_secs,
-        start_block,
-        bracket_high,
-    )
-    .await
-    .map_err(|err| map_timestamp_resolution_err(err, instance, trace_id))?;
-
     let end_block = end_res.header.block_number;
+    if end_block < start_block {
+        return Err(ApiError::Unprocessable {
+            diag_code: DiagCode::E6002,
+            title: "Non-Monotonic Archive Block Timestamps",
+            detail: format!(
+                "resolved end_block ({end_block}) precedes start_block ({start_block}) for [{from_unix_secs}, {to_unix_secs}]"
+            ),
+            instance: String::from(instance),
+            trace_id: String::from(trace_id),
+            diagnostics: Vec::new(),
+        });
+    }
     // Allow `history` binary search to observe the proving successor block `end_block + 1`
     // (capped at `bracket_high`) when `end_res.header.timestamp < to_unix_secs < hdr(end+1).ts`.
     let history_search_high_block = end_block.saturating_add(1).min(bracket_high);
@@ -1493,5 +1623,359 @@ mod view_tests {
             serde_json::to_vec(&dto).ok(),
             "PortfolioSnapshotView must serialize byte-for-byte identically to PortfolioSnapshotDto"
         );
+    }
+
+    fn test_state_with_saga_store() -> (tempfile::TempDir, crate::state::ApiState) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use hpm_bridge::CrossChainSagaStore;
+        use hpm_protocols::ProtocolModuleRegistry;
+        use hpm_registry::ContractRegistry;
+        use hpm_runtime::{HpmRuntime, RuntimeConfig};
+        use tempfile::TempDir;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let contracts =
+            Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).expect("contracts"));
+        let protocols = ProtocolModuleRegistry::load_from_workspace(&root).expect("protocols");
+        let tmp = TempDir::new().expect("temp dir");
+        let store = Arc::new(
+            CrossChainSagaStore::open(tmp.path().join("sagas_sf.redb")).expect("open saga store"),
+        );
+        let runtime = HpmRuntime::new(
+            RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config"),
+            contracts,
+        )
+        .with_saga_store(store);
+        (
+            tmp,
+            crate::state::ApiState::new(crate::config::ApiConfig::default(), runtime, protocols),
+        )
+    }
+
+    #[tokio::test]
+    async fn list_sagas_single_flight_guard_survives_handler_cancellation_and_populates_cache() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use hpm_bridge::CrossChainSagaStore;
+
+        use super::list_active_sagas_single_flight;
+
+        let (_tmp, state) = test_state_with_saga_store();
+        let epoch = state
+            .runtime()
+            .saga_store()
+            .map_or(0, CrossChainSagaStore::write_epoch);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let expected_payload =
+            Bytes::from_static(br#"{"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#);
+        let expected_worker = Bytes::clone(&expected_payload);
+
+        let first_state = state.share();
+        let first_task = tokio::spawn(async move {
+            let store = first_state.runtime().saga_store().expect("saga store");
+            list_active_sagas_single_flight(&first_state, store, move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(expected_worker)
+            })
+            .await
+        });
+
+        started_rx.await.expect("list_sagas worker 1 started");
+
+        // Cancel & drop the outer handler future (simulating unary_timeout_middleware timeout).
+        first_task.abort();
+        let _ = first_task.await;
+
+        assert!(
+            state.try_lock_sagas_list_flight().is_err(),
+            "single-flight guard must remain held inside spawn_blocking after handler cancellation"
+        );
+
+        let second_runs = Arc::new(AtomicUsize::new(0));
+        let second_runs_worker = Arc::clone(&second_runs);
+        let second_state = state.share();
+        let second_task = tokio::spawn(async move {
+            let store = second_state.runtime().saga_store().expect("saga store");
+            list_active_sagas_single_flight(&second_state, store, move |_| {
+                let _ = second_runs_worker.fetch_add(1, Ordering::SeqCst);
+                Ok(Bytes::from_static(b"unexpected"))
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            second_runs.load(Ordering::SeqCst),
+            0,
+            "second list_sagas probe must NOT start a concurrent scan while worker 1 is running"
+        );
+        assert!(
+            !second_task.is_finished(),
+            "second list_sagas probe must remain serialized behind worker 1's single-flight guard"
+        );
+
+        release_tx.send(()).expect("release worker 1");
+        let second_res = tokio::time::timeout(Duration::from_secs(5), second_task)
+            .await
+            .expect("second list_sagas probe must finish after worker 1 completes")
+            .expect("second list_sagas join")
+            .expect("second list_sagas Ok");
+        assert_eq!(
+            second_res, expected_payload,
+            "second list_sagas probe must receive worker 1's cached payload"
+        );
+        assert_eq!(
+            second_runs.load(Ordering::SeqCst),
+            0,
+            "second list_sagas probe must hit cache without executing a second scan"
+        );
+        assert_eq!(
+            state.cached_sagas_list(epoch),
+            Some(expected_payload),
+            "worker 1 must populate sagas_list cache even after outer handler cancellation"
+        );
+        assert!(
+            state.try_lock_sagas_list_flight().is_ok(),
+            "single-flight guard must be released once worker 1 completes"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end mock RPC test proving parallel window resolution parity and from==to short-circuit"
+    )]
+    async fn resolve_exact_analyze_window_parallel_parity_and_equal_short_circuit()
+    -> Result<(), String> {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hpm_domain::Chain;
+        use hpm_indexer::{CheckpointCadence, IndexerStore, resolve_block_by_timestamp_cached};
+        use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let base_ts: u64 = 1_700_000_000;
+        let step_secs: u64 = 12;
+        let head_block: u64 = 1_000_000 + 256;
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind mock rpc: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let calls_srv = Arc::clone(&rpc_calls);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        let _ = stream.set_nodelay(true);
+                        let counter = Arc::clone(&calls_srv);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            let Ok(n) = stream.read(&mut buf).await else { return; };
+                            let raw = buf.get(..n).unwrap_or(&[]);
+                            let body = raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .and_then(|pos| raw.get(pos.saturating_add(4)..))
+                                .unwrap_or(&[]);
+                            let _ = counter.fetch_add(1, Ordering::Relaxed);
+                            let req: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            let id = req.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                            let tag = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|p| p.first())
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("latest");
+                            let num = if tag == "latest" {
+                                head_block
+                            } else {
+                                u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                                    .unwrap_or(head_block)
+                            };
+                            let ts = base_ts.saturating_add(num.saturating_mul(step_secs));
+                            let mut hash_b = [0u8; 32];
+                            hash_b[0] = 0xAB;
+                            hash_b[24..32].copy_from_slice(&num.to_be_bytes());
+                            let mut parent_b = [0u8; 32];
+                            parent_b[0] = 0xAB;
+                            parent_b[24..32]
+                                .copy_from_slice(&num.saturating_sub(1).to_be_bytes());
+                            let zero32 = format!("0x{:064x}", 0u64);
+                            let zero_bloom = format!("0x{}", "00".repeat(256));
+                            let resp_body = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": format!("0x{num:x}"),
+                                    "hash": format!("0x{}", hex::encode(hash_b)),
+                                    "parentHash": format!("0x{}", hex::encode(parent_b)),
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": zero32,
+                                    "logsBloom": zero_bloom,
+                                    "transactionsRoot": zero32,
+                                    "stateRoot": format!("0x{:064x}", 0x55u64),
+                                    "receiptsRoot": zero32,
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "totalDifficulty": "0x0",
+                                    "extraData": "0x",
+                                    "size": "0x100",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x5208",
+                                    "timestamp": format!("0x{ts:x}"),
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "blobGasUsed": "0x0",
+                                    "excessBlobGas": "0x0",
+                                    "mixHash": format!("0x{:064x}", 0x42u64),
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                            .to_string();
+                            let wire = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(wire.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("parse url: {e}"))?;
+        let erpc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::EthereumMainnet, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .map_err(|e| format!("erpc cfg: {e}"))?,
+        )
+        .map_err(|e| format!("erpc client: {e}"))?;
+
+        let lo_blk = 1_000_000u64;
+        let hi_blk = head_block;
+        let from_ts = base_ts.saturating_add((lo_blk.saturating_add(64)).saturating_mul(step_secs));
+        let to_ts = base_ts.saturating_add((lo_blk.saturating_add(192)).saturating_mul(step_secs));
+
+        // 1. Parallel window resolution matches sequential resolution bit-for-bit.
+        let tmp_par = tempfile::tempdir().map_err(|e| format!("tempdir par: {e}"))?;
+        let store_par =
+            IndexerStore::open(tmp_par.path()).map_err(|e| format!("store par: {e}"))?;
+        let par = super::resolve_exact_analyze_window(
+            &erpc,
+            &store_par,
+            Chain::EthereumMainnet,
+            from_ts,
+            to_ts,
+            &CheckpointCadence::Daily,
+            Some(lo_blk),
+            Some(hi_blk),
+            "/v1/analyze",
+            "trace-par",
+        )
+        .await
+        .map_err(|e| format!("parallel resolve failed: {e:?}"))?;
+
+        let tmp_seq = tempfile::tempdir().map_err(|e| format!("tempdir seq: {e}"))?;
+        let store_seq =
+            IndexerStore::open(tmp_seq.path()).map_err(|e| format!("store seq: {e}"))?;
+        let seq_start = resolve_block_by_timestamp_cached(
+            &erpc,
+            &store_seq,
+            Chain::EthereumMainnet,
+            from_ts,
+            lo_blk,
+            hi_blk,
+        )
+        .await
+        .map_err(|e| format!("seq start: {e}"))?;
+        let seq_end = resolve_block_by_timestamp_cached(
+            &erpc,
+            &store_seq,
+            Chain::EthereumMainnet,
+            to_ts,
+            seq_start.header.block_number,
+            hi_blk,
+        )
+        .await
+        .map_err(|e| format!("seq end: {e}"))?;
+
+        if par.start_block != seq_start.header.block_number
+            || par.end_block != seq_end.header.block_number
+            || par.end_header != seq_end.header
+        {
+            return Err(format!(
+                "parallel/sequential mismatch: par=({}, {}) seq=({}, {})",
+                par.start_block,
+                par.end_block,
+                seq_start.header.block_number,
+                seq_end.header.block_number
+            ));
+        }
+
+        // 2. Short-circuit when `from == to`: runs only ONE binary search.
+        let equal_dir = tempfile::tempdir().map_err(|e| format!("tempdir equal: {e}"))?;
+        let equal_store =
+            IndexerStore::open(equal_dir.path()).map_err(|e| format!("store equal: {e}"))?;
+        rpc_calls.store(0, Ordering::Relaxed);
+        let equal_win = super::resolve_exact_analyze_window(
+            &erpc,
+            &equal_store,
+            Chain::EthereumMainnet,
+            from_ts,
+            from_ts,
+            &CheckpointCadence::Daily,
+            Some(lo_blk),
+            Some(hi_blk),
+            "/v1/analyze",
+            "trace-eq",
+        )
+        .await
+        .map_err(|e| format!("equal resolve failed: {e:?}"))?;
+        let eq_calls = rpc_calls.load(Ordering::Relaxed);
+        if equal_win.start_block != equal_win.end_block
+            || equal_win.start_block != seq_start.header.block_number
+        {
+            return Err(format!(
+                "expected start == end == {}, got ({}, {})",
+                seq_start.header.block_number, equal_win.start_block, equal_win.end_block
+            ));
+        }
+        // Head (1) + single 8-step binary search (~10) <= 13 RPCs (2 searches would be ~20+).
+        if eq_calls > 13 {
+            return Err(format!(
+                "from == to must short-circuit to a single binary search, used {eq_calls} RPCs"
+            ));
+        }
+
+        let _ = stop_tx.send(());
+        Ok(())
     }
 }

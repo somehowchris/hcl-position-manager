@@ -157,6 +157,25 @@ pub async fn run(
             by_contract.insert(p.contract, p.balance_or_shares);
         }
 
+        let mut missing_tokens: Vec<Address> = Vec::new();
+        let mut seen_missing: BTreeSet<Address> = BTreeSet::new();
+        for spec in &desired {
+            if let AssetKind::Erc20(addr) = spec.asset.kind
+                && !by_contract.contains_key(&addr)
+                && seen_missing.insert(addr)
+            {
+                missing_tokens.push(addr);
+            }
+        }
+        if !missing_tokens.is_empty() {
+            let fetched =
+                query_erc20_balances_pinned_batch(erpc.as_ref(), &header, &missing_tokens, owner)
+                    .await;
+            for (addr, bal) in fetched {
+                let _ = by_contract.insert(addr, bal);
+            }
+        }
+
         let mut matched_contracts: BTreeSet<Address> = BTreeSet::new();
         let mut obs_list = Vec::with_capacity(desired.len());
         for spec in &desired {
@@ -164,14 +183,10 @@ pub async fn run(
                 AssetKind::Native => copy_known_u256(&disc.native_balance),
                 AssetKind::Erc20(addr) => {
                     matched_contracts.insert(addr);
-                    if let Some(known) = by_contract.get(&addr) {
-                        copy_known_u256(known)
-                    } else {
-                        let queried =
-                            query_erc20_balance_pinned(erpc.as_ref(), &header, addr, owner).await;
-                        by_contract.insert(addr, copy_known_u256(&queried));
-                        queried
-                    }
+                    by_contract.get(&addr).map_or(
+                        Known::Unavailable(UnavailableReason::RpcTimeout),
+                        copy_known_u256,
+                    )
                 }
             };
             obs_list.push(ObservedPositionState {
@@ -349,12 +364,7 @@ fn decode_const_literal_u256(canonical_bytes: &[u8]) -> Option<U256> {
     None
 }
 
-async fn query_erc20_balance_pinned(
-    erpc: &hpm_rpc::ErpcClient,
-    header: &hpm_rpc::SnapshotHeader,
-    token: Address,
-    owner: Address,
-) -> Known<U256> {
+fn encode_erc20_balance_of_calldata(owner: Address) -> Bytes {
     // ABI-encode ERC-20 `balanceOf(address)` (`0x70a08231` + 32-byte left-padded `owner`).
     let mut calldata = [0u8; 36];
     calldata[0] = 0x70;
@@ -362,17 +372,88 @@ async fn query_erc20_balance_pinned(
     calldata[2] = 0x82;
     calldata[3] = 0x31;
     calldata[16..36].copy_from_slice(owner.as_slice());
-    match erpc
-        .eth_call_pinned(header, token, Bytes::copy_from_slice(&calldata))
-        .await
+    Bytes::copy_from_slice(&calldata)
+}
+
+fn decode_erc20_balance_word(raw: &[u8]) -> Known<U256> {
+    if raw.len() >= 32
+        && let Some(word) = raw.get(0..32)
     {
-        Ok(raw) if raw.len() >= 32 => raw
-            .get(0..32)
-            .map_or(Known::Unavailable(UnavailableReason::RpcTimeout), |word| {
-                Known::Known(U256::from_be_slice(word))
-            }),
-        Ok(_) | Err(_) => Known::Unavailable(UnavailableReason::RpcTimeout),
+        Known::Known(U256::from_be_slice(word))
+    } else {
+        Known::Unavailable(UnavailableReason::RpcTimeout)
     }
+}
+
+async fn query_erc20_balance_pinned_with_calldata(
+    erpc: &hpm_rpc::ErpcClient,
+    header: &hpm_rpc::SnapshotHeader,
+    token: Address,
+    calldata: Bytes,
+) -> Known<U256> {
+    erpc.eth_call_pinned(header, token, calldata)
+        .await
+        .map_or(Known::Unavailable(UnavailableReason::RpcTimeout), |raw| {
+            decode_erc20_balance_word(raw.as_ref())
+        })
+}
+
+/// Queries ERC-20 `balanceOf(owner)` for all distinct `tokens` at the pinned EIP-1898 `header`
+/// in a single `Multicall3.aggregate3` RPC pass, falling back to individual `eth_call_pinned`
+/// queries only if Multicall3 is unavailable on the target chain/fork.
+pub(crate) async fn query_erc20_balances_pinned_batch(
+    erpc: &hpm_rpc::ErpcClient,
+    header: &hpm_rpc::SnapshotHeader,
+    tokens: &[Address],
+    owner: Address,
+) -> BTreeMap<Address, Known<U256>> {
+    let mut results = BTreeMap::new();
+    if tokens.is_empty() {
+        return results;
+    }
+
+    let mut unique_tokens = Vec::with_capacity(tokens.len());
+    let mut seen = BTreeSet::new();
+    for &token in tokens {
+        if seen.insert(token) {
+            unique_tokens.push(token);
+        }
+    }
+
+    let calldata = encode_erc20_balance_of_calldata(owner);
+    if let &[single] = unique_tokens.as_slice() {
+        let bal = query_erc20_balance_pinned_with_calldata(erpc, header, single, calldata).await;
+        let _ = results.insert(single, bal);
+        return results;
+    }
+
+    let reqs: Vec<hpm_rpc::MulticallRequest> = unique_tokens
+        .iter()
+        .map(|&token| hpm_rpc::MulticallRequest::allow_failure(token, Bytes::clone(&calldata)))
+        .collect();
+
+    if let Ok(mc_results) = erpc.multicall3_pinned(header, &reqs).await
+        && mc_results.len() == unique_tokens.len()
+    {
+        for (&token, res) in unique_tokens.iter().zip(mc_results) {
+            let known = if res.succeeded {
+                decode_erc20_balance_word(res.return_data.as_ref())
+            } else {
+                Known::Unavailable(UnavailableReason::RpcTimeout)
+            };
+            let _ = results.insert(token, known);
+        }
+        return results;
+    }
+
+    // Graceful fallback if the target chain/fork has no Multicall3 deployment or aggregate3 fails.
+    for &token in &unique_tokens {
+        let bal =
+            query_erc20_balance_pinned_with_calldata(erpc, header, token, Bytes::clone(&calldata))
+                .await;
+        let _ = results.insert(token, bal);
+    }
+    results
 }
 
 pub(crate) fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
@@ -470,4 +551,346 @@ pub(crate) fn derive_desired_position_targets(program: &CompiledProgram) -> BTre
     }
 
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alloy_primitives::{Address, B256, U256, address};
+    use hpm_domain::{Chain, Known, UnavailableReason};
+    use hpm_rpc::{
+        ErpcClient, ErpcConfig, ErpcEndpointPolicy, MULTICALL3_ADDRESS, PathValidationMode,
+        SnapshotHeader,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use super::query_erc20_balances_pinned_batch;
+
+    fn decode_aggregate3_targets(data: &[u8]) -> Vec<Address> {
+        let Some(body) = data.get(4..) else {
+            return Vec::new();
+        };
+        let Some(off_slice) = body.get(0..32) else {
+            return Vec::new();
+        };
+        let Ok(arr_off) = usize::try_from(U256::from_be_slice(off_slice)) else {
+            return Vec::new();
+        };
+        let Some(len_slice) = body.get(arr_off..arr_off.saturating_add(32)) else {
+            return Vec::new();
+        };
+        let Ok(count) = usize::try_from(U256::from_be_slice(len_slice)) else {
+            return Vec::new();
+        };
+        let elems_base = arr_off.saturating_add(32);
+        let mut targets = Vec::with_capacity(count);
+        for idx in 0..count {
+            let head = elems_base.saturating_add(idx.saturating_mul(32));
+            let Some(rel_slice) = body.get(head..head.saturating_add(32)) else {
+                break;
+            };
+            let Ok(rel) = usize::try_from(U256::from_be_slice(rel_slice)) else {
+                break;
+            };
+            let elem = elems_base.saturating_add(rel);
+            if let Some(addr_slice) = body.get(elem.saturating_add(12)..elem.saturating_add(32)) {
+                targets.push(Address::from_slice(addr_slice));
+            }
+        }
+        targets
+    }
+
+    fn encode_result3_array(items: &[(bool, Vec<u8>)]) -> Vec<u8> {
+        let mut elems = Vec::with_capacity(items.len());
+        for (ok, ret) in items {
+            let padded = ret.len().div_ceil(32).saturating_mul(32);
+            let mut elem = Vec::with_capacity(96usize.saturating_add(padded));
+            elem.extend_from_slice(&U256::from(u64::from(*ok)).to_be_bytes::<32>());
+            elem.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>());
+            elem.extend_from_slice(&U256::from(ret.len()).to_be_bytes::<32>());
+            elem.extend_from_slice(ret);
+            elem.resize(96usize.saturating_add(padded), 0u8);
+            elems.push(elem);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(items.len()).to_be_bytes::<32>());
+        let mut offset = items.len().saturating_mul(32);
+        for elem in &elems {
+            out.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
+            offset = offset.saturating_add(elem.len());
+        }
+        for elem in elems {
+            out.extend_from_slice(&elem);
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MockMulticallMode {
+        Enabled,
+        Disabled,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained mock JSON-RPC server supporting Multicall3 aggregate3 and direct eth_call fallback"
+    )]
+    async fn spawn_balance_mock_rpc(
+        multicall_mode: MockMulticallMode,
+        reverting_token: Option<Address>,
+        http_calls: Arc<AtomicUsize>,
+    ) -> Result<(String, oneshot::Sender<()>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind mock rpc: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
+        let (tx, mut rx) = oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        let _ = stream.set_nodelay(true);
+                        let calls = Arc::clone(&http_calls);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            let Ok(n) = stream.read(&mut buf).await else { return; };
+                            let raw = buf.get(..n).unwrap_or(&[]);
+                            let body = raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .and_then(|pos| raw.get(pos.saturating_add(4)..))
+                                .unwrap_or(&[]);
+                            let _ = calls.fetch_add(1, Ordering::Relaxed);
+                            let req = serde_json::from_slice::<serde_json::Value>(body)
+                                .unwrap_or(serde_json::Value::Null);
+                            let id = req
+                                .get("id")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(1);
+                            let call_obj = req
+                                .get("params")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(serde_json::Value::as_object);
+                            let target = call_obj
+                                .and_then(|o| o.get("to"))
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|s| s.parse::<Address>().ok())
+                                .unwrap_or(Address::ZERO);
+                            let data_hex = call_obj
+                                .and_then(|o| o.get("data").or_else(|| o.get("input")))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("0x");
+                            let calldata = hex::decode(data_hex.trim_start_matches("0x"))
+                                .unwrap_or_default();
+
+                            let resp_json = if target == MULTICALL3_ADDRESS {
+                                if multicall_mode == MockMulticallMode::Enabled {
+                                    let targets = decode_aggregate3_targets(&calldata);
+                                    let items: Vec<(bool, Vec<u8>)> = targets
+                                        .into_iter()
+                                        .map(|tok| {
+                                            if Some(tok) == reverting_token {
+                                                (false, Vec::new())
+                                            } else {
+                                                let last = tok.as_slice().last().copied().unwrap_or(0);
+                                                let val = U256::from(u64::from(last).saturating_mul(1_000));
+                                                (true, val.to_be_bytes::<32>().to_vec())
+                                            }
+                                        })
+                                        .collect();
+                                    let enc = encode_result3_array(&items);
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": format!("0x{}", hex::encode(enc))
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": "0x"
+                                    })
+                                }
+                            } else if Some(target) == reverting_token {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {"code": 3, "message": "execution reverted"}
+                                })
+                            } else {
+                                let last = target.as_slice().last().copied().unwrap_or(0);
+                                let val = U256::from(u64::from(last).saturating_mul(1_000));
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": format!("0x{}", hex::encode(val.to_be_bytes::<32>()))
+                                })
+                            };
+
+                            let resp_body = resp_json.to_string();
+                            let wire = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(wire.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok((format!("http://127.0.0.1:{port}"), tx))
+    }
+
+    fn test_erpc(url: &str) -> Result<ErpcClient, String> {
+        let parsed = url::Url::parse(url).map_err(|e| format!("parse url: {e}"))?;
+        let mut endpoints = BTreeMap::new();
+        let _ = endpoints.insert(Chain::EthereumMainnet, parsed);
+        let cfg = ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .map_err(|e| format!("erpc config: {e}"))?;
+        ErpcClient::new(cfg).map_err(|e| format!("erpc client: {e}"))
+    }
+
+    fn test_header() -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_760_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x42)),
+        }
+    }
+
+    #[tokio::test]
+    async fn query_erc20_balances_pinned_batch_uses_single_multicall3_and_handles_subcall_revert()
+    -> Result<(), String> {
+        let reverting = address!("0x1000000000000000000000000000000000000003");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (url, shutdown) = spawn_balance_mock_rpc(
+            MockMulticallMode::Enabled,
+            Some(reverting),
+            Arc::clone(&calls),
+        )
+        .await?;
+        let erpc = test_erpc(&url)?;
+        let owner = address!("0x1111111111111111111111111111111111111111");
+        let mut tokens: Vec<Address> = (1u8..=10u8)
+            .map(|i| {
+                let mut bytes = [0u8; 20];
+                bytes[0] = 0x10;
+                bytes[19] = i;
+                Address::new(bytes)
+            })
+            .collect();
+        // Include duplicate tokens to verify deduplication.
+        if let Some(&first) = tokens.first() {
+            tokens.push(first);
+        }
+
+        let got = query_erc20_balances_pinned_batch(&erpc, &test_header(), &tokens, owner).await;
+        let _ = shutdown.send(());
+
+        if calls.load(Ordering::Relaxed) != 1 {
+            return Err(format!(
+                "expected exactly 1 Multicall3 HTTP RPC for 10 distinct tokens, got {}",
+                calls.load(Ordering::Relaxed)
+            ));
+        }
+        if got.len() != 10 {
+            return Err(format!(
+                "expected 10 unique token balances, got {}",
+                got.len()
+            ));
+        }
+        for i in 1u8..=10u8 {
+            let mut bytes = [0u8; 20];
+            bytes[0] = 0x10;
+            bytes[19] = i;
+            let tok = Address::new(bytes);
+            let actual = got
+                .get(&tok)
+                .ok_or_else(|| format!("missing token {tok:#x}"))?;
+            if tok == reverting {
+                if !matches!(actual, Known::Unavailable(UnavailableReason::RpcTimeout)) {
+                    return Err(format!(
+                        "reverting subcall must map to Unavailable(RpcTimeout), got {actual:?}"
+                    ));
+                }
+            } else {
+                let expected = U256::from(u64::from(i).saturating_mul(1_000));
+                if !matches!(actual, Known::Known(v) if *v == expected) {
+                    return Err(format!(
+                        "token {tok:#x}: expected Known({expected}), got {actual:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_erc20_balances_pinned_batch_falls_back_when_multicall3_unavailable()
+    -> Result<(), String> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (url, shutdown) =
+            spawn_balance_mock_rpc(MockMulticallMode::Disabled, None, Arc::clone(&calls)).await?;
+        let erpc = test_erpc(&url)?;
+        let owner = address!("0x1111111111111111111111111111111111111111");
+        let tokens: Vec<Address> = (1u8..=4u8)
+            .map(|i| {
+                let mut bytes = [0u8; 20];
+                bytes[0] = 0x10;
+                bytes[19] = i;
+                Address::new(bytes)
+            })
+            .collect();
+
+        let got = query_erc20_balances_pinned_batch(&erpc, &test_header(), &tokens, owner).await;
+        let _ = shutdown.send(());
+
+        // 1 failed Multicall3 probe + 4 direct fallback eth_calls = 5 HTTP RPCs.
+        if calls.load(Ordering::Relaxed) != 5 {
+            return Err(format!(
+                "expected 1 failed multicall + 4 fallback eth_calls = 5 RPCs, got {}",
+                calls.load(Ordering::Relaxed)
+            ));
+        }
+        for i in 1u8..=4u8 {
+            let mut bytes = [0u8; 20];
+            bytes[0] = 0x10;
+            bytes[19] = i;
+            let tok = Address::new(bytes);
+            let expected = U256::from(u64::from(i).saturating_mul(1_000));
+            match got.get(&tok) {
+                Some(Known::Known(v)) if *v == expected => {}
+                other => {
+                    return Err(format!(
+                        "fallback token {tok:#x}: expected Known({expected}), got {other:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -412,3 +412,162 @@ test("computeGraphLayout gives stacked bundles vertical clearance, widens bounda
   assert.ok(parentEdge.path.includes("Q "), "expected rounded orthogonal bypass path for skip-node edge");
   assert.ok(parentEdge.labelY > midNode.y + midNode.height + 10, "expected bypass label cleanly below middle node");
 });
+
+function makeSyntheticNode(
+  id: string,
+  chain: string,
+  wave: number,
+  category: LiveGraphDto["nodes"][number]["category"] = "action",
+): LiveGraphDto["nodes"][number] {
+  return {
+    id,
+    label: id,
+    kind: "deposit",
+    category,
+    chain,
+    protocol: "aave_v3",
+    wave,
+    bundle_id: null,
+    stage: "TX",
+    state: "ready",
+    position_id: null,
+    inputs: [],
+    outputs: [],
+    span: null,
+    diagnostic_severity: null,
+    diagnostic_count: 0,
+  };
+}
+
+function referenceBellmanFordRanks(graph: LiveGraphDto): Map<string, number> {
+  const waves = Array.from(new Set(graph.nodes.map((n) => n.wave))).sort((a, b) => a - b);
+  const subCol = new Map<string, number>();
+  for (const wave of waves) {
+    const waveNodes = graph.nodes.filter((n) => n.wave === wave);
+    const waveIds = new Set(waveNodes.map((n) => n.id));
+    const rank = new Map<string, number>(waveNodes.map((n) => [n.id, 0]));
+    for (let iter = 0; iter < waveNodes.length; iter++) {
+      let changed = false;
+      for (const e of graph.edges) {
+        if (!waveIds.has(e.from) || !waveIds.has(e.to)) continue;
+        const fr = rank.get(e.from) ?? 0;
+        const tr = rank.get(e.to) ?? 0;
+        if (tr < fr + 1) {
+          rank.set(e.to, fr + 1);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    for (const n of waveNodes) subCol.set(n.id, rank.get(n.id) ?? 0);
+  }
+  return subCol;
+}
+
+test("computeGraphLayout Kahn O(V+E) ranking and cycle fallback match reference Bellman-Ford ranks on acyclic and cyclic graphs", () => {
+  // 1. Acyclic diamond + reverse-ordered edges + multi-node skip bypass
+  const acyclic: LiveGraphDto = {
+    ...MULTI_CHAIN_GRAPH,
+    chains: ["base", "mainnet"],
+    nodes: [
+      makeSyntheticNode("a", "base", 0, "position"),
+      makeSyntheticNode("b", "base", 0, "action"),
+      makeSyntheticNode("c", "base", 0, "action"),
+      makeSyntheticNode("d", "base", 0, "bridge"),
+      makeSyntheticNode("e", "mainnet", 0, "read"),
+      makeSyntheticNode("f", "base", 0, "assert"),
+    ],
+    edges: [
+      // Deliberately reversed order relative to topological order
+      { id: "e5", from: "d", to: "f", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "e4", from: "a", to: "f", kind: "position_parent", label: "skip", asset: null, amount_display: null },
+      { id: "e3", from: "c", to: "d", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "e2", from: "b", to: "c", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "e1", from: "a", to: "b", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "e0", from: "a", to: "e", kind: "data_flow", label: "", asset: null, amount_display: null },
+    ],
+    bundles: [
+      { bundle_id: 0, wave: 0, chain: "base", target: "multicall3", node_ids: ["b", "c"], required_boundaries: [] },
+    ],
+    boundaries: [],
+  };
+
+  const acyclicLayout = computeGraphLayout(acyclic);
+  const acyclicRef = referenceBellmanFordRanks(acyclic);
+  const wave0X = acyclicLayout.waves[0]!.x;
+  for (const pn of acyclicLayout.nodes) {
+    const expectedSubCol = acyclicRef.get(pn.node.id)!;
+    const expectedX = wave0X + 16 + expectedSubCol * (212 + 76);
+    assert.equal(pn.x, expectedX, `acyclic x mismatch for ${pn.node.id}`);
+  }
+  const skipEdge = acyclicLayout.edges.find((e) => e.edge.id === "e4");
+  assert.ok(skipEdge && skipEdge.path.includes("Q "), "skip edge across b/c/d must take lower bypass");
+
+  // 2. Cyclic graph (3-cycle b -> c -> d -> b with feeder a -> b and sink d -> f)
+  const cyclic: LiveGraphDto = {
+    ...acyclic,
+    edges: [
+      { id: "c1", from: "a", to: "b", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "c2", from: "b", to: "c", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "c3", from: "c", to: "d", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "c4", from: "d", to: "b", kind: "asset_flow", label: "", asset: null, amount_display: null },
+      { id: "c5", from: "d", to: "f", kind: "asset_flow", label: "", asset: null, amount_display: null },
+    ],
+  };
+
+  const cyclicLayout = computeGraphLayout(cyclic);
+  const cyclicRef = referenceBellmanFordRanks(cyclic);
+  const cyclicWave0X = cyclicLayout.waves[0]!.x;
+  for (const pn of cyclicLayout.nodes) {
+    const expectedSubCol = cyclicRef.get(pn.node.id)!;
+    const expectedX = cyclicWave0X + 16 + expectedSubCol * (212 + 76);
+    assert.equal(pn.x, expectedX, `cyclic x mismatch for ${pn.node.id}`);
+  }
+});
+
+test("computeGraphLayout and computeNodeRelations scale cleanly to 1,000 nodes with exact topological ordering", () => {
+  const chains = ["base", "mainnet", "arbitrum", "optimism"];
+  const N = 1000;
+  const nodes: LiveGraphDto["nodes"][number][] = [];
+  const edges: LiveGraphDto["edges"][number][] = [];
+  for (let i = 0; i < N; i++) {
+    nodes.push(makeSyntheticNode(`n:${i}`, chains[i % chains.length]!, i < 500 ? 0 : 1));
+  }
+  let eid = 0;
+  for (let i = 0; i < N; i++) {
+    const waveEnd = i < 500 ? 500 : N;
+    if (i + 4 < waveEnd) {
+      edges.push({ id: `e:${eid++}`, from: `n:${i}`, to: `n:${i + 4}`, kind: "asset_flow", label: "", asset: null, amount_display: null });
+    }
+    if (i % 8 === 0 && i + 8 < waveEnd) {
+      edges.push({ id: `e:${eid++}`, from: `n:${i}`, to: `n:${i + 8}`, kind: "position_parent", label: "", asset: null, amount_display: null });
+    }
+  }
+  edges.reverse();
+
+  const bigGraph: LiveGraphDto = {
+    ...MULTI_CHAIN_GRAPH,
+    chains,
+    nodes,
+    edges,
+    bundles: [],
+    boundaries: [],
+  };
+
+  const layout = computeGraphLayout(bigGraph);
+  assert.equal(layout.nodes.length, N);
+  assert.equal(layout.edges.length, edges.length);
+
+  const posById = new Map(layout.nodes.map((pn) => [pn.node.id, pn]));
+  for (const e of edges) {
+    const src = posById.get(e.from)!;
+    const dst = posById.get(e.to)!;
+    assert.ok(src.x < dst.x, `expected topological x ordering for ${e.from} -> ${e.to}`);
+  }
+
+  const rel = computeNodeRelations(bigGraph, "n:200");
+  assert.equal(rel.nodeRelations.get("n:200"), "selected");
+  assert.equal(rel.nodeRelations.get("n:0"), "inbound");
+  assert.equal(rel.nodeRelations.get("n:496"), "outbound");
+  assert.equal(rel.nodeRelations.get("n:1"), "remote");
+});

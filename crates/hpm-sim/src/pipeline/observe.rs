@@ -382,9 +382,21 @@ pub(super) fn observe_state_snapshot(
     session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     tracked_accounts: &BTreeSet<Address>,
     req: &SimulationRequest<'_>,
+    precomputed_post_erc20: Option<&BTreeMap<TrackedBalanceQuery, U256>>,
 ) -> Result<ObservedState, SimError> {
     let eth = observe_eth_balances(&session.state_view(), tracked_accounts)?;
-    let erc20 = observe_erc20_balances(session, &req.tracked_balances)?;
+    let erc20 = match precomputed_post_erc20 {
+        Some(cached) if req.tracked_balances.iter().all(|q| cached.contains_key(q)) => {
+            let mut map = BTreeMap::new();
+            for &q in &req.tracked_balances {
+                if let Some(&val) = cached.get(&q) {
+                    map.insert(q, val);
+                }
+            }
+            map
+        }
+        _ => observe_erc20_balances(session, &req.tracked_balances)?,
+    };
     let allowances = observe_erc20_allowances(session, &req.tracked_allowances)?;
     Ok(ObservedState {
         eth,
@@ -456,7 +468,7 @@ pub(super) fn run_protocol_health_probes(
             } => {
                 let calldata =
                     encode_single_address_calldata(getAccountLiquidityCall::SELECTOR, *account);
-                match post_session
+                let failure_msg = match post_session
                     .static_view_bytes(*comptroller, &calldata)
                     .and_then(|raw| {
                         getAccountLiquidityCall::abi_decode_returns(&raw).map_err(|e| {
@@ -465,28 +477,19 @@ pub(super) fn run_protocol_health_probes(
                             ))
                         })
                     }) {
-                    Ok(ret) => {
-                        if !ret.error.is_zero() {
-                            failures.push((
-                                protocol.clone(),
-                                format!(
-                                    "Comptroller.getAccountLiquidity({account}) returned error code {}",
-                                    ret.error
-                                ),
-                            ));
-                        } else if !ret.shortfall.is_zero() {
-                            failures.push((
-                                protocol.clone(),
-                                format!(
-                                    "Comptroller.getAccountLiquidity({account}) reported underwater shortfall={}",
-                                    ret.shortfall
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        failures.push((protocol.clone(), err.to_string()));
-                    }
+                    Ok(ret) if !ret.error.is_zero() => Some(format!(
+                        "Comptroller.getAccountLiquidity({account}) returned error code {}",
+                        ret.error
+                    )),
+                    Ok(ret) if !ret.shortfall.is_zero() => Some(format!(
+                        "Comptroller.getAccountLiquidity({account}) reported underwater shortfall={}",
+                        ret.shortfall
+                    )),
+                    Ok(_) => None,
+                    Err(err) => Some(err.to_string()),
+                };
+                if let Some(msg) = failure_msg {
+                    failures.push((protocol.clone(), msg));
                 }
             }
         }

@@ -1,0 +1,1093 @@
+{
+  "schema_version": "1.0.0",
+  "recorded_at": "20261216T104651Z",
+  "environment": {
+    "envelope_mode": "host-taskset-2vcpu",
+    "cpuset": "14,15",
+    "host_arch": "x86_64",
+    "cpu_model": "AMD Ryzen 9 7950X3D 16-Core Processor",
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "git_commit": "c966e70a526f8b07c492ae02d87f241fd016480e",
+    "reth_client_version": "reth/v2.12.1-749867f/x86_64-unknown-linux-gnu"
+  },
+  "iterations": 25,
+  "hydration_iterations": 3,
+  "process_telemetry": {
+    "rss_kib": 42328,
+    "hwm_kib": 42604,
+    "disk_write_bytes": 2977792
+  },
+  "benchmarks": [
+    {
+      "id": "reth/rpc_eth_block_number",
+      "category": "reth_live",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 45836,
+        "p50_ns": 50585,
+        "p95_ns": 69430,
+        "p99_ns": 73047,
+        "max_ns": 73047,
+        "mean_ns": 51890
+      },
+      "metadata": {
+        "chain_id": 1337,
+        "client_version": "reth/v2.12.1-749867f/x86_64-unknown-linux-gnu",
+        "head_block_hex": "0xda1"
+      }
+    },
+    {
+      "id": "reth/rpc_txpool_status",
+      "category": "reth_live",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 46437,
+        "p50_ns": 50915,
+        "p95_ns": 72255,
+        "p99_ns": 85430,
+        "max_ns": 85430,
+        "mean_ns": 53225
+      },
+      "metadata": {
+        "txpool_status": {
+          "pending": "0x0",
+          "queued": "0x0"
+        }
+      }
+    },
+    {
+      "id": "reth/rpc_txpool_content",
+      "category": "reth_live",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 45475,
+        "p50_ns": 50785,
+        "p95_ns": 62767,
+        "p99_ns": 69951,
+        "max_ns": 69951,
+        "mean_ns": 52089
+      },
+      "metadata": {
+        "chain_id": 1337
+      }
+    },
+    {
+      "id": "reth/signed_eip1559_weth_transfer_mine",
+      "category": "reth_live",
+      "status": "ok",
+      "stats": {
+        "samples": 10,
+        "min_ns": 1983014439,
+        "p50_ns": 2007938463,
+        "p95_ns": 2011555039,
+        "p99_ns": 2011555039,
+        "max_ns": 2011555039,
+        "mean_ns": 2001130468
+      },
+      "metadata": {
+        "deploy_weth_ms": 2006,
+        "weth_contract": "0x535b0b52d4862c13976aad7dbef4178e14db4303"
+      }
+    },
+    {
+      "id": "reth/evm2_mempool_l1_subblock_derive_warm",
+      "category": "reth_evm2_mempool",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 294431,
+        "p50_ns": 295834,
+        "p95_ns": 312154,
+        "p99_ns": 314809,
+        "max_ns": 314809,
+        "mean_ns": 298747
+      },
+      "metadata": {
+        "block_number": 3502,
+        "cold_first_ns": 1803506,
+        "mempool_txs": 2
+      }
+    },
+    {
+      "id": "reth/evm2_counterfactual_mempool_replay",
+      "category": "reth_evm2_mempool",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 2575,
+        "p50_ns": 2655,
+        "p95_ns": 3566,
+        "p99_ns": 18185,
+        "max_ns": 18185,
+        "mean_ns": 3331
+      },
+      "metadata": {
+        "block_number": 3502
+      }
+    },
+    {
+      "id": "reth/evm2_static_view_call_warm",
+      "category": "reth_evm2_mempool",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 1202,
+        "p50_ns": 1272,
+        "p95_ns": 1583,
+        "p99_ns": 3556,
+        "max_ns": 3556,
+        "mean_ns": 1373
+      },
+      "metadata": {
+        "block_number": 3502
+      }
+    },
+    {
+      "id": "reth/sentinel_engine_eval_1_position_live_state",
+      "category": "reth_exex_sentinel",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 60193,
+        "p50_ns": 61866,
+        "p95_ns": 216846,
+        "p99_ns": 216846,
+        "max_ns": 216846,
+        "mean_ns": 73408
+      },
+      "metadata": {
+        "block_number": 3502,
+        "positions": 1
+      }
+    },
+    {
+      "id": "reth/sentinel_engine_eval_10_positions_live_state",
+      "category": "reth_exex_sentinel",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 502971,
+        "p50_ns": 526686,
+        "p95_ns": 594523,
+        "p99_ns": 594523,
+        "max_ns": 594523,
+        "mean_ns": 533755
+      },
+      "metadata": {
+        "block_number": 3502,
+        "positions": 10
+      }
+    },
+    {
+      "id": "reth/sentinel_engine_eval_10_positions_no_trigger",
+      "category": "reth_exex_sentinel",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 29155,
+        "p50_ns": 30688,
+        "p95_ns": 39704,
+        "p99_ns": 39704,
+        "max_ns": 39704,
+        "mean_ns": 31376
+      },
+      "metadata": {
+        "block_number": 3502,
+        "positions": 10
+      }
+    },
+    {
+      "id": "erpc/main_quorum_eth_block_number",
+      "category": "erpc_routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 155271,
+        "p50_ns": 191819,
+        "p95_ns": 378359,
+        "p99_ns": 18512469,
+        "max_ns": 18512469,
+        "mean_ns": 937849
+      },
+      "metadata": {
+        "endpoint": "http://127.0.0.1:14000/main/evm/1"
+      }
+    },
+    {
+      "id": "erpc/sim_2000rps_eth_block_number",
+      "category": "erpc_routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 147897,
+        "p50_ns": 174557,
+        "p95_ns": 213239,
+        "p99_ns": 385903,
+        "max_ns": 385903,
+        "mean_ns": 180866
+      },
+      "metadata": {
+        "endpoint": "http://127.0.0.1:14000/sim/evm/1"
+      }
+    },
+    {
+      "id": "erpc/sim_local_reth_1337_block_number",
+      "category": "erpc_routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 138530,
+        "p50_ns": 165570,
+        "p95_ns": 199062,
+        "p99_ns": 539791,
+        "max_ns": 539791,
+        "mean_ns": 180574
+      },
+      "metadata": {
+        "endpoint": "http://127.0.0.1:14000/sim/evm/1337"
+      }
+    },
+    {
+      "id": "chain/mainnet/pool_discovery_rpc",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 1,
+        "min_ns": 5607768466,
+        "p50_ns": 5607768466,
+        "p95_ns": 5607768466,
+        "p99_ns": 5607768466,
+        "max_ns": 5607768466,
+        "mean_ns": 5607768466
+      },
+      "metadata": {
+        "block_number": 26642381,
+        "factories_scanned": 38,
+        "multicall_calls": 862,
+        "multicall_chunks": 82,
+        "pools_discovered": 106,
+        "tokens_discovered": 102
+      }
+    },
+    {
+      "id": "chain/mainnet/multicall3_hydration_fail_closed",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 3,
+        "min_ns": 219024006,
+        "p50_ns": 233902803,
+        "p95_ns": 490525811,
+        "p99_ns": 490525811,
+        "max_ns": 490525811,
+        "mean_ns": 314484206
+      },
+      "metadata": {
+        "block_number": 26642381,
+        "code_cache_hits_delta": 192,
+        "code_cache_misses_delta": 96,
+        "cold_first_ns": 490525811,
+        "hydrated_pools": 76,
+        "multicall_calls_delta": 11136,
+        "multicall_chunks_delta": 63,
+        "rejected_pools": 33
+      }
+    },
+    {
+      "id": "chain/mainnet/pool_state_rkyv_serialize",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 6923,
+        "p50_ns": 7013,
+        "p95_ns": 13586,
+        "p99_ns": 60524,
+        "max_ns": 60524,
+        "mean_ns": 9732
+      },
+      "metadata": {
+        "bytes": 132688,
+        "hydrated_pools": 76
+      }
+    },
+    {
+      "id": "chain/mainnet/pool_state_rkyv_zero_copy_validate",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 4909,
+        "p50_ns": 4959,
+        "p95_ns": 8866,
+        "p99_ns": 20157,
+        "max_ns": 20157,
+        "mean_ns": 5939
+      },
+      "metadata": {
+        "bytes": 132688,
+        "hydrated_pools": 76
+      }
+    },
+    {
+      "id": "chain/mainnet/pool_state_rkyv_from_bytes_owned_decode",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 11401,
+        "p50_ns": 11542,
+        "p95_ns": 19697,
+        "p99_ns": 38593,
+        "max_ns": 38593,
+        "mean_ns": 13336
+      },
+      "metadata": {
+        "bytes": 132688,
+        "hydrated_pools": 76
+      }
+    },
+    {
+      "id": "chain/mainnet/convex_router_real_hydrated_pools",
+      "category": "routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 1180801,
+        "p50_ns": 1235834,
+        "p95_ns": 1516159,
+        "p99_ns": 1629080,
+        "max_ns": 1629080,
+        "mean_ns": 1280784
+      },
+      "metadata": {
+        "first_trade_legs": 1,
+        "first_trade_net_out_raw": "136227840",
+        "hydrated_pools": 76
+      }
+    },
+    {
+      "id": "chain/mainnet/evm2_plan_sim_and_dual_valuation_warm",
+      "category": "fork_evm2_sim",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 19106,
+        "p50_ns": 20168,
+        "p95_ns": 59712,
+        "p99_ns": 59712,
+        "max_ns": 59712,
+        "mean_ns": 25301
+      },
+      "metadata": {
+        "block_number": 26642352,
+        "cold_first_ns": 60413606,
+        "exit_gap_bps": 10000,
+        "firn_mark_base": "1999995238906102916",
+        "ice_realizable_base": "136227840",
+        "sim_success": true
+      }
+    },
+    {
+      "id": "chain/base/pool_discovery_rpc",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 1,
+        "min_ns": 469040086,
+        "p50_ns": 469040086,
+        "p95_ns": 469040086,
+        "p99_ns": 469040086,
+        "max_ns": 469040086,
+        "mean_ns": 469040086
+      },
+      "metadata": {
+        "block_number": 71137841,
+        "factories_scanned": 41,
+        "multicall_calls": 1089,
+        "multicall_chunks": 88,
+        "pools_discovered": 118,
+        "tokens_discovered": 107
+      }
+    },
+    {
+      "id": "chain/base/multicall3_hydration_fail_closed",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 3,
+        "min_ns": 445138617,
+        "p50_ns": 556630513,
+        "p95_ns": 806035027,
+        "p99_ns": 806035027,
+        "max_ns": 806035027,
+        "mean_ns": 602601385
+      },
+      "metadata": {
+        "block_number": 71137841,
+        "code_cache_hits_delta": 246,
+        "code_cache_misses_delta": 123,
+        "cold_first_ns": 806035027,
+        "hydrated_pools": 106,
+        "multicall_calls_delta": 21720,
+        "multicall_chunks_delta": 99,
+        "rejected_pools": 26
+      }
+    },
+    {
+      "id": "chain/base/pool_state_rkyv_serialize",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 11411,
+        "p50_ns": 11582,
+        "p95_ns": 13525,
+        "p99_ns": 38542,
+        "max_ns": 38542,
+        "mean_ns": 12824
+      },
+      "metadata": {
+        "bytes": 256984,
+        "hydrated_pools": 106
+      }
+    },
+    {
+      "id": "chain/base/pool_state_rkyv_zero_copy_validate",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 7294,
+        "p50_ns": 7343,
+        "p95_ns": 8175,
+        "p99_ns": 15139,
+        "max_ns": 15139,
+        "mean_ns": 7690
+      },
+      "metadata": {
+        "bytes": 256984,
+        "hydrated_pools": 106
+      }
+    },
+    {
+      "id": "chain/base/pool_state_rkyv_from_bytes_owned_decode",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 17633,
+        "p50_ns": 17823,
+        "p95_ns": 27792,
+        "p99_ns": 39333,
+        "max_ns": 39333,
+        "mean_ns": 19555
+      },
+      "metadata": {
+        "bytes": 256984,
+        "hydrated_pools": 106
+      }
+    },
+    {
+      "id": "chain/base/convex_router_real_hydrated_pools",
+      "category": "routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 1600777,
+        "p50_ns": 1714781,
+        "p95_ns": 1787347,
+        "p99_ns": 1807605,
+        "max_ns": 1807605,
+        "mean_ns": 1705894
+      },
+      "metadata": {
+        "first_trade_legs": 1,
+        "first_trade_net_out_raw": "136293495",
+        "hydrated_pools": 106
+      }
+    },
+    {
+      "id": "chain/base/evm2_plan_sim_and_dual_valuation_warm",
+      "category": "fork_evm2_sim",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 20749,
+        "p50_ns": 21260,
+        "p95_ns": 48621,
+        "p99_ns": 48621,
+        "max_ns": 48621,
+        "mean_ns": 23357
+      },
+      "metadata": {
+        "block_number": 71136554,
+        "cold_first_ns": 196846726,
+        "exit_gap_bps": 10000,
+        "firn_mark_base": "1999999730868845399",
+        "ice_realizable_base": "136293495",
+        "sim_success": true
+      }
+    },
+    {
+      "id": "chain/optimism/pool_discovery_rpc",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 1,
+        "min_ns": 2275945232,
+        "p50_ns": 2275945232,
+        "p95_ns": 2275945232,
+        "p99_ns": 2275945232,
+        "max_ns": 2275945232,
+        "mean_ns": 2275945232
+      },
+      "metadata": {
+        "block_number": 160909634,
+        "factories_scanned": 23,
+        "multicall_calls": 531,
+        "multicall_chunks": 64,
+        "pools_discovered": 66,
+        "tokens_discovered": 55
+      }
+    },
+    {
+      "id": "chain/optimism/multicall3_hydration_fail_closed",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 3,
+        "min_ns": 127320550,
+        "p50_ns": 133677711,
+        "p95_ns": 249518909,
+        "p99_ns": 249518909,
+        "max_ns": 249518909,
+        "mean_ns": 170172390
+      },
+      "metadata": {
+        "block_number": 160909634,
+        "code_cache_hits_delta": 144,
+        "code_cache_misses_delta": 72,
+        "cold_first_ns": 249518909,
+        "hydrated_pools": 46,
+        "multicall_calls_delta": 5736,
+        "multicall_chunks_delta": 33,
+        "rejected_pools": 20
+      }
+    },
+    {
+      "id": "chain/optimism/pool_state_rkyv_serialize",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 4038,
+        "p50_ns": 4138,
+        "p95_ns": 25568,
+        "p99_ns": 33984,
+        "max_ns": 33984,
+        "mean_ns": 6294
+      },
+      "metadata": {
+        "bytes": 68632,
+        "hydrated_pools": 46
+      }
+    },
+    {
+      "id": "chain/optimism/pool_state_rkyv_zero_copy_validate",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 2905,
+        "p50_ns": 2955,
+        "p95_ns": 3757,
+        "p99_ns": 10489,
+        "max_ns": 10489,
+        "mean_ns": 3314
+      },
+      "metadata": {
+        "bytes": 68632,
+        "hydrated_pools": 46
+      }
+    },
+    {
+      "id": "chain/optimism/pool_state_rkyv_from_bytes_owned_decode",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 6973,
+        "p50_ns": 7144,
+        "p95_ns": 8556,
+        "p99_ns": 25718,
+        "max_ns": 25718,
+        "mean_ns": 8004
+      },
+      "metadata": {
+        "bytes": 68632,
+        "hydrated_pools": 46
+      }
+    },
+    {
+      "id": "chain/optimism/convex_router_real_hydrated_pools",
+      "category": "routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 611535,
+        "p50_ns": 650418,
+        "p95_ns": 730097,
+        "p99_ns": 747089,
+        "max_ns": 747089,
+        "mean_ns": 656181
+      },
+      "metadata": {
+        "first_trade_legs": 1,
+        "first_trade_net_out_raw": "136261351",
+        "hydrated_pools": 46
+      }
+    },
+    {
+      "id": "chain/optimism/evm2_erpc_fork_db_view_warm",
+      "category": "fork_evm2_sim",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 1683,
+        "p50_ns": 1754,
+        "p95_ns": 7404,
+        "p99_ns": 7404,
+        "max_ns": 7404,
+        "mean_ns": 2194
+      },
+      "metadata": {
+        "block_number": 160909634,
+        "cold_first_ns": 36042339
+      }
+    },
+    {
+      "id": "chain/arbitrum/pool_discovery_rpc",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 1,
+        "min_ns": 2785931321,
+        "p50_ns": 2785931321,
+        "p95_ns": 2785931321,
+        "p99_ns": 2785931321,
+        "max_ns": 2785931321,
+        "mean_ns": 2785931321
+      },
+      "metadata": {
+        "block_number": 533817979,
+        "factories_scanned": 35,
+        "multicall_calls": 689,
+        "multicall_chunks": 83,
+        "pools_discovered": 106,
+        "tokens_discovered": 64
+      }
+    },
+    {
+      "id": "chain/arbitrum/multicall3_hydration_fail_closed",
+      "category": "fork_hydration",
+      "status": "ok",
+      "stats": {
+        "samples": 3,
+        "min_ns": 1108214330,
+        "p50_ns": 2169144004,
+        "p95_ns": 2652971986,
+        "p99_ns": 2652971986,
+        "max_ns": 2652971986,
+        "mean_ns": 1976776773
+      },
+      "metadata": {
+        "block_number": 533817979,
+        "code_cache_hits_delta": 204,
+        "code_cache_misses_delta": 102,
+        "cold_first_ns": 2652971986,
+        "hydrated_pools": 79,
+        "multicall_calls_delta": 18099,
+        "multicall_chunks_delta": 84,
+        "rejected_pools": 27
+      }
+    },
+    {
+      "id": "chain/arbitrum/pool_state_rkyv_serialize",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 8797,
+        "p50_ns": 9047,
+        "p95_ns": 27080,
+        "p99_ns": 35346,
+        "max_ns": 35346,
+        "mean_ns": 11121
+      },
+      "metadata": {
+        "bytes": 197064,
+        "hydrated_pools": 79
+      }
+    },
+    {
+      "id": "chain/arbitrum/pool_state_rkyv_zero_copy_validate",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 5230,
+        "p50_ns": 5310,
+        "p95_ns": 7995,
+        "p99_ns": 13526,
+        "max_ns": 13526,
+        "mean_ns": 5791
+      },
+      "metadata": {
+        "bytes": 197064,
+        "hydrated_pools": 79
+      }
+    },
+    {
+      "id": "chain/arbitrum/pool_state_rkyv_from_bytes_owned_decode",
+      "category": "pool_state",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 12704,
+        "p50_ns": 13125,
+        "p95_ns": 18875,
+        "p99_ns": 30176,
+        "max_ns": 30176,
+        "mean_ns": 14349
+      },
+      "metadata": {
+        "bytes": 197064,
+        "hydrated_pools": 79
+      }
+    },
+    {
+      "id": "chain/arbitrum/convex_router_real_hydrated_pools",
+      "category": "routing",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 2166005,
+        "p50_ns": 2441441,
+        "p95_ns": 2573558,
+        "p99_ns": 2574259,
+        "max_ns": 2574259,
+        "mean_ns": 2393876
+      },
+      "metadata": {
+        "first_trade_legs": 2,
+        "first_trade_net_out_raw": "136226300",
+        "hydrated_pools": 79
+      }
+    },
+    {
+      "id": "chain/arbitrum/evm2_erpc_fork_db_view_warm",
+      "category": "fork_evm2_sim",
+      "status": "ok",
+      "stats": {
+        "samples": 15,
+        "min_ns": 1553,
+        "p50_ns": 1633,
+        "p95_ns": 21040,
+        "p99_ns": 21040,
+        "max_ns": 21040,
+        "mean_ns": 2999
+      },
+      "metadata": {
+        "block_number": 533817979,
+        "cold_first_ns": 403497679
+      }
+    },
+    {
+      "id": "hcl/13_multichain_treasury/parse_to_arena",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 1215205,
+        "p50_ns": 1245712,
+        "p95_ns": 1300826,
+        "p99_ns": 1883146,
+        "max_ns": 1883146,
+        "mean_ns": 1272823
+      },
+      "metadata": {
+        "bytes": 64524
+      }
+    },
+    {
+      "id": "hcl/13_multichain_treasury/compile_full",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 2655963,
+        "p50_ns": 2712739,
+        "p95_ns": 2785915,
+        "p99_ns": 2975681,
+        "max_ns": 2975681,
+        "mean_ns": 2721502
+      },
+      "metadata": {
+        "bytes": 64524
+      }
+    },
+    {
+      "id": "hcl/13_multichain_treasury/intel_complete_hover_def_graph",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 2729159,
+        "p50_ns": 2793449,
+        "p95_ns": 2868110,
+        "p99_ns": 2879721,
+        "max_ns": 2879721,
+        "mean_ns": 2793731
+      },
+      "metadata": {
+        "bytes": 64524
+      }
+    },
+    {
+      "id": "hcl/14_mainnet_univ4_delta_hedged/parse_to_arena",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 1632517,
+        "p50_ns": 1646152,
+        "p95_ns": 1674355,
+        "p99_ns": 1681388,
+        "max_ns": 1681388,
+        "mean_ns": 1648892
+      },
+      "metadata": {
+        "bytes": 86513
+      }
+    },
+    {
+      "id": "hcl/14_mainnet_univ4_delta_hedged/compile_full",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 3051804,
+        "p50_ns": 3085567,
+        "p95_ns": 3131422,
+        "p99_ns": 3179012,
+        "max_ns": 3179012,
+        "mean_ns": 3093297
+      },
+      "metadata": {
+        "bytes": 86513
+      }
+    },
+    {
+      "id": "hcl/14_mainnet_univ4_delta_hedged/intel_complete_hover_def_graph",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 1863008,
+        "p50_ns": 1887183,
+        "p95_ns": 1909165,
+        "p99_ns": 1929742,
+        "max_ns": 1929742,
+        "mean_ns": 1886579
+      },
+      "metadata": {
+        "bytes": 86513
+      }
+    },
+    {
+      "id": "hcl/incomplete_nested_recovery_intel",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 120195,
+        "p50_ns": 121408,
+        "p95_ns": 139711,
+        "p99_ns": 150341,
+        "max_ns": 150341,
+        "mean_ns": 124249
+      },
+      "metadata": {
+        "bytes": 612,
+        "completions": 2
+      }
+    },
+    {
+      "id": "hcl/unicode_long_line_utf16_spans",
+      "category": "hcl",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 37129,
+        "p50_ns": 37250,
+        "p95_ns": 41749,
+        "p99_ns": 43682,
+        "max_ns": 43682,
+        "mean_ns": 37753
+      },
+      "metadata": {
+        "bytes": 6262,
+        "spans_checked": 160
+      }
+    },
+    {
+      "id": "math/curve_ng_3pool_17pt_quote_batch",
+      "category": "protocol_math",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 35506,
+        "p50_ns": 35948,
+        "p95_ns": 39644,
+        "p99_ns": 46617,
+        "max_ns": 46617,
+        "mean_ns": 36534
+      },
+      "metadata": {
+        "max_out_raw": "849821680973",
+        "quotes_per_batch": 17
+      }
+    },
+    {
+      "id": "math/balancer_weighted_17pt_quote_batch",
+      "category": "protocol_math",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 3496,
+        "p50_ns": 3536,
+        "p95_ns": 3567,
+        "p99_ns": 5099,
+        "max_ns": 5099,
+        "mean_ns": 3599
+      },
+      "metadata": {
+        "max_out_raw": "49251462112",
+        "quotes_per_batch": 17
+      }
+    },
+    {
+      "id": "math/clmm_multi_tick_both_dirs_17pt_quote_batch",
+      "category": "protocol_math",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 13115,
+        "p50_ns": 13254,
+        "p95_ns": 17873,
+        "p99_ns": 19186,
+        "max_ns": 19186,
+        "mean_ns": 13710
+      },
+      "metadata": {
+        "quotes_per_batch": 34,
+        "total_ticks_crossed": 0
+      }
+    },
+    {
+      "id": "fork/pinned_remote_mainnet_3000cu_cold_spawn_and_read",
+      "category": "pinned_fork_cache",
+      "status": "ok",
+      "stats": {
+        "samples": 1,
+        "min_ns": 1275658511,
+        "p50_ns": 1275658511,
+        "p95_ns": 1275658511,
+        "p99_ns": 1275658511,
+        "max_ns": 1275658511,
+        "mean_ns": 1275658511
+      },
+      "metadata": {
+        "block_hash": "0xf7f2547fc96a9c8e9ef3eb5ff1ddec8e26e2669fcfffea36969a1f3a61382f11",
+        "block_number": 26642383,
+        "cache_dir": "/vol/md1/hpm/fork-cache",
+        "compute_units_per_second": 3000
+      }
+    },
+    {
+      "id": "fork/pinned_remote_mainnet_3000cu_warm_spawn_and_read",
+      "category": "pinned_fork_cache",
+      "status": "ok",
+      "stats": {
+        "samples": 1,
+        "min_ns": 1134707432,
+        "p50_ns": 1134707432,
+        "p95_ns": 1134707432,
+        "p99_ns": 1134707432,
+        "max_ns": 1134707432,
+        "mean_ns": 1134707432
+      },
+      "metadata": {
+        "block_hash": "0xf7f2547fc96a9c8e9ef3eb5ff1ddec8e26e2669fcfffea36969a1f3a61382f11",
+        "block_number": 26642383,
+        "cache_dir": "/vol/md1/hpm/fork-cache",
+        "compute_units_per_second": 3000
+      }
+    },
+    {
+      "id": "onnx_sidecar/uds_hpmx_health_check",
+      "category": "onnx_sidecar",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 15098,
+        "p50_ns": 16911,
+        "p95_ns": 51086,
+        "p99_ns": 176721,
+        "max_ns": 176721,
+        "mean_ns": 25187
+      },
+      "metadata": {
+        "socket": "/tmp/hpm-real-fork-bench.LOOoyt/onnx-sidecar.sock"
+      }
+    },
+    {
+      "id": "onnx_sidecar/tier_a_uds_roundtrip",
+      "category": "onnx_sidecar",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 48972,
+        "p50_ns": 49883,
+        "p95_ns": 80100,
+        "p99_ns": 212618,
+        "max_ns": 212618,
+        "mean_ns": 61257
+      },
+      "metadata": {
+        "server_inference_us_p50": 13
+      }
+    },
+    {
+      "id": "onnx_sidecar/tier_b_uds_roundtrip",
+      "category": "onnx_sidecar",
+      "status": "ok",
+      "stats": {
+        "samples": 25,
+        "min_ns": 94958,
+        "p50_ns": 96350,
+        "p95_ns": 106379,
+        "p99_ns": 187431,
+        "max_ns": 187431,
+        "mean_ns": 101118
+      },
+      "metadata": {
+        "server_inference_us_p50": 25
+      }
+    }
+  ]
+}

@@ -1,51 +1,90 @@
 ### 2-vCPU Reproducible Benchmark Report
 
-- **Recorded At:** `20261129T194430Z`
-- **Envelope:** `host-taskset-2vcpu` (`vcpu_limit=2`, `cpuset=0,1`, `cpu_quota=unknown`)
+- **Recorded At:** `20261216T104800Z`
+- **Envelope:** `host-taskset-2vcpu` (`vcpu_limit=2`, `cpuset=14,15`, `cpu_quota=unknown`)
 - **Hardware / Toolchain:** `AMD Ryzen 9 7950X3D 16-Core Processor` (`x86_64`) · `rustc 1.100.0 (0ef1bc386 2026-11-09)`
-- **Commit:** `b8188938f7143829b4cfe697c54ad8ce3b4fa83e`
+- **Commit:** `c966e70a526f8b07c492ae02d87f241fd016480e`
 
-| Benchmark | Median | Mean | 95% CI | Std Dev |
+| Benchmark | Before (Median) | After (Median) | Delta | Mean (After) |
 | :--- | ---: | ---: | ---: | ---: |
-| `hpm_accounting/claim_graph_dual_valuation_500_positions` | 2.902 ms | 2.917 ms | [2.902 ms, 2.933 ms] | 80.262 µs |
-| `hpm_accounting/fifo_lot_ledger_365_acquisitions_and_disposals` | 2.184 ms | 2.190 ms | [2.182 ms, 2.198 ms] | 41.060 µs |
-| `hpm_accounting/historical_365d_twr_mwr_csv_export` | 400.585 µs | 401.108 µs | [400.405 µs, 401.906 µs] | 3.860 µs |
-| `hpm_flow/250_positions/parallel_pre_async_5_passes` | 2.241 ms | 2.249 ms | [2.238 ms, 2.260 ms] | 57.564 µs |
-| `hpm_flow/250_positions/sequential_source_first_5_passes` | 2.295 ms | 2.295 ms | [2.289 ms, 2.302 ms] | 32.086 µs |
-| `hpm_hcl/100_position_nested_portfolio/compile_typecheck_and_ssa_lower` | 2.642 ms | 2.626 ms | [2.615 ms, 2.637 ms] | 54.740 µs |
-| `hpm_hcl/100_position_nested_portfolio/parse_to_arena` | 1.593 ms | 1.577 ms | [1.570 ms, 1.584 ms] | 36.798 µs |
-| `hpm_kernel/mul_div/u128_wide_ceil` | 27.30 ns | 27.45 ns | [27.36 ns, 27.57 ns] | 0.55 ns |
-| `hpm_kernel/mul_div/u256_full_4limb_div` | 442.87 ns | 442.97 ns | [442.38 ns, 443.58 ns] | 3.09 ns |
-| `hpm_kernel/mul_div/u256_single_limb_bps` | 17.01 ns | 17.21 ns | [17.09 ns, 17.34 ns] | 0.63 ns |
-| `hpm_kernel/mul_div/u64_ceil` | 2.59 ns | 2.59 ns | [2.58 ns, 2.60 ns] | 0.05 ns |
-| `hpm_kernel/validators/aggregate_tree_nav_512` | 172.24 ns | 177.60 ns | [173.35 ns, 183.11 ns] | 25.10 ns |
-| `hpm_kernel/validators/drain_guard_u128` | 2.56 ns | 2.57 ns | [2.56 ns, 2.58 ns] | 0.06 ns |
-| `hpm_kernel/validators/verify_flow_rewrite_32` | 33.59 ns | 33.66 ns | [33.56 ns, 33.76 ns] | 0.52 ns |
-| `hpm_kernel/validators/verify_topo_order_1024` | 448.79 ns | 454.12 ns | [449.65 ns, 459.90 ns] | 26.78 ns |
-| `hpm_lowering/backends/execution_id_byte_identity_verify` | 4.254 µs | 4.253 µs | [4.243 µs, 4.264 µs] | 54.52 ns |
-| `hpm_lowering/backends/makina_caliber_v2_lower_verify_and_seal` | 20.467 µs | 20.612 µs | [20.517 µs, 20.728 µs] | 542.50 ns |
-| `hpm_lowering/backends/multicall3_8_calls_lower_and_seal` | 18.339 µs | 18.372 µs | [18.318 µs, 18.438 µs] | 312.14 ns |
-| `hpm_lowering/backends/weiroll_lower_and_seal` | 11.341 µs | 11.365 µs | [11.345 µs, 11.388 µs] | 111.43 ns |
-| `hpm_pool_state/csr_hub_traverse_10k_pools` | 1.135 µs | 1.136 µs | [1.130 µs, 1.142 µs] | 29.70 ns |
-| `hpm_pool_state/rkyv_zero_copy_access_10k_pools` | 129.083 µs | 130.928 µs | [130.030 µs, 131.960 µs] | 4.961 µs |
-| `hpm_pool_state/roaring_eligible_10k_pools` | 1.710 µs | 1.728 µs | [1.714 µs, 1.743 µs] | 73.12 ns |
-| `hpm_routing_10k/e2e_warm_solve_10k_pools_split` | 16.717 ms | 16.771 ms | [16.733 ms, 16.820 ms] | 222.308 µs |
-| `hpm_routing_10k/stage1_roaring_and_csr_prune_10k_pools` | 78.085 µs | 78.147 µs | [78.101 µs, 78.196 µs] | 241.07 ns |
-| `hpm_routing_10k/stage2_clarabel_conic_multi_pool_split` | 2.298 ms | 2.300 ms | [2.298 ms, 2.302 ms] | 8.050 µs |
-| `hpm_routing_10k/stage3_fixed_gas_active_set_prune` | 8.997 ms | 8.996 ms | [8.980 ms, 9.012 ms] | 81.475 µs |
-| `hpm_routing_10k/stage4_exact_u256_sequential_replay` | 3.353 µs | 3.367 µs | [3.358 µs, 3.376 µs] | 48.47 ns |
-| `hpm_sim/local_revm/base_beryl_transfer_l1_fee_pipeline` | 12.825 µs | 12.854 µs | [12.826 µs, 12.899 µs] | 196.20 ns |
-| `hpm_sim/local_revm/mainnet_bpo2_transfer_pipeline` | 9.402 µs | 9.420 µs | [9.401 µs, 9.446 µs] | 116.14 ns |
-| `router_vs_1inch/best_single_venue/100k_usd` | 23.617 µs | 23.645 µs | [23.602 µs, 23.692 µs] | 228.47 ns |
-| `router_vs_1inch/best_single_venue/1k_usd` | 23.699 µs | 23.760 µs | [23.699 µs, 23.833 µs] | 345.36 ns |
-| `router_vs_1inch/best_single_venue/25k_usd` | 23.582 µs | 23.598 µs | [23.565 µs, 23.634 µs] | 175.84 ns |
-| `router_vs_1inch/best_single_venue/2m_usd` | 32.121 µs | 32.184 µs | [32.125 µs, 32.256 µs] | 336.93 ns |
-| `router_vs_1inch/best_single_venue/500k_usd` | 25.754 µs | 25.982 µs | [25.749 µs, 26.287 µs] | 1.395 µs |
-| `router_vs_1inch/local_convex_5stage/100k_usd` | 161.763 ms | 161.753 ms | [161.293 ms, 162.231 ms] | 2.406 ms |
-| `router_vs_1inch/local_convex_5stage/1k_usd` | 49.666 ms | 50.195 ms | [49.698 ms, 50.805 ms] | 2.860 ms |
-| `router_vs_1inch/local_convex_5stage/25k_usd` | 172.909 ms | 170.298 ms | [168.756 ms, 171.747 ms] | 7.673 ms |
-| `router_vs_1inch/local_convex_5stage/2m_usd` | 152.331 ms | 154.764 ms | [153.857 ms, 155.706 ms] | 4.755 ms |
-| `router_vs_1inch/local_convex_5stage/500k_usd` | 158.760 ms | 158.093 ms | [157.262 ms, 158.923 ms] | 4.233 ms |
-| `router_vs_1inch/oneinch_v6_local_verify/execution_id_seal_and_receipt_validate` | 2.265 µs | 2.267 µs | [2.265 µs, 2.269 µs] | 10.08 ns |
-| `router_vs_1inch/oneinch_v6_local_verify/json_parse_and_calldata_hash` | 1.442 µs | 1.445 µs | [1.442 µs, 1.449 µs] | 19.42 ns |
-| `router_vs_1inch/oneinch_v6_local_verify/revm42_full_verify_and_compare` | 48.478 µs | 49.001 µs | [48.666 µs, 49.432 µs] | 1.986 µs |
+| `hpm_accounting/claim_graph_dual_valuation_500_positions` | 1.174 ms | 676.162 µs | -42.40% | 678.119 µs |
+| `hpm_accounting/export_historical_csv_only_365d` | 61.876 µs | 47.792 µs | -22.76% | 47.423 µs |
+| `hpm_accounting/fifo_lot_ledger_365_acquisitions_and_disposals` | 164.641 µs | 130.829 µs | -20.54% | 130.915 µs |
+| `hpm_accounting/historical_365d_twr_mwr_csv_export` | 242.041 µs | 200.312 µs | -17.24% | 200.604 µs |
+| `hpm_accounting/nuanced_multi_pos_fifo_and_specific_id_365` | 208.086 µs | 147.514 µs | -29.11% | 147.831 µs |
+| `hpm_exex_indexer/base_denim_25k_pool_200ms_engine_commit_group_commit_wal` | 111.698 µs | 74.803 µs | -33.03% | 74.827 µs |
+| `hpm_exex_indexer/base_denim_25k_pool_200ms_engine_commit_with_redb_wal` | 156.571 µs | 90.096 µs | -42.46% | 90.446 µs |
+| `hpm_exex_indexer/base_denim_25k_pool_extract_and_materialize_64_touched` | 5.218 µs | 1.657 µs | -68.24% | 1.658 µs |
+| `hpm_exex_indexer/ch3_dos_block_48_silent_writes_capped_32_w9251` | 98.636 µs | 77.976 µs | -20.95% | 77.974 µs |
+| `hpm_exex_sentinel_critical_path/critical_path_base_denim_e2e` | 8.876 µs | 6.584 µs | -25.82% | 6.571 µs |
+| `hpm_exex_sentinel_critical_path/critical_path_base_denim_warm_session_e2e` | 5.416 µs | 4.805 µs | -11.27% | 4.803 µs |
+| `hpm_exex_sentinel_critical_path/critical_path_l1_mainnet_e2e` | 10.571 µs | 5.160 µs | -51.19% | 5.169 µs |
+| `hpm_exex_sentinel_stage1_bloom/stage1_bloom_prefilter_direct_hit` | 19.22 ns | 19.07 ns | -0.80% | 19.17 ns |
+| `hpm_exex_sentinel_stage1_bloom/stage1_bloom_prefilter_fast_skip` | 10.86 ns | 6.85 ns | -36.93% | 6.87 ns |
+| `hpm_exex_sentinel_stage1_bloom/stage1_bloom_prefilter_wrapper_escalation` | 11.53 ns | 7.46 ns | -35.31% | 7.47 ns |
+| `hpm_flow/250_positions/parallel_pre_async_5_passes` | 1.362 ms | 1.145 ms | -15.92% | 1.147 ms |
+| `hpm_flow/250_positions/parallel_pre_async_5_passes_pure_plan` | 1.573 ms | 983.761 µs | -37.48% | 983.473 µs |
+| `hpm_flow/250_positions/sequential_source_first_5_passes` | 1.339 ms | 1.137 ms | -15.11% | 1.136 ms |
+| `hpm_flow/250_positions/sequential_source_first_5_passes_pure_plan` | 1.111 ms | 983.335 µs | -11.46% | 987.351 µs |
+| `hpm_hcl/100_position_nested_portfolio/compile_typecheck_and_ssa_lower` | 2.068 ms | 1.986 ms | -4.00% | 1.983 ms |
+| `hpm_hcl/100_position_nested_portfolio/parse_to_arena` | 1.324 ms | 1.299 ms | -1.89% | 1.319 ms |
+| `hpm_kernel/mul_div/u128_wide_ceil` | 25.41 ns | 24.82 ns | -2.29% | 24.82 ns |
+| `hpm_kernel/mul_div/u256_full_4limb_div` | 66.22 ns | 64.38 ns | -2.78% | 64.52 ns |
+| `hpm_kernel/mul_div/u256_single_limb_bps` | 14.20 ns | 13.97 ns | -1.64% | 13.96 ns |
+| `hpm_kernel/mul_div/u64_ceil` | 2.40 ns | 2.34 ns | -2.40% | 2.33 ns |
+| `hpm_kernel/policy_math/check_exact_allocation_20` | 10.00 ns | 9.73 ns | -2.77% | 9.76 ns |
+| `hpm_kernel/policy_math/compound_threshold_met_wide` | 6.90 ns | 4.47 ns | -35.16% | 4.47 ns |
+| `hpm_kernel/policy_math/deviation_exceeds` | 7.71 ns | 7.50 ns | -2.79% | 7.50 ns |
+| `hpm_kernel/policy_math/evaluate_gate_freshness` | 1.25 ns | 1.28 ns | +2.47% | 1.36 ns |
+| `hpm_kernel/policy_math/evaluate_time_gate` | 1.04 ns | 0.98 ns | -5.41% | 0.99 ns |
+| `hpm_kernel/policy_math/fee_drag_within_bps` | 2.10 ns | 2.06 ns | -1.83% | 2.06 ns |
+| `hpm_kernel/policy_math/min_economic_amount` | 7.30 ns | 7.18 ns | -1.57% | 7.18 ns |
+| `hpm_kernel/policy_math/share_within_tolerance` | 3.80 ns | 3.70 ns | -2.43% | 3.72 ns |
+| `hpm_kernel/policy_math/split_exact_u128_20` | 122.22 ns | 119.61 ns | -2.13% | 119.47 ns |
+| `hpm_kernel/policy_math/verify_round_conservation_20` | 5.46 ns | 5.35 ns | -1.97% | 5.36 ns |
+| `hpm_kernel/validators/aggregate_tree_nav_512` | 158.53 ns | 153.21 ns | -3.36% | 153.58 ns |
+| `hpm_kernel/validators/drain_guard_u128` | 2.41 ns | 2.34 ns | -3.12% | 2.36 ns |
+| `hpm_kernel/validators/verify_flow_rewrite_32` | 30.83 ns | 30.23 ns | -1.93% | 30.19 ns |
+| `hpm_kernel/validators/verify_topo_order_1024` | 419.78 ns | 405.68 ns | -3.36% | 407.59 ns |
+| `hpm_lowering/backends/execution_id_byte_identity_verify` | 4.132 µs | 3.979 µs | -3.71% | 3.997 µs |
+| `hpm_lowering/backends/makina_caliber_v2_lower_verify_and_seal` | 18.247 µs | 17.111 µs | -6.22% | 17.137 µs |
+| `hpm_lowering/backends/multicall3_8_calls_lower_and_seal` | 16.904 µs | 16.562 µs | -2.02% | 16.699 µs |
+| `hpm_lowering/backends/weiroll_lower_and_seal` | 10.753 µs | 10.097 µs | -6.10% | 10.134 µs |
+| `hpm_pool_state/csr_hub_traverse_10k_pools` | 1.070 µs | 1.041 µs | -2.73% | 1.043 µs |
+| `hpm_pool_state/from_rkyv_bytes_owned_10k_pools` | 125.184 µs | 90.494 µs | -27.71% | 90.776 µs |
+| `hpm_pool_state/rkyv_zero_copy_access_10k_pools` | 60.466 µs | 57.039 µs | -5.67% | 56.992 µs |
+| `hpm_pool_state/rkyv_zero_copy_prevalidated_10k_pools` | 13.603 µs | 14.974 µs | +10.08% | 14.951 µs |
+| `hpm_pool_state/roaring_eligible_10k_pools` | 1.559 µs | 1.508 µs | -3.32% | 1.516 µs |
+| `hpm_routing_10k/e2e_warm_solve_10k_pools_split` | 1.352 ms | 1.239 ms | -8.38% | 1.255 ms |
+| `hpm_routing_10k/stage1_roaring_and_csr_prune_10k_pools` | 404.980 µs | 187.315 µs | -53.75% | 187.438 µs |
+| `hpm_routing_10k/stage2_clarabel_conic_multi_pool_split` | 643.601 µs | 533.539 µs | -17.10% | 536.056 µs |
+| `hpm_routing_10k/stage3_fixed_gas_active_set_prune` | 408.169 µs | 216.295 µs | -47.01% | 215.980 µs |
+| `hpm_routing_10k/stage4_exact_u256_sequential_replay` | 539.31 ns | 489.00 ns | -9.33% | 511.94 ns |
+| `hpm_routing_nuanced/portfolio_3_coupled_trades_beam_search` | 41.637 ms | 24.081 ms | -42.16% | 24.093 ms |
+| `hpm_routing_nuanced/varied_cover_deficit_3_sizes_cycle` | 5.884 ms | 3.438 ms | -41.58% | 3.455 ms |
+| `hpm_routing_nuanced/varied_spend_4_sizes_cycle` | 2.823 ms | 1.218 ms | -56.86% | 1.221 ms |
+| `hpm_routing_v2_10k/e2e_route_v2_cover_deficit_bisection` | 3.453 ms | 1.486 ms | -56.98% | 1.489 ms |
+| `hpm_routing_v2_10k/e2e_route_v2_spend_bucket_deterministic` | 1.470 ms | 1.256 ms | -14.58% | 1.265 ms |
+| `hpm_routing_v2_10k/exact_out_bisection_constant_product` | 1.115 µs | 784.63 ns | -29.65% | 784.22 ns |
+| `hpm_sim/evm2/base_denim_b20_fallback_parity/create_and_transfer` | 34.218 µs | 32.757 µs | -4.27% | 33.061 µs |
+| `hpm_sim/evm2/base_denim_b20_fallback_parity/transfer_only` | 9.562 µs | 8.496 µs | -11.15% | 8.608 µs |
+| `hpm_sim/evm2/exex_cow_overlay_counterfactual_and_view` | 5.609 µs | 3.478 µs | -38.00% | 3.579 µs |
+| `hpm_sim/evm2/exex_cow_overlay_counterfactual_replay` | 3.293 µs | 2.119 µs | -35.65% | 2.118 µs |
+| `hpm_sim/evm2/exex_cow_overlay_static_view` | 1.317 µs | 1.232 µs | -6.48% | 1.231 µs |
+| `hpm_sim/evm2/multi_tx_erc20_multicall_guard` | 44.366 µs | 32.388 µs | -27.00% | 32.364 µs |
+| `hpm_sim/evm2/top_n_candidates_10x_shared_bytecode` | 326.196 µs | 220.286 µs | -32.47% | 220.457 µs |
+| `hpm_sim/local_revm/base_beryl_transfer_l1_fee_pipeline` | 28.874 µs | 7.973 µs | -72.39% | 8.017 µs |
+| `hpm_sim/local_revm/mainnet_bpo2_transfer_pipeline` | 14.309 µs | 6.578 µs | -54.03% | 6.577 µs |
+| `router_vs_1inch/best_single_venue/100k_usd` | 19.027 µs | 19.592 µs | +2.97% | 20.852 µs |
+| `router_vs_1inch/best_single_venue/1k_usd` | 19.037 µs | 19.015 µs | -0.11% | 19.024 µs |
+| `router_vs_1inch/best_single_venue/25k_usd` | 19.548 µs | 18.955 µs | -3.04% | 18.955 µs |
+| `router_vs_1inch/best_single_venue/2m_usd` | 25.509 µs | 24.379 µs | -4.43% | 26.286 µs |
+| `router_vs_1inch/best_single_venue/500k_usd` | 20.662 µs | 22.046 µs | +6.70% | 22.438 µs |
+| `router_vs_1inch/local_convex_5stage/100k_usd` | 1.393 ms | 1.298 ms | -6.80% | 1.300 ms |
+| `router_vs_1inch/local_convex_5stage/1k_usd` | 1.023 ms | 971.501 µs | -5.04% | 970.672 µs |
+| `router_vs_1inch/local_convex_5stage/25k_usd` | 1.407 ms | 1.319 ms | -6.30% | 1.318 ms |
+| `router_vs_1inch/local_convex_5stage/2m_usd` | 4.305 ms | 4.059 ms | -5.72% | 4.102 ms |
+| `router_vs_1inch/local_convex_5stage/500k_usd` | 4.216 ms | 4.143 ms | -1.75% | 4.143 ms |
+| `router_vs_1inch/oneinch_v6_local_verify/execution_id_seal_and_receipt_validate` | 2.363 µs | 2.204 µs | -6.74% | 2.216 µs |
+| `router_vs_1inch/oneinch_v6_local_verify/json_parse_and_calldata_hash` | 1.323 µs | 1.239 µs | -6.33% | 1.241 µs |
+| `router_vs_1inch/oneinch_v6_local_verify/revm42_full_verify_and_compare` | 57.563 µs | 26.473 µs | -54.01% | 26.537 µs |

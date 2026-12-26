@@ -713,7 +713,7 @@ async fn live_planning_hydrates_candidate_tick_and_bin_pages_at_the_pinned_block
     );
     request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
     for (excluded, expected, min_rpc_batches) in [
-        (PoolKindTag::DiscreteBin, PoolKindTag::UniV3, 2),
+        (PoolKindTag::DiscreteBin, PoolKindTag::UniV3, 1),
         (PoolKindTag::UniV3, PoolKindTag::DiscreteBin, 1),
     ] {
         request.exclude_protocols = ProtocolMask::NONE.with(excluded);
@@ -818,6 +818,40 @@ fn candidate_page_rpc_response(
                         }
                         selector if selector == getLastBlockHashCall::SELECTOR => {
                             header.parent_hash.abi_encode()
+                        }
+                        selector
+                            if selector
+                                == hpm_indexer::abi_ext::univ3_ext::getPopulatedTicksInWordCall::SELECTOR =>
+                        {
+                            let decoded = hpm_indexer::abi_ext::univ3_ext::getPopulatedTicksInWordCall::abi_decode(
+                                &call.callData,
+                            )
+                            .expect("decode TickLens.getPopulatedTicksInWord");
+                            assert_eq!(
+                                call.target,
+                                hpm_protocols::amm_registry::UNIV3_TICK_LENS_ETH_OP_ARB,
+                                "TickLens call targets canonical Ethereum TickLens"
+                            );
+                            assert_eq!(
+                                decoded.pool, POOL_ADDR,
+                                "TickLens reads stay on the selected CLMM"
+                            );
+                            let populated = match decoded.tickBitmapIndex {
+                                -1 => vec![hpm_indexer::abi_ext::univ3_ext::PopulatedTick {
+                                    tick: alloy_primitives::Signed::<24, 1>::try_from(-10)
+                                        .expect("valid int24 tick"),
+                                    liquidityNet: 0,
+                                    liquidityGross: 10_000,
+                                }],
+                                0 => vec![hpm_indexer::abi_ext::univ3_ext::PopulatedTick {
+                                    tick: alloy_primitives::Signed::<24, 1>::try_from(10)
+                                        .expect("valid int24 tick"),
+                                    liquidityNet: 0,
+                                    liquidityGross: 10_000,
+                                }],
+                                _ => Vec::new(),
+                            };
+                            hpm_indexer::abi_ext::univ3_ext::getPopulatedTicksInWordCall::abi_encode_returns(&populated)
                         }
                         selector if selector == &keccak256("tickBitmap(int16)")[..4] => {
                             assert_eq!(

@@ -1598,7 +1598,7 @@ async fn scan_venues<F, T>(passes: impl IntoIterator<Item = F>) -> Result<Vec<T>
 where
     F: Future<Output = Result<T, IndexerError>>,
 {
-    const CONCURRENCY: usize = 6;
+    const CONCURRENCY: usize = 12;
     let mut passes = passes.into_iter().enumerate();
     let mut running: Vec<_> = passes
         .by_ref()
@@ -1791,7 +1791,20 @@ pub async fn discover_chain_pools(
         });
     }
 
-    for (venue, discovered, index_next, watermark) in scan_venues(passes).await? {
+    // Overlap factory venue scanning and manifest direct pool discovery concurrently.
+    let (venue_results, manifest_seeds) = tokio::try_join!(
+        scan_venues(passes),
+        discover_manifest_direct_pools(
+            client,
+            header,
+            registry,
+            chain,
+            tick_window,
+            pendle_router_addr,
+        ),
+    )?;
+
+    for (venue, discovered, index_next, watermark) in venue_results {
         for rec in discovered {
             let key = rec.seed.storage_key_hash();
             if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
@@ -1821,16 +1834,7 @@ pub async fn discover_chain_pools(
         watermarks_to_save.push((venue.factory_or_vault, watermark, index_next));
     }
 
-    // 4. Discover manifest-verified ERC-4626 vaults and flagship sample pools on `chain`.
-    let manifest_seeds = discover_manifest_direct_pools(
-        client,
-        header,
-        registry,
-        chain,
-        tick_window,
-        pendle_router_addr,
-    )
-    .await?;
+    // 4. Merge manifest-verified ERC-4626 vaults and flagship sample pools on `chain`.
     for rec in manifest_seeds {
         let key = rec.seed.storage_key_hash();
         if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {

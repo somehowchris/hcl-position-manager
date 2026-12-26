@@ -1,4 +1,4 @@
-/* @glacier-ledger-tokens — Canonical "Firn & Ice" 66-Token OKLCH Design System (ADR-026 / SPEC-10) */
+/* @glacier-ledger-tokens — Swiss × Panelo × Lonser (SPEC-10 §3.5) */
 @layer ui-sdk, theme, base, tokens, components, utilities;
 @import "tailwindcss";
 @custom-variant dark (&:where([data-scheme="dark"], [data-scheme="dark"] *));
@@ -21,91 +21,143 @@
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: italic;
+  font-weight: 400;
+  font-display: optional;
+  src: url("/fonts/instrument-serif-400-italic-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: italic;
+  font-weight: 400;
+  font-display: optional;
+  src: url("/fonts/instrument-serif-400-italic-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 @layer tokens {
   :root { color-scheme: light dark; }
   [data-scheme="light"] { color-scheme: light; }
-  [data-scheme="dark"]  { color-scheme: dark; }
+  [data-scheme="dark"] { color-scheme: dark; }
 
-  :root {
-    /* Surfaces: Gonuova Sunlit Cream Parchment & Velvet Obsidian-Plum Night */
-    --canvas:        light-dark(oklch(0.952 0.016 76),  oklch(0.170 0.022 334));
-    --surface:       light-dark(oklch(0.990 0.005 76),  oklch(0.214 0.026 334));
-    --raised:        light-dark(oklch(1.000 0.000 0),   oklch(0.256 0.028 334));
-    --well:          light-dark(oklch(0.926 0.018 70),  oklch(0.138 0.020 334));
+  /* The optional night editor needs its own scheme even on a light canvas. */
+  [data-night="true"] { color-scheme: dark; }
+  [data-night="true"], :root {
+    /* Sunlit parchment and crisp paper by day, velvet obsidian-plum and warm ivory by night. */
+    --canvas: light-dark(oklch(0.957 0.018 82), oklch(0.165 0.019 334));
+    --surface: light-dark(oklch(1 0 0), oklch(0.205 0.022 334));
+    --raised: light-dark(oklch(1 0 0), oklch(0.239 0.024 334));
+    --well: light-dark(oklch(0.929 0.022 78), oklch(0.134 0.016 334));
+    --ink: light-dark(oklch(0.166 0.020 332), oklch(0.983 0.010 84));
+    --ink-2: light-dark(oklch(0.387 0.022 336), oklch(0.806 0.016 350));
+    --ink-3: light-dark(oklch(0.484 0.018 338), oklch(0.674 0.016 346));
+    --line-hair: light-dark(oklch(0.854 0.018 76), oklch(0.325 0.022 336));
+    --line-control: light-dark(oklch(0.548 0.021 336), oklch(0.566 0.021 340));
+    --glacier: light-dark(oklch(0.200 0.050 327), oklch(0.765 0.145 304));
+    --glacier-field: light-dark(oklch(0.200 0.050 327), oklch(0.236 0.042 338));
+    --on-glacier: light-dark(oklch(1 0 0), oklch(1 0 0));
+    --field-dim: light-dark(oklch(0.895 0.022 334), oklch(0.895 0.022 336));
+    --field-stroke: light-dark(oklch(0.750 0.042 334), oklch(0.750 0.042 336));
+    --art-sand: light-dark(oklch(0.915 0.028 76), oklch(0.915 0.028 76));
+    --action: light-dark(oklch(0.355 0.130 320), oklch(0.983 0.010 84));
 
-    /* Ink Ramp & Editorial Hairlines */
-    --ink:           light-dark(oklch(0.185 0.024 332), oklch(0.962 0.010 74));
-    --ink-2:         light-dark(oklch(0.410 0.024 336), oklch(0.794 0.018 355));
-    --ink-3:         light-dark(oklch(0.498 0.020 340), oklch(0.668 0.018 352));
-    --line-hair:     light-dark(oklch(0.855 0.016 62),  oklch(0.315 0.026 336));
-    --line-control:  light-dark(oklch(0.562 0.024 338), oklch(0.568 0.026 342));
-    --ring-hair:     light-dark(oklch(0.185 0.024 332 / 0.10), oklch(0.962 0.010 74 / 0.12));
+    --hairline: var(--line-hair);
+    --brand: var(--glacier);
+    --field: var(--glacier-field);
+    --field-ink: var(--on-glacier);
+    --on-action: light-dark(var(--on-glacier), var(--canvas));
+    --on-signal: light-dark(var(--ink), var(--well));
 
-    /* Brand Identity — Gonuova Velvet Dusk Plum & Radiant Poppy-Vermilion */
-    --glacier:       light-dark(oklch(0.310 0.082 338), oklch(0.760 0.135 36));
-    --glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.200 0.039 327));
-    --on-glacier:    light-dark(oklch(0.980 0.009 76),  oklch(0.978 0.008 76));
+    /* Borders and solids retain their identity when label ink changes. */
+    --tone-cobalt-bg: light-dark(oklch(0.941 0.022 326), oklch(0.261 0.048 326));
+    --tone-cobalt-border: var(--brand);
+    --tone-cobalt-fg: var(--brand);
+    --tone-cobalt-solid: var(--brand);
+    --tone-signal-bg: light-dark(oklch(0.936 0.033 224), oklch(0.273 0.042 223));
+    --tone-signal-border: light-dark(oklch(0.493 0.087 218), oklch(0.646 0.111 215));
+    --tone-signal-fg: var(--tone-signal-border);
+    --tone-signal-solid: light-dark(oklch(0.810 0.126 215), oklch(0.829 0.137 192));
+    --tone-lagoon-bg: light-dark(oklch(0.953 0.031 156), oklch(0.260 0.037 156));
+    --tone-lagoon-border: var(--tone-lagoon-solid);
+    --tone-lagoon-fg: light-dark(oklch(0.351 0.081 153), oklch(0.807 0.120 142));
+    --tone-lagoon-solid: light-dark(oklch(0.572 0.118 166), oklch(0.595 0.107 170));
+    --tone-saffron-bg: light-dark(oklch(0.958 0.049 91), oklch(0.270 0.040 84));
+    --tone-saffron-border: light-dark(oklch(0.415 0.084 84), oklch(0.876 0.133 87));
+    --tone-saffron-fg: var(--tone-saffron-border);
+    --tone-saffron-solid: light-dark(oklch(0.803 0.155 84), oklch(0.880 0.155 92));
+    --tone-ember-bg: light-dark(oklch(0.948 0.026 50), oklch(0.264 0.047 45));
+    --tone-ember-border: var(--tone-ember-solid);
+    --tone-ember-fg: light-dark(oklch(0.495 0.122 52), oklch(0.814 0.117 51));
+    --tone-ember-solid: light-dark(oklch(0.605 0.165 44), oklch(0.786 0.126 49));
+    --tone-garnet-bg: light-dark(oklch(0.942 0.028 12), oklch(0.244 0.064 12));
+    --tone-garnet-border: light-dark(oklch(0.365 0.145 14), oklch(0.680 0.204 12));
+    --tone-garnet-fg: var(--tone-garnet-border);
+    --tone-garnet-solid: light-dark(oklch(0.365 0.145 14), var(--tone-garnet-border));
+    --tone-slate-bg: light-dark(oklch(0.943 0.010 336), oklch(0.268 0.015 336));
+    --tone-slate-border: var(--tone-slate-solid);
+    --tone-slate-fg: var(--ink-2);
+    --tone-slate-solid: light-dark(oklch(0.537 0.024 336), oklch(0.640 0.024 338));
+    --tone-lilac-bg: light-dark(oklch(0.944 0.025 311), oklch(0.262 0.045 312));
+    --tone-lilac-border: var(--tone-lilac-solid);
+    --tone-lilac-fg: light-dark(oklch(0.418 0.125 312), oklch(0.800 0.095 312));
+    --tone-lilac-solid: light-dark(oklch(0.545 0.140 311), oklch(0.706 0.130 311));
 
-    /* Live Signal (rationed live wire: signal-ink != signal-core in BOTH schemes) */
-    --signal-core:   light-dark(oklch(0.795 0.115 34),  oklch(0.840 0.115 218));
-    --signal-ink:    light-dark(oklch(0.460 0.148 30),  oklch(0.742 0.095 240));
-    --signal-wash:   light-dark(oklch(0.938 0.030 38),  oklch(0.278 0.050 338));
-    --on-signal:     light-dark(var(--ink), var(--well));
+    --cvd-gain-mark: light-dark(oklch(0.309 0.050 204), oklch(0.534 0.088 210));
+    --cvd-loss-mark: light-dark(oklch(0.600 0.134 58), oklch(0.791 0.124 48));
+    --gain-mark: var(--tone-lagoon-solid);
+    --loss-mark: var(--tone-ember-solid);
+    --ttl-nominal: var(--brand);
+    --ttl-warning: var(--tone-saffron-solid);
 
-    /* Six Machado-2009 Verified Semantic Families */
-    --lagoon-wash:   light-dark(oklch(0.942 0.028 178), oklch(0.272 0.040 185));
-    --lagoon-ink:    light-dark(oklch(0.450 0.078 180), oklch(0.775 0.110 174));
-    --lagoon-mark:   light-dark(oklch(0.588 0.104 178), oklch(0.725 0.110 178));
+    /* Compatibility names for existing Glacier components and utilities. */
+    --paper: var(--canvas);
+    --sheet: var(--surface);
+    --rule: var(--hairline);
+    --ring-hair: var(--hairline);
+    --on-glacier-field: var(--field-ink);
+    --field-ink-2: var(--field-dim);
+    --field-ink-3: var(--field-dim);
+    --field-rule: var(--field-stroke);
+    --hcl-keyword: var(--brand);
+    --accent-system: var(--brand);
+    --signal-core: var(--tone-signal-solid);
+    --signal-ink: var(--tone-signal-fg);
+    --signal-wash: var(--tone-signal-bg);
+    --lagoon-ink: var(--tone-lagoon-fg);
+    --lagoon-mark: var(--gain-mark);
+    --lagoon-wash: var(--tone-lagoon-bg);
+    --ember-ink: var(--tone-ember-fg);
+    --ember-mark: var(--loss-mark);
+    --ember-wash: var(--tone-ember-bg);
+    --saffron-ink: var(--tone-saffron-fg);
+    --saffron-mark: var(--tone-saffron-solid);
+    --saffron-wash: var(--tone-saffron-bg);
+    --garnet-ink: var(--tone-garnet-fg);
+    --garnet-mark: var(--tone-garnet-solid);
+    --garnet-wash: var(--tone-garnet-bg);
+    --slate-mark: var(--tone-slate-solid);
+    --lilac-ink: var(--tone-lilac-fg);
+    --lilac-mark: var(--tone-lilac-solid);
+    --lilac-wash: var(--tone-lilac-bg);
+    --focus-line-wash: var(--signal-wash);
+    --cta-bg: var(--action);
+    --cta-fg: var(--on-action);
+    --selection-bg: var(--signal-wash);
+    --field-wash: var(--field);
+    --field-warn: var(--field-ink);
 
-    --ember-wash:    light-dark(oklch(0.942 0.028 40),  oklch(0.272 0.048 36));
-    --ember-ink:     light-dark(oklch(0.475 0.150 36),  oklch(0.805 0.115 42));
-    --ember-mark:    light-dark(oklch(0.600 0.172 36),  oklch(0.725 0.145 38));
-
-    --saffron-wash:  light-dark(oklch(0.950 0.042 86),  oklch(0.272 0.040 80));
-    --saffron-ink:   light-dark(oklch(0.458 0.095 74),  oklch(0.862 0.120 85));
-    --saffron-mark:  light-dark(oklch(0.785 0.142 82),  oklch(0.822 0.140 82));
-
-    --garnet-wash:   light-dark(oklch(0.936 0.028 12),  oklch(0.272 0.072 12));
-    --garnet-ink:    light-dark(oklch(0.435 0.170 10),  oklch(0.770 0.132 12));
-    --garnet-mark:   light-dark(oklch(0.480 0.190 10),  oklch(0.630 0.200 10));
-
-    --lilac-wash:    light-dark(oklch(0.942 0.026 320), oklch(0.272 0.052 318));
-    --lilac-ink:     light-dark(oklch(0.455 0.122 318), oklch(0.804 0.100 318));
-    --lilac-mark:    light-dark(oklch(0.595 0.124 320), oklch(0.725 0.120 318));
-
-    --slate-mark:    light-dark(oklch(0.518 0.032 336), oklch(0.632 0.030 338));
-
-    /* Per-Scheme CVD+ High-Lightness-Separation Marks */
-    --cvd-gain-mark: light-dark(oklch(0.382 0.064 215), oklch(0.605 0.095 200));
-    --cvd-loss-mark: light-dark(oklch(0.610 0.142 58),  oklch(0.862 0.115 75));
-
-    /* Semantic editorial aliases (ADR-026) */
-    --paper:         var(--canvas);
-    --sheet:         var(--surface);
-    --rule:          var(--line-hair);
-    --cta-bg:        var(--glacier);
-    --cta-fg:        var(--on-glacier);
-    --selection-bg:  var(--signal-wash);
-
-    /* Velvet Dusk-Plum field ramp (Review panorama header & hero: AAA Light & Dark) */
-    --field-ink:     var(--on-glacier);
-    --field-ink-2:   color-mix(in oklch, var(--on-glacier) 82%, var(--glacier-field));
-    --field-ink-3:   color-mix(in oklch, var(--on-glacier) 72%, var(--glacier-field));
-    --field-rule:    color-mix(in oklch, var(--on-glacier) 22%, var(--glacier-field));
-    --field-wash:    color-mix(in oklch, var(--on-glacier) 12%, var(--glacier-field));
-    --field-warn:    color-mix(in oklch, var(--saffron-mark) 82%, var(--on-glacier));
-
-    /* Per-scheme Poppy-Plum glow primitives (rationed to <= 1 live/armed element) */
-    --glow-stroke:   0 0 0 1.5px var(--glacier);
-    --glow-halo:     0 4px 18px -4px oklch(0.600 0.172 36 / 0.44);
-    --glow-shadow:   var(--glow-stroke), var(--glow-halo);
-
-    /* Alpine Sunset Glass elevation (specular hairline highlight + warm plum depth) */
-    --shadow-card:   inset 0 1px 0 oklch(1 0 0 / 0.72), 0 1px 2px oklch(0.208 0.038 329 / 0.05), 0 10px 26px -14px oklch(0.208 0.038 329 / 0.14);
-    --shadow-e3:     0 0 0 1px var(--ring-hair), inset 0 1px 0 oklch(1 0 0 / 0.65), 0 14px 36px -10px oklch(0.208 0.038 329 / 0.18);
-    --dot-grid-ink:  oklch(0.310 0.082 338 / 0.085);
-    --lane-tint-a:   oklch(0.310 0.082 338 / 0.038);
-    --lane-tint-b:   oklch(0.588 0.104 178 / 0.036);
+    --border-width: 1px;
+    --shadow-card: 0 4px 16px -8px oklch(from var(--ink) l c h / 0.12);
+    --shadow-e3: 0 12px 32px -12px oklch(from var(--ink) l c h / 0.18);
+    --glow-stroke: 0 0 0 2px var(--tone-signal-border);
+    --glow-halo: 0 0 0 4px var(--tone-signal-bg);
+    --glow-shadow: var(--glow-stroke), var(--glow-halo);
+    --dot-grid-ink: oklch(0.200 0.050 327 / 0.085);
+    --lane-tint-a: oklch(0.355 0.130 320 / 0.038);
+    --lane-tint-b: oklch(0.572 0.118 166 / 0.036);
 
     /* shadcn / Base UI semantic bridge */
     --background: var(--canvas);        --foreground: var(--ink);
@@ -113,105 +165,125 @@
     --popover: var(--raised);           --popover-foreground: var(--ink);
     --muted: var(--well);               --muted-foreground: var(--ink-2);
     --border: var(--line-hair);         --input: var(--line-control);
-    --ring: var(--signal-ink);          --destructive: var(--ember-ink);
-    --primary: var(--glacier);          --primary-foreground: var(--on-glacier);
+    --ring: var(--action);             --destructive: var(--ember-ink);
+    --primary: var(--action);           --primary-foreground: var(--on-action);
     --accent: var(--signal-wash);       --accent-foreground: var(--ink);
   }
 
   [data-scheme="dark"] {
+    --cta-bg:        var(--ink);
     --cta-fg:        var(--canvas);
-    --glow-stroke:   0 0 0 1.5px var(--glacier);
-    --glow-halo:     0 4px 20px -4px oklch(0.760 0.135 36 / 0.42);
-    --glow-shadow:   var(--glow-stroke), var(--glow-halo);
-    --shadow-card:   inset 0 1px 0 oklch(0.962 0.010 74 / 0.07), 0 12px 30px -12px oklch(0.08 0.02 334 / 0.55);
-    --shadow-e3:     0 0 0 1px var(--ring-hair), inset 0 1px 0 oklch(0.962 0.010 74 / 0.09), 0 18px 40px -10px oklch(0.08 0.02 334 / 0.65);
-    --dot-grid-ink:  oklch(0.962 0.010 74 / 0.075);
-    --lane-tint-a:   oklch(0.760 0.135 36 / 0.055);
-    --lane-tint-b:   oklch(0.725 0.110 178 / 0.048);
+    --dot-grid-ink: oklch(0.983 0.010 84 / 0.075);
+    --lane-tint-a: oklch(0.765 0.145 304 / 0.055);
+    --lane-tint-b: oklch(0.595 0.107 170 / 0.048);
   }
 
-  [data-contrast="more"] {
+  [data-cvd="plus"] [data-night="true"],
+  [data-cvd="plus"] {
     --ink-3: var(--ink-2);
     --line-hair: var(--line-control);
-    --ring-hair: var(--line-control);
+    --gain-mark: var(--cvd-gain-mark);
+    --loss-mark: var(--cvd-loss-mark);
+    --ttl-nominal: var(--ink);
+    --ttl-warning: var(--ink);
   }
 
-  [data-cvd="plus"] {
-    --lagoon-mark: var(--cvd-gain-mark);
-    --ember-mark:  var(--cvd-loss-mark);
-    --ink-3:       var(--ink-2);
-    --line-hair:   var(--line-control);
+  /* Last so increased contrast wins the neutral overrides in combined mode. */
+  [data-contrast="more"] [data-night="true"],
+  [data-contrast="more"] {
+    --ink-3: var(--ink-2);
+    --line-hair: var(--ink-2);
+    --line-control: var(--ink-2);
+    --tone-cobalt-fg: var(--ink);
+    --tone-signal-fg: var(--ink);
+    --tone-lagoon-fg: var(--ink);
+    --tone-saffron-fg: var(--ink);
+    --tone-ember-fg: var(--ink);
+    --tone-garnet-fg: var(--ink);
+    --tone-slate-fg: var(--ink);
+    --tone-lilac-fg: var(--ink);
+    --border-width: 2px;
+    --shadow-card: none;
+    --shadow-e3: none;
+    --glow-shadow: none;
   }
 
-  @media (color-gamut: p3) {
-    :root { --signal-core: light-dark(oklch(0.795 0.125 34), oklch(0.840 0.125 218)); }
+  [data-contrast="more"] * {
+    box-shadow: none !important;
+    backdrop-filter: none !important;
   }
 
   @media (forced-colors: active) {
     :root,
+    [data-night="true"],
     [data-scheme="light"],
     [data-scheme="dark"] {
       --canvas: Canvas;
       --surface: Canvas;
       --raised: Canvas;
       --well: Canvas;
-      --paper: Canvas;
-      --sheet: Canvas;
-      --selection-bg: Highlight;
-      --field-ink: CanvasText;
-      --field-ink-2: CanvasText;
-      --field-ink-3: CanvasText;
-      --field-rule: ButtonBorder;
-      --field-wash: Canvas;
-      --field-warn: CanvasText;
       --ink: CanvasText;
       --ink-2: CanvasText;
       --ink-3: CanvasText;
-      --line-hair: ButtonBorder;
+      --hairline: ButtonBorder;
       --line-control: ButtonBorder;
-      --ring-hair: ButtonBorder;
-      --rule: ButtonBorder;
-      --glacier: Highlight;
+      --brand: LinkText;
+      --field: Canvas;
+      --field-ink: CanvasText;
+      --field-dim: CanvasText;
+      --field-stroke: ButtonBorder;
+      --art-sand: Canvas;
+      --action: ButtonFace;
+      --on-action: ButtonText;
+      --gain-mark: Highlight;
+      --loss-mark: CanvasText;
+      --glow-shadow: none;
+      --tone-cobalt-bg: Canvas;
+      --tone-signal-bg: Canvas;
+      --tone-lagoon-bg: Canvas;
+      --tone-saffron-bg: Canvas;
+      --tone-ember-bg: Canvas;
+      --tone-garnet-bg: Canvas;
+      --tone-slate-bg: Canvas;
+      --tone-lilac-bg: Canvas;
+      --tone-cobalt-border: ButtonBorder;
+      --tone-signal-border: ButtonBorder;
+      --tone-lagoon-border: ButtonBorder;
+      --tone-saffron-border: ButtonBorder;
+      --tone-ember-border: ButtonBorder;
+      --tone-garnet-border: ButtonBorder;
+      --tone-slate-border: ButtonBorder;
+      --tone-lilac-border: ButtonBorder;
+      --tone-cobalt-fg: CanvasText;
+      --tone-signal-fg: CanvasText;
+      --tone-lagoon-fg: CanvasText;
+      --tone-saffron-fg: CanvasText;
+      --tone-ember-fg: CanvasText;
+      --tone-garnet-fg: CanvasText;
+      --tone-slate-fg: CanvasText;
+      --tone-lilac-fg: CanvasText;
+      --tone-cobalt-solid: Highlight;
+      --tone-signal-solid: Highlight;
+      --tone-lagoon-solid: Highlight;
+      --tone-saffron-solid: CanvasText;
+      --tone-ember-solid: CanvasText;
+      --tone-garnet-solid: CanvasText;
+      --tone-slate-solid: CanvasText;
+      --tone-lilac-solid: CanvasText;
+      --shadow-card: none;
+      --shadow-e3: none;
+      --selection-bg: Highlight;
+      --line-hair: ButtonBorder;
+      --glacier: LinkText;
       --glacier-field: Canvas;
       --on-glacier: CanvasText;
+      --on-signal: HighlightText;
       --cta-bg: ButtonFace;
       --cta-fg: ButtonText;
-      --signal-core: Highlight;
-      --signal-ink: LinkText;
-      --signal-wash: Canvas;
-      --on-signal: HighlightText;
-      --lagoon-wash: Canvas;
-      --lagoon-ink: CanvasText;
-      --lagoon-mark: Highlight;
-      --ember-wash: Canvas;
-      --ember-ink: CanvasText;
-      --ember-mark: CanvasText;
-      --saffron-wash: Canvas;
-      --saffron-ink: CanvasText;
-      --saffron-mark: CanvasText;
-      --garnet-wash: Canvas;
-      --garnet-ink: CanvasText;
-      --garnet-mark: CanvasText;
-      --lilac-wash: Canvas;
-      --lilac-ink: CanvasText;
-      --lilac-mark: CanvasText;
-      --slate-mark: CanvasText;
-      --cvd-gain-mark: Highlight;
-      --cvd-loss-mark: CanvasText;
-      --background: Canvas;
-      --foreground: CanvasText;
-      --card: Canvas;
-      --card-foreground: CanvasText;
-      --popover: Canvas;
-      --popover-foreground: CanvasText;
-      --muted: Canvas;
-      --muted-foreground: CanvasText;
-      --border: ButtonBorder;
-      --input: ButtonBorder;
       --ring: Highlight;
-      --primary: ButtonFace;
-      --primary-foreground: ButtonText;
     }
+    ::selection { background: Highlight; color: HighlightText; }
+    * { box-shadow: none !important; text-shadow: none !important; }
   }
 }
 
@@ -219,7 +291,7 @@
   ::selection { background: var(--signal-wash); color: var(--ink); }
   :root {
     caret-color: var(--signal-ink);
-    accent-color: var(--glacier);
+    accent-color: var(--accent-system);
     scrollbar-color: var(--line-control) transparent;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
@@ -243,7 +315,7 @@
     text-wrap: pretty;
   }
   :focus-visible {
-    outline: 2px solid var(--signal-ink);
+    outline: 2px solid var(--ring);
     outline-offset: 3px;
     scroll-margin-block: 5rem;
   }
@@ -252,14 +324,100 @@
   }
 }
 
-@theme {
+@theme static {
   --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
   --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace;
   --spacing: 0.25rem;
+  --radius-action: 0.125rem;
+  --radius-control: 0.375rem;
+  --radius-well: 0.5rem;
+  --radius-sheet: 0.625rem;
+  --radius-panel: 0.75rem;
+  --radius-pill: 9999px;
   --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-move:  cubic-bezier(0.65, 0, 0.35, 1);
   --ease-exit:  cubic-bezier(0.55, 0, 1, 0.45);
+
+  --text-verdict: 3.25rem;
+  --text-verdict--line-height: 3.5rem;
+  --text-verdict--font-weight: 500;
+  --text-verdict--letter-spacing: -0.04em;
+
+  --text-verdict-mobile: 2.25rem;
+  --text-verdict-mobile--line-height: 2.5rem;
+  --text-verdict-mobile--font-weight: 500;
+  --text-verdict-mobile--letter-spacing: -0.035em;
+
+  --text-page: 2.25rem;
+  --text-page--line-height: 2.5rem;
+  --text-page--font-weight: 500;
+  --text-page--letter-spacing: -0.035em;
+
+  --text-page-mobile: 1.75rem;
+  --text-page-mobile--line-height: 2rem;
+  --text-page-mobile--font-weight: 500;
+  --text-page-mobile--letter-spacing: -0.025em;
+
+  --text-editorial: 3.25rem;
+  --text-editorial--line-height: 3.5rem;
+  --text-editorial--font-weight: 400;
+  --text-editorial--letter-spacing: -0.025em;
+
+  --text-figure-xl: 2.5rem;
+  --text-figure-xl--line-height: 2.75rem;
+  --text-figure-xl--font-weight: 500;
+  --text-figure-xl--letter-spacing: -0.03em;
+
+  --text-figure: 1.75rem;
+  --text-figure--line-height: 2.25rem;
+  --text-figure--font-weight: 500;
+  --text-figure--letter-spacing: -0.02em;
+
+  --text-section: 1.25rem;
+  --text-section--line-height: 1.75rem;
+  --text-section--font-weight: 550;
+  --text-section--letter-spacing: -0.015em;
+
+  --text-title: 1rem;
+  --text-title--line-height: 1.5rem;
+  --text-title--font-weight: 550;
+  --text-title--letter-spacing: -0.01em;
+
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-body--font-weight: 400;
+  --text-body--letter-spacing: 0em;
+
+  --text-control: 0.875rem;
+  --text-control--line-height: 1.25rem;
+  --text-control--font-weight: 500;
+  --text-control--letter-spacing: -0.005em;
+
+  --text-table: 0.8125rem;
+  --text-table--line-height: 1.25rem;
+  --text-table--font-weight: 450;
+  --text-table--letter-spacing: 0em;
+
+  --text-label: 0.75rem;
+  --text-label--line-height: 1rem;
+  --text-label--font-weight: 500;
+  --text-label--letter-spacing: 0em;
+
+  --text-code: 0.8125rem;
+  --text-code--line-height: 1.25rem;
+  --text-code--font-weight: 400;
+  --text-code--letter-spacing: 0em;
+
+  --text-hash: 0.75rem;
+  --text-hash--line-height: 1.25rem;
+  --text-hash--font-weight: 400;
+  --text-hash--letter-spacing: 0em;
+
+  --text-prose: 1.0625rem;
+  --text-prose--line-height: 1.75rem;
+  --text-prose--font-weight: 400;
+  --text-prose--letter-spacing: 0em;
 }
 
 @theme inline {
@@ -271,7 +429,10 @@
   --color-ink-3: var(--ink-3);               --color-line-hair: var(--line-hair);
   --color-line-control: var(--line-control);
   --color-glacier: var(--glacier);           --color-glacier-field: var(--glacier-field);
-  --color-on-glacier: var(--on-glacier);
+  --color-on-glacier: var(--on-glacier);     --color-on-glacier-field: var(--on-glacier-field);
+  --color-action: var(--action);             --color-on-action: var(--on-action);
+  --color-hcl-keyword: var(--hcl-keyword);   --color-accent-system: var(--accent-system);
+  --color-focus-line-wash: var(--focus-line-wash);
   --color-cta-bg: var(--cta-bg);             --color-cta-fg: var(--cta-fg);
   --color-signal-core: var(--signal-core);   --color-signal-ink: var(--signal-ink);
   --color-signal-wash: var(--signal-wash);   --color-on-signal: var(--on-signal);
@@ -281,131 +442,71 @@
   --color-garnet-wash: var(--garnet-wash);   --color-garnet-ink: var(--garnet-ink);   --color-garnet-mark: var(--garnet-mark);
   --color-lilac-wash: var(--lilac-wash);     --color-lilac-ink: var(--lilac-ink);     --color-lilac-mark: var(--lilac-mark);
   --color-slate-mark: var(--slate-mark);
+  --color-hairline: var(--hairline);
+  --color-brand: var(--brand);
+  --color-field: var(--field);
+  --color-field-ink: var(--field-ink);
+  --color-field-dim: var(--field-dim);
+  --color-field-stroke: var(--field-stroke);
+  --color-art-sand: var(--art-sand);
+  --color-gain-mark: var(--gain-mark);
+  --color-loss-mark: var(--loss-mark);
+  --color-ttl-nominal: var(--ttl-nominal);
+  --color-ttl-warning: var(--ttl-warning);
+  --color-cvd-gain-mark: var(--cvd-gain-mark);
+  --color-cvd-loss-mark: var(--cvd-loss-mark);
+  --color-tone-cobalt-bg: var(--tone-cobalt-bg);
+  --color-tone-cobalt-border: var(--tone-cobalt-border);
+  --color-tone-cobalt-fg: var(--tone-cobalt-fg);
+  --color-tone-cobalt-solid: var(--tone-cobalt-solid);
+  --color-tone-signal-bg: var(--tone-signal-bg);
+  --color-tone-signal-border: var(--tone-signal-border);
+  --color-tone-signal-fg: var(--tone-signal-fg);
+  --color-tone-signal-solid: var(--tone-signal-solid);
+  --color-tone-lagoon-bg: var(--tone-lagoon-bg);
+  --color-tone-lagoon-border: var(--tone-lagoon-border);
+  --color-tone-lagoon-fg: var(--tone-lagoon-fg);
+  --color-tone-lagoon-solid: var(--tone-lagoon-solid);
+  --color-tone-saffron-bg: var(--tone-saffron-bg);
+  --color-tone-saffron-border: var(--tone-saffron-border);
+  --color-tone-saffron-fg: var(--tone-saffron-fg);
+  --color-tone-saffron-solid: var(--tone-saffron-solid);
+  --color-tone-ember-bg: var(--tone-ember-bg);
+  --color-tone-ember-border: var(--tone-ember-border);
+  --color-tone-ember-fg: var(--tone-ember-fg);
+  --color-tone-ember-solid: var(--tone-ember-solid);
+  --color-tone-garnet-bg: var(--tone-garnet-bg);
+  --color-tone-garnet-border: var(--tone-garnet-border);
+  --color-tone-garnet-fg: var(--tone-garnet-fg);
+  --color-tone-garnet-solid: var(--tone-garnet-solid);
+  --color-tone-slate-bg: var(--tone-slate-bg);
+  --color-tone-slate-border: var(--tone-slate-border);
+  --color-tone-slate-fg: var(--tone-slate-fg);
+  --color-tone-slate-solid: var(--tone-slate-solid);
+  --color-tone-lilac-bg: var(--tone-lilac-bg);
+  --color-tone-lilac-border: var(--tone-lilac-border);
+  --color-tone-lilac-fg: var(--tone-lilac-fg);
+  --color-tone-lilac-solid: var(--tone-lilac-solid);
 }
 
 @layer components {
-  /* Three-Voice Editorial Typography Scale (ADR-026) */
-  .type-brand {
-    font-family: var(--font-display);
-    font-size: 1.5rem;
-    line-height: 1;
-    font-weight: 400;
-    letter-spacing: -0.02em;
-  }
-  .type-verdict {
-    font-family: var(--font-display);
-    font-size: 2.25rem;
-    line-height: 1.06;
-    font-weight: 400;
-    letter-spacing: -0.025em;
-  }
-  @media (min-width: 640px) {
-    .type-verdict {
-      font-size: 3.25rem;
-      line-height: 1.04;
-      letter-spacing: -0.03em;
-    }
-  }
-  .type-page-title {
-    font-family: var(--font-display);
-    font-size: 2rem;
-    line-height: 1.08;
-    font-weight: 400;
-    letter-spacing: -0.025em;
-  }
-  @media (min-width: 640px) {
-    .type-page-title {
-      font-size: 2.75rem;
-      line-height: 1.06;
-      letter-spacing: -0.03em;
-    }
-  }
-  .type-figure {
-    font-family: var(--font-sans);
-    font-size: 1.75rem;
-    line-height: 2.25rem;
-    font-weight: 500;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums lining-nums;
-  }
-  .type-title {
-    font-family: var(--font-sans);
-    font-size: 1.0625rem;
-    line-height: 1.5rem;
-    font-weight: 500;
-    letter-spacing: -0.01em;
-  }
-  .type-body-lg {
-    font-family: var(--font-sans);
-    font-size: 1rem;
-    line-height: 1.5rem;
-    font-weight: 400;
-    max-width: 68ch;
-  }
-  .type-body {
-    font-family: var(--font-sans);
-    font-size: 0.875rem;
-    line-height: 1.375rem;
-    font-weight: 400;
-  }
-  .type-body-medium {
-    font-family: var(--font-sans);
-    font-size: 0.875rem;
-    line-height: 1.375rem;
-    font-weight: 500;
-  }
-  .type-body-sm {
-    font-family: var(--font-sans);
-    font-size: 0.8125rem;
-    line-height: 1.25rem;
-    font-weight: 400;
-  }
-  .type-caption {
-    font-family: var(--font-sans);
-    font-size: 0.75rem;
-    line-height: 1.125rem;
-    font-weight: 400;
-  }
-  .type-th {
-    font-family: var(--font-sans);
-    font-size: 0.75rem;
-    line-height: 1rem;
-    font-weight: 500;
-    color: var(--ink-2);
-  }
-  .type-code {
-    font-family: var(--font-mono);
-    font-size: 0.8125rem;
-    line-height: 1.35rem;
-    font-weight: 400;
-  }
-  .type-hash {
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    line-height: 1.125rem;
-    font-weight: 400;
-  }
+  /* Preserve the existing type-* API while sharing the composite scale. */
+  .type-brand { @apply font-sans text-section; }
+  .type-verdict { @apply font-sans text-verdict-mobile sm:text-verdict; }
+  .type-page-title { @apply font-sans text-page-mobile sm:text-page; }
+  .type-editorial { @apply font-display italic text-verdict-mobile sm:text-editorial; font-weight: 400; }
+  .type-figure { @apply font-sans text-figure; font-variant-numeric: tabular-nums lining-nums; }
+  .type-title { @apply font-sans text-title; }
+  .type-body-lg { @apply font-sans text-prose; max-inline-size: 68ch; }
+  .type-body { @apply font-sans text-body; }
+  .type-body-medium { @apply font-sans text-control; }
+  .type-body-sm { @apply font-sans text-table; }
+  .type-caption { @apply font-sans text-label; }
+  .type-th { @apply font-sans text-label text-ink-2; }
+  .type-code { @apply font-mono text-code; }
+  .type-hash { @apply font-mono text-hash; }
 
-  /* Dune Sunlit Bone Micro-Dot Paper Field: an ultra-subtle 20px field that lives only in the top
-     margin and fades out within 11rem, so stipple NEVER sits behind figures, tables or controls
-     now that editorial sections are open paper (ADR-026 §3). */
-  .firn-paper-dots {
-    position: relative;
-    isolation: isolate;
-    background-color: var(--paper);
-  }
-  .firn-paper-dots::before {
-    content: "";
-    position: absolute;
-    inset-inline: 0;
-    top: 0;
-    height: 11rem;
-    z-index: -1;
-    pointer-events: none;
-    background-image: radial-gradient(circle, var(--dot-grid-ink) 1px, transparent 1px);
-    background-size: 20px 20px;
-    mask-image: linear-gradient(to bottom, black 0%, transparent 100%);
-  }
+  .firn-paper-dots { background-color: var(--paper); }
 
   /* Open editorial section on paper: one crisp top hairline, no box, no radius (ADR-026 §2.1).
      `.firn-rail-card` below is the ONLY elevated card permitted per view. */
@@ -418,37 +519,39 @@
   }
   .firn-rail-card {
     background-color: var(--sheet);
-    border: 1px solid var(--rule);
-    border-radius: 0.625rem;
+    border: var(--border-width) solid var(--rule);
+    border-radius: var(--radius-panel);
     box-shadow: var(--shadow-card);
   }
   .firn-popover {
-    background-color: color-mix(in oklch, var(--raised) 88%, transparent);
-    backdrop-filter: blur(16px) saturate(135%);
-    -webkit-backdrop-filter: blur(16px) saturate(135%);
-    border: 1px solid var(--line-control);
-    border-radius: 0.625rem;
+    background-color: var(--raised);
+    border: var(--border-width) solid var(--line-control);
+    border-radius: var(--radius-sheet);
     box-shadow: var(--shadow-e3);
     max-inline-size: calc(100vw - 2rem);
   }
 
-  /* Dune Solid Cobalt Pill Primary CTA (WCAG 2.2 >= 44px height floor) */
+  /* Primary action (WCAG 2.2 >= 44px height floor) */
   .firn-pill-cta {
+    padding-inline: 1.25rem;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 0.5rem;
     min-block-size: 2.75rem;
-    border-radius: 9999px;
+    border-radius: var(--radius-action);
     background-color: var(--cta-bg);
     color: var(--cta-fg);
     font-weight: 500;
-    transition-property: opacity, background-color, box-shadow;
+    transition-property: box-shadow;
     transition-duration: 120ms;
     transition-timing-function: var(--ease-enter);
   }
   .firn-pill-cta:hover:not(:disabled) {
-    opacity: 0.92;
+    box-shadow: inset 0 0 0 1px currentColor;
+  }
+  .firn-pill-cta:active:not(:disabled) {
+    box-shadow: inset 0 0 0 2px currentColor;
   }
   .firn-pill-cta:disabled {
     background-color: var(--well);
@@ -465,7 +568,7 @@
     gap: 0.375rem;
     min-block-size: 2rem;
     min-inline-size: 2rem;
-    border-radius: 9999px;
+    border-radius: var(--radius-action);
     padding-inline: 0.75rem;
     padding-block: 0.375rem;
     color: var(--ink-2);
@@ -479,7 +582,6 @@
     color: var(--ink);
   }
   .firn-ghost-btn:disabled {
-    opacity: 0.48;
     color: var(--ink-3);
     background-color: transparent;
     border-color: var(--rule);
@@ -588,7 +690,7 @@
     min-inline-size: 1.25rem;
     block-size: 1.25rem;
     padding-inline: 0.3125rem;
-    border-radius: 0.3125rem;
+    border-radius: var(--radius-control);
     border: 1px solid var(--rule);
     background-color: var(--well);
     box-shadow: inset 0 -1px 0 var(--line-control);
@@ -659,29 +761,20 @@
   .firn-ttl-fill {
     height: 100%;
     border-radius: 9999px;
-    background-color: var(--glacier);
+    background-color: var(--ttl-nominal);
     transition-property: width;
     transition-duration: 200ms;
     transition-timing-function: var(--ease-enter);
   }
   .firn-ttl-fill[data-tone="warn"] {
-    background-color: var(--saffron-mark);
+    background-color: var(--ttl-warning);
+    border: var(--border-width) solid var(--tone-saffron-border);
   }
   .firn-ttl-fill[data-tone="expired"] {
     background-color: var(--garnet-mark);
   }
-  [data-cvd="plus"] .firn-ttl-fill[data-tone="rest"],
-  [data-cvd="plus"] .firn-ttl-fill[data-tone="warn"] {
-    background-color: var(--ink);
-  }
-
-  /* Caution border: warm Saffron rule by default, darkened to --saffron-ink (>= 3:1) in CVD+ */
-  .firn-caution-border {
-    border-color: var(--saffron-mark);
-  }
-  [data-cvd="plus"] .firn-caution-border {
-    border-color: var(--saffron-ink);
-  }
+  [data-cvd="plus"] .firn-ttl-fill[data-tone="warn"] { border-color: var(--ink); }
+  .firn-caution-border { border-color: var(--tone-saffron-border); }
 
   /* HTML data fills sharing ONE percentage coordinate system with <DimensionLine> ticks.
      Firn = stippled accounting mark, Ice = solid realizable exit, Gap = hatched friction. */
@@ -770,7 +863,7 @@
     );
   }
 
-  /* The Seal — one authored moment: a 480ms clockwise ring draw along the band edge that then
+  /* The Seal — one authored moment: a 340ms clockwise ring draw along the band edge that then
      settles away, so the resting hero never carries a second bezel (pathLength=1, zero stretch). */
   @keyframes glacier-seal-draw {
     from { stroke-dasharray: 0 1; }
@@ -784,12 +877,12 @@
     stroke-dasharray: 0 1;
     opacity: 1;
     animation:
-      glacier-seal-draw 480ms var(--ease-enter) 1 forwards,
+      glacier-seal-draw 340ms var(--ease-enter) 1 forwards,
       glacier-seal-settle 640ms var(--ease-exit) 1400ms 1 forwards;
   }
   /* Persistent variant for the peak-end Sealed confirmation (ring stays drawn). */
   .glacier-seal-ring[data-persist="true"] {
-    animation: glacier-seal-draw 480ms var(--ease-enter) 1 forwards;
+    animation: glacier-seal-draw 340ms var(--ease-enter) 1 forwards;
   }
 
   /* Live marching edge (1.2s cycle, paused under reduced motion) */
@@ -812,7 +905,7 @@
     color: var(--ink);
     font-family: var(--font-mono) !important;
     font-size: 0.8125rem;
-    line-height: 1.45;
+    line-height: 1.25rem;
     height: 100%;
     outline: none;
   }
@@ -824,10 +917,10 @@
     overflow-wrap: anywhere;
   }
   .glacier-cm-host .cm-line.cm-focus-target {
-    background-color: var(--saffron-wash);
+    background-color: var(--focus-line-wash);
   }
   .glacier-cm-host .cm-gutters {
-    background-color: var(--paper);
+    background-color: var(--well);
     color: var(--ink-3);
     border-inline-end: 1px solid var(--rule);
     font-family: var(--font-mono) !important;

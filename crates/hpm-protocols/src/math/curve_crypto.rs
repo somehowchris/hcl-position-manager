@@ -814,15 +814,259 @@ pub fn quote_curve_crypto_exchange(
     quote_curve_crypto_exchange_at_time(pool, coin_in_idx, coin_out_idx, amount_in, 0, 0)
 }
 
+/// Prepared immutable Curve `CryptoSwap` quote context caching scaled balances `xp` and
+/// invariant `D` (recomputed once when `pool.d == 0 || block_timestamp < future_a_gamma_time`).
+#[derive(Debug)]
+pub(crate) struct PreparedCurveCrypto {
+    xp: SmallVec<[U256; MAX_CRYPTO_COINS]>,
+    ann: U256,
+    gamma: U256,
+    invariant_d: U256,
+    coin_in_idx: usize,
+    coin_out_idx: usize,
+    bal_in: U256,
+    bal_out: U256,
+    prec_in: U256,
+    ps_in: U256,
+    out_denom: U512,
+    xp_out_old: U256,
+    mid_fee: u64,
+    out_fee: u64,
+    fee_gamma: U256,
+    admin_fee: u64,
+}
+
+impl PreparedCurveCrypto {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates CryptoSwap parameters, scales balances, and computes invariant D once"
+    )]
+    pub(crate) fn prepare(
+        pool: &CurveCryptoPoolView<'_>,
+        coin_in_idx: usize,
+        coin_out_idx: usize,
+        block_timestamp: u64,
+        future_a_gamma_time: u64,
+    ) -> Result<Self, ProtocolError> {
+        let coin_count = pool.balances.len();
+        if !(2..=MAX_CRYPTO_COINS).contains(&coin_count)
+            || pool.price_scale.len() != coin_count
+            || pool.precisions.len() != coin_count
+            || coin_in_idx == coin_out_idx
+            || coin_in_idx >= coin_count
+            || coin_out_idx >= coin_count
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "invalid Curve CryptoSwap pool dimensions or coin indices",
+            ));
+        }
+        if U256::from(pool.mid_fee) >= FEE_DENOM
+            || U256::from(pool.out_fee) >= FEE_DENOM
+            || U256::from(pool.admin_fee) >= FEE_DENOM
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "Curve CryptoSwap fee parameters must be < 1e10",
+            ));
+        }
+
+        // Scale balances to 1e18 USD/coin0-equivalent units: xp[k] = bal[k] * precisions[k] * price_scale[k] / WAD.
+        let mut xp: SmallVec<[U256; MAX_CRYPTO_COINS]> = SmallVec::with_capacity(coin_count);
+        for k in 0..coin_count {
+            let bal = pool
+                .balances
+                .get(k)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters(
+                    "missing CryptoSwap balance",
+                ))?;
+            let prec = pool
+                .precisions
+                .get(k)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters(
+                    "missing CryptoSwap precision",
+                ))?;
+            let ps = pool
+                .price_scale
+                .get(k)
+                .copied()
+                .ok_or(ProtocolError::InvalidParameters(
+                    "missing CryptoSwap price_scale",
+                ))?;
+            if prec.is_zero() || ps.is_zero() || (k == 0 && ps != WAD) {
+                return Err(ProtocolError::InvalidParameters(
+                    "invalid Curve CryptoSwap precisions or price scale",
+                ));
+            }
+            let scaled = u512_to_u256(mul_div_u512(
+                u256_to_u512(bal)
+                    .checked_mul(u256_to_u512(prec))
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+                u256_to_u512(ps),
+                WAD_U512,
+                Rounding::Down,
+            )?)?;
+            xp.push(scaled);
+        }
+
+        let ann = pool.a;
+        let invariant_d = if pool.d.is_zero() || block_timestamp < future_a_gamma_time {
+            newton_d(ann, pool.gamma, &xp)?
+        } else {
+            pool.d
+        };
+        if invariant_d.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Curve CryptoSwap invariant D == 0",
+            });
+        }
+
+        let bal_in = pool
+            .balances
+            .get(coin_in_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing balance_in"))?;
+        let bal_out = pool
+            .balances
+            .get(coin_out_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing balance_out"))?;
+        let prec_in = pool
+            .precisions
+            .get(coin_in_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing precision_in"))?;
+        let ps_in = pool
+            .price_scale
+            .get(coin_in_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing price_scale_in"))?;
+        let prec_out = pool
+            .precisions
+            .get(coin_out_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing precision_out"))?;
+        let ps_out = pool
+            .price_scale
+            .get(coin_out_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing price_scale_out"))?;
+        let xp_out_old = xp
+            .get(coin_out_idx)
+            .copied()
+            .ok_or(ProtocolError::InvalidParameters("missing xp_out"))?;
+        let out_denom = u256_to_u512(prec_out)
+            .checked_mul(u256_to_u512(ps_out))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+        Ok(Self {
+            xp,
+            ann,
+            gamma: pool.gamma,
+            invariant_d,
+            coin_in_idx,
+            coin_out_idx,
+            bal_in,
+            bal_out,
+            prec_in,
+            ps_in,
+            out_denom,
+            xp_out_old,
+            mid_fee: pool.mid_fee,
+            out_fee: pool.out_fee,
+            fee_gamma: pool.fee_gamma,
+            admin_fee: pool.admin_fee,
+        })
+    }
+
+    pub(crate) fn quote(&self, amount_in: U256) -> Result<CurveCryptoSwapQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+
+        let new_balance_in = self
+            .bal_in
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let x_new_scaled = u512_to_u256(mul_div_u512(
+            u256_to_u512(new_balance_in)
+                .checked_mul(u256_to_u512(self.prec_in))
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+            u256_to_u512(self.ps_in),
+            WAD_U512,
+            Rounding::Down,
+        )?)?;
+
+        let mut xp = SmallVec::<[U256; MAX_CRYPTO_COINS]>::from_slice(&self.xp);
+        if let Some(slot) = xp.get_mut(self.coin_in_idx) {
+            *slot = x_new_scaled;
+        }
+
+        let y_post = newton_y(
+            self.ann,
+            self.gamma,
+            &xp,
+            self.invariant_d,
+            self.coin_out_idx,
+        )?;
+        let dy_xp = self
+            .xp_out_old
+            .checked_sub(y_post)
+            .and_then(|delta| delta.checked_sub(U256::ONE))
+            .ok_or(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Curve CryptoSwap normalized output cannot cover the one-unit offset",
+            })?;
+
+        // Convert dy_xp back to raw coin_out units (rounded DOWN).
+        let dy_raw = u512_to_u256(mul_div_u512(
+            u256_to_u512(dy_xp),
+            WAD_U512,
+            self.out_denom,
+            Rounding::Down,
+        )?)?;
+
+        // Compute dynamic fee on post-trade state matching Vyper `_fee(xp)`.
+        if let Some(slot) = xp.get_mut(self.coin_out_idx) {
+            *slot = y_post;
+        }
+        let eff_fee_e10 = crypto_dynamic_fee(&xp, self.mid_fee, self.out_fee, self.fee_gamma)?;
+
+        let fee_paid = mul_div_down(dy_raw, U256::from(eff_fee_e10), FEE_DENOM)?;
+        let amount_out = dy_raw.saturating_sub(fee_paid);
+        let admin_fee_paid = mul_div_down(fee_paid, U256::from(self.admin_fee), FEE_DENOM)?;
+
+        // CryptoSwap accounts for admin profit through LP value, outside the swap transfer.
+        if amount_out >= self.bal_out {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Curve CryptoSwap cannot drain coin reserve",
+            });
+        }
+
+        let new_balance_out = self
+            .bal_out
+            .checked_sub(amount_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+
+        Ok(CurveCryptoSwapQuote {
+            amount_in,
+            amount_out,
+            fee_paid,
+            admin_fee_paid,
+            effective_fee_e10: eff_fee_e10,
+            new_balance_in,
+            new_balance_out,
+        })
+    }
+}
+
 /// Quotes an exchange using the pinned block timestamp to determine whether to recompute D.
 ///
 /// # Errors
 ///
 /// Returns the same validation, arithmetic and liquidity errors as [`quote_curve_crypto_exchange`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "complete Curve CryptoSwap exchange view including scaling and reserve updates"
-)]
 pub fn quote_curve_crypto_exchange_at_time(
     pool: &CurveCryptoPoolView<'_>,
     coin_in_idx: usize,
@@ -834,182 +1078,14 @@ pub fn quote_curve_crypto_exchange_at_time(
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
     }
-    let coin_count = pool.balances.len();
-    if !(2..=MAX_CRYPTO_COINS).contains(&coin_count)
-        || pool.price_scale.len() != coin_count
-        || pool.precisions.len() != coin_count
-        || coin_in_idx == coin_out_idx
-        || coin_in_idx >= coin_count
-        || coin_out_idx >= coin_count
-    {
-        return Err(ProtocolError::InvalidParameters(
-            "invalid Curve CryptoSwap pool dimensions or coin indices",
-        ));
-    }
-    if U256::from(pool.mid_fee) >= FEE_DENOM
-        || U256::from(pool.out_fee) >= FEE_DENOM
-        || U256::from(pool.admin_fee) >= FEE_DENOM
-    {
-        return Err(ProtocolError::InvalidParameters(
-            "Curve CryptoSwap fee parameters must be < 1e10",
-        ));
-    }
-
-    // Scale balances to 1e18 USD/coin0-equivalent units: xp[k] = bal[k] * precisions[k] * price_scale[k] / WAD.
-    let mut xp: SmallVec<[U256; MAX_CRYPTO_COINS]> = SmallVec::with_capacity(coin_count);
-    for k in 0..coin_count {
-        let bal = pool
-            .balances
-            .get(k)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "missing CryptoSwap balance",
-            ))?;
-        let prec = pool
-            .precisions
-            .get(k)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "missing CryptoSwap precision",
-            ))?;
-        let ps = pool
-            .price_scale
-            .get(k)
-            .copied()
-            .ok_or(ProtocolError::InvalidParameters(
-                "missing CryptoSwap price_scale",
-            ))?;
-        if prec.is_zero() || ps.is_zero() || (k == 0 && ps != WAD) {
-            return Err(ProtocolError::InvalidParameters(
-                "invalid Curve CryptoSwap precisions or price scale",
-            ));
-        }
-        let scaled = u512_to_u256(mul_div_u512(
-            u256_to_u512(bal)
-                .checked_mul(u256_to_u512(prec))
-                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-            u256_to_u512(ps),
-            WAD_U512,
-            Rounding::Down,
-        )?)?;
-        xp.push(scaled);
-    }
-
-    let ann = pool.a;
-    let invariant_d = if pool.d.is_zero() || block_timestamp < future_a_gamma_time {
-        newton_d(ann, pool.gamma, &xp)?
-    } else {
-        pool.d
-    };
-    if invariant_d.is_zero() {
-        return Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "Curve CryptoSwap invariant D == 0",
-        });
-    }
-
-    let bal_in = pool
-        .balances
-        .get(coin_in_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing balance_in"))?;
-    let bal_out = pool
-        .balances
-        .get(coin_out_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing balance_out"))?;
-    let prec_in = pool
-        .precisions
-        .get(coin_in_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing precision_in"))?;
-    let ps_in = pool
-        .price_scale
-        .get(coin_in_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing price_scale_in"))?;
-    let prec_out = pool
-        .precisions
-        .get(coin_out_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing precision_out"))?;
-    let ps_out = pool
-        .price_scale
-        .get(coin_out_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing price_scale_out"))?;
-
-    let new_balance_in = bal_in
-        .checked_add(amount_in)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let x_new_scaled = u512_to_u256(mul_div_u512(
-        u256_to_u512(new_balance_in)
-            .checked_mul(u256_to_u512(prec_in))
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-        u256_to_u512(ps_in),
-        WAD_U512,
-        Rounding::Down,
-    )?)?;
-    let xp_out_old = xp
-        .get(coin_out_idx)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("missing xp_out"))?;
-
-    if let Some(slot) = xp.get_mut(coin_in_idx) {
-        *slot = x_new_scaled;
-    }
-
-    let y_post = newton_y(ann, pool.gamma, &xp, invariant_d, coin_out_idx)?;
-    let dy_xp = xp_out_old
-        .checked_sub(y_post)
-        .and_then(|delta| delta.checked_sub(U256::ONE))
-        .ok_or(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "Curve CryptoSwap normalized output cannot cover the one-unit offset",
-        })?;
-
-    // Convert dy_xp back to raw coin_out units (rounded DOWN).
-    let out_denom = u256_to_u512(prec_out)
-        .checked_mul(u256_to_u512(ps_out))
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let dy_raw = u512_to_u256(mul_div_u512(
-        u256_to_u512(dy_xp),
-        WAD_U512,
-        out_denom,
-        Rounding::Down,
-    )?)?;
-
-    // Compute dynamic fee on post-trade state matching Vyper `_fee(xp)`.
-    if let Some(slot) = xp.get_mut(coin_out_idx) {
-        *slot = y_post;
-    }
-    let eff_fee_e10 = crypto_dynamic_fee(&xp, pool.mid_fee, pool.out_fee, pool.fee_gamma)?;
-
-    let fee_paid = mul_div_down(dy_raw, U256::from(eff_fee_e10), FEE_DENOM)?;
-    let amount_out = dy_raw.saturating_sub(fee_paid);
-    let admin_fee_paid = mul_div_down(fee_paid, U256::from(pool.admin_fee), FEE_DENOM)?;
-
-    // CryptoSwap accounts for admin profit through LP value, outside the swap transfer.
-    if amount_out >= bal_out {
-        return Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "Curve CryptoSwap cannot drain coin reserve",
-        });
-    }
-
-    let new_balance_out = bal_out
-        .checked_sub(amount_out)
-        .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-
-    Ok(CurveCryptoSwapQuote {
-        amount_in,
-        amount_out,
-        fee_paid,
-        admin_fee_paid,
-        effective_fee_e10: eff_fee_e10,
-        new_balance_in,
-        new_balance_out,
-    })
+    let prepared = PreparedCurveCrypto::prepare(
+        pool,
+        coin_in_idx,
+        coin_out_idx,
+        block_timestamp,
+        future_a_gamma_time,
+    )?;
+    prepared.quote(amount_in)
 }
 
 #[cfg(test)]

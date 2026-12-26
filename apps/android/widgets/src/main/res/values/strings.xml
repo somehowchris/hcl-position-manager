@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_nav_label">Glacier Net Realizable</string>
+    <string name="widget_nav_description">Portfolio realizable exit, in-transit breakdown, and one-tap privacy blur (auto-rehides after 2 minutes).</string>
+    <string name="widget_health_label">Glacier Health Factor</string>
+    <string name="widget_health_description">Minimum health factor gauge and risk floor margin (zero monetary amounts).</string>
+    <string name="widget_sentinel_label">Glacier Sentinel Shield</string>
+    <string name="widget_sentinel_description">ExEx protection shield status and active cross-chain bridge sagas.</string>
+</resources>

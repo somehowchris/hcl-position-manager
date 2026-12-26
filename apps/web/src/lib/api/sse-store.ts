@@ -47,6 +47,7 @@ const INITIAL_SNAPSHOT: SseStoreSnapshot = {
 
 class GlacierSseStore {
   private snapshot: SseStoreSnapshot = INITIAL_SNAPSHOT;
+  private topicListeners = new Map<string, Set<() => void>>();
   private listeners = new Set<() => void>();
   private eventSource: EventSource | null = null;
   private pendingEvents: SseTelemetryEvent[] = [];
@@ -71,6 +72,15 @@ class GlacierSseStore {
   public getSnapshot = (): SseStoreSnapshot => this.snapshot;
 
   public getServerSnapshot = (): SseStoreSnapshot => INITIAL_SNAPSHOT;
+
+  // Reuse the shell stream. A burst should trigger at most one query per
+  // topic per frame and never open an extra connection for a view.
+  public onTopic = (topic: typeof NAMED_SSE_TOPICS[number], callback: () => void) => {
+    const listeners = this.topicListeners.get(topic) ?? new Set<() => void>();
+    this.topicListeners.set(topic, listeners);
+    listeners.add(callback);
+    return () => { listeners.delete(callback); };
+  };
 
   private emit(): void {
     for (const listener of this.listeners) {
@@ -98,6 +108,9 @@ class GlacierSseStore {
         recentEvents: merged,
       };
       this.emit();
+      for (const topic of new Set(batch.map(event => event.topic))) {
+        this.topicListeners.get(topic)?.forEach(listener => listener());
+      }
     });
   }
 
@@ -176,6 +189,7 @@ class GlacierSseStore {
 }
 
 const singletonStore = new GlacierSseStore();
+export const onWorkbenchEvent = singletonStore.onTopic;
 
 export function useSseStore(): SseStoreSnapshot {
   return useSyncExternalStore(

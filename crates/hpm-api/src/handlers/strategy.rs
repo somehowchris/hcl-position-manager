@@ -7,7 +7,8 @@
 //!   `approval_digest`, and unexpired `SimulationCertificate`; rejects ANY private key/mnemonic/
 //!   passphrase fields; returns strictly **unsigned EIP-1559 transaction payloads**!).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -59,9 +60,9 @@ use crate::config::RpcOverridePolicy;
 use crate::dto::{
     ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto, DiffRequest,
     DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse, GuardPinReceiptDto,
-    LatestReviewResponse, PlanApiResponse, PlanRequest, PositionDiffEntryDto, SimulateRequest,
-    SimulateResponse, SimulationCertificateDto, SimulationReportDto, UnsignedEip1559TxDto,
-    parse_chain_param, parse_execution_target_label,
+    LatestReviewResponse, ObservedPositionInput, PlanApiResponse, PlanRequest,
+    PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
+    SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
 };
 use crate::error::{
     ApiError, CustodyScanOutcome, ProblemDetailsDto, has_json_content_type, map_runtime_error,
@@ -139,39 +140,56 @@ pub async fn post_compile(
     }
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let outcome = if req.input_bindings.is_empty() {
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            state.base_compile_options(mode),
-        )
-    } else {
-        let opts = state.compile_options_with_bindings(mode, req.input_bindings);
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            &opts,
-        )
-    };
-    let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
-        SourceFile::new(FileId(0), path, req.source.as_str())
-            .ok()
-            .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
-    } else {
-        None
-    };
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let worker_state = state.share();
+    let compiled = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let path = req.path.as_deref().unwrap_or("strategy.hcl");
+        let outcome = if req.input_bindings.is_empty() {
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                worker_state.base_compile_options(mode),
+            )
+        } else {
+            let opts = worker_state.compile_options_with_bindings(mode, req.input_bindings);
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                &opts,
+            )
+        };
+        let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered)
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("HCL compilation worker failed: {err}"),
+        instance,
+        trace_id,
+    })?;
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_hcl_compile(elapsed_us);
 
-    Ok(Json(CompileResponse::from_outcome(
-        &outcome,
-        req.source.as_str(),
-        rendered,
-    )))
+    Ok(Json(compiled))
 }
 
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
@@ -221,211 +239,246 @@ pub async fn post_plan(
         });
     }
 
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let (outcome, input_bindings) = if req.input_bindings.is_empty() {
-        let outcome = compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            state.base_compile_options(CompileMode::Check),
-        );
-        (outcome, req.input_bindings)
-    } else {
-        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-        let outcome = compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            &opts,
-        );
-        (outcome, opts.input_bindings)
-    };
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed During Planning",
-            detail: format!(
-                "strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    };
-
-    let target = if let Some(raw_backend) = req.backend.as_deref() {
-        let Some(parsed) = parse_execution_target_label(raw_backend) else {
-            return Err(ApiError::BadRequest {
-                diag_code: DiagCode::E1003,
-                title: "Unsupported Execution Backend",
-                detail: format!("unrecognized backend `{raw_backend}`"),
-                instance,
-                trace_id,
-            });
-        };
-        Some(parsed)
-    } else {
-        Some(program.workspace.default_backend)
-    };
-
-    let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
-        parse_async_strategy(raw_async, &instance, &trace_id)?
-    } else {
-        program.workspace.async_strategy
-    };
-
-    let sender = if let Some(raw_sender) = req.sender.as_deref() {
-        parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
-    } else {
-        program
-            .workspace
-            .default_owner
-            .unwrap_or(DEFAULT_SIM_SENDER)
-    };
-    let executor = if target == Some(ExecutionTarget::RawCalldata) {
-        sender
-    } else if let Some(raw_exec) = req.executor.as_deref() {
-        parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
-    } else if target == Some(ExecutionTarget::Multicall3)
-        && program
-            .ir
-            .graph
-            .nodes()
-            .iter()
-            .any(|node| matches!(node.op, IrOp::Swap { .. }))
-    {
-        sender
-    } else {
-        CANONICAL_MULTICALL3
-    };
-
-    let base_currency = program
-        .workspace
-        .base_currency
-        .unwrap_or_else(|| state.runtime().config().base_currency);
-    let mut planner_cfg = FlowPlannerConfig::new(base_currency);
-    planner_cfg.async_strategy = async_strategy;
-    // Provide non-zero balance reservations for declared positions/chains so offline planning
-    // produces a full Flow DAG preview without spuriously tripping E6005 before RPC hydration.
-    for chain in Chain::ALL {
-        let _ = planner_cfg
-            .observed_balances
-            .insert((chain, sender, AssetId::native(chain)), u128::MAX / 4);
-        let _ = planner_cfg
-            .observed_balances
-            .insert((chain, sender, base_currency), u128::MAX / 4);
-    }
-    for asset_def in program.assets.values() {
-        let _ = planner_cfg.observed_balances.insert(
-            (asset_def.asset_id.chain, sender, asset_def.asset_id),
-            u128::MAX / 4,
-        );
-    }
-
-    let planned = state
-        .runtime()
-        .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::for_backend(
-                &program,
-                target.unwrap_or(program.workspace.default_backend),
-                sender,
-                executor,
-            )
-            .map_err(|e| {
-                map_runtime_error(
-                    e,
-                    String::from(instance.as_str()),
-                    String::from(trace_id.as_str()),
-                )
-            })?,
-            planner_config: Some(planner_cfg),
-            initial_diagnostics: outcome.diagnostics.diagnostics,
-            route_request: None,
-            pool_snapshot: None,
-        })
-        .map_err(|e| {
-            map_runtime_error(
-                e,
-                String::from(instance.as_str()),
-                String::from(trace_id.as_str()),
-            )
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
         })?;
+    let worker_state = state.share();
+    let err_instance = String::from(instance.as_str());
+    let err_trace_id = String::from(trace_id.as_str());
+    let response =
+        tokio::task::spawn_blocking(move || -> Result<Arc<PlanApiResponse>, ApiError> {
+            let _permit = permit;
+            let state = worker_state;
+            let path = req.path.as_deref().unwrap_or("strategy.hcl");
+            let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+                let outcome = compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(state.runtime().registry()),
+                    state.base_compile_options(CompileMode::Check),
+                );
+                (outcome, req.input_bindings)
+            } else {
+                let opts =
+                    state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                let outcome = compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(state.runtime().registry()),
+                    &opts,
+                );
+                (outcome, opts.input_bindings)
+            };
+            if outcome.diagnostics.has_errors() {
+                return Err(ApiError::Unprocessable {
+                    diag_code: outcome
+                        .diagnostics
+                        .diagnostics
+                        .first()
+                        .map_or(DiagCode::E0001, |d| d.code),
+                    title: "HCL Compilation Failed During Planning",
+                    detail: format!(
+                        "strategy failed compilation with {} diagnostic(s)",
+                        outcome.diagnostics.diagnostics.len()
+                    ),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            }
+            let Some(program) = outcome.program else {
+                return Err(ApiError::Unprocessable {
+                    diag_code: DiagCode::E0001,
+                    title: "HCL Compilation Produced No Program",
+                    detail: String::from("compiler returned no CompiledProgram"),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            };
+            let program = Arc::new(program);
 
-    let preview_dv = DualValuationDto::from_domain(&DualValuation {
-        base_currency,
-        mark_outcome: ValuationOutcome::Unpriced,
-        unwind_outcome: ValuationOutcome::Unpriced,
-        onchain_mark_base: None,
-        swap_realizable_base: None,
-        joint_realizable_base: None,
-        inefficiency_gap_base: None,
-        inefficiency_gap_bps: None,
-        friction_breakdown: FrictionBreakdown {
-            slippage_base: String::from("0"),
-            protocol_exit_fees_base: String::from("0"),
-            gas_cost_base: String::from("0"),
-            unexplained_leak_base: String::from("0"),
-        },
-        status: InefficiencyStatus::Incomplete,
-        completeness: ValuationCompleteness::Partial,
-    });
+            let target = if let Some(raw_backend) = req.backend.as_deref() {
+                let Some(parsed) = parse_execution_target_label(raw_backend) else {
+                    return Err(ApiError::BadRequest {
+                        diag_code: DiagCode::E1003,
+                        title: "Unsupported Execution Backend",
+                        detail: format!("unrecognized backend `{raw_backend}`"),
+                        instance,
+                        trace_id,
+                    });
+                };
+                Some(parsed)
+            } else {
+                Some(program.workspace.default_backend)
+            };
 
-    let response = Arc::new(PlanApiResponse::from_domain(
-        &planned.plan.response,
-        program.program_id,
-        preview_dv,
-        Some(req.source.as_str()),
-    ));
+            let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
+                parse_async_strategy(raw_async, &instance, &trace_id)?
+            } else {
+                program.workspace.async_strategy
+            };
 
-    let plan_id_str = String::from(response.plan_id.as_str());
-    let wave_count = response.wave_count;
-    let bundle_count = response.dag.atomic_bundles.len();
-    let boundary_count = response.dag.async_boundaries.len();
+            let sender = if let Some(raw_sender) = req.sender.as_deref() {
+                parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
+            } else {
+                program
+                    .workspace
+                    .default_owner
+                    .unwrap_or(DEFAULT_SIM_SENDER)
+            };
+            let executor = if target == Some(ExecutionTarget::RawCalldata) {
+                sender
+            } else if let Some(raw_exec) = req.executor.as_deref() {
+                parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
+            } else if target == Some(ExecutionTarget::Multicall3)
+                && program
+                    .ir
+                    .graph
+                    .nodes()
+                    .iter()
+                    .any(|node| matches!(node.op, IrOp::Swap { .. }))
+            {
+                sender
+            } else {
+                CANONICAL_MULTICALL3
+            };
 
-    state.cache_plan(
-        session_key.as_str(),
-        plan_id_str.as_str(),
-        CachedPlan {
-            path: String::from(path),
-            source: req.source,
-            input_bindings,
-            sender,
-            executor,
-            backend: target.unwrap_or(program.workspace.default_backend),
-            async_strategy,
-            base_currency,
-            response: Arc::clone(&response),
-        },
-    );
+            let base_currency = program
+                .workspace
+                .base_currency
+                .unwrap_or_else(|| state.runtime().config().base_currency);
+            let mut planner_cfg = FlowPlannerConfig::new(base_currency);
+            planner_cfg.async_strategy = async_strategy;
+            // Provide non-zero balance reservations for declared positions/chains so offline planning
+            // produces a full Flow DAG preview without spuriously tripping E6005 before RPC hydration.
+            for chain in Chain::ALL {
+                let _ = planner_cfg
+                    .observed_balances
+                    .insert((chain, sender, AssetId::native(chain)), u128::MAX / 4);
+                let _ = planner_cfg
+                    .observed_balances
+                    .insert((chain, sender, base_currency), u128::MAX / 4);
+            }
+            for asset_def in program.assets.values() {
+                let _ = planner_cfg.observed_balances.insert(
+                    (asset_def.asset_id.chain, sender, asset_def.asset_id),
+                    u128::MAX / 4,
+                );
+            }
 
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    state.metrics().record_plan(elapsed_us);
-    let _ = state.publish_session_event(
-        session_key.as_str(),
-        "plan.created",
-        Some(plan_id_str),
-        None,
-        serde_json::json!({
-            "wave_count": wave_count,
-            "atomic_bundle_count": bundle_count,
-            "async_boundary_count": boundary_count
-        }),
-    );
+            let has_compile_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
+            let planned = state
+                .runtime()
+                .plan_and_route(PlanAndRouteRequest {
+                    input: PlanInput::for_backend(
+                        &program,
+                        target.unwrap_or(program.workspace.default_backend),
+                        sender,
+                        executor,
+                    )
+                    .map_err(|e| {
+                        map_runtime_error(
+                            e,
+                            String::from(instance.as_str()),
+                            String::from(trace_id.as_str()),
+                        )
+                    })?,
+                    planner_config: Some(planner_cfg),
+                    initial_diagnostics: outcome.diagnostics.diagnostics,
+                    route_request: None,
+                    pool_snapshot: None,
+                })
+                .map_err(|e| {
+                    map_runtime_error(
+                        e,
+                        String::from(instance.as_str()),
+                        String::from(trace_id.as_str()),
+                    )
+                })?;
+
+            let preview_dv = DualValuationDto::from_domain(&DualValuation {
+                base_currency,
+                mark_outcome: ValuationOutcome::Unpriced,
+                unwind_outcome: ValuationOutcome::Unpriced,
+                onchain_mark_base: None,
+                swap_realizable_base: None,
+                joint_realizable_base: None,
+                inefficiency_gap_base: None,
+                inefficiency_gap_bps: None,
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("0"),
+                    protocol_exit_fees_base: String::from("0"),
+                    gas_cost_base: String::from("0"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Incomplete,
+                completeness: ValuationCompleteness::Partial,
+            });
+
+            let response = Arc::new(PlanApiResponse::from_domain(
+                &planned.plan.response,
+                program.program_id,
+                preview_dv,
+                Some(req.source.as_str()),
+            ));
+
+            let plan_id_str = String::from(response.plan_id.as_str());
+            let wave_count = response.wave_count;
+            let bundle_count = response.dag.atomic_bundles.len();
+            let boundary_count = response.dag.async_boundaries.len();
+
+            let default_backend = program.workspace.default_backend;
+            state.cache_plan(
+                session_key.as_str(),
+                plan_id_str.as_str(),
+                CachedPlan {
+                    path: String::from(path),
+                    source: req.source,
+                    input_bindings,
+                    sender,
+                    executor,
+                    backend: target.unwrap_or(default_backend),
+                    async_strategy,
+                    base_currency,
+                    program: if has_compile_diagnostics {
+                        None
+                    } else {
+                        Some(program)
+                    },
+                    response: Arc::clone(&response),
+                },
+            );
+
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics().record_plan(elapsed_us);
+            let _ = state.publish_session_event(
+                session_key.as_str(),
+                "plan.created",
+                Some(plan_id_str),
+                None,
+                serde_json::json!({
+                    "wave_count": wave_count,
+                    "atomic_bundle_count": bundle_count,
+                    "async_boundary_count": boundary_count
+                }),
+            );
+
+            Ok(response)
+        })
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: format!("strategy planning worker failed: {err}"),
+            instance: err_instance,
+            trace_id: err_trace_id,
+        })??;
 
     Ok(Json(response))
 }
@@ -531,60 +584,70 @@ pub async fn post_simulate(
         });
     };
 
-    let outcome = if !req.input_bindings.is_empty() {
-        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-        compile_str(
-            path_ref,
-            source_ref,
-            Some(state.runtime().registry()),
-            &opts,
-        )
-    } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
-        let mut restored = BTreeMap::new();
-        for (k, v) in bindings_ref {
-            let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
-        }
-        let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
-        compile_str(
-            path_ref,
-            source_ref,
-            Some(state.runtime().registry()),
-            &opts,
-        )
+    let (program, initial_diagnostics): (Arc<CompiledProgram>, Vec<hpm_domain::Diagnostic>) = if req
+        .source
+        .is_none()
+        && let Some(cached) = cached_plan.as_deref()
+        && let Some(cached_program) = cached.program.as_ref()
+    {
+        (Arc::clone(cached_program), Vec::new())
     } else {
-        compile_str(
-            path_ref,
-            source_ref,
-            Some(state.runtime().registry()),
-            state.base_compile_options(CompileMode::Check),
-        )
-    };
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed Before Simulation",
-            detail: format!(
-                "strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
+        let outcome = if !req.input_bindings.is_empty() {
+            let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                &opts,
+            )
+        } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
+            let mut restored = BTreeMap::new();
+            for (k, v) in bindings_ref {
+                let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
+            }
+            let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                &opts,
+            )
+        } else {
+            compile_str(
+                path_ref,
+                source_ref,
+                Some(state.runtime().registry()),
+                state.base_compile_options(CompileMode::Check),
+            )
+        };
+        if outcome.diagnostics.has_errors() {
+            return Err(ApiError::Unprocessable {
+                diag_code: outcome
+                    .diagnostics
+                    .diagnostics
+                    .first()
+                    .map_or(DiagCode::E0001, |d| d.code),
+                title: "HCL Compilation Failed Before Simulation",
+                detail: format!(
+                    "strategy failed compilation with {} diagnostic(s)",
+                    outcome.diagnostics.diagnostics.len()
+                ),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        }
+        let Some(compiled_program) = outcome.program else {
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E0001,
+                title: "HCL Compilation Produced No Program",
+                detail: String::from("compiler returned no CompiledProgram"),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        };
+        (Arc::new(compiled_program), outcome.diagnostics.diagnostics)
     };
 
     // 2. Honor explicit backend override, cached plan backend, or workspace `default_backend`
@@ -829,7 +892,7 @@ pub async fn post_simulate(
                 },
             )?,
             planner_config: Some(planner_cfg),
-            initial_diagnostics: outcome.diagnostics.diagnostics,
+            initial_diagnostics,
             route_request: None,
             pool_snapshot: None,
         })
@@ -1503,13 +1566,13 @@ pub async fn get_latest_review(
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "compiles desired HCL positions, resolves observed state, runs hpm_flow::reconcile_positions, and formats Terraform-style deltas"
+    reason = "compiles desired HCL positions, resolves pre-indexed or explicit observed state, runs hpm_flow::reconcile_positions, and serializes Terraform-style deltas"
 )]
 pub async fn post_diff(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     Json(req): Json<DiffRequest>,
-) -> Result<Json<DiffResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = String::from("/v1/diff");
 
@@ -1523,144 +1586,272 @@ pub async fn post_diff(
         });
     }
 
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let outcome = if req.input_bindings.is_empty() {
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            state.base_compile_options(CompileMode::Check),
-        )
-    } else {
-        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            &opts,
-        )
-    };
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed During Diff",
-            detail: format!(
-                "target strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    };
-
-    // Build observed lookup map from explicit input OR server's active PortfolioSnapshot.
-    let mut observed_specs: Vec<ObservedPositionState> = Vec::new();
-    let mut observed_meta: BTreeMap<String, (String, String, String, U256)> = BTreeMap::new();
-
-    if let Some(explicit) = &req.observed_positions {
-        for item in explicit {
-            let Ok(pos_id) = PositionId::new(item.position_id.as_str()) else {
-                continue;
-            };
-            let amount =
-                U256::from_str_radix(item.receipt_amount_raw.trim(), 10).unwrap_or(U256::ZERO);
-            let _ = observed_meta.insert(
-                String::from(item.position_id.as_str()),
-                (
-                    String::from(item.chain.as_str()),
-                    String::from(item.protocol.as_str()),
-                    String::from(item.receipt_asset.as_str()),
-                    amount,
-                ),
-            );
-            observed_specs.push(ObservedPositionState {
-                position_id: pos_id,
-                observed_amount: Known::Known(amount),
-                params_hash: B256::ZERO,
-            });
-        }
-    } else {
-        let portfolio = state.portfolio();
-        for pos in &portfolio.positions {
-            let Ok(pos_id) = PositionId::new(pos.position_id.as_str()) else {
-                continue;
-            };
-            let amount =
-                U256::from_str_radix(pos.receipt_quantity_raw.trim(), 10).unwrap_or(U256::ZERO);
-            let _ = observed_meta.insert(
-                String::from(pos.position_id.as_str()),
-                (
-                    String::from(pos.chain.as_str()),
-                    String::from(pos.protocol.as_str()),
-                    String::from(pos.receipt_asset.as_str()),
-                    amount,
-                ),
-            );
-            observed_specs.push(ObservedPositionState {
-                position_id: pos_id,
-                observed_amount: Known::Known(amount),
-                params_hash: B256::ZERO,
-            });
-        }
-    }
-
-    let desired_targets = derive_desired_position_targets(&program);
-    let mut desired_specs: Vec<DesiredPositionSpec> = Vec::with_capacity(program.positions.len());
-    let mut desired_ids: BTreeSet<String> = BTreeSet::new();
-    let mut desired_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
-
-    for pos in &program.positions {
-        let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
-        let proto_label = pos
-            .protocol_slug
-            .as_deref()
-            .map_or_else(|| format!("{proto}"), String::from);
-        let Ok(pid) = PositionId::new(pos.id.as_str()) else {
-            continue;
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let worker_state = state.share();
+    let err_instance = String::from(instance.as_str());
+    let err_trace_id = String::from(trace_id.as_str());
+    let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let _permit = permit;
+        let path = req.path.as_deref().unwrap_or("strategy.hcl");
+        let outcome = if req.input_bindings.is_empty() {
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                worker_state.base_compile_options(CompileMode::Check),
+            )
+        } else {
+            let opts =
+                worker_state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                &opts,
+            )
         };
-        let target_amount = desired_targets
-            .get(pos.id.as_str())
-            .copied()
-            .unwrap_or(U256::ZERO);
-        let _ = desired_ids.insert(String::from(pos.id.as_str()));
-        let _ = desired_meta.insert(
-            String::from(pos.id.as_str()),
-            (proto_label, format!("{}", pos.receipt_asset)),
-        );
-        desired_specs.push(DesiredPositionSpec {
-            position_id: pid,
-            chain: pos.chain,
-            protocol: proto,
-            asset: pos.receipt_asset,
-            target_amount,
-            hysteresis_amount: U256::ZERO,
-            params_hash: B256::ZERO,
-        });
-    }
+        if outcome.diagnostics.has_errors() {
+            return Err(ApiError::Unprocessable {
+                diag_code: outcome
+                    .diagnostics
+                    .diagnostics
+                    .first()
+                    .map_or(DiagCode::E0001, |d| d.code),
+                title: "HCL Compilation Failed During Diff",
+                detail: format!(
+                    "target strategy failed compilation with {} diagnostic(s)",
+                    outcome.diagnostics.diagnostics.len()
+                ),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        }
+        let Some(program) = outcome.program else {
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E0001,
+                title: "HCL Compilation Produced No Program",
+                detail: String::from("compiler returned no CompiledProgram"),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        };
 
-    let report = reconcile_positions(&desired_specs, &observed_specs, 0);
-    let mut entries = Vec::with_capacity(report.diffs.len().saturating_add(observed_meta.len()));
-    let mut to_create = 0usize;
-    let mut to_update = 0usize;
-    let mut to_destroy = 0usize;
-    let mut unchanged = 0usize;
+        let desired_targets = derive_desired_position_targets(&program);
+        let mut desired_specs: Vec<DesiredPositionSpec> =
+            Vec::with_capacity(program.positions.len());
+        let mut desired_ids: HashSet<&str> = HashSet::with_capacity(program.positions.len());
+        let mut desired_meta: BTreeMap<&str, (String, String)> = BTreeMap::new();
 
-    for diff in &report.diffs {
+        for pos in &program.positions {
+            let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
+            let proto_label = pos
+                .protocol_slug
+                .as_deref()
+                .map_or_else(|| format!("{proto}"), String::from);
+            let Ok(pid) = PositionId::new(pos.id.as_str()) else {
+                continue;
+            };
+            let target_amount = desired_targets
+                .get(pos.id.as_str())
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let _ = desired_ids.insert(pos.id.as_str());
+            let _ = desired_meta.insert(
+                pos.id.as_str(),
+                (proto_label, format!("{}", pos.receipt_asset)),
+            );
+            desired_specs.push(DesiredPositionSpec {
+                position_id: pid,
+                chain: pos.chain,
+                protocol: proto,
+                asset: pos.receipt_asset,
+                target_amount,
+                hysteresis_amount: U256::ZERO,
+                params_hash: B256::ZERO,
+            });
+        }
+
+        let program_id = format!("{:#x}", program.program_id.0);
+        let diagnostics =
+            DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(req.source.as_str()));
+
+        if let Some(explicit) = req.observed_positions.as_deref() {
+            let mut explicit_dedup: BTreeMap<&str, (&ObservedPositionInput, U256)> =
+                BTreeMap::new();
+            for item in explicit {
+                if PositionId::new(item.position_id.as_str()).is_err() {
+                    continue;
+                }
+                let amount =
+                    U256::from_str_radix(item.receipt_amount_raw.trim(), 10).unwrap_or(U256::ZERO);
+                let _ = explicit_dedup.insert(item.position_id.as_str(), (item, amount));
+            }
+            let mut matched_observed = Vec::with_capacity(desired_specs.len());
+            for spec in &desired_specs {
+                if let Some(&(_, amount)) = explicit_dedup.get(spec.position_id.as_str())
+                    && let Ok(pos_id) = PositionId::new(spec.position_id.as_str())
+                {
+                    matched_observed.push(ObservedPositionState {
+                        position_id: pos_id,
+                        observed_amount: Known::Known(amount),
+                        params_hash: B256::ZERO,
+                    });
+                }
+            }
+            let report = reconcile_positions(&desired_specs, &matched_observed, 0);
+            let mut entries =
+                Vec::with_capacity(report.diffs.len().saturating_add(explicit_dedup.len()));
+            let mut counts = DiffSummaryCounts::default();
+            append_reconciled_diff_entries(&report.diffs, &desired_meta, &mut entries, &mut counts);
+            for (obs_id, (item, obs_val)) in &explicit_dedup {
+                if !desired_ids.contains(obs_id) && !obs_val.is_zero() {
+                    counts.to_destroy = counts.to_destroy.saturating_add(1);
+                    entries.push(PositionDiffEntryDto {
+                        position_id: String::from(*obs_id),
+                        symbol: String::from("-"),
+                        change_kind: String::from("destroy"),
+                        chain: String::from(item.chain.as_str()),
+                        protocol: String::from(item.protocol.as_str()),
+                        receipt_asset: String::from(item.receipt_asset.as_str()),
+                        observed_raw: format!("{obs_val}"),
+                        desired_raw: String::from("0"),
+                        delta_raw_signed: format!("-{obs_val}"),
+                    });
+                }
+            }
+            serde_json::to_vec(&DiffResponse {
+                schema_version: String::from(SCHEMA_VERSION),
+                program_id,
+                to_create: counts.to_create,
+                to_update: counts.to_update,
+                to_destroy: counts.to_destroy,
+                unchanged: counts.unchanged,
+                entries,
+                diagnostics,
+            })
+            .map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing diff response: {err}"),
+                instance,
+                trace_id,
+            })
+        } else {
+            let observed_index = worker_state.observed_position_index();
+            let mut matched_observed = Vec::with_capacity(desired_specs.len());
+            let mut excluded_non_zero_slots = Vec::with_capacity(desired_specs.len());
+            for spec in &desired_specs {
+                if let Some(&idx) = observed_index.by_id.get(spec.position_id.as_str())
+                    && let Some(obs) = observed_index.sorted_entries.get(idx)
+                    && let Ok(pos_id) = PositionId::new(obs.position_id.as_ref())
+                {
+                    if let Some(slot) = obs.non_zero_slot {
+                        excluded_non_zero_slots.push(slot);
+                    }
+                    matched_observed.push(ObservedPositionState {
+                        position_id: pos_id,
+                        observed_amount: Known::Known(obs.amount),
+                        params_hash: B256::ZERO,
+                    });
+                }
+            }
+            let report = reconcile_positions(&desired_specs, &matched_observed, 0);
+            let mut desired_entries = Vec::with_capacity(report.diffs.len());
+            let mut counts = DiffSummaryCounts::default();
+            append_reconciled_diff_entries(
+                &report.diffs,
+                &desired_meta,
+                &mut desired_entries,
+                &mut counts,
+            );
+
+            // Collect contiguous non-zero destroy JSON ranges in O(D log D) instead of scanning
+            // all N observed positions (`<= D + 1` bulk `memcpy` chunks!).
+            excluded_non_zero_slots.sort_unstable();
+            excluded_non_zero_slots.dedup();
+            let total_non_zero = observed_index.non_zero_len();
+            let mut destroyed_ranges: Vec<&[u8]> =
+                Vec::with_capacity(excluded_non_zero_slots.len().saturating_add(1));
+            let mut destroyed_bytes = 0usize;
+            let mut cursor = 0usize;
+            for &skip_slot in &excluded_non_zero_slots {
+                if skip_slot > cursor
+                    && let Some(chunk) = observed_index.destroy_json_range(cursor, skip_slot)
+                {
+                    counts.to_destroy = counts
+                        .to_destroy
+                        .saturating_add(skip_slot.saturating_sub(cursor));
+                    destroyed_bytes = destroyed_bytes.saturating_add(chunk.len());
+                    destroyed_ranges.push(chunk);
+                }
+                cursor = skip_slot.saturating_add(1);
+            }
+            if total_non_zero > cursor
+                && let Some(chunk) = observed_index.destroy_json_range(cursor, total_non_zero)
+            {
+                counts.to_destroy = counts
+                    .to_destroy
+                    .saturating_add(total_non_zero.saturating_sub(cursor));
+                destroyed_bytes = destroyed_bytes.saturating_add(chunk.len());
+                destroyed_ranges.push(chunk);
+            }
+
+            encode_diff_response_json(
+                program_id.as_str(),
+                counts,
+                &desired_entries,
+                &destroyed_ranges,
+                destroyed_bytes,
+                &diagnostics,
+            )
+            .map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing diff response: {err}"),
+                instance,
+                trace_id,
+            })
+        }
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("strategy diff worker failed: {err}"),
+        instance: err_instance,
+        trace_id: err_trace_id,
+    })??;
+
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiffSummaryCounts {
+    to_create: usize,
+    to_update: usize,
+    to_destroy: usize,
+    unchanged: usize,
+}
+
+fn append_reconciled_diff_entries(
+    diffs: &[hpm_flow::PositionDiff],
+    desired_meta: &BTreeMap<&str, (String, String)>,
+    entries: &mut Vec<PositionDiffEntryDto>,
+    counts: &mut DiffSummaryCounts,
+) {
+    for diff in diffs {
         let obs_val = diff.observed_amount.unwrap_or(U256::ZERO);
         let des_val = diff.target_amount;
         let delta_raw_signed = if des_val >= obs_val {
@@ -1670,27 +1861,27 @@ pub async fn post_diff(
         };
         let (symbol, kind) = match diff.change {
             PositionChangeKind::Create => {
-                to_create = to_create.saturating_add(1);
+                counts.to_create = counts.to_create.saturating_add(1);
                 ("+", "create")
             }
             PositionChangeKind::Increase => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "increase")
             }
             PositionChangeKind::Decrease => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "decrease")
             }
             PositionChangeKind::UpdateInPlace => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "update_in_place")
             }
             PositionChangeKind::Destroy => {
-                to_destroy = to_destroy.saturating_add(1);
+                counts.to_destroy = counts.to_destroy.saturating_add(1);
                 ("-", "destroy")
             }
             PositionChangeKind::NoOp => {
-                unchanged = unchanged.saturating_add(1);
+                counts.unchanged = counts.unchanged.saturating_add(1);
                 ("=", "unchanged")
             }
         };
@@ -1710,38 +1901,50 @@ pub async fn post_diff(
             delta_raw_signed,
         });
     }
+}
 
-    // Any observed position no longer present in desired HCL is classified as `-` destroy.
-    for (obs_id, (chain, proto, asset, obs_val)) in &observed_meta {
-        if !desired_ids.contains(obs_id.as_str()) && !obs_val.is_zero() {
-            to_destroy = to_destroy.saturating_add(1);
-            entries.push(PositionDiffEntryDto {
-                position_id: String::from(obs_id.as_str()),
-                symbol: String::from("-"),
-                change_kind: String::from("destroy"),
-                chain: String::from(chain.as_str()),
-                protocol: String::from(proto.as_str()),
-                receipt_asset: String::from(asset.as_str()),
-                observed_raw: format!("{obs_val}"),
-                desired_raw: String::from("0"),
-                delta_raw_signed: format!("-{obs_val}"),
-            });
+fn encode_diff_response_json(
+    program_id: &str,
+    counts: DiffSummaryCounts,
+    desired_entries: &[PositionDiffEntryDto],
+    destroyed_ranges: &[&[u8]],
+    destroyed_bytes: usize,
+    diagnostics: &DiagnosticEnvelopeDto,
+) -> Result<Vec<u8>, std::io::Error> {
+    let cap = 256usize
+        .saturating_add(desired_entries.len().saturating_mul(256))
+        .saturating_add(destroyed_bytes);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(br#"{"schema_version":"#);
+    serde_json::to_writer(&mut out, SCHEMA_VERSION).map_err(std::io::Error::other)?;
+    out.extend_from_slice(br#","program_id":"#);
+    serde_json::to_writer(&mut out, program_id).map_err(std::io::Error::other)?;
+    write!(
+        &mut out,
+        r#","to_create":{},"to_update":{},"to_destroy":{},"unchanged":{},"entries":["#,
+        counts.to_create, counts.to_update, counts.to_destroy, counts.unchanged
+    )?;
+    let mut wrote_any = false;
+    for entry in desired_entries {
+        if wrote_any {
+            out.push(b',');
         }
+        serde_json::to_writer(&mut out, entry).map_err(std::io::Error::other)?;
+        wrote_any = true;
     }
-
-    Ok(Json(DiffResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        program_id: format!("{:#x}", program.program_id.0),
-        to_create,
-        to_update,
-        to_destroy,
-        unchanged,
-        entries,
-        diagnostics: DiagnosticEnvelopeDto::from_domain(
-            &outcome.diagnostics,
-            Some(req.source.as_str()),
-        ),
-    }))
+    for chunk in destroyed_ranges {
+        // Every chunk in `destroy_json_arena` starts with a leading `b','` byte.
+        if wrote_any {
+            out.extend_from_slice(chunk);
+        } else if let Some(without_leading_comma) = chunk.strip_prefix(b",") {
+            out.extend_from_slice(without_leading_comma);
+        }
+        wrote_any = true;
+    }
+    out.extend_from_slice(br#"],"diagnostics":"#);
+    serde_json::to_writer(&mut out, diagnostics).map_err(std::io::Error::other)?;
+    out.push(b'}');
+    Ok(out)
 }
 
 /// Canonical client-side unsigned-only signing guidance echoed by `POST /v1/execute`.
@@ -3612,5 +3815,173 @@ mod tests {
             serde_json::to_vec(&owned).ok(),
             "ExecuteUnsignedResponseView must serialize byte-for-byte identically to ExecuteUnsignedResponse"
         );
+    }
+
+    async fn post_authed_json<T: serde::de::DeserializeOwned>(
+        app: axum::Router,
+        token: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> T {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use tower::ServiceExt as _;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::SESSION_HEADER, token)
+            .body(Body::from(payload.to_string()))
+            .expect("request");
+        let resp = app.oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body bytes");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "POST {uri} failed ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).expect("deserialize json")
+    }
+
+    const TEST_CACHED_PLAN_WETH_HCL: &str = r#"
+workspace "cached_plan_weth_wrap" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "weth_direct" {
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}
+call "wrap_eth" {
+  chain = "base"
+  call  = weth_direct::deposit()
+  value = 100000000000000000
+}
+"#;
+
+    #[tokio::test]
+    async fn cached_plan_program_reused_on_simulate_plan_id_with_identical_digest_and_zero_recompile()
+     {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let token = "unit-cached-plan-token-0123456789abcdef0123456789abcdef";
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let state = ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState");
+        let app = crate::build_router(state.share());
+        let source = TEST_CACHED_PLAN_WETH_HCL;
+
+        // 1. POST /v1/plan populates CachedPlan.program with `Some(Arc<CompiledProgram>)`.
+        let planned: PlanApiResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/plan",
+            serde_json::json!({ "source": source }),
+        )
+        .await;
+        let session_key = AuthenticatedSession::from_token(token).session_key;
+        let cached = state
+            .get_plan(session_key.as_str(), planned.plan_id.as_str())
+            .expect("plan cached");
+        let cached_program = cached
+            .program
+            .as_ref()
+            .map(Arc::clone)
+            .expect("CachedPlan must retain Arc<CompiledProgram>");
+
+        // 2. POST /v1/simulate by `plan_id` matches direct `source` simulation bit-for-bit.
+        let sim_plan: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({ "plan_id": planned.plan_id, "chain": "base" }),
+        )
+        .await;
+        let sim_src: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({ "source": source, "chain": "base" }),
+        )
+        .await;
+        assert_eq!(
+            sim_plan.report.approval_digest,
+            sim_src.report.approval_digest
+        );
+        assert_eq!(sim_plan.execution_id, sim_src.execution_id);
+        assert_eq!(sim_plan.plan_id, sim_src.plan_id);
+        assert_eq!(sim_plan.report.success, sim_src.report.success);
+
+        // 3. Proof of zero recompile: `program: Some(Arc)` succeeds even with invalid sentinel
+        //    source, while `program: None` falls back cleanly to compiling `cached.source`.
+        let sentinel_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fallback_id = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (id, src_text, prog_opt) in [
+            (
+                sentinel_id,
+                "not { valid hcl syntax !!!",
+                Some(Arc::clone(&cached_program)),
+            ),
+            (fallback_id, source, None),
+        ] {
+            state.cache_plan(
+                session_key.as_str(),
+                id,
+                CachedPlan {
+                    path: String::from("cached.hcl"),
+                    source: String::from(src_text),
+                    input_bindings: BTreeMap::new(),
+                    sender: cached.sender,
+                    executor: cached.executor,
+                    backend: cached.backend,
+                    async_strategy: cached.async_strategy,
+                    base_currency: cached.base_currency,
+                    program: prog_opt,
+                    response: Arc::clone(&cached.response),
+                },
+            );
+            let sim: SimulateResponse = post_authed_json(
+                app.clone(),
+                token,
+                "/v1/simulate",
+                serde_json::json!({ "plan_id": id, "chain": "base" }),
+            )
+            .await;
+            assert_eq!(sim.report.approval_digest, sim_plan.report.approval_digest);
+        }
     }
 }

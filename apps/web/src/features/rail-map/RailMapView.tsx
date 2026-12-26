@@ -49,7 +49,7 @@ import "./rail-map.css";
 
 /** Minimum rendered (post-zoom) text size the canvas guarantees (SPEC-11 E6). */
 const TEXT_FLOOR_PX = 11.5;
-const METRO_NODE = 48;
+const METRO_NODE = 56;
 const FIT_PADDING = 16;
 
 type Point = Readonly<{ x: number; y: number }>;
@@ -77,7 +77,7 @@ function railConnection(
     path = `M ${from.x} ${from.y} H ${to.x}`;
   } else {
     const midX = (from.x + to.x) / 2;
-    path = `M ${from.x} ${from.y} C ${midX} ${from.y}, ${midX} ${to.y}, ${to.x} ${to.y}`;
+    path = `M ${from.x} ${from.y} H ${midX} V ${to.y} H ${to.x}`;
   }
   return { from, to, direction, path };
 }
@@ -2038,9 +2038,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       case "critical":
         return "garnet";
       case "live":
-      case "simulated":
-      case "awaiting-approval":
         return "signal";
+      case "awaiting-approval":
+        return "saffron";
       default:
         return "neutral";
     }
@@ -3025,7 +3025,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 <button
                   type="button"
                   aria-label={t("rails.previousStep")}
-                  className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
+                  className="firn-ghost-btn min-h-11 min-w-11 disabled:text-ink-3"
                   disabled={selectedIndex < 1}
                   onClick={() => selectStepAt(selectedIndex - 1)}
                 >
@@ -3034,7 +3034,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 <button
                   type="button"
                   aria-label={t("rails.nextStep")}
-                  className="firn-ghost-btn min-h-11 min-w-11 disabled:opacity-50"
+                  className="firn-ghost-btn min-h-11 min-w-11 disabled:text-ink-3"
                   disabled={selectedIndex >= activeNodes.length - 1}
                   onClick={() => selectStepAt(selectedIndex + 1)}
                 >
@@ -3052,6 +3052,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 </a>
               </div>
             </div>
+            <dl className="rail-mobile-evidence type-caption">
+              <div><dt>{t("rails.inspector.input")}</dt><dd>{tokenInText(selectedNode)}</dd></div>
+              <div><dt>{t("rails.out")}</dt><dd>{tokenOutText(selectedNode)}</dd></div>
+              <div><dt>{t("rails.value")}</dt><dd><bdi dir="ltr">{formatValue(selectedNode)}</bdi></dd></div>
+            </dl>
           </section>
 
         <div className="rail-map-pane">
@@ -3179,17 +3184,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                   </div>
                 ))}
 
-                <div
-                  aria-hidden="true"
-                  className="rail-focus-field"
-                  style={{
-                    left: selectedNode.x + nodeW / 2,
-                    top: selectedNode.y + nodeH / 2,
-                    width: Math.max(380, nodeW * 2.5),
-                    height: Math.max(170, nodeH * 2.6),
-                  }}
-                />
-
                 {/* Brackets group atomic bundles. Directional strokes connect their operations. */}
                 <svg
                   width={derivedGraph.worldWidth}
@@ -3228,11 +3222,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     const { from, to, direction, path } = railConnection(src, dst, edge.kind, nodeW, nodeH);
                     const relation: RailRelation | "context" = edge.to === selectedNode.id ? "inbound"
                       : edge.from === selectedNode.id ? "outbound" : "context";
-                    const arrowSize = (relation === "context" ? 4 : 6) / zoom;
+                    const arrowSize = (relation === "context" ? 4 : 5) / zoom;
                     return (
                       <g
                         key={edge.id}
                         className="rail-edge"
+                        data-live={edge.live}
                         data-rail-direction={relation}
                         data-kind={edge.kind}
                       >
@@ -3243,17 +3238,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                           vectorEffect="non-scaling-stroke"
                           className={`rail-edge-line${edge.live ? " glacier-edge-live" : ""}`}
                         />
-                        <circle
-                          cx={from.x}
-                          cy={from.y}
-                          r={2.4 / zoom}
-                          fill="var(--sheet)"
-                          stroke="currentColor"
-                          strokeWidth="1.25"
-                          vectorEffect="non-scaling-stroke"
-                        />
+                        <circle cx={from.x + direction.x * 3 / zoom} cy={from.y + direction.y * 3 / zoom} r={3 / zoom} fill="currentColor" />
+                        <circle cx={to.x - direction.x * 3 / zoom} cy={to.y - direction.y * 3 / zoom} r={3 / zoom} fill="currentColor" />
                         <path
-                          d={arrowAt(to, direction, arrowSize)}
+                          d={arrowAt({ x: to.x - direction.x * 4 / zoom, y: to.y - direction.y * 4 / zoom }, direction, arrowSize)}
                           fill="none"
                           stroke="currentColor"
                           vectorEffect="non-scaling-stroke"
@@ -3354,6 +3342,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                         }}
                         onKeyDown={(ev) => onStepKeys(ev, index)}
                         data-glow={isLive && isLiveNodeGlowing ? "true" : undefined}
+                        data-tier={tier}
+                        data-state={node.status}
                         data-relation={relation}
                         className={`rail-node h-full w-full text-start ${
                           tier === "metro"
@@ -3488,11 +3478,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 <span>{t("rails.legend.simulated")}</span>
               </li>
               <li className="inline-flex items-center gap-1.5">
-                <span aria-hidden="true" className="inline-block w-5 border-t-2 border-ink-2" />
+                <span aria-hidden="true" className="inline-block w-5 border-t border-line-control" />
                 <span>{t("rails.legend.solidEdge")}</span>
               </li>
               <li className="inline-flex items-center gap-1.5">
-                <span aria-hidden="true" className="inline-block w-5 border-t-2 border-lagoon-ink" />
+                <span aria-hidden="true" className="inline-block w-5 border-t border-dotted border-line-control" />
                 <span>{t("rails.legend.guardEdge")}</span>
               </li>
               <li className="inline-flex items-center gap-1.5">

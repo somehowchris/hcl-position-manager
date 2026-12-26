@@ -118,6 +118,69 @@ impl SourceSpanDto {
             start_col: Some(col),
         }
     }
+
+    fn from_domain_with_index(span: SourceSpan, index: &LineIndex<'_>) -> Self {
+        let (line, col) = index.line_col(usize::try_from(span.start).unwrap_or(0));
+        Self {
+            file_id: span.file_id.0,
+            start: span.start,
+            end: span.end,
+            start_line: Some(line),
+            start_col: Some(col),
+        }
+    }
+}
+
+/// Precomputed `O(N)` line-start byte index enabling `O(log L)` `(line, col)` lookup across all
+/// diagnostic, label, and remediation spans in a single source document.
+struct LineIndex<'a> {
+    source: &'a str,
+    line_starts: Vec<usize>,
+    is_ascii: bool,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(source: &'a str) -> Self {
+        let bytes = source.as_bytes();
+        let mut line_starts = Vec::with_capacity(bytes.len().saturating_div(32).saturating_add(1));
+        line_starts.push(0);
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(idx.saturating_add(1));
+            }
+        }
+        Self {
+            source,
+            line_starts,
+            is_ascii: source.is_ascii(),
+        }
+    }
+
+    /// Computes 1-based `(line, col)` matching [`byte_offset_to_line_col`] on every byte offset,
+    /// including out-of-bounds offsets and interior bytes of multibyte UTF-8 characters.
+    fn line_col(&self, offset: usize) -> (u32, u32) {
+        let clamped = offset.min(self.source.len());
+        let line_idx = match self.line_starts.binary_search(&clamped) {
+            Ok(idx) => idx,
+            Err(insert_pos) => insert_pos.saturating_sub(1),
+        };
+        let line_start = self.line_starts.get(line_idx).copied().unwrap_or(0);
+        let col_zero = if self.is_ascii {
+            clamped.saturating_sub(line_start)
+        } else {
+            let safe_end = self.source.ceil_char_boundary(clamped);
+            self.source
+                .get(line_start..safe_end)
+                .map_or(0, |slice| slice.chars().count())
+        };
+        let line = u32::try_from(line_idx)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let col = u32::try_from(col_zero)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        (line, col)
+    }
 }
 
 /// Computes 1-based `(line, col)` safely on UTF-8 boundaries (zero panics, zero slicing panics).
@@ -165,6 +228,18 @@ impl DiagnosticLabelDto {
             is_primary: label.is_primary,
         }
     }
+
+    fn from_domain_with_index(label: &DiagnosticLabel, index: Option<&LineIndex<'_>>) -> Self {
+        let span = index.map_or_else(
+            || SourceSpanDto::from_domain(label.span),
+            |idx| SourceSpanDto::from_domain_with_index(label.span, idx),
+        );
+        Self {
+            span,
+            message: String::from(label.message.as_str()),
+            is_primary: label.is_primary,
+        }
+    }
 }
 
 /// Machine-applicable text replacement edit.
@@ -189,6 +264,17 @@ impl TextEditDto {
             replacement: String::from(edit.replacement.as_str()),
         }
     }
+
+    fn from_domain_with_index(edit: &TextEdit, index: Option<&LineIndex<'_>>) -> Self {
+        let span = index.map_or_else(
+            || SourceSpanDto::from_domain(edit.span),
+            |idx| SourceSpanDto::from_domain_with_index(edit.span, idx),
+        );
+        Self {
+            span,
+            replacement: String::from(edit.replacement.as_str()),
+        }
+    }
 }
 
 /// Structured quick-fix remediation attached to a diagnostic.
@@ -206,6 +292,14 @@ impl RemediationDto {
     /// Converts a domain [`Remediation`].
     #[must_use]
     pub fn from_domain(rem: &Remediation, source: Option<&str>) -> Self {
+        let index = if rem.edits.len() > 1 {
+            source.map(LineIndex::new)
+        } else {
+            None
+        };
+        if let Some(ref idx) = index {
+            return Self::from_domain_with_index(rem, Some(idx));
+        }
         let applicability = match rem.applicability {
             FixApplicability::MachineApplicable => "machine_applicable",
             FixApplicability::MaybeIncorrect => "maybe_incorrect",
@@ -216,6 +310,22 @@ impl RemediationDto {
                 .edits
                 .iter()
                 .map(|e| TextEditDto::from_domain(e, source))
+                .collect(),
+            applicability: String::from(applicability),
+        }
+    }
+
+    fn from_domain_with_index(rem: &Remediation, index: Option<&LineIndex<'_>>) -> Self {
+        let applicability = match rem.applicability {
+            FixApplicability::MachineApplicable => "machine_applicable",
+            FixApplicability::MaybeIncorrect => "maybe_incorrect",
+        };
+        Self {
+            message: String::from(rem.message.as_str()),
+            edits: rem
+                .edits
+                .iter()
+                .map(|e| TextEditDto::from_domain_with_index(e, index))
                 .collect(),
             applicability: String::from(applicability),
         }
@@ -253,6 +363,19 @@ impl DiagnosticDto {
     /// Converts a domain [`Diagnostic`] with optional source text for line/column numbers.
     #[must_use]
     pub fn from_domain_with_source(diag: &Diagnostic, source: Option<&str>) -> Self {
+        let span_count = usize::from(diag.primary_span.is_some())
+            .saturating_add(diag.labels.len())
+            .saturating_add(
+                diag.remediations
+                    .iter()
+                    .fold(0usize, |acc, r| acc.saturating_add(r.edits.len())),
+            );
+        if span_count > 1
+            && let Some(src) = source
+        {
+            let index = LineIndex::new(src);
+            return Self::from_domain_with_index(diag, Some(&index));
+        }
         let code_str = diag.code.as_str();
         let sev_str = match diag.severity {
             Severity::Error => "error",
@@ -284,6 +407,39 @@ impl DiagnosticDto {
                 .collect(),
         })
     }
+
+    fn from_domain_with_index(diag: &Diagnostic, index: Option<&LineIndex<'_>>) -> Self {
+        let code_str = diag.code.as_str();
+        let sev_str = match diag.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        };
+        let primary_span = diag.primary_span.map(|s| {
+            index.map_or_else(
+                || SourceSpanDto::from_domain(s),
+                |idx| SourceSpanDto::from_domain_with_index(s, idx),
+            )
+        });
+        crate::error::sanitize_diagnostic_dto(Self {
+            code: String::from(code_str),
+            hpm_code: format!("HPM-{code_str}"),
+            severity: String::from(sev_str),
+            message: String::from(diag.message.as_str()),
+            primary_span,
+            labels: diag
+                .labels
+                .iter()
+                .map(|l| DiagnosticLabelDto::from_domain_with_index(l, index))
+                .collect(),
+            help: diag.help.as_deref().map(String::from),
+            remediations: diag
+                .remediations
+                .iter()
+                .map(|r| RemediationDto::from_domain_with_index(r, index))
+                .collect(),
+        })
+    }
 }
 
 /// Canonical diagnostic collection envelope (`schema_version = "1.0.0"`).
@@ -303,6 +459,11 @@ impl DiagnosticEnvelopeDto {
     /// Converts a domain [`DiagnosticEnvelope`].
     #[must_use]
     pub fn from_domain(env: &DiagnosticEnvelope, source: Option<&str>) -> Self {
+        let index = if env.diagnostics.is_empty() {
+            None
+        } else {
+            source.map(LineIndex::new)
+        };
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
         let mut diagnostics = Vec::with_capacity(env.diagnostics.len());
@@ -312,7 +473,7 @@ impl DiagnosticEnvelopeDto {
                 Severity::Warning => warning_count = warning_count.saturating_add(1),
                 Severity::Note => {}
             }
-            diagnostics.push(DiagnosticDto::from_domain_with_source(d, source));
+            diagnostics.push(DiagnosticDto::from_domain_with_index(d, index.as_ref()));
         }
         Self {
             schema_version: String::from(env.schema_version.as_str()),
@@ -596,6 +757,25 @@ impl ClaimGraphSummaryDto {
     pub fn from_accounting(
         base_currency: hpm_domain::AssetId,
         nav: &hpm_accounting::DeduplicatedNavSummary,
+    ) -> Self {
+        Self {
+            base_currency: format!("{base_currency}"),
+            held_root_count: nav.held_root_count,
+            excluded_look_through_count: nav.excluded_look_through_count,
+            gross_mark_base: format!("{}", nav.gross_mark_base),
+            gross_realizable_base: format!("{}", nav.gross_realizable_base),
+            total_liabilities_base: format!("{}", nav.deducted_liabilities_base),
+            net_mark_base: format!("{}", nav.net_mark_base),
+            net_realizable_base: format!("{}", nav.net_realizable_base),
+            capacity_haircut_base: format!("{}", nav.capacity_haircut_base),
+        }
+    }
+
+    /// Converts a lightweight `hpm_accounting::DeduplicatedNavTotals` (zero per-root hashing).
+    #[must_use]
+    pub fn from_accounting_totals(
+        base_currency: hpm_domain::AssetId,
+        nav: &hpm_accounting::DeduplicatedNavTotals,
     ) -> Self {
         Self {
             base_currency: format!("{base_currency}"),
@@ -2798,5 +2978,199 @@ pub fn parse_chain_param(raw: &str) -> Option<Chain> {
         "optimism" | "op" => Some(Chain::Optimism),
         "arbitrum" | "arb" => Some(Chain::ArbitrumOne),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt::Write as _;
+
+    use hpm_domain::{
+        DiagCode, Diagnostic, DiagnosticEnvelope, DiagnosticLabel, FileId, FixApplicability,
+        Remediation, Severity, SourceSpan, TextEdit,
+    };
+
+    use super::{
+        DiagnosticDto, DiagnosticEnvelopeDto, DiagnosticLabelDto, LineIndex, RemediationDto,
+        SourceSpanDto, TextEditDto, byte_offset_to_line_col,
+    };
+
+    fn reference_envelope_bruteforce(
+        env: &DiagnosticEnvelope,
+        source: Option<&str>,
+    ) -> DiagnosticEnvelopeDto {
+        let mut error_count = 0usize;
+        let mut warning_count = 0usize;
+        let mut diagnostics = Vec::with_capacity(env.diagnostics.len());
+        for diag in &env.diagnostics {
+            match diag.severity {
+                Severity::Error => error_count = error_count.saturating_add(1),
+                Severity::Warning => warning_count = warning_count.saturating_add(1),
+                Severity::Note => {}
+            }
+            let code_str = diag.code.as_str();
+            let sev_str = match diag.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                Severity::Note => "note",
+            };
+            let primary_span = diag.primary_span.map(|s| {
+                source.map_or_else(
+                    || SourceSpanDto::from_domain(s),
+                    |src| SourceSpanDto::from_domain_with_source(s, src),
+                )
+            });
+            let labels = diag
+                .labels
+                .iter()
+                .map(|l| DiagnosticLabelDto::from_domain(l, source))
+                .collect();
+            let remediations = diag
+                .remediations
+                .iter()
+                .map(|r| RemediationDto {
+                    message: String::from(r.message.as_str()),
+                    edits: r
+                        .edits
+                        .iter()
+                        .map(|e| TextEditDto::from_domain(e, source))
+                        .collect(),
+                    applicability: String::from(match r.applicability {
+                        FixApplicability::MachineApplicable => "machine_applicable",
+                        FixApplicability::MaybeIncorrect => "maybe_incorrect",
+                    }),
+                })
+                .collect();
+            diagnostics.push(crate::error::sanitize_diagnostic_dto(DiagnosticDto {
+                code: String::from(code_str),
+                hpm_code: format!("HPM-{code_str}"),
+                severity: String::from(sev_str),
+                message: String::from(diag.message.as_str()),
+                primary_span,
+                labels,
+                help: diag.help.as_deref().map(String::from),
+                remediations,
+            }));
+        }
+        DiagnosticEnvelopeDto {
+            schema_version: String::from(env.schema_version.as_str()),
+            diagnostics,
+            error_count,
+            warning_count,
+        }
+    }
+
+    #[test]
+    fn line_index_matches_byte_offset_to_line_col_exhaustively_across_ascii_crlf_empty_and_utf8() {
+        let samples = [
+            "",
+            "\n",
+            "\r\n",
+            "single line without newline",
+            "first\nsecond\nthird\n",
+            "first\r\nsecond\r\nthird\r\n",
+            "a\né€🦀b\nc",
+            "🦀é\n€a\r\n🚀end",
+            "αβγδε\n日本語\n🦀🚀✨\n",
+        ];
+
+        for sample in samples {
+            let index = LineIndex::new(sample);
+            for offset in 0usize..=sample.len().saturating_add(4) {
+                assert_eq!(
+                    index.line_col(offset),
+                    byte_offset_to_line_col(sample, offset),
+                    "LineIndex mismatch at byte offset {offset} for sample {sample:?}"
+                );
+            }
+            assert_eq!(
+                index.line_col(usize::MAX),
+                byte_offset_to_line_col(sample, usize::MAX),
+                "LineIndex mismatch at usize::MAX for sample {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_envelope_dto_500_diags_matches_bruteforce_blake3_bit_exact() {
+        let mut src = String::with_capacity(512 * 1024);
+        let mut env = DiagnosticEnvelope::default();
+        for i in 0usize..500usize {
+            let start = src.len();
+            let _ = write!(
+                src,
+                "position \"pos_{i}\" {{\n  chain = \"base\"\n  protocol = \"aave_v3\"\n  # note {i} café € 🚀\n  base_currency = asset.usdc\n}}\n"
+            );
+            let span_a = SourceSpan::new(
+                FileId(0),
+                u32::try_from(start).expect("u32"),
+                u32::try_from(start + 8).expect("u32"),
+            );
+            let span_b = SourceSpan::new(
+                FileId(0),
+                u32::try_from(start + 24).expect("u32"),
+                u32::try_from(start + 30).expect("u32"),
+            );
+            let span_c = SourceSpan::new(
+                FileId(0),
+                u32::try_from(start + 52).expect("u32"),
+                u32::try_from(start + 58).expect("u32"),
+            );
+            let mut diag = Diagnostic::new(DiagCode::E1001, format!("invalid attr {i}"))
+                .with_span(span_a)
+                .with_label(DiagnosticLabel {
+                    span: span_a,
+                    message: String::from("primary label"),
+                    is_primary: true,
+                })
+                .with_label(DiagnosticLabel {
+                    span: span_b,
+                    message: String::from("secondary label"),
+                    is_primary: false,
+                })
+                .with_help("fix block")
+                .with_remediation(Remediation {
+                    message: String::from("rewrite"),
+                    applicability: FixApplicability::MachineApplicable,
+                    edits: vec![
+                        TextEdit {
+                            span: span_a,
+                            replacement: String::from("ok_a"),
+                        },
+                        TextEdit {
+                            span: span_c,
+                            replacement: String::from("ok_c"),
+                        },
+                    ],
+                });
+            if i % 3 == 1 {
+                diag.severity = Severity::Warning;
+            } else if i % 3 == 2 {
+                diag.severity = Severity::Note;
+            }
+            env.push(diag);
+        }
+
+        let actual = DiagnosticEnvelopeDto::from_domain(&env, Some(src.as_str()));
+        let expected = reference_envelope_bruteforce(&env, Some(src.as_str()));
+        let actual_json = serde_json::to_vec(&actual).expect("serialize actual");
+        let expected_json = serde_json::to_vec(&expected).expect("serialize expected");
+        assert_eq!(
+            blake3::hash(&actual_json),
+            blake3::hash(&expected_json),
+            "500-diagnostic DiagnosticEnvelopeDto JSON BLAKE3 mismatch"
+        );
+        assert_eq!(actual, expected);
+
+        // Also confirm `source = None` and single `DiagnosticDto::from_domain_with_source` parity.
+        let no_src_actual = DiagnosticEnvelopeDto::from_domain(&env, None);
+        let no_src_expected = reference_envelope_bruteforce(&env, None);
+        assert_eq!(no_src_actual, no_src_expected);
+        let first_diag = env.diagnostics.first().expect("first diagnostic");
+        let first_actual = actual.diagnostics.first().expect("first actual dto");
+        assert_eq!(
+            &DiagnosticDto::from_domain_with_source(first_diag, Some(src.as_str())),
+            first_actual
+        );
     }
 }
