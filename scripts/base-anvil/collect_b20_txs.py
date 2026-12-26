@@ -5,7 +5,7 @@ usage: collect_b20_txs.py --rpc URL[,URL...] --out txs.json [--blocks 1500] [--t
 Several endpoints may be given; they are rotated on failure, because public endpoints differ in
 log-range and rate limits. Output feeds replay_diff.py. Read-only.
 """
-import argparse, base64, collections, concurrent.futures as cf, http.client, json, ssl, threading, time, urllib.parse
+import argparse, base64, collections, concurrent.futures as cf, http.client, json, ssl, threading, time, urllib.parse, urllib.request
 
 MAG7 = ["0xb200000000000000000000C2e324d24d7eEcd1fb", "0xb200000000000000000000d9192b6B456483C2E8",
         "0xb2000000000000000000002D0BA3164cc74f58B7", "0xb2000000000000000000008bC8786B856E61707C",
@@ -24,11 +24,18 @@ _STALE_CONN_ERRORS = (
 
 
 class _KeepAlivePool:
-    """Thread-local persistent HTTP/HTTPS keep-alive connection pool (stdlib only)."""
+    """Thread-local persistent HTTP/HTTPS keep-alive connection pool (stdlib only).
+
+    Preserves environment/system proxy discovery (`http_proxy`, `https_proxy`, `all_proxy`,
+    `no_proxy` / `NO_PROXY`, proxy credentials, and HTTPS CONNECT tunneling) by delegating
+    proxied targets to `urllib.request` while keeping direct/bypassed targets on persistent
+    keep-alive `http.client` connections.
+    """
 
     def __init__(self, timeout=60):
         self._timeout = timeout
         self._ssl_ctx = ssl.create_default_context()
+        self._proxies = urllib.request.getproxies()
         self._local = threading.local()
         self._lock = threading.Lock()
         self._all_conns = []
@@ -56,6 +63,24 @@ class _KeepAlivePool:
             self._local.conns = conns
         return conns
 
+    def _proxy_opener_for(self, scheme, hostport):
+        if not self._proxies:
+            return None
+        proxy_url = self._proxies.get(scheme)
+        if not proxy_url:
+            all_proxy = self._proxies.get("all")
+            if all_proxy and (
+                "://" not in all_proxy
+                or urllib.parse.urlsplit(all_proxy).scheme.lower() in ("http", "https")
+            ):
+                proxy_url = all_proxy
+        if not proxy_url or urllib.request.proxy_bypass(hostport):
+            return None
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({scheme: proxy_url}),
+            urllib.request.HTTPSHandler(context=self._ssl_ctx),
+        )
+
     def _open_conn(self, scheme, host, port):
         if scheme == "http":
             conn = http.client.HTTPConnection(host, port, timeout=self._timeout)
@@ -73,6 +98,15 @@ class _KeepAlivePool:
         host = parsed.hostname
         if not host:
             raise ValueError(f"missing hostname in RPC URL: {url!r}")
+        if scheme not in ("http", "https"):
+            raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
+        hostport = parsed.netloc.rsplit("@", 1)[-1]
+        proxy_opener = self._proxy_opener_for(scheme, hostport)
+        if proxy_opener is not None:
+            req = urllib.request.Request(url, data=body, headers=headers)
+            with proxy_opener.open(req, timeout=self._timeout) as resp:
+                return json.loads(resp.read())
+
         port = parsed.port or (443 if scheme == "https" else 80)
         target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         req_headers = dict(headers)
