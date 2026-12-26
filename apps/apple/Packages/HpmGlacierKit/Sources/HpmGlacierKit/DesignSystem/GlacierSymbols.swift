@@ -100,7 +100,7 @@ struct GlacierGlyphTile: Sendable {
 final class GlacierGlyphTileCache {
     static let shared = GlacierGlyphTileCache()
 
-    static let maxCachedPixelSide: Int = 256
+    nonisolated static let maxCachedPixelSide: Int = 256
 
     let maxEntries: Int
     private var entries: [GlacierGlyphTileKey: GlacierGlyphTile] = [:]
@@ -131,7 +131,7 @@ final class GlacierGlyphTileCache {
         entries.count
     }
 
-    static func canonicalBitPattern(_ value: CGFloat) -> UInt64 {
+    nonisolated static func canonicalBitPattern(_ value: CGFloat) -> UInt64 {
         let d = Double(value)
         return (d == 0 ? 0.0 : d).bitPattern
     }

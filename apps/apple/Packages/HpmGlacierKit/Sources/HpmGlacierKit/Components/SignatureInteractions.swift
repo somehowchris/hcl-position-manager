@@ -281,7 +281,7 @@ public struct HoldToArmButton: View {
         Self.normalizeFingerprintChars(fingerprintHex6, count: GlacierMotion.holdToArmCharCount)
     }
 
-    static func normalizeFingerprintChars(_ raw: String, count: Int = GlacierMotion.holdToArmCharCount) -> [Character] {
+    nonisolated static func normalizeFingerprintChars(_ raw: String, count: Int = GlacierMotion.holdToArmCharCount) -> [Character] {
         guard count > 0 else { return [] }
         let utf8 = raw.utf8
         var isAllAscii = true
