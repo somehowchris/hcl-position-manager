@@ -9,10 +9,13 @@
 //! - Zero `unsafe`, zero `dyn`, zero non-test `unwrap`/`expect`/`panic!`/`as`, zero `indexing_slicing`.
 //! - Every blocking socket operation is executed off the UI thread inside `tokio::task::spawn_blocking`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hpm_app_core::engine::{
     HistoryPointInput, HistoryQueryResultPayload, LiveFleetRowInput, LiveSnapshotPayload,
@@ -27,6 +30,7 @@ use hpm_app_core::{
     StatusTone, Wave1ResimReceipt, abbreviate_hex_id, is_valid_canonical_b256_hex,
     is_valid_evm_address,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -36,13 +40,86 @@ pub const HPM_SESSION_TOKEN_ENV: &str = "HPM_SESSION_TOKEN";
 /// Environment variable providing an optional self-hosted `eRPC` base URL for on-chain nonce queries.
 pub const HPM_ERPC_URL_ENV: &str = "HPM_ERPC_URL";
 
+/// Initial bounded exponential backoff delay (ms) before reconnecting a dropped SSE stream.
+pub const SSE_RECONNECT_INITIAL_BACKOFF_MS: u64 = 250;
+
+/// Maximum bounded exponential backoff delay (ms) between SSE stream reconnect attempts.
+pub const SSE_RECONNECT_MAX_BACKOFF_MS: u64 = 10_000;
+
 /// Upper bound on any HTTP response body read from local `hpm serve` (`8 MiB`).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const LONG_READ_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(test)]
 const SSE_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SSE_STREAM_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(55);
+const POOL_MAX_IDLE_PER_HOST: usize = 4;
+
+struct PooledConn {
+    reader: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
+type ConnPoolMap = HashMap<(String, u16), Vec<PooledConn>>;
+
+static HTTP_POOL: LazyLock<Mutex<ConnPoolMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn checkout_pooled_conn(url: &ParsedHttpUrl) -> Option<BufReader<TcpStream>> {
+    let key = (url.socket_host().to_owned(), url.port);
+    let mut guard = HTTP_POOL.lock();
+    let bucket = guard.get_mut(&key)?;
+    while let Some(conn) = bucket.pop() {
+        if conn.last_used.elapsed() < POOL_IDLE_TTL {
+            return Some(conn.reader);
+        }
+    }
+    None
+}
+
+fn checkin_pooled_conn(url: &ParsedHttpUrl, reader: BufReader<TcpStream>) {
+    let key = (url.socket_host().to_owned(), url.port);
+    let mut guard = HTTP_POOL.lock();
+    let bucket = guard.entry(key).or_default();
+    bucket.retain(|c| c.last_used.elapsed() < POOL_IDLE_TTL);
+    if bucket.len() < POOL_MAX_IDLE_PER_HOST {
+        bucket.push(PooledConn {
+            reader,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+/// Lifecycle signals emitted by the persistent streaming `GET /v1/events` SSE subscription.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SseStreamSignal {
+    /// Connected (or reconnected) to self-hosted `hpm serve`'s `GET /v1/events`.
+    Connected,
+    /// A single parsed SSE event frame arrived immediately from the open stream.
+    Event(SseParsedEvent),
+    /// The SSE stream dropped or failed to connect; client will reconnect after `backoff_ms`.
+    Disconnected {
+        /// Human-readable transport/protocol reason.
+        reason: String,
+        /// Bounded exponential backoff delay before the next reconnect attempt.
+        backoff_ms: u64,
+    },
+}
+
+/// RAII cancellation handle shutting down a persistent SSE stream worker thread on drop.
+#[derive(Debug)]
+pub struct SseStreamStopHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for SseStreamStopHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
 
 /// Typed error emitted by the self-hosted `hpm serve` HTTP/SSE client.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -248,6 +325,7 @@ pub struct SseParsedEvent {
 }
 
 /// Result of one bounded SSE poll step on `GET /v1/events`.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SsePollResult {
     /// Parsed events delivered during this poll window.
@@ -318,6 +396,157 @@ fn connect_stream(url: &ParsedHttpUrl, read_timeout: Duration) -> Result<TcpStre
     Ok(stream)
 }
 
+enum HttpAttemptError {
+    RetryableStale(BackendError),
+    Fatal(BackendError),
+}
+
+impl HttpAttemptError {
+    fn into_backend(self) -> BackendError {
+        match self {
+            Self::RetryableStale(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
+fn is_stale_socket_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn send_http_once(
+    reader: &mut BufReader<TcpStream>,
+    url: &ParsedHttpUrl,
+    req_headers: &[u8],
+    body_json: Option<&[u8]>,
+    full_path: &str,
+    read_timeout: Duration,
+) -> Result<(HttpResponse, bool), HttpAttemptError> {
+    let endpoint = url.endpoint_display();
+    let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
+    let _ = reader.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
+
+    if let Err(err) = reader.get_mut().write_all(req_headers) {
+        let be = BackendError::Transport {
+            endpoint,
+            detail: err.to_string(),
+        };
+        return Err(if is_stale_socket_io(&err) {
+            HttpAttemptError::RetryableStale(be)
+        } else {
+            HttpAttemptError::Fatal(be)
+        });
+    }
+    if let Some(body) = body_json
+        && let Err(err) = reader.get_mut().write_all(body)
+    {
+        let be = BackendError::Transport {
+            endpoint,
+            detail: err.to_string(),
+        };
+        return Err(if is_stale_socket_io(&err) {
+            HttpAttemptError::RetryableStale(be)
+        } else {
+            HttpAttemptError::Fatal(be)
+        });
+    }
+    let _ = reader.get_mut().flush();
+
+    let mut status_line = String::new();
+    let n = match reader.read_line(&mut status_line) {
+        Ok(n) => n,
+        Err(err) => {
+            let be = BackendError::Transport {
+                endpoint,
+                detail: err.to_string(),
+            };
+            return Err(if is_stale_socket_io(&err) {
+                HttpAttemptError::RetryableStale(be)
+            } else {
+                HttpAttemptError::Fatal(be)
+            });
+        }
+    };
+    if n == 0 {
+        return Err(HttpAttemptError::RetryableStale(BackendError::Protocol {
+            path: full_path.to_owned(),
+            detail: "connection closed before HTTP status line".to_owned(),
+        }));
+    }
+    let status = parse_status_code(&status_line).ok_or_else(|| {
+        HttpAttemptError::Fatal(BackendError::Protocol {
+            path: full_path.to_owned(),
+            detail: format!("malformed HTTP status line `{}`", status_line.trim()),
+        })
+    })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut server_close = false;
+    loop {
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line).map_err(|err| {
+            HttpAttemptError::Fatal(BackendError::Transport {
+                endpoint: endpoint.clone(),
+                detail: err.to_string(),
+            })
+        })?;
+        if bytes == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if lower == "content-length" {
+                content_length = v.parse::<usize>().ok();
+            } else if lower == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if lower == "connection" && v.to_ascii_lowercase().contains("close") {
+                server_close = true;
+            }
+        }
+    }
+
+    let (body, framed) = if is_chunked {
+        let b = read_chunked_body(reader, full_path).map_err(HttpAttemptError::Fatal)?;
+        (b, true)
+    } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BYTES {
+            return Err(HttpAttemptError::Fatal(BackendError::Protocol {
+                path: full_path.to_owned(),
+                detail: format!("response exceeds {MAX_RESPONSE_BYTES} byte limit"),
+            }));
+        }
+        let mut buf = vec![0_u8; len];
+        reader.read_exact(&mut buf).map_err(|err| {
+            HttpAttemptError::Fatal(BackendError::Transport {
+                endpoint,
+                detail: err.to_string(),
+            })
+        })?;
+        (buf, true)
+    } else if status == 204 || status == 304 {
+        (Vec::new(), true)
+    } else {
+        let mut buf = Vec::new();
+        let mut limited = reader.take(u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX));
+        limited.read_to_end(&mut buf).map_err(|err| {
+            HttpAttemptError::Fatal(BackendError::Transport {
+                endpoint,
+                detail: err.to_string(),
+            })
+        })?;
+        (buf, false)
+    };
+
+    Ok((HttpResponse { status, body }, framed && !server_close))
+}
+
 fn http_request(
     url: &ParsedHttpUrl,
     method: &str,
@@ -325,16 +554,32 @@ fn http_request(
     body_json: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse, BackendError> {
-    let full_path = url.full_path(path_suffix);
-    let mut stream = connect_stream(url, READ_TIMEOUT)?;
-    let endpoint = url.endpoint_display();
+    http_request_with_timeout(
+        url,
+        method,
+        path_suffix,
+        body_json,
+        extra_headers,
+        READ_TIMEOUT,
+    )
+}
 
-    let mut req = String::new();
+fn http_request_with_timeout(
+    url: &ParsedHttpUrl,
+    method: &str,
+    path_suffix: &str,
+    body_json: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+    read_timeout: Duration,
+) -> Result<HttpResponse, BackendError> {
+    let full_path = url.full_path(path_suffix);
+
+    let mut req = String::with_capacity(256);
     let _ = write!(req, "{method} {full_path} HTTP/1.1\r\n");
     let _ = write!(req, "Host: {}\r\n", url.host_header());
     req.push_str("User-Agent: hpm-desktop/0.1.0\r\n");
     req.push_str("Accept: application/json\r\n");
-    req.push_str("Connection: close\r\n");
+    req.push_str("Connection: keep-alive\r\n");
     if let Some(tok) = session_token_from_env() {
         let _ = write!(req, "X-HPM-Session: {tok}\r\n");
     }
@@ -347,95 +592,49 @@ fn http_request(
     }
     req.push_str("\r\n");
 
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|err| BackendError::Transport {
-            endpoint: endpoint.clone(),
-            detail: err.to_string(),
-        })?;
-    if let Some(body) = body_json {
-        stream
-            .write_all(body)
-            .map_err(|err| BackendError::Transport {
-                endpoint: endpoint.clone(),
-                detail: err.to_string(),
-            })?;
-    }
-    let _ = stream.flush();
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|err| BackendError::Transport {
-            endpoint: endpoint.clone(),
-            detail: err.to_string(),
-        })?;
-    if n == 0 {
-        return Err(BackendError::Protocol {
-            path: full_path,
-            detail: "connection closed before HTTP status line".to_owned(),
-        });
-    }
-    let status = parse_status_code(&status_line).ok_or_else(|| BackendError::Protocol {
-        path: full_path.clone(),
-        detail: format!("malformed HTTP status line `{}`", status_line.trim()),
-    })?;
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    loop {
-        let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|err| BackendError::Transport {
-                endpoint: endpoint.clone(),
-                detail: err.to_string(),
-            })?;
-        if bytes == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
-            let v = val.trim();
-            if lower == "content-length" {
-                content_length = v.parse::<usize>().ok();
-            } else if lower == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+    // 1. Try reusing a warm keep-alive socket from the per-host pool (transparently retrying once
+    //    on a fresh connection if the idle socket was closed by the peer before status line).
+    if let Some(mut pooled_reader) = checkout_pooled_conn(url) {
+        match send_http_once(
+            &mut pooled_reader,
+            url,
+            req.as_bytes(),
+            body_json,
+            &full_path,
+            read_timeout,
+        ) {
+            Ok((resp, can_reuse)) => {
+                if can_reuse {
+                    checkin_pooled_conn(url, pooled_reader);
+                }
+                return Ok(resp);
             }
+            Err(HttpAttemptError::RetryableStale(_)) => {
+                // Idle connection closed by peer; fall through to open a fresh connection once.
+            }
+            Err(HttpAttemptError::Fatal(err)) => return Err(err),
         }
     }
 
-    let body = if is_chunked {
-        read_chunked_body(&mut reader, &full_path)?
-    } else if let Some(len) = content_length {
-        if len > MAX_RESPONSE_BYTES {
-            return Err(BackendError::Protocol {
-                path: full_path,
-                detail: format!("response exceeds {MAX_RESPONSE_BYTES} byte limit"),
-            });
+    // 2. Open a fresh TCP connection and return it to the pool when response framing allows reuse.
+    let stream = connect_stream(url, read_timeout)?;
+    let mut reader = BufReader::new(stream);
+    match send_http_once(
+        &mut reader,
+        url,
+        req.as_bytes(),
+        body_json,
+        &full_path,
+        read_timeout,
+    ) {
+        Ok((resp, can_reuse)) => {
+            if can_reuse {
+                checkin_pooled_conn(url, reader);
+            }
+            Ok(resp)
         }
-        let mut buf = vec![0_u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|err| BackendError::Transport {
-                endpoint,
-                detail: err.to_string(),
-            })?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        let mut limited = reader.take(u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX));
-        limited
-            .read_to_end(&mut buf)
-            .map_err(|err| BackendError::Transport {
-                endpoint,
-                detail: err.to_string(),
-            })?;
-        buf
-    };
-
-    Ok(HttpResponse { status, body })
+        Err(err) => Err(err.into_backend()),
+    }
 }
 
 fn parse_status_code(line: &str) -> Option<u16> {
@@ -467,9 +666,15 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, 
                 detail: format!("invalid chunk size `{hex_part}`"),
             })?;
         if chunk_len == 0 {
-            // Drain trailing CRLF/trailers.
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            // Drain trailing headers & final CRLF cleanly so keep-alive framing stays aligned.
+            loop {
+                let mut trailer = String::new();
+                match reader.read_line(&mut trailer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
@@ -882,10 +1087,24 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 }
 
 /// Fetch live portfolio positions (`GET /v1/positions`) and tracked sagas (`GET /v1/sagas`)
-/// from self-hosted `hpm serve`.
+/// concurrently over pooled HTTP/1.1 keep-alive connections from self-hosted `hpm serve`.
 pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
-    let pos_resp = http_request(&url, "GET", "/v1/positions", None, &[])?;
+    let (pos_res, sagas_res) = std::thread::scope(|scope| {
+        let sagas_handle = scope
+            .spawn(|| http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT));
+        let pos_res =
+            http_request_with_timeout(&url, "GET", "/v1/positions", None, &[], READ_TIMEOUT);
+        let sagas_res = sagas_handle.join().unwrap_or_else(|_| {
+            Err(BackendError::Transport {
+                endpoint: url.endpoint_display(),
+                detail: "sagas fetch worker exited unexpectedly".to_owned(),
+            })
+        });
+        (pos_res, sagas_res)
+    });
+
+    let pos_resp = pos_res?;
     ensure_success(&pos_resp, "/v1/positions")?;
     let snap: PortfolioSnapshotWire =
         serde_json::from_slice(&pos_resp.body).map_err(|err| BackendError::Protocol {
@@ -896,7 +1115,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
     let mut fleet_rows = Vec::new();
     flatten_positions(&snap.positions, &mut fleet_rows);
 
-    let sagas = match http_request(&url, "GET", "/v1/sagas", None, &[]) {
+    let sagas = match sagas_res {
         Ok(sr) if (200..300).contains(&sr.status) => {
             serde_json::from_slice::<SagaListWire>(&sr.body)
                 .map_or_default(|l| l.sagas.into_iter().map(convert_saga_wire).collect())
@@ -961,7 +1180,14 @@ pub fn simulate_strategy(
         path: "/v1/simulate".to_owned(),
         detail: err.to_string(),
     })?;
-    let resp = http_request(&url, "POST", "/v1/simulate", Some(&body), &[])?;
+    let resp = http_request_with_timeout(
+        &url,
+        "POST",
+        "/v1/simulate",
+        Some(&body),
+        &[],
+        LONG_READ_TIMEOUT,
+    )?;
     ensure_success(&resp, "/v1/simulate")?;
     let sim: SimulateRespWire =
         serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
@@ -994,7 +1220,14 @@ pub fn simulate_sentinel_exit(
         path: "/v1/sentinel/exit/simulate".to_owned(),
         detail: err.to_string(),
     })?;
-    let resp = http_request(&url, "POST", "/v1/sentinel/exit/simulate", Some(&body), &[])?;
+    let resp = http_request_with_timeout(
+        &url,
+        "POST",
+        "/v1/sentinel/exit/simulate",
+        Some(&body),
+        &[],
+        LONG_READ_TIMEOUT,
+    )?;
     ensure_success(&resp, "/v1/sentinel/exit/simulate")?;
     let sim: SimulateRespWire =
         serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
@@ -1065,8 +1298,14 @@ fn convert_simulate_response(
             approval_digest: &sim.approval_digest,
             certificate: cert_wire,
             digest_confirmation_suffix: suffix_opt,
-        }) && let Ok(exec_resp) = http_request(url, "POST", "/v1/execute", Some(&exec_body), &[])
-            && (200..300).contains(&exec_resp.status)
+        }) && let Ok(exec_resp) = http_request_with_timeout(
+            url,
+            "POST",
+            "/v1/execute",
+            Some(&exec_body),
+            &[],
+            LONG_READ_TIMEOUT,
+        ) && (200..300).contains(&exec_resp.status)
             && let Ok(parsed_exec) = serde_json::from_slice::<ExecuteRespWire>(&exec_resp.body)
             && let Some(tx) = parsed_exec.unsigned_transactions.first()
         {
@@ -1183,7 +1422,14 @@ pub fn fetch_history_analytics(
         path: "/v1/analyze".to_owned(),
         detail: err.to_string(),
     })?;
-    let resp = http_request(&url, "POST", "/v1/analyze", Some(&req_body), &[])?;
+    let resp = http_request_with_timeout(
+        &url,
+        "POST",
+        "/v1/analyze",
+        Some(&req_body),
+        &[],
+        LONG_READ_TIMEOUT,
+    )?;
     ensure_success(&resp, "/v1/analyze")?;
     let parsed: AnalyzeRespWire =
         serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
@@ -1284,7 +1530,7 @@ pub fn request_wave1_resimulation(
         path: path.clone(),
         detail: err.to_string(),
     })?;
-    let resp = http_request(&url, "POST", &path, Some(&body), &[])?;
+    let resp = http_request_with_timeout(&url, "POST", &path, Some(&body), &[], LONG_READ_TIMEOUT)?;
     ensure_success(&resp, &path)?;
     serde_json::from_slice::<Wave1ResimReceipt>(&resp.body).map_err(|err| BackendError::Protocol {
         path,
@@ -1404,7 +1650,492 @@ fn query_erpc_pending_nonce(rpc_url: &str, submitter: &str) -> Result<u64, Backe
     })
 }
 
+/// Spawn a persistent background SSE stream connected to `GET /v1/events` with bounded
+/// exponential-backoff reconnection and automatic `Last-Event-ID` cursor persistence.
+///
+/// Dropping the returned [`SseStreamStopHandle`] cleanly stops the background reader thread.
+#[must_use]
+pub fn spawn_sse_stream_channel(
+    api_base_url: String,
+    cursor: Arc<Mutex<Option<String>>>,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<SseStreamSignal>,
+    SseStreamStopHandle,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let init_ms = initial_backoff_ms.max(10);
+    let max_ms = max_backoff_ms.max(init_ms);
+
+    let tx_worker = tx.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("hpm-sse-stream".to_owned())
+        .spawn(move || {
+            run_persistent_sse_loop(
+                &api_base_url,
+                &cursor,
+                init_ms,
+                max_ms,
+                &tx_worker,
+                &stop_worker,
+            );
+        });
+    if let Err(err) = spawn_res {
+        let _ = tx.send(SseStreamSignal::Disconnected {
+            reason: format!("failed to spawn SSE worker thread: {err}"),
+            backoff_ms: max_ms,
+        });
+    }
+
+    (rx, SseStreamStopHandle { stop })
+}
+
+fn sleep_interruptible(total_ms: u64, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(25)));
+    }
+    stop.load(Ordering::Acquire)
+}
+
+fn run_persistent_sse_loop(
+    api_base_url: &str,
+    cursor: &Arc<Mutex<Option<String>>>,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+    tx: &tokio::sync::mpsc::UnboundedSender<SseStreamSignal>,
+    stop: &AtomicBool,
+) {
+    let Ok(url) = ParsedHttpUrl::parse(api_base_url) else {
+        let _ = tx.send(SseStreamSignal::Disconnected {
+            reason: format!("invalid SSE backend URL `{api_base_url}`"),
+            backoff_ms: max_backoff_ms,
+        });
+        return;
+    };
+
+    let mut backoff_ms = initial_backoff_ms;
+    while !stop.load(Ordering::Acquire) && !tx.is_closed() {
+        let last_id = cursor.lock().clone();
+        match stream_sse_once(&url, last_id.as_deref(), cursor, tx, stop) {
+            SseSessionEnd::Stopped => break,
+            SseSessionEnd::Dropped {
+                reason,
+                delivered_any,
+            } => {
+                if delivered_any {
+                    backoff_ms = initial_backoff_ms;
+                }
+                if stop.load(Ordering::Acquire) || tx.is_closed() {
+                    break;
+                }
+                if tx
+                    .send(SseStreamSignal::Disconnected { reason, backoff_ms })
+                    .is_err()
+                {
+                    break;
+                }
+                if sleep_interruptible(backoff_ms, stop) {
+                    break;
+                }
+                backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
+            }
+        }
+    }
+}
+
+enum SseSessionEnd {
+    Stopped,
+    Dropped { reason: String, delivered_any: bool },
+}
+
+fn stream_sse_once(
+    url: &ParsedHttpUrl,
+    last_event_id: Option<&str>,
+    cursor: &Arc<Mutex<Option<String>>>,
+    tx: &tokio::sync::mpsc::UnboundedSender<SseStreamSignal>,
+    stop: &AtomicBool,
+) -> SseSessionEnd {
+    let full_path = url.full_path("/v1/events");
+    let mut stream = match connect_stream(url, SSE_STREAM_POLL_TIMEOUT) {
+        Ok(s) => s,
+        Err(err) => {
+            return SseSessionEnd::Dropped {
+                reason: err.to_string(),
+                delivered_any: false,
+            };
+        }
+    };
+
+    let mut req = String::with_capacity(256);
+    let _ = write!(req, "GET {full_path} HTTP/1.1\r\n");
+    let _ = write!(req, "Host: {}\r\n", url.host_header());
+    req.push_str("User-Agent: hpm-desktop/0.1.0\r\n");
+    req.push_str("Accept: text/event-stream\r\n");
+    req.push_str("Cache-Control: no-cache\r\n");
+    req.push_str("Connection: keep-alive\r\n");
+    if let Some(tok) = session_token_from_env() {
+        let _ = write!(req, "X-HPM-Session: {tok}\r\n");
+    }
+    if let Some(id) = last_event_id
+        && !id.trim().is_empty()
+        && !id.bytes().any(|b| b == b'\r' || b == b'\n')
+    {
+        let _ = write!(req, "Last-Event-ID: {}\r\n", id.trim());
+    }
+    req.push_str("\r\n");
+
+    if let Err(err) = stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        return SseSessionEnd::Dropped {
+            reason: err.to_string(),
+            delivered_any: false,
+        };
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let header_deadline = Instant::now() + READ_TIMEOUT;
+    loop {
+        if stop.load(Ordering::Acquire) || tx.is_closed() {
+            return SseSessionEnd::Stopped;
+        }
+        match reader.read_line(&mut status_line) {
+            Ok(0) => {
+                return SseSessionEnd::Dropped {
+                    reason: "SSE stream closed before HTTP status line".to_owned(),
+                    delivered_any: false,
+                };
+            }
+            Ok(_) if status_line.ends_with('\n') => break,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= header_deadline {
+                    return SseSessionEnd::Dropped {
+                        reason: "timed out awaiting SSE HTTP status line".to_owned(),
+                        delivered_any: false,
+                    };
+                }
+            }
+            Err(err) => {
+                return SseSessionEnd::Dropped {
+                    reason: err.to_string(),
+                    delivered_any: false,
+                };
+            }
+        }
+    }
+
+    let Some(status) = parse_status_code(&status_line) else {
+        return SseSessionEnd::Dropped {
+            reason: format!("malformed SSE status `{}`", status_line.trim()),
+            delivered_any: false,
+        };
+    };
+    if !(200..300).contains(&status) {
+        return SseSessionEnd::Dropped {
+            reason: format!("SSE HTTP {status} on {full_path}"),
+            delivered_any: false,
+        };
+    }
+
+    let mut is_chunked = false;
+    let mut hdr_line = String::new();
+    loop {
+        if stop.load(Ordering::Acquire) || tx.is_closed() {
+            return SseSessionEnd::Stopped;
+        }
+        match reader.read_line(&mut hdr_line) {
+            Ok(0) => {
+                return SseSessionEnd::Dropped {
+                    reason: "SSE stream closed during response headers".to_owned(),
+                    delivered_any: false,
+                };
+            }
+            Ok(_) if hdr_line.ends_with('\n') => {
+                if hdr_line == "\r\n" || hdr_line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr_line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+                hdr_line.clear();
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= header_deadline {
+                    return SseSessionEnd::Dropped {
+                        reason: "timed out awaiting SSE response headers".to_owned(),
+                        delivered_any: false,
+                    };
+                }
+            }
+            Err(err) => {
+                return SseSessionEnd::Dropped {
+                    reason: err.to_string(),
+                    delivered_any: false,
+                };
+            }
+        }
+    }
+
+    if tx.send(SseStreamSignal::Connected).is_err() {
+        return SseSessionEnd::Stopped;
+    }
+
+    let mut delivered_any = false;
+    let mut cur_id: Option<String> = None;
+    let mut cur_event = String::new();
+    let mut cur_data = String::new();
+    let mut line_decoder = SseStreamLineDecoder::new(is_chunked);
+
+    loop {
+        if stop.load(Ordering::Acquire) || tx.is_closed() {
+            return SseSessionEnd::Stopped;
+        }
+        match line_decoder.next_line(&mut reader) {
+            SseLineRead::Timeout => {}
+            SseLineRead::Line(raw_line) => {
+                let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    if let Some(ev) = take_sse_frame(&mut cur_id, &mut cur_event, &mut cur_data) {
+                        if let Some(ref id) = ev.id {
+                            *cursor.lock() = Some(id.clone());
+                        }
+                        delivered_any = true;
+                        if tx.send(SseStreamSignal::Event(ev)).is_err() {
+                            return SseSessionEnd::Stopped;
+                        }
+                    }
+                    continue;
+                }
+                if trimmed.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("id:") {
+                    cur_id = Some(rest.trim().to_owned());
+                } else if let Some(rest) = trimmed.strip_prefix("event:") {
+                    rest.trim().clone_into(&mut cur_event);
+                } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                    if !cur_data.is_empty() {
+                        cur_data.push('\n');
+                    }
+                    cur_data.push_str(rest.trim_start());
+                }
+            }
+            SseLineRead::Eof(reason) => {
+                if let Some(ev) = take_sse_frame(&mut cur_id, &mut cur_event, &mut cur_data) {
+                    if let Some(ref id) = ev.id {
+                        *cursor.lock() = Some(id.clone());
+                    }
+                    delivered_any = true;
+                    let _ = tx.send(SseStreamSignal::Event(ev));
+                }
+                return SseSessionEnd::Dropped {
+                    reason,
+                    delivered_any,
+                };
+            }
+        }
+    }
+}
+
+enum SseLineRead {
+    Line(String),
+    Timeout,
+    Eof(String),
+}
+
+struct SseStreamLineDecoder {
+    is_chunked: bool,
+    partial_line: String,
+    chunk_rem: usize,
+    awaiting_chunk_crlf: bool,
+    chunk_hdr_buf: String,
+    decoded_bytes: Vec<u8>,
+}
+
+impl SseStreamLineDecoder {
+    const fn new(is_chunked: bool) -> Self {
+        Self {
+            is_chunked,
+            partial_line: String::new(),
+            chunk_rem: 0,
+            awaiting_chunk_crlf: false,
+            chunk_hdr_buf: String::new(),
+            decoded_bytes: Vec::new(),
+        }
+    }
+
+    fn next_line<R: BufRead>(&mut self, reader: &mut R) -> SseLineRead {
+        if !self.is_chunked {
+            return match reader.read_line(&mut self.partial_line) {
+                Ok(0) => {
+                    if self.partial_line.is_empty() {
+                        SseLineRead::Eof("SSE stream closed by server".to_owned())
+                    } else {
+                        SseLineRead::Line(std::mem::take(&mut self.partial_line))
+                    }
+                }
+                Ok(_) if self.partial_line.ends_with('\n') => {
+                    SseLineRead::Line(std::mem::take(&mut self.partial_line))
+                }
+                Ok(_) => SseLineRead::Timeout,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    SseLineRead::Timeout
+                }
+                Err(err) => SseLineRead::Eof(err.to_string()),
+            };
+        }
+
+        // Chunked HTTP/1.1 streaming SSE decoder
+        loop {
+            if let Some(nl_pos) = self.decoded_bytes.iter().position(|&b| b == b'\n') {
+                let tail = self.decoded_bytes.split_off(nl_pos + 1);
+                let line_bytes = std::mem::replace(&mut self.decoded_bytes, tail);
+                return SseLineRead::Line(String::from_utf8_lossy(&line_bytes).into_owned());
+            }
+
+            if self.awaiting_chunk_crlf {
+                match reader.read_line(&mut self.chunk_hdr_buf) {
+                    Ok(0) => return SseLineRead::Eof("chunked SSE stream ended".to_owned()),
+                    Ok(_) if self.chunk_hdr_buf.ends_with('\n') => {
+                        self.chunk_hdr_buf.clear();
+                        self.awaiting_chunk_crlf = false;
+                    }
+                    Ok(_) => return SseLineRead::Timeout,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return SseLineRead::Timeout;
+                    }
+                    Err(err) => return SseLineRead::Eof(err.to_string()),
+                }
+            }
+
+            if self.chunk_rem == 0 {
+                match reader.read_line(&mut self.chunk_hdr_buf) {
+                    Ok(0) => return SseLineRead::Eof("chunked SSE stream closed".to_owned()),
+                    Ok(_) if self.chunk_hdr_buf.ends_with('\n') => {
+                        let hex_part = self
+                            .chunk_hdr_buf
+                            .trim()
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let parsed = usize::from_str_radix(&hex_part, 16);
+                        self.chunk_hdr_buf.clear();
+                        match parsed {
+                            Ok(0) => {
+                                return SseLineRead::Eof(
+                                    "chunked SSE stream terminated cleanly".to_owned(),
+                                );
+                            }
+                            Ok(n) => self.chunk_rem = n,
+                            Err(_) => {
+                                return SseLineRead::Eof(format!(
+                                    "malformed SSE chunk size `{hex_part}`"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(_) => return SseLineRead::Timeout,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return SseLineRead::Timeout;
+                    }
+                    Err(err) => return SseLineRead::Eof(err.to_string()),
+                }
+            }
+
+            let want = self.chunk_rem.min(4096);
+            let mut buf = [0_u8; 4096];
+            let Some(slice) = buf.get_mut(..want) else {
+                return SseLineRead::Eof("chunk buffer slice error".to_owned());
+            };
+            match reader.read(slice) {
+                Ok(0) => return SseLineRead::Eof("chunked SSE stream truncated".to_owned()),
+                Ok(n) => {
+                    if let Some(read_bytes) = slice.get(..n) {
+                        self.decoded_bytes.extend_from_slice(read_bytes);
+                    }
+                    self.chunk_rem = self.chunk_rem.saturating_sub(n);
+                    if self.chunk_rem == 0 {
+                        self.awaiting_chunk_crlf = true;
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return SseLineRead::Timeout;
+                }
+                Err(err) => return SseLineRead::Eof(err.to_string()),
+            }
+        }
+    }
+}
+
+fn take_sse_frame(
+    cur_id: &mut Option<String>,
+    cur_event: &mut String,
+    cur_data: &mut String,
+) -> Option<SseParsedEvent> {
+    if cur_event.is_empty() && cur_data.is_empty() {
+        return None;
+    }
+    let ev_name = if cur_event.is_empty() {
+        "message".to_owned()
+    } else {
+        std::mem::take(cur_event)
+    };
+    Some(SseParsedEvent {
+        id: cur_id.take(),
+        event: ev_name,
+        data: std::mem::take(cur_data),
+    })
+}
+
 /// Poll one bounded batch of Server-Sent Events from `GET /v1/events` with optional `Last-Event-ID`.
+#[cfg(test)]
 pub fn poll_sse_events(
     api_base_url: &str,
     last_event_id: Option<&str>,
@@ -1549,6 +2280,7 @@ pub fn poll_sse_events(
     })
 }
 
+#[cfg(test)]
 fn flush_sse_frame(
     cur_id: &mut Option<String>,
     cur_event: &mut String,
@@ -1779,7 +2511,7 @@ mod tests {
 
     use super::*;
 
-    fn read_full_http_request(sock: &mut std::net::TcpStream) {
+    fn read_full_http_request(sock: &mut std::net::TcpStream) -> String {
         let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
         let mut received = Vec::new();
         let mut chunk = [0_u8; 1024];
@@ -1819,6 +2551,7 @@ mod tests {
                 break;
             }
         }
+        String::from_utf8_lossy(&received).into_owned()
     }
 
     fn spawn_one_shot_http_server(
@@ -1826,23 +2559,43 @@ mod tests {
     ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
         let port = listener.local_addr().expect("local_addr").port();
+        let remaining = Arc::new(Mutex::new(responses));
         let handle = thread::spawn(move || {
-            for (_expected_prefix, raw_http) in responses {
+            let total = remaining.lock().len();
+            let mut workers = Vec::with_capacity(total);
+            for _ in 0..total {
                 if let Ok((mut sock, _)) = listener.accept() {
-                    // Drain the complete request (headers + Content-Length body) before replying so
-                    // Windows Winsock never emits TCP RST on drop with unread bytes in the buffer.
-                    read_full_http_request(&mut sock);
-                    let _ = sock.write_all(raw_http.as_bytes());
-                    let _ = sock.flush();
-                    let _ = sock.shutdown(std::net::Shutdown::Write);
-                    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut drain = [0_u8; 64];
-                    while let Ok(n) = sock.read(&mut drain) {
-                        if n == 0 {
-                            break;
+                    let rem = Arc::clone(&remaining);
+                    workers.push(thread::spawn(move || {
+                        let req_raw = read_full_http_request(&mut sock);
+                        let req_line = req_raw.lines().next().unwrap_or("");
+                        let raw_http = {
+                            let mut guard = rem.lock();
+                            let pos = guard
+                                .iter()
+                                .position(|(prefix, _)| req_line.starts_with(prefix))
+                                .unwrap_or(0);
+                            if pos < guard.len() {
+                                guard.remove(pos).1
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                            }
+                        };
+                        let _ = sock.write_all(raw_http.as_bytes());
+                        let _ = sock.flush();
+                        let _ = sock.shutdown(std::net::Shutdown::Write);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut drain = [0_u8; 64];
+                        while let Ok(n) = sock.read(&mut drain) {
+                            if n == 0 {
+                                break;
+                            }
                         }
-                    }
+                    }));
                 }
+            }
+            for w in workers {
+                let _ = w.join();
             }
         });
         (format!("http://127.0.0.1:{port}"), handle)
@@ -1985,5 +2738,187 @@ mod tests {
             1_795_876_210_000,
         );
         assert_eq!(obs.wallet_feedback, WalletFeedback::None);
+    }
+
+    #[test]
+    fn keep_alive_pool_reuses_connections_across_concurrent_snapshot_fetches() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive mock");
+        let port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let _ = listener.set_nonblocking(true);
+
+        let pos_body = r#"{"schema_version":"1.0.0","owner":"0x1111000000000000000000000000000000001111","base_currency":"8453:USDC","block_refs":[{"chain":"base","chain_id":8453,"number":54218499,"hash":"0x8f4c0000000000000000000000000000000000000000000000000000000057e3","timestamp":1795876200}],"observed_unix_ms":1795876200000,"positions":[]}"#;
+        let sagas_body = r#"{"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#;
+
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !done_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        accepted_srv.fetch_add(1, Ordering::SeqCst);
+                        let done_w = Arc::clone(&done_srv);
+                        workers.push(thread::spawn(move || {
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = Vec::new();
+                            let mut chunk = [0_u8; 2048];
+                            while !done_w.load(Ordering::Acquire) {
+                                let hdr_end = loop {
+                                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break Some(p + 4);
+                                    }
+                                    match sock.read(&mut chunk) {
+                                        Ok(0) => break None,
+                                        Ok(n) => {
+                                            if let Some(sl) = chunk.get(..n) {
+                                                buf.extend_from_slice(sl);
+                                            }
+                                        }
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            if done_w.load(Ordering::Acquire) {
+                                                break None;
+                                            }
+                                        }
+                                        Err(_) => break None,
+                                    }
+                                };
+                                let Some(end) = hdr_end else { break };
+                                let req = buf
+                                    .get(..end)
+                                    .map_or_default(|b| String::from_utf8_lossy(b).into_owned());
+                                buf.drain(..end);
+                                let first = req.lines().next().unwrap_or("");
+                                let body = if first.contains("/v1/sagas") {
+                                    sagas_body
+                                } else {
+                                    pos_body
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                if sock.write_all(resp.as_bytes()).is_err() {
+                                    break;
+                                }
+                                let _ = sock.flush();
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        for _ in 0..3 {
+            let snap = fetch_live_snapshot(&base_url).expect("snapshot fetch");
+            assert_eq!(snap.block_number, 54_218_499);
+        }
+        // 3 fetches = 6 HTTP requests, yet at most 2 TCP connections should be opened thanks to pooling!
+        assert!(
+            accepted.load(Ordering::SeqCst) <= 2,
+            "expected <= 2 pooled TCP connections across 6 requests, saw {}",
+            accepted.load(Ordering::SeqCst)
+        );
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn persistent_sse_stream_delivers_portfolio_updated_and_resumes_with_last_event_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind sse mock");
+        let port = listener.local_addr().expect("addr").port();
+        let saw_last_event_id = Arc::new(Mutex::new(None::<String>));
+        let saw_cl = Arc::clone(&saw_last_event_id);
+
+        let srv = thread::spawn(move || {
+            // Connection 1: emit chunked portfolio.updated id:701 then abruptly drop!
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = read_full_http_request(&mut sock);
+                let frame = "id: 701\nevent: portfolio.updated\ndata: {\"chain_id\":8453}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                    frame.len(),
+                    frame
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+                // Abrupt disconnect without sending terminating 0 chunk
+                drop(sock);
+            }
+            // Connection 2: verify Last-Event-ID: 701 header and deliver resumed event id:702
+            if let Ok((mut sock, _)) = listener.accept() {
+                let req = read_full_http_request(&mut sock);
+                let header_val = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("last-event-id") {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                });
+                *saw_cl.lock() = header_val;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 702\nevent: portfolio.updated\ndata: {\"resumed\":true}\n\n";
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let cursor = Arc::new(Mutex::new(None));
+        let (mut rx, stop_handle) = spawn_sse_stream_channel(
+            format!("http://127.0.0.1:{port}"),
+            Arc::clone(&cursor),
+            30,
+            120,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        let events = rt.block_on(async {
+            let mut got = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while got.len() < 2 {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for resumed SSE events");
+                if let Ok(Some(sig)) = tokio::time::timeout(rem, rx.recv()).await
+                    && let SseStreamSignal::Event(ev) = sig
+                {
+                    got.push(ev);
+                }
+            }
+            got
+        });
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events.first().map(|e| e.event.as_str()),
+            Some("portfolio.updated")
+        );
+        assert_eq!(events.first().and_then(|e| e.id.as_deref()), Some("701"));
+        assert_eq!(events.get(1).and_then(|e| e.id.as_deref()), Some("702"));
+        assert_eq!(saw_last_event_id.lock().as_deref(), Some("701"));
+        assert_eq!(cursor.lock().as_deref(), Some("702"));
+        drop(stop_handle);
+        let _ = srv.join();
     }
 }
