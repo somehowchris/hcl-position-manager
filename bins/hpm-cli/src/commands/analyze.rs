@@ -573,9 +573,132 @@ fn enrich_reconcile_csv(base_csv: &str, lot_summary: &LotLedgerSummary) -> Strin
     out
 }
 
-/// Embeds `lot_ledger` (including `accounting_complete` and `accounting_warnings`) into the
-/// exported reconciliation JSON document while preserving every `HistoricalAnalyticsExport` field.
-fn enrich_reconcile_json(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevelJsonShape {
+    Object {
+        is_empty: bool,
+        has_lot_ledger: bool,
+    },
+    NonObject,
+}
+
+struct TopLevelKey(bool);
+
+impl<'de> serde::Deserialize<'de> for TopLevelKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = TopLevelKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(TopLevelKey(value == "lot_ledger"))
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TopLevelJsonShape {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        struct RootVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RootVisitor {
+            type Value = TopLevelJsonShape;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid RFC 8259 JSON value")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TopLevelJsonShape::NonObject)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut is_empty = true;
+                let mut has_lot_ledger = false;
+                while let Some(TopLevelKey(is_lot_ledger)) = map.next_key::<TopLevelKey>()? {
+                    is_empty = false;
+                    if is_lot_ledger {
+                        has_lot_ledger = true;
+                    }
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(TopLevelJsonShape::Object {
+                    is_empty,
+                    has_lot_ledger,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
+/// Validates RFC 8259 syntax in a single streaming pass without constructing a `serde_json::Value`
+/// DOM tree, reporting whether the root is an object, empty, and already defines `"lot_ledger"`.
+fn scan_top_level_json_zero_alloc(base_json: &str) -> Result<TopLevelJsonShape, serde_json::Error> {
+    serde_json::from_str::<TopLevelJsonShape>(base_json)
+}
+
+fn push_indented_json_lines(out: &mut String, json: &str, indent: &str) {
+    let mut first = true;
+    for line in json.split('\n') {
+        if !first {
+            out.push('\n');
+            out.push_str(indent);
+        }
+        out.push_str(line);
+        first = false;
+    }
+}
+
+fn enrich_reconcile_json_dom_fallback(
     base_json: &str,
     lot_summary: &LotLedgerSummary,
 ) -> Result<String, CliError> {
@@ -592,6 +715,92 @@ fn enrich_reconcile_json(
     serde_json::to_string_pretty(&doc).map_err(|e| CliError::Codec {
         detail: format!("failed serializing enriched reconciliation JSON: {e}"),
     })
+}
+
+/// Embeds `lot_ledger` (including `accounting_complete` and `accounting_warnings`) into the
+/// exported reconciliation JSON document while preserving every `HistoricalAnalyticsExport` field.
+fn enrich_reconcile_json(
+    base_json: &str,
+    lot_summary: &LotLedgerSummary,
+) -> Result<String, CliError> {
+    let shape = scan_top_level_json_zero_alloc(base_json).map_err(|e| CliError::Codec {
+        detail: format!("failed parsing reconciliation JSON for lot enrichment: {e}"),
+    })?;
+
+    let TopLevelJsonShape::Object {
+        is_empty,
+        has_lot_ledger: false,
+    } = shape
+    else {
+        return enrich_reconcile_json_dom_fallback(base_json, lot_summary);
+    };
+
+    let Some(prefix) = base_json.trim_end().strip_suffix('}') else {
+        return enrich_reconcile_json_dom_fallback(base_json, lot_summary);
+    };
+
+    if base_json.contains('\n') {
+        let lot_pretty =
+            serde_json::to_string_pretty(lot_summary).map_err(|e| CliError::Codec {
+                detail: format!("failed serializing lot ledger summary: {e}"),
+            })?;
+        let extra_indent = lot_pretty
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .saturating_mul(2);
+        if is_empty {
+            let mut out = String::with_capacity(
+                lot_pretty
+                    .len()
+                    .saturating_add(extra_indent)
+                    .saturating_add(24),
+            );
+            out.push_str("{\n  \"lot_ledger\": ");
+            push_indented_json_lines(&mut out, &lot_pretty, "  ");
+            out.push_str("\n}");
+            Ok(out)
+        } else {
+            let body = prefix.trim_end();
+            let mut out = String::with_capacity(
+                body.len()
+                    .saturating_add(lot_pretty.len())
+                    .saturating_add(extra_indent)
+                    .saturating_add(24),
+            );
+            out.push_str(body);
+            out.push_str(",\n  \"lot_ledger\": ");
+            push_indented_json_lines(&mut out, &lot_pretty, "  ");
+            out.push_str("\n}");
+            Ok(out)
+        }
+    } else {
+        let lot_compact_bytes = serde_json::to_vec(lot_summary).map_err(|e| CliError::Codec {
+            detail: format!("failed serializing lot ledger summary: {e}"),
+        })?;
+        let lot_compact = std::str::from_utf8(&lot_compact_bytes).map_err(|e| CliError::Codec {
+            detail: format!("failed serializing lot ledger summary: {e}"),
+        })?;
+        if is_empty {
+            let mut out = String::with_capacity(lot_compact.len().saturating_add(16));
+            out.push_str("{\"lot_ledger\":");
+            out.push_str(lot_compact);
+            out.push('}');
+            Ok(out)
+        } else {
+            let body = prefix.trim_end();
+            let mut out = String::with_capacity(
+                body.len()
+                    .saturating_add(lot_compact.len())
+                    .saturating_add(16),
+            );
+            out.push_str(body);
+            out.push_str(",\"lot_ledger\":");
+            out.push_str(lot_compact);
+            out.push('}');
+            Ok(out)
+        }
+    }
 }
 
 #[expect(
@@ -1100,6 +1309,130 @@ mod tests {
                 other => {
                     return Err(format!(
                         "cost basis '{raw}' must fail closed with CliError::Usage, got {other:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sample_lot_ledger_summary() -> super::LotLedgerSummary {
+        super::LotLedgerSummary {
+            cost_basis_method: CostBasisMethod::Fifo,
+            realized_pnl_base_raw: String::from("123456"),
+            external_cashflow_base_raw: String::from("-50000"),
+            remaining_cost_basis_base_raw: String::from("987654"),
+            cashflow_events_recorded: 7,
+            opening_lot_count: 2,
+            disposal_count: 3,
+            accounting_complete: false,
+            accounting_warnings: vec![String::from("missing oracle quote at block 120")],
+        }
+    }
+
+    #[test]
+    fn enrich_reconcile_json_streaming_matches_dom_reference_across_valid_cases()
+    -> Result<(), String> {
+        let summary = sample_lot_ledger_summary();
+        let multi_checkpoint_pretty = serde_json::to_string_pretty(&serde_json::json!({
+            "chain": "base",
+            "owner": "0x1111111111111111111111111111111111111111",
+            "series": [
+                { "block": 100, "nav": "1000000", "nested": { "lot_ledger": "preserved" } },
+                { "block": 200, "nav": "1250000", "warnings": [] }
+            ],
+            "summary": { "twr_bps": 2500, "complete": true }
+        }))
+        .map_err(|e| format!("serialize fixture: {e}"))?;
+        let escaped_lot_ledger = format!(
+            "{{\"series\":[],\"lot{}u005fledger\":{{\"stale\":true}}}}",
+            '\\'
+        );
+        let valid_cases = [
+            ("multi_checkpoint_pretty", multi_checkpoint_pretty.as_str()),
+            (
+                "compact_single_line",
+                r#"{"series":[{"block":1}],"ok":true}"#,
+            ),
+            ("empty_compact", "{}"),
+            ("empty_spaced", "  {   }  "),
+            ("empty_multiline", "{\n}\n"),
+            (
+                "crlf_multiline",
+                "{\r\n  \"a\": 1,\r\n  \"b\": [2, 3]\r\n}\r\n",
+            ),
+            (
+                "overwrite_lot_ledger",
+                r#"{"series":[],"lot_ledger":{"stale":true}}"#,
+            ),
+            ("overwrite_escaped_lot_ledger", escaped_lot_ledger.as_str()),
+            (
+                "nested_lot_ledger",
+                "{\n  \"inner\": {\n    \"lot_ledger\": 1\n  }\n}",
+            ),
+            ("non_object_array", "[1, 2, {\"a\": true}]"),
+            ("non_object_number", "123"),
+            ("non_object_float", "12.5"),
+            ("non_object_string", "\"plain\""),
+            ("non_object_null", "null"),
+        ];
+        for (label, input) in valid_cases {
+            let fast = enrich_reconcile_json(input, &summary)
+                .map_err(|e| format!("{label}: fast failed: {e}"))?;
+            let dom = super::enrich_reconcile_json_dom_fallback(input, &summary)
+                .map_err(|e| format!("{label}: dom failed: {e}"))?;
+            let fast_val: serde_json::Value = serde_json::from_str(&fast)
+                .map_err(|e| format!("{label}: fast JSON invalid: {e}\n{fast}"))?;
+            let dom_val: serde_json::Value = serde_json::from_str(&dom)
+                .map_err(|e| format!("{label}: dom JSON invalid: {e}"))?;
+            if fast_val != dom_val {
+                return Err(format!(
+                    "{label}: Value mismatch\nfast={fast_val}\ndom={dom_val}"
+                ));
+            }
+            let fast_canon =
+                serde_json::to_vec(&fast_val).map_err(|e| format!("{label}: canon fast: {e}"))?;
+            let dom_canon =
+                serde_json::to_vec(&dom_val).map_err(|e| format!("{label}: canon dom: {e}"))?;
+            if fast_canon != dom_canon {
+                return Err(format!("{label}: canonical JSON byte mismatch"));
+            }
+        }
+        let compact_out = enrich_reconcile_json("{}", &summary)
+            .map_err(|e| format!("compact empty failed: {e}"))?;
+        if compact_out.contains('\n') {
+            return Err(format!(
+                "compact {{}} should stay single-line: {compact_out}"
+            ));
+        }
+        let pretty_out = enrich_reconcile_json(&multi_checkpoint_pretty, &summary)
+            .map_err(|e| format!("pretty failed: {e}"))?;
+        if !pretty_out.contains("\n  \"lot_ledger\": {\n") {
+            return Err(format!("pretty output lost indentation:\n{pretty_out}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enrich_reconcile_json_streaming_fails_closed_on_malformed_json() -> Result<(), String> {
+        let summary = sample_lot_ledger_summary();
+        for bad in [
+            "",
+            "{",
+            "{invalid}",
+            r#"{"a": 1,}"#,
+            r#"{"a": 1} trailing"#,
+            "[1, 2,]",
+            r#"{"a": [1, 2"#,
+        ] {
+            match (
+                enrich_reconcile_json(bad, &summary),
+                super::enrich_reconcile_json_dom_fallback(bad, &summary),
+            ) {
+                (Err(CliError::Codec { .. }), Err(CliError::Codec { .. })) => {}
+                (f, d) => {
+                    return Err(format!(
+                        "malformed {bad:?} parity mismatch: fast={f:?}, dom={d:?}"
                     ));
                 }
             }
