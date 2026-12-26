@@ -16,6 +16,212 @@ function utf8ByteLengthOfCodePoint(cp: number): number {
 }
 
 /**
+ * Precomputed O(N) line-start and lazy UTF-8 byte-offset index for a source document.
+ *
+ * - Single linear pass collects `lineStarts` and detects pure-ASCII documents (`isAscii`).
+ * - Pure-ASCII inputs skip allocating the `Uint32Array` UTF-8 prefix table altogether (O(1) byte offsets).
+ * - Non-ASCII inputs lazily allocate a single `Uint32Array(source.length + 1)` prefix table on first byte lookup.
+ * - Every `spanFromUtf16` / `utf16OffsetToLineCol` lookup runs in O(log L) instead of scanning from offset 0.
+ */
+export class LineByteIndex {
+  public readonly source: string;
+  public readonly lineStarts: readonly number[];
+  public readonly isAscii: boolean;
+  private utf8Prefix: Uint32Array | null = null;
+
+  constructor(source: string) {
+    this.source = source;
+    const len = source.length;
+    const lineStarts: number[] = [0];
+    let nonAsciiMask = 0;
+
+    for (let i = 0; i < len; i++) {
+      const cu = source.charCodeAt(i);
+      nonAsciiMask |= cu;
+      if (cu === 0x0a) {
+        lineStarts.push(i + 1);
+      }
+    }
+
+    this.lineStarts = lineStarts;
+    this.isAscii = (nonAsciiMask & ~0x7f) === 0;
+  }
+
+  private getUtf8Prefix(): Uint32Array {
+    if (this.utf8Prefix !== null) {
+      return this.utf8Prefix;
+    }
+
+    const source = this.source;
+    const len = source.length;
+    const prefix = new Uint32Array(len + 1);
+    let bytes = 0;
+    let i = 0;
+
+    while (i < len) {
+      prefix[i] = bytes;
+      const cu = source.charCodeAt(i);
+      if (cu <= 0x7f) {
+        bytes += 1;
+        i += 1;
+      } else if (cu <= 0x7ff) {
+        bytes += 2;
+        i += 1;
+      } else if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < len) {
+        const next = source.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          // Astral code point (2 UTF-16 code units, 4 UTF-8 bytes).
+          // Mid-surrogate offset (i + 1) snaps to the start of the code point, matching utf16OffsetToUtf8Byte.
+          prefix[i + 1] = bytes;
+          bytes += 4;
+          i += 2;
+          continue;
+        }
+        // Unpaired high surrogate: codePointAt returns cu (<= 0xffff) -> 3 UTF-8 bytes
+        bytes += 3;
+        i += 1;
+      } else {
+        bytes += 3;
+        i += 1;
+      }
+    }
+
+    prefix[len] = bytes;
+    this.utf8Prefix = prefix;
+    return prefix;
+  }
+
+  /**
+   * Converts a UTF-16 code-unit offset into the exact UTF-8 byte offset in O(1).
+   */
+  public utf16OffsetToUtf8Byte(utf16Offset: number): number {
+    const len = this.source.length;
+    const clamped = Math.max(0, Math.min(utf16Offset, len));
+    const idx = Math.floor(clamped);
+    if (this.isAscii) {
+      return idx;
+    }
+    return this.getUtf8Prefix()[idx] ?? 0;
+  }
+
+  /**
+   * Converts a UTF-8 byte offset into the exact UTF-16 code-unit offset in O(1) (ASCII) or O(log N) (non-ASCII).
+   */
+  public utf8ByteOffsetToUtf16(byteOffset: number): number {
+    const len = this.source.length;
+    if (byteOffset <= 0 || len === 0) return 0;
+    if (this.isAscii) {
+      return Math.min(Math.ceil(byteOffset), len);
+    }
+
+    const prefix = this.getUtf8Prefix();
+    const totalBytes = prefix[len] ?? 0;
+    if (byteOffset >= totalBytes) {
+      return len;
+    }
+
+    let lo = 0;
+    let hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      if ((prefix[mid] ?? 0) <= byteOffset) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    // If we landed on the low-surrogate index of an astral pair, snap back to its leading code unit
+    while (lo > 0 && prefix[lo - 1] === prefix[lo]) {
+      lo -= 1;
+    }
+    return lo;
+  }
+
+  /**
+   * Maps a UTF-16 offset to 1-based `{ line, col }` in O(log L).
+   */
+  public utf16OffsetToLineCol(utf16Offset: number): { readonly line: number; readonly col: number } {
+    const clamped = Math.max(0, Math.min(utf16Offset, this.source.length));
+    const lineStarts = this.lineStarts;
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      if ((lineStarts[mid] ?? 0) <= clamped) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    const lineStart = lineStarts[lo] ?? 0;
+    return { line: lo + 1, col: clamped - lineStart + 1 };
+  }
+
+  /**
+   * Maps 1-based `{ line, col }` (UTF-16 column) to a clamped UTF-16 offset in O(1).
+   */
+  public lineColToUtf16Offset(line: number, col: number): number {
+    const targetLine = Math.max(1, line);
+    const targetCol = Math.max(1, col);
+    const lineStarts = this.lineStarts;
+    const lineIdx = Math.min(targetLine - 1, lineStarts.length - 1);
+    const lineStart = lineStarts[lineIdx] ?? 0;
+
+    let lineEnd = this.source.length;
+    if (lineIdx + 1 < lineStarts.length) {
+      const lfPos = (lineStarts[lineIdx + 1] ?? this.source.length) - 1;
+      lineEnd = lfPos > lineStart && this.source.charCodeAt(lfPos - 1) === 0x0d ? lfPos - 1 : lfPos;
+    }
+
+    return Math.min(lineStart + (targetCol - 1), lineEnd);
+  }
+
+  /**
+   * Constructs a complete `SpanDto` from inclusive/exclusive UTF-16 offsets in O(log L).
+   */
+  public spanFromUtf16(startUtf16: number, endUtf16: number): SpanDto {
+    const len = this.source.length;
+    const start = Math.max(0, Math.min(startUtf16, len));
+    const end = Math.max(start, Math.min(endUtf16, len));
+    const startByte = this.utf16OffsetToUtf8Byte(start);
+    const endByte = end === start ? startByte : this.utf16OffsetToUtf8Byte(end);
+    const startLc = this.utf16OffsetToLineCol(start);
+
+    let endLine = startLc.line;
+    let endCol = startLc.col;
+    if (end !== start) {
+      const nextLineStart = this.lineStarts[startLc.line];
+      if (nextLineStart === undefined || end < nextLineStart) {
+        endCol = startLc.col + (end - start);
+      } else {
+        const endLc = this.utf16OffsetToLineCol(end);
+        endLine = endLc.line;
+        endCol = endLc.col;
+      }
+    }
+
+    return {
+      start_utf16: start,
+      end_utf16: end,
+      start_byte: startByte,
+      end_byte: endByte,
+      line: startLc.line,
+      col: startLc.col,
+      end_line: endLine,
+      end_col: endCol,
+      length: Math.max(1, end - start),
+    };
+  }
+}
+
+export function createLineByteIndex(source: string): LineByteIndex {
+  return new LineByteIndex(source);
+}
+
+/**
  * Converts a UTF-8 byte offset in `source` into the exact UTF-16 code-unit offset used by
  * JavaScript strings and CodeMirror 6 documents. Out-of-range offsets clamp cleanly to `[0, source.length]`.
  */
