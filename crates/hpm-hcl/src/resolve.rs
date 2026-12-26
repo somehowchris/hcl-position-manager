@@ -1064,38 +1064,18 @@ fn resolve_yield_asset_form(
             program_id_field,
             asset_component,
         } => {
-            let mut programs: BTreeMap<(Address, U256), AssetId> = BTreeMap::new();
-            if let Some(ReadEntry::Keyed(table)) = active.res_obs.reads.get(table_read.as_str()) {
-                for (emitter_addr, orig_key) in origin_keys {
-                    let prefix = format!("{orig_key}/");
-                    for (entry_key, obs) in table {
-                        let Some(pid_str) = entry_key.strip_prefix(prefix.as_str()) else {
-                            continue;
-                        };
-                        let Ok(pid) = U256::from_str_radix(pid_str, 10) else {
-                            continue;
-                        };
-                        let Observed::Known(val) = obs else {
-                            continue;
-                        };
-                        let token_addr = match (asset_component.as_deref(), val) {
-                            (None, AbiValue::Address(addr)) => Some(*addr),
-                            (Some(comp), AbiValue::Tuple(fields)) => fields
-                                .iter()
-                                .find(|(n, _)| n.as_deref() == Some(comp))
-                                .and_then(|(_, v)| match v {
-                                    AbiValue::Address(addr) => Some(*addr),
-                                    _ => None,
-                                }),
-                            _ => None,
-                        };
-                        if let Some(token) = token_addr {
-                            programs
-                                .insert((*emitter_addr, pid), AssetId::erc20(active.chain, token));
-                        }
-                    }
-                }
-            }
+            let programs = if let Some(ReadEntry::Keyed(table)) =
+                active.res_obs.reads.get(table_read.as_str())
+            {
+                resolve_program_table_entries(
+                    active.chain,
+                    table,
+                    origin_keys,
+                    asset_component.as_deref(),
+                )
+            } else {
+                BTreeMap::new()
+            };
             ResolvedYieldAsset {
                 asset_field: Some(String::from(program_id_field.as_str())),
                 native_alias: None,
@@ -1103,6 +1083,54 @@ fn resolve_yield_asset_form(
             }
         }
     }
+}
+
+/// Seeks each emitter's `"{orig_key}/"` prefix contiguously in the ordered `BTreeMap` table
+/// (`O(E log T + M)` with a single reused prefix buffer).
+fn resolve_program_table_entries(
+    chain: Chain,
+    table: &BTreeMap<String, Observed<AbiValue>>,
+    origin_keys: &BTreeMap<Address, String>,
+    asset_component: Option<&str>,
+) -> BTreeMap<(Address, U256), AssetId> {
+    let mut programs: BTreeMap<(Address, U256), AssetId> = BTreeMap::new();
+    let mut prefix = String::new();
+    for (emitter_addr, orig_key) in origin_keys {
+        prefix.clear();
+        prefix.push_str(orig_key);
+        prefix.push('/');
+        // All UTF-8 keys sharing `prefix` are contiguous starting at `Bound::Included(prefix)`.
+        // The first key that fails `strip_prefix` is strictly beyond every matching key.
+        for (entry_key, obs) in table.range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        )) {
+            let Some(pid_str) = entry_key.strip_prefix(prefix.as_str()) else {
+                break;
+            };
+            let Ok(pid) = U256::from_str_radix(pid_str, 10) else {
+                continue;
+            };
+            let Observed::Known(val) = obs else {
+                continue;
+            };
+            let token_addr = match (asset_component, val) {
+                (None, AbiValue::Address(addr)) => Some(*addr),
+                (Some(comp), AbiValue::Tuple(fields)) => fields
+                    .iter()
+                    .find(|(n, _)| n.as_deref() == Some(comp))
+                    .and_then(|(_, v)| match v {
+                        AbiValue::Address(addr) => Some(*addr),
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            if let Some(token) = token_addr {
+                programs.insert((*emitter_addr, pid), AssetId::erc20(chain, token));
+            }
+        }
+    }
+    programs
 }
 
 fn recipe_value_to_abi_filter(val: &RecipeValue) -> Option<AbiValue> {
@@ -1347,4 +1375,203 @@ fn single_quantity_attr(resource: &CompiledResource) -> Option<AttrName> {
         }
     }
     found.map(copy_attr_name)
+}
+
+#[cfg(test)]
+mod program_table_range_seek_tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, U256};
+    use hpm_domain::{AssetId, Chain, UnavailableReason};
+    use hpm_execution_ir::model::{AbiValue, Observed};
+
+    use super::resolve_program_table_entries;
+
+    /// Full-scan reference matching the original `O(E * T)` implementation.
+    fn resolve_program_table_entries_ref(
+        chain: Chain,
+        table: &BTreeMap<String, Observed<AbiValue>>,
+        origin_keys: &BTreeMap<Address, String>,
+        asset_component: Option<&str>,
+    ) -> BTreeMap<(Address, U256), AssetId> {
+        let mut programs: BTreeMap<(Address, U256), AssetId> = BTreeMap::new();
+        for (emitter_addr, orig_key) in origin_keys {
+            let prefix = format!("{orig_key}/");
+            for (entry_key, obs) in table {
+                let Some(pid_str) = entry_key.strip_prefix(prefix.as_str()) else {
+                    continue;
+                };
+                let Ok(pid) = U256::from_str_radix(pid_str, 10) else {
+                    continue;
+                };
+                let Observed::Known(val) = obs else {
+                    continue;
+                };
+                let token_addr = match (asset_component, val) {
+                    (None, AbiValue::Address(addr)) => Some(*addr),
+                    (Some(comp), AbiValue::Tuple(fields)) => fields
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == Some(comp))
+                        .and_then(|(_, v)| match v {
+                            AbiValue::Address(addr) => Some(*addr),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let Some(token) = token_addr {
+                    programs.insert((*emitter_addr, pid), AssetId::erc20(chain, token));
+                }
+            }
+        }
+        programs
+    }
+
+    fn test_addr(n: u8) -> Address {
+        Address::repeat_byte(n)
+    }
+
+    #[test]
+    fn empty_origin_key_and_ascii_slash_boundaries_match_full_scan() {
+        // ASCII order around '/' (0x2F): '.' (0x2E) < '/' (0x2F) < '0' (0x30).
+        let mut table: BTreeMap<String, Observed<AbiValue>> = BTreeMap::new();
+        table.insert(
+            String::new(),
+            Observed::Known(AbiValue::Address(test_addr(1))),
+        );
+        table.insert(
+            String::from(".1"),
+            Observed::Known(AbiValue::Address(test_addr(2))),
+        );
+        table.insert(
+            String::from("/"),
+            Observed::Known(AbiValue::Address(test_addr(3))),
+        );
+        table.insert(
+            String::from("/0"),
+            Observed::Known(AbiValue::Address(test_addr(4))),
+        );
+        table.insert(
+            String::from("/not_a_number"),
+            Observed::Known(AbiValue::Address(test_addr(5))),
+        );
+        table.insert(
+            String::from("/42"),
+            Observed::Known(AbiValue::Address(test_addr(6))),
+        );
+        table.insert(
+            String::from("0"),
+            Observed::Known(AbiValue::Address(test_addr(7))),
+        );
+        // Same ASCII boundaries around "orig/"
+        table.insert(
+            String::from("orig.1"),
+            Observed::Known(AbiValue::Address(test_addr(10))),
+        );
+        table.insert(
+            String::from("orig"),
+            Observed::Known(AbiValue::Address(test_addr(11))),
+        );
+        table.insert(
+            String::from("orig/"),
+            Observed::Known(AbiValue::Address(test_addr(12))),
+        );
+        table.insert(
+            String::from("orig/7"),
+            Observed::Known(AbiValue::Address(test_addr(13))),
+        );
+        table.insert(
+            String::from("orig/abc"),
+            Observed::Known(AbiValue::Address(test_addr(14))),
+        );
+        table.insert(
+            String::from("orig/99"),
+            Observed::Unavailable(UnavailableReason::ViewCallReverted),
+        );
+        table.insert(
+            String::from("orig/100"),
+            Observed::Known(AbiValue::Address(test_addr(15))),
+        );
+        table.insert(
+            String::from("orig0"),
+            Observed::Known(AbiValue::Address(test_addr(16))),
+        );
+
+        let mut origins = BTreeMap::new();
+        origins.insert(test_addr(0xA1), String::new());
+        origins.insert(test_addr(0xA2), String::from("orig"));
+
+        let got = resolve_program_table_entries(Chain::Base, &table, &origins, None);
+        let want = resolve_program_table_entries_ref(Chain::Base, &table, &origins, None);
+        assert_eq!(
+            got, want,
+            "empty key and ASCII '.'/'/'/'0' boundaries must match full scan"
+        );
+        assert_eq!(
+            got.len(),
+            5,
+            "expected 5 entries (empty suffix after '/' parses as 0 identically to full scan)"
+        );
+        assert_eq!(
+            got.get(&(test_addr(0xA1), U256::from(0u64))),
+            Some(&AssetId::erc20(Chain::Base, test_addr(4))),
+            "empty origin key must resolve '/0'"
+        );
+        assert_eq!(
+            got.get(&(test_addr(0xA1), U256::from(42u64))),
+            Some(&AssetId::erc20(Chain::Base, test_addr(6))),
+            "empty origin key must continue past non-numeric '/not_a_number' to '/42'"
+        );
+        assert_eq!(
+            got.get(&(test_addr(0xA2), U256::from(100u64))),
+            Some(&AssetId::erc20(Chain::Base, test_addr(15))),
+            "orig key must skip unavailable/non-numeric entries and resolve 'orig/100'"
+        );
+    }
+
+    #[test]
+    fn nested_prefixes_utf8_keys_and_tuple_component_match_full_scan() {
+        let tuple_val = |tok: Address| {
+            Observed::Known(AbiValue::Tuple(vec![
+                (Some(String::from("active")), AbiValue::Bool(true)),
+                (Some(String::from("rewardToken")), AbiValue::Address(tok)),
+            ]))
+        };
+
+        let mut table: BTreeMap<String, Observed<AbiValue>> = BTreeMap::new();
+        table.insert(String::from("foo."), tuple_val(test_addr(1)));
+        table.insert(String::from("foo/0"), tuple_val(test_addr(2)));
+        table.insert(String::from("foo/bar"), tuple_val(test_addr(3)));
+        table.insert(String::from("foo/bar/0"), tuple_val(test_addr(4)));
+        table.insert(String::from("foo/bar/11"), tuple_val(test_addr(5)));
+        table.insert(String::from("foo/999"), tuple_val(test_addr(6)));
+        table.insert(String::from("foo0/0"), tuple_val(test_addr(7)));
+        // Non-ASCII UTF-8 keys and neighbors
+        table.insert(String::from("αβγ."), tuple_val(test_addr(20)));
+        table.insert(String::from("αβγ/"), tuple_val(test_addr(21)));
+        table.insert(String::from("αβγ/5"), tuple_val(test_addr(22)));
+        table.insert(String::from("αβγ/δ/5"), tuple_val(test_addr(23)));
+        table.insert(String::from("αβγ0/5"), tuple_val(test_addr(24)));
+        table.insert(String::from("🚀/7"), tuple_val(test_addr(25)));
+        table.insert(String::from("🚀/8"), tuple_val(test_addr(26)));
+
+        let mut origins = BTreeMap::new();
+        origins.insert(test_addr(0xB1), String::from("foo"));
+        origins.insert(test_addr(0xB2), String::from("foo/bar"));
+        origins.insert(test_addr(0xB3), String::from("αβγ"));
+        origins.insert(test_addr(0xB4), String::from("🚀"));
+        origins.insert(test_addr(0xB5), String::from("missing"));
+
+        let got = resolve_program_table_entries(Chain::Base, &table, &origins, Some("rewardToken"));
+        let want =
+            resolve_program_table_entries_ref(Chain::Base, &table, &origins, Some("rewardToken"));
+        assert_eq!(
+            got, want,
+            "nested prefixes, UTF-8 keys, and tuple components must match full scan"
+        );
+        assert_eq!(
+            got.len(),
+            8,
+            "expected 8 entries (including exact 'αβγ/' -> pid 0 identically to full scan)"
+        );
+    }
 }
