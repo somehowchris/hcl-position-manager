@@ -913,7 +913,7 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 21,
-        "functions": 29,
+        "functions": 31,
         "structs": 54,
         "traits": 0,
         "type_aliases": 0
