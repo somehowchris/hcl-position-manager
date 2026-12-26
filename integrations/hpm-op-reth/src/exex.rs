@@ -57,9 +57,9 @@ use hpm_exex_sentinel::{
     ChainFeeEnvironment, CounterfactualTxInput, ExitRecipientTarget, FrontrunPreservation,
     GuardianDispatchTransport, IndexerEventOutcome, NativePriceQuote, OnnxAssistConfig,
     OnnxAssistMode, OnnxClientConfig, OnnxInferenceBackend, OnnxRolloutStage, OnnxSidecarClient,
-    PinnedOnnxModelManifest, PositionStateProbe, ProtectEconomics, ProtectPolicySpec, ProtectScope,
-    ProtectTriggers, ProxyOrAdminMutationRule, SentinelEngine, SentinelStateStore,
-    WatchlistRegistry, load_pinned_model_manifest, parse_protect_policies_hcl,
+    PinnedOnnxModelManifest, PositionStateProbe, PrefilterDecision, ProtectEconomics,
+    ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule, SentinelEngine,
+    SentinelStateStore, WatchlistRegistry, load_pinned_model_manifest, parse_protect_policies_hcl,
 };
 use hpm_indexer::ReversibleAuxiliaryDelta;
 use hpm_kernel::ConfirmationTier;
@@ -1811,25 +1811,25 @@ struct DecodedOpCandidateTx {
     to: Option<Address>,
     input: Bytes,
     gas_limit: u64,
-    access_list_addresses: Vec<Address>,
-    access_list_slots: Vec<(Address, B256)>,
+    access_list_addresses: SmallVec<[Address; 4]>,
+    access_list_slots: SmallVec<[(Address, B256); 4]>,
 }
 
 fn decode_op_candidate_tx(raw_eip2718: &Bytes) -> Option<DecodedOpCandidateTx> {
     let envelope = OpTxEnvelope::decode_2718_exact(raw_eip2718.as_ref()).ok()?;
-    let tx_hash = match &envelope {
-        OpTxEnvelope::Deposit(_) => keccak256(raw_eip2718.as_ref()),
-        _ => B256::new(*envelope.tx_hash()),
-    };
     let from = match &envelope {
         OpTxEnvelope::Deposit(sealed) => sealed.from,
         _ => envelope.recover_signer().ok()?,
     };
+    let tx_hash = match &envelope {
+        OpTxEnvelope::Deposit(_) => keccak256(raw_eip2718.as_ref()),
+        _ => B256::new(*envelope.tx_hash()),
+    };
     let to = envelope.to();
     let input = Bytes::copy_from_slice(envelope.input());
     let gas_limit = envelope.gas_limit();
-    let mut access_list_addresses = Vec::new();
-    let mut access_list_slots = Vec::new();
+    let mut access_list_addresses = SmallVec::new();
+    let mut access_list_slots = SmallVec::new();
     if let Some(list) = envelope.access_list() {
         for item in list.iter() {
             access_list_addresses.push(item.address);
@@ -1849,32 +1849,204 @@ fn decode_op_candidate_tx(raw_eip2718: &Bytes) -> Option<DecodedOpCandidateTx> {
     })
 }
 
-async fn evaluate_op_flashblock_txs(
+enum ScreenedFlashblockTx {
+    Undecodable,
+    Skipped,
+    Admitted(Box<DecodedOpCandidateTx>),
+}
+
+fn screen_single_flashblock_tx(
+    raw_eip2718: &Bytes,
+    watchlist: &WatchlistRegistry,
+    onnx_mode: OnnxAssistMode,
+) -> ScreenedFlashblockTx {
+    let Ok(envelope) = OpTxEnvelope::decode_2718_exact(raw_eip2718.as_ref()) else {
+        return ScreenedFlashblockTx::Undecodable;
+    };
+    let from = match &envelope {
+        OpTxEnvelope::Deposit(sealed) => sealed.from,
+        _ => match envelope.recover_signer() {
+            Ok(signer) => signer,
+            Err(_) => return ScreenedFlashblockTx::Undecodable,
+        },
+    };
+    let to = envelope.to();
+    let input_slice = envelope.input();
+    let gas_limit = envelope.gas_limit();
+    let mut access_list_addresses: SmallVec<[Address; 4]> = SmallVec::new();
+    let mut access_list_slots: SmallVec<[(Address, B256); 4]> = SmallVec::new();
+    if let Some(list) = envelope.access_list() {
+        for item in list.iter() {
+            access_list_addresses.push(item.address);
+            for &slot in &item.storage_keys {
+                access_list_slots.push((item.address, slot));
+            }
+        }
+    }
+    let summary = CandidateTxSummary {
+        tx_hash: B256::ZERO,
+        from,
+        to,
+        input: input_slice,
+        gas_limit,
+        access_list_addresses: &access_list_addresses,
+        access_list_slots: &access_list_slots,
+        target_code_len: 0,
+        target_age_blocks: u64::MAX,
+        is_eip7702_delegated: false,
+    };
+    match watchlist.filter_tx(&summary) {
+        PrefilterDecision::Skip => ScreenedFlashblockTx::Skipped,
+        PrefilterDecision::ProbeOnnxTierA { .. } if onnx_mode == OnnxAssistMode::Disabled => {
+            ScreenedFlashblockTx::Skipped
+        }
+        PrefilterDecision::AdmitDirect { .. } | PrefilterDecision::ProbeOnnxTierA { .. } => {
+            let tx_hash = match &envelope {
+                OpTxEnvelope::Deposit(_) => keccak256(raw_eip2718.as_ref()),
+                _ => B256::new(*envelope.tx_hash()),
+            };
+            ScreenedFlashblockTx::Admitted(Box::new(DecodedOpCandidateTx {
+                tx_hash,
+                from,
+                to,
+                input: Bytes::copy_from_slice(input_slice),
+                gas_limit,
+                access_list_addresses,
+                access_list_slots,
+            }))
+        }
+    }
+}
+
+fn flashblock_screen_worker_count(tx_count: usize) -> usize {
+    static MAX_WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max_workers = *MAX_WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
+            .clamp(1, 8)
+    });
+    tx_count.div_ceil(8).min(max_workers).max(1)
+}
+
+fn screen_flashblock_txs(
+    txs_raw_rlp: &[Bytes],
+    watchlist: &WatchlistRegistry,
+    onnx_mode: OnnxAssistMode,
+) -> Vec<(usize, ScreenedFlashblockTx)> {
+    let workers = if txs_raw_rlp.len() >= 16 {
+        flashblock_screen_worker_count(txs_raw_rlp.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut out = Vec::new();
+        for (idx, raw_tx) in txs_raw_rlp.iter().enumerate() {
+            let screened = screen_single_flashblock_tx(raw_tx, watchlist, onnx_mode);
+            if !matches!(screened, ScreenedFlashblockTx::Skipped) {
+                out.push((idx, screened));
+            }
+        }
+        return out;
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut buckets: Vec<Vec<(usize, ScreenedFlashblockTx)>> =
+        (0..workers).map(|_| Vec::new()).collect();
+    std::thread::scope(|scope| {
+        for bucket in &mut buckets {
+            let next_ref = &next_idx;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(raw_tx) = txs_raw_rlp.get(idx) else {
+                        break;
+                    };
+                    let screened = screen_single_flashblock_tx(raw_tx, watchlist, onnx_mode);
+                    if !matches!(screened, ScreenedFlashblockTx::Skipped) {
+                        bucket.push((idx, screened));
+                    }
+                }
+            });
+        }
+    });
+
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for mut bucket in buckets {
+        out.append(&mut bucket);
+    }
+    out.sort_unstable_by_key(|(idx, _)| *idx);
+    out
+}
+
+fn decode_all_flashblock_txs_suspended(
+    txs_raw_rlp: &[Bytes],
+) -> Vec<(usize, ScreenedFlashblockTx)> {
+    txs_raw_rlp
+        .iter()
+        .enumerate()
+        .map(|(idx, raw_tx)| {
+            let screened = decode_op_candidate_tx(raw_tx)
+                .map_or(ScreenedFlashblockTx::Undecodable, |decoded| {
+                    ScreenedFlashblockTx::Admitted(Box::new(decoded))
+                });
+            (idx, screened)
+        })
+        .collect()
+}
+
+fn collect_admitted_flashblock_txs(
+    engine: &SentinelEngine,
+    block_number: u64,
+    txs_raw_rlp: &[Bytes],
+    eval_cfg: &OpSentinelEvalConfig,
+) -> Vec<(usize, Box<DecodedOpCandidateTx>)> {
+    if txs_raw_rlp.is_empty() || eval_cfg.monitored_positions.is_empty() {
+        return Vec::new();
+    }
+    let raw_admitted = if engine.is_suspended_for_reorg_sync() {
+        decode_all_flashblock_txs_suspended(txs_raw_rlp)
+    } else {
+        screen_flashblock_txs(
+            txs_raw_rlp,
+            engine.watchlist(),
+            engine.policy().onnx_assist.mode,
+        )
+    };
+    let mut admitted = Vec::with_capacity(raw_admitted.len());
+    for (idx, screened) in raw_admitted {
+        match screened {
+            ScreenedFlashblockTx::Admitted(decoded) => admitted.push((idx, decoded)),
+            ScreenedFlashblockTx::Undecodable => {
+                debug!(
+                    target: "hpm::op_reth::sentinel",
+                    block_number,
+                    "skipping undecodable Flashblock transaction during live Sentinel screening"
+                );
+            }
+            ScreenedFlashblockTx::Skipped => {}
+        }
+    }
+    admitted
+}
+
+async fn evaluate_admitted_flashblock_txs(
     engine: &mut SentinelEngine,
     base: &ExecutionPayloadBaseV1,
     sim: &ChainSimulator,
     txs_raw_rlp: &[Bytes],
+    admitted: Vec<(usize, Box<DecodedOpCandidateTx>)>,
     now_unix_secs: u64,
     eval_cfg: &OpSentinelEvalConfig,
 ) -> Vec<OpSentinelEvalRecord> {
-    if txs_raw_rlp.is_empty() || eval_cfg.monitored_positions.is_empty() {
-        return Vec::new();
-    }
-
     let fee_env = build_op_flashblocks_fee_env(
         u128::from(sim.base_fee()),
         base.timestamp,
         base.block_number,
     );
     let mut records = Vec::new();
-
-    for raw_tx in txs_raw_rlp {
-        let Some(decoded) = decode_op_candidate_tx(raw_tx) else {
-            debug!(
-                target: "hpm::op_reth::sentinel",
-                block_number = base.block_number,
-                "skipping undecodable Flashblock transaction during live Sentinel screening"
-            );
+    for (tx_idx, decoded) in admitted {
+        let Some(raw_tx) = txs_raw_rlp.get(tx_idx) else {
             continue;
         };
 
@@ -1903,7 +2075,7 @@ async fn evaluate_op_flashblock_txs(
                     raw_eip2718: Bytes::clone(raw_tx),
                     sender_override: Some(decoded.from),
                 },
-                chain_sim: sim.clone(),
+                chain_sim: sim.share(),
                 probes: &pos.probes,
                 fee_env: &fee_env,
                 native_price: eval_cfg.native_price,
@@ -2157,20 +2329,32 @@ pub async fn apply_flashblock_to_sentinel_with_eval(
                 }
             };
 
-            let raw_txs = match event.as_ref() {
-                ChainFeedEvent::PreconfDelta { txs_raw_rlp, .. } => txs_raw_rlp.clone(),
-                _ => Vec::new(),
+            let eval_records = {
+                let raw_txs: &[Bytes] = match event.as_ref() {
+                    ChainFeedEvent::PreconfDelta { txs_raw_rlp, .. } => txs_raw_rlp.as_slice(),
+                    _ => &[],
+                };
+                let admitted = collect_admitted_flashblock_txs(
+                    engine,
+                    active_base.block_number,
+                    raw_txs,
+                    eval_cfg,
+                );
+                if admitted.is_empty() {
+                    Vec::new()
+                } else {
+                    Box::pin(evaluate_admitted_flashblock_txs(
+                        engine,
+                        &active_base,
+                        &sim,
+                        raw_txs,
+                        admitted,
+                        now_unix_secs,
+                        eval_cfg,
+                    ))
+                    .await
+                }
             };
-
-            let eval_records = evaluate_op_flashblock_txs(
-                engine,
-                &active_base,
-                &sim,
-                &raw_txs,
-                now_unix_secs,
-                eval_cfg,
-            )
-            .await;
 
             match engine
                 .on_chain_event(*event, None, Some(&sim), now_unix_secs)
@@ -2225,8 +2409,8 @@ struct RiskSignalCandidateParts {
     to: Option<Address>,
     input: Bytes,
     gas_limit: u64,
-    access_list_addresses: Vec<Address>,
-    access_list_slots: Vec<(Address, B256)>,
+    access_list_addresses: SmallVec<[Address; 4]>,
+    access_list_slots: SmallVec<[(Address, B256); 4]>,
     tx_input: CounterfactualTxInput,
 }
 
@@ -2269,8 +2453,8 @@ fn build_risk_signal_candidate_parts(
         to: Some(target_addr),
         input: Bytes::new(),
         gas_limit: 250_000,
-        access_list_addresses: Vec::new(),
-        access_list_slots: Vec::new(),
+        access_list_addresses: SmallVec::new(),
+        access_list_slots: SmallVec::new(),
         tx_input: CounterfactualTxInput::Structured {
             tx_hash: signal_tx_hash,
             request: Box::new(req),
@@ -2312,7 +2496,7 @@ async fn evaluate_risk_signal_for_position(
         raw_calldata: parts.input.as_ref(),
         target_code: &[],
         tx_input: parts.tx_input,
-        chain_sim: env.sim.clone(),
+        chain_sim: env.sim.share(),
         probes: &pos.probes,
         fee_env: env.fee_env,
         native_price: env.eval_cfg.native_price,
@@ -3087,4 +3271,607 @@ where
 
     let _ = fb_shutdown_tx.send(true);
     Ok(())
+}
+
+#[cfg(test)]
+mod flashblock_screening_tests {
+    use alloy_consensus::{SignableTransaction, TxEip1559};
+    use alloy_eips::eip2930::{AccessList, AccessListItem};
+    use alloy_primitives::{Signature, TxKind};
+    use hpm_domain::CanonicalWriter;
+    use hpm_sim::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+    use k256::ecdsa::SigningKey;
+    use op_alloy_consensus::TxDeposit;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::flashblocks::ExecutionPayloadFlashblockDeltaV1;
+
+    fn sign_eip1559_tx(
+        key_seed: u8,
+        nonce: u64,
+        to: TxKind,
+        gas_limit: u64,
+        access_list: AccessList,
+    ) -> eyre::Result<(Address, B256, Bytes)> {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[31] = key_seed.max(1);
+        let signing_key = SigningKey::from_slice(&key_bytes)?;
+        let verifying_key = signing_key.verifying_key();
+        let uncompressed = verifying_key.to_encoded_point(false);
+        let pubkey_tail = uncompressed
+            .as_bytes()
+            .get(1..)
+            .ok_or_else(|| eyre::eyre!("missing uncompressed pubkey tail"))?;
+        let pubkey_hash = keccak256(pubkey_tail);
+        let sender_slice = pubkey_hash
+            .as_slice()
+            .get(12..)
+            .ok_or_else(|| eyre::eyre!("missing sender slice"))?;
+        let sender = Address::from_slice(sender_slice);
+
+        let tx = TxEip1559 {
+            chain_id: Chain::Optimism.chain_id().0,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            to,
+            value: U256::from(100u64),
+            access_list,
+            input: Bytes::new(),
+        };
+        let sighash = tx.signature_hash();
+        let (sig, recid) = signing_key.sign_prehash_recoverable(sighash.as_slice())?;
+        let raw_sig = sig.to_bytes();
+        let r = U256::from_be_slice(
+            raw_sig
+                .as_slice()
+                .get(..32)
+                .ok_or_else(|| eyre::eyre!("missing r bytes"))?,
+        );
+        let s = U256::from_be_slice(
+            raw_sig
+                .as_slice()
+                .get(32..)
+                .ok_or_else(|| eyre::eyre!("missing s bytes"))?,
+        );
+        let signed = tx.into_signed(Signature::new(r, s, recid.is_y_odd()));
+        let envelope = OpTxEnvelope::Eip1559(signed);
+        let tx_hash = B256::new(*envelope.tx_hash());
+        Ok((sender, tx_hash, Bytes::from(envelope.encoded_2718())))
+    }
+
+    fn make_deposit_tx(from: Address, to: Address, nonce: u64) -> (B256, Bytes) {
+        let mut src = [0u8; 32];
+        src[..8].copy_from_slice(&nonce.to_be_bytes());
+        let dep = TxDeposit {
+            source_hash: B256::from(src),
+            from,
+            to: TxKind::Call(to),
+            mint: U256::from(10_000u64),
+            value: U256::from(100u64),
+            gas_limit: 30_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        let raw =
+            Bytes::from(OpTxEnvelope::Deposit(alloy_primitives::Sealed::new(dep)).encoded_2718());
+        (keccak256(raw.as_ref()), raw)
+    }
+
+    fn build_test_engine(
+        dir: &TempDir,
+        genesis_ref: BlockRef,
+        snap: OfflineWitnessSnapshot,
+        watchlist: WatchlistRegistry,
+    ) -> eyre::Result<SentinelEngine> {
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let pin = OverlayPin::from_block_ref(genesis_ref, 1_000_000, B256::repeat_byte(0x55), 0);
+        let overlay = StateOverlayStack::new(pin, CanonicalStateReader::InMemoryFixture(db));
+        let cfg = OpExExConfig::new(dir.path(), None);
+        let state_store = SentinelStateStore::open(cfg.sentinel_db_path())?;
+        state_store.save_checkpoint(&ExExCheckpoint {
+            chain_id: Chain::Optimism.chain_id().0,
+            block_number: genesis_ref.number,
+            block_hash: B256Bytes::from(genesis_ref.hash),
+            parent_hash: B256Bytes::from(genesis_ref.parent_hash),
+            state_root: B256Bytes::from(genesis_ref.state_root),
+            reorg_epoch: 0,
+            wal_generation: 0,
+            finished_height: genesis_ref.number,
+            rkyv_snapshot_file: String::new(),
+            watchlist_revision: 0,
+        })?;
+        Ok(SentinelEngine::new(
+            overlay,
+            state_store,
+            default_optimism_protect_policy(),
+            watchlist,
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )?)
+    }
+
+    fn make_base(parent_hash: B256, block_number: u64, timestamp: u64) -> ExecutionPayloadBaseV1 {
+        ExecutionPayloadBaseV1 {
+            parent_hash,
+            fee_recipient: Address::ZERO,
+            block_number,
+            gas_limit: 60_000_000,
+            timestamp,
+            extra_data: Bytes::new(),
+            base_fee_per_gas: U256::from(1_000_000u64),
+            prev_randao: B256::repeat_byte(0x22),
+            parent_beacon_block_root: None,
+        }
+    }
+
+    #[test]
+    fn parallel_flashblock_screening_preserves_exact_order_and_matches_sequential()
+    -> eyre::Result<()> {
+        let watched_target = Address::repeat_byte(0x71);
+        let watched_sender = Address::repeat_byte(0x72);
+        let watched_al_addr = Address::repeat_byte(0x73);
+        let benign_target = Address::repeat_byte(0xee);
+
+        let mut watchlist = WatchlistRegistry::new(Chain::Optimism);
+        watchlist.watch_token(watched_target);
+        watchlist.watch_custody_account(watched_sender);
+        watchlist.watch_pool(watched_al_addr);
+
+        let mut txs = Vec::with_capacity(24);
+        for i in 0..24_u64 {
+            let raw = match i {
+                2 | 11 | 21 => {
+                    sign_eip1559_tx(
+                        3,
+                        i,
+                        TxKind::Call(watched_target),
+                        30_000,
+                        AccessList::default(),
+                    )?
+                    .2
+                }
+                5 | 19 => Bytes::from_static(&[0x02, 0xff, 0x00, 0x01]),
+                7 => make_deposit_tx(watched_sender, benign_target, i).1,
+                17 => {
+                    sign_eip1559_tx(
+                        4,
+                        i,
+                        TxKind::Call(benign_target),
+                        40_000,
+                        AccessList(vec![AccessListItem {
+                            address: watched_al_addr,
+                            storage_keys: vec![B256::repeat_byte(0x09)],
+                        }]),
+                    )?
+                    .2
+                }
+                _ => {
+                    sign_eip1559_tx(
+                        1,
+                        i,
+                        TxKind::Call(benign_target),
+                        25_000,
+                        AccessList::default(),
+                    )?
+                    .2
+                }
+            };
+            txs.push(raw);
+        }
+
+        let parallel = screen_flashblock_txs(&txs, &watchlist, OnnxAssistMode::Disabled);
+        let mut sequential = Vec::new();
+        for (idx, raw) in txs.iter().enumerate() {
+            let s = screen_single_flashblock_tx(raw, &watchlist, OnnxAssistMode::Disabled);
+            if !matches!(s, ScreenedFlashblockTx::Skipped) {
+                sequential.push((idx, s));
+            }
+        }
+
+        let par_indices: Vec<usize> = parallel.iter().map(|(i, _)| *i).collect();
+        let seq_indices: Vec<usize> = sequential.iter().map(|(i, _)| *i).collect();
+        assert_eq!(par_indices, vec![2, 5, 7, 11, 17, 19, 21]);
+        assert_eq!(par_indices, seq_indices);
+
+        for ((_, p_item), (_, s_item)) in parallel.iter().zip(sequential.iter()) {
+            match (p_item, s_item) {
+                (ScreenedFlashblockTx::Undecodable, ScreenedFlashblockTx::Undecodable) => {}
+                (ScreenedFlashblockTx::Admitted(p), ScreenedFlashblockTx::Admitted(s)) => {
+                    assert_eq!(p.tx_hash, s.tx_hash);
+                    assert_eq!(p.from, s.from);
+                    assert_eq!(p.to, s.to);
+                    assert_eq!(p.gas_limit, s.gas_limit);
+                    assert_eq!(p.access_list_addresses, s.access_list_addresses);
+                    assert_eq!(p.access_list_slots, s.access_list_slots);
+                }
+                _ => eyre::bail!("parallel vs sequential ScreenedFlashblockTx variant mismatch"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn onnx_disabled_skips_probe_tier_a_while_enabled_modes_admit() -> eyre::Result<()> {
+        let watchlist = WatchlistRegistry::new(Chain::Optimism);
+        let (_, tx_hash, create_tx) =
+            sign_eip1559_tx(5, 0, TxKind::Create, 250_000, AccessList::default())?;
+
+        assert!(matches!(
+            screen_single_flashblock_tx(&create_tx, &watchlist, OnnxAssistMode::Disabled),
+            ScreenedFlashblockTx::Skipped
+        ));
+        for enabled_mode in [
+            OnnxAssistMode::Shadow,
+            OnnxAssistMode::AdvisoryClamp,
+            OnnxAssistMode::PolicyGated,
+        ] {
+            assert!(matches!(
+                screen_single_flashblock_tx(&create_tx, &watchlist, enabled_mode),
+                ScreenedFlashblockTx::Admitted(ref d) if d.tx_hash == tx_hash && d.to.is_none()
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reorg_suspension_fallback_emits_records_for_every_decodable_tx_and_position()
+    -> eyre::Result<()> {
+        let dir = TempDir::new()?;
+        let block_ts = 1_794_000_000_u64;
+        let genesis_ref = BlockRef {
+            chain: Chain::Optimism,
+            number: 130_000_000,
+            hash: B256::repeat_byte(0x41),
+            parent_hash: B256::repeat_byte(0x40),
+            state_root: B256::repeat_byte(0x42),
+            timestamp: block_ts,
+        };
+        let benign_target = Address::repeat_byte(0xee);
+        let (sender, h0, tx0) = sign_eip1559_tx(
+            2,
+            0,
+            TxKind::Call(benign_target),
+            25_000,
+            AccessList::default(),
+        )?;
+        let (h1, dep1) = make_deposit_tx(sender, benign_target, 1);
+        let bad_rlp = Bytes::from_static(&[0x02, 0xff]);
+
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000_000u128), 0);
+        let mut engine = build_test_engine(
+            &dir,
+            genesis_ref,
+            snap,
+            WatchlistRegistry::new(Chain::Optimism),
+        )?;
+
+        // Trigger canonical revert so SentinelEngine enters reorg-resync suspension.
+        let revert_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let revert_ev = ChainFeedEvent::CanonicalReverted {
+            chain: Chain::Optimism,
+            reverted_blocks: vec![genesis_ref],
+            reverted_to: BlockRef {
+                number: genesis_ref.number.saturating_sub(1),
+                hash: genesis_ref.parent_hash,
+                ..genesis_ref
+            },
+        };
+        let _ = engine
+            .on_chain_event(revert_ev, Some(revert_reader), None, block_ts + 1)
+            .await?;
+        assert!(engine.is_suspended_for_reorg_sync());
+
+        let pos_a = B256::repeat_byte(0xa1);
+        let pos_b = B256::repeat_byte(0xa2);
+        let mk_pos = |position_key, holder_byte| OpMonitoredPosition {
+            position_key,
+            holder: Address::repeat_byte(holder_byte),
+            probes: Vec::new(),
+            forgone_yield_base: U256::ZERO,
+            reentry_gas_limit: 180_000,
+        };
+        let eval_cfg = OpSentinelEvalConfig {
+            monitored_positions: vec![mk_pos(pos_a, 0xb1), mk_pos(pos_b, 0xb2)],
+            ..OpSentinelEvalConfig::default()
+        };
+
+        let base = make_base(genesis_ref.hash, genesis_ref.number + 1, block_ts + 2);
+        let sim = build_op_preconf_simulator(engine.overlay_pin(), &base)?;
+        let raw_txs = vec![tx0, bad_rlp, dep1];
+        let admitted =
+            collect_admitted_flashblock_txs(&engine, base.block_number, &raw_txs, &eval_cfg);
+        assert_eq!(admitted.len(), 2);
+
+        let records = evaluate_admitted_flashblock_txs(
+            &mut engine,
+            &base,
+            &sim,
+            &raw_txs,
+            admitted,
+            block_ts + 2,
+            &eval_cfg,
+        )
+        .await;
+        assert_eq!(records.len(), 4);
+        let observed: Vec<(B256, B256, bool)> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.tx_hash,
+                    r.position_key,
+                    matches!(r.outcome, CandidateEvalOutcome::SuspendedForReorgResync),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (h0, pos_a, true),
+                (h0, pos_b, true),
+                (h1, pos_a, true),
+                (h1, pos_b, true),
+            ]
+        );
+        Ok(())
+    }
+
+    async fn eval_flashblock_txs_reference(
+        engine: &mut SentinelEngine,
+        base: &ExecutionPayloadBaseV1,
+        sim: &ChainSimulator,
+        txs: &[Bytes],
+        now_unix_secs: u64,
+        eval_cfg: &OpSentinelEvalConfig,
+    ) -> eyre::Result<Vec<OpSentinelEvalRecord>> {
+        let fee_env = build_op_flashblocks_fee_env(
+            u128::from(sim.base_fee()),
+            base.timestamp,
+            base.block_number,
+        );
+        let mut ref_records = Vec::new();
+        for raw_tx in txs {
+            let Some(decoded) = decode_op_candidate_tx(raw_tx) else {
+                continue;
+            };
+            for pos in &eval_cfg.monitored_positions {
+                let ctx = CandidateEvalContext {
+                    position_key: pos.position_key,
+                    holder: pos.holder,
+                    confirmation_tier: ConfirmationTier::Tier1SequencerPreconf,
+                    now_unix_secs,
+                    tx_summary: CandidateTxSummary {
+                        tx_hash: decoded.tx_hash,
+                        from: decoded.from,
+                        to: decoded.to,
+                        input: decoded.input.as_ref(),
+                        gas_limit: decoded.gas_limit,
+                        access_list_addresses: &decoded.access_list_addresses,
+                        access_list_slots: &decoded.access_list_slots,
+                        target_code_len: 0,
+                        target_age_blocks: u64::MAX,
+                        is_eip7702_delegated: false,
+                    },
+                    raw_calldata: decoded.input.as_ref(),
+                    target_code: &[],
+                    tx_input: CounterfactualTxInput::RawEip2718 {
+                        tx_hash: decoded.tx_hash,
+                        raw_eip2718: Bytes::clone(raw_tx),
+                        sender_override: Some(decoded.from),
+                    },
+                    chain_sim: sim.share(),
+                    probes: &pos.probes,
+                    fee_env: &fee_env,
+                    native_price: eval_cfg.native_price,
+                    forgone_yield_base: pos.forgone_yield_base,
+                    reentry_gas_limit: pos.reentry_gas_limit,
+                    base_p_material_bps: eval_cfg.base_p_material_bps,
+                    bid_tiers: &eval_cfg.bid_tiers,
+                    frontrun_preservation: FrontrunPreservation::DoesNotPreserve,
+                    standalone_credibility: None,
+                    guard_v2_address: eval_cfg.guard_v2_address,
+                };
+                let outcome = engine.evaluate_candidate_tx(&ctx).await?;
+                if !matches!(outcome, CandidateEvalOutcome::SkippedByPrefilter) {
+                    ref_records.push(OpSentinelEvalRecord {
+                        tx_hash: decoded.tx_hash,
+                        position_key: pos.position_key,
+                        outcome,
+                    });
+                }
+            }
+        }
+        Ok(ref_records)
+    }
+
+    fn build_mixed_flashblock_fixture(
+        watched_target: Address,
+    ) -> eyre::Result<(OfflineWitnessSnapshot, Vec<Bytes>, B256)> {
+        let benign_target = Address::repeat_byte(0xee);
+        let mut snap = OfflineWitnessSnapshot::new();
+        let mut txs = Vec::with_capacity(20);
+        let mut nonces = [0u64; 4];
+        for seed in 1..=5_u8 {
+            let (addr, _, _) = sign_eip1559_tx(
+                seed,
+                0,
+                TxKind::Call(benign_target),
+                25_000,
+                AccessList::default(),
+            )?;
+            snap.insert_eoa(addr, U256::from(100_000_000_000_000_000_000u128), 0);
+        }
+        let deposit_sender = Address::repeat_byte(0x19);
+        snap.insert_eoa(
+            deposit_sender,
+            U256::from(100_000_000_000_000_000_000u128),
+            0,
+        );
+
+        let mut expected_watched_hash = B256::ZERO;
+        for i in 0..20_usize {
+            if i == 9 {
+                let (_, raw) = make_deposit_tx(deposit_sender, benign_target, 9);
+                txs.push(raw);
+            } else if i == 14 {
+                // Dedicated sender (seed 5, nonce 0) so counterfactual replay against Layer-0
+                // pre-state and full subblock derivation both observe exact nonce 0.
+                let (_, hash, raw) = sign_eip1559_tx(
+                    5,
+                    0,
+                    TxKind::Call(watched_target),
+                    25_000,
+                    AccessList::default(),
+                )?;
+                expected_watched_hash = hash;
+                txs.push(raw);
+            } else {
+                let slot = i % 4;
+                let seed = u8::try_from(slot + 1)?;
+                let n = nonces.get_mut(slot).ok_or_else(|| eyre::eyre!("slot"))?;
+                let (_, _, raw) = sign_eip1559_tx(
+                    seed,
+                    *n,
+                    TxKind::Call(benign_target),
+                    25_000,
+                    AccessList::default(),
+                )?;
+                *n = n.saturating_add(1);
+                txs.push(raw);
+            }
+        }
+        Ok((snap, txs, expected_watched_hash))
+    }
+
+    fn hash_eval_records_deterministic(records: &[OpSentinelEvalRecord]) -> B256 {
+        let mut cw = CanonicalWriter::new("w13.op_fb.parity");
+        cw.write_u64(u64::try_from(records.len()).unwrap_or(0));
+        for rec in records {
+            cw.write_b256(rec.tx_hash);
+            cw.write_b256(rec.position_key);
+            match &rec.outcome {
+                CandidateEvalOutcome::NoTriggerFired {
+                    sim_result,
+                    warnings,
+                } => {
+                    cw.write_u8(1);
+                    cw.write_b256(sim_result.tx_hash);
+                    cw.write_u64(sim_result.outcome.gas_used);
+                    cw.write_str(&format!(
+                        "{:?}|{:?}|{}|{}|{}|{:?}|{:?}",
+                        sim_result.outcome.status,
+                        sim_result.fired_triggers,
+                        sim_result.v_pre_base,
+                        sim_result.v_post_unprotected_base,
+                        sim_result.delta_loss_base,
+                        sim_result.probe_failures,
+                        warnings,
+                    ));
+                }
+                other => {
+                    cw.write_u8(2);
+                    cw.write_str(&format!("{other:?}"));
+                }
+            }
+        }
+        cw.finalize()
+    }
+
+    #[tokio::test]
+    async fn mixed_deposit_and_eip1559_flashblock_matches_reference_blake3_parity()
+    -> eyre::Result<()> {
+        let block_ts = 1_794_000_000_u64;
+        let genesis_ref = BlockRef {
+            chain: Chain::Optimism,
+            number: 130_000_000,
+            hash: B256::repeat_byte(0x41),
+            parent_hash: B256::repeat_byte(0x40),
+            state_root: B256::repeat_byte(0x42),
+            timestamp: block_ts,
+        };
+        let watched_target = Address::repeat_byte(0x71);
+        let (snap, txs, expected_watched_hash) = build_mixed_flashblock_fixture(watched_target)?;
+
+        let eval_cfg = OpSentinelEvalConfig {
+            monitored_positions: (0..4_u8)
+                .map(|p| OpMonitoredPosition {
+                    position_key: B256::repeat_byte(0x80 + p),
+                    holder: Address::repeat_byte(0x90 + p),
+                    probes: Vec::new(),
+                    forgone_yield_base: U256::ZERO,
+                    reentry_gas_limit: 180_000,
+                })
+                .collect(),
+            ..OpSentinelEvalConfig::default()
+        };
+
+        let dir_fast = TempDir::new()?;
+        let mut wl_fast = WatchlistRegistry::new(Chain::Optimism);
+        wl_fast.watch_token(watched_target);
+        let mut eng_fast = build_test_engine(&dir_fast, genesis_ref, snap.clone(), wl_fast)?;
+        let mut val_fast = FlashblocksSequenceValidator::new_with_timestamp(
+            genesis_ref.number,
+            genesis_ref.hash,
+            block_ts,
+            Some(block_ts * 1_000),
+        );
+        let base = make_base(genesis_ref.hash, genesis_ref.number + 1, block_ts + 2);
+        let payload = FlashblocksPayloadV1 {
+            payload_id: B256::repeat_byte(0xd5),
+            index: 0,
+            base: Some(base.clone()),
+            diff: ExecutionPayloadFlashblockDeltaV1 {
+                transactions: txs.clone(),
+                ..Default::default()
+            },
+            timestamp_ms: Some((block_ts + 2) * 1_000),
+        };
+        let fast_res = apply_flashblock_to_sentinel_with_eval(
+            &mut val_fast,
+            &mut eng_fast,
+            payload,
+            block_ts + 2,
+            &eval_cfg,
+        )
+        .await?;
+
+        let dir_ref = TempDir::new()?;
+        let mut wl_ref = WatchlistRegistry::new(Chain::Optimism);
+        wl_ref.watch_token(watched_target);
+        let mut eng_ref = build_test_engine(&dir_ref, genesis_ref, snap, wl_ref)?;
+        let sim_ref = build_op_preconf_simulator(eng_ref.overlay_pin(), &base)?;
+        let ref_records = eval_flashblock_txs_reference(
+            &mut eng_ref,
+            &base,
+            &sim_ref,
+            &txs,
+            block_ts + 2,
+            &eval_cfg,
+        )
+        .await?;
+
+        let fast_records = match fast_res {
+            FlashblocksApplyResult::Applied { eval_records, .. } => eval_records,
+            FlashblocksApplyResult::Discontinuity { reason, .. } => {
+                eyre::bail!("unexpected discontinuity: {reason}");
+            }
+        };
+        assert_eq!(fast_records.len(), 4);
+        assert!(
+            fast_records
+                .iter()
+                .all(|r| r.tx_hash == expected_watched_hash)
+        );
+        assert_eq!(
+            hash_eval_records_deterministic(&fast_records),
+            hash_eval_records_deterministic(&ref_records),
+        );
+        Ok(())
+    }
 }

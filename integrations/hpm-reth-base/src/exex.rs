@@ -59,11 +59,11 @@ use hpm_exex_sentinel::{
     CounterfactualTxInput, DEFAULT_GUARDIAN_INTENT_TTL_SECS, ExitOptimizationInput,
     ExitOptimizationOutcome, ExitRecipientTarget, FiredTrigger, FrontrunPreservation,
     GuardianDispatchTransport, HotExitCacheKey, InclusionPlan, IndexerEventOutcome,
-    NativePriceQuote, OnnxAssistConfig, OnnxClientConfig, OnnxInferenceBackend, OnnxSidecarClient,
-    PINNED_TIER_A_MODEL_SHA256, PINNED_TIER_B_MODEL_SHA256, PinnedOnnxModelManifest,
-    PoolReserveDrainRule, PositionStateProbe, PrefilterDecision, ProtectEconomics,
-    ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule, SentinelEngine,
-    SentinelError, SentinelStateStore, Tier0UnsignedWebhookPayload, TriggerClass,
+    NativePriceQuote, OnnxAssistConfig, OnnxAssistMode, OnnxClientConfig, OnnxInferenceBackend,
+    OnnxSidecarClient, PINNED_TIER_A_MODEL_SHA256, PINNED_TIER_B_MODEL_SHA256,
+    PinnedOnnxModelManifest, PoolReserveDrainRule, PositionStateProbe, PrefilterDecision,
+    ProtectEconomics, ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule,
+    SentinelEngine, SentinelError, SentinelStateStore, Tier0UnsignedWebhookPayload, TriggerClass,
     TriggerIntentBuildParams, WatchlistRegistry, optimize_protection_exit, select_unwind_pct_bps,
 };
 use hpm_kernel::ConfirmationTier;
@@ -1825,7 +1825,11 @@ impl BaseSentinelExExDriver {
             return actions;
         };
 
-        let positions = self.monitored_positions.clone();
+        let positions = self.monitored_positions.as_slice();
+        let engine = &mut self.engine;
+        let skip_probe_tier_a = !engine.is_suspended_for_reorg_sync()
+            && engine.policy().onnx_assist.mode == OnnxAssistMode::Disabled;
+
         for tx in &frame.transactions {
             let parsed = decode_committed_base_tx(tx);
             let summary = CandidateTxSummary {
@@ -1840,12 +1844,15 @@ impl BaseSentinelExExDriver {
                 target_age_blocks: u64::MAX,
                 is_eip7702_delegated: parsed.is_eip7702_delegated,
             };
-            let decision = self.engine.watchlist().filter_tx(&summary);
-            if matches!(decision, PrefilterDecision::Skip) {
+            let decision = engine.watchlist().filter_tx(&summary);
+            if matches!(decision, PrefilterDecision::Skip)
+                || (skip_probe_tier_a
+                    && matches!(decision, PrefilterDecision::ProbeOnnxTierA { .. }))
+            {
                 continue;
             }
 
-            let matched_positions: Vec<&BaseMonitoredPosition> = match decision {
+            let matched_positions: SmallVec<[&BaseMonitoredPosition; 4]> = match decision {
                 PrefilterDecision::ProbeOnnxTierA { .. } => positions.iter().collect(),
                 PrefilterDecision::AdmitDirect { .. } => positions
                     .iter()
@@ -1855,16 +1862,16 @@ impl BaseSentinelExExDriver {
             };
 
             if matched_positions.is_empty() {
-                if let Some(action) = self
-                    .evaluate_fallback_watchlist_tx(
-                        tx,
-                        summary,
-                        parsed.input.as_ref(),
-                        &chain_sim,
-                        &fee_env,
-                        now_unix_secs,
-                    )
-                    .await
+                if let Some(action) = Self::evaluate_fallback_watchlist_tx(
+                    engine,
+                    tx,
+                    summary,
+                    parsed.input.as_ref(),
+                    &chain_sim,
+                    &fee_env,
+                    now_unix_secs,
+                )
+                .await
                 {
                     actions.push(action);
                 }
@@ -1872,17 +1879,17 @@ impl BaseSentinelExExDriver {
             }
 
             for pos in matched_positions {
-                if let Some(action) = self
-                    .evaluate_monitored_position_tx(
-                        pos,
-                        tx,
-                        summary,
-                        parsed.input.as_ref(),
-                        &chain_sim,
-                        &fee_env,
-                        now_unix_secs,
-                    )
-                    .await
+                if let Some(action) = Self::evaluate_monitored_position_tx(
+                    engine,
+                    pos,
+                    tx,
+                    summary,
+                    parsed.input.as_ref(),
+                    &chain_sim,
+                    &fee_env,
+                    now_unix_secs,
+                )
+                .await
                 {
                     actions.push(action);
                 }
@@ -1893,7 +1900,7 @@ impl BaseSentinelExExDriver {
     }
 
     async fn evaluate_fallback_watchlist_tx(
-        &mut self,
+        engine: &mut SentinelEngine,
         tx: &RawCommittedTx,
         summary: CandidateTxSummary<'_>,
         raw_calldata: &[u8],
@@ -1918,7 +1925,7 @@ impl BaseSentinelExExDriver {
                 raw_eip2718: Bytes::clone(&tx.raw_eip2718),
                 sender_override: Some(tx.sender),
             },
-            chain_sim: chain_sim.clone(),
+            chain_sim: chain_sim.share(),
             probes: &default_probes,
             fee_env,
             native_price: NativePriceQuote {
@@ -1933,7 +1940,7 @@ impl BaseSentinelExExDriver {
             standalone_credibility: None,
             guard_v2_address: None,
         };
-        match self.engine.evaluate_candidate_tx(&eval_ctx).await {
+        match engine.evaluate_candidate_tx(&eval_ctx).await {
             Ok(CandidateEvalOutcome::SkippedByPrefilter) => None,
             Ok(outcome) => Some(BaseSentinelSignalAction::CandidateEvaluated {
                 position_key: B256::ZERO,
@@ -1954,7 +1961,7 @@ impl BaseSentinelExExDriver {
         reason = "internal single-position candidate evaluation forwarding pre-built simulator and fee environment"
     )]
     async fn evaluate_monitored_position_tx(
-        &mut self,
+        engine: &mut SentinelEngine,
         pos: &BaseMonitoredPosition,
         tx: &RawCommittedTx,
         summary: CandidateTxSummary<'_>,
@@ -1976,7 +1983,7 @@ impl BaseSentinelExExDriver {
                 raw_eip2718: Bytes::clone(&tx.raw_eip2718),
                 sender_override: Some(tx.sender),
             },
-            chain_sim: chain_sim.clone(),
+            chain_sim: chain_sim.share(),
             probes: &pos.probes,
             fee_env,
             native_price: pos.native_price,
@@ -1988,7 +1995,7 @@ impl BaseSentinelExExDriver {
             standalone_credibility: None,
             guard_v2_address: pos.guard_v2_address,
         };
-        match self.engine.evaluate_candidate_tx(&eval_ctx).await {
+        match engine.evaluate_candidate_tx(&eval_ctx).await {
             Ok(CandidateEvalOutcome::SkippedByPrefilter) => None,
             Ok(outcome) => Some(BaseSentinelSignalAction::CandidateEvaluated {
                 position_key: pos.position_key,
@@ -2071,18 +2078,31 @@ impl BaseSentinelExExDriver {
             tx_hash_opt,
         };
         let mut actions = Vec::with_capacity(matched_indices.len());
+        let engine = &mut self.engine;
+        let risk_signal_intent_seq = &mut self.risk_signal_intent_seq;
+        let emitted_tier0_alerts = &mut self.emitted_tier0_alerts;
         for idx in matched_indices {
-            let Some(pos) = self.monitored_positions.get(idx).cloned() else {
+            let Some(pos) = self.monitored_positions.get(idx) else {
                 continue;
             };
-            actions.push(self.evaluate_risk_signal_for_position(&pos, signal, &trigger, &eval_env));
+            actions.push(Self::evaluate_risk_signal_for_position(
+                engine,
+                risk_signal_intent_seq,
+                emitted_tier0_alerts,
+                pos,
+                signal,
+                &trigger,
+                &eval_env,
+            ));
         }
 
         actions
     }
 
     fn evaluate_risk_signal_for_position(
-        &mut self,
+        engine: &mut SentinelEngine,
+        risk_signal_intent_seq: &mut u64,
+        emitted_tier0_alerts: &mut Vec<Tier0UnsignedWebhookPayload>,
         pos: &BaseMonitoredPosition,
         signal: &ProtocolRiskSignal,
         trigger: &FiredTrigger,
@@ -2100,8 +2120,7 @@ impl BaseSentinelExExDriver {
         );
         let cache_key = HotExitCacheKey::new(pos.position_key, unwind_pct_bps);
 
-        let plan_lookup = self
-            .engine
+        let plan_lookup = engine
             .hot_exit_cache_mut()
             .lookup_fresh_verified(
                 cache_key,
@@ -2163,7 +2182,9 @@ impl BaseSentinelExExDriver {
         };
 
         match opt_outcome {
-            ExitOptimizationOutcome::Fire(inclusion_plan) => self.dispatch_risk_signal_exit(
+            ExitOptimizationOutcome::Fire(inclusion_plan) => Self::dispatch_risk_signal_exit(
+                risk_signal_intent_seq,
+                emitted_tier0_alerts,
                 pos,
                 signal,
                 trigger,
@@ -2189,7 +2210,8 @@ impl BaseSentinelExExDriver {
         reason = "internal webhook payload builder for a fired risk-signal exit"
     )]
     fn dispatch_risk_signal_exit(
-        &mut self,
+        risk_signal_intent_seq: &mut u64,
+        emitted_tier0_alerts: &mut Vec<Tier0UnsignedWebhookPayload>,
         pos: &BaseMonitoredPosition,
         signal: &ProtocolRiskSignal,
         trigger: &FiredTrigger,
@@ -2199,13 +2221,13 @@ impl BaseSentinelExExDriver {
         expected_gas_units: u64,
         inclusion_plan: Box<InclusionPlan>,
     ) -> BaseSentinelSignalAction {
-        self.risk_signal_intent_seq = self.risk_signal_intent_seq.saturating_add(1);
+        *risk_signal_intent_seq = risk_signal_intent_seq.saturating_add(1);
         let evidence = compute_risk_signal_evidence_digest(signal, trigger);
         let c_bribe_max_wei = inclusion_plan
             .max_priority_fee_per_gas_wei
             .saturating_mul(u128::from(expected_gas_units));
         let build_params = TriggerIntentBuildParams {
-            intent_seq: self.risk_signal_intent_seq,
+            intent_seq: *risk_signal_intent_seq,
             overlay_pin: env.pin,
             policy_id: env.policy_id,
             holder: pos.holder,
@@ -2228,7 +2250,7 @@ impl BaseSentinelExExDriver {
             &build_params,
             DEFAULT_GUARDIAN_INTENT_TTL_SECS,
         );
-        self.emitted_tier0_alerts.push(payload.clone());
+        emitted_tier0_alerts.push(payload.clone());
         BaseSentinelSignalAction::RiskSignalExitDispatched {
             position_key: pos.position_key,
             trigger: Box::new(trigger.clone()),
@@ -2343,16 +2365,16 @@ fn register_position_on_watchlist(
 struct DecodedCommittedBaseTx {
     input: Bytes,
     gas_limit: u64,
-    access_list_addresses: Vec<Address>,
-    access_list_slots: Vec<(Address, B256)>,
+    access_list_addresses: SmallVec<[Address; 4]>,
+    access_list_slots: SmallVec<[(Address, B256); 4]>,
     is_eip7702_delegated: bool,
 }
 
 fn decode_committed_base_tx(tx: &RawCommittedTx) -> DecodedCommittedBaseTx {
     let mut slice = tx.raw_eip2718.as_ref();
     if let Ok(envelope) = BaseTxEnvelope::decode_2718(&mut slice) {
-        let mut access_list_addresses = Vec::new();
-        let mut access_list_slots = Vec::new();
+        let mut access_list_addresses = SmallVec::new();
+        let mut access_list_slots = SmallVec::new();
         if let Some(al) = envelope.access_list() {
             for item in &al.0 {
                 access_list_addresses.push(item.address);
@@ -2375,8 +2397,8 @@ fn decode_committed_base_tx(tx: &RawCommittedTx) -> DecodedCommittedBaseTx {
     DecodedCommittedBaseTx {
         input: Bytes::new(),
         gas_limit: tx.gas_used.max(21_000),
-        access_list_addresses: Vec::new(),
-        access_list_slots: Vec::new(),
+        access_list_addresses: SmallVec::new(),
+        access_list_slots: SmallVec::new(),
         is_eip7702_delegated: false,
     }
 }
@@ -2806,4 +2828,425 @@ pub fn install_hpm_exexes_on_hooks(hooks: NodeHooks, config: HpmBaseHostConfig) 
 /// and `"hpm-sentinel"` via `NodeBuilder::install_exex` at launch).
 pub fn install_hpm_base_exexes(runner: &mut BaseNodeRunner, config: HpmBaseHostConfig) {
     runner.install_ext::<HpmBaseExExExtension>(config);
+}
+
+#[cfg(test)]
+mod base_screening_tests {
+    use alloy_consensus::{Signed, TxEip1559, TxEip7702};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_eips::eip2930::{AccessList, AccessListItem};
+    use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+    use alloy_primitives::{Sealable, Signature, TxKind};
+    use base_common_consensus::TxDeposit;
+    use hpm_exex_core::TxExecutionStatus;
+    use hpm_exex_indexer::SnapshotPublisherConfig;
+    use hpm_sim::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn raw_tx_from_envelope(
+        tx_index: u32,
+        sender: Address,
+        to: Option<Address>,
+        envelope: &BaseTxEnvelope,
+    ) -> RawCommittedTx {
+        let mut raw = Vec::new();
+        envelope.encode_2718(&mut raw);
+        let tx_hash = alloy_primitives::keccak256(&raw);
+        RawCommittedTx {
+            tx_index,
+            tx_hash,
+            sender,
+            to,
+            raw_eip2718: Bytes::from(raw),
+            status_code: TxExecutionStatus::Succeeded,
+            gas_used: 25_000,
+        }
+    }
+
+    fn make_deposit_raw(tx_index: u32, sender: Address, to: Address) -> RawCommittedTx {
+        let mut src = [0u8; 32];
+        if let Some(head) = src.get_mut(..4) {
+            head.copy_from_slice(&tx_index.to_be_bytes());
+        }
+        let dep = TxDeposit {
+            source_hash: B256::from(src),
+            from: sender,
+            to: TxKind::Call(to),
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 40_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        let env = BaseTxEnvelope::Deposit(dep.seal_slow());
+        raw_tx_from_envelope(tx_index, sender, Some(to), &env)
+    }
+
+    fn build_test_driver(
+        dir: &TempDir,
+        anchor: BlockRef,
+        positions: Vec<BaseMonitoredPosition>,
+        onnx_mode: OnnxAssistMode,
+        snap: OfflineWitnessSnapshot,
+    ) -> Result<BaseSentinelExExDriver, BaseExExError> {
+        let mut cfg = HpmBaseHostConfig::new(dir.path());
+        cfg.monitored_positions = positions;
+        cfg.policy.onnx_assist.mode = onnx_mode;
+        let state_store = open_sentinel_state_store(&cfg)?;
+        let bus = SharedBaseExExBus::new();
+        let publisher = Arc::new(SnapshotPublisher::new(SnapshotPublisherConfig::new(
+            dir.path().join("snapshots"),
+        ))?);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let reader = CanonicalStateReader::InMemoryFixture(db);
+        BaseSentinelExExDriver::finish_open(
+            &cfg,
+            state_store,
+            anchor,
+            1_000_000,
+            B256::repeat_byte(0x22),
+            0,
+            reader,
+            bus,
+            publisher,
+        )
+    }
+
+    fn make_monitored_pos(idx: u8) -> BaseMonitoredPosition {
+        let pool = Address::repeat_byte(idx.saturating_add(0x40));
+        let token = Address::repeat_byte(idx.saturating_add(0x60));
+        BaseMonitoredPosition {
+            position_key: B256::repeat_byte(idx.saturating_add(0x80)),
+            holder: Address::repeat_byte(idx.saturating_add(0xa0)),
+            watched_addresses: vec![pool, token],
+            probes: Vec::new(),
+            native_price: NativePriceQuote {
+                native_price_base_num: U256::from(3_000_000_000u64),
+                native_price_base_den: U256::from(1_000_000_000_000_000_000u128),
+            },
+            forgone_yield_base: U256::ZERO,
+            reentry_gas_limit: 200_000,
+            base_p_material_bps: 10_000,
+            bid_tiers: default_base_bid_tiers(),
+            guard_v2_address: None,
+            estimated_position_value_base: U256::from(100_000_000_000u64),
+        }
+    }
+
+    fn hash_actions_deterministic(actions: &[BaseSentinelSignalAction]) -> B256 {
+        let mut cw = CanonicalWriter::new("w13.base_cand.parity");
+        cw.write_u64(u64::try_from(actions.len()).unwrap_or(0));
+        for action in actions {
+            match action {
+                BaseSentinelSignalAction::CandidateEvaluated {
+                    position_key,
+                    tx_hash,
+                    outcome,
+                } => {
+                    cw.write_u8(1);
+                    cw.write_b256(*position_key);
+                    cw.write_b256(*tx_hash);
+                    match outcome.as_ref() {
+                        CandidateEvalOutcome::NoTriggerFired {
+                            sim_result,
+                            warnings,
+                        } => {
+                            cw.write_u8(10);
+                            cw.write_b256(sim_result.tx_hash);
+                            cw.write_u64(sim_result.outcome.gas_used);
+                            cw.write_str(&format!(
+                                "{:?}|{:?}|{}|{}|{}|{:?}",
+                                sim_result.outcome.status,
+                                sim_result.fired_triggers,
+                                sim_result.v_pre_base,
+                                sim_result.v_post_unprotected_base,
+                                sim_result.delta_loss_base,
+                                warnings,
+                            ));
+                        }
+                        CandidateEvalOutcome::SuspendedForReorgResync => {
+                            cw.write_u8(11);
+                        }
+                        other => {
+                            cw.write_u8(12);
+                            cw.write_str(&format!("{other:?}"));
+                        }
+                    }
+                }
+                other => {
+                    cw.write_u8(2);
+                    cw.write_str(&format!("{other:?}"));
+                }
+            }
+        }
+        cw.finalize()
+    }
+
+    #[test]
+    fn decode_committed_base_tx_handles_access_list_eip7702_deposit_and_fallback() {
+        let al_addr = Address::repeat_byte(0x55);
+        let al_slot = B256::repeat_byte(0x99);
+        let eip1559 = BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+            TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: 0,
+                gas_limit: 120_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: TxKind::Call(Address::repeat_byte(0x11)),
+                value: U256::ZERO,
+                access_list: AccessList(vec![AccessListItem {
+                    address: al_addr,
+                    storage_keys: vec![al_slot],
+                }]),
+                input: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            },
+            Signature::test_signature(),
+        ));
+        let raw_1559 = raw_tx_from_envelope(
+            0,
+            Address::repeat_byte(0x01),
+            Some(Address::repeat_byte(0x11)),
+            &eip1559,
+        );
+        let dec_1559 = decode_committed_base_tx(&raw_1559);
+        assert_eq!(dec_1559.gas_limit, 120_000);
+        assert_eq!(dec_1559.input.as_ref(), &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(dec_1559.access_list_addresses.as_slice(), &[al_addr]);
+        assert_eq!(dec_1559.access_list_slots.as_slice(), &[(al_addr, al_slot)]);
+        assert!(!dec_1559.is_eip7702_delegated);
+
+        let auth = SignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id: U256::from(BASE_CHAIN.chain_id().0),
+                address: Address::repeat_byte(0x77),
+                nonce: 0,
+            },
+            0,
+            U256::from(1u64),
+            U256::from(2u64),
+        );
+        let eip7702 = BaseTxEnvelope::Eip7702(Signed::new_unhashed(
+            TxEip7702 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: 0,
+                gas_limit: 200_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: Address::repeat_byte(0x22),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                authorization_list: vec![auth],
+                input: Bytes::new(),
+            },
+            Signature::test_signature(),
+        ));
+        let raw_7702 = raw_tx_from_envelope(
+            1,
+            Address::repeat_byte(0x02),
+            Some(Address::repeat_byte(0x22)),
+            &eip7702,
+        );
+        let dec_7702 = decode_committed_base_tx(&raw_7702);
+        assert!(dec_7702.is_eip7702_delegated);
+        assert_eq!(dec_7702.gas_limit, 200_000);
+
+        // Undecodable RLP falls back to `gas_used.max(21_000)`.
+        let bad = RawCommittedTx {
+            tx_index: 2,
+            tx_hash: B256::repeat_byte(0xcc),
+            sender: Address::repeat_byte(0x03),
+            to: Some(Address::repeat_byte(0x33)),
+            raw_eip2718: Bytes::from_static(&[0x02, 0xff]),
+            status_code: TxExecutionStatus::Succeeded,
+            gas_used: 10_000,
+        };
+        let dec_bad = decode_committed_base_tx(&bad);
+        assert_eq!(dec_bad.gas_limit, 21_000);
+        assert!(dec_bad.access_list_addresses.is_empty());
+        assert!(!dec_bad.is_eip7702_delegated);
+    }
+
+    #[tokio::test]
+    async fn canonical_block_candidate_eval_preserves_matched_positions_and_blake3_parity()
+    -> Result<(), BaseExExError> {
+        let dir = TempDir::new()
+            .map_err(|err| BaseExExError::Config(format!("tempdir failed: {err}")))?;
+        let anchor_ts = BASE_DENIM_TIMESTAMP.saturating_add(10);
+        let anchor = BlockRef {
+            chain: BASE_CHAIN,
+            number: 50_000_000,
+            hash: B256::repeat_byte(0x10),
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x11),
+            timestamp: anchor_ts,
+        };
+        let positions: Vec<BaseMonitoredPosition> = (0..8_u8).map(make_monitored_pos).collect();
+        let watched_pool_2 = Address::repeat_byte(0x42);
+        let benign_target = Address::repeat_byte(0xee);
+        let sender = Address::repeat_byte(0x05);
+
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_eoa(sender, U256::from(100_000_000_000_000_000_000u128), 0);
+        let mut driver =
+            build_test_driver(&dir, anchor, positions, OnnxAssistMode::Disabled, snap)?;
+
+        let mut txs = Vec::with_capacity(41);
+        for i in 0..40_u32 {
+            let target = if i == 17 {
+                watched_pool_2
+            } else {
+                benign_target
+            };
+            txs.push(make_deposit_raw(i, sender, target));
+        }
+        // High-gas contract creation must be skipped when ONNX is Disabled.
+        let create_env = BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+            TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: 0,
+                gas_limit: 250_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: TxKind::Create,
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            },
+            Signature::test_signature(),
+        ));
+        txs.push(raw_tx_from_envelope(40, sender, None, &create_env));
+
+        let frame = CanonicalBlockFrame {
+            header: BlockRef {
+                chain: BASE_CHAIN,
+                number: anchor.number.saturating_add(1),
+                hash: B256::repeat_byte(0x20),
+                parent_hash: anchor.hash,
+                state_root: B256::repeat_byte(0x21),
+                timestamp: anchor_ts.saturating_add(1),
+            },
+            timestamp_ms: Some(anchor_ts.saturating_add(1).saturating_mul(1_000)),
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: B256::repeat_byte(0x22),
+            transactions: txs,
+        };
+
+        let actions = driver
+            .evaluate_canonical_block_candidates(&frame, anchor_ts.saturating_add(1))
+            .await;
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions.first(),
+            Some(BaseSentinelSignalAction::CandidateEvaluated { position_key, .. })
+                if *position_key == B256::repeat_byte(0x82)
+        ));
+        // Repeated evaluation against identical pre-state must be deterministically BLAKE3 equal.
+        let actions_repeat = driver
+            .evaluate_canonical_block_candidates(&frame, anchor_ts.saturating_add(1))
+            .await;
+        assert_eq!(
+            hash_actions_deterministic(&actions),
+            hash_actions_deterministic(&actions_repeat),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canonical_block_eval_respects_reorg_suspension_for_probe_tier_a()
+    -> Result<(), BaseExExError> {
+        let dir = TempDir::new()
+            .map_err(|err| BaseExExError::Config(format!("tempdir failed: {err}")))?;
+        let anchor_ts = BASE_DENIM_TIMESTAMP.saturating_add(10);
+        let anchor = BlockRef {
+            chain: BASE_CHAIN,
+            number: 50_000_000,
+            hash: B256::repeat_byte(0x10),
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x11),
+            timestamp: anchor_ts,
+        };
+        let positions = vec![make_monitored_pos(0), make_monitored_pos(1)];
+        let mut driver = build_test_driver(
+            &dir,
+            anchor,
+            positions,
+            OnnxAssistMode::Disabled,
+            OfflineWitnessSnapshot::new(),
+        )?;
+
+        // Suspend engine for reorg resync; high-gas contract creation must NOT be skipped.
+        let reverted_to = BlockRef {
+            number: anchor.number.saturating_sub(1),
+            hash: anchor.parent_hash,
+            ..anchor
+        };
+        let revert_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let _ = driver
+            .engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalReverted {
+                    chain: BASE_CHAIN,
+                    reverted_blocks: vec![anchor],
+                    reverted_to,
+                },
+                Some(revert_reader),
+                None,
+                anchor_ts.saturating_add(1),
+            )
+            .await?;
+        assert!(driver.engine.is_suspended_for_reorg_sync());
+
+        let create_env = BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+            TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: 0,
+                gas_limit: 250_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: TxKind::Create,
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            },
+            Signature::test_signature(),
+        ));
+        let frame = CanonicalBlockFrame {
+            header: BlockRef {
+                chain: BASE_CHAIN,
+                number: reverted_to.number.saturating_add(1),
+                hash: B256::repeat_byte(0x30),
+                parent_hash: reverted_to.hash,
+                state_root: B256::repeat_byte(0x31),
+                timestamp: anchor_ts.saturating_add(2),
+            },
+            timestamp_ms: Some(anchor_ts.saturating_add(2).saturating_mul(1_000)),
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: B256::repeat_byte(0x22),
+            transactions: vec![raw_tx_from_envelope(
+                0,
+                Address::repeat_byte(0x08),
+                None,
+                &create_env,
+            )],
+        };
+
+        let actions = driver
+            .evaluate_canonical_block_candidates(&frame, anchor_ts.saturating_add(2))
+            .await;
+        assert_eq!(actions.len(), 2);
+        assert!(actions.iter().all(|a| matches!(
+            a,
+            BaseSentinelSignalAction::CandidateEvaluated { outcome, .. }
+                if matches!(outcome.as_ref(), CandidateEvalOutcome::SuspendedForReorgResync)
+        )));
+        Ok(())
+    }
 }
