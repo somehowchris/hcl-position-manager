@@ -417,56 +417,92 @@ type BoundedBody =
   | { readonly ok: true; readonly bytes: Uint8Array<ArrayBuffer> }
   | { readonly ok: false; readonly reason: "too-large" | "timeout" | "invalid" };
 
+const EMPTY_PROXY_BODY = new Uint8Array(new ArrayBuffer(0));
+
+function parseDeclaredContentLength(declared: string): number {
+  const trimmed = declared.trim();
+  const len = trimmed.length;
+  if (len === 0) return -1;
+  for (let i = 0; i < len; i += 1) {
+    const c = trimmed.charCodeAt(i);
+    if (c < 48 || c > 57) return -1;
+  }
+  return Number(trimmed);
+}
+
 /**
  * Streams the incoming body chunk-by-chunk under `BODY_READ_DEADLINE_MS`, refusing anything over
  * `MAX_PROXY_BODY_BYTES` as soon as the running count (or a declared `Content-Length`) exceeds it.
+ * Single-chunk unpooled payloads return zero-copy without allocating a second buffer.
  */
 async function readBoundedBody(req: NextRequest): Promise<BoundedBody> {
   const declared = req.headers.get("content-length");
   if (declared !== null) {
-    const trimmed = declared.trim();
-    if (!/^\d+$/.test(trimmed)) return { ok: false, reason: "invalid" };
-    if (Number(trimmed) > MAX_PROXY_BODY_BYTES) return { ok: false, reason: "too-large" };
+    const declaredLen = parseDeclaredContentLength(declared);
+    if (declaredLen < 0) return { ok: false, reason: "invalid" };
+    if (declaredLen > MAX_PROXY_BODY_BYTES) return { ok: false, reason: "too-large" };
   }
-  if (!req.body) return { ok: true, bytes: new Uint8Array(new ArrayBuffer(0)) };
+  if (!req.body) return { ok: true, bytes: EMPTY_PROXY_BODY };
 
   const reader = req.body.getReader();
-  const deadline = new AbortController();
-  const onAbort = () => {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
     void reader.cancel().catch(() => undefined);
-  };
-  deadline.signal.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => deadline.abort(), BODY_READ_DEADLINE_MS);
-  const chunks: Uint8Array[] = [];
+  }, BODY_READ_DEADLINE_MS);
+
+  let first: Uint8Array | null = null;
+  let chunks: Uint8Array[] | null = null;
   let total = 0;
   try {
     for (;;) {
-      if (deadline.signal.aborted) return { ok: false, reason: "timeout" };
+      if (timedOut) return { ok: false, reason: "timeout" };
       const { done, value } = await reader.read();
-      if (deadline.signal.aborted) return { ok: false, reason: "timeout" };
+      if (timedOut) return { ok: false, reason: "timeout" };
       if (done) break;
-      if (!value) continue;
+      if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > MAX_PROXY_BODY_BYTES) {
         void reader.cancel().catch(() => undefined);
         return { ok: false, reason: "too-large" };
       }
-      chunks.push(value);
+      if (first === null && chunks === null) {
+        first = value;
+      } else {
+        if (chunks === null) {
+          chunks = [first!];
+          first = null;
+        }
+        chunks.push(value);
+      }
     }
   } catch {
-    return { ok: false, reason: deadline.signal.aborted ? "timeout" : "invalid" };
+    return { ok: false, reason: timedOut ? "timeout" : "invalid" };
   } finally {
     clearTimeout(timer);
-    deadline.signal.removeEventListener("abort", onAbort);
   }
 
-  const bytes = new Uint8Array(new ArrayBuffer(total));
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
+  if (chunks !== null) {
+    const bytes = new Uint8Array(new ArrayBuffer(total));
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i]!;
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, bytes };
   }
-  return { ok: true, bytes };
+  if (first === null) return { ok: true, bytes: EMPTY_PROXY_BODY };
+  if (
+    first.buffer instanceof ArrayBuffer &&
+    first.byteOffset === 0 &&
+    first.byteLength === first.buffer.byteLength
+  ) {
+    return { ok: true, bytes: first as Uint8Array<ArrayBuffer> };
+  }
+  const exact = new Uint8Array(new ArrayBuffer(total));
+  exact.set(first);
+  return { ok: true, bytes: exact };
 }
 
 async function handleProxy(
