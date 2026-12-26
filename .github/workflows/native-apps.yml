@@ -19,8 +19,12 @@ on:
   push:
     branches:
       - main
+      - feat/native-apps
     tags:
       - "native-v*"
+  # Weekly full coverage on the default branch, including quiet periods.
+  schedule:
+    - cron: "17 4 * * 0"
   workflow_dispatch:
     inputs:
       platform_filter:
@@ -76,22 +80,22 @@ env:
 
 jobs:
   native-scope:
-    name: Check native PR inputs
-    if: github.event_name == 'pull_request'
+    name: Check native inputs
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      linux_only: ${{ steps.scope.outputs.linux_only }}
+      mode: ${{ steps.scope.outputs.mode }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Test native platform selection
-        run: python3 scripts/native-ci/test_pr_scope.py
       - id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PLATFORM_FILTER: ${{ inputs.platform_filter }}
+          RELEASE_DRY_RUN: ${{ inputs.release_dry_run }}
         run: python3 scripts/native-ci/pr_scope.py
 
   # ================================================================================================
@@ -101,13 +105,8 @@ jobs:
     name: Native Harness & Desktop (${{ matrix.platform_key }}-desktop)
     needs: native-scope
     if: >-
-      !cancelled() &&
-      !startsWith(github.ref, 'refs/tags/native-v') &&
-      (github.event_name != 'workflow_dispatch' ||
-       inputs.platform_filter == 'all' ||
-       inputs.platform_filter == 'linux' ||
-       inputs.platform_filter == 'macos' ||
-       inputs.platform_filter == 'windows')
+      !cancelled() && (needs.native-scope.result != 'success' ||
+      !contains(fromJSON('["ios-watchos","android"]'), needs.native-scope.outputs.mode))
     runs-on: ${{ matrix.platform_key == 'macos' && 'macos-15' || matrix.platform_key == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
     env:
       APP_DIR: ${{ matrix.platform_key == 'macos' && 'apps/apple' || 'apps/desktop' }}
@@ -115,7 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform_key: ${{ fromJSON(needs.native-scope.outputs.linux_only == 'true' && '["linux"]' || '["linux","macos","windows"]') }}
+        platform_key: ${{ fromJSON(needs.native-scope.result == 'success' && needs.native-scope.outputs.mode == 'linux-only' && '["linux"]' || '["linux","macos","windows"]') }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
@@ -173,7 +172,7 @@ jobs:
             echo "Auditing dependency graph for zero custody/banned crates: ${manifest}"
             local hits
             hits="$(cargo tree --manifest-path "${manifest}" --all-features --target all -e all --locked --prefix none --format '{p}' \
-              | awk '{print $1}' | sort -u | grep -E "${BANNED_REGEX}" || true)"
+              | awk -v banned="${BANNED_REGEX}" '$1 ~ banned {print $1}' | sort -u)"
             if [[ -n "${hits}" ]]; then
               echo "ERROR: INV-CLI-06 violation in ${manifest} — forbidden custody/banned crate(s) found:" >&2
               echo "${hits}" >&2
@@ -187,6 +186,12 @@ jobs:
             fi
           done
           echo "OK: INV-CLI-06 native zero-custody & banned-crate isolation verified."
+
+      # Run the independent, fully resolved dependency check on Linux after
+      # cargo tree has fetched dependencies, outside the selection path.
+      - name: Verify native selection and report contracts
+        if: matrix.platform_key == 'linux'
+        run: python3 scripts/native-ci/test_pr_scope.py
 
       - name: Verify Committed Golden Baselines & SHA-256 Manifest
         shell: bash
@@ -406,11 +411,8 @@ jobs:
     name: Mobile & Watch Simulators (iOS + watchOS on macos-15)
     needs: native-scope
     if: >-
-      !cancelled() && needs.native-scope.outputs.linux_only != 'true' &&
-      !startsWith(github.ref, 'refs/tags/native-v') &&
-      (github.event_name != 'workflow_dispatch' ||
-       inputs.platform_filter == 'all' ||
-       inputs.platform_filter == 'ios-watchos')
+      !cancelled() && (needs.native-scope.result != 'success' ||
+      !contains(fromJSON('["linux-only","desktop","android"]'), needs.native-scope.outputs.mode))
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -615,11 +617,8 @@ jobs:
     name: Mobile Emulator (Android on ubuntu-latest)
     needs: native-scope
     if: >-
-      !cancelled() && needs.native-scope.outputs.linux_only != 'true' &&
-      !startsWith(github.ref, 'refs/tags/native-v') &&
-      (github.event_name != 'workflow_dispatch' ||
-       inputs.platform_filter == 'all' ||
-       inputs.platform_filter == 'android')
+      !cancelled() && (needs.native-scope.result != 'success' ||
+      !contains(fromJSON('["linux-only","desktop","ios-watchos"]'), needs.native-scope.outputs.mode))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -768,10 +767,14 @@ jobs:
       - harness-desktop-matrix
       - mobile-apple-simulators
       - mobile-android-emulator
-    if: >-
-      always() && !cancelled() &&
-      !startsWith(github.ref, 'refs/tags/native-v') &&
-      !(github.event_name == 'workflow_dispatch' && inputs.platform_filter == 'release')
+    if: always() && !cancelled()
+    env:
+      SCOPE_RESULT: ${{ needs.native-scope.result }}
+      NATIVE_SCOPE: ${{ needs.native-scope.outputs.mode }}
+      DESKTOP_RESULT: ${{ needs.harness-desktop-matrix.result }}
+      APPLE_RESULT: ${{ needs.mobile-apple-simulators.result }}
+      ANDROID_RESULT: ${{ needs.mobile-android-emulator.result }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -779,6 +782,13 @@ jobs:
       pull-requests: write
       actions: read
     steps:
+      - name: Record requested coverage and upstream results
+        run: |
+          {
+            echo "### Native checks (${NATIVE_SCOPE:-full fallback})"
+            echo "Selection **$SCOPE_RESULT** · Desktop **$DESKTOP_RESULT** · Apple **$APPLE_RESULT** · Android **$ANDROID_RESULT**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout Repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
         with:
@@ -813,9 +823,8 @@ jobs:
         id: aggregate
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.event_name == 'pull_request' && secrets.GITHUB_TOKEN || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number || '' }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -826,11 +835,9 @@ jobs:
 
           mapfile -t REPORTS < <(find downloaded-reports -type f -name 'report.json' | sort)
           if [[ "${#REPORTS[@]}" -eq 0 ]]; then
-            echo "::warning title=No native reports found::No platform report.json artifacts were downloaded."
-            echo "reports_found=0" >> "${GITHUB_OUTPUT}"
-            exit 0
+            echo "::error::No native report artifacts were downloaded."
+            exit 1
           fi
-          echo "reports_found=${#REPORTS[@]}" >> "${GITHUB_OUTPUT}"
           echo "Aggregating ${#REPORTS[@]} platform reports: ${REPORTS[*]}"
 
           # Pass 1: Build attachments-manifest.json & initial artifact-link Markdown
@@ -904,50 +911,23 @@ jobs:
           if-no-files-found: warn
 
       - name: Enforce Aggregated Visual, A11y & Matrix Gate
-        shell: bash
+        if: always() && !cancelled()
         env:
-          SCOPE_RESULT: ${{ needs.native-scope.result }}
-          LINUX_ONLY: ${{ needs.native-scope.outputs.linux_only }}
-          DESKTOP_RESULT: ${{ needs.harness-desktop-matrix.result }}
-          APPLE_RESULT: ${{ needs.mobile-apple-simulators.result }}
-          ANDROID_RESULT: ${{ needs.mobile-android-emulator.result }}
           ANY_REGRESSION: ${{ steps.aggregate.outputs.any_regression }}
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            test "${SCOPE_RESULT}" = success
-            test "${DESKTOP_RESULT}" = success
-            if [[ "${LINUX_ONLY}" == true ]]; then
-              test "${APPLE_RESULT}" = skipped
-              test "${ANDROID_RESULT}" = skipped
-              echo "Only Linux was requested for this non-native PR." >> "${GITHUB_STEP_SUMMARY}"
-            else
-              test "${APPLE_RESULT}" = success
-              test "${ANDROID_RESULT}" = success
-            fi
-          fi
-          if [[ "${ANY_REGRESSION}" == "true" ]]; then
-            echo "::error title=Native visual/a11y regressions detected::One or more native checks reported unapproved visual, accessibility, or motion regressions. Review the sticky PR comment and HTML trace artifacts."
-            exit 2
-          fi
-          for res_name in DESKTOP_RESULT APPLE_RESULT ANDROID_RESULT; do
-            val="${!res_name}"
-            if [[ "${val}" == "failure" ]]; then
-              echo "::error title=Upstream native CI job failed::${res_name}=${val}"
-              exit 1
-            fi
-          done
-          echo "All native visual, accessibility, and cross-platform harness gates PASSED."
+        run: python3 scripts/native-ci/check_reports.py
 
   # ================================================================================================
   # Job 4 — Release / Signed Native Artifact Packaging (Tags `native-v*` or workflow_dispatch)
   # ================================================================================================
   release-package:
     name: Release Package & Signing Hooks (${{ matrix.target }})
+    needs: [native-scope, visual-diff-summary]
     if: >-
-      startsWith(github.ref, 'refs/tags/native-v') ||
-      (github.event_name == 'workflow_dispatch' &&
-       (inputs.release_dry_run == true || inputs.platform_filter == 'release'))
+      needs.native-scope.result == 'success' && needs.native-scope.outputs.mode == 'all' &&
+      needs.visual-diff-summary.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/native-v') ||
+       (github.event_name == 'workflow_dispatch' &&
+        (inputs.release_dry_run == true || inputs.platform_filter == 'release')))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     environment: ${{ matrix.environment }}

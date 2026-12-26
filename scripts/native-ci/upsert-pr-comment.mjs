@@ -14,7 +14,7 @@
  *       `hpm-native-harness approve` instructions.
  *   - Zero regressions & zero visual diffs:
  *       Updates any EXISTING sticky comment to
- *       "All native visual & accessibility checks clean (0 visual diffs)",
+ *       a summary of the submitted platform reports,
  *       and NEVER creates a new comment on clean PRs (zero comment spam).
  *   - Fork PR / read-only token:
  *       Gracefully degrades without failing CI, always writing `--output-md`
@@ -191,11 +191,13 @@ function buildCommentBody(opts, summaryMdRaw, manifest, publishedMap) {
   const sections = [marker];
 
   if (!anyFailure) {
-    sections.push("### Native Visual & Accessibility Check — Clean");
+    sections.push("### Native visual and accessibility reports");
     sections.push("");
-    sections.push("All native visual & accessibility checks clean (0 visual diffs).");
+    sections.push(process.env.NATIVE_SCOPE === "linux-only"
+      ? "The Linux desktop report shows no visual or accessibility regressions. This PR skipped macOS, Windows, iOS, watchOS and Android."
+      : "The submitted reports show no visual or accessibility regressions.");
     sections.push("");
-    if (cleanedSummary.length > 0 && !cleanedSummary.includes("All native visual & accessibility checks clean")) {
+    if (!process.env.NATIVE_SCOPE && cleanedSummary.length > 0 && !cleanedSummary.includes("All native visual & accessibility checks clean")) {
       sections.push(cleanedSummary);
       sections.push("");
     } else {
@@ -385,7 +387,7 @@ async function main() {
 
   if (!anyFailure && !existingId) {
     process.stdout.write(
-      `All native visual & accessibility checks clean (0 visual diffs) on PR #${opts.prNumber}; no prior sticky comment found (skipping comment creation).\n`
+      `No reported regressions on PR #${opts.prNumber}. Skipping a new comment.\n`
     );
     return;
   }
