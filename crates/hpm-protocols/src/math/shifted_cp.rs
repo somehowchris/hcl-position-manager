@@ -75,7 +75,7 @@ fn isqrt_u256_fast(n: U256) -> U256 {
     let x0 = U256::from(seed.wrapping_add(1)) << shift;
     let q = n.checked_div(x0).unwrap_or(U256::ZERO);
     let mut x1: U256 = x0.wrapping_add(q) >> 1usize;
-    if x1.saturating_mul(x1) > n {
+    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
         x1 = x1.wrapping_sub(U256::ONE);
     }
     x1
@@ -96,7 +96,7 @@ fn isqrt_u512_fast(n: U512) -> U512 {
     let x0 = u256_to_u512(seed).wrapping_add(U512::ONE) << shift;
     let q = n.checked_div(x0).unwrap_or(U512::ZERO);
     let mut x1: U512 = x0.wrapping_add(q) >> 1usize;
-    if x1.saturating_mul(x1) > n {
+    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
         x1 = x1.wrapping_sub(U512::ONE);
     }
     x1

@@ -1474,11 +1474,13 @@ fn twocrypto_coefficients(
     let _ = [signed(ann)?, signed(gamma)?, signed(d)?, signed(x)?];
     let gamma_sq_u = mul_u512_narrow(gamma, gamma);
     let a = pow10(32);
-    let ann_gsq_div = RECIP_400M.div_u512(mul_u512_narrow(ann, gamma_sq_u));
-    let scaled_u = RECIP_400M.div_u512(mul_u512_u64(mul_u512_narrow(ann, gamma_sq_u), 4));
+    let ann_gsq = mul_u512_narrow(ann, gamma_sq_u);
+    let scaled_u = RECIP_400M.div_u512(mul_u512_u64(ann_gsq, 4));
     let scaled = I512::from_raw(scaled_u);
     let g_plus_wad = WAD_U512 + gamma;
-    let b_first = div_u512_fast(mul_u512_narrow(d, ann_gsq_div), x);
+    // Keep `d` in the numerator before dividing by `400_000_000` so integer rounding matches
+    // `floor(floor(d * ann * gamma^2 / 400_000_000) / x)` bit-for-bit when `400_000_000 ∤ ann*gamma^2`.
+    let b_first = div_u512_fast(RECIP_400M.div_u512(mul_u512_narrow(d, ann_gsq)), x);
     let c_scaled_x = div_u512_fast(mul_u512_narrow(scaled_u, x), d);
     Ok(Cubic {
         a,
@@ -2382,5 +2384,127 @@ mod tests {
             assert_eq!(q_single, q_prep);
             assert!(q_single.amount_out > U256::ZERO);
         }
+    }
+
+    #[test]
+    fn twocrypto_and_tricrypto_coefficients_preserve_exact_integer_rounding_order() {
+        use alloy_primitives::U256;
+
+        use super::{
+            CurveCryptoPoolView, MAX_D, cubic_y, newton_y, quote_curve_crypto_exchange,
+            twocrypto_coefficients,
+        };
+        use crate::math::fixed::{WAD, u512_to_u256};
+
+        // Regression test for non-divisible `ann * gamma^2` (where `400_000_000 ∤ ann * gamma^2`):
+        // `floor(floor(d * ann * gamma^2 / 400_000_000) / x) = 26_180_510_033_900_000_000_000_001`,
+        // whereas dividing before multiplying by `d` would yield `...000_000` (off by 1 wei).
+        let ann_u = U512::from(400_001u64);
+        let gamma_u = U512::from(123_456_789_012_345u64);
+        let d_u = MAX_D; // 10^33
+        let x_u = U512::from(582_174_176_035_907_919_655_420_057_611_736u128);
+
+        let ann_i = I512::from_raw(ann_u);
+        let gamma_i = I512::from_raw(gamma_u);
+        let d_i = I512::from_raw(d_u);
+        let x_i = I512::from_raw(x_u);
+        let g_sq_i = gamma_i * gamma_i;
+        let a_ref = pow10(32);
+        let scaled_ref =
+            I512::unchecked_from(4) * ann_i * g_sq_i / I512::unchecked_from(400_000_000);
+        let b_first_ref = d_i * ann_i * g_sq_i / I512::unchecked_from(400_000_000) / x_i;
+        assert_eq!(
+            b_first_ref,
+            I512::from_raw(U512::from(26_180_510_033_900_000_000_000_001u128))
+        );
+        let b_ref = b_first_ref
+            - I512::unchecked_from(3) * a_ref
+            - I512::unchecked_from(2) * gamma_i * pow10(14);
+        let c_ref = I512::unchecked_from(3) * a_ref
+            + I512::unchecked_from(4) * gamma_i * pow10(14)
+            + g_sq_i / pow10(4)
+            + scaled_ref * x_i / d_i
+            - scaled_ref;
+        let d_ref = -(pow10(18) + gamma_i) * (pow10(18) + gamma_i) / pow10(4);
+
+        let fast_two = twocrypto_coefficients(ann_u, gamma_u, d_u, x_u).unwrap();
+        assert_eq!(fast_two.a, a_ref);
+        assert_eq!(fast_two.b, b_ref);
+        assert_eq!(fast_two.c, c_ref);
+        assert_eq!(fast_two.d, d_ref);
+
+        // Verify full `newton_y` and `quote_curve_crypto_exchange` parity on the exact same state.
+        let ref_y = cubic_y(
+            super::Cubic {
+                a: a_ref,
+                b: b_ref,
+                c: c_ref,
+                d: d_ref,
+            },
+            d_u,
+            x_u,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let ann_256 = u512_to_u256(ann_u).unwrap();
+        let gamma_256 = u512_to_u256(gamma_u).unwrap();
+        let d_256 = u512_to_u256(d_u).unwrap();
+        let x_256 = u512_to_u256(x_u).unwrap();
+        let ref_y_256 = u512_to_u256(ref_y).unwrap();
+        let dx = U256::from(10_000_000_000_000_000_000_000_000_000_000u128); // 1e31
+        let y_start = ref_y_256 + dx;
+        let fast_y = newton_y(ann_256, gamma_256, &[x_256, y_start], d_256, 1).unwrap();
+        assert_eq!(fast_y, ref_y_256);
+
+        let bals = [x_256 - dx, y_start];
+        let scales = [WAD, WAD];
+        let precs = [U256::ONE, U256::ONE];
+        let view = CurveCryptoPoolView {
+            balances: &bals,
+            price_scale: &scales,
+            precisions: &precs,
+            a: ann_256,
+            gamma: gamma_256,
+            d: d_256,
+            mid_fee: 3_000_000,
+            out_fee: 3_000_000,
+            fee_gamma: WAD,
+            admin_fee: 5_000_000_000,
+        };
+        let quote = quote_curve_crypto_exchange(&view, 0, 1, dx).unwrap();
+        let expected_gross = y_start - ref_y_256 - U256::ONE;
+        let expected_fee =
+            expected_gross * U256::from(3_000_000u64) / U256::from(10_000_000_000u64);
+        assert_eq!(quote.amount_out, expected_gross - expected_fee);
+    }
+
+    #[test]
+    fn tricrypto_coefficients_preserve_exact_integer_rounding_order() {
+        use super::tricrypto_coefficients;
+
+        // Verify TriCrypto coefficients preserve exact rounding order on non-divisible inputs.
+        let tri_ann = U512::from(46_105_987u64);
+        let tri_gamma = U512::from(11_809_167_828_999u64);
+        let tri_d = U512::from(305_025_218_640_597_297_313_701u128);
+        let tri_x = U512::from(160_000_000_000_000_000_000_003u128);
+        let tri_z = U512::from(70_000_000_000_000_000_000_007u128);
+        let fast_tri = tricrypto_coefficients(tri_ann, tri_gamma, tri_d, tri_x, tri_z).unwrap();
+        let [ta, tg, td, tx, tz] = [tri_ann, tri_gamma, tri_d, tri_x, tri_z].map(I512::from_raw);
+        let tg2 = tg * tg;
+        let n3 = I512::unchecked_from(27);
+        assert_eq!(fast_tri.a, pow10(36) / n3);
+        assert_eq!(
+            fast_tri.b,
+            pow10(36) / I512::unchecked_from(9) + I512::unchecked_from(2) * pow10(18) * tg / n3
+                - (td * td / tx) * tg2 * ta / (n3 * n3) / pow10(4) / tz
+        );
+        assert_eq!(
+            fast_tri.c,
+            pow10(36) / I512::unchecked_from(9)
+                + tg * (tg + I512::unchecked_from(4) * pow10(18)) / n3
+                + (tg2 * (tx + tz - td) / td) * ta / n3 / pow10(4)
+        );
+        assert_eq!(fast_tri.d, (pow10(18) + tg) * (pow10(18) + tg) / n3);
     }
 }
