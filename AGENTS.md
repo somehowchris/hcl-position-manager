@@ -24,6 +24,20 @@
 | Compiled Rust SDK examples | `examples/rust/src/lib.rs` | Embedded in `apps/docs/docs/pages/guides/rust-sdk.mdx` |
 | Formal proofs (Z3 / Creusot / TLA+) | `verification/smt/verify-z3.sh`, `verification/creusot/check-kernel-sync.py`, `verification/tla/CrossChainSagaProofs.tla` | CI gates in `.github/workflows/evm-security.yml` |
 
+### Optional Cargo warm start for a new worktree
+
+On Unix with Python 3.11+ and Cargo 1.100, you can reuse dependencies from a
+**trusted, idle local build of this workspace**. Before the first build, run
+`python3 scripts/seed-cargo-target.py /path/to/other/target ./target`, then
+run the usual checks. Substitute your actual destination if you set
+`CARGO_TARGET_DIR`. It must not exist yet. Run this once per fresh target.
+
+Use a matching toolchain, profile and package selection for the best reuse.
+The script copies native debug dependency groups by default (`--profile release`
+for release builds). It needs space for the copies. It excludes local packages,
+does not share writable files and never replaces an existing target. Skip it
+when no trusted build is available or when testing cold compilation.
+
 ## 3. Standard Verification Commands
 
 ```bash
