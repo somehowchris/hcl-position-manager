@@ -8,7 +8,7 @@
 //!    manifest-pinned Base factories (`UniversalDiscoveryEngine::for_chain(Chain::Base)`) and/or
 //!    configured [`BaseBootstrapPoolSeed`] entries ([`hydrate_base_bootstrap_snapshot_from_mdbx`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use alloy_consensus::{BlockHeader, Header};
@@ -21,9 +21,10 @@ use hpm_exex_indexer::{
     PoolSnapshotMutator, SlotDecoderRegistry, UniversalDiscoveryEngine, build_pool_addr_index,
 };
 use hpm_indexer::ReversibleAuxiliaryDelta;
+use hpm_pool_state::soa::PPM_DENOMINATOR;
 use hpm_pool_state::{
     AddressBytes, B256Bytes, PoolBitmaps, PoolGraphCsr, PoolKindTag, PoolSnapshot,
-    PoolSnapshotHeader, ReversibleBlockDelta,
+    PoolSnapshotHeader, PoolVenueMeta, ReversibleBlockDelta,
 };
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
@@ -256,13 +257,52 @@ fn decode_and_validate_base_seed_snapshot(
     Ok(snapshot)
 }
 
+/// Maximum ERC-20 decimals accepted by `PoolSnapshotMutator::admit_discovered_amm_pools_batch`.
+const MAX_SUPPORTED_BOOTSTRAP_DECIMALS: u8 = 36;
+
+struct PreparedBootstrapPool {
+    record: DiscoveredEntityRecord,
+    venue_meta: PoolVenueMeta,
+    address: Address,
+    pool_kind: PoolKindTag,
+    codehash: B256,
+}
+
+const fn is_admissible_bootstrap_record(
+    kind: PoolKindTag,
+    params: &DiscoveredPoolParams,
+) -> Option<(u8, u8)> {
+    let Some(dec0) = params.token0_decimals else {
+        return None;
+    };
+    let Some(dec1) = params.token1_decimals else {
+        return None;
+    };
+    if dec0 > MAX_SUPPORTED_BOOTSTRAP_DECIMALS || dec1 > MAX_SUPPORTED_BOOTSTRAP_DECIMALS {
+        return None;
+    }
+    let valid_kind = match kind {
+        PoolKindTag::UniV2 => matches!(params.fee_ppm, Some(f) if f < PPM_DENOMINATOR),
+        PoolKindTag::AeroV2 => {
+            params.is_stable.is_some() && matches!(params.fee_ppm, Some(f) if f < PPM_DENOMINATOR)
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            matches!(params.fee_ppm, Some(f) if f < PPM_DENOMINATOR)
+                && matches!(params.tick_spacing, Some(ts) if ts > 0)
+        }
+        _ => false,
+    };
+    if valid_kind { Some((dec0, dec1)) } else { None }
+}
+
 /// Hydrates existing Base AMM pools directly from live local MDBX state pinned at `anchor`
 /// (`W2-05b`) using manifest-pinned Base factories (`UniversalDiscoveryEngine::for_chain(Chain::Base)`)
 /// plus any explicit [`HpmBaseHostConfig::bootstrap_seed_pools`].
 ///
 /// Executes 100% locally via `evm2` `Evm2ReplaySession::static_view_call` over `reader` (zero RPC,
 /// zero external APIs, zero `dyn`), hydrates venue parameters (`decimals`, `fee`, `tickSpacing`,
-/// `stable`), admits valid pools, and materializes live reserves / CLMM `slot0` + `liquidity`.
+/// `stable`), admits valid pools in one batched CSR/bitmap/invariant build, and materializes live
+/// reserves / CLMM `slot0` + `liquidity`.
 ///
 /// # Errors
 ///
@@ -308,26 +348,13 @@ pub fn hydrate_base_bootstrap_snapshot_from_mdbx(
         return Ok(snapshot);
     }
 
-    let mut admitted_meta: Vec<(Address, PoolKindTag, B256)> = Vec::new();
-    for seed in candidates.into_values() {
-        if let Some(meta) =
-            admit_bootstrap_pool_seed(anchor, reader, &mut session, &mut snapshot, &seed)
-        {
-            admitted_meta.push(meta);
-        }
-    }
-
-    if admitted_meta.is_empty() {
-        return Ok(snapshot);
-    }
-
-    materialize_admitted_bootstrap_pools(
+    admit_and_materialize_bootstrap_candidates(
         anchor,
         reader,
         &mut session,
         &mut snapshot,
-        &admitted_meta,
-    );
+        candidates.into_values(),
+    )?;
 
     PoolSnapshotMutator::finalize_and_validate(
         &mut snapshot,
@@ -336,13 +363,81 @@ pub fn hydrate_base_bootstrap_snapshot_from_mdbx(
     Ok(snapshot)
 }
 
-fn admit_bootstrap_pool_seed<B: SimStateRead>(
+fn admit_and_materialize_bootstrap_candidates<B: SimStateRead>(
     anchor: BlockRef,
     reader: &B,
     session: &mut Evm2ReplaySession<'_, B>,
     snapshot: &mut PoolSnapshot,
+    candidates: impl IntoIterator<Item = BaseBootstrapPoolSeed>,
+) -> Result<(), BaseExExError> {
+    let iter = candidates.into_iter();
+    let (lower_hint, _) = iter.size_hint();
+    let mut token_decimals_cache: HashMap<Address, u8> = HashMap::new();
+    let mut prepared: Vec<(DiscoveredEntityRecord, PoolVenueMeta)> = Vec::with_capacity(lower_hint);
+    let mut admitted_meta: Vec<(Address, PoolKindTag, B256)> = Vec::with_capacity(lower_hint);
+
+    for seed in iter {
+        if let Some(entry) = prepare_bootstrap_pool_seed(
+            anchor,
+            reader,
+            session,
+            snapshot,
+            &mut token_decimals_cache,
+            &seed,
+        ) {
+            prepared.push((entry.record, entry.venue_meta));
+            admitted_meta.push((entry.address, entry.pool_kind, entry.codehash));
+        }
+    }
+    drop(token_decimals_cache);
+
+    if prepared.is_empty() {
+        return Ok(());
+    }
+
+    let mut pool_addr_index = build_pool_addr_index(snapshot);
+    pool_addr_index.reserve(prepared.len());
+    let admitted_ids = {
+        let batch_refs: Vec<(&DiscoveredEntityRecord, Option<PoolVenueMeta>)> = prepared
+            .iter()
+            .map(|(record, venue_meta)| (record, Some(*venue_meta)))
+            .collect();
+        PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            snapshot,
+            &batch_refs,
+            InitialLiquidity::NonZero,
+            &mut pool_addr_index,
+        )?
+    };
+    drop(prepared);
+
+    if admitted_ids.is_empty() {
+        return Ok(());
+    }
+
+    materialize_admitted_bootstrap_pools(
+        anchor,
+        reader,
+        session,
+        snapshot,
+        &admitted_meta,
+        |addr| {
+            pool_addr_index
+                .get(&addr)
+                .map(|&(_tag, row_index, _pool_id)| row_index)
+        },
+    );
+    Ok(())
+}
+
+fn prepare_bootstrap_pool_seed<B: SimStateRead>(
+    anchor: BlockRef,
+    reader: &B,
+    session: &mut Evm2ReplaySession<'_, B>,
+    snapshot: &PoolSnapshot,
+    token_decimals_cache: &mut HashMap<Address, u8>,
     seed: &BaseBootstrapPoolSeed,
-) -> Option<(Address, PoolKindTag, B256)> {
+) -> Option<PreparedBootstrapPool> {
     let acct = reader.basic_account(seed.address).ok()??;
     let codehash = acct.normalized_code_hash();
     if codehash == KECCAK256_EMPTY || codehash.is_zero() {
@@ -351,10 +446,10 @@ fn admit_bootstrap_pool_seed<B: SimStateRead>(
 
     let tok0 = seed
         .token0
-        .or_else(|| query_address_view(session, seed.address, SELECTOR_TOKEN0))?;
+        .or_else(|| query_address_view(session, seed.address, &SELECTOR_TOKEN0))?;
     let tok1 = seed
         .token1
-        .or_else(|| query_address_view(session, seed.address, SELECTOR_TOKEN1))?;
+        .or_else(|| query_address_view(session, seed.address, &SELECTOR_TOKEN1))?;
     if tok0.is_zero() || tok1.is_zero() || tok0 == tok1 {
         return None;
     }
@@ -380,13 +475,29 @@ fn admit_bootstrap_pool_seed<B: SimStateRead>(
             fee_ppm: seed.fee_ppm,
             tick_spacing: seed.tick_spacing,
             is_stable: seed.is_stable,
-            token0_decimals: seed.token0_decimals,
-            token1_decimals: seed.token1_decimals,
+            token0_decimals: seed
+                .token0_decimals
+                .or_else(|| token_decimals_cache.get(&tok0).copied()),
+            token1_decimals: seed
+                .token1_decimals
+                .or_else(|| token_decimals_cache.get(&tok1).copied()),
             factory_address: seed.factory_address.map(AddressBytes::from),
         },
     };
 
     PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
+    let Some((dec0, dec1)) = is_admissible_bootstrap_record(seed.pool_kind, &record.pool_params)
+    else {
+        tracing::debug!(
+            target: "hpm::reth_base::bootstrap",
+            pool = %seed.address,
+            "skipping incomplete Base bootstrap pool candidate"
+        );
+        return None;
+    };
+    token_decimals_cache.entry(tok0).or_insert(dec0);
+    token_decimals_cache.entry(tok1).or_insert(dec1);
+
     let venue_meta = FactoryWatchRecord {
         address: AddressBytes::from(seed.factory_address.unwrap_or(seed.address)),
         pool_kind_tag: seed.pool_kind as u8,
@@ -398,34 +509,26 @@ fn admit_bootstrap_pool_seed<B: SimStateRead>(
     }
     .to_pool_venue_meta();
 
-    match PoolSnapshotMutator::admit_discovered_amm_pool(
-        snapshot,
-        &record,
-        Some(venue_meta),
-        InitialLiquidity::NonZero,
-    ) {
-        Ok(Some(_pool_id)) => Some((seed.address, seed.pool_kind, codehash)),
-        Ok(None) => None,
-        Err(err) => {
-            tracing::debug!(
-                target: "hpm::reth_base::bootstrap",
-                pool = %seed.address,
-                error = %err,
-                "skipping incomplete Base bootstrap pool candidate"
-            );
-            None
-        }
-    }
+    Some(PreparedBootstrapPool {
+        record,
+        venue_meta,
+        address: seed.address,
+        pool_kind: seed.pool_kind,
+        codehash,
+    })
 }
 
-fn materialize_admitted_bootstrap_pools<B: SimStateRead>(
+fn materialize_admitted_bootstrap_pools<B, F>(
     anchor: BlockRef,
     reader: &B,
     session: &mut Evm2ReplaySession<'_, B>,
     snapshot: &mut PoolSnapshot,
     admitted_meta: &[(Address, PoolKindTag, B256)],
-) {
-    let addr_index = build_pool_addr_index(snapshot);
+    lookup_row: F,
+) where
+    B: SimStateRead,
+    F: Fn(AddressBytes) -> Option<u32>,
+{
     let mut decoders = SlotDecoderRegistry::new();
     let mut dummy_block_delta = ReversibleBlockDelta {
         block_number: anchor.number,
@@ -449,8 +552,7 @@ fn materialize_admitted_bootstrap_pools<B: SimStateRead>(
     let mut dummy_touched = Vec::new();
 
     for &(pool_addr, kind, codehash) in admitted_meta {
-        let Some(&(_tag, row_index, _pool_id)) = addr_index.get(&AddressBytes::from(pool_addr))
-        else {
+        let Some(row_index) = lookup_row(AddressBytes::from(pool_addr)) else {
             continue;
         };
         match kind {
@@ -573,7 +675,7 @@ fn collect_factory_pool_candidates<B: SimStateRead>(
             enumerate_indexed_factory(
                 session,
                 factory_addr,
-                SELECTOR_ALL_POOLS_LENGTH,
+                &SELECTOR_ALL_POOLS_LENGTH,
                 SELECTOR_ALL_POOLS,
                 cap,
                 &mut discovered_addrs,
@@ -583,7 +685,7 @@ fn collect_factory_pool_candidates<B: SimStateRead>(
             enumerate_indexed_factory(
                 session,
                 factory_addr,
-                SELECTOR_ALL_PAIRS_LENGTH,
+                &SELECTOR_ALL_PAIRS_LENGTH,
                 SELECTOR_ALL_PAIRS,
                 cap,
                 &mut discovered_addrs,
@@ -593,7 +695,7 @@ fn collect_factory_pool_candidates<B: SimStateRead>(
             enumerate_indexed_factory(
                 session,
                 factory_addr,
-                SELECTOR_ALL_POOLS_LENGTH,
+                &SELECTOR_ALL_POOLS_LENGTH,
                 SELECTOR_ALL_POOLS,
                 cap,
                 &mut discovered_addrs,
@@ -648,7 +750,7 @@ fn collect_factory_pool_candidates<B: SimStateRead>(
 fn enumerate_indexed_factory<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
     factory: Address,
-    len_selector: [u8; 4],
+    len_selector: &'static [u8],
     item_selector: [u8; 4],
     cap: usize,
     out: &mut Vec<Address>,
@@ -741,10 +843,10 @@ fn encode_pair_u32_call(selector: [u8; 4], tok_a: Address, tok_b: Address, third
 fn query_u64_view<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
     target: Address,
-    selector: [u8; 4],
+    selector: &'static [u8],
 ) -> Option<u64> {
     let res = session
-        .static_view_call(target, Bytes::copy_from_slice(&selector))
+        .static_view_call(target, Bytes::from_static(selector))
         .ok()?;
     let slice = res.output.get(..32)?;
     let word = U256::from_be_slice(slice);
@@ -754,9 +856,9 @@ fn query_u64_view<B: SimStateRead>(
 fn query_address_view<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
     target: Address,
-    selector: [u8; 4],
+    selector: &'static [u8],
 ) -> Option<Address> {
-    query_address_calldata(session, target, Bytes::copy_from_slice(&selector))
+    query_address_calldata(session, target, Bytes::from_static(selector))
 }
 
 fn query_address_calldata<B: SimStateRead>(
@@ -782,4 +884,439 @@ const fn pool_kind_from_u8(tag: u8) -> Option<PoolKindTag> {
 
 fn swap_wire_abi_from_u8(tag: u8) -> Option<SwapWireAbi> {
     SwapWireAbi::ALL.get(usize::from(tag)).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::keccak256;
+    use hpm_sim::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+    use super::*;
+
+    fn build_selector_router_bytecode(entries: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c]);
+        let dispatch_len = entries.len().saturating_mul(11);
+        let header_len = 6usize.saturating_add(dispatch_len).saturating_add(5);
+        let mut handler_offsets = Vec::with_capacity(entries.len());
+        let mut cursor = header_len;
+        for (_, ret) in entries {
+            handler_offsets.push(cursor);
+            let words = ret.len().div_ceil(32);
+            cursor = cursor.saturating_add(
+                1usize
+                    .saturating_add(words.saturating_mul(36))
+                    .saturating_add(6),
+            );
+        }
+        for ((sel, _), &offset) in entries.iter().zip(&handler_offsets) {
+            let pc = u16::try_from(offset).unwrap_or(u16::MAX);
+            code.push(0x80);
+            code.push(0x63);
+            code.extend_from_slice(sel);
+            code.push(0x14);
+            code.push(0x61);
+            code.extend_from_slice(&pc.to_be_bytes());
+            code.push(0x57);
+        }
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+        for (_, ret) in entries {
+            code.push(0x5b);
+            let words = ret.len().div_ceil(32);
+            for w in 0..words {
+                let start = w.saturating_mul(32);
+                let mut word = [0u8; 32];
+                if let Some(src) = ret.get(start..) {
+                    let copy_len = src.len().min(32);
+                    if let (Some(dst), Some(slice)) =
+                        (word.get_mut(..copy_len), src.get(..copy_len))
+                    {
+                        dst.copy_from_slice(slice);
+                    }
+                }
+                code.push(0x7f);
+                code.extend_from_slice(&word);
+                code.push(0x60);
+                code.push(u8::try_from(start).unwrap_or(0));
+                code.push(0x52);
+            }
+            let ret_len = u16::try_from(ret.len()).unwrap_or(u16::MAX);
+            code.push(0x61);
+            code.extend_from_slice(&ret_len.to_be_bytes());
+            code.extend_from_slice(&[0x60, 0x00, 0xf3]);
+        }
+        code
+    }
+
+    fn abi_word_u256(val: U256) -> Vec<u8> {
+        val.to_be_bytes::<32>().to_vec()
+    }
+
+    fn abi_word_address(addr: Address) -> Vec<u8> {
+        let mut word = [0u8; 32];
+        if let Some(dst) = word.get_mut(12..32) {
+            dst.copy_from_slice(addr.as_slice());
+        }
+        word.to_vec()
+    }
+
+    fn sequential_reference_admit_and_materialize<B: SimStateRead>(
+        anchor: BlockRef,
+        reader: &B,
+        session: &mut Evm2ReplaySession<'_, B>,
+        candidates: &[BaseBootstrapPoolSeed],
+    ) -> PoolSnapshot {
+        let mut snapshot = build_empty_base_snapshot(anchor);
+        let mut admitted_meta: Vec<(Address, PoolKindTag, B256)> = Vec::new();
+        for seed in candidates {
+            let Some(acct) = reader.basic_account(seed.address).ok().flatten() else {
+                continue;
+            };
+            let codehash = acct.normalized_code_hash();
+            if codehash == KECCAK256_EMPTY || codehash.is_zero() {
+                continue;
+            }
+            let Some(tok0) = seed
+                .token0
+                .or_else(|| query_address_view(session, seed.address, &SELECTOR_TOKEN0))
+            else {
+                continue;
+            };
+            let Some(tok1) = seed
+                .token1
+                .or_else(|| query_address_view(session, seed.address, &SELECTOR_TOKEN1))
+            else {
+                continue;
+            };
+            if tok0.is_zero() || tok1.is_zero() || tok0 == tok1 {
+                continue;
+            }
+            let mut record = DiscoveredEntityRecord {
+                chain_id: BASE_CHAIN.chain_id().0,
+                block_number: anchor.number,
+                block_hash: B256Bytes::from(anchor.hash),
+                tx_hash: B256Bytes::default(),
+                codehash: B256Bytes::from(codehash),
+                impl_address: None,
+                impl_codehash: None,
+                safety_flags: SAFETY_FLAGS_ALL_CLEAN,
+                entity: DiscoveredEntityKind::AmmPool {
+                    address: AddressBytes::from(seed.address),
+                    pool_kind_tag: seed.pool_kind as u8,
+                    wire_abi: seed.wire_abi as u8,
+                    tokens: vec![AddressBytes::from(tok0), AddressBytes::from(tok1)],
+                    singleton_pool_id: None,
+                    trust_tier: DiscoveryTrustTier::RegistryVerified,
+                },
+                pool_params: DiscoveredPoolParams {
+                    fee_ppm: seed.fee_ppm,
+                    tick_spacing: seed.tick_spacing,
+                    is_stable: seed.is_stable,
+                    token0_decimals: seed.token0_decimals,
+                    token1_decimals: seed.token1_decimals,
+                    factory_address: seed.factory_address.map(AddressBytes::from),
+                },
+            };
+            PoolSnapshotMutator::hydrate_discovered_pool_params(&snapshot, &mut record, session);
+            let venue_meta = FactoryWatchRecord {
+                address: AddressBytes::from(seed.factory_address.unwrap_or(seed.address)),
+                pool_kind_tag: seed.pool_kind as u8,
+                wire_abi: seed.wire_abi as u8,
+                protocol_id: seed.protocol_id,
+                version: seed.version,
+                singleton_group: 0,
+                trust_tier: DiscoveryTrustTier::RegistryVerified,
+            }
+            .to_pool_venue_meta();
+            if let Ok(Some(_)) = PoolSnapshotMutator::admit_discovered_amm_pool(
+                &mut snapshot,
+                &record,
+                Some(venue_meta),
+                InitialLiquidity::NonZero,
+            ) {
+                admitted_meta.push((seed.address, seed.pool_kind, codehash));
+            }
+        }
+        let addr_index = build_pool_addr_index(&snapshot);
+        materialize_admitted_bootstrap_pools(
+            anchor,
+            reader,
+            session,
+            &mut snapshot,
+            &admitted_meta,
+            |addr| {
+                addr_index
+                    .get(&addr)
+                    .map(|&(_tag, row_index, _pool_id)| row_index)
+            },
+        );
+        PoolSnapshotMutator::finalize_and_validate(
+            &mut snapshot,
+            PoolSnapshotHeader::from_block_ref(anchor),
+        )
+        .ok();
+        snapshot
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-family parity test comparing batched vs sequential admission across edge cases"
+    )]
+    fn batched_bootstrap_admission_is_bit_exact_with_sequential_across_mixed_and_invalid_seeds()
+    -> eyre::Result<()> {
+        let anchor = BlockRef {
+            chain: BASE_CHAIN,
+            number: 25_000_000,
+            hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_780_000_000,
+        };
+        let header = SnapshotHeader {
+            chain: BASE_CHAIN,
+            block_number: anchor.number,
+            block_hash: anchor.hash,
+            parent_hash: anchor.parent_hash,
+            state_root: anchor.state_root,
+            timestamp: anchor.timestamp,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::ZERO),
+        };
+        let mut witness = OfflineWitnessSnapshot::pinned_to(header);
+
+        let [weth, usdc, _, cbbtc, ..] = BASE_HUB_TOKENS;
+        let bad_dec_tok = Address::repeat_byte(0xee);
+        let shared_only_on_bad = Address::repeat_byte(0xed);
+
+        for (tok, dec) in [
+            (weth, 18u8),
+            (usdc, 6u8),
+            (cbbtc, 8u8),
+            (bad_dec_tok, 40u8),
+            (shared_only_on_bad, 12u8),
+        ] {
+            let code = build_selector_router_bytecode(&[(
+                [0x31, 0x3c, 0xe5, 0x67],
+                abi_word_u256(U256::from(dec)),
+            )]);
+            witness.insert_contract(tok, &code, U256::ZERO, 1);
+        }
+
+        let factory = address!("0x420DD381b31aEf6683db6B902084cB0FFECe40Da");
+        let factory_code = build_selector_router_bytecode(&[(
+            [0xcc, 0x56, 0xb2, 0xc5],
+            abi_word_u256(U256::from(30u64)),
+        )]);
+        witness.insert_contract(factory, &factory_code, U256::ZERO, 1);
+
+        let mut seeds: Vec<BaseBootstrapPoolSeed> = Vec::new();
+
+        // 1. Valid AeroV2 volatile pool (WETH/USDC).
+        let p_aero_vol = Address::repeat_byte(0x11);
+        let mut reserves_ret = Vec::with_capacity(96);
+        reserves_ret.extend_from_slice(&abi_word_u256(U256::from(500_000_000_000u64)));
+        reserves_ret.extend_from_slice(&abi_word_u256(U256::from(200_000_000_000_000_000_000u128)));
+        reserves_ret.extend_from_slice(&abi_word_u256(U256::from(anchor.timestamp)));
+        let aero_vol_code = build_selector_router_bytecode(&[
+            (SELECTOR_TOKEN0, abi_word_address(usdc)),
+            (SELECTOR_TOKEN1, abi_word_address(weth)),
+            ([0x22, 0xbe, 0x3d, 0xe1], abi_word_u256(U256::ZERO)),
+            (
+                [0xdd, 0xca, 0x3f, 0x43],
+                abi_word_u256(U256::from(3_000u64)),
+            ),
+            ([0x09, 0x02, 0xf1, 0xac], reserves_ret.clone()),
+        ]);
+        witness.insert_contract(p_aero_vol, &aero_vol_code, U256::ZERO, 1);
+        seeds.push(BaseBootstrapPoolSeed {
+            address: p_aero_vol,
+            pool_kind: PoolKindTag::AeroV2,
+            wire_abi: SwapWireAbi::SolidlyV2,
+            protocol_id: 2,
+            version: 2,
+            factory_address: Some(factory),
+            token0: None,
+            token1: None,
+            fee_ppm: None,
+            tick_spacing: None,
+            is_stable: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+
+        // 2. Duplicate of p_aero_vol (must be skipped cleanly by pool_addr_index!).
+        seeds.push(BaseBootstrapPoolSeed {
+            address: p_aero_vol,
+            pool_kind: PoolKindTag::AeroV2,
+            wire_abi: SwapWireAbi::SolidlyV2,
+            protocol_id: 2,
+            version: 2,
+            factory_address: Some(factory),
+            token0: Some(usdc),
+            token1: Some(weth),
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            is_stable: Some(false),
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+
+        // 3. Unadmissible seed (missing fee on UniV3 + excessive decimals > 36) must NOT pollute
+        //    token_decimals_cache or snapshot.tokens!
+        let p_bad = Address::repeat_byte(0x22);
+        let bad_code = build_selector_router_bytecode(&[
+            (SELECTOR_TOKEN0, abi_word_address(bad_dec_tok)),
+            (SELECTOR_TOKEN1, abi_word_address(shared_only_on_bad)),
+        ]);
+        witness.insert_contract(p_bad, &bad_code, U256::ZERO, 1);
+        seeds.push(BaseBootstrapPoolSeed {
+            address: p_bad,
+            pool_kind: PoolKindTag::UniV3,
+            wire_abi: SwapWireAbi::UniV3Router02,
+            protocol_id: 1,
+            version: 3,
+            factory_address: None,
+            token0: None,
+            token1: None,
+            fee_ppm: None,
+            tick_spacing: None,
+            is_stable: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+
+        // 4. EOA without code (must be skipped before admission).
+        let p_eoa = Address::repeat_byte(0x33);
+        witness.insert_eoa(p_eoa, U256::ZERO, 0);
+        seeds.push(BaseBootstrapPoolSeed {
+            address: p_eoa,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: SwapWireAbi::UniV2,
+            protocol_id: 0,
+            version: 2,
+            factory_address: None,
+            token0: Some(usdc),
+            token1: Some(weth),
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            is_stable: None,
+            token0_decimals: Some(6),
+            token1_decimals: Some(18),
+        });
+
+        // 5. Valid UniV2 pool reusing cached WETH + new cbBTC.
+        let p_uni2 = Address::repeat_byte(0x44);
+        let uni2_code = build_selector_router_bytecode(&[
+            (SELECTOR_TOKEN0, abi_word_address(weth)),
+            (SELECTOR_TOKEN1, abi_word_address(cbbtc)),
+            ([0x09, 0x02, 0xf1, 0xac], reserves_ret),
+        ]);
+        witness.insert_contract(p_uni2, &uni2_code, U256::ZERO, 1);
+        seeds.push(BaseBootstrapPoolSeed {
+            address: p_uni2,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: SwapWireAbi::UniV2,
+            protocol_id: 0,
+            version: 2,
+            factory_address: None,
+            token0: None,
+            token1: None,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            is_stable: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+
+        // 6. Valid UniV3 CLMM pool reusing cached USDC + cbBTC.
+        let p_uni3 = Address::repeat_byte(0x55);
+        let sqrt_p = U256::from(1u128 << 96);
+        let mut slot0_ret = Vec::with_capacity(224);
+        slot0_ret.extend_from_slice(&abi_word_u256(sqrt_p));
+        for _ in 0..6 {
+            slot0_ret.extend_from_slice(&abi_word_u256(U256::ZERO));
+        }
+        let uni3_code = build_selector_router_bytecode(&[
+            (SELECTOR_TOKEN0, abi_word_address(usdc)),
+            (SELECTOR_TOKEN1, abi_word_address(cbbtc)),
+            ([0xdd, 0xca, 0x3f, 0x43], abi_word_u256(U256::from(500u64))),
+            ([0xd0, 0xc9, 0x3a, 0x7c], abi_word_u256(U256::from(10u64))),
+            ([0x38, 0x50, 0xc7, 0xbd], slot0_ret),
+            (
+                [0x1a, 0x68, 0x65, 0x02],
+                abi_word_u256(U256::from(9_000_000u64)),
+            ),
+        ]);
+        witness.insert_contract(p_uni3, &uni3_code, U256::ZERO, 1);
+        seeds.push(BaseBootstrapPoolSeed {
+            address: p_uni3,
+            pool_kind: PoolKindTag::UniV3,
+            wire_abi: SwapWireAbi::UniV3Router02,
+            protocol_id: 1,
+            version: 3,
+            factory_address: None,
+            token0: None,
+            token1: None,
+            fee_ppm: None,
+            tick_spacing: None,
+            is_stable: None,
+            token0_decimals: None,
+            token1_decimals: None,
+        });
+
+        let db = OfflineWitnessDb::new(witness, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let mut ref_session = Evm2ReplaySession::new(
+            ChainSimulator::for_header(
+                header,
+                SimulationBlockMode::HistoricalReplay,
+                Address::ZERO,
+                BaseL1FeeConfig::zero(anchor.number),
+            )?
+            .with_prevrandao(B256::ZERO),
+            &db,
+        );
+        let expected_snap =
+            sequential_reference_admit_and_materialize(anchor, &db, &mut ref_session, &seeds);
+
+        let mut batched_session = Evm2ReplaySession::new(
+            ChainSimulator::for_header(
+                header,
+                SimulationBlockMode::HistoricalReplay,
+                Address::ZERO,
+                BaseL1FeeConfig::zero(anchor.number),
+            )?
+            .with_prevrandao(B256::ZERO),
+            &db,
+        );
+        let mut batched_snap = build_empty_base_snapshot(anchor);
+        admit_and_materialize_bootstrap_candidates(
+            anchor,
+            &db,
+            &mut batched_session,
+            &mut batched_snap,
+            seeds,
+        )?;
+        PoolSnapshotMutator::finalize_and_validate(
+            &mut batched_snap,
+            PoolSnapshotHeader::from_block_ref(anchor),
+        )?;
+
+        assert_eq!(batched_snap.csr.num_pools, 3);
+        assert_eq!(batched_snap.tokens.len(), 3);
+        let expected_rkyv = expected_snap.to_rkyv_bytes()?;
+        let batched_rkyv = batched_snap.to_rkyv_bytes()?;
+        assert_eq!(
+            batched_rkyv.as_slice(),
+            expected_rkyv.as_slice(),
+            "batched bootstrap PoolSnapshot rkyv bytes must match sequential admission bit-for-bit"
+        );
+        assert_eq!(
+            keccak256(batched_rkyv.as_slice()),
+            keccak256(expected_rkyv.as_slice()),
+        );
+        Ok(())
+    }
 }
