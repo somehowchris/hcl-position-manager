@@ -7,15 +7,26 @@
 //!   (when `--image-base-url` is provided) OR graceful fork-safe artifact-link fallback when
 //!   `--image-base-url` is omitted, plus exact `hpm-native-harness approve` instructions.
 
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::error::{HarnessError, HarnessResult};
-use crate::image_io::file_sha256;
 use crate::report::{HarnessReport, REPORT_SCHEMA_VERSION};
 use crate::time::now_utc_rfc3339;
+
+/// Stack buffer size for streaming SHA-256 hashing without per-file heap allocations.
+const STREAM_HASH_BUF_LEN: usize = 16 * 1024;
+/// Minimum aggregate attachment volume before spawning parallel hashing workers.
+const PARALLEL_HASH_MIN_BYTES: u64 = 512 * 1024;
+/// Minimum attachment file count before spawning parallel hashing workers.
+const PARALLEL_HASH_MIN_FILES: usize = 8;
 
 /// Single PNG attachment planned for PR preview publishing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,13 +126,25 @@ struct ChangedStepView {
     actual_rel: String,
 }
 
+struct PendingAttachment {
+    source_path: PathBuf,
+    platform: String,
+    scenario_id: String,
+    step_id: String,
+    kind: &'static str,
+    publish_rel_path: String,
+    diff_ratio: f64,
+    ssim: f64,
+}
+
 /// Read one or more platform `report.json` files and generate unified PR Markdown + manifest JSON.
 pub fn build_pr_summary(
     report_paths: &[PathBuf],
     options: &PrSummaryOptions,
 ) -> HarnessResult<(String, AttachmentsManifest)> {
-    let mut platforms = Vec::new();
-    let mut attachments = Vec::new();
+    let mut platforms = Vec::with_capacity(report_paths.len());
+    let mut pending_attachments = Vec::new();
+    let mut total_attachment_bytes: u64 = 0;
     let mut changed_views = Vec::new();
 
     let mut visual_changes_detected = false;
@@ -165,20 +188,25 @@ pub fn build_pr_summary(
                 .to_string(),
         });
 
+        let mut plat_slug: Option<String> = None;
         for scenario in &report.scenarios {
+            let mut scen_slug: Option<String> = None;
             for step in &scenario.steps {
                 if !(step.visual_changed || step.a11y_regressed || step.motion_regressed) {
                     continue;
                 }
 
-                let plat_slug = sanitize_slug(&report.platform);
-                let scen_slug = sanitize_slug(&scenario.id);
+                let plat_slug_ref =
+                    plat_slug.get_or_insert_with(|| sanitize_slug(&report.platform));
+                let scen_slug_ref = scen_slug.get_or_insert_with(|| sanitize_slug(&scenario.id));
                 let step_slug = sanitize_slug(&step.id);
 
-                let side_rel = format!("{plat_slug}/{scen_slug}/{step_slug}/side-by-side.png");
-                let heat_rel = format!("{plat_slug}/{scen_slug}/{step_slug}/diff-heatmap.png");
-                let base_rel = format!("{plat_slug}/{scen_slug}/{step_slug}/baseline.png");
-                let act_rel = format!("{plat_slug}/{scen_slug}/{step_slug}/actual.png");
+                let side_rel =
+                    format!("{plat_slug_ref}/{scen_slug_ref}/{step_slug}/side-by-side.png");
+                let heat_rel =
+                    format!("{plat_slug_ref}/{scen_slug_ref}/{step_slug}/diff-heatmap.png");
+                let base_rel = format!("{plat_slug_ref}/{scen_slug_ref}/{step_slug}/baseline.png");
+                let act_rel = format!("{plat_slug_ref}/{scen_slug_ref}/{step_slug}/actual.png");
 
                 if step.visual_changed {
                     let kinds = [
@@ -189,16 +217,16 @@ pub fn build_pr_summary(
                     ];
                     for (kind, rel_src, publish_rel) in kinds {
                         let full_src = base_dir.join(rel_src);
-                        if full_src.exists() {
-                            let sha256 = file_sha256(&full_src)?;
-                            attachments.push(AttachmentEntry {
+                        if let Ok(meta) = fs::metadata(&full_src) {
+                            total_attachment_bytes =
+                                total_attachment_bytes.saturating_add(meta.len());
+                            pending_attachments.push(PendingAttachment {
+                                source_path: full_src,
                                 platform: report.platform.clone(),
                                 scenario_id: scenario.id.clone(),
                                 step_id: step.id.clone(),
-                                kind: kind.to_owned(),
-                                source_path: full_src.display().to_string(),
+                                kind,
                                 publish_rel_path: publish_rel.clone(),
-                                sha256,
                                 diff_ratio: step.visual.diff_ratio,
                                 ssim: step.visual.ssim,
                             });
@@ -227,6 +255,22 @@ pub fn build_pr_summary(
         }
     }
 
+    let digests = hash_pending_attachments(&pending_attachments, total_attachment_bytes)?;
+    let mut attachments = Vec::with_capacity(pending_attachments.len());
+    for (item, sha256) in pending_attachments.into_iter().zip(digests) {
+        attachments.push(AttachmentEntry {
+            platform: item.platform,
+            scenario_id: item.scenario_id,
+            step_id: item.step_id,
+            kind: item.kind.to_owned(),
+            source_path: item.source_path.display().to_string(),
+            publish_rel_path: item.publish_rel_path,
+            sha256,
+            diff_ratio: item.diff_ratio,
+            ssim: item.ssim,
+        });
+    }
+
     let manifest = AttachmentsManifest {
         schema_version: REPORT_SCHEMA_VERSION.to_owned(),
         generated_at_utc: now_utc_rfc3339(),
@@ -234,12 +278,79 @@ pub fn build_pr_summary(
         a11y_regressions_detected,
         motion_regressions_detected,
         any_failure,
-        platforms: platforms.clone(),
+        platforms,
         attachments,
     };
 
-    let markdown = render_pr_markdown(&platforms, &changed_views, &manifest, options);
+    let markdown = render_pr_markdown(&manifest.platforms, &changed_views, &manifest, options);
     Ok((markdown, manifest))
+}
+
+fn streaming_file_sha256(path: &Path) -> HarnessResult<String> {
+    let mut file = File::open(path).map_err(|err| HarnessError::io(path, err))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; STREAM_HASH_BUF_LEN];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(chunk) = buf.get(..n) {
+                    hasher.update(chunk);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(HarnessError::io(path, err)),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn hash_pending_attachments(
+    pending: &[PendingAttachment],
+    total_bytes: u64,
+) -> HarnessResult<Vec<String>> {
+    let use_parallel =
+        total_bytes >= PARALLEL_HASH_MIN_BYTES && pending.len() >= PARALLEL_HASH_MIN_FILES;
+    let workers = if use_parallel {
+        thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(pending.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        let mut digests = Vec::with_capacity(pending.len());
+        for item in pending {
+            digests.push(streaming_file_sha256(&item.source_path)?);
+        }
+        return Ok(digests);
+    }
+
+    let chunk_size = pending.len().div_ceil(workers);
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in pending.chunks(chunk_size) {
+            handles.push(scope.spawn(move || -> HarnessResult<Vec<String>> {
+                let mut local = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    local.push(streaming_file_sha256(&item.source_path)?);
+                }
+                Ok(local)
+            }));
+        }
+
+        let mut digests = Vec::with_capacity(pending.len());
+        for handle in handles {
+            let chunk_digests = handle.join().map_err(|_| {
+                HarnessError::StreamIo(io::Error::other(
+                    "attachment SHA-256 worker thread panicked",
+                ))
+            })??;
+            digests.extend(chunk_digests);
+        }
+        Ok(digests)
+    })
 }
 
 fn render_pr_markdown(
@@ -248,9 +359,14 @@ fn render_pr_markdown(
     manifest: &AttachmentsManifest,
     options: &PrSummaryOptions,
 ) -> String {
-    use std::fmt::Write as _;
-
-    let mut md = String::new();
+    let md_cap = if !manifest.any_failure && changed.is_empty() {
+        256_usize.saturating_add(platforms.len().saturating_mul(96))
+    } else {
+        1024_usize
+            .saturating_add(platforms.len().saturating_mul(96))
+            .saturating_add(changed.len().saturating_mul(384))
+    };
+    let mut md = String::with_capacity(md_cap);
     md.push_str(&options.comment_marker);
     md.push('\n');
 
@@ -332,11 +448,6 @@ fn render_pr_markdown(
     if let Some(base_url) = trimmed_base {
         md.push_str("#### Visual Diff Previews (Baseline | Actual | Heatmap)\n\n");
         for (idx, c) in changed.iter().enumerate() {
-            let sbs_url = format!("{base_url}/{}", c.side_by_side_rel);
-            let heat_url = format!("{base_url}/{}", c.heatmap_rel);
-            let base_url_img = format!("{base_url}/{}", c.baseline_rel);
-            let act_url_img = format!("{base_url}/{}", c.actual_rel);
-
             if idx == options.max_inline_diffs {
                 md.push_str("<details>\n<summary>Additional visual diffs</summary>\n\n");
             }
@@ -350,12 +461,13 @@ fn render_pr_markdown(
             }
             let _ = writeln!(
                 md,
-                "\n<img src=\"{sbs_url}\" alt=\"{} {} side-by-side diff\" width=\"960\" />\n",
-                c.scenario_id, c.step_id
+                "\n<img src=\"{base_url}/{}\" alt=\"{} {} side-by-side diff\" width=\"960\" />\n",
+                c.side_by_side_rel, c.scenario_id, c.step_id
             );
             let _ = writeln!(
                 md,
-                "[Baseline]({base_url_img}) · [Actual]({act_url_img}) · [Heatmap]({heat_url}) · [Side-by-Side]({sbs_url})\n"
+                "[Baseline]({base_url}/{}) · [Actual]({base_url}/{}) · [Heatmap]({base_url}/{}) · [Side-by-Side]({base_url}/{})\n",
+                c.baseline_rel, c.actual_rel, c.heatmap_rel, c.side_by_side_rel
             );
         }
         if changed.len() > options.max_inline_diffs {
@@ -425,9 +537,83 @@ pub fn write_pr_summary_files(
         fs::create_dir_all(parent).map_err(|err| HarnessError::io(parent, err))?;
     }
     fs::write(out_md, markdown).map_err(|err| HarnessError::io(out_md, err))?;
-    let json = serde_json::to_string_pretty(manifest)
+    let mut json = serde_json::to_string_pretty(manifest)
         .map_err(|err| HarnessError::json("serializing attachments manifest", err))?;
-    fs::write(out_manifest, format!("{json}\n"))
-        .map_err(|err| HarnessError::io(out_manifest, err))?;
+    json.push('\n');
+    fs::write(out_manifest, json).map_err(|err| HarnessError::io(out_manifest, err))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_io::file_sha256;
+    use tempfile::TempDir;
+
+    #[test]
+    fn streaming_sha256_matches_whole_file_digest_across_buffer_boundaries() {
+        let tmp = TempDir::new().expect("tempdir");
+        for (idx, size) in [
+            0_usize,
+            17,
+            STREAM_HASH_BUF_LEN - 1,
+            STREAM_HASH_BUF_LEN,
+            STREAM_HASH_BUF_LEN + 1,
+            STREAM_HASH_BUF_LEN * 4 + 313,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = tmp.path().join(format!("blob-{idx}.bin"));
+            let data: Vec<u8> = (0..size)
+                .map(|b| u8::try_from((b.wrapping_mul(31).wrapping_add(idx)) & 0xFF).unwrap_or(0))
+                .collect();
+            fs::write(&path, &data).expect("write fixture");
+
+            let expected = file_sha256(&path).expect("reference sha256");
+            let actual = streaming_file_sha256(&path).expect("streaming sha256");
+            assert_eq!(actual, expected, "digest mismatch for size={size}");
+        }
+    }
+
+    #[test]
+    fn parallel_hashing_matches_sequential_order_and_digests() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file_count = 12_usize;
+        let file_size = 64_usize * 1024;
+        let mut pending = Vec::with_capacity(file_count);
+        let mut expected = Vec::with_capacity(file_count);
+
+        for idx in 0..file_count {
+            let path = tmp.path().join(format!("img-{idx:02}.png"));
+            let fill = u8::try_from(idx.wrapping_mul(19) & 0xFF).unwrap_or(0);
+            let mut payload = vec![fill; file_size];
+            if let Some(first) = payload.first_mut() {
+                *first = u8::try_from(idx).unwrap_or(0);
+            }
+            fs::write(&path, &payload).expect("write attachment");
+            expected.push(file_sha256(&path).expect("reference digest"));
+            pending.push(PendingAttachment {
+                source_path: path,
+                platform: "linux-desktop".to_owned(),
+                scenario_id: "scen".to_owned(),
+                step_id: format!("step-{idx:02}"),
+                kind: "actual",
+                publish_rel_path: format!("linux-desktop/scen/step-{idx:02}/actual.png"),
+                diff_ratio: 0.05,
+                ssim: 0.95,
+            });
+        }
+
+        let total_bytes = u64::try_from(file_count.saturating_mul(file_size)).unwrap_or(u64::MAX);
+        assert!(total_bytes >= PARALLEL_HASH_MIN_BYTES);
+        assert!(pending.len() >= PARALLEL_HASH_MIN_FILES);
+
+        let parallel_digests =
+            hash_pending_attachments(&pending, total_bytes).expect("parallel digests");
+        let sequential_digests = hash_pending_attachments(&pending, 0).expect("sequential digests");
+
+        assert_eq!(parallel_digests, expected);
+        assert_eq!(sequential_digests, expected);
+    }
 }
