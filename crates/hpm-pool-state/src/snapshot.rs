@@ -672,13 +672,20 @@ impl PoolSnapshot {
 
     /// Serializes this snapshot into an aligned `rkyv` zero-copy byte buffer with ZERO `SoA` clones.
     ///
+    /// Pre-sizes the output [`AlignedVec`] from the exact archived column layout to eliminate
+    /// geometric doubling reallocations during serialization.
+    ///
     /// # Errors
     ///
     /// Returns [`PoolStateError::BitmapIo`] or [`PoolStateError::Archive`] if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec, PoolStateError> {
         let archive_ref = self.to_archive_ref()?;
-        rkyv::to_bytes::<RkyvError>(&archive_ref)
-            .map_err(|e| PoolStateError::Archive(e.to_string()))
+        let capacity = estimate_archive_ref_bytes(&archive_ref).min(AlignedVec::<16>::MAX_CAPACITY);
+        rkyv::api::high::to_bytes_in::<_, RkyvError>(
+            &archive_ref,
+            AlignedVec::with_capacity(capacity),
+        )
+        .map_err(|e| PoolStateError::Archive(e.to_string()))
     }
 
     /// Safely validates `rkyv` layout and all routing invariants before borrowing zero-copy state.
@@ -2492,12 +2499,41 @@ fn validate_owned_locators_and_bitmaps(snap: &PoolSnapshot) -> Result<(), PoolSt
     Ok(())
 }
 
+const CURVE_ACYCLIC_UNVISITED: u8 = 0;
+const CURVE_ACYCLIC_VISITING: u8 = 1;
+const CURVE_ACYCLIC_VERIFIED: u8 = 2;
+const CURVE_ACYCLIC_STACK_LIMIT: usize = 256;
+
 fn validate_curve_base_pool_acyclic(
     row_count: usize,
     next_row: impl Fn(usize) -> Option<usize>,
 ) -> Result<(), PoolStateError> {
+    if row_count == 0 {
+        return Ok(());
+    }
+    let mut stack_buf = [CURVE_ACYCLIC_UNVISITED; CURVE_ACYCLIC_STACK_LIMIT];
+    let mut heap_buf = Vec::new();
+    let states: &mut [u8] = stack_buf.get_mut(..row_count).map_or_else(
+        || {
+            heap_buf.resize(row_count, CURVE_ACYCLIC_UNVISITED);
+            heap_buf.as_mut_slice()
+        },
+        |slice| slice,
+    );
+
     for start_row in 0..row_count {
+        if states
+            .get(start_row)
+            .copied()
+            .unwrap_or(CURVE_ACYCLIC_VERIFIED)
+            != CURVE_ACYCLIC_UNVISITED
+        {
+            continue;
+        }
         let Some(first) = next_row(start_row) else {
+            if let Some(slot) = states.get_mut(start_row) {
+                *slot = CURVE_ACYCLIC_VERIFIED;
+            }
             continue;
         };
         if first == start_row {
@@ -2505,19 +2541,39 @@ fn validate_curve_base_pool_acyclic(
                 "curve_ng row {start_row} base_pool_id references itself"
             )));
         }
-        let mut slow = first;
-        let mut fast = next_row(first);
-        while let Some(f) = fast {
-            if f == slow || f == start_row {
-                return Err(PoolStateError::Archive(format!(
-                    "curve_ng base_pool_id cycle detected starting at row {start_row}"
-                )));
+        if let Some(slot) = states.get_mut(start_row) {
+            *slot = CURVE_ACYCLIC_VISITING;
+        }
+        let mut cur = first;
+        while let Some(&cur_state) = states.get(cur) {
+            match cur_state {
+                CURVE_ACYCLIC_VERIFIED => break,
+                CURVE_ACYCLIC_VISITING => {
+                    return Err(PoolStateError::Archive(format!(
+                        "curve_ng base_pool_id cycle detected starting at row {start_row}"
+                    )));
+                }
+                _ => {
+                    if let Some(slot) = states.get_mut(cur) {
+                        *slot = CURVE_ACYCLIC_VISITING;
+                    }
+                    let Some(next) = next_row(cur) else {
+                        break;
+                    };
+                    cur = next;
+                }
             }
-            let Some(next_slow) = next_row(slow) else {
+        }
+        let mut mark = start_row;
+        while let Some(slot) = states.get_mut(mark) {
+            if *slot != CURVE_ACYCLIC_VISITING {
+                break;
+            }
+            *slot = CURVE_ACYCLIC_VERIFIED;
+            let Some(next) = next_row(mark) else {
                 break;
             };
-            slow = next_slow;
-            fast = next_row(f).and_then(&next_row);
+            mark = next;
         }
     }
     Ok(())
@@ -4156,4 +4212,514 @@ fn encode_bitmap(bm: &RoaringBitmap) -> Result<Vec<u8>, PoolStateError> {
 
 fn decode_bitmap(bytes: &[u8]) -> Result<RoaringBitmap, PoolStateError> {
     RoaringBitmap::deserialize_from(bytes).map_err(|e| PoolStateError::BitmapIo(e.to_string()))
+}
+
+const fn archived_slice_bytes<T: Archive>(slice: &[T]) -> usize {
+    if slice.is_empty() {
+        0
+    } else {
+        slice
+            .len()
+            .saturating_mul(size_of::<rkyv::Archived<T>>())
+            .saturating_add(align_of::<rkyv::Archived<T>>())
+    }
+}
+
+fn estimate_clmm_archive_bytes(clmm: &ClmmSoA) -> usize {
+    archived_slice_bytes(&clmm.pool_ids)
+        .saturating_add(archived_slice_bytes(&clmm.addresses))
+        .saturating_add(archived_slice_bytes(&clmm.sqrt_price_x96))
+        .saturating_add(archived_slice_bytes(&clmm.tick))
+        .saturating_add(archived_slice_bytes(&clmm.liquidity))
+        .saturating_add(archived_slice_bytes(&clmm.fee_ppm))
+        .saturating_add(archived_slice_bytes(&clmm.fee_cap_ppm))
+        .saturating_add(archived_slice_bytes(&clmm.tick_spacing))
+        .saturating_add(archived_slice_bytes(&clmm.tick_page_range))
+        .saturating_add(archived_slice_bytes(&clmm.hydrated_word_bounds))
+        .saturating_add(archived_slice_bytes(&clmm.ticks.tick_idx))
+        .saturating_add(archived_slice_bytes(&clmm.ticks.liquidity_net))
+        .saturating_add(archived_slice_bytes(&clmm.ticks.liquidity_gross))
+        .saturating_add(archived_slice_bytes(&clmm.flavor))
+        .saturating_add(archived_slice_bytes(&clmm.fee_otz_ppm))
+        .saturating_add(archived_slice_bytes(&clmm.ambient_liq))
+        .saturating_add(archived_slice_bytes(&clmm.tick_spacing_ext))
+        .saturating_add(archived_slice_bytes(&clmm.pool_key_id))
+        .saturating_add(archived_slice_bytes(&clmm.ambient_pool_idx))
+        .saturating_add(archived_slice_bytes(&clmm.ambient_query))
+        .saturating_add(archived_slice_bytes(&clmm.ekubo_fee_q64))
+        .saturating_add(archived_slice_bytes(&clmm.ekubo_extension))
+        .saturating_add(archived_slice_bytes(&clmm.pancake_infinity_key))
+        .saturating_add(archived_slice_bytes(&clmm.protocol_fee_01_ppm))
+        .saturating_add(archived_slice_bytes(&clmm.protocol_fee_10_ppm))
+        .saturating_add(archived_slice_bytes(&clmm.protocol_take))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sums exact archived column byte sizes across all 14 SoA tables, CSR, and bitmaps"
+)]
+fn estimate_archive_ref_bytes(archive_ref: &PoolSnapshotArchiveRef<'_>) -> usize {
+    let mut total = size_of::<ArchivedPoolSnapshotArchive>()
+        .saturating_add(align_of::<ArchivedPoolSnapshotArchive>());
+
+    total = total
+        .saturating_add(archived_slice_bytes(archive_ref.tokens))
+        .saturating_add(archived_slice_bytes(&archive_ref.csr.token_offsets))
+        .saturating_add(archived_slice_bytes(&archive_ref.csr.token_pool_indices))
+        .saturating_add(archived_slice_bytes(&archive_ref.csr.pool_offsets))
+        .saturating_add(archived_slice_bytes(&archive_ref.csr.pool_token_indices))
+        .saturating_add(archived_slice_bytes(&archive_ref.csr.pool_locator))
+        .saturating_add(archived_slice_bytes(archive_ref.venue_meta));
+
+    let v2 = archive_ref.uni_v2;
+    total = total
+        .saturating_add(archived_slice_bytes(&v2.pool_ids))
+        .saturating_add(archived_slice_bytes(&v2.addresses))
+        .saturating_add(archived_slice_bytes(&v2.reserve0))
+        .saturating_add(archived_slice_bytes(&v2.reserve1))
+        .saturating_add(archived_slice_bytes(&v2.fee_bps))
+        .saturating_add(archived_slice_bytes(&v2.gas_overhead))
+        .saturating_add(archived_slice_bytes(&v2.fee_ppm_01))
+        .saturating_add(archived_slice_bytes(&v2.fee_ppm_10))
+        .saturating_add(archived_slice_bytes(&v2.flavor))
+        .saturating_add(archived_slice_bytes(&v2.twamm_virtual_offset0))
+        .saturating_add(archived_slice_bytes(&v2.twamm_virtual_offset1));
+
+    let aero = archive_ref.aero_v2;
+    total = total
+        .saturating_add(archived_slice_bytes(&aero.pool_ids))
+        .saturating_add(archived_slice_bytes(&aero.addresses))
+        .saturating_add(archived_slice_bytes(&aero.curve_kind))
+        .saturating_add(archived_slice_bytes(&aero.reserve0))
+        .saturating_add(archived_slice_bytes(&aero.reserve1))
+        .saturating_add(archived_slice_bytes(&aero.dec0_scale))
+        .saturating_add(archived_slice_bytes(&aero.dec1_scale))
+        .saturating_add(archived_slice_bytes(&aero.fee_ppm))
+        .saturating_add(archived_slice_bytes(&aero.fee_cap_ppm));
+
+    total = total
+        .saturating_add(estimate_clmm_archive_bytes(archive_ref.uni_v3))
+        .saturating_add(estimate_clmm_archive_bytes(archive_ref.aero_cl));
+
+    let v4 = archive_ref.uni_v4;
+    total = total
+        .saturating_add(archived_slice_bytes(&v4.pool_keys))
+        .saturating_add(archived_slice_bytes(&v4.hook_policy))
+        .saturating_add(estimate_clmm_archive_bytes(&v4.clmm))
+        .saturating_add(archived_slice_bytes(&v4.singleton_variant))
+        .saturating_add(archived_slice_bytes(&v4.dynamic_lp_fee_ppm))
+        .saturating_add(archived_slice_bytes(&v4.fee_cap_ppm))
+        .saturating_add(archived_slice_bytes(&v4.protocol_fee_01_ppm))
+        .saturating_add(archived_slice_bytes(&v4.protocol_fee_10_ppm));
+
+    let curve = archive_ref.curve_ng;
+    total = total
+        .saturating_add(archived_slice_bytes(&curve.pool_ids))
+        .saturating_add(archived_slice_bytes(&curve.addresses))
+        .saturating_add(archived_slice_bytes(&curve.coin_range))
+        .saturating_add(archived_slice_bytes(&curve.balances))
+        .saturating_add(archived_slice_bytes(&curve.stored_rates))
+        .saturating_add(archived_slice_bytes(&curve.initial_a))
+        .saturating_add(archived_slice_bytes(&curve.future_a))
+        .saturating_add(archived_slice_bytes(&curve.initial_a_time))
+        .saturating_add(archived_slice_bytes(&curve.future_a_time))
+        .saturating_add(archived_slice_bytes(&curve.fee))
+        .saturating_add(archived_slice_bytes(&curve.offpeg_fee_multiplier))
+        .saturating_add(archived_slice_bytes(&curve.admin_fee))
+        .saturating_add(archived_slice_bytes(&curve.flavor))
+        .saturating_add(archived_slice_bytes(&curve.a_precision))
+        .saturating_add(archived_slice_bytes(&curve.base_pool_id))
+        .saturating_add(archived_slice_bytes(&curve.base_virtual_price))
+        .saturating_add(archived_slice_bytes(&curve.lp_total_supply));
+
+    let bal = archive_ref.balancer;
+    total = total
+        .saturating_add(archived_slice_bytes(&bal.pool_ids))
+        .saturating_add(archived_slice_bytes(&bal.addresses))
+        .saturating_add(archived_slice_bytes(&bal.token_range))
+        .saturating_add(archived_slice_bytes(&bal.balances))
+        .saturating_add(archived_slice_bytes(&bal.weights_wad))
+        .saturating_add(archived_slice_bytes(&bal.scaling_factors))
+        .saturating_add(archived_slice_bytes(&bal.swap_fee_wad))
+        .saturating_add(archived_slice_bytes(&bal.amplification))
+        .saturating_add(archived_slice_bytes(&bal.flavor))
+        .saturating_add(archived_slice_bytes(&bal.vault_version))
+        .saturating_add(archived_slice_bytes(&bal.v2_pool_id))
+        .saturating_add(archived_slice_bytes(&bal.amp_precision))
+        .saturating_add(archived_slice_bytes(&bal.max_surge_fee_wad))
+        .saturating_add(archived_slice_bytes(&bal.surge_threshold_wad))
+        .saturating_add(archived_slice_bytes(&bal.virtual_balance_0))
+        .saturating_add(archived_slice_bytes(&bal.virtual_balance_1));
+
+    let pendle = archive_ref.pendle;
+    total = total
+        .saturating_add(archived_slice_bytes(&pendle.pool_ids))
+        .saturating_add(archived_slice_bytes(&pendle.addresses))
+        .saturating_add(archived_slice_bytes(&pendle.total_pt))
+        .saturating_add(archived_slice_bytes(&pendle.total_sy))
+        .saturating_add(archived_slice_bytes(&pendle.total_lp))
+        .saturating_add(archived_slice_bytes(&pendle.expiry))
+        .saturating_add(archived_slice_bytes(&pendle.scalar_root))
+        .saturating_add(archived_slice_bytes(&pendle.initial_anchor))
+        .saturating_add(archived_slice_bytes(&pendle.ln_fee_rate_root))
+        .saturating_add(archived_slice_bytes(&pendle.reserve_fee_percent))
+        .saturating_add(archived_slice_bytes(&pendle.last_ln_implied_rate))
+        .saturating_add(archived_slice_bytes(&pendle.py_index_stored))
+        .saturating_add(archived_slice_bytes(&pendle.py_index_last_updated));
+
+    let vault = archive_ref.erc4626;
+    total = total
+        .saturating_add(archived_slice_bytes(&vault.pool_ids))
+        .saturating_add(archived_slice_bytes(&vault.vault_addresses))
+        .saturating_add(archived_slice_bytes(&vault.asset_token))
+        .saturating_add(archived_slice_bytes(&vault.share_token))
+        .saturating_add(archived_slice_bytes(&vault.total_assets))
+        .saturating_add(archived_slice_bytes(&vault.total_supply))
+        .saturating_add(archived_slice_bytes(&vault.max_deposit))
+        .saturating_add(archived_slice_bytes(&vault.max_redeem))
+        .saturating_add(archived_slice_bytes(&vault.entry_fee_bps))
+        .saturating_add(archived_slice_bytes(&vault.exit_fee_bps))
+        .saturating_add(archived_slice_bytes(&vault.pause_state))
+        .saturating_add(archived_slice_bytes(&vault.mode))
+        .saturating_add(archived_slice_bytes(&vault.linked_pool_id))
+        .saturating_add(archived_slice_bytes(&vault.booster_pid));
+
+    let cc = archive_ref.curve_crypto;
+    total = total
+        .saturating_add(archived_slice_bytes(&cc.pool_ids))
+        .saturating_add(archived_slice_bytes(&cc.addresses))
+        .saturating_add(archived_slice_bytes(&cc.token_count))
+        .saturating_add(archived_slice_bytes(&cc.coin_range))
+        .saturating_add(archived_slice_bytes(&cc.balances))
+        .saturating_add(archived_slice_bytes(&cc.price_scale))
+        .saturating_add(archived_slice_bytes(&cc.precisions))
+        .saturating_add(archived_slice_bytes(&cc.a))
+        .saturating_add(archived_slice_bytes(&cc.gamma))
+        .saturating_add(archived_slice_bytes(&cc.d))
+        .saturating_add(archived_slice_bytes(&cc.mid_fee))
+        .saturating_add(archived_slice_bytes(&cc.out_fee))
+        .saturating_add(archived_slice_bytes(&cc.fee_gamma))
+        .saturating_add(archived_slice_bytes(&cc.admin_fee))
+        .saturating_add(archived_slice_bytes(&cc.future_a_gamma_time));
+
+    let gyro = archive_ref.gyro;
+    total = total
+        .saturating_add(archived_slice_bytes(&gyro.pool_ids))
+        .saturating_add(archived_slice_bytes(&gyro.addresses))
+        .saturating_add(archived_slice_bytes(&gyro.flavor))
+        .saturating_add(archived_slice_bytes(&gyro.token_range))
+        .saturating_add(archived_slice_bytes(&gyro.balances))
+        .saturating_add(archived_slice_bytes(&gyro.scaling_factors))
+        .saturating_add(archived_slice_bytes(&gyro.swap_fee_wad))
+        .saturating_add(archived_slice_bytes(&gyro.vault_version))
+        .saturating_add(archived_slice_bytes(&gyro.v2_pool_id))
+        .saturating_add(archived_slice_bytes(&gyro.c))
+        .saturating_add(archived_slice_bytes(&gyro.s))
+        .saturating_add(archived_slice_bytes(&gyro.alpha))
+        .saturating_add(archived_slice_bytes(&gyro.beta))
+        .saturating_add(archived_slice_bytes(&gyro.lambda))
+        .saturating_add(archived_slice_bytes(&gyro.tau_alpha_x))
+        .saturating_add(archived_slice_bytes(&gyro.tau_alpha_y))
+        .saturating_add(archived_slice_bytes(&gyro.tau_beta_x))
+        .saturating_add(archived_slice_bytes(&gyro.tau_beta_y))
+        .saturating_add(archived_slice_bytes(&gyro.u))
+        .saturating_add(archived_slice_bytes(&gyro.v))
+        .saturating_add(archived_slice_bytes(&gyro.w))
+        .saturating_add(archived_slice_bytes(&gyro.z))
+        .saturating_add(archived_slice_bytes(&gyro.d_sq));
+
+    let db = archive_ref.discrete_bin;
+    total = total
+        .saturating_add(archived_slice_bytes(&db.pool_ids))
+        .saturating_add(archived_slice_bytes(&db.addresses))
+        .saturating_add(archived_slice_bytes(&db.pool_key_id))
+        .saturating_add(archived_slice_bytes(&db.flavor))
+        .saturating_add(archived_slice_bytes(&db.active_id))
+        .saturating_add(archived_slice_bytes(&db.bin_step))
+        .saturating_add(archived_slice_bytes(&db.base_factor))
+        .saturating_add(archived_slice_bytes(&db.var_fee_ctl))
+        .saturating_add(archived_slice_bytes(&db.vol_accum))
+        .saturating_add(archived_slice_bytes(&db.fee_a_in_ppm))
+        .saturating_add(archived_slice_bytes(&db.fee_b_in_ppm))
+        .saturating_add(archived_slice_bytes(&db.bin_page_range))
+        .saturating_add(archived_slice_bytes(&db.bins.bin_id))
+        .saturating_add(archived_slice_bytes(&db.bins.reserve_x))
+        .saturating_add(archived_slice_bytes(&db.bins.reserve_y))
+        .saturating_add(archived_slice_bytes(&db.id_reference))
+        .saturating_add(archived_slice_bytes(&db.volatility_reference))
+        .saturating_add(archived_slice_bytes(&db.max_volatility_accumulator))
+        .saturating_add(archived_slice_bytes(&db.pancake_infinity_key))
+        .saturating_add(archived_slice_bytes(&db.filter_period))
+        .saturating_add(archived_slice_bytes(&db.decay_period))
+        .saturating_add(archived_slice_bytes(&db.reduction_factor))
+        .saturating_add(archived_slice_bytes(&db.time_of_last_update))
+        .saturating_add(archived_slice_bytes(&db.protocol_fee_01_ppm))
+        .saturating_add(archived_slice_bytes(&db.protocol_fee_10_ppm))
+        .saturating_add(archived_slice_bytes(&db.protocol_share_bps));
+
+    let pmm = archive_ref.proactive_pmm;
+    total = total
+        .saturating_add(archived_slice_bytes(&pmm.pool_ids))
+        .saturating_add(archived_slice_bytes(&pmm.addresses))
+        .saturating_add(archived_slice_bytes(&pmm.flavor))
+        .saturating_add(archived_slice_bytes(&pmm.reserve0))
+        .saturating_add(archived_slice_bytes(&pmm.reserve1))
+        .saturating_add(archived_slice_bytes(&pmm.guide_price_e18))
+        .saturating_add(archived_slice_bytes(&pmm.k_e18))
+        .saturating_add(archived_slice_bytes(&pmm.b0))
+        .saturating_add(archived_slice_bytes(&pmm.q0))
+        .saturating_add(archived_slice_bytes(&pmm.r_state))
+        .saturating_add(archived_slice_bytes(&pmm.lp_fee_e18))
+        .saturating_add(archived_slice_bytes(&pmm.mt_fee_e18))
+        .saturating_add(archived_slice_bytes(&pmm.spread_e18))
+        .saturating_add(archived_slice_bytes(&pmm.coeff_e18))
+        .saturating_add(archived_slice_bytes(&pmm.max_gamma_e18))
+        .saturating_add(archived_slice_bytes(&pmm.oracle_decimals))
+        .saturating_add(archived_slice_bytes(&pmm.fee_rate_e5))
+        .saturating_add(archived_slice_bytes(&pmm.max_notional_swap))
+        .saturating_add(archived_slice_bytes(&pmm.woofi_second_base));
+
+    let sc = archive_ref.shifted_cp;
+    total = total
+        .saturating_add(archived_slice_bytes(&sc.pool_ids))
+        .saturating_add(archived_slice_bytes(&sc.addresses))
+        .saturating_add(archived_slice_bytes(&sc.flavor))
+        .saturating_add(archived_slice_bytes(&sc.real_r0))
+        .saturating_add(archived_slice_bytes(&sc.real_r1))
+        .saturating_add(archived_slice_bytes(&sc.virtual_r0))
+        .saturating_add(archived_slice_bytes(&sc.virtual_r1))
+        .saturating_add(archived_slice_bytes(&sc.fee_ppm_01))
+        .saturating_add(archived_slice_bytes(&sc.fee_ppm_10))
+        .saturating_add(archived_slice_bytes(&sc.strategy_id))
+        .saturating_add(archived_slice_bytes(&sc.carbon_strategy_id))
+        .saturating_add(archived_slice_bytes(&sc.max_out_0))
+        .saturating_add(archived_slice_bytes(&sc.max_out_1))
+        .saturating_add(archived_slice_bytes(&sc.carbon_orders))
+        .saturating_add(archived_slice_bytes(&sc.fluid_curves))
+        .saturating_add(archived_slice_bytes(&sc.smardex_fictitious));
+
+    total = total
+        .saturating_add(archived_slice_bytes(&archive_ref.active_pools_bytes))
+        .saturating_add(archived_slice_bytes(&archive_ref.hook_safe_pools_bytes))
+        .saturating_add(archived_slice_bytes(&archive_ref.liquid_tier_pools_bytes))
+        .saturating_add(archived_slice_bytes(&archive_ref.touching_hubs_bytes));
+    for bm in &archive_ref.by_protocol_bytes {
+        total = total.saturating_add(archived_slice_bytes(bm));
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{B256, U256};
+
+    use super::*;
+    use crate::ids::{AddressBytes, CustodyKind, PoolLocator, TokenFlags, U256Bytes};
+
+    fn test_header() -> PoolSnapshotHeader {
+        PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 25_000_000,
+            hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_795_000_000,
+        })
+    }
+
+    fn build_curve_snapshot(n: u32, links: Vec<u32>) -> PoolSnapshot {
+        let tokens: Vec<TokenMeta> = (0u32..2u32)
+            .map(|i| {
+                let mut b = [0u8; 20];
+                b[19] = u8::try_from(i + 1).unwrap();
+                TokenMeta {
+                    address: AddressBytes::from(Address::new(b)),
+                    decimals: 18,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: 1_000_000_000_000_000_000,
+                }
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let pair = [TokenId(0), TokenId(1)];
+        let slices: Vec<&[TokenId]> = vec![pair.as_slice(); usize::try_from(n).unwrap()];
+        let locators: Vec<PoolLocator> = (0..n)
+            .map(|i| PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: i,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(2, &slices, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(test_header(), tokens, csr, bitmaps);
+        for idx in 0..n {
+            let mut ab = [0u8; 20];
+            ab[0] = 0x22;
+            ab[16..20].copy_from_slice(&idx.to_le_bytes());
+            snap.curve_ng.pool_ids.push(PoolId(idx));
+            snap.curve_ng
+                .addresses
+                .push(AddressBytes::from(Address::new(ab)));
+            snap.curve_ng.coin_range.push(RangeU32 {
+                start: idx * 2,
+                len: 2,
+            });
+            snap.curve_ng.initial_a.push(100);
+            snap.curve_ng.future_a.push(100);
+            snap.curve_ng.initial_a_time.push(0);
+            snap.curve_ng.future_a_time.push(0);
+            snap.curve_ng.fee.push(4_000_000);
+            snap.curve_ng.offpeg_fee_multiplier.push(0);
+            snap.curve_ng.admin_fee.push(0);
+            snap.curve_ng
+                .balances
+                .push(U256Bytes::from(U256::from(1_000u64)));
+            snap.curve_ng
+                .balances
+                .push(U256Bytes::from(U256::from(1_000u64)));
+            snap.curve_ng
+                .stored_rates
+                .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
+            snap.curve_ng
+                .stored_rates
+                .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
+        }
+        snap.curve_ng.base_pool_id = links;
+        snap
+    }
+
+    #[test]
+    fn curve_acyclic_covers_self_loop_2_cycle_lasso_disconnected_oob_and_stack_heap_boundaries() {
+        // Empty graph.
+        validate_curve_base_pool_acyclic(0, |_| None).unwrap();
+
+        // Self-loop at row 0.
+        let err = validate_curve_base_pool_acyclic(1, |_| Some(0)).unwrap_err();
+        assert!(err.to_string().contains("references itself"), "{err}");
+
+        // 2-cycle: 0 -> 1 -> 0.
+        let links = [Some(1), Some(0)];
+        let err =
+            validate_curve_base_pool_acyclic(links.len(), |r| links.get(r).copied().flatten())
+                .unwrap_err();
+        assert!(err.to_string().contains("cycle detected"), "{err}");
+
+        // Lasso cycle: 0 -> 1 -> 2 -> 3 -> 1.
+        let lasso = [Some(1), Some(2), Some(3), Some(1)];
+        let err =
+            validate_curve_base_pool_acyclic(lasso.len(), |r| lasso.get(r).copied().flatten())
+                .unwrap_err();
+        assert!(err.to_string().contains("cycle detected"), "{err}");
+
+        // Tail leading into a self-loop: 0 -> 1 -> 1.
+        let tail_self = [Some(1), Some(1)];
+        let err = validate_curve_base_pool_acyclic(tail_self.len(), |r| {
+            tail_self.get(r).copied().flatten()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cycle detected"), "{err}");
+
+        // Disconnected multi-component acyclic DAG with shared suffix + out-of-range sink.
+        let multi = [
+            Some(1),
+            Some(2),
+            None,
+            Some(1),    // merges into verified component
+            Some(5),    // separate component
+            Some(9999), // out-of-range sink terminates cleanly
+        ];
+        validate_curve_base_pool_acyclic(multi.len(), |r| multi.get(r).copied().flatten()).unwrap();
+
+        // Exact stack boundary (256 rows) acyclic & cyclic.
+        validate_curve_base_pool_acyclic(CURVE_ACYCLIC_STACK_LIMIT, |r| {
+            (r + 1 < CURVE_ACYCLIC_STACK_LIMIT).then_some(r + 1)
+        })
+        .unwrap();
+        let err = validate_curve_base_pool_acyclic(CURVE_ACYCLIC_STACK_LIMIT, |r| {
+            Some(if r + 1 < CURVE_ACYCLIC_STACK_LIMIT {
+                r + 1
+            } else {
+                128
+            })
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cycle detected"), "{err}");
+
+        // Heap fallback boundary (257 rows) & 5,000-row chain acyclic + deep lasso cycle.
+        for n in [CURVE_ACYCLIC_STACK_LIMIT + 1, 5_000] {
+            validate_curve_base_pool_acyclic(n, |r| (r + 1 < n).then_some(r + 1)).unwrap();
+            let err = validate_curve_base_pool_acyclic(n, |r| {
+                Some(if r + 1 < n { r + 1 } else { n / 2 })
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("cycle detected"), "{err}");
+        }
+    }
+
+    #[test]
+    fn curve_acyclic_live_and_archived_validators_match_across_heap_threshold() {
+        let n = 300u32;
+        let acyclic_links: Vec<u32> = (0..n)
+            .map(|i| if i + 1 < n { i + 1 } else { NO_LINKED_POOL })
+            .collect();
+        let mut snap = build_curve_snapshot(n, acyclic_links);
+        snap.validate_invariants().unwrap();
+        let ok_bytes = snap.to_rkyv_bytes().unwrap();
+        let archived = PoolSnapshot::access_archived(&ok_bytes).unwrap();
+        assert_eq!(archived.csr.num_pools.to_native(), n);
+
+        // Mutate tail to form a lasso cycle (299 -> 150) and verify both paths reject.
+        if let Some(last) = snap.curve_ng.base_pool_id.last_mut() {
+            *last = 150;
+        }
+        assert!(matches!(
+            snap.validate_invariants(),
+            Err(PoolStateError::Archive(_))
+        ));
+        let bad_bytes = snap.to_rkyv_bytes().unwrap();
+        assert!(matches!(
+            PoolSnapshot::access_archived(&bad_bytes),
+            Err(PoolStateError::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn to_rkyv_bytes_matches_reference_rkyv_and_presizes_tightly() {
+        // 1. Empty snapshot.
+        let empty_csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let empty_snap =
+            PoolSnapshot::new(test_header(), Vec::new(), empty_csr, PoolBitmaps::default());
+        let empty_ref = empty_snap.to_archive_ref().unwrap();
+        let empty_expected = rkyv::to_bytes::<RkyvError>(&empty_ref).unwrap();
+        let empty_actual = empty_snap.to_rkyv_bytes().unwrap();
+        assert_eq!(empty_actual.as_slice(), empty_expected.as_slice());
+        assert!(estimate_archive_ref_bytes(&empty_ref) >= empty_actual.len());
+
+        // 2. Normal & multi-hundred CurveNg snapshot.
+        for n in [8u32, 320u32] {
+            let links: Vec<u32> = (0..n)
+                .map(|i| if i + 1 < n { i + 1 } else { NO_LINKED_POOL })
+                .collect();
+            let snap = build_curve_snapshot(n, links);
+            let archive_ref = snap.to_archive_ref().unwrap();
+            let expected = rkyv::to_bytes::<RkyvError>(&archive_ref).unwrap();
+            let actual = snap.to_rkyv_bytes().unwrap();
+            assert_eq!(actual.as_slice(), expected.as_slice());
+            let est = estimate_archive_ref_bytes(&archive_ref);
+            assert!(
+                est >= actual.len(),
+                "estimate {est} < serialized len {} for n={n}",
+                actual.len()
+            );
+            assert!(
+                est - actual.len() <= 2_048,
+                "estimate {est} over-allocated by {} bytes for len {} (n={n})",
+                est - actual.len(),
+                actual.len()
+            );
+        }
+    }
 }
