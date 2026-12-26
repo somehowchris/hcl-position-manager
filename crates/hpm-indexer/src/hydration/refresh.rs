@@ -2089,7 +2089,7 @@ pub(crate) async fn refresh_v4_fees(
             .and_then(PoolRefreshMeta::univ4_state_view)
             .or(configured_view)
             .or_else(|| {
-                hpm_protocols::amm_registry::venue_by_factory(header.chain, manager)
+                hpm_protocols::amm_registry::venue_by_factory_indexed(header.chain, manager)
                     .and_then(|venue| venue.lens_or_quoter)
             });
         let Some(view) = view else { continue };

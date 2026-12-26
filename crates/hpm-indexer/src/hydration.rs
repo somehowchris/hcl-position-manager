@@ -41,7 +41,7 @@ use hpm_protocols::abi::{
 };
 use hpm_protocols::amm_registry::{
     AERO_DYNAMIC_SWAP_FEE_HOOK_BASE, clmm_tick_lens_for_chain, gas_profile_for_wire_abi,
-    venue_by_factory, venues_for_pool_kind,
+    venue_by_factory_indexed, venues_for_pool_kind,
 };
 use hpm_registry::{
     ContractRegistry, extract_eip7702_delegate, is_empty_or_zero_codehash,
@@ -6526,7 +6526,7 @@ pub(crate) fn resolve_pool_venue_meta(
         _ => None,
     };
     if let Some(anchor) = anchor_opt
-        && let Some(desc) = venue_by_factory(chain, anchor)
+        && let Some(desc) = venue_by_factory_indexed(chain, anchor)
         && desc.pool_kind == seed.kind_tag()
     {
         return Some(desc.to_pool_venue_meta());
