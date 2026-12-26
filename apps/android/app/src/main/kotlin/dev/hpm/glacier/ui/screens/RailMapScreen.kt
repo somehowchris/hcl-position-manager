@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -50,7 +51,30 @@ fun RailMapScreen(
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
-    val selected = slice.steps.firstOrNull { it.stepId == slice.selectedStepId } ?: slice.steps.firstOrNull()
+    val selected = remember(slice.steps, slice.selectedStepId) {
+        slice.steps.firstOrNull { it.stepId == slice.selectedStepId } ?: slice.steps.firstOrNull()
+    }
+    val canvasNodes = remember(slice.steps) {
+        slice.steps.map { step ->
+            RailMapNodeUi(
+                stepId = step.stepId,
+                label = step.label,
+                chainLabel = step.chainLabel,
+                laneIndex = step.laneIndex,
+                columnIndex = step.columnIndex,
+                glyph = GlacierStatusGlyph.fromSymbolId(step.glyphId),
+                isBridgeBoundary = step.isBridgeBoundary,
+                bundleId = step.bundleId,
+                summary = step.summary,
+            )
+        }
+    }
+    val canvasEdges = remember(slice.edges) {
+        slice.edges.map { RailMapEdgeUi(it.fromStepId, it.toStepId, it.isAsyncBridge) }
+    }
+    val canvasBundles = remember(slice.bundles) {
+        slice.bundles.map { RailMapBundleUi(it.bundleId, it.label, it.laneIndex, it.startColumn, it.endColumn) }
+    }
 
     Column(
         modifier = Modifier
@@ -81,21 +105,9 @@ fun RailMapScreen(
 
         RailMapCanvas(
             lanes = slice.lanes,
-            nodes = slice.steps.map { step ->
-                RailMapNodeUi(
-                    stepId = step.stepId,
-                    label = step.label,
-                    chainLabel = step.chainLabel,
-                    laneIndex = step.laneIndex,
-                    columnIndex = step.columnIndex,
-                    glyph = GlacierStatusGlyph.fromSymbolId(step.glyphId),
-                    isBridgeBoundary = step.isBridgeBoundary,
-                    bundleId = step.bundleId,
-                    summary = step.summary,
-                )
-            },
-            edges = slice.edges.map { RailMapEdgeUi(it.fromStepId, it.toStepId, it.isAsyncBridge) },
-            bundles = slice.bundles.map { RailMapBundleUi(it.bundleId, it.label, it.laneIndex, it.startColumn, it.endColumn) },
+            nodes = canvasNodes,
+            edges = canvasEdges,
+            bundles = canvasBundles,
             selectedStepId = slice.selectedStepId,
             onSelectStep = onSelectStep,
         )

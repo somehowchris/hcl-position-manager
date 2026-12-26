@@ -9,6 +9,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -256,23 +257,25 @@ fun ProvideDarkFieldGlacierColors(
     content: @Composable () -> Unit,
 ) {
     val current = LocalGlacierColors.current
-    val darkResolved = GlacierPaletteFactory.resolve(
-        darkTheme = true,
-        highContrast = current.isHighContrast,
-        cvdPlus = current.isCvdPlus,
-        reduceTransparency = current.prefersOpaqueChrome,
-    ).copy(
-        glacierField = current.glacierField,
-        onGlacierField = current.onGlacierField,
-        ink = current.tokens.fieldInk,
-        ink2 = current.tokens.fieldDim,
-        ink3 = current.tokens.fieldDim,
-        lineControl = current.tokens.fieldStroke,
-        ctaForeground = current.glacierField,
-        isHostDark = current.isHostDark,
-        action = current.onGlacierField,
-        onAction = current.glacierField,
-    )
+    val darkResolved = remember(current) {
+        GlacierPaletteFactory.resolve(
+            darkTheme = true,
+            highContrast = current.isHighContrast,
+            cvdPlus = current.isCvdPlus,
+            reduceTransparency = current.prefersOpaqueChrome,
+        ).copy(
+            glacierField = current.glacierField,
+            onGlacierField = current.onGlacierField,
+            ink = current.tokens.fieldInk,
+            ink2 = current.tokens.fieldDim,
+            ink3 = current.tokens.fieldDim,
+            lineControl = current.tokens.fieldStroke,
+            ctaForeground = current.glacierField,
+            isHostDark = current.isHostDark,
+            action = current.onGlacierField,
+            onAction = current.glacierField,
+        )
+    }
     CompositionLocalProvider(LocalGlacierColors provides darkResolved, content = content)
 }
 
@@ -316,27 +319,37 @@ fun GlacierTheme(
 
     val context = LocalContext.current
     val fontScale = LocalDensity.current.fontScale
-    val systemReducedMotion = GlacierMotionSpecs.isSystemAnimatorDisabled(context)
-    val motionConfig = GlacierMotionConfig(
-        reducedMotion = disableMotion || systemReducedMotion,
-        frozenPhase = frozenMotionPhase,
-    )
+    val systemReducedMotion = remember(context) { GlacierMotionSpecs.isSystemAnimatorDisabled(context) }
+    val motionConfig = remember(disableMotion, systemReducedMotion, frozenMotionPhase) {
+        GlacierMotionConfig(
+            reducedMotion = disableMotion || systemReducedMotion,
+            frozenPhase = frozenMotionPhase,
+        )
+    }
 
-    val glacierColors = GlacierPaletteFactory.resolve(
-        darkTheme = darkTheme,
-        highContrast = highContrast,
-        cvdPlus = cvdPlus,
-        reduceTransparency = reduceTransparency,
-    )
-    val typeScale = GlacierTypographyDefaults.create(fontFamilies, fontScale = fontScale)
-    val materialScheme = GlacierPaletteFactory.toMaterialColorScheme(glacierColors)
+    val glacierColors = remember(darkTheme, highContrast, cvdPlus, reduceTransparency) {
+        GlacierPaletteFactory.resolve(
+            darkTheme = darkTheme,
+            highContrast = highContrast,
+            cvdPlus = cvdPlus,
+            reduceTransparency = reduceTransparency,
+        )
+    }
+    val typeScale = remember(fontFamilies, fontScale) {
+        GlacierTypographyDefaults.create(fontFamilies, fontScale = fontScale)
+    }
+    val materialScheme = remember(glacierColors) {
+        GlacierPaletteFactory.toMaterialColorScheme(glacierColors)
+    }
+    val spacing = remember { GlacierSpacing() }
+    val radii = remember { GlacierRadii() }
 
     CompositionLocalProvider(
         GeneratedLocalGlacierColors provides glacierColors.tokens,
         LocalGlacierColors provides glacierColors,
         LocalGlacierType provides typeScale,
-        LocalGlacierSpacing provides GlacierSpacing(),
-        LocalGlacierRadii provides GlacierRadii(),
+        LocalGlacierSpacing provides spacing,
+        LocalGlacierRadii provides radii,
         LocalGlacierMotionConfig provides motionConfig,
         LocalGlacierGlowClaimant provides glowClaimant,
         LocalGlacierActiveGlowTarget provides activeGlowTarget,

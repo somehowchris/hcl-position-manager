@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -190,6 +191,13 @@ object GlacierMotionSpecs {
     }
 }
 
+/** Pure, immutable output of Still Water row ordering derivation. */
+@Immutable
+data class StillWaterDisplayResult<T>(
+    val rows: List<T>,
+    val pendingMoveCount: Int,
+)
+
 /**
  * **Still Water** list stability controller (`SPEC-16 §6.2`).
  *
@@ -257,37 +265,41 @@ class StillWaterListState(
     }
 
     /**
-     * Resolves display rows preserving [frozenOrderIds] while frozen (while always showing fresh
-     * row values hard-cut in place!) and counting moved row indices in [pendingMoveCount].
+     * Pure, side-effect-free derivation of displayed rows and pending move count.
+     * Safe to invoke inside `remember(...)` during composition without mutating Compose state;
+     * commit [StillWaterDisplayResult.pendingMoveCount] via [syncPendingMoveCount] inside
+     * `SideEffect` or `LaunchedEffect`.
+     */
+    fun <T> computeDisplayedRows(
+        liveRows: List<T>,
+        keySelector: (T) -> String,
+    ): StillWaterDisplayResult<T> = deriveDisplayedRows(
+        liveRows = liveRows,
+        isFrozen = isFrozen,
+        frozenOrderIds = frozenOrderIds,
+        keySelector = keySelector,
+    )
+
+    /** Commits a derived pending-move count outside composition (`SideEffect` / `LaunchedEffect`). */
+    fun syncPendingMoveCount(count: Int) {
+        val normalized = count.coerceAtLeast(0)
+        if (pendingMoveCount != normalized) {
+            pendingMoveCount = normalized
+        }
+    }
+
+    /**
+     * Convenience wrapper preserving legacy non-Compose callers/tests: derives displayed rows and
+     * synchronously updates [pendingMoveCount]. Inside `@Composable` functions, prefer
+     * [computeDisplayedRows] + `SideEffect { syncPendingMoveCount(...) }`.
      */
     fun <T> resolveDisplayedRows(
         liveRows: List<T>,
         keySelector: (T) -> String,
     ): List<T> {
-        val liveIds = liveRows.map(keySelector)
-        if (!isFrozen || frozenOrderIds.isEmpty()) {
-            pendingMoveCount = 0
-            return liveRows
-        }
-        val byId = liveRows.associateBy(keySelector)
-        val preserved = ArrayList<T>(liveRows.size)
-        val seen = HashSet<String>(liveRows.size)
-        for (id in frozenOrderIds) {
-            val fresh = byId[id]
-            if (fresh != null) {
-                preserved.add(fresh)
-                seen.add(id)
-            }
-        }
-        for (row in liveRows) {
-            val id = keySelector(row)
-            if (seen.add(id)) {
-                preserved.add(row)
-            }
-        }
-        val preservedIds = preserved.map(keySelector)
-        pendingMoveCount = countOrderMoves(preservedIds, liveIds)
-        return preserved
+        val result = computeDisplayedRows(liveRows, keySelector)
+        syncPendingMoveCount(result.pendingMoveCount)
+        return result.rows
     }
 
     /** Whether a row wash flash may run right now (suppressed during freeze, idle, or reduced motion). */
@@ -298,6 +310,46 @@ class StillWaterListState(
     }
 
     companion object {
+        /** Pure helper deriving frozen/live row ordering and pending move count with zero state writes. */
+        fun <T> deriveDisplayedRows(
+            liveRows: List<T>,
+            isFrozen: Boolean,
+            frozenOrderIds: List<String>,
+            keySelector: (T) -> String,
+        ): StillWaterDisplayResult<T> {
+            if (!isFrozen || frozenOrderIds.isEmpty()) {
+                return StillWaterDisplayResult(rows = liveRows, pendingMoveCount = 0)
+            }
+            val liveIds = ArrayList<String>(liveRows.size)
+            val byId = HashMap<String, T>((liveRows.size * 4) / 3 + 1)
+            for (row in liveRows) {
+                val id = keySelector(row)
+                liveIds.add(id)
+                byId[id] = row
+            }
+            val preserved = ArrayList<T>(liveRows.size)
+            val preservedIds = ArrayList<String>(liveRows.size)
+            val seen = HashSet<String>((liveRows.size * 4) / 3 + 1)
+            for (id in frozenOrderIds) {
+                val fresh = byId[id]
+                if (fresh != null && seen.add(id)) {
+                    preserved.add(fresh)
+                    preservedIds.add(id)
+                }
+            }
+            for (i in liveRows.indices) {
+                val id = liveIds[i]
+                if (seen.add(id)) {
+                    preserved.add(liveRows[i])
+                    preservedIds.add(id)
+                }
+            }
+            return StillWaterDisplayResult(
+                rows = preserved,
+                pendingMoveCount = countOrderMoves(preservedIds, liveIds),
+            )
+        }
+
         /** Computes how many rows differ in rank between [displayedIds] and [liveIds]. */
         fun countOrderMoves(displayedIds: List<String>, liveIds: List<String>): Int {
             if (displayedIds.size != liveIds.size) {
@@ -325,13 +377,14 @@ fun rememberStillWaterListState(
     config: GlacierMotionConfig = LocalGlacierMotionConfig.current,
 ): StillWaterListState {
     val state = remember(config.reducedMotion) { StillWaterListState(reducedMotion = config.reducedMotion) }
+    val latestRowIdsState = rememberUpdatedState(latestRowIds)
 
     // Settle 800ms after interaction release
     LaunchedEffect(state.releaseEpoch, state.isInteracting, state.isFrozen) {
         if (!state.isInteracting && state.isFrozen) {
             delay(GlacierMotionSpecs.STILL_WATER_SETTLE_DELAY_MS)
             if (!state.isInteracting) {
-                state.settleNow(latestRowIds)
+                state.settleNow(latestRowIdsState.value)
             }
         }
     }

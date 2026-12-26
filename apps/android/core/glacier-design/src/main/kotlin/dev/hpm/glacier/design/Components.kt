@@ -346,6 +346,8 @@ fun ProtocolProvenanceStrip(
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
+    val density = LocalDensity.current
+    val diamondStroke = remember(density) { Stroke(width = with(density) { 1.1.dp.toPx() }) }
     FlowRow(
         modifier = modifier
             .fillMaxWidth()
@@ -355,20 +357,20 @@ fun ProtocolProvenanceStrip(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         protocols.forEach { label ->
+            val diamondPath = remember { Path() }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Canvas(modifier = Modifier.size(8.dp)) {
                     val r = size.minDimension * 0.42f
-                    val d = Path().apply {
-                        moveTo(center.x, center.y - r)
-                        lineTo(center.x + r, center.y)
-                        lineTo(center.x, center.y + r)
-                        lineTo(center.x - r, center.y)
-                        close()
-                    }
-                    drawPath(d, color = colors.ink2, style = Stroke(width = 1.1.dp.toPx()))
+                    diamondPath.rewind()
+                    diamondPath.moveTo(center.x, center.y - r)
+                    diamondPath.lineTo(center.x + r, center.y)
+                    diamondPath.lineTo(center.x, center.y + r)
+                    diamondPath.lineTo(center.x - r, center.y)
+                    diamondPath.close()
+                    drawPath(diamondPath, color = colors.ink2, style = diamondStroke)
                 }
                 Text(
                     text = label,
@@ -557,14 +559,43 @@ fun TheLatchRing(
         else -> "Certificate latched, ${clampedRem}s remaining"
     }
 
+    val density = LocalDensity.current
+    val baseStrokePx = remember(density) { with(density) { 2.2.dp.toPx() } }
+    val pulseExtraMaxPx = remember(density) { with(density) { 1.6.dp.toPx() } }
+    val outlineExtraPx = remember(density) { with(density) { 3.dp.toPx() } }
+    val trackStroke = remember(baseStrokePx) { Stroke(width = baseStrokePx * 0.8f) }
+    val restingRingStroke = remember(baseStrokePx) { Stroke(width = baseStrokePx, cap = StrokeCap.Round) }
+    val restingOutlineStroke = remember(baseStrokePx, outlineExtraPx) {
+        Stroke(width = baseStrokePx + outlineExtraPx, cap = StrokeCap.Round)
+    }
+    val expiredStroke = remember(baseStrokePx) {
+        Stroke(
+            width = baseStrokePx,
+            cap = StrokeCap.Round,
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f),
+        )
+    }
+    val checkStroke = remember(density) {
+        Stroke(width = with(density) { 1.7.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val checkPath = remember { Path() }
+
     Canvas(
         modifier = modifier
             .size(size)
             .glacierTestTag("hpm.review.latch-ring", desc),
     ) {
-        val baseStrokePx = 2.2.dp.toPx()
-        val pulseExtraPx = 1.6.dp.toPx() * pulseAnim.value
-        val strokePx = baseStrokePx + pulseExtraPx
+        val pulseVal = pulseAnim.value
+        val activeRingStroke = if (pulseVal <= 0.001f) {
+            restingRingStroke
+        } else {
+            Stroke(width = baseStrokePx + pulseExtraMaxPx * pulseVal, cap = StrokeCap.Round)
+        }
+        val activeOutlineStroke = if (pulseVal <= 0.001f) {
+            restingOutlineStroke
+        } else {
+            Stroke(width = baseStrokePx + pulseExtraMaxPx * pulseVal + outlineExtraPx, cap = StrokeCap.Round)
+        }
         val inset = 3.dp.toPx()
         val arcSize = Size(
             width = (this.size.width - inset * 2f).coerceAtLeast(1f),
@@ -579,7 +610,7 @@ fun TheLatchRing(
             useCenter = false,
             topLeft = Offset(inset, inset),
             size = arcSize,
-            style = Stroke(width = baseStrokePx * 0.8f),
+            style = trackStroke,
         )
 
         val frac = sweepAnim.value.coerceIn(0f, 1f)
@@ -594,7 +625,7 @@ fun TheLatchRing(
                     useCenter = false,
                     topLeft = Offset(inset, inset),
                     size = arcSize,
-                    style = Stroke(width = strokePx + 3.dp.toPx(), cap = StrokeCap.Round),
+                    style = activeOutlineStroke,
                 )
             }
             drawArc(
@@ -604,7 +635,7 @@ fun TheLatchRing(
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                style = activeRingStroke,
             )
         } else if (isExpired) {
             // Open dim ring communicating expiry at 0s
@@ -615,11 +646,7 @@ fun TheLatchRing(
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = arcSize,
-                style = Stroke(
-                    width = baseStrokePx,
-                    cap = StrokeCap.Round,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f),
-                ),
+                style = expiredStroke,
             )
         }
 
@@ -627,15 +654,14 @@ fun TheLatchRing(
         if (certificateSealed && !isExpired && (isLatched || frac >= 0.78f)) {
             val checkAlpha = if (isLatched) 1f else ((frac - 0.78f) / 0.22f).coerceIn(0f, 1f)
             val s = this.size.minDimension / 20f
-            val path = Path().apply {
-                moveTo(6.6f * s, 10.2f * s)
-                lineTo(9.1f * s, 12.7f * s)
-                lineTo(13.6f * s, 7.6f * s)
-            }
+            checkPath.rewind()
+            checkPath.moveTo(6.6f * s, 10.2f * s)
+            checkPath.lineTo(9.1f * s, 12.7f * s)
+            checkPath.lineTo(13.6f * s, 7.6f * s)
             drawPath(
-                path = path,
+                path = checkPath,
                 color = checkColor.copy(alpha = checkAlpha),
-                style = Stroke(width = 1.7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                style = checkStroke,
             )
         }
     }
@@ -650,8 +676,12 @@ fun TheSealRing(
     modifier: Modifier = Modifier,
     size: Dp = 28.dp,
 ) {
+    val density = LocalDensity.current
+    val stroke = remember(density) {
+        Stroke(width = with(density) { 2.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    }
+    val checkPath = remember { Path() }
     Canvas(modifier = modifier.size(size)) {
-        val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         val inset = 2.dp.toPx()
         val arcSize = Size(this.size.width - inset * 2f, this.size.height - inset * 2f)
         drawArc(
@@ -676,12 +706,11 @@ fun TheSealRing(
         if (clamped >= 0.78f) {
             val checkAlpha = ((clamped - 0.78f) / 0.22f).coerceIn(0f, 1f)
             val s = this.size.minDimension / 20f
-            val path = Path().apply {
-                moveTo(6.6f * s, 10.2f * s)
-                lineTo(9.1f * s, 12.7f * s)
-                lineTo(13.6f * s, 7.6f * s)
-            }
-            drawPath(path, color = coreColor.copy(alpha = checkAlpha), style = stroke)
+            checkPath.rewind()
+            checkPath.moveTo(6.6f * s, 10.2f * s)
+            checkPath.lineTo(9.1f * s, 12.7f * s)
+            checkPath.lineTo(13.6f * s, 7.6f * s)
+            drawPath(checkPath, color = coreColor.copy(alpha = checkAlpha), style = stroke)
         }
     }
 }
@@ -1335,6 +1364,8 @@ fun TtlMeter(
             )
         }
         val trackShape = RoundedCornerShape(3.dp)
+        val density = LocalDensity.current
+        val cautionOutlineStroke = remember(density) { Stroke(width = with(density) { 1.5.dp.toPx() }) }
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1358,7 +1389,7 @@ fun TtlMeter(
                     drawRect(
                         color = colors.saffronInk,
                         size = Size(fillWidth, size.height),
-                        style = Stroke(width = 1.5.dp.toPx()),
+                        style = cautionOutlineStroke,
                     )
                 }
             }
@@ -1665,6 +1696,18 @@ fun LogExitGapRuler(
             }
         }
 
+        val density = LocalDensity.current
+        val capDashEffect = remember(density) {
+            PathEffect.dashPathEffect(
+                floatArrayOf(with(density) { 3.dp.toPx() }, with(density) { 2.dp.toPx() }),
+                0f,
+            )
+        }
+        val dotOutlineStroke = remember(density, isCaution, colors.isDark) {
+            val widthPx = with(density) { if (isCaution && !colors.isDark) 1.5.dp.toPx() else 1.2.dp.toPx() }
+            Stroke(width = widthPx)
+        }
+
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1713,17 +1756,17 @@ fun LogExitGapRuler(
                 start = Offset(capX, 1.dp.toPx()),
                 end = Offset(capX, size.height - 1.dp.toPx()),
                 strokeWidth = 1.5.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()), 0f),
+                pathEffect = capDashEffect,
             )
 
             // Gap position marker (`●`) — hollow ring if exit unavailable
             if (!exitUnavailable) {
                 val gx = padX + span * gapFrac
                 val r = if (compact) 3.8.dp.toPx() else 4.8.dp.toPx()
-                drawCircle(color = dotFill, radius = r, center = Offset(gx, cy))
+                val center = Offset(gx, cy)
+                drawCircle(color = dotFill, radius = r, center = center)
                 // Mandatory 1.5.dp saffronInk stroke in Light mode for saffronMark markers
-                val sw = if (isCaution && !colors.isDark) 1.5.dp.toPx() else 1.2.dp.toPx()
-                drawCircle(color = dotStroke, radius = r, center = Offset(gx, cy), style = Stroke(width = sw))
+                drawCircle(color = dotStroke, radius = r, center = center, style = dotOutlineStroke)
             }
         }
 
@@ -1914,6 +1957,8 @@ fun StrataReturnMicrobar(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalGlacierColors.current
+    val density = LocalDensity.current
+    val incentiveStroke = remember(density) { Stroke(width = with(density) { 1.2.dp.toPx() }) }
     val safeMax = maxScaleBps.coerceAtLeast(100).toFloat()
     val safeCost = costBps.coerceAtLeast(0)
     val safeEarned = earnedBps.coerceAtLeast(0)
@@ -1973,7 +2018,7 @@ fun StrataReturnMicrobar(
                 color = colors.lilacInk,
                 topLeft = topLeft,
                 size = rectSize,
-                style = Stroke(width = 1.2.dp.toPx()),
+                style = incentiveStroke,
             )
         }
 
@@ -1996,6 +2041,10 @@ fun MultiSigSignaturePips(
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
+    val density = LocalDensity.current
+    val signedPipStroke = remember(density) { Stroke(width = with(density) { 1.2.dp.toPx() }) }
+    val pendingPipStroke = remember(density) { Stroke(width = with(density) { 1.4.dp.toPx() }) }
+    val expiringBarStroke = remember(density) { Stroke(width = with(density) { 1.5.dp.toPx() }) }
     val safeThreshold = threshold.coerceAtLeast(1)
     val safeSigned = signedCount.coerceIn(0, safeThreshold)
     val shelfFrac = (shelfLifeRemainingSeconds.coerceAtLeast(0L).toFloat() /
@@ -2031,12 +2080,13 @@ fun MultiSigSignaturePips(
                     val cy = size.height * 0.5f
                     for (i in 0 until safeThreshold.coerceAtMost(8)) {
                         val cx = r + 1.dp.toPx() + i * step
+                        val center = Offset(cx, cy)
                         if (i < safeSigned) {
-                            drawCircle(color = colors.lagoonMark, radius = r, center = Offset(cx, cy))
-                            drawCircle(color = colors.lagoonInk, radius = r, center = Offset(cx, cy), style = Stroke(1.2.dp.toPx()))
+                            drawCircle(color = colors.lagoonMark, radius = r, center = center)
+                            drawCircle(color = colors.lagoonInk, radius = r, center = center, style = signedPipStroke)
                         } else {
-                            drawCircle(color = colors.surface, radius = r, center = Offset(cx, cy))
-                            drawCircle(color = colors.lineControl, radius = r, center = Offset(cx, cy), style = Stroke(1.4.dp.toPx()))
+                            drawCircle(color = colors.surface, radius = r, center = center)
+                            drawCircle(color = colors.lineControl, radius = r, center = center, style = pendingPipStroke)
                         }
                     }
                 }
@@ -2087,7 +2137,7 @@ fun MultiSigSignaturePips(
             if (fillW > 0f) {
                 drawRect(fillColor, Offset.Zero, Size(fillW, size.height))
                 if (isExpiring && !colors.isDark) {
-                    drawRect(colors.saffronInk, Offset.Zero, Size(fillW, size.height), style = Stroke(1.5.dp.toPx()))
+                    drawRect(colors.saffronInk, Offset.Zero, Size(fillW, size.height), style = expiringBarStroke)
                 }
             }
         }
@@ -2237,6 +2287,15 @@ fun RailMapCanvas(
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
     val claimant = LocalGlacierGlowClaimant.current
+    val density = LocalDensity.current
+
+    // Hoist reusable Path, Stroke, and center-lookup map out of DrawScope (zero pan/zoom allocs).
+    val scratchPath = remember { Path() }
+    val nodeCenters = remember { HashMap<String, Offset>() }
+    val stroke12 = remember(density) { Stroke(width = with(density) { 1.2.dp.toPx() }) }
+    val stroke14 = remember(density) { Stroke(width = with(density) { 1.4.dp.toPx() }) }
+    val stroke15 = remember(density) { Stroke(width = with(density) { 1.5.dp.toPx() }) }
+    val stroke20 = remember(density) { Stroke(width = with(density) { 2.dp.toPx() }) }
 
     var zoom by remember { mutableFloatStateOf(1.0f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
@@ -2316,10 +2375,11 @@ fun RailMapCanvas(
                     }
                 }
 
-                val nodeCenters = nodes.associate { node ->
+                nodeCenters.clear()
+                for (node in nodes) {
                     val cx = leftPad + node.columnIndex * baseColW + nodeW * 0.5f
                     val cy = topPad + (node.laneIndex + 0.5f) * baseLaneH
-                    node.stepId to Offset(cx, cy)
+                    nodeCenters[node.stepId] = Offset(cx, cy)
                 }
 
                 for (bundle in bundles) {
@@ -2329,12 +2389,16 @@ fun RailMapCanvas(
                     val y0 = cy - nodeH * 0.78f
                     val y1 = cy + nodeH * 0.78f
                     val tick = 8.dp.toPx() * zoom
-                    val strokeW = 1.4.dp.toPx()
-                    val bPath = Path().apply {
-                        moveTo(x0 + tick, y0); lineTo(x0, y0); lineTo(x0, y1); lineTo(x0 + tick, y1)
-                        moveTo(x1 - tick, y0); lineTo(x1, y0); lineTo(x1, y1); lineTo(x1 - tick, y1)
-                    }
-                    drawPath(bPath, color = colors.lineControl, style = Stroke(strokeW))
+                    scratchPath.rewind()
+                    scratchPath.moveTo(x0 + tick, y0)
+                    scratchPath.lineTo(x0, y0)
+                    scratchPath.lineTo(x0, y1)
+                    scratchPath.lineTo(x0 + tick, y1)
+                    scratchPath.moveTo(x1 - tick, y0)
+                    scratchPath.lineTo(x1, y0)
+                    scratchPath.lineTo(x1, y1)
+                    scratchPath.lineTo(x1 - tick, y1)
+                    drawPath(scratchPath, color = colors.lineControl, style = stroke14)
                 }
 
                 for (edge in edges) {
@@ -2344,17 +2408,16 @@ fun RailMapCanvas(
                     val endPt = Offset(to.x - nodeW * 0.5f, to.y)
                     val midX = (startPt.x + endPt.x) * 0.5f
                     val edgeColor = if (edge.isAsyncBridge) colors.signalInk else colors.lineControl
-                    val path = Path().apply {
-                        moveTo(startPt.x, startPt.y)
-                        if (abs(startPt.y - endPt.y) < 1f) {
-                            lineTo(endPt.x, endPt.y)
-                        } else {
-                            lineTo(midX, startPt.y)
-                            lineTo(midX, endPt.y)
-                            lineTo(endPt.x, endPt.y)
-                        }
+                    scratchPath.rewind()
+                    scratchPath.moveTo(startPt.x, startPt.y)
+                    if (abs(startPt.y - endPt.y) < 1f) {
+                        scratchPath.lineTo(endPt.x, endPt.y)
+                    } else {
+                        scratchPath.lineTo(midX, startPt.y)
+                        scratchPath.lineTo(midX, endPt.y)
+                        scratchPath.lineTo(endPt.x, endPt.y)
                     }
-                    drawPath(path, color = edgeColor, style = Stroke(width = 1.4.dp.toPx()))
+                    drawPath(scratchPath, color = edgeColor, style = stroke14)
                     drawCircle(edgeColor, radius = 2.6.dp.toPx(), center = startPt)
                     drawCircle(edgeColor, radius = 2.6.dp.toPx(), center = endPt)
                 }
@@ -2377,33 +2440,33 @@ fun RailMapCanvas(
                         isSelected -> colors.signalWash
                         else -> colors.raised
                     }
-                    val strokeW = if (isSelected || isLiveGlowing) 2.dp.toPx() else 1.2.dp.toPx()
+                    val nodeStroke = if (isSelected || isLiveGlowing) stroke20 else stroke12
 
                     if (node.isBridgeBoundary) {
                         val r = 18.dp.toPx() * zoom
-                        val diamond = Path().apply {
-                            moveTo(center.x, center.y - r)
-                            lineTo(center.x + r, center.y)
-                            lineTo(center.x, center.y + r)
-                            lineTo(center.x - r, center.y)
-                            close()
-                        }
-                        drawPath(diamond, color = fillColor)
-                        drawPath(diamond, color = strokeColor, style = Stroke(strokeW))
+                        scratchPath.rewind()
+                        scratchPath.moveTo(center.x, center.y - r)
+                        scratchPath.lineTo(center.x + r, center.y)
+                        scratchPath.lineTo(center.x, center.y + r)
+                        scratchPath.lineTo(center.x - r, center.y)
+                        scratchPath.close()
+                        drawPath(scratchPath, color = fillColor)
+                        drawPath(scratchPath, color = strokeColor, style = nodeStroke)
                     } else {
                         val topLeft = Offset(center.x - nodeW * 0.5f, center.y - nodeH * 0.5f)
+                        val corner = CornerRadius(10.dp.toPx() * zoom, 10.dp.toPx() * zoom)
                         drawRoundRect(
                             color = fillColor,
                             topLeft = topLeft,
                             size = Size(nodeW, nodeH),
-                            cornerRadius = CornerRadius(10.dp.toPx() * zoom, 10.dp.toPx() * zoom),
+                            cornerRadius = corner,
                         )
                         drawRoundRect(
                             color = strokeColor,
                             topLeft = topLeft,
                             size = Size(nodeW, nodeH),
-                            cornerRadius = CornerRadius(10.dp.toPx() * zoom, 10.dp.toPx() * zoom),
-                            style = Stroke(strokeW),
+                            cornerRadius = corner,
+                            style = nodeStroke,
                         )
                     }
                     val dotColor = when (node.glyph) {
@@ -2421,9 +2484,9 @@ fun RailMapCanvas(
                     drawCircle(dotColor, radius = dotR, center = center)
                     // Mandatory Light-mode 1.5.dp outlines on signalCore & saffronMark
                     if (!colors.isDark && node.glyph == GlacierStatusGlyph.CAUTION) {
-                        drawCircle(colors.saffronInk, radius = dotR, center = center, style = Stroke(1.5.dp.toPx()))
+                        drawCircle(colors.saffronInk, radius = dotR, center = center, style = stroke15)
                     } else if (!colors.isDark && node.glyph == GlacierStatusGlyph.LIVE) {
-                        drawCircle(colors.signalInk, radius = dotR, center = center, style = Stroke(1.5.dp.toPx()))
+                        drawCircle(colors.signalInk, radius = dotR, center = center, style = stroke15)
                     }
                 }
             }
@@ -2559,6 +2622,8 @@ fun HealthFactorGauge(
             }
         }
         val gaugeShape = RoundedCornerShape(4.dp)
+        val density = LocalDensity.current
+        val saffronOutlineStroke = remember(density) { Stroke(width = with(density) { 1.5.dp.toPx() }) }
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2575,7 +2640,7 @@ fun HealthFactorGauge(
                 val fillW = size.width * ratio
                 drawRect(zoneColor, Offset.Zero, Size(fillW, size.height))
                 if (isSaffron && !colors.isDark) {
-                    drawRect(colors.saffronInk, Offset.Zero, Size(fillW, size.height), style = Stroke(1.5.dp.toPx()))
+                    drawRect(colors.saffronInk, Offset.Zero, Size(fillW, size.height), style = saffronOutlineStroke)
                 }
             }
             val policyX = size.width * policyRatio

@@ -1,5 +1,6 @@
 package dev.hpm.glacier.bridge
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -175,6 +176,7 @@ enum class TtlBand {
  * Per-slice monotonic dirty revision counters (`ADR-031 §4`, `SPEC-17 §1.2`).
  * Enables 120Hz zero-jank selective recomposition via per-slice `StateFlow`s.
  */
+@Immutable
 @Serializable
 data class SliceRevisions(
     val reviewRev: Long = 0L,
@@ -196,6 +198,7 @@ data class SliceRevisions(
  * and External-Wallet Handoff all consume this exact sealed state.
  */
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("state")
 sealed interface SignGateState {
@@ -205,6 +208,7 @@ sealed interface SignGateState {
     val recoveryHint: String?
     val stateLabel: String
 
+    @Immutable
     @Serializable
     @SerialName("ready")
     data class Ready(
@@ -224,6 +228,7 @@ sealed interface SignGateState {
         override val stateLabel: String get() = "Certified"
     }
 
+    @Immutable
     @Serializable
     @SerialName("blocked_by_hazard")
     data class BlockedByHazard(
@@ -237,6 +242,7 @@ sealed interface SignGateState {
         override val stateLabel: String get() = "BlockedByHazard"
     }
 
+    @Immutable
     @Serializable
     @SerialName("expired")
     data class Expired(
@@ -249,6 +255,7 @@ sealed interface SignGateState {
         override val stateLabel: String get() = "Expired"
     }
 
+    @Immutable
     @Serializable
     @SerialName("stale_block_pin")
     data class StaleBlockPin(
@@ -273,6 +280,7 @@ sealed interface SignGateState {
         override val stateLabel: String get() = "StaleBlockPin"
     }
 
+    @Immutable
     @Serializable
     @SerialName("missing_certificate")
     data class MissingCertificate(
@@ -292,6 +300,7 @@ sealed interface SignGateState {
         override val stateLabel: String get() = "MissingCertificate"
     }
 
+    @Immutable
     @Serializable
     @SerialName("simulation_pending")
     data class SimulationPending(
@@ -387,6 +396,7 @@ object SignGateEvaluator {
  * Single authoritative export/signing authorization governing Copy, Download, QR,
  * and External Wallet Launch identically (`P0-02`, `P1-05`).
  */
+@Immutable
 @Serializable
 data class ExportAuthorization(
     @SerialName("can_export_unsigned_json") val canExportUnsignedJson: Boolean = false,
@@ -401,9 +411,11 @@ data class ExportAuthorization(
  * Typed workflow origin proving which workflow owns the active Review Desk plan (`P0-06`).
  */
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("origin")
 sealed interface ReviewOrigin {
+    @Immutable
     @Serializable
     @SerialName("strategy")
     data class Strategy(
@@ -411,6 +423,7 @@ sealed interface ReviewOrigin {
         @SerialName("source_blake3_hex") val sourceBlake3Hex: String = "",
     ) : ReviewOrigin
 
+    @Immutable
     @Serializable
     @SerialName("sentinel_exit")
     data class SentinelExit(
@@ -419,6 +432,7 @@ sealed interface ReviewOrigin {
         @SerialName("chain_id") val chainId: Long,
     ) : ReviewOrigin
 
+    @Immutable
     @Serializable
     @SerialName("saga_wave1")
     data class SagaWave1(
@@ -428,6 +442,7 @@ sealed interface ReviewOrigin {
         @SerialName("actual_delivered_amount_raw") val actualDeliveredAmountRaw: String,
     ) : ReviewOrigin
 
+    @Immutable
     @Serializable
     @SerialName("op_stack_step")
     data class OpStackStep(
@@ -441,6 +456,7 @@ sealed interface ReviewOrigin {
  * Single immutable verified unsigned execution artifact (`P0-03`, `INV-CLI-06`).
  * Strictly zero private keys or custody inputs.
  */
+@Immutable
 @Serializable
 data class VerifiedUnsignedExecution(
     @SerialName("execution_id") val executionId: String,
@@ -610,6 +626,7 @@ enum class VerdictKind {
     @SerialName("hazard") HAZARD,
 }
 
+@Immutable
 @Serializable
 data class DualValuationSummary(
     val scopeLabel: String,
@@ -623,6 +640,7 @@ data class DualValuationSummary(
     val aggregateFrictionDisplay: String? = null,
 )
 
+@Immutable
 @Serializable
 data class ProceedsLine(
     val id: String,
@@ -634,6 +652,7 @@ data class ProceedsLine(
     val isNetTotal: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class GuardCheckRecord(
     val code: String,
@@ -643,6 +662,7 @@ data class GuardCheckRecord(
     val detail: String,
 )
 
+@Immutable
 @Serializable
 data class HazardDetails(
     val guardCode: String,
@@ -653,6 +673,7 @@ data class HazardDetails(
     val focusScoreLine: Int,
 )
 
+@Immutable
 @Serializable
 data class UnsignedTxPreview(
     val chainId: Long,
@@ -672,6 +693,7 @@ data class UnsignedTxPreview(
     val unsignedJsonSnippet: String,
 )
 
+@Immutable
 @Serializable
 data class ReviewSlice(
     val strategyTitle: String,
@@ -705,6 +727,7 @@ data class ReviewSlice(
 
 // --- Slice 2: RailMapSlice ---
 
+@Immutable
 @Serializable
 data class RailMapStep(
     val stepId: String,
@@ -722,6 +745,7 @@ data class RailMapStep(
     val abiPreview: String,
 )
 
+@Immutable
 @Serializable
 data class RailMapEdge(
     val fromStepId: String,
@@ -729,6 +753,7 @@ data class RailMapEdge(
     val isAsyncBridge: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class RailMapBundle(
     val bundleId: String,
@@ -738,6 +763,7 @@ data class RailMapBundle(
     val endColumn: Int,
 )
 
+@Immutable
 @Serializable
 data class RailMapSlice(
     val layoutHash: String,
@@ -751,6 +777,7 @@ data class RailMapSlice(
 
 // --- Slice 3: StrataSlice ---
 
+@Immutable
 @Serializable
 data class StrataMicrobar(
     @SerialName("cost_bps") val costBps: Int,
@@ -763,6 +790,7 @@ data class StrataMicrobar(
     }
 }
 
+@Immutable
 @Serializable
 data class StrataNode(
     val positionId: String,
@@ -782,6 +810,7 @@ data class StrataNode(
     val hasChildren: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class StrataAttributionItem(
     val kind: String,
@@ -791,6 +820,7 @@ data class StrataAttributionItem(
     val isDeduction: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class StrataSlice(
     val ownedTotalDisplay: String,
@@ -811,6 +841,7 @@ enum class FleetSortKey(val label: String) {
     @SerialName("hf_asc") HF_ASC("Health factor"),
 }
 
+@Immutable
 @Serializable
 data class FleetPositionRow(
     val positionId: String,
@@ -832,6 +863,7 @@ data class FleetPositionRow(
     val silencedUntilLabel: String? = null,
 )
 
+@Immutable
 @Serializable
 data class FleetSlice(
     val totalPositions: Int,
@@ -853,22 +885,28 @@ data class FleetSlice(
 // --- Slice 5: HistorySlice ---
 
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("status")
 sealed interface HistoryQueryStatus {
+    @Immutable
     @Serializable @SerialName("idle")
     data object Idle : HistoryQueryStatus
 
+    @Immutable
     @Serializable @SerialName("loading")
     data object Loading : HistoryQueryStatus
 
+    @Immutable
     @Serializable @SerialName("loaded")
     data object Loaded : HistoryQueryStatus
 
+    @Immutable
     @Serializable @SerialName("error")
     data class Error(val detail: String) : HistoryQueryStatus
 }
 
+@Immutable
 @Serializable
 data class HistoryPoint(
     val label: String,
@@ -881,6 +919,7 @@ data class HistoryPoint(
     val isUnpricedGap: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class PinnedChainCheckpoint(
     val chainLabel: String,
@@ -888,6 +927,7 @@ data class PinnedChainCheckpoint(
     val blockHashShort: String,
 )
 
+@Immutable
 @Serializable
 data class HistorySlice(
     val addressDisplay: String,
@@ -916,6 +956,7 @@ enum class DiagnosticSeverity {
     @SerialName("info") INFO,
 }
 
+@Immutable
 @Serializable
 data class HclDiagnostic(
     val code: String,
@@ -926,6 +967,7 @@ data class HclDiagnostic(
     val quickFixLabel: String? = null,
 )
 
+@Immutable
 @Serializable
 data class ProtocolModulePin(
     val moduleId: String,
@@ -935,6 +977,7 @@ data class ProtocolModulePin(
     val verified: Boolean = true,
 )
 
+@Immutable
 @Serializable
 data class ScoreSlice(
     val workspaceName: String,
@@ -966,12 +1009,14 @@ enum class HeartbeatSilenceStage {
 
 /** Evaluated alert-pipeline heartbeat status aligned 1:1 with `hpm_app_core::notify::HeartbeatStatus`. */
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("status")
 sealed interface HeartbeatStatus {
     val isUnwatched: Boolean
     val silenceSecs: Long
 
+    @Immutable
     @Serializable
     @SerialName("healthy")
     data class Healthy(
@@ -980,6 +1025,7 @@ sealed interface HeartbeatStatus {
         override val isUnwatched: Boolean get() = false
     }
 
+    @Immutable
     @Serializable
     @SerialName("emit_alert")
     data class EmitAlert(
@@ -990,6 +1036,7 @@ sealed interface HeartbeatStatus {
         override val isUnwatched: Boolean get() = true
     }
 
+    @Immutable
     @Serializable
     @SerialName("silent_unwatched")
     data class SilentUnwatched(
@@ -1002,6 +1049,7 @@ sealed interface HeartbeatStatus {
 }
 
 /** Alert-pipeline heartbeat monitor aligned 1:1 with `hpm_app_core::notify::PipelineHeartbeat`. */
+@Immutable
 @Serializable
 data class PipelineHeartbeat(
     @SerialName("last_heartbeat_unix_ms") val lastHeartbeatUnixMs: Long,
@@ -1044,6 +1092,7 @@ data class PipelineHeartbeat(
 }
 
 /** One Guardian-handled overnight event aligned 1:1 with `hpm_app_core::notify::OvernightHandledEvent`. */
+@Immutable
 @Serializable
 data class OvernightHandledEvent(
     @SerialName("event_id") val eventId: String,
@@ -1054,6 +1103,7 @@ data class OvernightHandledEvent(
 )
 
 /** Quiet morning summary aligned 1:1 with `hpm_app_core::notify::OvernightSummary`. */
+@Immutable
 @Serializable
 data class OvernightSummary(
     @SerialName("event_count") val eventCount: Int,
@@ -1081,6 +1131,7 @@ data class OvernightSummary(
     }
 }
 
+@Immutable
 @Serializable
 data class ExExChainFeed(
     val chainLabel: String,
@@ -1090,6 +1141,7 @@ data class ExExChainFeed(
     val healthy: Boolean,
 )
 
+@Immutable
 @Serializable
 data class OnnxClassScore(
     val className: String,
@@ -1098,22 +1150,28 @@ data class OnnxClassScore(
 
 /** Confirmed remote policy pause lifecycle (`P0-08`, `P1-18`). */
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("state")
 sealed interface PolicyPauseState {
+    @Immutable
     @Serializable @SerialName("active")
     data object Active : PolicyPauseState
 
+    @Immutable
     @Serializable @SerialName("pending_confirmation")
     data object PendingConfirmation : PolicyPauseState
 
+    @Immutable
     @Serializable @SerialName("paused_confirmed")
     data object PausedConfirmed : PolicyPauseState
 
+    @Immutable
     @Serializable @SerialName("failed")
     data class Failed(val reason: String) : PolicyPauseState
 }
 
+@Immutable
 @Serializable
 data class SentinelAlert(
     val alertId: String,
@@ -1158,6 +1216,7 @@ data class SentinelAlert(
     }
 }
 
+@Immutable
 @Serializable
 data class SentinelSlice(
     val overallSeverity: SentinelSeverity,
@@ -1195,17 +1254,20 @@ enum class OpStackWithdrawalPhase(val stepNumber: Int, val label: String) {
 
 /** Live Activity / ongoing chip horizon aligned 1:1 with `hpm_app_core::saga::LiveActivityHorizon`. */
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("horizon")
 sealed interface LiveActivityHorizon {
     val isParked: Boolean
 
+    @Immutable
     @Serializable
     @SerialName("active_island")
     data object ActiveIsland : LiveActivityHorizon {
         override val isParked: Boolean get() = false
     }
 
+    @Immutable
     @Serializable
     @SerialName("park_before_cutoff")
     data class ParkBeforeCutoff(
@@ -1215,6 +1277,7 @@ sealed interface LiveActivityHorizon {
         override val isParked: Boolean get() = true
     }
 
+    @Immutable
     @Serializable
     @SerialName("multi_day_widget")
     data class MultiDayWidget(
@@ -1270,6 +1333,7 @@ enum class SagaPhase(val index: Int, val label: String, val glyphId: String) {
     @SerialName("recoverable_custody_hold") RECOVERABLE_CUSTODY_HOLD(3, "Custody Hold", "hpm.status.caution"),
 }
 
+@Immutable
 @Serializable
 data class BridgeSaga(
     val sagaId: String,
@@ -1306,6 +1370,7 @@ data class BridgeSaga(
         SagaHorizonClassifier.classify(startedAtUnixMs, nowUnixMs, etaSeconds)
 }
 
+@Immutable
 @Serializable
 data class SagaSlice(
     @SerialName("in_transit_usdc_display") val inTransitUsdcDisplay: String = "0.00 USDC",
@@ -1324,9 +1389,11 @@ data class SagaSlice(
  * External wallets NEVER compute HPM's internal BLAKE3 `approval_digest` (labeled `"Plan ID"`).
  */
 @OptIn(ExperimentalSerializationApi::class)
+@Immutable
 @Serializable
 @JsonClassDiscriminator("wallet_kind")
 sealed interface WalletVerificationView {
+    @Immutable
     @Serializable
     @SerialName("safe")
     data class Safe(
@@ -1336,6 +1403,7 @@ sealed interface WalletVerificationView {
         @SerialName("operation_label") val operationLabel: String,
     ) : WalletVerificationView
 
+    @Immutable
     @Serializable
     @SerialName("eoa")
     data class Eoa(
@@ -1345,6 +1413,7 @@ sealed interface WalletVerificationView {
         @SerialName("method_label") val methodLabel: String,
     ) : WalletVerificationView
 
+    @Immutable
     @Serializable
     @SerialName("eip712")
     data class Eip712(
@@ -1352,6 +1421,7 @@ sealed interface WalletVerificationView {
         @SerialName("message_hash") val messageHash: String,
     ) : WalletVerificationView
 
+    @Immutable
     @Serializable
     @SerialName("passkey")
     data class Passkey(
@@ -1361,6 +1431,7 @@ sealed interface WalletVerificationView {
 }
 
 /** Shareable zero-custody Safe co-signer brief aligned 1:1 with `hpm_app_core::signing_journal::CoSignerBrief`. */
+@Immutable
 @Serializable
 data class CoSignerBrief(
     @SerialName("safe_url") val safeUrl: String,
@@ -1383,6 +1454,7 @@ data class CoSignerBrief(
 }
 
 /** Visual chip summarizing one collected Safe owner signature (`hpm_app_core::signing_journal::SignerSignatureChip`). */
+@Immutable
 @Serializable
 data class SignerSignatureChip(
     val label: String,
@@ -1469,6 +1541,7 @@ enum class SigningIntentStatus(val label: String, val plainEnglishLabel: String)
  * Durable crash-safe unsigned intent record (`NAT-004` zero double-broadcast).
  * Strictly zero private keys, mnemonics, or secrets (`INV-CLI-06`).
  */
+@Immutable
 @Serializable
 data class SigningIntent(
     val intentId: String,
@@ -1510,6 +1583,7 @@ data class SigningIntent(
 }
 
 /** On-chain RPC observation fed into [SigningReconciler.reconcileNonceObservation]. */
+@Immutable
 @Serializable
 data class NonceObservation(
     val pendingNonceOnChain: Long,
@@ -1652,6 +1726,7 @@ object SigningReconciler {
     }
 }
 
+@Immutable
 @Serializable
 data class SigningHandoffSlice(
     val activeIntent: SigningIntent? = null,
@@ -1685,6 +1760,7 @@ enum class HpmLinkStatus(val label: String) {
     @SerialName("tamper_rejected") TAMPER_REJECTED("Rejected (E8100)"),
 }
 
+@Immutable
 @Serializable
 data class HpmLinkSession(
     val sessionId: String,
@@ -1700,6 +1776,7 @@ data class HpmLinkSession(
     val lastErrorCode: String? = null,
 )
 
+@Immutable
 @Serializable
 data class SnapshotPinInfo(
     val chainLabel: String,
@@ -1709,6 +1786,7 @@ data class SnapshotPinInfo(
     val isRefreshing: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class ShellSlice(
     val activeRoute: AppRoute = AppRoute.REVIEW,
@@ -1742,6 +1820,7 @@ data class ShellSlice(
 )
 
 /** Full immutable 10-slice snapshot projected by `hpm-app-core`. */
+@Immutable
 @Serializable
 data class ViewModelSnapshot(
     val revision: Long,
