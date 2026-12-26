@@ -802,6 +802,15 @@ pub struct TierBFeatureInput<'a> {
     pub emitted_logs_by_address: &'a HashMap<Address, u32>,
 }
 
+/// Maximum retained bucket capacity of the thread-local Tier-B address stats table
+/// (`(target_hits, reverted_child_hits)`) so anomalous trace bursts never retain unbounded memory.
+const MAX_RETAINED_ADDR_STATS_CAP: usize = 4_096;
+
+thread_local! {
+    static TIER_B_ADDR_STATS: core::cell::RefCell<HashMap<Address, (u32, u32)>> =
+        core::cell::RefCell::new(HashMap::new());
+}
+
 /// Deterministically encodes a heap-boxed [`TierBInferenceRequest`] (`18,688` B archived)
 /// matching `SPEC-14 §4.2` and `integrations/hpm-onnx-sidecar` verbatim.
 ///
@@ -812,34 +821,48 @@ pub struct TierBFeatureInput<'a> {
 pub fn encode_tier_b_request(input: &TierBFeatureInput<'_>) -> Box<TierBInferenceRequest> {
     let mut req = TierBInferenceRequest::boxed_empty();
 
-    let mut target_counts: HashMap<Address, u32> = HashMap::new();
-    let mut reverted_child_counts: HashMap<Address, u32> = HashMap::new();
+    if !input.call_frames.is_empty() {
+        TIER_B_ADDR_STATS.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                encode_tier_b_frames(input, &mut guard, &mut req);
+                guard.clear();
+                if guard.capacity() > MAX_RETAINED_ADDR_STATS_CAP {
+                    *guard = HashMap::new();
+                }
+            } else {
+                let mut fallback = HashMap::with_capacity(
+                    input.call_frames.len().min(MAX_RETAINED_ADDR_STATS_CAP),
+                );
+                encode_tier_b_frames(input, &mut fallback, &mut req);
+            }
+        });
+    }
+
+    encode_state_diff_features(input, &mut req.state_diff_features);
+    req
+}
+
+fn encode_tier_b_frames(
+    input: &TierBFeatureInput<'_>,
+    addr_stats: &mut HashMap<Address, (u32, u32)>,
+    req: &mut TierBInferenceRequest,
+) {
+    addr_stats.clear();
     for frame in input.call_frames {
-        let entry = target_counts.entry(frame.target).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let target_entry = addr_stats.entry(frame.target).or_insert((0, 0));
+        target_entry.0 = target_entry.0.saturating_add(1);
         if !frame.succeeded {
-            let rev = reverted_child_counts.entry(frame.caller).or_insert(0);
-            *rev = rev.saturating_add(1);
+            if frame.caller == frame.target {
+                target_entry.1 = target_entry.1.saturating_add(1);
+            } else {
+                let caller_entry = addr_stats.entry(frame.caller).or_insert((0, 0));
+                caller_entry.1 = caller_entry.1.saturating_add(1);
+            }
         }
     }
 
-    let mut scored: Vec<(u32, usize)> = input
-        .call_frames
-        .iter()
-        .enumerate()
-        .map(|(idx, frame)| {
-            let score = frame_priority_score(
-                frame,
-                input.watched_addresses,
-                input.pinned_codehashes,
-                &target_counts,
-            );
-            (score, idx)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (slot_idx, &(_, frame_idx)) in scored.iter().take(TIER_B_MAX_FRAMES).enumerate() {
+    let (top, top_len) = select_top_tier_b_frames(input, addr_stats);
+    for (slot_idx, &(_, frame_idx)) in top.iter().take(top_len).enumerate() {
         let Some(frame) = input.call_frames.get(frame_idx) else {
             continue;
         };
@@ -852,25 +875,126 @@ pub fn encode_tier_b_request(input: &TierBFeatureInput<'_>) -> Box<TierBInferenc
             );
         }
         if let Some(meta_dst) = req.frame_meta.get_mut(slot_idx) {
-            encode_frame_meta_row(
-                frame,
-                input,
-                &target_counts,
-                &reverted_child_counts,
-                meta_dst,
-            );
+            encode_frame_meta_row(frame, input, addr_stats, meta_dst);
+        }
+    }
+}
+
+fn select_top_tier_b_frames(
+    input: &TierBFeatureInput<'_>,
+    addr_stats: &HashMap<Address, (u32, u32)>,
+) -> ([(u32, usize); TIER_B_MAX_FRAMES], usize) {
+    let mut top = [(0_u32, 0_usize); TIER_B_MAX_FRAMES];
+    let mut top_len = 0_usize;
+
+    let has_watched = !input.watched_addresses.is_empty();
+    let has_pinned = !input.pinned_codehashes.is_empty();
+    let watched_upper: u32 = if has_watched { 1_000 } else { 0 };
+    let reentrant_upper: u32 = if input.call_frames.len() >= 2 { 250 } else { 0 };
+
+    for (idx, frame) in input.call_frames.iter().enumerate() {
+        let is_delegate = matches!(
+            frame.kind,
+            CallFrameKind::DelegateCall | CallFrameKind::CallCode
+        );
+        let mut base: u32 = 0;
+        if matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2) {
+            base = base.saturating_add(300);
+        }
+        if is_delegate && !has_pinned {
+            base = base.saturating_add(500);
+        }
+        if !frame.input.is_empty() {
+            base = base.saturating_add(100);
+        }
+        if !frame.value.is_zero() {
+            base = base.saturating_add(50);
+        }
+        base = base.saturating_add(frame.depth.min(64));
+
+        let delegate_upper: u32 = if is_delegate && has_pinned { 500 } else { 0 };
+        let full = top_len == TIER_B_MAX_FRAMES;
+        let min_score = if full {
+            top.get(TIER_B_MAX_FRAMES - 1).map_or(0, |&(s, _)| s)
+        } else {
+            0
+        };
+
+        // Exact branch-and-bound upper bound: true score is strictly <= base + watched_upper +
+        // delegate_upper + reentrant_upper (max 2_264 << u32::MAX, so saturating_add is exact).
+        // Because `idx` is strictly increasing, a candidate can replace `top[31]` under
+        // `b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))` iff `score > min_score`.
+        if full
+            && base
+                .saturating_add(watched_upper)
+                .saturating_add(delegate_upper)
+                .saturating_add(reentrant_upper)
+                <= min_score
+        {
+            continue;
+        }
+
+        let mut score = base;
+        if has_watched && input.watched_addresses.contains(&frame.target) {
+            score = score.saturating_add(1_000);
+        }
+        if full
+            && score
+                .saturating_add(delegate_upper)
+                .saturating_add(reentrant_upper)
+                <= min_score
+        {
+            continue;
+        }
+
+        if delegate_upper > 0 && !input.pinned_codehashes.contains(&frame.codehash) {
+            score = score.saturating_add(500);
+        }
+        if full && score.saturating_add(reentrant_upper) <= min_score {
+            continue;
+        }
+
+        if reentrant_upper > 0
+            && addr_stats
+                .get(&frame.target)
+                .is_some_and(|&(hits, _)| hits >= 2)
+        {
+            score = score.saturating_add(250);
+        }
+        if full && score <= min_score {
+            continue;
+        }
+
+        let mut pos = if full {
+            TIER_B_MAX_FRAMES - 1
+        } else {
+            let p = top_len;
+            top_len = top_len.saturating_add(1);
+            p
+        };
+        while pos > 0 {
+            let prev_idx = pos.saturating_sub(1);
+            let prev = top.get(prev_idx).copied().unwrap_or((0, 0));
+            if prev.0 >= score {
+                break;
+            }
+            if let Some(dst) = top.get_mut(pos) {
+                *dst = prev;
+            }
+            pos = prev_idx;
+        }
+        if let Some(dst) = top.get_mut(pos) {
+            *dst = (score, idx);
         }
     }
 
-    encode_state_diff_features(input, &mut req.state_diff_features);
-    req
+    (top, top_len)
 }
 
 fn encode_frame_meta_row(
     frame: &CallFrame,
     input: &TierBFeatureInput<'_>,
-    target_counts: &HashMap<Address, u32>,
-    reverted_child_counts: &HashMap<Address, u32>,
+    addr_stats: &HashMap<Address, (u32, u32)>,
     meta_dst: &mut [i32; 16],
 ) {
     let kind_id = match frame.kind {
@@ -891,7 +1015,9 @@ fn encode_frame_meta_row(
             .min(10_000);
         i32::try_from(ratio).unwrap_or(10_000)
     };
-    let is_reentrant = target_counts.get(&frame.target).copied().unwrap_or(0) >= 2;
+    let (target_hits, reverted_child_hits) =
+        addr_stats.get(&frame.target).copied().unwrap_or((0, 0));
+    let is_reentrant = target_hits >= 2;
     let is_unpinned_delegatecall = matches!(
         frame.kind,
         CallFrameKind::DelegateCall | CallFrameKind::CallCode
@@ -921,13 +1047,7 @@ fn encode_frame_meta_row(
             .unwrap_or(0),
     )
     .unwrap_or(i32::MAX);
-    meta_dst[15] = i32::try_from(
-        reverted_child_counts
-            .get(&frame.target)
-            .copied()
-            .unwrap_or(0),
-    )
-    .unwrap_or(i32::MAX);
+    meta_dst[15] = i32::try_from(reverted_child_hits).unwrap_or(i32::MAX);
 }
 
 fn encode_state_diff_features(input: &TierBFeatureInput<'_>, dst: &mut [i32; 64]) {
@@ -961,36 +1081,462 @@ fn encode_state_diff_features(input: &TierBFeatureInput<'_>, dst: &mut [i32; 64]
     dst[25] = i32::try_from(e.watched_position_delta_loss_bps).unwrap_or(i32::MAX);
 }
 
-fn frame_priority_score(
-    frame: &CallFrame,
-    watched_addresses: &HashSet<Address>,
-    pinned_codehashes: &HashSet<B256>,
-    target_counts: &HashMap<Address, u32>,
-) -> u32 {
-    let mut score: u32 = 0;
-    if watched_addresses.contains(&frame.target) {
-        score = score.saturating_add(1_000);
+#[cfg(test)]
+mod tier_b_encoder_tests {
+    use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
+    use hashbrown::{HashMap, HashSet};
+    use hpm_exex_core::{
+        TIER_B_FRAME_CALLDATA_HEAD, TIER_B_FRAME_CALLDATA_TAIL, TIER_B_MAX_FRAMES,
+        TierBInferenceRequest, encode_head_tail_into,
+    };
+    use hpm_sim::{CallFrame, CallFrameKind};
+
+    use super::{
+        MAX_RETAINED_ADDR_STATS_CAP, TIER_B_ADDR_STATS, TierBEconomicSignals, TierBFeatureInput,
+        encode_state_diff_features, encode_tier_b_request, integer_log2_q8_u256, pack_selector_i32,
+    };
+    use crate::simulator::StructuralDiffSignals;
+
+    fn reference_priority_score(
+        frame: &CallFrame,
+        watched_addresses: &HashSet<Address>,
+        pinned_codehashes: &HashSet<B256>,
+        target_counts: &HashMap<Address, u32>,
+    ) -> u32 {
+        let mut score: u32 = 0;
+        if watched_addresses.contains(&frame.target) {
+            score = score.saturating_add(1_000);
+        }
+        let is_unpinned_delegate = matches!(
+            frame.kind,
+            CallFrameKind::DelegateCall | CallFrameKind::CallCode
+        ) && !pinned_codehashes.contains(&frame.codehash);
+        if is_unpinned_delegate {
+            score = score.saturating_add(500);
+        }
+        if matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2) {
+            score = score.saturating_add(300);
+        }
+        if target_counts.get(&frame.target).copied().unwrap_or(0) >= 2 {
+            score = score.saturating_add(250);
+        }
+        if !frame.input.is_empty() {
+            score = score.saturating_add(100);
+        }
+        if !frame.value.is_zero() {
+            score = score.saturating_add(50);
+        }
+        score.saturating_add(frame.depth.min(64))
     }
-    let is_unpinned_delegate = matches!(
-        frame.kind,
-        CallFrameKind::DelegateCall | CallFrameKind::CallCode
-    ) && !pinned_codehashes.contains(&frame.codehash);
-    if is_unpinned_delegate {
-        score = score.saturating_add(500);
+
+    fn reference_encode_tier_b_request(
+        input: &TierBFeatureInput<'_>,
+    ) -> Box<TierBInferenceRequest> {
+        let mut req = TierBInferenceRequest::boxed_empty();
+        let mut target_counts: HashMap<Address, u32> = HashMap::new();
+        let mut reverted_child_counts: HashMap<Address, u32> = HashMap::new();
+        for frame in input.call_frames {
+            let entry = target_counts.entry(frame.target).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if !frame.succeeded {
+                let rev = reverted_child_counts.entry(frame.caller).or_insert(0);
+                *rev = rev.saturating_add(1);
+            }
+        }
+        let mut scored: Vec<(u32, usize)> = input
+            .call_frames
+            .iter()
+            .enumerate()
+            .map(|(idx, frame)| {
+                let score = reference_priority_score(
+                    frame,
+                    input.watched_addresses,
+                    input.pinned_codehashes,
+                    &target_counts,
+                );
+                (score, idx)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (slot_idx, &(_, frame_idx)) in scored.iter().take(TIER_B_MAX_FRAMES).enumerate() {
+            let Some(frame) = input.call_frames.get(frame_idx) else {
+                continue;
+            };
+            if let Some(tok_dst) = req.frame_calldata_tokens.get_mut(slot_idx) {
+                encode_head_tail_into(
+                    frame.input.as_ref(),
+                    TIER_B_FRAME_CALLDATA_HEAD,
+                    TIER_B_FRAME_CALLDATA_TAIL,
+                    tok_dst,
+                );
+            }
+            if let Some(meta_dst) = req.frame_meta.get_mut(slot_idx) {
+                let kind_id = match frame.kind {
+                    CallFrameKind::Call => 0i32,
+                    CallFrameKind::StaticCall => 1i32,
+                    CallFrameKind::DelegateCall => 2i32,
+                    CallFrameKind::CallCode => 3i32,
+                    CallFrameKind::Create => 4i32,
+                    CallFrameKind::Create2 => 5i32,
+                };
+                let gas_ratio_bps = if frame.gas_limit == 0 {
+                    0
+                } else {
+                    let ratio = u128::from(frame.gas_used)
+                        .saturating_mul(10_000)
+                        .checked_div(u128::from(frame.gas_limit))
+                        .unwrap_or(0)
+                        .min(10_000);
+                    i32::try_from(ratio).unwrap_or(10_000)
+                };
+                let is_reentrant = target_counts.get(&frame.target).copied().unwrap_or(0) >= 2;
+                let is_unpinned_delegatecall = matches!(
+                    frame.kind,
+                    CallFrameKind::DelegateCall | CallFrameKind::CallCode
+                ) && frame.codehash != KECCAK256_EMPTY
+                    && !frame.codehash.is_zero()
+                    && !input.pinned_codehashes.contains(&frame.codehash);
+                meta_dst[0] = i32::try_from(frame.depth).unwrap_or(i32::MAX);
+                meta_dst[1] = kind_id;
+                meta_dst[2] = i32::try_from(frame.input.len()).unwrap_or(i32::MAX);
+                meta_dst[3] = i32::try_from(frame.output.len()).unwrap_or(i32::MAX);
+                meta_dst[4] = integer_log2_q8_u256(frame.value);
+                meta_dst[5] = gas_ratio_bps;
+                meta_dst[6] = i32::from(frame.succeeded);
+                meta_dst[7] = i32::from(frame.committed);
+                meta_dst[8] = i32::from(is_reentrant);
+                meta_dst[9] = i32::from(is_unpinned_delegatecall);
+                meta_dst[10] = i32::from(input.watched_addresses.contains(&frame.target));
+                meta_dst[11] = pack_selector_i32(frame.input.as_ref());
+                meta_dst[12] = i32::from(input.fresh_contracts.contains(&frame.caller));
+                meta_dst[13] = i32::from(input.proxy_addresses.contains(&frame.target));
+                meta_dst[14] = i32::try_from(
+                    input
+                        .emitted_logs_by_address
+                        .get(&frame.target)
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(i32::MAX);
+                meta_dst[15] = i32::try_from(
+                    reverted_child_counts
+                        .get(&frame.target)
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(i32::MAX);
+            }
+        }
+        encode_state_diff_features(input, &mut req.state_diff_features);
+        req
     }
-    if matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2) {
-        score = score.saturating_add(300);
+
+    fn addr_from_u32(n: u32) -> Address {
+        let mut raw = [0_u8; 20];
+        let bytes = n.to_be_bytes();
+        if let Some(tail) = raw.get_mut(16..20) {
+            tail.copy_from_slice(&bytes);
+        }
+        Address::from(raw)
     }
-    if target_counts.get(&frame.target).copied().unwrap_or(0) >= 2 {
-        score = score.saturating_add(250);
+
+    fn make_frame(
+        idx: usize,
+        kind: CallFrameKind,
+        depth: u32,
+        caller: Address,
+        target: Address,
+    ) -> CallFrame {
+        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+        let input_bytes = if idx.is_multiple_of(5) {
+            Bytes::new()
+        } else {
+            Bytes::from(vec![
+                u8::try_from((idx_u32 >> 8) & 0xFF).unwrap_or(0),
+                u8::try_from(idx_u32 & 0xFF).unwrap_or(0),
+                0xCA,
+                0xFE,
+                u8::try_from((idx_u32.wrapping_mul(17)) & 0xFF).unwrap_or(0),
+            ])
+        };
+        CallFrame {
+            depth,
+            kind,
+            caller,
+            target,
+            bytecode_address: target,
+            codehash: B256::repeat_byte(u8::try_from(idx % 7).unwrap_or(0)),
+            value: if idx.is_multiple_of(3) {
+                U256::from(1_000_000_u64.saturating_add(u64::from(idx_u32)))
+            } else {
+                U256::ZERO
+            },
+            gas_limit: 500_000,
+            gas_used: 100_000_u64.saturating_add(u64::from(idx_u32 % 50_000)),
+            input: input_bytes,
+            output: Bytes::from_static(&[0x01, 0x02]),
+            succeeded: !idx.is_multiple_of(4),
+            committed: !idx.is_multiple_of(4),
+        }
     }
-    if !frame.input.is_empty() {
-        score = score.saturating_add(100);
+
+    fn assert_tier_b_parity(input: &TierBFeatureInput<'_>, label: &str) {
+        let fast = encode_tier_b_request(input);
+        let reference = reference_encode_tier_b_request(input);
+        assert_eq!(
+            fast.frame_calldata_tokens, reference.frame_calldata_tokens,
+            "calldata tokens mismatch on {label}"
+        );
+        assert_eq!(
+            fast.frame_meta, reference.frame_meta,
+            "frame_meta mismatch on {label}"
+        );
+        assert_eq!(
+            fast.state_diff_features, reference.state_diff_features,
+            "state_diff_features mismatch on {label}"
+        );
     }
-    if !frame.value.is_zero() {
-        score = score.saturating_add(50);
+
+    #[test]
+    fn differential_parity_empty_and_small_1_to_64_traces() {
+        let structural = StructuralDiffSignals::default();
+        let economic = TierBEconomicSignals::default();
+        let mut watched = HashSet::new();
+        watched.insert(addr_from_u32(7));
+        watched.insert(addr_from_u32(42));
+        let mut pinned = HashSet::new();
+        pinned.insert(B256::repeat_byte(2));
+        pinned.insert(B256::repeat_byte(5));
+        let mut fresh = HashSet::new();
+        fresh.insert(addr_from_u32(3));
+        let mut proxies = HashSet::new();
+        proxies.insert(addr_from_u32(42));
+        let mut logs = HashMap::new();
+        logs.insert(addr_from_u32(7), 19_u32);
+        logs.insert(addr_from_u32(42), 3_u32);
+
+        let kinds = [
+            CallFrameKind::Call,
+            CallFrameKind::StaticCall,
+            CallFrameKind::DelegateCall,
+            CallFrameKind::CallCode,
+            CallFrameKind::Create,
+            CallFrameKind::Create2,
+        ];
+
+        for count in 0_usize..=64 {
+            let frames: Vec<CallFrame> = (0..count)
+                .map(|i| {
+                    let kind = kinds
+                        .get(i % kinds.len())
+                        .copied()
+                        .unwrap_or(CallFrameKind::Call);
+                    let caller = addr_from_u32(u32::try_from(i % 13).unwrap_or(0));
+                    let target =
+                        addr_from_u32(u32::try_from((i.wrapping_mul(5)) % 50).unwrap_or(0));
+                    let depth = u32::try_from(i.saturating_mul(3) % 90).unwrap_or(0);
+                    make_frame(i, kind, depth, caller, target)
+                })
+                .collect();
+            let input = TierBFeatureInput {
+                call_frames: &frames,
+                structural: &structural,
+                economic,
+                watched_addresses: &watched,
+                pinned_codehashes: &pinned,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: count > 40,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, &format!("mixed count={count}"));
+        }
     }
-    score.saturating_add(frame.depth.min(64))
+
+    #[test]
+    fn differential_parity_equal_and_monotonic_score_traces() {
+        let structural = StructuralDiffSignals::default();
+        let economic = TierBEconomicSignals::default();
+        let watched = HashSet::new();
+        let pinned = HashSet::new();
+        let fresh = HashSet::new();
+        let proxies = HashSet::new();
+        let logs = HashMap::new();
+
+        // All-equal scores (exact ascending index tie-break across 128 frames).
+        let equal_frames: Vec<CallFrame> = (0_usize..128)
+            .map(|i| {
+                let mut f = make_frame(
+                    i,
+                    CallFrameKind::Call,
+                    5,
+                    addr_from_u32(100),
+                    addr_from_u32(200),
+                );
+                f.value = U256::ZERO;
+                f.input = Bytes::from(vec![0xAA, 0xBB, 0xCC, u8::try_from(i).unwrap_or(0)]);
+                f.succeeded = true;
+                f
+            })
+            .collect();
+        let equal_input = TierBFeatureInput {
+            call_frames: &equal_frames,
+            structural: &structural,
+            economic,
+            watched_addresses: &watched,
+            pinned_codehashes: &pinned,
+            fresh_contracts: &fresh,
+            proxy_addresses: &proxies,
+            budget_exceeded: false,
+            emitted_logs_by_address: &logs,
+        };
+        assert_tier_b_parity(&equal_input, "all-equal-scores-128");
+
+        // Strictly-increasing and strictly-decreasing depths (0..128, including depth > 64).
+        let inc_frames: Vec<CallFrame> = (0_usize..128)
+            .map(|i| {
+                let mut f = make_frame(
+                    i,
+                    CallFrameKind::StaticCall,
+                    u32::try_from(i).unwrap_or(u32::MAX),
+                    addr_from_u32(1),
+                    addr_from_u32(u32::try_from(1_000_usize.saturating_add(i)).unwrap_or(0)),
+                );
+                f.value = U256::ZERO;
+                f.input = Bytes::from_static(&[0x11, 0x22, 0x33, 0x44]);
+                f
+            })
+            .collect();
+        let dec_frames: Vec<CallFrame> = inc_frames.iter().rev().cloned().collect();
+        for (label, frames) in [
+            ("increasing-128", &inc_frames),
+            ("decreasing-128", &dec_frames),
+        ] {
+            let input = TierBFeatureInput {
+                call_frames: frames,
+                structural: &structural,
+                economic,
+                watched_addresses: &watched,
+                pinned_codehashes: &pinned,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: false,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, label);
+        }
+    }
+
+    #[test]
+    fn differential_parity_1024_and_4096_adversarial_reentrancy_and_cap() {
+        let structural = StructuralDiffSignals::default();
+        let economic = TierBEconomicSignals::default();
+        let mut watched = HashSet::new();
+        watched.insert(addr_from_u32(99_001));
+        let empty_watched = HashSet::new();
+        let mut pinned = HashSet::new();
+        pinned.insert(B256::repeat_byte(1));
+        let empty_pinned = HashSet::new();
+        let fresh = HashSet::new();
+        let proxies = HashSet::new();
+        let logs = HashMap::new();
+
+        // 1,024-frame stress trace with self-call reverts, repeated hits, empty/non-empty sets,
+        // and high-priority late frames defeating middle-padding.
+        let mut stress_frames: Vec<CallFrame> = (0_usize..1_024)
+            .map(|i| {
+                let target = if i >= 990 {
+                    addr_from_u32(99_001)
+                } else {
+                    addr_from_u32(u32::try_from(i % 250).unwrap_or(0))
+                };
+                let caller = if i.is_multiple_of(9) {
+                    target
+                } else {
+                    addr_from_u32(u32::try_from(i.saturating_add(1) % 250).unwrap_or(0))
+                };
+                let kind = match i % 6 {
+                    0 => CallFrameKind::Call,
+                    1 => CallFrameKind::DelegateCall,
+                    2 => CallFrameKind::CallCode,
+                    3 => CallFrameKind::Create,
+                    4 => CallFrameKind::Create2,
+                    _ => CallFrameKind::StaticCall,
+                };
+                let depth = if i == 1_023 {
+                    u32::MAX
+                } else {
+                    u32::try_from(i % 80).unwrap_or(0)
+                };
+                make_frame(i, kind, depth, caller, target)
+            })
+            .collect();
+
+        for (label, w, p) in [
+            ("stress-1024-full", &watched, &pinned),
+            ("stress-1024-empty-watched", &empty_watched, &pinned),
+            ("stress-1024-empty-pinned", &watched, &empty_pinned),
+            ("stress-1024-both-empty", &empty_watched, &empty_pinned),
+        ] {
+            let input = TierBFeatureInput {
+                call_frames: &stress_frames,
+                structural: &structural,
+                economic,
+                watched_addresses: w,
+                pinned_codehashes: p,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: true,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, label);
+        }
+
+        // Exercise re-entrancy fallback by holding the thread-local borrow simultaneously.
+        TIER_B_ADDR_STATS.with(|cell| {
+            let _guard = cell.borrow_mut();
+            let input = TierBFeatureInput {
+                call_frames: &stress_frames,
+                structural: &structural,
+                economic,
+                watched_addresses: &watched,
+                pinned_codehashes: &pinned,
+                fresh_contracts: &fresh,
+                proxy_addresses: &proxies,
+                budget_exceeded: true,
+                emitted_logs_by_address: &logs,
+            };
+            assert_tier_b_parity(&input, "reentrancy-fallback");
+        });
+
+        // 5,000 unique targets exceed MAX_RETAINED_ADDR_STATS_CAP (4,096): verifies both parity
+        // and that the oversized TLS map is dropped rather than retained forever.
+        stress_frames.clear();
+        for i in 0_usize..5_000 {
+            let addr = addr_from_u32(u32::try_from(100_000_usize.saturating_add(i)).unwrap_or(0));
+            stress_frames.push(make_frame(i, CallFrameKind::Call, 4, addr, addr));
+        }
+        let burst_input = TierBFeatureInput {
+            call_frames: &stress_frames,
+            structural: &structural,
+            economic,
+            watched_addresses: &watched,
+            pinned_codehashes: &pinned,
+            fresh_contracts: &fresh,
+            proxy_addresses: &proxies,
+            budget_exceeded: true,
+            emitted_logs_by_address: &logs,
+        };
+        assert_tier_b_parity(&burst_input, "burst-5000-unique-targets");
+        TIER_B_ADDR_STATS.with(|cell| {
+            let cap = cell.borrow().capacity();
+            assert!(
+                cap <= MAX_RETAINED_ADDR_STATS_CAP,
+                "retained TLS addr_stats capacity {cap} exceeded cap {MAX_RETAINED_ADDR_STATS_CAP}"
+            );
+        });
+    }
 }
 
 /// Configuration for [`OnnxSidecarClient`] over `/run/hpm/onnx-sidecar.sock`.
