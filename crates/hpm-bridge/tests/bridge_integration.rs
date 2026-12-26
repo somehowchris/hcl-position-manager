@@ -8727,3 +8727,186 @@ async fn saga_reopen_detects_pre_index_writer_state_transition_with_unchanged_ro
         .verify_store_invariants()
         .expect("second reopen invariants pass");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end atomic batch acquisition, duplicate-boundary rejection, last-element conflict rollback, and live verification test"
+)]
+async fn acquire_submission_claims_batch_commits_atomically_and_rolls_back_all_on_conflict() {
+    let dir = TempDir::new().expect("create tempdir");
+    let db_path = dir.path().join("batch_claims_atomic.redb");
+    let store = CrossChainSagaStore::open(&db_path).expect("open saga store");
+
+    let spend = U256::from(9_900_000u64);
+    let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 77, 1).expect("mint wave");
+    let exec_id = wave.attestation.execution_id();
+
+    let mut saga_ids = Vec::with_capacity(4);
+    let boundaries = [BoundaryId(1), BoundaryId(2), BoundaryId(3), BoundaryId(4)];
+    for idx in 1u8..=4u8 {
+        let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+        let saga_id = rpc
+            .create_and_confirm_saga(
+                &store,
+                idx,
+                BridgeProtocol::AcrossV3,
+                AsyncExecutionStrategy::SequentialSourceFirst,
+            )
+            .await
+            .expect("create+confirm saga");
+        let corr = default_corr_for(BridgeProtocol::AcrossV3, idx);
+        let arrival = rpc
+            .mint_arrival(
+                corr,
+                63_457_050,
+                B256::repeat_byte(idx),
+                B256::repeat_byte(idx.wrapping_add(40)),
+                u64::from(idx),
+                U256::from(9_950_000u64),
+                ArrivalTestFinality::Finalized,
+            )
+            .await
+            .expect("mint finalized arrival");
+        let _ = store
+            .finalize_and_reserve_credit(saga_id, &arrival, 1_100)
+            .expect("reserve credit");
+        let _ = store
+            .approve_post_async(ApprovePostAsyncRequest {
+                saga_id,
+                post_exec_id: exec_id,
+                spend_amt: spend,
+                expires_at_unix_secs: 2_000,
+                now_unix_secs: 1_110,
+            })
+            .expect("approve post-async");
+        saga_ids.push(saga_id);
+    }
+
+    // 1. Empty batch succeeds with zero mutations and does not bump write_epoch.
+    let epoch_before_empty = store.write_epoch();
+    let empty = store
+        .acquire_submission_claims_batch(&[], 1_120)
+        .expect("empty batch succeeds");
+    assert!(empty.is_empty(), "empty batch must return empty claims vec");
+    assert_eq!(
+        store.write_epoch(),
+        epoch_before_empty,
+        "empty batch must not bump write_epoch"
+    );
+
+    // 2. Duplicate boundary ID inside the same batch MUST fail with IllegalSagaTransition
+    //    (matching sequential behavior) and persist ZERO claims (all-or-nothing atomicity!).
+    let dup_reqs = [
+        (boundaries[0], wave.attestation),
+        (boundaries[1], wave.attestation),
+        (boundaries[0], wave.attestation),
+    ];
+    assert!(
+        matches!(
+            store.acquire_submission_claims_batch(&dup_reqs, 1_120),
+            Err(BridgeError::IllegalSagaTransition {
+                attempted: "acquire_submission_claim",
+                ..
+            })
+        ),
+        "duplicate boundary in batch must fail closed matching sequential behavior"
+    );
+    assert_eq!(
+        store.write_epoch(),
+        epoch_before_empty,
+        "aborted duplicate-boundary batch must not bump write_epoch"
+    );
+    for &sid in &saga_ids {
+        assert!(
+            store
+                .load_active_submission_claim(sid)
+                .expect("load active claim")
+                .is_none(),
+            "duplicate-boundary batch failure must leave ZERO partial claims persisted"
+        );
+    }
+
+    // 3. Conflict on the LAST boundary in a 4-boundary batch MUST abort atomically and leave
+    //    ZERO claims persisted for boundaries 1..=3!
+    let pre_claimed_last = store
+        .acquire_submission_claim(boundaries[3], &wave.attestation, 1_120)
+        .expect("pre-acquire boundary 4");
+    let epoch_before_conflict = store.write_epoch();
+    let full_reqs: Vec<_> = boundaries.iter().map(|&b| (b, wave.attestation)).collect();
+    assert!(
+        matches!(
+            store.acquire_submission_claims_batch(&full_reqs, 1_120),
+            Err(BridgeError::IllegalSagaTransition {
+                attempted: "acquire_submission_claim",
+                ..
+            })
+        ),
+        "conflict on final boundary must abort entire batch"
+    );
+    assert_eq!(
+        store.write_epoch(),
+        epoch_before_conflict,
+        "aborted conflict batch must not bump write_epoch"
+    );
+    for &sid in saga_ids.iter().take(3) {
+        assert!(
+            store
+                .load_active_submission_claim(sid)
+                .expect("load claim after conflict")
+                .is_none(),
+            "conflict on boundary 4 must leave boundaries 1..=3 completely unclaimed"
+        );
+    }
+    let last_sid = *saga_ids.last().expect("fourth saga id");
+    assert!(
+        store
+            .load_active_submission_claim(last_sid)
+            .expect("load boundary 4 claim")
+            .is_some(),
+        "pre-existing claim on boundary 4 must remain intact"
+    );
+    store
+        .release_submission_claim(pre_claimed_last)
+        .expect("release pre-acquired boundary 4 claim");
+
+    // 4. Clean 4-boundary atomic batch succeeds in one transaction, bumps write_epoch by 1,
+    //    and preserves exact input order.
+    let epoch_before_batch = store.write_epoch();
+    let batch_claims = store
+        .acquire_submission_claims_batch(&full_reqs, 1_120)
+        .expect("atomic 4-boundary batch acquisition");
+    assert_eq!(
+        store.write_epoch(),
+        epoch_before_batch.saturating_add(1),
+        "4-boundary atomic batch must commit once and bump write_epoch by exactly 1"
+    );
+    assert_eq!(batch_claims.len(), 4, "must return all 4 claims");
+    for ((claim, &expected_boundary), &expected_saga_id) in batch_claims
+        .iter()
+        .zip(boundaries.iter())
+        .zip(saga_ids.iter())
+    {
+        assert_eq!(
+            claim.boundary_id(),
+            expected_boundary,
+            "returned claims must preserve exact input boundary order"
+        );
+        assert_eq!(claim.saga_id(), expected_saga_id);
+    }
+    let queries: Vec<_> = batch_claims
+        .iter()
+        .map(|c| SubmissionClaimVerificationQuery {
+            claim_id: c.claim_id(),
+            saga_id: c.saga_id(),
+            expected_boundary: c.boundary_id(),
+        })
+        .collect();
+    let verified = store
+        .verify_active_submission_claims_batch(&queries, exec_id, 1_120)
+        .expect("batch verification passes for all 4 atomically acquired claims");
+    assert_eq!(verified.len(), 4);
+    store
+        .verify_store_invariants()
+        .expect("store invariants pass after atomic batch acquisition");
+}

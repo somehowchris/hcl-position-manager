@@ -44,6 +44,7 @@ impl Scratch {
         fs::write(path, content).expect("write fixture");
     }
 
+    #[cfg(feature = "full")]
     pub(crate) fn read(&self, rel: &str) -> String {
         fs::read_to_string(self.0.join(rel)).expect("read fixture")
     }

@@ -528,6 +528,18 @@ async fn validate_plan_routes(
         || (Vec::new(), U256::ZERO),
         |bundle| (bundle.calls, bundle.total_native_value),
     );
+    let (nonce_res, asset_prices) = tokio::join!(
+        ctx.erpc
+            .get_transaction_count_pinned(&ctx.header, ctx.sender),
+        fetch_pinned_block_asset_prices(
+            ctx.erpc,
+            ctx.runtime.registry(),
+            ctx.header,
+            ctx.base_currency,
+            ctx.base_decimals,
+        ),
+    );
+    let nonce = nonce_res?;
     let lowering = LoweringRequest {
         bundle_id: ctx.bundle.map_or(0, |bundle| bundle.bundle_id),
         program_id: ctx.program.program_id,
@@ -543,10 +555,7 @@ async fn validate_plan_routes(
         executor,
         target_address: executor,
         native_value,
-        nonce: ctx
-            .erpc
-            .get_transaction_count_pinned(&ctx.header, ctx.sender)
-            .await?,
+        nonce,
         max_fee_per_gas: 0,
         max_priority_fee_per_gas: 0,
         gas_limit: 2_000_000,
@@ -587,14 +596,7 @@ async fn validate_plan_routes(
         managed_accounts: BTreeSet::new(),
         void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(chain),
         expected_safe_module: None,
-        asset_prices: fetch_pinned_block_asset_prices(
-            ctx.erpc,
-            ctx.runtime.registry(),
-            ctx.header,
-            ctx.base_currency,
-            ctx.base_decimals,
-        )
-        .await,
+        asset_prices,
         realizable_unwind_override_base: None,
         health_readings: Vec::new(),
         health_probes: Vec::new(),
@@ -785,20 +787,24 @@ async fn run_opt_in_one_inch_revm_compare(
         .rpc
         .ok_or_else(|| CliError::rpc_or_index("no RPC client for pinned swap verification"))?;
     let erpc = managed.client();
-    let header = erpc
-        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(snap.header.block_number))
-        .await?;
-    let guard_code = erpc.get_code_pinned(&header, guard_address).await?;
-    let guard_codehash = keccak256(guard_code.as_ref());
-    if guard_code.is_empty() || guard_codehash != CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH {
-        return Err(CliError::policy_blocked(format!(
-            "FC-10: --guard-address {guard_address:#x} at block #{} does not match CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH ({CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH:#x})",
-            header.block_number
-        )));
-    }
-    let router_code = erpc.get_code_pinned(&header, router_target).await?;
-    let router_codehash = keccak256(router_code.as_ref());
-    let nonce = erpc.get_transaction_count_pinned(&header, sender).await?;
+    let CompareOneInchPinnedContext {
+        header,
+        router_codehash,
+        nonce,
+        gas_quote,
+        asset_prices,
+    } = fetch_compare_one_inch_pinned_context(
+        erpc.as_ref(),
+        ctx.contracts.as_ref(),
+        chain,
+        snap.header.block_number,
+        guard_address,
+        router_target,
+        sender,
+        base_currency,
+        ctx.base_decimals,
+    )
+    .await?;
 
     let selector_arr: [u8; 4] = [
         *calldata.first().unwrap_or(&0),
@@ -811,7 +817,6 @@ async fn run_opt_in_one_inch_revm_compare(
         AssetKind::Erc20(_) => U256::ZERO,
     };
     let expires_at = header.timestamp.saturating_add(600);
-    let gas_quote = erpc.fetch_pinned_gas_quote(&header).await?;
     let mut verified_codehashes = BTreeMap::new();
     verified_codehashes.insert(router_target, router_codehash);
 
@@ -824,17 +829,6 @@ async fn run_opt_in_one_inch_revm_compare(
         Arc::clone(&ctx.contracts),
     )
     .with_erpc(Arc::clone(&erpc));
-
-    // Fetch canonical AaveV3Oracle asset prices at the exact pinned snapshot block instead of
-    // fabricating 1:1 prices for heterogeneous `token_in` / `token_out` pairs.
-    let asset_prices = fetch_pinned_block_asset_prices(
-        erpc.as_ref(),
-        ctx.contracts.as_ref(),
-        header,
-        base_currency,
-        ctx.base_decimals,
-    )
-    .await;
 
     // Lower external 1inch swap quote as a single raw-calldata EOA transaction (`ExecutionTarget::RawCalldata`)
     // because `Multicall3` forbids opaque `raw_calldata_override` (`E5005`), while preserving
@@ -963,6 +957,74 @@ async fn run_opt_in_one_inch_revm_compare(
     // Keep loopback relay alive until REVM 43 has completed all fork reads.
 
     Ok(compared.comparison)
+}
+
+#[derive(Debug)]
+pub(crate) struct CompareOneInchPinnedContext {
+    pub(crate) header: hpm_rpc::SnapshotHeader,
+    pub(crate) router_codehash: B256,
+    pub(crate) nonce: u64,
+    pub(crate) gas_quote: hpm_rpc::PinnedGasQuote,
+    pub(crate) asset_prices: BTreeMap<AssetId, AssetBasePrice>,
+}
+
+/// Fetches pinned block context for `--compare-1inch` in 2 concurrent RPC rounds:
+/// Round 1 pins `header`; Round 2 concurrently fetches guard/router code, sender nonce,
+/// pinned gas quote, and canonical `AaveV3Oracle` asset prices via `tokio::try_join!`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cohesive 2-round pinned RPC context loader for --compare-1inch REVM verification"
+)]
+pub(crate) async fn fetch_compare_one_inch_pinned_context(
+    erpc: &hpm_rpc::ErpcClient,
+    contracts: &hpm_registry::ContractRegistry,
+    chain: Chain,
+    block_number: u64,
+    guard_address: Address,
+    router_target: Address,
+    sender: Address,
+    base_currency: AssetId,
+    base_decimals: u8,
+) -> Result<CompareOneInchPinnedContext, CliError> {
+    let header = erpc
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block_number))
+        .await?;
+
+    let (guard_code, router_code, nonce, gas_quote, asset_prices) = tokio::try_join!(
+        erpc.get_code_pinned(&header, guard_address),
+        erpc.get_code_pinned(&header, router_target),
+        erpc.get_transaction_count_pinned(&header, sender),
+        erpc.fetch_pinned_gas_quote(&header),
+        async {
+            Ok::<BTreeMap<AssetId, AssetBasePrice>, hpm_rpc::RpcError>(
+                fetch_pinned_block_asset_prices(
+                    erpc,
+                    contracts,
+                    header,
+                    base_currency,
+                    base_decimals,
+                )
+                .await,
+            )
+        },
+    )?;
+
+    let guard_codehash = keccak256(guard_code.as_ref());
+    if guard_code.is_empty() || guard_codehash != CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH {
+        return Err(CliError::policy_blocked(format!(
+            "FC-10: --guard-address {guard_address:#x} at block #{} does not match CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH ({CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH:#x})",
+            header.block_number
+        )));
+    }
+    let router_codehash = keccak256(router_code.as_ref());
+
+    Ok(CompareOneInchPinnedContext {
+        header,
+        router_codehash,
+        nonce,
+        gas_quote,
+        asset_prices,
+    })
 }
 
 async fn fetch_pinned_block_asset_prices(
@@ -3573,5 +3635,205 @@ mod tests {
             return Err(String::from("missing WOOFi WooRouterV2 swap call"));
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end mock RPC test verifying 2-round concurrent compare-1inch pinned context and FC-10 guard enforcement"
+    )]
+    async fn fetch_compare_one_inch_pinned_context_runs_concurrently_and_enforces_guard_pin()
+    -> Result<(), String> {
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use alloy_primitives::{address, keccak256};
+        use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
+        use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        use crate::workspace::WorkspaceRegistries;
+
+        let guard_addr = address!("0x0000000000000000000000000000000000009002");
+        let bad_guard_addr = address!("0x0000000000000000000000000000000000009003");
+        let router_addr = address!("0x111111125421ca6dc452d289314280a0f8842a65");
+        let sender = address!("0x1111111111111111111111111111111111111111");
+        let guard_hex = format!("0x{}", hex::encode(HPM_POST_CONDITION_GUARD_RUNTIME_CODE));
+        let router_hex = String::from("0x608060405200");
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind mock rpc: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let calls_srv = Arc::clone(&calls);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break; };
+                        let _ = stream.set_nodelay(true);
+                        let counter = Arc::clone(&calls_srv);
+                        let g_hex = String::from(guard_hex.as_str());
+                        let r_hex = String::from(router_hex.as_str());
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 32 * 1024];
+                            let Ok(n) = stream.read(&mut buf).await else { return; };
+                            let raw = buf.get(..n).unwrap_or(&[]);
+                            let body = raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .and_then(|pos| raw.get(pos.saturating_add(4)..))
+                                .unwrap_or(&[]);
+                            let _ = counter.fetch_add(1, Ordering::Relaxed);
+                            let req: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            let id = req.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                            let method = req
+                                .get("method")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let params = req.get("params").and_then(serde_json::Value::as_array);
+                            let zero32 = format!("0x{:064x}", 0u64);
+                            let zero_bloom = format!("0x{}", "00".repeat(256));
+                            let result = match method {
+                                "eth_getBlockByNumber" | "eth_getBlockByHash" => serde_json::json!({
+                                    "number": "0x16e3600",
+                                    "hash": format!("0x{:064x}", 0xAA01u64),
+                                    "parentHash": format!("0x{:064x}", 0xAA00u64),
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": zero32,
+                                    "logsBloom": zero_bloom,
+                                    "transactionsRoot": zero32,
+                                    "stateRoot": format!("0x{:064x}", 0x55u64),
+                                    "receiptsRoot": zero32,
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "totalDifficulty": "0x0",
+                                    "extraData": "0x",
+                                    "size": "0x100",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x5208",
+                                    "timestamp": "0x69200000",
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "blobGasUsed": "0x0",
+                                    "excessBlobGas": "0x0",
+                                    "mixHash": format!("0x{:064x}", 0x42u64),
+                                    "transactions": [],
+                                    "uncles": []
+                                }),
+                                "eth_getTransactionCount" => serde_json::json!("0x9"),
+                                "eth_maxPriorityFeePerGas" => serde_json::json!("0x3b9aca00"),
+                                "eth_getCode" => {
+                                    let addr = params
+                                        .and_then(|p| p.first())
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("");
+                                    if addr.eq_ignore_ascii_case(&format!("{guard_addr:#x}")) {
+                                        serde_json::Value::String(g_hex)
+                                    } else if addr.eq_ignore_ascii_case(&format!("{router_addr:#x}")) {
+                                        serde_json::Value::String(r_hex)
+                                    } else {
+                                        serde_json::json!("0x6000")
+                                    }
+                                }
+                                _ => serde_json::json!("0x"),
+                            };
+                            let resp_body = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": result,
+                            })
+                            .to_string();
+                            let wire = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(wire.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or_else(|| String::from("resolve repo root"))?;
+        let regs =
+            WorkspaceRegistries::load(Some(&root)).map_err(|e| format!("load registries: {e}"))?;
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("parse url: {e}"))?;
+        let erpc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::EthereumMainnet, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .map_err(|e| format!("erpc cfg: {e}"))?,
+        )
+        .map_err(|e| format!("erpc client: {e}"))?;
+
+        let ctx = super::fetch_compare_one_inch_pinned_context(
+            &erpc,
+            regs.contracts.as_ref(),
+            Chain::EthereumMainnet,
+            24_000_000,
+            guard_addr,
+            router_addr,
+            sender,
+            AssetId::native(Chain::EthereumMainnet),
+            18,
+        )
+        .await
+        .map_err(|e| format!("valid compare-1inch pinned context failed: {e}"))?;
+
+        if ctx.nonce != 9 {
+            return Err(format!("expected nonce 9, got {}", ctx.nonce));
+        }
+        if ctx.router_codehash != keccak256([0x60u8, 0x80, 0x60, 0x40, 0x52, 0x00]) {
+            return Err(format!(
+                "unexpected router_codehash: {:#x}",
+                ctx.router_codehash
+            ));
+        }
+        if ctx.gas_quote.priority_fee_wei != 1_000_000_000 {
+            return Err(format!(
+                "unexpected priority_fee_wei: {}",
+                ctx.gas_quote.priority_fee_wei
+            ));
+        }
+
+        // Mismatched guard bytecode must still fail closed with FC-10 PolicyBlocked.
+        let bad_res = super::fetch_compare_one_inch_pinned_context(
+            &erpc,
+            regs.contracts.as_ref(),
+            Chain::EthereumMainnet,
+            24_000_000,
+            bad_guard_addr,
+            router_addr,
+            sender,
+            AssetId::native(Chain::EthereumMainnet),
+            18,
+        )
+        .await;
+        let _ = stop_tx.send(());
+        match bad_res {
+            Err(CliError::PolicyBlocked { detail }) if detail.contains("FC-10") => Ok(()),
+            other => Err(format!(
+                "expected FC-10 PolicyBlocked for mismatched guard bytecode, got {other:?}"
+            )),
+        }
     }
 }
