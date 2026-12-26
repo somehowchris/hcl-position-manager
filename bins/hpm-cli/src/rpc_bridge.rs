@@ -475,17 +475,8 @@ async fn handle_relay_connection_with_timeout(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let send_res = http
-                .post(upstream.as_str())
-                .header("content-type", "application/json")
-                .body(bytes::Bytes::clone(&body))
-                .send()
-                .await;
-
-            match send_res {
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    let bytes = resp.bytes().await.unwrap_or_default();
+            match forward_once(&http, upstream.as_ref(), bytes::Bytes::clone(&body)).await {
+                Ok((code, bytes)) => {
                     let retryable_status = code == 429 || code == 502 || code == 503 || code == 504;
                     let retryable_body =
                         !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
@@ -496,14 +487,21 @@ async fn handle_relay_connection_with_timeout(
                     }
                     break (code, bytes);
                 }
-                Err(err) => {
-                    if attempt < max_attempts {
+                Err(failure) => {
+                    if failure.repeatable && attempt < max_attempts {
                         let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
-                    let sanitized = format!("{}", err.without_url());
-                    let err_json = build_relay_error_json(upstream.as_ref(), &sanitized);
+                    let err_json = if is_broadcast && failure.reached_upstream {
+                        build_unknown_broadcast_json(
+                            upstream.as_ref(),
+                            &failure.detail,
+                            body.as_ref(),
+                        )
+                    } else {
+                        build_relay_error_json(upstream.as_ref(), &failure.detail)
+                    };
                     break (502u16, bytes::Bytes::from(err_json));
                 }
             }
@@ -539,6 +537,57 @@ async fn handle_relay_connection_with_timeout(
     Ok(())
 }
 
+/// One attempt that ended without a complete reply from the upstream.
+struct ForwardFailure {
+    /// Description free of the upstream URL.
+    detail: String,
+    /// Whether a read may be sent again.
+    repeatable: bool,
+    /// Whether the upstream may have received, and acted on, the request.
+    reached_upstream: bool,
+}
+
+/// Sends `body` upstream once and returns the status and the complete reply.
+async fn forward_once(
+    http: &reqwest::Client,
+    upstream: &Url,
+    body: bytes::Bytes,
+) -> Result<(u16, bytes::Bytes), ForwardFailure> {
+    let resp = http
+        .post(upstream.as_str())
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|err| ForwardFailure {
+            repeatable: true,
+            reached_upstream: !err.is_connect(),
+            detail: format!("{}", err.without_url()),
+        })?;
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(|err| ForwardFailure {
+        // A reply that outlasts the 30 s limit would do so again, after the caller has given up.
+        repeatable: !err.is_timeout(),
+        reached_upstream: true,
+        detail: format!("{}", err.without_url()),
+    })?;
+    // Without a Content-Length, a dropped connection looks like the regular end of the reply.
+    if status.is_success() && is_cut_off_json(&bytes) {
+        return Err(ForwardFailure {
+            repeatable: true,
+            reached_upstream: true,
+            detail: String::from("the reply ended before its JSON was complete"),
+        });
+    }
+    Ok((status.as_u16(), bytes))
+}
+
+/// Whether `body` stops, possibly before its first byte, inside a JSON document. Other malformed
+/// content, such as an HTML page, is not cut off and repeating the request would not mend it.
+fn is_cut_off_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err_and(|err| err.is_eof())
+}
+
 async fn write_combined_http_response(
     stream: &mut tokio::net::TcpStream,
     write_buf: &mut Vec<u8>,
@@ -562,7 +611,8 @@ async fn write_combined_http_response(
 
 fn body_looks_like_send_raw_tx(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
-    text.contains("eth_sendRawTransaction") || text.contains("eth_sendTransaction")
+    // Every `eth_send*` method submits something. Only `eth_*` reads may be repeated.
+    text.contains("eth_send")
 }
 
 fn body_looks_like_rate_limit(body: &[u8]) -> bool {
@@ -770,6 +820,29 @@ fn build_relay_error_json(upstream: &Url, detail: &str) -> String {
             "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"upstream RPC transport error\"}}",
         )
     })
+}
+
+/// Error for a broadcast whose reply was lost, repeated for every id in `request` so that no
+/// transaction of a batch is reported as anything but unknown.
+fn build_unknown_broadcast_json(upstream: &Url, detail: &str, request: &[u8]) -> String {
+    let message = format!(
+        "broadcast outcome unknown: upstream RPC transport error ({}): {detail}; the node may have accepted the transaction, \
+         so check its receipt before sending again",
+        redact_rpc_origin(upstream)
+    );
+    let error_for = |call: &serde_json::Value| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": call.get("id"),
+            "error": { "code": -32000, "message": message }
+        })
+    };
+    let reply = match serde_json::from_slice(request) {
+        Ok(serde_json::Value::Array(calls)) => calls.iter().map(error_for).collect(),
+        Ok(call) => error_for(&call),
+        Err(_) => error_for(&serde_json::Value::Null),
+    };
+    reply.to_string()
 }
 
 #[cfg(test)]
@@ -1162,5 +1235,258 @@ mod tests {
         let _ = stop_relay.send(());
         let _ = stop_up.send(());
         Ok(())
+    }
+
+    /// What the scripted upstream does with one request.
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        /// Closes the socket without a byte.
+        DropBeforeHeaders,
+        /// Closes the socket inside the header block.
+        DropInHeaders,
+        /// Announces the whole body and closes the socket after half of it.
+        DropInBody,
+        /// Sends half the body without announcing a length, so the cut looks like the end.
+        DropInUnsizedBody,
+        /// A complete reply with this body.
+        Complete(&'static str),
+    }
+
+    const BLOCK_NUMBER: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
+    const ANSWER: &str = r#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#;
+    const RAW_TX: &str =
+        r#"{"jsonrpc":"2.0","id":7,"method":"eth_sendRawTransaction","params":["0x02"]}"#;
+
+    /// Serves `script` one reply per connection, repeating the last, and counts the requests.
+    async fn spawn_scripted_upstream(
+        script: Vec<Reply>,
+    ) -> Result<(url::Url, std::sync::Arc<std::sync::atomic::AtomicUsize>), String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind upstream: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("upstream local_addr: {e}"))?
+            .port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let complete = loop {
+                    if let Some(end) = super::find_header_end(&buf) {
+                        let head = String::from_utf8_lossy(buf.get(..end).unwrap_or(&[]));
+                        let len = super::parse_relay_request_headers(&head).map_or(0, |h| h.0);
+                        if buf.len() >= end.saturating_add(4).saturating_add(len) {
+                            break true;
+                        }
+                    }
+                    match stream.read_buf(&mut buf).await {
+                        Ok(0) | Err(_) => break false,
+                        Ok(_) => {}
+                    }
+                };
+                if !complete {
+                    continue;
+                }
+                let nth = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = script.get(nth).or_else(|| script.last()).copied();
+                let half = ANSWER.get(..ANSWER.len() / 2).unwrap_or("");
+                let wire = match reply {
+                    None | Some(Reply::DropBeforeHeaders) => String::new(),
+                    Some(Reply::DropInHeaders) => String::from("HTTP/1.1 200 OK\r\nContent-Le"),
+                    Some(Reply::DropInBody) => {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{half}",
+                            ANSWER.len()
+                        )
+                    }
+                    Some(Reply::DropInUnsizedBody) => {
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{half}")
+                    }
+                    Some(Reply::Complete(body)) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                };
+                let _ = stream.write_all(wire.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}/v2/SECRET_KEY"))
+            .map_err(|e| format!("parse upstream url: {e}"))?;
+        Ok((url, hits))
+    }
+
+    /// Relays `request` to an upstream following `script`: status, body, upstream requests.
+    async fn relay_once(
+        script: Vec<Reply>,
+        request: &'static str,
+    ) -> Result<(u16, String, usize), String> {
+        let (upstream, hits) = spawn_scripted_upstream(script).await?;
+        let (port, stop) = spawn_instrumented_relay(
+            upstream,
+            std::time::Duration::from_secs(60),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
+        .await?;
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| format!("build client: {e}"))?
+            .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+            .body(request)
+            .send()
+            .await
+            .map_err(|e| format!("send: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.map_err(|e| format!("read: {e}"))?;
+        let _ = stop.send(());
+        if body.contains("SECRET_KEY") {
+            return Err(format!("upstream key leaked: {body}"));
+        }
+        Ok((status, body, hits.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    const DROPS: [Reply; 4] = [
+        Reply::DropBeforeHeaders,
+        Reply::DropInHeaders,
+        Reply::DropInBody,
+        Reply::DropInUnsizedBody,
+    ];
+
+    #[tokio::test]
+    async fn relay_repeats_a_read_whose_reply_was_cut_off() -> Result<(), String> {
+        for drop in DROPS {
+            let got = relay_once(vec![drop, Reply::Complete(ANSWER)], BLOCK_NUMBER).await?;
+            if got != (200, String::from(ANSWER), 2) {
+                return Err(format!("{drop:?}: {got:?}"));
+            }
+        }
+        // An empty reply and one cut inside a batch count as cut off too.
+        let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}]"#;
+        let whole = r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#;
+        for cut in ["", "[", r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"}"#] {
+            let got = relay_once(vec![Reply::Complete(cut), Reply::Complete(whole)], batch).await?;
+            if got != (200, String::from(whole), 2) {
+                return Err(format!("{cut:?}: {got:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_recovers_on_any_attempt_and_reports_exhaustion() -> Result<(), String> {
+        // Attempts wait 400 ms longer each time, so the cases run side by side.
+        let mut cases = tokio::task::JoinSet::new();
+        for drops in 1..=6usize {
+            let mut script = vec![Reply::DropInBody; drops];
+            script.push(Reply::Complete(ANSWER));
+            cases.spawn(async move { (drops, relay_once(script, BLOCK_NUMBER).await) });
+        }
+        while let Some(joined) = cases.join_next().await {
+            let (drops, got) = joined.map_err(|e| format!("join: {e}"))?;
+            let (status, body, requests) = got?;
+            let ok = if drops < 6 {
+                status == 200 && body == ANSWER && requests == drops.saturating_add(1)
+            } else {
+                status == 502 && body.contains("upstream RPC transport error") && requests == 6
+            };
+            if !ok {
+                return Err(format!("{drops} drops: {status} {body} after {requests}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_relay_read_is_a_connection_failure_to_the_rpc_client()
+    -> Result<(), String> {
+        let (upstream, hits) = spawn_scripted_upstream(vec![Reply::DropInBody]).await?;
+        let managed = super::connect_chain_rpc_relayed(super::Chain::Base, upstream.as_str())
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let client = managed.client();
+        let read = hpm_rpc::retry_dropped_read(|| {
+            client.fetch_snapshot_header(super::Chain::Base, alloy_eips::BlockNumberOrTag::Latest)
+        })
+        .await;
+        let requests = hits.load(std::sync::atomic::Ordering::SeqCst);
+        match read {
+            // Six requests: the client does not repeat what the relay already repeated.
+            Err(err) if hpm_rpc::is_connection_failure(&err) && requests == 6 => Ok(()),
+            other => Err(format!("{other:?} after {requests} requests")),
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_passes_malformed_but_complete_replies_through() -> Result<(), String> {
+        for body in ["<html>not JSON-RPC</html>", r#"{"jsonrpc":"2.0",}"#] {
+            let got = relay_once(vec![Reply::Complete(body)], BLOCK_NUMBER).await?;
+            if got != (200, String::from(body), 1) {
+                return Err(format!("{body}: {got:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_sends_a_broadcast_once_and_reports_a_lost_reply_as_unknown() -> Result<(), String>
+    {
+        let batch = r#"[{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":4,"method":"eth_sendRawTransaction","params":["0x02"]}]"#;
+        let send_tx = r#"{"jsonrpc":"2.0","id":7,"method":"eth_sendTransaction","params":[{}]}"#;
+        for (request, ids) in [
+            (RAW_TX, vec![7_u64]),
+            (send_tx, vec![7]),
+            (batch, vec![3, 4]),
+        ] {
+            for drop in DROPS {
+                let script = vec![drop, Reply::Complete(ANSWER)];
+                let (status, body, requests) = relay_once(script, request).await?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).map_err(|e| format!("{drop:?}: {e}: {body}"))?;
+                let items = parsed.as_array().cloned().unwrap_or_else(|| vec![parsed]);
+                let answered: Vec<u64> = items
+                    .iter()
+                    .filter(|item| {
+                        item.pointer("/error/message")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|m| m.starts_with("broadcast outcome unknown"))
+                    })
+                    .filter_map(|item| item.get("id").and_then(serde_json::Value::as_u64))
+                    .collect();
+                if status != 502 || requests != 1 || answered != ids {
+                    return Err(format!("{drop:?} {request}: {status} {body} x{requests}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_reports_an_unsent_broadcast_as_a_plain_transport_error() -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("addr: {e}"))?
+            .port();
+        drop(listener);
+        let upstream = url::Url::parse(&format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("url: {e}"))?;
+        let failure = super::forward_once(
+            &reqwest::Client::new(),
+            &upstream,
+            bytes::Bytes::from_static(RAW_TX.as_bytes()),
+        )
+        .await;
+        match failure {
+            Err(f) if !f.reached_upstream => Ok(()),
+            Err(f) => Err(format!("a refused connection cannot deliver: {}", f.detail)),
+            Ok(reply) => Err(format!("unexpected reply {reply:?}")),
+        }
     }
 }

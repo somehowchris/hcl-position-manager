@@ -37,6 +37,7 @@ use hpm_rpc::multicall::getEthBalanceCall;
 use hpm_rpc::{
     DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MULTICALL3_ADDRESS,
     MulticallFailurePolicy, MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
+    retry_dropped_read,
 };
 
 use crate::abi_ext::{balancer_ext, curve_ng_ext, rewards_ext, univ2_ext};
@@ -982,7 +983,7 @@ async fn fetch_native_balance_pinned(
     header: &SnapshotHeader,
     owner: Address,
 ) -> Result<Known<U256>, IndexerError> {
-    match client.get_balance_pinned(header, owner).await {
+    match retry_dropped_read(|| client.get_balance_pinned(header, owner)).await {
         Ok(bal) => Ok(Known::Known(bal)),
         Err(err @ RpcError::ReorgDetected { .. }) => Err(IndexerError::Rpc(err)),
         Err(err) => Ok(Known::Unavailable(
@@ -1091,7 +1092,10 @@ pub(crate) async fn execute_pinned_discovery_probes(
         Bytes::from(getEthBalanceCall { addr: spec.owner }.abi_encode()),
     ));
 
-    let results = match client.multicall3_pinned(header, &mc_requests).await {
+    let results = match client
+        .multicall3_pinned_retrying(header, &mc_requests)
+        .await
+    {
         Ok(res) => res,
         Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
         Err(err) => {
@@ -2249,7 +2253,7 @@ async fn resolve_erc4626_underlying_assets(
         })
         .collect();
 
-    let results = match client.multicall3_pinned(pin_header, &reqs).await {
+    let results = match client.multicall3_pinned_retrying(pin_header, &reqs).await {
         Ok(batch_results) => batch_results,
         Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
         Err(_) => return Ok(BTreeMap::new()),
@@ -2362,7 +2366,7 @@ where
         });
     }
 
-    let batch_results = match client.multicall3_pinned(pin_header, &reqs).await {
+    let batch_results = match client.multicall3_pinned_retrying(pin_header, &reqs).await {
         Ok(res_vec) => res_vec,
         Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
         Err(_) => return Ok(ResolvedDexSwapTokens::default()),

@@ -689,7 +689,7 @@ async fn fetch_canonical_block_pricing_inner(
         }
         blocks_queried = blocks_queried.saturating_add(1);
 
-        let results = match client.multicall3_pinned(hdr, &calls).await {
+        let results = match client.multicall3_pinned_retrying(hdr, &calls).await {
             Ok(res) => res,
             Err(err @ RpcError::ReorgDetected { .. })
                 if reorg_policy == OracleReorgPolicy::Propagate =>

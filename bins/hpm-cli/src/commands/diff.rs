@@ -9,6 +9,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
 use bytes::Bytes;
 use clap::Args;
+use futures_util::stream::{self, StreamExt as _};
 use hpm_domain::{
     AssetKind, Diagnostic, FileId, Known, ProtocolId, SourceFile, UnavailableReason, UnknownReason,
     UnsupportedReason,
@@ -385,6 +386,9 @@ fn decode_erc20_balance_word(raw: &[u8]) -> Known<U256> {
     }
 }
 
+/// Balance reads in flight at once on a chain without Multicall3.
+const FALLBACK_CONCURRENCY: usize = 8;
+
 async fn query_erc20_balance_pinned_with_calldata(
     erpc: &hpm_rpc::ErpcClient,
     header: &hpm_rpc::SnapshotHeader,
@@ -401,6 +405,9 @@ async fn query_erc20_balance_pinned_with_calldata(
 /// Queries ERC-20 `balanceOf(owner)` for all distinct `tokens` at the pinned EIP-1898 `header`
 /// in a single `Multicall3.aggregate3` RPC pass, falling back to individual `eth_call_pinned`
 /// queries only if Multicall3 is unavailable on the target chain/fork.
+///
+/// A dropped connection is not a missing Multicall3: the lost chunk is repeated, and if the node
+/// stays unreachable the balances are unavailable rather than read again one by one.
 pub(crate) async fn query_erc20_balances_pinned_batch(
     erpc: &hpm_rpc::ErpcClient,
     header: &hpm_rpc::SnapshotHeader,
@@ -432,28 +439,39 @@ pub(crate) async fn query_erc20_balances_pinned_batch(
         .map(|&token| hpm_rpc::MulticallRequest::allow_failure(token, Bytes::clone(&calldata)))
         .collect();
 
-    if let Ok(mc_results) = erpc.multicall3_pinned(header, &reqs).await
-        && mc_results.len() == unique_tokens.len()
-    {
-        for (&token, res) in unique_tokens.iter().zip(mc_results) {
-            let known = if res.succeeded {
-                decode_erc20_balance_word(res.return_data.as_ref())
-            } else {
-                Known::Unavailable(UnavailableReason::RpcTimeout)
-            };
-            let _ = results.insert(token, known);
+    match erpc.multicall3_pinned_retrying(header, &reqs).await {
+        Ok(mc_results) if mc_results.len() == unique_tokens.len() => {
+            for (&token, res) in unique_tokens.iter().zip(mc_results) {
+                let known = if res.succeeded {
+                    decode_erc20_balance_word(res.return_data.as_ref())
+                } else {
+                    Known::Unavailable(UnavailableReason::RpcTimeout)
+                };
+                let _ = results.insert(token, known);
+            }
+            results
         }
-        return results;
+        Err(err) if hpm_rpc::is_connection_failure(&err) => unique_tokens
+            .into_iter()
+            .map(|token| (token, Known::Unavailable(UnavailableReason::RpcTimeout)))
+            .collect(),
+        // Graceful fallback if the target chain/fork has no Multicall3 deployment or aggregate3 fails.
+        Ok(_) | Err(_) => {
+            stream::iter(unique_tokens)
+                .map(|token| {
+                    let calldata = Bytes::clone(&calldata);
+                    async move {
+                        let bal =
+                            query_erc20_balance_pinned_with_calldata(erpc, header, token, calldata)
+                                .await;
+                        (token, bal)
+                    }
+                })
+                .buffer_unordered(FALLBACK_CONCURRENCY)
+                .collect()
+                .await
+        }
     }
-
-    // Graceful fallback if the target chain/fork has no Multicall3 deployment or aggregate3 fails.
-    for &token in &unique_tokens {
-        let bal =
-            query_erc20_balance_pinned_with_calldata(erpc, header, token, Bytes::clone(&calldata))
-                .await;
-        let _ = results.insert(token, bal);
-    }
-    results
 }
 
 pub(crate) fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
@@ -635,6 +653,8 @@ mod tests {
     enum MockMulticallMode {
         Enabled,
         Disabled,
+        /// Supported, but the first `n` requests of any kind lose their connection.
+        DropFirst(usize),
     }
 
     #[expect(
@@ -654,6 +674,10 @@ mod tests {
             .map_err(|e| format!("local_addr: {e}"))?
             .port();
         let (tx, mut rx) = oneshot::channel::<()>();
+        let (multicall_mode, drops) = match multicall_mode {
+            MockMulticallMode::DropFirst(drops) => (MockMulticallMode::Enabled, drops),
+            mode => (mode, 0),
+        };
 
         tokio::spawn(async move {
             loop {
@@ -672,7 +696,10 @@ mod tests {
                                 .position(|w| w == b"\r\n\r\n")
                                 .and_then(|pos| raw.get(pos.saturating_add(4)..))
                                 .unwrap_or(&[]);
-                            let _ = calls.fetch_add(1, Ordering::Relaxed);
+                            let seen = calls.fetch_add(1, Ordering::Relaxed);
+                            if seen < drops {
+                                return;
+                            }
                             let req = serde_json::from_slice::<serde_json::Value>(body)
                                 .unwrap_or(serde_json::Value::Null);
                             let id = req
@@ -844,6 +871,36 @@ mod tests {
                         "token {tok:#x}: expected Known({expected}), got {actual:?}"
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_erc20_balances_pinned_batch_repeats_dropped_multicalls_without_fallback()
+    -> Result<(), String> {
+        let owner = address!("0x1111111111111111111111111111111111111111");
+        let tokens = [
+            address!("0x1000000000000000000000000000000000000001"),
+            address!("0x1000000000000000000000000000000000000002"),
+        ];
+        // (drops, requests in total, whether the balances are known)
+        for (drops, requests, known) in [(1, 2, true), (2, 3, true), (usize::MAX, 3, false)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mode = MockMulticallMode::DropFirst(drops);
+            let (url, shutdown) = spawn_balance_mock_rpc(mode, None, Arc::clone(&calls)).await?;
+            let erpc = test_erpc(&url)?;
+            let got =
+                query_erc20_balances_pinned_batch(&erpc, &test_header(), &tokens, owner).await;
+            let _ = shutdown.send(());
+            let as_expected = got.len() == tokens.len()
+                && got.values().all(|bal| match bal {
+                    Known::Known(_) => known,
+                    Known::Unavailable(UnavailableReason::RpcTimeout) => !known,
+                    _ => false,
+                });
+            if !as_expected || calls.load(Ordering::Relaxed) != requests {
+                return Err(format!("{drops} drops: {got:?} after {calls:?} requests"));
             }
         }
         Ok(())

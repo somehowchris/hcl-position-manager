@@ -15,6 +15,7 @@ mod fees;
 pub mod guard;
 pub mod logs;
 pub mod multicall;
+pub mod retry;
 pub mod types;
 
 pub use client::{
@@ -36,6 +37,7 @@ pub use multicall::{
     MulticallFailurePolicy, MulticallRequest, MulticallResult, decode_aggregate3_output,
     encode_aggregate3_call, estimated_aggregate3_calldata_bytes, partition_multicall_batches,
 };
+pub use retry::{is_connection_failure, retry_dropped_read};
 pub use types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, RollupDaModel, RpcError, SnapshotHeader,
 };

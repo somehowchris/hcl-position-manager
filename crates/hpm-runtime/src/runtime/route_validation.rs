@@ -2712,7 +2712,7 @@ async fn pinned_token_balances_batch(
         })
         .collect();
 
-    match rpc.multicall3_pinned(header, &reqs).await {
+    match rpc.multicall3_pinned_retrying(header, &reqs).await {
         Ok(results) if results.len() == tokens.len() => {
             for (&(asset, token), res) in tokens.iter().zip(results) {
                 if res.succeeded {
@@ -2749,10 +2749,12 @@ async fn pinned_token_balances_batch(
             Ok(balances)
         }
         Err(err)
-            if matches!(
-                err,
-                hpm_rpc::RpcError::ReorgDetected { .. } | hpm_rpc::RpcError::UnconfiguredChain(_)
-            ) =>
+            if hpm_rpc::is_connection_failure(&err)
+                || matches!(
+                    err,
+                    hpm_rpc::RpcError::ReorgDetected { .. }
+                        | hpm_rpc::RpcError::UnconfiguredChain(_)
+                ) =>
         {
             Err(RuntimeError::Rpc(err))
         }

@@ -15,6 +15,7 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 hpm-accounting.workspace = true
 hpm-api.workspace = true

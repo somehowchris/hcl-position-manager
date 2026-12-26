@@ -1343,10 +1343,12 @@
         "decode_aggregate3_output",
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
+        "is_connection_failure",
         "is_log_limit_error",
         "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
+        "retry_dropped_read",
         "validate_erpc_url"
       ],
       "key_structs": [
@@ -1365,7 +1367,7 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 6,
-        "functions": 10,
+        "functions": 12,
         "structs": 10,
         "traits": 0,
         "type_aliases": 0

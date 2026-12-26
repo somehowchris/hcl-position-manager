@@ -192,6 +192,8 @@ struct MockRpcState {
     /// Counters for telemetry verification.
     block_header_calls: AtomicUsize,
     multicall_calls: AtomicUsize,
+    /// Multicall3 requests still to be answered with a closed connection.
+    multicall_drops: AtomicUsize,
     log_calls: AtomicUsize,
     get_code_calls: AtomicUsize,
     unpinned_rejections: AtomicUsize,
@@ -581,6 +583,17 @@ async fn spawn_mock_erpc(
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+
+                let is_multicall = params
+                    .first()
+                    .and_then(|tx| tx.get("to"))
+                    .and_then(Value::as_str)
+                    .and_then(|to| to.parse::<Address>().ok())
+                    == Some(MULTICALL3_ADDRESS);
+                if is_multicall && st.read().multicall_drops.load(Ordering::SeqCst) > 0 {
+                    st.read().multicall_drops.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
 
                 let resp_val = if method == "eth_getLogs" && st.read().mid_sync_reorg.is_some() {
                     let mut guard = st.write();
@@ -3533,6 +3546,42 @@ async fn transferred_out_erc721_nft_is_classified_historical_closed_not_active()
         .expect("transferred-out NFT must be tracked as HistoricalClosed");
     assert_eq!(nft.status, PositionActivityStatus::HistoricalClosed);
     assert_eq!(nft.balance_or_shares, Known::Known(U256::ZERO));
+}
+
+#[tokio::test]
+async fn a_dropped_discovery_read_is_repeated_and_never_reported_as_no_positions() {
+    let registry = load_workspace_registry().unwrap();
+    let owner = address!("444444444444444444444444444444444444dddd");
+    let token = address!("777777777777777777777777777777777777aaaa");
+    let blk = synthetic_block(30_000, 0x66, B256::repeat_byte(0x65), 1_735_000_000);
+    let mut mock = MockRpcState::default();
+    mock.set_call_ok(
+        blk.hash,
+        token,
+        erc20_abi::balanceOfCall { account: owner }.abi_encode(),
+        U256::from(5_u8).to_be_bytes::<32>().to_vec(),
+    );
+    mock.put_block(blk);
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let mut req = WalletDiscoveryRequest::new(Chain::Base, owner, 29_900, 30_000);
+    req.protocols = vec![ProtocolId::UniswapV3];
+    req.extra_tokens = vec![token];
+
+    for (drops, expected) in [
+        (0, PositionActivityStatus::Active),
+        (2, PositionActivityStatus::Active),
+        (3, PositionActivityStatus::Unverified),
+    ] {
+        state.read().multicall_drops.store(drops, Ordering::SeqCst);
+        let rep = discover_wallet_positions(&client, &registry, None, &req)
+            .await
+            .unwrap();
+        let held = rep.positions.iter().find(|p| p.contract == token);
+        assert_eq!(held.map(|p| p.status), Some(expected), "{drops} drops");
+    }
 }
 
 // ============================================================================

@@ -3087,6 +3087,7 @@ dependencies = [
  "alloy-primitives",
  "bytes",
  "clap",
+ "futures-util",
  "hex",
  "hpm-accounting",
  "hpm-api",

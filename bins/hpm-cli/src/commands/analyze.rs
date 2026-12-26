@@ -17,7 +17,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, U256};
 use clap::Args;
 use hpm_accounting::{CashFlowKind, LedgerOperation, LotLedger, SignedU256};
-use hpm_domain::{Chain, CostBasisMethod, HistoricalAnalyticsExport, Known};
+use hpm_domain::{Chain, CostBasisMethod, HistoricalAnalyticsExport, Known, UnavailableReason};
 use hpm_indexer::history::{
     bracket_archive_block_range, canonical_oracle_token_specs, fetch_canonical_block_pricing,
     validate_history_bounds,
@@ -33,7 +33,8 @@ use serde::Serialize;
 use crate::error::CliError;
 use crate::output::{
     JsonMode, OutputFormat, TerminalStyle, effective_output_format, format_scaled_signed_denom,
-    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stdout_json, write_stdout_line,
+    format_scaled_unsigned_denom, format_signed_bps, glyphs, write_stderr_line, write_stdout_json,
+    write_stdout_line,
 };
 use crate::render_dag::short_hex;
 use crate::rpc_bridge::connect_chain_rpc;
@@ -354,6 +355,20 @@ pub async fn run(
         .iter()
         .filter(|p| p.status == PositionActivityStatus::Active)
         .count();
+
+    let unread_positions_count = bundle
+        .discovery
+        .positions
+        .iter()
+        .filter(|p| is_unread(&p.balance_or_shares))
+        .count();
+    if let Some(warning) = unread_warning(
+        unread_positions_count,
+        positions.len(),
+        &bundle.discovery.native_balance,
+    ) {
+        write_stderr_line(&warning)?;
+    }
 
     let native_balance_wei = format_known_u256(&bundle.discovery.native_balance);
     let reconcile_exports = if let Some(ref target) = args.reconcile_export {
@@ -689,8 +704,18 @@ fn render_human_analytics(
     write_stdout_line(
         "├─ DISCOVERED POSITIONS & FOOTPRINT ───────────────────────────────────────────────────────┤",
     )?;
+    let unverified = report
+        .positions
+        .iter()
+        .filter(|p| p.status == "Unverified")
+        .count();
+    let unverified_note = if unverified == 0 {
+        String::new()
+    } else {
+        format!(" ({unverified} unverified)")
+    };
     write_stdout_line(&format!(
-        "│  Native Balance : {} wei · Active Positions: {}/{} · Interactions: {} · Cashflows: {}",
+        "│  Native Balance : {} wei · Active Positions: {}/{}{unverified_note} · Interactions: {} · Cashflows: {}",
         report.native_balance_wei,
         report.discovered_positions_active,
         report.discovered_positions_total,
@@ -814,6 +839,28 @@ fn canonical_chain_tokens(chain: Chain) -> Vec<Address> {
         .into_iter()
         .map(|(a, _)| a)
         .collect()
+}
+
+/// Whether the node failed to answer for `val`, as opposed to answering with a revert.
+const fn is_unread(val: &Known<U256>) -> bool {
+    matches!(
+        val,
+        Known::Unavailable(UnavailableReason::RpcTimeout | UnavailableReason::ArchiveUnavailable)
+    )
+}
+
+/// Warns that the active-position count omits holdings the node did not answer for.
+fn unread_warning(unread: usize, total: usize, native_balance: &Known<U256>) -> Option<String> {
+    let what = match (unread, is_unread(native_balance)) {
+        (0, false) => return None,
+        (0, true) => String::from("the native balance"),
+        (_, false) => format!("{unread} of {total} discovered positions"),
+        (_, true) => format!("the native balance and {unread} of {total} discovered positions"),
+    };
+    Some(format!(
+        "{} the RPC endpoint did not return {what}. What is missing is reported as unavailable, not as zero, and is not counted as active. Run the command again for a complete answer.",
+        glyphs::WARN
+    ))
 }
 
 fn format_known_u256(val: &Known<U256>) -> String {
@@ -993,8 +1040,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Result<u64, CliError> {
 mod tests {
     use alloy_primitives::{B256, U256, address};
     use hpm_domain::{
-        AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnknownReason,
-        ValuationCompleteness, YieldComponentKind,
+        AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnavailableReason,
+        UnknownReason, ValuationCompleteness, YieldComponentKind,
     };
     use hpm_indexer::history::{
         CacheOrigin, CashflowDirection, ExternalCashflowRecord, HistoricalBalanceEntry,
@@ -1004,9 +1051,41 @@ mod tests {
     use hpm_runtime::runtime::populate_wallet_lot_ledger;
 
     use super::{
-        enrich_reconcile_csv, enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger,
+        enrich_reconcile_csv, enrich_reconcile_json, is_unread, parse_cost_basis_arg,
+        summarize_lot_ledger, unread_warning,
     };
     use crate::error::CliError;
+
+    #[test]
+    fn unread_positions_are_announced_and_reverts_are_not() -> Result<(), String> {
+        let lost = Known::Unavailable(UnavailableReason::RpcTimeout);
+        let reverted = Known::Unavailable(UnavailableReason::ViewCallReverted);
+        if !is_unread(&lost) || is_unread(&reverted) || is_unread(&Known::Known(U256::ZERO)) {
+            return Err(String::from("only an unanswered read is unread"));
+        }
+        if unread_warning(0, 25, &reverted).is_some() {
+            return Err(String::from("a complete answer needs no warning"));
+        }
+        for (unread, native, expected) in [
+            (0, &lost, "did not return the native balance."),
+            (
+                25,
+                &reverted,
+                "did not return 25 of 25 discovered positions.",
+            ),
+            (
+                2,
+                &lost,
+                "the native balance and 2 of 25 discovered positions.",
+            ),
+        ] {
+            match unread_warning(unread, 25, native) {
+                Some(text) if text.contains(expected) => {}
+                other => return Err(format!("expected {expected:?}, got {other:?}")),
+            }
+        }
+        Ok(())
+    }
 
     /// Pins the lot-ledger summary counts for transfer and distribution entries: a transfer-in lot
     /// is not an opening lot and a distribution is not a disposal.
