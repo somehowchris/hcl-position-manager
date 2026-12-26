@@ -210,13 +210,33 @@ export async function waitForStableRender(page: Page): Promise<void> {
   await page.waitForLoadState("domcontentloaded");
   await page.evaluate(async () => {
     await document.fonts.ready;
+    if (typeof document.getAnimations === "function") {
+      const finiteAnimations = document.getAnimations().filter((animation) => {
+        if (animation.playState !== "running") return false;
+        const timing = animation.effect?.getComputedTiming();
+        return (
+          timing !== undefined &&
+          timing.iterations !== Number.POSITIVE_INFINITY &&
+          Number.isFinite(Number(timing.endTime))
+        );
+      });
+      if (finiteAnimations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(
+            finiteAnimations.map((animation) => animation.finished),
+          ),
+          new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 100);
+          }),
+        ]);
+      }
+    }
     await new Promise<void>((resolve) => {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => resolve());
       });
     });
   });
-  await page.waitForTimeout(250);
 }
 
 export async function checkHorizontalOverflow(page: Page): Promise<{
