@@ -26,7 +26,10 @@ use serde::Deserialize;
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
-use crate::guard::{ErpcConfig, build_strict_erpc_http_client_with_timeouts};
+use crate::guard::{
+    ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
+    build_strict_erpc_http_client_with_timeouts,
+};
 use crate::logs::{
     AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, LogScanRequest, is_log_limit_error,
     is_log_rate_limit_error,
@@ -244,6 +247,7 @@ impl Drop for AtomicFlagGuard<'_> {
 pub struct ErpcClient {
     config: ErpcConfig,
     clients: BTreeMap<Chain, RpcClient>,
+    uncached_clients: BTreeMap<Chain, RpcClient>,
     code_cache: scc::HashMap<CodeCacheKey, CodeCacheEntry>,
     code_cache_seq: AtomicU64,
     code_cache_evicting: AtomicBool,
@@ -286,14 +290,16 @@ impl ErpcClient {
             config.connect_timeout(),
             config.request_timeout(),
         )?;
-        let mut clients = BTreeMap::new();
-        for (&chain, url) in config.endpoints() {
-            let client = RpcClient::new_http_with_client(http_client.clone(), url.clone());
-            clients.insert(chain, client);
-        }
+        let uncached_http_client = build_strict_erpc_http_client_skip_cache_read(
+            config.connect_timeout(),
+            config.request_timeout(),
+        )?;
+        let clients = build_chain_clients(&config, &http_client);
+        let uncached_clients = build_chain_clients(&config, &uncached_http_client);
         Ok(Self {
             config,
             clients,
+            uncached_clients,
             code_cache: scc::HashMap::new(),
             code_cache_seq: AtomicU64::new(1),
             code_cache_evicting: AtomicBool::new(false),
@@ -340,13 +346,19 @@ impl ErpcClient {
             .ok_or(RpcError::UnconfiguredChain(chain))
     }
 
-    async fn request<P: RpcSend, R: RpcRecv>(
+    fn uncached_client_for(&self, chain: Chain) -> Result<&RpcClient, RpcError> {
+        self.uncached_clients
+            .get(&chain)
+            .ok_or(RpcError::UnconfiguredChain(chain))
+    }
+
+    async fn request_with_client<P: RpcSend, R: RpcRecv>(
         &self,
+        client: &RpcClient,
         chain: Chain,
         method: &'static str,
         params: P,
     ) -> Result<R, RpcError> {
-        let client = self.client_for(chain)?;
         let _permit = self
             .rpc_semaphore
             .acquire()
@@ -366,6 +378,28 @@ impl ErpcClient {
             })
     }
 
+    async fn request<P: RpcSend, R: RpcRecv>(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        params: P,
+    ) -> Result<R, RpcError> {
+        let client = self.client_for(chain)?;
+        self.request_with_client(client, chain, method, params)
+            .await
+    }
+
+    async fn request_uncached<P: RpcSend, R: RpcRecv>(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        params: P,
+    ) -> Result<R, RpcError> {
+        let client = self.uncached_client_for(chain)?;
+        self.request_with_client(client, chain, method, params)
+            .await
+    }
+
     /// Fetches and pins a [`SnapshotHeader`] via `eth_getBlockByNumber(block, false)`.
     ///
     /// # Errors
@@ -379,6 +413,21 @@ impl ErpcClient {
     ) -> Result<SnapshotHeader, RpcError> {
         let maybe_block: Option<Block> = self
             .request(chain, "eth_getBlockByNumber", (block, false))
+            .await?;
+        let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
+            chain,
+            selector: format!("{block:?}"),
+        })?;
+        Ok(snapshot_header(chain, &blk.header))
+    }
+
+    async fn fetch_snapshot_header_uncached(
+        &self,
+        chain: Chain,
+        block: BlockNumberOrTag,
+    ) -> Result<SnapshotHeader, RpcError> {
+        let maybe_block: Option<Block> = self
+            .request_uncached(chain, "eth_getBlockByNumber", (block, false))
             .await?;
         let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
             chain,
@@ -901,7 +950,9 @@ impl ErpcClient {
     }
 
     /// Revalidates that `header` is STILL the canonical block at `header.block_number` on
-    /// `header.chain` by querying `eth_getBlockByNumber(header.block_number, false)`.
+    /// `header.chain` by querying `eth_getBlockByNumber(header.block_number, false)` with
+    /// `X-ERPC-Skip-Cache-Read: true` so the eRPC gateway cannot serve a stale cached block after
+    /// a recent reorg.
     ///
     /// If the canonical block hash, parent hash, or state root no longer matches `header`, every
     /// cached bytecode entry for `(header.chain, header.block_hash)` is immediately purged and
@@ -915,7 +966,10 @@ impl ErpcClient {
     pub async fn verify_header_canonical(&self, header: &SnapshotHeader) -> Result<(), RpcError> {
         self.telemetry.inc_canonical_checks();
         let live = self
-            .fetch_snapshot_header(header.chain, BlockNumberOrTag::Number(header.block_number))
+            .fetch_snapshot_header_uncached(
+                header.chain,
+                BlockNumberOrTag::Number(header.block_number),
+            )
             .await?;
         if live.block_hash != header.block_hash
             || live.block_number != header.block_number
@@ -945,7 +999,8 @@ impl ErpcClient {
     }
 
     /// Fetches runtime bytecode at `address` directly from upstream `eth_getCode` pinned to
-    /// `header`'s EIP-1898 `block_hash` (`requireCanonical: true`) WITHOUT reading from cache.
+    /// `header`'s EIP-1898 `block_hash` (`requireCanonical: true`) WITHOUT reading from cache,
+    /// attaching `X-ERPC-Skip-Cache-Read: true` to bypass eRPC read caching as well.
     ///
     /// Use this non-cached path for approval-critical evidence where upstream canonicality must be
     /// proven live on every single read.
@@ -961,7 +1016,7 @@ impl ErpcClient {
         self.telemetry.inc_code_cache_misses();
         let params = (address, header.eip1898_block_id());
         let bytes: AlloyBytes =
-            retry_pinned_read(|| self.request(header.chain, "eth_getCode", &params))
+            retry_pinned_read(|| self.request_uncached(header.chain, "eth_getCode", &params))
                 .await
                 .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))?;
         Ok(bytes.0)
@@ -1320,6 +1375,10 @@ impl ErpcClient {
     /// upstream supports JSON-RPC array batches, transparently falling back to three concurrent
     /// pinned RPC calls if the upstream rejects batch requests.
     ///
+    /// Always attaches `X-ERPC-Skip-Cache-Read: true` on both the batched and fallback paths so
+    /// simulation and guardian account/bytecode reads prove live upstream canonicality even when
+    /// eRPC caches EIP-1898 `blockHash` responses (`FC-08`).
+    ///
     /// # Errors
     ///
     /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::ReorgDetected`], or
@@ -1338,10 +1397,24 @@ impl ErpcClient {
                 Err(BatchAccountError::Rpc(err)) => return Err(err),
             }
         }
+        let params = (address, header.eip1898_block_id());
+        let balance_fut = async {
+            retry_pinned_read(|| self.request_uncached(header.chain, "eth_getBalance", &params))
+                .await
+                .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))
+        };
+        let nonce_fut = async {
+            let count: U64 = retry_pinned_read(|| {
+                self.request_uncached(header.chain, "eth_getTransactionCount", &params)
+            })
+            .await
+            .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))?;
+            Ok::<u64, RpcError>(count.to::<u64>())
+        };
         let (balance, code, nonce) = tokio::try_join!(
-            self.get_balance_pinned(header, address),
+            balance_fut,
             self.get_code_pinned_uncached(header, address),
-            self.get_transaction_count_pinned(header, address),
+            nonce_fut,
         )?;
         Ok((balance, code, nonce))
     }
@@ -1352,38 +1425,27 @@ impl ErpcClient {
         address: Address,
     ) -> Result<(U256, Bytes, u64), BatchAccountError> {
         let chain = header.chain;
-        let client = self.client_for(chain).map_err(BatchAccountError::Rpc)?;
+        let client = self
+            .uncached_client_for(chain)
+            .map_err(BatchAccountError::Rpc)?;
         let params = (address, header.eip1898_block_id());
+        let map_call_err = |method, err: alloy_json_rpc::RpcError<_>| RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: err.to_string(),
+        };
 
         for attempt in 1_u64..=4 {
             let mut batch = client.new_batch();
             let bal_waiter = batch
                 .add_call::<_, U256>("eth_getBalance", &params)
-                .map_err(|err| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBalance",
-                        detail: err.to_string(),
-                    })
-                })?;
+                .map_err(|e| BatchAccountError::Rpc(map_call_err("eth_getBalance", e)))?;
             let code_waiter = batch
                 .add_call::<_, AlloyBytes>("eth_getCode", &params)
-                .map_err(|err| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getCode",
-                        detail: err.to_string(),
-                    })
-                })?;
+                .map_err(|e| BatchAccountError::Rpc(map_call_err("eth_getCode", e)))?;
             let nonce_waiter = batch
                 .add_call::<_, U64>("eth_getTransactionCount", &params)
-                .map_err(|err| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail: err.to_string(),
-                    })
-                })?;
+                .map_err(|e| BatchAccountError::Rpc(map_call_err("eth_getTransactionCount", e)))?;
 
             let send_res = {
                 let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
@@ -1414,21 +1476,15 @@ impl ErpcClient {
                 ));
             }
 
-            let bal_res = bal_waiter.await.map_err(|err| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getBalance",
-                detail: err.to_string(),
-            });
-            let code_res = code_waiter.await.map_err(|err| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getCode",
-                detail: err.to_string(),
-            });
-            let nonce_res = nonce_waiter.await.map_err(|err| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getTransactionCount",
-                detail: err.to_string(),
-            });
+            let bal_res = bal_waiter
+                .await
+                .map_err(|e| map_call_err("eth_getBalance", e));
+            let code_res = code_waiter
+                .await
+                .map_err(|e| map_call_err("eth_getCode", e));
+            let nonce_res = nonce_waiter
+                .await
+                .map_err(|e| map_call_err("eth_getTransactionCount", e));
 
             match (bal_res, code_res, nonce_res) {
                 (Ok(balance), Ok(code), Ok(nonce)) => {
@@ -1971,7 +2027,7 @@ impl ErpcClient {
         )
         .map(|(number, hash)| async move {
             let canonical = self
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(number))
+                .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(number))
                 .await?;
             if canonical.block_hash != hash {
                 return Err(RpcError::ReorgDetected {
@@ -2275,6 +2331,22 @@ impl ErpcClient {
         };
         Ok(bytes.0)
     }
+}
+
+fn build_chain_clients(
+    config: &ErpcConfig,
+    http_client: &alloy_transport_http::reqwest::Client,
+) -> BTreeMap<Chain, RpcClient> {
+    config
+        .endpoints()
+        .iter()
+        .map(|(&chain, url)| {
+            (
+                chain,
+                RpcClient::new_http_with_client(http_client.clone(), url.clone()),
+            )
+        })
+        .collect()
 }
 
 enum BatchAccountError {
@@ -2603,6 +2675,324 @@ mod tests {
                 client.read_cached_code(&key_for(hot)).await,
                 Some(Bytes::from(vec![hot])),
                 "hot entry {hot} must survive bounded 25% partial eviction"
+            );
+        }
+    }
+
+    type RecordedRequests = std::sync::Arc<tokio::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MockBatchMode {
+        Accept,
+        Reject,
+    }
+
+    fn mock_block_json(header: &crate::types::SnapshotHeader) -> serde_json::Value {
+        serde_json::json!({
+            "number": format!("{:#x}", header.block_number),
+            "hash": format!("{:#x}", header.block_hash),
+            "parentHash": format!("{:#x}", header.parent_hash),
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": format!("{:#x}", header.state_root),
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x0000000000000000000000000000000000000000",
+            "mixHash": format!("{:#x}", header.prevrandao.unwrap_or(B256::ZERO)),
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": format!("{:#x}", header.timestamp),
+            "baseFeePerGas": format!("{:#x}", header.base_fee_per_gas),
+            "transactions": [],
+            "uncles": []
+        })
+    }
+
+    fn build_mock_rpc_reply(
+        payload: &serde_json::Value,
+        blk_val: &serde_json::Value,
+        batch_mode: MockBatchMode,
+    ) -> (String, serde_json::Value) {
+        let reply_one = |item: &serde_json::Value| -> serde_json::Value {
+            let id = item
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = item.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => blk_val.clone(),
+                "eth_getCode" | "eth_call" => serde_json::json!("0x60006000f3"),
+                "eth_getBalance" => serde_json::json!("0x10"),
+                "eth_getTransactionCount" => serde_json::json!("0x3"),
+                "eth_getStorageAt" => serde_json::json!(format!("0x{:064x}", 42_u64)),
+                _ => serde_json::json!("0x0"),
+            };
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        };
+
+        payload.as_array().map_or_else(
+            || {
+                let method = payload
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                (method, reply_one(payload))
+            },
+            |arr| {
+                let methods = arr
+                    .iter()
+                    .filter_map(|x| x.get("method").and_then(|m| m.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                let resp = if batch_mode == MockBatchMode::Reject {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32600,
+                            "message": "batch requests are not supported"
+                        }
+                    })
+                } else {
+                    serde_json::Value::Array(arr.iter().map(reply_one).collect())
+                };
+                (format!("batch:{methods}"), resp)
+            },
+        )
+    }
+
+    async fn serve_header_recording_conn(
+        mut stream: tokio::net::TcpStream,
+        recorded: RecordedRequests,
+        reject_batches: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        blk_val: serde_json::Value,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        loop {
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let Ok(n) = stream.read(&mut tmp).await else {
+                    return;
+                };
+                let Some(chunk) = tmp.get(..n).filter(|c| !c.is_empty()) else {
+                    return;
+                };
+                buf.extend_from_slice(chunk);
+            };
+            let Some(head_bytes) = buf.get(..header_end) else {
+                return;
+            };
+            let head_str = String::from_utf8_lossy(head_bytes).into_owned();
+            let mut content_len = 0usize;
+            let mut skip_hdr: Option<String> = None;
+            for line in head_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if kl == "content-length" {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if kl == ERPC_SKIP_CACHE_READ_HEADER {
+                        skip_hdr = Some(v.trim().to_owned());
+                    }
+                }
+            }
+            while buf.len() < header_end + content_len {
+                let Ok(n) = stream.read(&mut tmp).await else {
+                    return;
+                };
+                let Some(chunk) = tmp.get(..n).filter(|c| !c.is_empty()) else {
+                    return;
+                };
+                buf.extend_from_slice(chunk);
+            }
+            let Some(body_slice) = buf.get(header_end..header_end + content_len) else {
+                return;
+            };
+            let payload: serde_json::Value = serde_json::from_slice(body_slice).unwrap();
+            buf.drain(..header_end + content_len);
+
+            let batch_mode = if reject_batches.load(Ordering::SeqCst) {
+                MockBatchMode::Reject
+            } else {
+                MockBatchMode::Accept
+            };
+            let (method_summary, resp_json) = build_mock_rpc_reply(&payload, &blk_val, batch_mode);
+            recorded.lock().await.push((method_summary, skip_hdr));
+
+            let out = serde_json::to_vec(&resp_json).unwrap();
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                out.len()
+            );
+            if stream.write_all(resp_head.as_bytes()).await.is_err()
+                || stream.write_all(&out).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    async fn spawn_header_recording_mock(
+        header: &crate::types::SnapshotHeader,
+    ) -> (
+        ErpcClient,
+        RecordedRequests,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let recorded: RecordedRequests = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let reject_batches = Arc::new(AtomicBool::new(false));
+        let reject_batches_srv = Arc::clone(&reject_batches);
+        let block_json = mock_block_json(header);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_header_recording_conn(
+                    stream,
+                    Arc::clone(&recorded_srv),
+                    Arc::clone(&reject_batches_srv),
+                    block_json.clone(),
+                ));
+            }
+        });
+
+        let url = Url::parse(&format!("http://{addr}/main/evm/1")).unwrap();
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::EthereumMainnet, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        (
+            ErpcClient::new(config).unwrap(),
+            recorded,
+            reject_batches,
+            srv_handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn skip_cache_read_directive_wired_for_live_canonicality_paths_only() {
+        use std::sync::atomic::Ordering;
+
+        use alloy_primitives::U256;
+
+        use crate::guard::ERPC_SKIP_CACHE_READ_HEADER;
+        use crate::types::SnapshotHeader;
+
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 21_600_000_u64,
+            block_hash: B256::repeat_byte(0xAB),
+            parent_hash: B256::repeat_byte(0xCD),
+            state_root: B256::repeat_byte(0x11),
+            timestamp: 1_735_000_000_u64,
+            base_fee_per_gas: 1_000_000_000_u128,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x44)),
+        };
+        let (client, recorded, reject_batches, srv_handle) =
+            spawn_header_recording_mock(&header).await;
+        let target = Address::repeat_byte(0x22);
+        let cached_target = Address::repeat_byte(0x33);
+
+        // 1. Live-canonicality & uncached paths MUST send `x-erpc-skip-cache-read: true`.
+        let code = client
+            .get_code_pinned_uncached(&header, target)
+            .await
+            .unwrap();
+        assert_eq!(code.as_ref(), &[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        client.verify_header_canonical(&header).await.unwrap();
+        // Cold miss + warm hit revalidation both prove live canonicality uncached.
+        assert_eq!(
+            client
+                .get_code_pinned(&header, cached_target)
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            client
+                .get_code_pinned(&header, cached_target)
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
+        let state_batched = client
+            .get_account_state_pinned(&header, target)
+            .await
+            .unwrap();
+        assert_eq!(
+            (state_batched.0, state_batched.1.len(), state_batched.2),
+            (U256::from(0x10_u64), 5, 3)
+        );
+        reject_batches.store(true, Ordering::SeqCst);
+        let state_fallback = client
+            .get_account_state_pinned(&header, target)
+            .await
+            .unwrap();
+        assert_eq!(
+            (state_fallback.0, state_fallback.1.len(), state_fallback.2),
+            (U256::from(0x10_u64), 5, 3)
+        );
+
+        // 2. Normal cached EIP-1898 paths MUST NOT send `x-erpc-skip-cache-read`.
+        let _ = client
+            .eth_call_pinned(&header, target, Bytes::from_static(&[1, 2, 3, 4]))
+            .await
+            .unwrap();
+        let _ = client
+            .get_storage_at_pinned(&header, target, U256::from(1_u64))
+            .await
+            .unwrap();
+        let _ = client.get_balance_pinned(&header, target).await.unwrap();
+        let _ = client
+            .get_transaction_count_pinned(&header, target)
+            .await
+            .unwrap();
+        let _ = client
+            .fetch_block_by_hash(Chain::EthereumMainnet, header.block_hash)
+            .await
+            .unwrap();
+
+        let log = recorded.lock().await.clone();
+        srv_handle.abort();
+
+        assert_eq!(log.len(), 14, "unexpected request log: {log:?}");
+        for (idx, (method, hdr)) in log.iter().take(9).enumerate() {
+            assert_eq!(
+                hdr.as_deref(),
+                Some("true"),
+                "live/uncached request #{idx} ({method}) MUST send {ERPC_SKIP_CACHE_READ_HEADER}: true"
+            );
+        }
+        for (idx, (method, hdr)) in log.iter().skip(9).enumerate() {
+            assert_eq!(
+                hdr.as_deref(),
+                None,
+                "normal pinned request #{} ({method}) must NOT send {ERPC_SKIP_CACHE_READ_HEADER}",
+                idx + 9
             );
         }
     }

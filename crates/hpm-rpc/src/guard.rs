@@ -33,6 +33,29 @@ pub fn build_strict_erpc_http_client() -> Result<reqwest::Client, RpcError> {
     )
 }
 
+/// eRPC HTTP directive header instructing the gateway to bypass its read cache and query live
+/// upstreams directly (`X-ERPC-Skip-Cache-Read: true`).
+pub(crate) const ERPC_SKIP_CACHE_READ_HEADER: &str = "x-erpc-skip-cache-read";
+
+fn strict_erpc_http_client_builder(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::ClientBuilder, RpcError> {
+    if connect_timeout.is_zero() || request_timeout.is_zero() {
+        return Err(RpcError::TransportBuild(
+            "eRPC connect and request timeouts must be non-zero".to_owned(),
+        ));
+    }
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(64)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout))
+}
+
 /// Builds a hardened `reqwest::Client` for `erpc` transports with explicit connect and request
 /// timeouts (`Policy::none()`, `.no_proxy()`).
 ///
@@ -43,19 +66,29 @@ pub fn build_strict_erpc_http_client_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, RpcError> {
-    if connect_timeout.is_zero() || request_timeout.is_zero() {
-        return Err(RpcError::TransportBuild(
-            "eRPC connect and request timeouts must be non-zero".to_owned(),
-        ));
-    }
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
+    strict_erpc_http_client_builder(connect_timeout, request_timeout)?
+        .build()
+        .map_err(|e| RpcError::TransportBuild(e.to_string()))
+}
+
+/// Builds a hardened `reqwest::Client` identical to
+/// [`build_strict_erpc_http_client_with_timeouts`] that attaches `X-ERPC-Skip-Cache-Read: true`
+/// on every request so live-canonicality and uncached evidence paths always bypass eRPC cache hits.
+///
+/// # Errors
+///
+/// Returns [`RpcError::TransportBuild`] if either timeout is zero or client initialization fails.
+pub(crate) fn build_strict_erpc_http_client_skip_cache_read(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, RpcError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let _ = headers.insert(
+        reqwest::header::HeaderName::from_static(ERPC_SKIP_CACHE_READ_HEADER),
+        reqwest::header::HeaderValue::from_static("true"),
+    );
+    strict_erpc_http_client_builder(connect_timeout, request_timeout)?
+        .default_headers(headers)
         .build()
         .map_err(|e| RpcError::TransportBuild(e.to_string()))
 }
