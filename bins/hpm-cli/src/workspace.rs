@@ -248,6 +248,30 @@ impl WorkspaceRegistries {
             protocols,
         })
     }
+
+    /// Discovers the workspace root identically to [`Self::load`], loads [`ContractRegistry`], and
+    /// loads only the transitive [`ProtocolModuleRegistry`] closure referenced by
+    /// `strategy_source` (falling back to the full manifest when `strategy_source` has syntax
+    /// errors or a non-literal `module.source` expression).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if workspace manifests cannot be located, or
+    /// [`CliError::Compile`] if manifest/SHA-256 verification fails.
+    pub fn load_for_strategy_source(
+        explicit_root: Option<&Path>,
+        strategy_source: &str,
+    ) -> Result<Self, CliError> {
+        let root = resolve_workspace_root(explicit_root)?;
+        let contracts_dir = root.join("contracts");
+        let contracts = Arc::new(ContractRegistry::load_from_dir(&contracts_dir)?);
+        let protocols = ProtocolModuleRegistry::load_for_strategy_source(&root, strategy_source)?;
+        Ok(Self {
+            root,
+            contracts,
+            protocols,
+        })
+    }
 }
 
 /// Resolves the HPM workspace root containing `contracts/manifest.toml` and `protocols/manifest.toml`.
@@ -536,6 +560,35 @@ mod tests {
         {
             return Err(String::from(
                 "unknown arbitrary ERC-20 base currency must fail closed instead of fabricating 18 decimals",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn load_for_strategy_source_loads_only_referenced_closure() -> Result<(), String> {
+        let full = WorkspaceRegistries::load(None).map_err(|e| format!("full load: {e}"))?;
+        let ex06_path = full
+            .root
+            .join("examples/06-base-weth-concrete-revm-call.hcl");
+        let ex06_src = fs::read_to_string(&ex06_path).map_err(|e| format!("read ex06: {e}"))?;
+        let on_demand =
+            WorkspaceRegistries::load_for_strategy_source(Some(&full.root), ex06_src.as_str())
+                .map_err(|e| format!("on-demand load: {e}"))?;
+        if on_demand.protocols.len() != 2 || on_demand.protocols.len() >= full.protocols.len() {
+            return Err(format!(
+                "expected 2 protocol modules for ex06 (< {}), got {}",
+                full.protocols.len(),
+                on_demand.protocols.len()
+            ));
+        }
+        if on_demand.contracts.abi_count() != full.contracts.abi_count()
+            || on_demand.root != full.root
+        {
+            return Err(format!(
+                "workspace/contract registry mismatch: abi_count {} vs {}",
+                on_demand.contracts.abi_count(),
+                full.contracts.abi_count()
             ));
         }
         Ok(())
