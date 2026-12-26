@@ -1312,6 +1312,29 @@ impl FlowDagArena {
         self.edges.retain(|e| e.from != e.to);
         self.deduplicate_edges();
     }
+
+    /// Dense O(1)-lookup variant of [`Self::redirect_edges_batch`] backed by a flat vertex table,
+    /// avoiding `BTreeMap` allocations while preserving identical self-loop removal and
+    /// canonical first-seen edge deduplication order.
+    pub(crate) fn redirect_edges_table(&mut self, replacements: &[Option<GraphIdx>]) {
+        if replacements.is_empty() {
+            return;
+        }
+        for edge in &mut self.edges {
+            if let Ok(from_i) = usize::try_from(edge.from.0)
+                && let Some(&Some(rep)) = replacements.get(from_i)
+            {
+                edge.from = rep;
+            }
+            if let Ok(to_i) = usize::try_from(edge.to.0)
+                && let Some(&Some(rep)) = replacements.get(to_i)
+            {
+                edge.to = rep;
+            }
+        }
+        self.edges.retain(|e| e.from != e.to);
+        self.deduplicate_edges();
+    }
 }
 
 const fn dep_kind_rank(kind: DependencyKind) -> u8 {
@@ -1587,6 +1610,204 @@ impl ReachabilityScratch {
         self.aux_stamps.get(idx).copied() == Some(self.aux_epoch)
     }
 
+    /// Incrementally extends the current auxiliary epoch reachability set from `start` without
+    /// advancing `aux_epoch` (amortized `O(V + E)` along chains of ancestors/descendants).
+    pub(crate) fn extend_reachable_aux(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        self.ensure_capacity(adj.len());
+        if self.aux_stamps.get(start).copied() == Some(self.aux_epoch) {
+            return;
+        }
+        if let Some(s) = self.aux_stamps.get_mut(start) {
+            *s = self.aux_epoch;
+        } else {
+            return;
+        }
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return;
+        }
+        self.queue.clear();
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(neighbors) = adj.get(u) {
+                for &next in neighbors {
+                    if let Some(stamp) = self.aux_stamps.get_mut(next)
+                        && *stamp != self.aux_epoch
+                    {
+                        *stamp = self.aux_epoch;
+                        self.queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks every vertex `v != start` reachable from `start` over `adj` via a directed path of
+    /// length `>= 2` in the primary epoch buffer (`is_marked(v)` is `true` iff `dist(start, v) >= 2`).
+    pub(crate) fn mark_len_ge_2(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        self.ensure_capacity(adj.len());
+        let (e1, e2) = self.next_epoch_pair();
+        mark_len_ge_2_into(&mut self.stamps, &mut self.queue, e1, e2, adj, start);
+    }
+
+    /// Incrementally updates a previous `mark_len_ge_2(adj, prev_anchor)` primary buffer to
+    /// `start` when `prev_anchor` is at distance 2 from `start` in `adj` (no mutations since
+    /// `prev_anchor` was computed), achieving amortized `O(V + E)` across chained candidates.
+    pub(crate) fn extend_len_ge_2(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        prev_anchor: usize,
+        start: usize,
+    ) {
+        self.ensure_capacity(adj.len());
+        let e2 = self.epoch;
+        let e1 = e2.saturating_sub(1);
+        if e2 < 2
+            || start == prev_anchor
+            || start >= adj.len()
+            || prev_anchor >= adj.len()
+            || self.stamps.get(start).is_some_and(|&s| s == e1 || s == e2)
+        {
+            self.mark_len_ge_2(adj, start);
+            return;
+        }
+        extend_len_ge_2_into(
+            &mut self.stamps,
+            &mut self.queue,
+            e1,
+            e2,
+            adj,
+            prev_anchor,
+            start,
+        );
+    }
+
+    /// Marks every vertex `v != start` reachable from `start` over `adj` via a directed path of
+    /// length `>= 2` in the auxiliary epoch buffer (`is_aux_marked(v)` is `true` iff length `>= 2`).
+    pub(crate) fn mark_len_ge_2_aux(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        self.ensure_capacity(adj.len());
+        let (e1, e2) = self.next_aux_epoch_pair();
+        mark_len_ge_2_into(&mut self.aux_stamps, &mut self.queue, e1, e2, adj, start);
+    }
+
+    /// Auxiliary-buffer counterpart to [`Self::extend_len_ge_2`].
+    pub(crate) fn extend_len_ge_2_aux(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        prev_anchor: usize,
+        start: usize,
+    ) {
+        self.ensure_capacity(adj.len());
+        let e2 = self.aux_epoch;
+        let e1 = e2.saturating_sub(1);
+        if e2 < 2
+            || start == prev_anchor
+            || start >= adj.len()
+            || prev_anchor >= adj.len()
+            || self
+                .aux_stamps
+                .get(start)
+                .is_some_and(|&s| s == e1 || s == e2)
+        {
+            self.mark_len_ge_2_aux(adj, start);
+            return;
+        }
+        extend_len_ge_2_into(
+            &mut self.aux_stamps,
+            &mut self.queue,
+            e1,
+            e2,
+            adj,
+            prev_anchor,
+            start,
+        );
+    }
+
+    /// Starts a fresh primary marking epoch for caller-driven membership deduplication (e.g.,
+    /// incremental DAG level propagation in Pass 3).
+    pub(crate) fn begin_marks(&mut self, n: usize) {
+        self.ensure_capacity(n);
+        self.next_epoch();
+    }
+
+    /// Marks `idx` in the current primary epoch and returns `true` iff it was previously unmarked.
+    pub(crate) fn try_mark(&mut self, idx: usize) -> bool {
+        if let Some(slot) = self.stamps.get_mut(idx)
+            && *slot != self.epoch
+        {
+            *slot = self.epoch;
+            return true;
+        }
+        false
+    }
+
+    /// Single multi-source, level-pruned reachability query checking whether ANY directed path of
+    /// length `>= 1` connects two distinct vertices in `members` in a DAG whose `levels` satisfy
+    /// `levels[u] < levels[v]` for every edge `u -> v`.
+    pub(crate) fn has_inter_member_path_bounded(
+        &mut self,
+        out_adj: &[SmallVec<[usize; 4]>],
+        levels: &[u32],
+        members: &[GraphIdx],
+        min_lvl: u32,
+        max_lvl: u32,
+    ) -> bool {
+        self.ensure_capacity(out_adj.len());
+        self.next_aux_epoch();
+        self.next_epoch();
+        self.queue.clear();
+
+        let mut any_target = false;
+        for &m in members {
+            let Ok(m_i) = usize::try_from(m.0) else {
+                continue;
+            };
+            let Some(&lvl) = levels.get(m_i) else {
+                continue;
+            };
+            if lvl > min_lvl
+                && let Some(slot) = self.aux_stamps.get_mut(m_i)
+            {
+                *slot = self.aux_epoch;
+                any_target = true;
+            }
+            if lvl < max_lvl
+                && out_adj.get(m_i).is_some_and(|nbrs| !nbrs.is_empty())
+                && let Some(slot) = self.stamps.get_mut(m_i)
+                && *slot != self.epoch
+            {
+                *slot = self.epoch;
+                self.queue.push_back(m_i);
+            }
+        }
+        if !any_target || self.queue.is_empty() {
+            return false;
+        }
+
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = out_adj.get(u) {
+                for &v in nbrs {
+                    let Some(&v_lvl) = levels.get(v) else {
+                        continue;
+                    };
+                    if v_lvl > max_lvl {
+                        continue;
+                    }
+                    if self.aux_stamps.get(v).copied() == Some(self.aux_epoch) {
+                        return true;
+                    }
+                    if v_lvl < max_lvl
+                        && let Some(stamp) = self.stamps.get_mut(v)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Zero-allocation reachability query checking whether `start` can reach ANY target in
     /// `targets` (ignoring `start` itself) over `adj`.
     pub(crate) fn can_reach_any_other(
@@ -1735,6 +1956,134 @@ impl ReachabilityScratch {
         if self.aux_epoch == 0 {
             self.aux_stamps.fill(0);
             self.aux_epoch = 1;
+        }
+    }
+
+    fn next_epoch_pair(&mut self) -> (u32, u32) {
+        if self.epoch >= u32::MAX - 2 {
+            self.stamps.fill(0);
+            self.epoch = 0;
+        }
+        let e1 = self.epoch.saturating_add(1);
+        let e2 = e1.saturating_add(1);
+        self.epoch = e2;
+        (e1, e2)
+    }
+
+    fn next_aux_epoch_pair(&mut self) -> (u32, u32) {
+        if self.aux_epoch >= u32::MAX - 2 {
+            self.aux_stamps.fill(0);
+            self.aux_epoch = 0;
+        }
+        let e1 = self.aux_epoch.saturating_add(1);
+        let e2 = e1.saturating_add(1);
+        self.aux_epoch = e2;
+        (e1, e2)
+    }
+}
+
+fn mark_len_ge_2_into(
+    stamps: &mut [u32],
+    queue: &mut VecDeque<usize>,
+    e1: u32,
+    e2: u32,
+    adj: &[SmallVec<[usize; 4]>],
+    start: usize,
+) {
+    if let Some(s) = stamps.get_mut(start) {
+        *s = e1;
+    } else {
+        return;
+    }
+    let Some(first_hop) = adj.get(start) else {
+        return;
+    };
+    if first_hop.is_empty() {
+        return;
+    }
+    queue.clear();
+    for &first in first_hop {
+        if first == start {
+            continue;
+        }
+        if let Some(slot) = stamps.get_mut(first)
+            && *slot != e1
+        {
+            *slot = e1;
+            queue.push_back(first);
+        }
+    }
+    drain_len_ge_2_queue(stamps, queue, e1, e2, adj, start);
+}
+
+fn extend_len_ge_2_into(
+    stamps: &mut [u32],
+    queue: &mut VecDeque<usize>,
+    e1: u32,
+    e2: u32,
+    adj: &[SmallVec<[usize; 4]>],
+    prev_anchor: usize,
+    start: usize,
+) {
+    if let Some(slot) = stamps.get_mut(prev_anchor) {
+        *slot = e2;
+    }
+    if let Some(prev_nbrs) = adj.get(prev_anchor) {
+        for &u in prev_nbrs {
+            if let Some(slot) = stamps.get_mut(u) {
+                *slot = e2;
+            }
+        }
+    }
+    if let Some(s) = stamps.get_mut(start) {
+        *s = e1;
+    } else {
+        return;
+    }
+    let Some(first_hop) = adj.get(start) else {
+        return;
+    };
+    queue.clear();
+    for &first in first_hop {
+        if first == start {
+            continue;
+        }
+        if let Some(slot) = stamps.get_mut(first)
+            && *slot != e2
+            && *slot != e1
+        {
+            *slot = e1;
+            queue.push_back(first);
+        }
+    }
+    drain_len_ge_2_queue(stamps, queue, e1, e2, adj, start);
+}
+
+fn drain_len_ge_2_queue(
+    stamps: &mut [u32],
+    queue: &mut VecDeque<usize>,
+    e1: u32,
+    e2: u32,
+    adj: &[SmallVec<[usize; 4]>],
+    start: usize,
+) {
+    while let Some(u) = queue.pop_front() {
+        if let Some(neighbors) = adj.get(u) {
+            for &next in neighbors {
+                if next == start {
+                    continue;
+                }
+                if let Some(slot) = stamps.get_mut(next) {
+                    if *slot == e2 {
+                        continue;
+                    }
+                    let was_dist1 = *slot == e1;
+                    *slot = e2;
+                    if !was_dist1 {
+                        queue.push_back(next);
+                    }
+                }
+            }
         }
     }
 }
