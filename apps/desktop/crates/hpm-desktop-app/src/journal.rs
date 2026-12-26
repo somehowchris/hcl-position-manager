@@ -9,13 +9,16 @@
 //!
 //! Zero private keys, zero seeds, zero `unsafe`, zero `dyn`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hpm_app_core::signing_journal::{
     JournalError, NonceObservation, ReconciliationOutcome, SigningIntentJournal,
     SigningIntentRecord,
 };
+use parking_lot::Mutex;
 use thiserror::Error;
 
 /// Environment variable overriding the default durable `redb` signing-intent journal path.
@@ -89,14 +92,105 @@ fn ensure_parent_dir(path: &Path) -> Result<(), DesktopJournalError> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity;
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path).ok()?;
+    Some(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    path.exists().then_some(FileIdentity)
+}
+
+#[derive(Debug)]
+struct CachedJournal {
+    identity: Option<FileIdentity>,
+    journal: Arc<SigningIntentJournal>,
+}
+
+static JOURNAL_CACHE: Mutex<BTreeMap<PathBuf, CachedJournal>> = Mutex::new(BTreeMap::new());
+
+fn canonical_cache_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let Some(parent) = path.parent()
+        && let Some(file_name) = path.file_name()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    path.to_path_buf()
+}
+
+fn open_cached_journal(
+    path: &Path,
+    create_if_missing: bool,
+) -> Result<Option<Arc<SigningIntentJournal>>, DesktopJournalError> {
+    if !create_if_missing && !path.exists() {
+        let key = canonical_cache_key(path);
+        let mut cache = JOURNAL_CACHE.lock();
+        let _ = cache.remove(&key);
+        return Ok(None);
+    }
+    if create_if_missing {
+        ensure_parent_dir(path)?;
+    }
+
+    let key = canonical_cache_key(path);
+    let current_id = file_identity(path);
+    let mut cache = JOURNAL_CACHE.lock();
+    if let Some(existing) = cache.get(&key)
+        && current_id.is_some()
+        && existing.identity == current_id
+    {
+        return Ok(Some(Arc::clone(&existing.journal)));
+    }
+    // Drop any stale handle BEFORE opening the replacement file so the old redb lock releases.
+    let _ = cache.remove(&key);
+    let journal = Arc::new(SigningIntentJournal::open(path)?);
+    let opened_id = file_identity(path);
+    let _ = cache.insert(
+        key,
+        CachedJournal {
+            identity: opened_id,
+            journal: Arc::clone(&journal),
+        },
+    );
+    Ok(Some(journal))
+}
+
+#[cfg(test)]
+fn evict_cached_journal(path: &Path) {
+    let key = canonical_cache_key(path);
+    let mut cache = JOURNAL_CACHE.lock();
+    let _ = cache.remove(&key);
+}
+
 /// Load all unresolved signing intents from the durable `redb` journal for boot-time recovery.
 ///
-/// Returns an empty list if the journal file does not yet exist.
+/// Returns an empty list if the journal file does not yet exist. Reuses the process-wide cached
+/// [`SigningIntentJournal`] handle so repeated reads issue zero `fdatasync` calls.
 pub fn load_pending_intents(path: &Path) -> Result<Vec<SigningIntentRecord>, DesktopJournalError> {
-    if !path.exists() {
+    let Some(journal) = open_cached_journal(path, false)? else {
         return Ok(Vec::new());
-    }
-    let journal = SigningIntentJournal::open(path)?;
+    };
     Ok(journal.list_pending_intents()?)
 }
 
@@ -107,8 +201,11 @@ pub fn persist_prepared_intent(
     path: &Path,
     record: SigningIntentRecord,
 ) -> Result<SigningIntentRecord, DesktopJournalError> {
-    ensure_parent_dir(path)?;
-    let journal = SigningIntentJournal::open(path)?;
+    let Some(journal) = open_cached_journal(path, true)? else {
+        return Err(DesktopJournalError::Core(JournalError::Storage(
+            String::from("signing journal handle unavailable"),
+        )));
+    };
     Ok(journal.record_prepared(record)?)
 }
 
@@ -118,8 +215,11 @@ pub fn persist_handoff_launched(
     intent_id: &str,
     now_unix_ms: u64,
 ) -> Result<SigningIntentRecord, DesktopJournalError> {
-    ensure_parent_dir(path)?;
-    let journal = SigningIntentJournal::open(path)?;
+    let Some(journal) = open_cached_journal(path, true)? else {
+        return Err(DesktopJournalError::Core(JournalError::Storage(
+            String::from("signing journal handle unavailable"),
+        )));
+    };
     Ok(journal.record_handoff(intent_id, now_unix_ms)?)
 }
 
@@ -129,8 +229,11 @@ pub fn persist_reconciliation(
     intent_id: &str,
     observation: &NonceObservation,
 ) -> Result<(SigningIntentRecord, ReconciliationOutcome), DesktopJournalError> {
-    ensure_parent_dir(path)?;
-    let journal = SigningIntentJournal::open(path)?;
+    let Some(journal) = open_cached_journal(path, true)? else {
+        return Err(DesktopJournalError::Core(JournalError::Storage(
+            String::from("signing journal handle unavailable"),
+        )));
+    };
     Ok(journal.reconcile_nonce_observation(intent_id, observation)?)
 }
 
@@ -243,6 +346,7 @@ mod tests {
             0
         );
 
+        evict_cached_journal(&db_path);
         let _ = fs::remove_dir_all(&dir);
     }
 }

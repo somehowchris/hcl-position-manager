@@ -70,15 +70,28 @@ const SAGA_BY_BOUNDARY_TABLE: TableDefinition<'_, (u32, [u8; 32]), u8> =
 const ACTIVE_SAGAS_INDEX: TableDefinition<'_, &[u8; 32], ()> =
     TableDefinition::new("active_sagas_index");
 
-/// Metadata table tracking secondary index schema version, indexed saga count, and a 128-bit
-/// XOR-homomorphic Keccak-256 fingerprint over all `bridge_sagas` `(saga_id, raw_bytes)` rows so
-/// legacy or rolled-back pre-index writes (including same-cardinality state transitions) are
-/// detected on `open()` without deserializing JSON (`#36`, `C1-07`).
+/// Secondary `redb` index mapping every non-strictly-terminal saga ID (all active states plus
+/// resumable `NeedsManualRelay` and `RecoverableCustodyHold`) to the low 64 bits of its
+/// `saga_row_fingerprint`. Warm `open()` verifies every live/resumable entry directly against raw
+/// `bridge_sagas` bytes in `O(K_live)` without scanning historical terminal rows, guaranteeing
+/// detection of same-cardinality older-writer transitions (e.g. `CreditReserved ->
+/// PostAsyncApproved`, `RecoverableCustodyHold -> PostAsyncApproved`).
+const LIVE_SAGAS_FP_INDEX: TableDefinition<'_, &[u8; 32], u64> =
+    TableDefinition::new("live_sagas_fp_index");
+
+/// Metadata table tracking secondary index schema version, indexed primary table counts
+/// (`bridge_sagas`, `receipt_res`, `submission_claims`), and a 128-bit XOR-homomorphic Keccak-256
+/// fingerprint over all `bridge_sagas` `(saga_id, raw_bytes)` rows. Warm `open()` validates all
+/// counts/schema markers in `O(1)` and live/resumable row fingerprints in `O(K_live)` without
+/// scanning historical terminal rows; full 128-bit table-wide fingerprint integrity is audited by
+/// [`CrossChainSagaStore::verify_store_invariants`] (`#36`).
 const SAGA_META_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("saga_meta");
 
 const CURRENT_INDEX_SCHEMA_VERSION: u64 = 1;
 const META_INDEX_VERSION_KEY: &str = "secondary_index_version";
 const META_INDEXED_SAGA_COUNT_KEY: &str = "indexed_saga_count";
+const META_INDEXED_RECEIPT_COUNT_KEY: &str = "indexed_receipt_count";
+const META_INDEXED_CLAIM_COUNT_KEY: &str = "indexed_claim_count";
 const META_INDEX_FP_LO_KEY: &str = "indexed_sagas_fp_lo";
 const META_INDEX_FP_HI_KEY: &str = "indexed_sagas_fp_hi";
 const SAGA_STATE_TAG_POST_ASYNC_APPROVED: u8 = 9;
@@ -178,6 +191,18 @@ impl SagaState {
                 | Self::SourceFailed
                 | Self::DuplicateSuperseded
                 | Self::NeedsManualRelay
+        )
+    }
+
+    /// Returns `true` iff this state has zero outgoing transitions in `CrossChainSaga.tla`.
+    ///
+    /// Unlike [`Self::is_terminal_or_custody_safe`], `NeedsManualRelay` and
+    /// `RecoverableCustodyHold` remain resumable and stay tracked in `live_sagas_fp_index`.
+    #[must_use]
+    pub const fn is_strictly_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Settled | Self::Refunded | Self::SourceFailed | Self::DuplicateSuperseded
         )
     }
 }
@@ -928,8 +953,10 @@ impl CrossChainSagaStore {
     /// Opens or creates a durable [`CrossChainSagaStore`] at `path` and ensures all primary and
     /// secondary index tables are initialized with [`Durability::Immediate`].
     ///
-    /// Existing up-to-date stores open strictly in `O(1)` read-only mode (zero write transactions);
-    /// legacy pre-index stores backfill secondary indexes once in `O(N)` on first open (`#36`).
+    /// Existing up-to-date stores open strictly in read-only mode (zero write transactions),
+    /// verifying metadata/table counts in `O(1)` and live/resumable saga row fingerprints in
+    /// `O(K_live)` without scanning terminal historical rows; legacy or drifted pre-index stores
+    /// backfill secondary indexes once atomically on open (`#36`).
     ///
     /// # Errors
     ///
@@ -1817,6 +1844,7 @@ impl CrossChainSagaStore {
             }
             ensure_no_unexpired_submission_claim(
                 &mut claims,
+                &mut indexes.meta,
                 req.saga_id,
                 saga.state,
                 "approve_post_async",
@@ -2142,6 +2170,7 @@ impl CrossChainSagaStore {
                     })?;
                 out.push(claim);
             }
+            sync_indexed_claim_count_in_txn(&write_txn, &claims)?;
             out
         };
         self.commit_write(write_txn)?;
@@ -2888,6 +2917,17 @@ impl CrossChainSagaStore {
                 let _ = claims.remove(&saga_id.0).map_err(|e| {
                     BridgeError::Storage(format!("submission_claims remove failed: {e}"))
                 })?;
+                let claims_len = claims.len().map_err(|e| {
+                    BridgeError::Storage(format!("submission_claims len failed: {e}"))
+                })?;
+                let mut meta = write_txn
+                    .open_table(SAGA_META_TABLE)
+                    .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
+                let _ = meta
+                    .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                    .map_err(|e| {
+                        BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                    })?;
             }
         }
         self.commit_write(write_txn)
@@ -2968,6 +3008,7 @@ impl CrossChainSagaStore {
             }
             ensure_no_unexpired_submission_claim(
                 &mut claims,
+                &mut indexes.meta,
                 saga_id,
                 rec.state,
                 "enter_recoverable_custody_hold",
@@ -3112,6 +3153,15 @@ impl CrossChainSagaStore {
             let _ = claims.remove(&saga_id.0).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims remove failed: {e}"))
             })?;
+            let claims_len = claims
+                .len()
+                .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+            let _ = indexes
+                .meta
+                .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                .map_err(|e| {
+                    BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                })?;
             saga
         };
 
@@ -3215,6 +3265,15 @@ impl CrossChainSagaStore {
             let _ = claims.remove(&saga_id.0).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims remove failed: {e}"))
             })?;
+            let claims_len = claims
+                .len()
+                .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+            let _ = indexes
+                .meta
+                .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                .map_err(|e| {
+                    BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                })?;
             saga
         };
         self.commit_write(write_txn)?;
@@ -3385,11 +3444,15 @@ impl CrossChainSagaStore {
         let active_tbl = read_txn
             .open_table(ACTIVE_SAGAS_INDEX)
             .map_err(|e| BridgeError::Storage(format!("open active_sagas_index failed: {e}")))?;
+        let live_fp_tbl = read_txn
+            .open_table(LIVE_SAGAS_FP_INDEX)
+            .map_err(|e| BridgeError::Storage(format!("open live_sagas_fp_index failed: {e}")))?;
         let meta_tbl = read_txn
             .open_table(SAGA_META_TABLE)
             .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
 
         let mut sagas: BTreeMap<B256, SagaRecord> = BTreeMap::new();
+        let mut expected_live_fps: BTreeMap<B256, u64> = BTreeMap::new();
         let mut computed_fp_lo = 0u64;
         let mut computed_fp_hi = 0u64;
         for row in sagas_tbl
@@ -3403,6 +3466,9 @@ impl CrossChainSagaStore {
             computed_fp_hi ^= row_hi;
             let rec: SagaRecord = serde_json::from_slice(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt saga: {e}")))?;
+            if !rec.state.is_strictly_terminal() {
+                let _ = expected_live_fps.insert(rec.saga_id, row_lo);
+            }
             sagas.insert(rec.saga_id, rec);
         }
 
@@ -3419,6 +3485,7 @@ impl CrossChainSagaStore {
             receipts.insert(rec.receipt_key, rec);
         }
 
+        let mut claims_count = 0u64;
         for row in claims_tbl
             .iter()
             .map_err(|e| BridgeError::Storage(format!("submission_claims iter failed: {e}")))?
@@ -3428,6 +3495,7 @@ impl CrossChainSagaStore {
             let claim: ActiveSubmissionClaimRecord = serde_json::from_slice(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims: {e}")))?;
             audit_submission_claim_row(&claim, &sagas)?;
+            claims_count = claims_count.saturating_add(1);
         }
 
         let mut claimed_receipt_owners: BTreeMap<B256, B256> = BTreeMap::new();
@@ -3435,22 +3503,20 @@ impl CrossChainSagaStore {
             audit_saga_row(saga, &receipts, &mut claimed_receipt_owners)?;
         }
 
-        audit_secondary_indexes(&sagas, &by_boundary_tbl, &active_tbl)?;
-        let stored_fp_lo = meta_tbl
-            .get(META_INDEX_FP_LO_KEY)
-            .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
-            .map(|v| v.value());
-        let stored_fp_hi = meta_tbl
-            .get(META_INDEX_FP_HI_KEY)
-            .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
-            .map(|v| v.value());
-        if stored_fp_lo != Some(computed_fp_lo) || stored_fp_hi != Some(computed_fp_hi) {
-            return Err(BridgeError::Storage(
-                "saga_meta index fingerprint disagrees with primary bridge_sagas rows".to_owned(),
-            ));
-        }
-
-        Ok(())
+        audit_secondary_indexes(
+            &sagas,
+            &expected_live_fps,
+            &by_boundary_tbl,
+            &active_tbl,
+            &live_fp_tbl,
+        )?;
+        audit_saga_meta(
+            &meta_tbl,
+            u64::try_from(receipts.len()).ok(),
+            claims_count,
+            computed_fp_lo,
+            computed_fp_hi,
+        )
     }
 
     fn mutate_saga<F>(&self, saga_id: B256, f: F) -> Result<SagaRecord, BridgeError>
@@ -3531,11 +3597,13 @@ fn validate_create_saga_request(req: &CreateSagaRequest) -> Result<(), BridgeErr
 
 type SagaBoundaryWriteTable<'txn> = redb::Table<'txn, (u32, [u8; 32]), u8>;
 type ActiveSagasWriteTable<'txn> = redb::Table<'txn, &'static [u8; 32], ()>;
+type LiveSagasFpWriteTable<'txn> = redb::Table<'txn, &'static [u8; 32], u64>;
 type SagaMetaWriteTable<'txn> = redb::Table<'txn, &'static str, u64>;
 
 struct SagaIndexWriteTables<'txn> {
     by_boundary: SagaBoundaryWriteTable<'txn>,
     active_index: ActiveSagasWriteTable<'txn>,
+    live_fp_index: LiveSagasFpWriteTable<'txn>,
     meta: SagaMetaWriteTable<'txn>,
 }
 
@@ -3548,12 +3616,16 @@ fn open_write_secondary_indexes(
     let active_index = write_txn
         .open_table(ACTIVE_SAGAS_INDEX)
         .map_err(|e| BridgeError::Storage(format!("open active_sagas_index failed: {e}")))?;
+    let live_fp_index = write_txn
+        .open_table(LIVE_SAGAS_FP_INDEX)
+        .map_err(|e| BridgeError::Storage(format!("open live_sagas_fp_index failed: {e}")))?;
     let meta = write_txn
         .open_table(SAGA_META_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
     Ok(SagaIndexWriteTables {
         by_boundary,
         active_index,
+        live_fp_index,
         meta,
     })
 }
@@ -3590,11 +3662,14 @@ fn put_saga_and_sync_indexes(
     let prev_raw = sagas
         .insert(&rec.saga_id.0, bytes)
         .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+    let (new_lo, new_hi) = saga_row_fingerprint(&rec.saga_id.0, bytes);
     sync_saga_indexes(
         &mut indexes.by_boundary,
         &mut indexes.active_index,
+        &mut indexes.live_fp_index,
         prev_boundary_and_state,
         rec,
+        new_lo,
     )?;
     let mut fp_lo = indexes
         .meta
@@ -3611,7 +3686,6 @@ fn put_saga_and_sync_indexes(
         fp_lo ^= old_lo;
         fp_hi ^= old_hi;
     }
-    let (new_lo, new_hi) = saga_row_fingerprint(&rec.saga_id.0, bytes);
     fp_lo ^= new_lo;
     fp_hi ^= new_hi;
     let _ = indexes
@@ -3646,13 +3720,21 @@ fn check_needs_index_init_or_backfill(
     let Some(sagas) = open_optional_read_table(read_txn, BRIDGE_SAGAS_TABLE)? else {
         return Ok(true);
     };
-    if open_optional_read_table(read_txn, RECEIPT_RES_TABLE)?.is_none()
-        || open_optional_read_table(read_txn, SUBMISSION_CLAIMS_TABLE)?.is_none()
-        || open_optional_read_table(read_txn, SAGA_BY_BOUNDARY_TABLE)?.is_none()
-        || open_optional_read_table(read_txn, ACTIVE_SAGAS_INDEX)?.is_none()
-    {
+    let Some(receipt_res) = open_optional_read_table(read_txn, RECEIPT_RES_TABLE)? else {
         return Ok(true);
-    }
+    };
+    let Some(claims) = open_optional_read_table(read_txn, SUBMISSION_CLAIMS_TABLE)? else {
+        return Ok(true);
+    };
+    let Some(by_boundary) = open_optional_read_table(read_txn, SAGA_BY_BOUNDARY_TABLE)? else {
+        return Ok(true);
+    };
+    let Some(active_index) = open_optional_read_table(read_txn, ACTIVE_SAGAS_INDEX)? else {
+        return Ok(true);
+    };
+    let Some(live_fp_index) = open_optional_read_table(read_txn, LIVE_SAGAS_FP_INDEX)? else {
+        return Ok(true);
+    };
     let Some(meta) = open_optional_read_table(read_txn, SAGA_META_TABLE)? else {
         return Ok(true);
     };
@@ -3673,37 +3755,74 @@ fn check_needs_index_init_or_backfill(
     if !count_ok {
         return Ok(true);
     }
-    let Some(stored_fp_lo) = meta
+    let receipt_len = receipt_res
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("receipt_res len failed: {e}")))?;
+    let receipt_count_ok = meta
+        .get(META_INDEXED_RECEIPT_COUNT_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count read failed: {e}")))?
+        .is_some_and(|v| v.value() == receipt_len);
+    if !receipt_count_ok {
+        return Ok(true);
+    }
+    let claims_len = claims
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+    let claim_count_ok = meta
+        .get(META_INDEXED_CLAIM_COUNT_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count read failed: {e}")))?
+        .is_some_and(|v| v.value() == claims_len);
+    if !claim_count_ok {
+        return Ok(true);
+    }
+    let has_fp = meta
         .get(META_INDEX_FP_LO_KEY)
         .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
-        .map(|v| v.value())
-    else {
+        .is_some()
+        && meta
+            .get(META_INDEX_FP_HI_KEY)
+            .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
+            .is_some();
+    if !has_fp {
         return Ok(true);
-    };
-    let Some(stored_fp_hi) = meta
-        .get(META_INDEX_FP_HI_KEY)
-        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
-        .map(|v| v.value())
-    else {
-        return Ok(true);
-    };
-
-    // Verify 128-bit content fingerprint over raw `(saga_id, bytes)` rows without JSON parsing
-    // so pre-index writers that mutate saga states without changing row count are always detected.
-    let mut fp_lo = 0u64;
-    let mut fp_hi = 0u64;
-    for row in sagas
-        .iter()
-        .map_err(|e| BridgeError::Storage(format!("bridge_sagas fingerprint iter failed: {e}")))?
-    {
-        let (k, v) = row.map_err(|e| {
-            BridgeError::Storage(format!("bridge_sagas fingerprint row failed: {e}"))
-        })?;
-        let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
-        fp_lo ^= row_lo;
-        fp_hi ^= row_hi;
     }
-    Ok(fp_lo != stored_fp_lo || fp_hi != stored_fp_hi)
+    let active_len = active_index
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("active_sagas_index len failed: {e}")))?;
+    let by_boundary_len = by_boundary
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("saga_by_boundary len failed: {e}")))?;
+    let live_fp_len = live_fp_index
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index len failed: {e}")))?;
+    if active_len != by_boundary_len || live_fp_len < active_len {
+        return Ok(true);
+    }
+
+    // Verify the exact row fingerprint of every live/resumable saga (`O(K_live)`, skipping all
+    // strictly terminal historical rows). Because strictly terminal states (`Settled`, `Refunded`,
+    // `SourceFailed`, `DuplicateSuperseded`) have zero outgoing transitions, any pre-index writer
+    // mutation — including same-cardinality transitions like `CreditReserved -> PostAsyncApproved`
+    // or `RecoverableCustodyHold -> PostAsyncApproved` — flips at least one live/resumable row's
+    // fingerprint and triggers atomic backfill.
+    for row in live_fp_index
+        .iter()
+        .map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index iter failed: {e}")))?
+    {
+        let (k, expected_lo) =
+            row.map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index row failed: {e}")))?;
+        let Some(raw_saga) = sagas
+            .get(k.value())
+            .map_err(|e| BridgeError::Storage(format!("bridge_sagas live lookup failed: {e}")))?
+        else {
+            return Ok(true);
+        };
+        let (actual_lo, _) = saga_row_fingerprint(k.value(), raw_saga.value());
+        if actual_lo != expected_lo.value() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), BridgeError> {
@@ -3713,14 +3832,17 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
     let _ = write_txn
         .delete_table(ACTIVE_SAGAS_INDEX)
         .map_err(|e| BridgeError::Storage(format!("delete active_sagas_index failed: {e}")))?;
+    let _ = write_txn
+        .delete_table(LIVE_SAGAS_FP_INDEX)
+        .map_err(|e| BridgeError::Storage(format!("delete live_sagas_fp_index failed: {e}")))?;
 
     let sagas = write_txn
         .open_table(BRIDGE_SAGAS_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
-    let _ = write_txn
+    let receipt_res = write_txn
         .open_table(RECEIPT_RES_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
-    let _ = write_txn
+    let claims = write_txn
         .open_table(SUBMISSION_CLAIMS_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
     let mut by_boundary = write_txn
@@ -3729,6 +3851,9 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
     let mut active_index = write_txn
         .open_table(ACTIVE_SAGAS_INDEX)
         .map_err(|e| BridgeError::Storage(format!("open active_sagas_index failed: {e}")))?;
+    let mut live_fp_index = write_txn
+        .open_table(LIVE_SAGAS_FP_INDEX)
+        .map_err(|e| BridgeError::Storage(format!("open live_sagas_fp_index failed: {e}")))?;
     let mut meta = write_txn
         .open_table(SAGA_META_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
@@ -3748,17 +3873,36 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
         let rec: SagaRecord = serde_json::from_slice(v.value()).map_err(|e| {
             BridgeError::Storage(format!("corrupt saga record during backfill: {e}"))
         })?;
-        sync_saga_indexes(&mut by_boundary, &mut active_index, None, &rec)?;
+        sync_saga_indexes(
+            &mut by_boundary,
+            &mut active_index,
+            &mut live_fp_index,
+            None,
+            &rec,
+            row_lo,
+        )?;
         indexed_count = indexed_count
             .checked_add(1)
             .ok_or_else(|| BridgeError::Storage("indexed_count overflow".to_owned()))?;
     }
+    let receipt_count = receipt_res
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("receipt_res len failed: {e}")))?;
+    let claim_count = claims
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
     let _ = meta
         .insert(META_INDEX_VERSION_KEY, CURRENT_INDEX_SCHEMA_VERSION)
         .map_err(|e| BridgeError::Storage(format!("saga_meta version insert failed: {e}")))?;
     let _ = meta
         .insert(META_INDEXED_SAGA_COUNT_KEY, indexed_count)
         .map_err(|e| BridgeError::Storage(format!("saga_meta count insert failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEXED_RECEIPT_COUNT_KEY, receipt_count)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count insert failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEXED_CLAIM_COUNT_KEY, claim_count)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}")))?;
     let _ = meta
         .insert(META_INDEX_FP_LO_KEY, fp_lo)
         .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo insert failed: {e}")))?;
@@ -3771,9 +3915,20 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
 fn sync_saga_indexes(
     by_boundary: &mut redb::Table<'_, (u32, [u8; 32]), u8>,
     active_index: &mut redb::Table<'_, &[u8; 32], ()>,
+    live_fp_index: &mut redb::Table<'_, &[u8; 32], u64>,
     prev_boundary_and_state: Option<(BoundaryId, SagaState)>,
     rec: &SagaRecord,
+    row_fp_lo: u64,
 ) -> Result<(), BridgeError> {
+    if rec.state.is_strictly_terminal() {
+        let _ = live_fp_index
+            .remove(&rec.saga_id.0)
+            .map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index remove failed: {e}")))?;
+    } else {
+        let _ = live_fp_index
+            .insert(&rec.saga_id.0, row_fp_lo)
+            .map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index insert failed: {e}")))?;
+    }
     if let Some((prev_boundary, prev_state)) = prev_boundary_and_state {
         if prev_boundary != rec.boundary_id && !prev_state.is_terminal_or_custody_safe() {
             let _ = by_boundary
@@ -3859,14 +4014,17 @@ where
     Ok(claim)
 }
 
-fn audit_secondary_indexes<B, A>(
+fn audit_secondary_indexes<B, A, L>(
     sagas: &BTreeMap<B256, SagaRecord>,
+    expected_live_fps: &BTreeMap<B256, u64>,
     by_boundary_tbl: &B,
     active_tbl: &A,
+    live_fp_tbl: &L,
 ) -> Result<(), BridgeError>
 where
     B: ReadableTable<(u32, [u8; 32]), u8>,
     A: ReadableTable<&'static [u8; 32], ()>,
+    L: ReadableTable<&'static [u8; 32], u64>,
 {
     let mut expected_active: BTreeSet<B256> = BTreeSet::new();
     let mut expected_by_boundary: BTreeMap<(u32, [u8; 32]), u8> = BTreeMap::new();
@@ -3910,6 +4068,60 @@ where
         ));
     }
 
+    let mut actual_live_fps: BTreeMap<B256, u64> = BTreeMap::new();
+    for row in live_fp_tbl
+        .iter()
+        .map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index iter failed: {e}")))?
+    {
+        let (k, v) =
+            row.map_err(|e| BridgeError::Storage(format!("live_sagas_fp_index row error: {e}")))?;
+        let _ = actual_live_fps.insert(B256::from(*k.value()), v.value());
+    }
+    if actual_live_fps != *expected_live_fps {
+        return Err(BridgeError::Storage(
+            "live_sagas_fp_index disagrees with live/resumable bridge_sagas rows".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn audit_saga_meta<M>(
+    meta_tbl: &M,
+    expected_receipts: Option<u64>,
+    expected_claims: u64,
+    computed_fp_lo: u64,
+    computed_fp_hi: u64,
+) -> Result<(), BridgeError>
+where
+    M: ReadableTable<&'static str, u64>,
+{
+    let stored_receipt_count = meta_tbl
+        .get(META_INDEXED_RECEIPT_COUNT_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count read failed: {e}")))?
+        .map(|v| v.value());
+    let stored_claim_count = meta_tbl
+        .get(META_INDEXED_CLAIM_COUNT_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count read failed: {e}")))?
+        .map(|v| v.value());
+    if stored_receipt_count != expected_receipts || stored_claim_count != Some(expected_claims) {
+        return Err(BridgeError::Storage(
+            "saga_meta indexed receipt/claim counts disagree with primary tables".to_owned(),
+        ));
+    }
+    let stored_fp_lo = meta_tbl
+        .get(META_INDEX_FP_LO_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
+        .map(|v| v.value());
+    let stored_fp_hi = meta_tbl
+        .get(META_INDEX_FP_HI_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
+        .map(|v| v.value());
+    if stored_fp_lo != Some(computed_fp_lo) || stored_fp_hi != Some(computed_fp_hi) {
+        return Err(BridgeError::Storage(
+            "saga_meta index fingerprint disagrees with primary bridge_sagas rows".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -4470,6 +4682,22 @@ where
     Ok(rec)
 }
 
+fn sync_indexed_claim_count_in_txn(
+    write_txn: &redb::WriteTransaction,
+    claims: &redb::Table<'_, &[u8; 32], &[u8]>,
+) -> Result<(), BridgeError> {
+    let claims_len = claims
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+    let mut meta = write_txn
+        .open_table(SAGA_META_TABLE)
+        .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}")))?;
+    Ok(())
+}
+
 fn validate_active_submission_claim<T>(
     saga: &SagaRecord,
     receipt_res: &T,
@@ -4545,6 +4773,7 @@ where
 
 fn ensure_no_unexpired_submission_claim(
     claims: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    meta: &mut redb::Table<'_, &str, u64>,
     saga_id: B256,
     current_state: SagaState,
     attempted: &'static str,
@@ -4574,6 +4803,14 @@ fn ensure_no_unexpired_submission_claim(
         let _ = claims
             .remove(&saga_id.0)
             .map_err(|e| BridgeError::Storage(format!("submission_claims remove failed: {e}")))?;
+        let claims_len = claims
+            .len()
+            .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+        let _ = meta
+            .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+            .map_err(|e| {
+                BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+            })?;
     }
     Ok(())
 }
@@ -5394,6 +5631,13 @@ fn claim_vacant_receipt_cas(
     receipt_res
         .insert(&arrival.receipt_key().0, res_bytes.as_slice())
         .map_err(|e| BridgeError::Storage(format!("receipt_res insert failed: {e}")))?;
+    let receipt_count = receipt_res
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("receipt_res len failed: {e}")))?;
+    let _ = indexes
+        .meta
+        .insert(META_INDEXED_RECEIPT_COUNT_KEY, receipt_count)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count insert failed: {e}")))?;
 
     let prev = (saga.boundary_id, saga.state);
     saga.state = SagaState::CreditReserved;
@@ -5638,5 +5882,271 @@ mod write_epoch_tests {
             e3,
             "subsequent reads must keep write_epoch constant"
         );
+    }
+}
+
+#[cfg(test)]
+mod rollback_drift_tests {
+    use alloy_primitives::address;
+
+    use super::*;
+
+    const TEST_SENDER: Address = address!("0x1111111111111111111111111111111111111111");
+    const TEST_RECIPIENT: Address = address!("0x2222222222222222222222222222222222222222");
+    const TEST_SRC_EMITTER: Address = address!("0x3333333333333333333333333333333333333333");
+    const TEST_DST_EMITTER: Address = address!("0x4444444444444444444444444444444444444444");
+    const TEST_DST_TOKEN: Address = address!("0x5555555555555555555555555555555555555555");
+
+    fn build_saga_record(
+        saga_id: B256,
+        boundary_id: BoundaryId,
+        state: SagaState,
+        receipt_key: Option<B256>,
+    ) -> SagaRecord {
+        let reserved = receipt_key.is_some();
+        SagaRecord {
+            schema_version: CURRENT_SAGA_SCHEMA_VERSION,
+            saga_id,
+            boundary_id,
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            pre_async_executed: false,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_src_emitter: TEST_SRC_EMITTER,
+            expected_dst_asset: AssetId::erc20(Chain::Base, TEST_DST_TOKEN),
+            expected_dst_emitter: TEST_DST_EMITTER,
+            expected_source_bridge_id: None,
+            source_receipt_verified: true,
+            amount_in: U256::from(10_000_000u64),
+            min_amount_out: U256::from(9_900_000u64),
+            fill_deadline_unix_secs: 2_000,
+            sla_timeout_unix_secs: 3_000,
+            state,
+            source_exec_id: Some(ExecutionId(B256::repeat_byte(0x11))),
+            source_nonce_lease_digest: Some(B256::repeat_byte(0x22)),
+            source_tx_hash: Some(B256::repeat_byte(0x33)),
+            source_block_hash: Some(B256::repeat_byte(0x44)),
+            source_block_number: Some(21_000_000),
+            observed_receipt_key: receipt_key,
+            observed_dst_block_hash: reserved.then_some(B256::repeat_byte(0x55)),
+            observed_dst_block_number: reserved.then_some(64_000_000),
+            reserved_receipt_key: receipt_key,
+            reserve_count: u32::from(reserved),
+            verified_delivered_amount: if reserved {
+                U256::from(9_950_000u64)
+            } else {
+                U256::ZERO
+            },
+            dst_block_hash: reserved.then_some(B256::repeat_byte(0x55)),
+            dst_block_number: reserved.then_some(64_000_000),
+            superseded_by: None,
+            post_async_approval: None,
+            post_async_approval_version: 0,
+            post_async_spent: U256::ZERO,
+            post_async_tx_hash: None,
+            post_async_block_hash: None,
+            post_async_block_number: None,
+            refund_tx_hash: None,
+            status_note: None,
+            created_at_unix_secs: 1_000,
+            updated_at_unix_secs: 1_050,
+        }
+    }
+
+    fn seed_store_with_terminal_history_and_target(
+        path: &Path,
+        terminal_count: u32,
+        target_saga: &SagaRecord,
+        receipt_key: B256,
+    ) {
+        let db = Database::create(path).expect("raw create");
+        let wtxn = db.begin_write().expect("begin write");
+        {
+            let mut sagas = wtxn.open_table(BRIDGE_SAGAS_TABLE).expect("sagas");
+            let mut receipts = wtxn.open_table(RECEIPT_RES_TABLE).expect("receipts");
+            for idx in 0..terminal_count {
+                let id = keccak256([b"hist-term".as_slice(), &idx.to_be_bytes()].concat());
+                let rec = build_saga_record(
+                    id,
+                    BoundaryId(idx.saturating_add(1_000)),
+                    SagaState::SourceFailed,
+                    None,
+                );
+                let bytes = serde_json::to_vec(&rec).expect("encode hist");
+                let _ = sagas.insert(&id.0, bytes.as_slice()).expect("insert hist");
+            }
+            let target_bytes = serde_json::to_vec(target_saga).expect("encode target");
+            let _ = sagas
+                .insert(&target_saga.saga_id.0, target_bytes.as_slice())
+                .expect("insert target");
+            let res = ReceiptReservationRecord {
+                receipt_key,
+                owner_saga_id: target_saga.saga_id,
+                claim_count: 1,
+                protocol: BridgeProtocol::AcrossV3,
+                dst_block_hash: B256::repeat_byte(0x55),
+                dst_block_number: 64_000_000,
+                verified_delivered_amount: U256::from(9_950_000u64),
+                reserved_at_unix_secs: 1_050,
+            };
+            let res_bytes = serde_json::to_vec(&res).expect("encode receipt");
+            let _ = receipts
+                .insert(&receipt_key.0, res_bytes.as_slice())
+                .expect("insert receipt");
+        }
+        wtxn.commit().expect("commit raw seed");
+        drop(db);
+
+        // First open backfills all secondary indexes cleanly (including `live_sagas_fp_index`).
+        let store = CrossChainSagaStore::open(path).expect("initial indexed open");
+        store.verify_store_invariants().expect("initial invariants");
+        let rtxn = store.db.begin_read().expect("read");
+        assert!(
+            !check_needs_index_init_or_backfill(&rtxn).expect("warm check"),
+            "warm store must skip backfill on next open"
+        );
+        assert_eq!(
+            rtxn.open_table(LIVE_SAGAS_FP_INDEX)
+                .expect("live_fp")
+                .len()
+                .expect("len"),
+            1,
+            "strictly terminal historical sagas must not inflate live_sagas_fp_index"
+        );
+    }
+
+    fn simulate_pre_index_approve_in_place(
+        path: &Path,
+        saga_id: B256,
+        exec_id: ExecutionId,
+        spend_amt: U256,
+    ) {
+        let db = Database::open(path).expect("raw open");
+        let wtxn = db.begin_write().expect("raw write");
+        {
+            let mut sagas = wtxn.open_table(BRIDGE_SAGAS_TABLE).expect("sagas");
+            let raw = sagas
+                .get(&saga_id.0)
+                .expect("get")
+                .expect("target exists")
+                .value()
+                .to_vec();
+            let mut saga: SagaRecord = serde_json::from_slice(&raw).expect("decode");
+            saga.post_async_approval_version = saga.post_async_approval_version.saturating_add(1);
+            saga.post_async_approval = Some(PostAsyncApprovalRecord {
+                version: saga.post_async_approval_version,
+                exec_id,
+                spend_amt,
+                expires_at_unix_secs: 1_900,
+                approved_at_unix_secs: 1_100,
+            });
+            saga.state = SagaState::PostAsyncApproved;
+            saga.updated_at_unix_secs = 1_100;
+            let updated = serde_json::to_vec(&saga).expect("encode");
+            let _ = sagas
+                .insert(&saga_id.0, updated.as_slice())
+                .expect("overwrite saga without updating indexes or meta");
+        }
+        wtxn.commit().expect("commit pre-index mutation");
+    }
+
+    #[test]
+    fn reopen_detects_pre_index_credit_reserved_to_post_async_approved_with_unchanged_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rollback_credit_reserved_approve.redb");
+        let saga_id = B256::repeat_byte(0xA1);
+        let receipt_key = B256::repeat_byte(0xB1);
+        let boundary = BoundaryId(88);
+        let exec_id = ExecutionId(B256::repeat_byte(0xE8));
+        let spend = U256::from(9_900_000u64);
+
+        let target = build_saga_record(
+            saga_id,
+            boundary,
+            SagaState::CreditReserved,
+            Some(receipt_key),
+        );
+        seed_store_with_terminal_history_and_target(&path, 500, &target, receipt_key);
+
+        // Simulate a pre-index writer transitioning `CreditReserved -> PostAsyncApproved` in-place
+        // in `bridge_sagas` with ZERO changes to saga/receipt/claim/index cardinalities or meta.
+        simulate_pre_index_approve_in_place(&path, saga_id, exec_id, spend);
+
+        // Verify stale `saga_by_boundary` tag before reopen.
+        {
+            let db = Database::open(&path).expect("raw inspect");
+            let rtxn = db.begin_read().expect("read");
+            let by_boundary = rtxn
+                .open_table(SAGA_BY_BOUNDARY_TABLE)
+                .expect("by_boundary");
+            assert_eq!(
+                by_boundary
+                    .get((boundary.0, saga_id.0))
+                    .expect("get")
+                    .map(|v| v.value()),
+                Some(saga_state_tag(SagaState::CreditReserved)),
+                "stale secondary index must still carry CreditReserved tag before reopen"
+            );
+        }
+
+        // Reopen MUST detect the live-row fingerprint drift, rebuild indexes, and surface the
+        // approved saga through `find_unique_approved_saga_for_boundary` / boundary verification!
+        let reopened = CrossChainSagaStore::open(&path).expect("reopen detects drift");
+        reopened
+            .verify_store_invariants()
+            .expect("rebuilt store satisfies all invariants");
+        let verified = reopened
+            .verify_live_post_async_boundary(boundary, exec_id, spend, 1_120)
+            .expect("approved saga must be found via rebuilt saga_by_boundary index");
+        assert_eq!(verified.saga_id, saga_id);
+        assert_eq!(verified.boundary_id, boundary);
+        assert_eq!(
+            reopened.load_saga(saga_id).expect("load").map(|s| s.state),
+            Some(SagaState::PostAsyncApproved)
+        );
+
+        // Subsequent warm open takes the fast read-only path (zero backfill needed).
+        let rtxn = reopened.db.begin_read().expect("read");
+        assert!(
+            !check_needs_index_init_or_backfill(&rtxn).expect("warm reopen check"),
+            "clean reopened store must stay on fast read-only path"
+        );
+    }
+
+    #[test]
+    fn reopen_detects_pre_index_custody_hold_to_post_async_approved_with_unchanged_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rollback_custody_hold_approve.redb");
+        let saga_id = B256::repeat_byte(0xA2);
+        let receipt_key = B256::repeat_byte(0xB2);
+        let boundary = BoundaryId(89);
+        let exec_id = ExecutionId(B256::repeat_byte(0xE9));
+        let spend = U256::from(9_900_000u64);
+
+        let target = build_saga_record(
+            saga_id,
+            boundary,
+            SagaState::RecoverableCustodyHold,
+            Some(receipt_key),
+        );
+        seed_store_with_terminal_history_and_target(&path, 500, &target, receipt_key);
+
+        // `RecoverableCustodyHold` is absent from `active_sagas_index` and `saga_by_boundary`,
+        // yet MUST remain tracked in `live_sagas_fp_index` so an in-place pre-index transition to
+        // `PostAsyncApproved` is detected on reopen!
+        simulate_pre_index_approve_in_place(&path, saga_id, exec_id, spend);
+
+        let reopened = CrossChainSagaStore::open(&path).expect("reopen detects hold drift");
+        reopened
+            .verify_store_invariants()
+            .expect("rebuilt store satisfies all invariants");
+        assert_eq!(reopened.list_active_sagas().expect("active").len(), 1);
+        let verified = reopened
+            .verify_live_post_async_boundary(boundary, exec_id, spend, 1_120)
+            .expect("re-approved custody-hold saga must be found via rebuilt saga_by_boundary");
+        assert_eq!(verified.saga_id, saga_id);
     }
 }
