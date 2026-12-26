@@ -1,21 +1,21 @@
 //! Transaction settlement for routed swaps. Every backend consumes the same venue and funding
 //! information. Atomic backends check wallet balances relative to in-transaction snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
 
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, ExecutionTarget, MakinaDialect};
+use smallvec::SmallVec;
 
 use super::{
-    EncodedSwapBatch, LegFundingMode, SwapBatchError, SwapBatchLeg, SwapBatchPlan,
+    ApprovalEmissionState, EncodedSwapBatch, LegFundingMode, SwapBatchError, SwapBatchPlan,
     SwapIntermediateCheck, SwapOutputFloor, SwapVenueEncoding, ValidatedBatchLedger, b256_address,
     build_call, build_erc20_approve_call, build_erc20_transfer_call,
-    build_erc20_transfer_from_call, collect_exact_approvals, emit_leg_funding_calls,
-    encode_address_array_tail, encode_route_plan_calls, encode_swap_leg_call, erc20_addr,
-    estimate_lowering_call_calldata_len, index_erc20_approvals, index_permit2_approvals,
-    pinned_dynamic_tail, static_word, validate_plan_invariants,
+    build_erc20_transfer_from_call, collect_exact_approvals, encode_address_array_tail,
+    encode_route_plan_calls, encode_swap_leg_call, erc20_addr, estimate_lowering_call_calldata_len,
+    pinned_dynamic_tail, static_word, validate_plan_invariants, write_abi_u64, write_abi_zero,
 };
 use crate::guard::{
     SnapshotBalanceDeltaCheck, SnapshotMaxSpendCheck, SnapshotPostConditionBundle,
@@ -24,6 +24,7 @@ use crate::guard::{
 };
 use crate::makina::{
     abi_padded_len, require_makina_authorization, verify_makina_program_and_estimate_len,
+    write_abi_address,
 };
 use crate::spec::{
     CallArg, CallArgRole, CallKind, CallList, LoweringCall, LoweringPolicy, LoweringRequest,
@@ -203,7 +204,7 @@ pub fn estimate_swap_batch_envelope(
                     code: DiagCode::E5015,
                 });
             }
-            validate_makina_context(plan, context, policy)?;
+            validate_makina_context(plan.executor, context, policy)?;
             let program = prepare_vm_swap_batch(plan, config)?;
             let size = verify_makina_program_and_estimate_len(
                 CallList::from_slice(&program.calls),
@@ -323,7 +324,7 @@ pub fn lower_swap_batch_to_makina(
     };
     let context = require_makina_authorization(&request)?;
     validate_request(plan, &request, ExecutionTarget::Makina { dialect })?;
-    validate_makina_context(plan, context, policy)?;
+    validate_makina_context(plan.executor, context, policy)?;
     if let MakinaInstructionMetadata::MakinaX { module_address, .. } = &context.metadata
         && *module_address != request.target_address
     {
@@ -410,19 +411,21 @@ pub fn lower_ordered_swap_batches(
             ),
         });
     }
+    if matches!(request.target, ExecutionTarget::Makina { .. }) {
+        let context = require_makina_authorization(&request)?;
+        // `validate_request` already verified `plan.executor == request.executor` for every plan,
+        // so validating the Makina context and paired accounting once before the loop is exact.
+        validate_makina_context(request.executor, context, policy)?;
+        if let MakinaInstructionMetadata::MakinaX { module_address, .. } = &context.metadata
+            && *module_address != request.target_address
+        {
+            return Err(invalid(
+                "MakinaX module does not match the transaction target",
+            ));
+        }
+    }
     let mut terminal_guard = None;
     for (position, plan) in plans.iter().enumerate() {
-        if matches!(request.target, ExecutionTarget::Makina { .. }) {
-            let context = require_makina_authorization(&request)?;
-            validate_makina_context(plan, context, policy)?;
-            if let MakinaInstructionMetadata::MakinaX { module_address, .. } = &context.metadata
-                && *module_address != request.target_address
-            {
-                return Err(invalid(
-                    "MakinaX module does not match the transaction target",
-                ));
-            }
-        }
         let mut program = if vm {
             prepare_vm_swap_batch(plan, config)?
         } else {
@@ -467,7 +470,7 @@ pub fn lower_ordered_swap_batches(
 }
 
 fn validate_makina_context(
-    plan: &SwapBatchPlan<'_>,
+    executor: Address,
     context: &MakinaContext,
     policy: &LoweringPolicy,
 ) -> Result<(), LoweringError> {
@@ -484,7 +487,7 @@ fn validate_makina_context(
             dispatch,
             ..
         } => {
-            if *safe_account != plan.executor {
+            if *safe_account != executor {
                 return Err(invalid("MakinaX Safe does not match the route executor"));
             }
             (*position_id, dispatch, false)
@@ -637,6 +640,7 @@ fn prepare_private(
         &output_floors,
         Some(plan.executor),
         extra_calls,
+        1,
     )?;
     // Only leg-local captures are re-used here. They never become cumulative terminal floors.
     let mut checks = intermediate_checks.into_iter().peekable();
@@ -694,23 +698,32 @@ pub fn prepare_vm_swap_batch(
         min_amount_out: terminal_amount,
         requires_external_guard: true,
     };
-    let (mut calls, mut terminal) =
-        start_atomic_program(plan, config.guard, &[holder_floor], None, 0)?;
     let root = erc20_addr(plan.token_in, 0)?;
-    let mut piped_outputs = BTreeSet::new();
-    for (index, leg) in plan.legs.iter().enumerate() {
-        if leg.token_out != plan.token_out
-            && (leg.venue.output_capture() == SwapOutputCapture::Uint256
-                || config.delta_math.is_some())
-            && can_pipe(plan, index, leg, config.delta_math)?
-        {
-            piped_outputs.insert(erc20_addr(leg.token_out, index)?);
-        }
+    let has_distinct_executor = plan.holder != plan.executor;
+    let pipe_plan = plan_runtime_pipes(plan, config.delta_math, has_distinct_executor)?;
+    let piped_count = pipe_plan.piped_tokens.len();
+    let executor_tokens_len = piped_count.saturating_add(usize::from(has_distinct_executor));
+    let extra_call_cap = plan
+        .legs
+        .len()
+        .saturating_mul(2)
+        .saturating_add(piped_count.saturating_mul(4))
+        .saturating_add(4);
+    let (mut calls, mut terminal) = start_atomic_program(
+        plan,
+        config.guard,
+        &[holder_floor],
+        None,
+        extra_call_cap,
+        executor_tokens_len,
+    )?;
+    if piped_count > 0 {
+        terminal.zeroAllowances.reserve(piped_count);
     }
     // Terminal snapshot checks must bind to the batch-start state. Leg-local captures can
     // overwrite transient slots only for assets without a terminal snapshot check.
-    let mut executor_tokens: Vec<_> = piped_outputs.iter().copied().collect();
-    if plan.holder != plan.executor {
+    let mut executor_tokens = pipe_plan.piped_tokens;
+    if has_distinct_executor {
         executor_tokens.push(root);
     }
     if !executor_tokens.is_empty() {
@@ -721,7 +734,7 @@ pub fn prepare_vm_swap_batch(
                 .map(|token| delta(token, plan.executor, U256::ZERO)),
         );
     }
-    if plan.holder != plan.executor {
+    if has_distinct_executor {
         calls.push(build_erc20_transfer_from_call(
             root,
             plan.holder,
@@ -732,12 +745,10 @@ pub fn prepare_vm_swap_batch(
 
     let (approvals, permit2) =
         collect_exact_approvals(plan.chain, plan.legs, plan.deadline, plan.zero_reset_tokens)?;
-    let approval_map = index_erc20_approvals(&approvals);
-    let permit2_map = index_permit2_approvals(&permit2);
-    let mut emitted_erc20 = BTreeSet::new();
-    let mut emitted_permit2 = BTreeSet::new();
-    let mut selectors = BTreeMap::new();
-    let mut dynamic_amounts = BTreeMap::new();
+    let mut approval_state = ApprovalEmissionState::new(&approvals, &permit2);
+    let mut consumer_source: SmallVec<[Option<usize>; 16]> =
+        SmallVec::with_capacity(plan.legs.len());
+    consumer_source.resize(plan.legs.len(), None);
 
     for (index, leg) in plan.legs.iter().enumerate() {
         let input = erc20_addr(leg.token_in, index)?;
@@ -751,14 +762,13 @@ pub fn prepare_vm_swap_batch(
             plan.executor
         };
         let mut swap = encode_swap_leg_call(index, leg, recipient, plan.executor, plan.deadline)?;
-        let source = dynamic_amounts.remove(&input);
+        let source = consumer_source.get(index).copied().flatten();
         let spender = leg.venue.approval_spender(leg.pool_address);
         if let Some(source) = source {
             replace_amount(&mut swap, source)?;
             if leg.venue.funding_mode() == LegFundingMode::ApproveSpender {
-                let key = (input, spender);
-                let approval = approval_map
-                    .get(&key)
+                let (_, approval) = approval_state
+                    .find_erc20(input, spender)
                     .ok_or_else(|| invalid("missing runtime hop allowance"))?;
                 if approval.requires_zero_reset {
                     calls.push(build_erc20_approve_call(input, spender, U256::ZERO));
@@ -785,20 +795,11 @@ pub fn prepare_vm_swap_batch(
                 });
             }
         } else {
-            emit_leg_funding_calls(
-                leg,
-                input,
-                swap.target,
-                &approval_map,
-                &permit2_map,
-                &mut emitted_erc20,
-                &mut emitted_permit2,
-                &mut selectors,
-                &mut calls,
-            );
+            approval_state.emit_leg_funding_calls(leg, input, swap.target, None, &mut calls);
         }
 
-        let capture_hop = piped_outputs.contains(&output);
+        let target_consumer = pipe_plan.pipe_to_consumer.get(index).copied().flatten();
+        let capture_hop = target_consumer.is_some();
         let local_check = (!is_terminal && leg.venue.requires_external_output_guard()) || forward;
         if local_check && !capture_hop {
             calls.push(snapshot(config.guard, recipient, &[output]));
@@ -837,8 +838,10 @@ pub fn prepare_vm_swap_batch(
         } else {
             swap_index
         };
-        if capture_hop {
-            dynamic_amounts.insert(output, amount);
+        if let Some(consumer_idx) = target_consumer
+            && let Some(slot) = consumer_source.get_mut(consumer_idx)
+        {
+            *slot = Some(amount);
         }
         if forward {
             let mut transfer = build_erc20_transfer_call(output, plan.holder, leg.min_amount_out);
@@ -865,41 +868,189 @@ pub fn prepare_vm_swap_batch(
     Ok(finish_program(calls, config.guard, &terminal))
 }
 
-fn can_pipe(
-    plan: &SwapBatchPlan<'_>,
-    producer: usize,
-    leg: &SwapBatchLeg,
-    math: Option<Address>,
-) -> Result<bool, LoweringError> {
-    if plan
-        .legs
-        .iter()
-        .filter(|other| other.token_out == leg.token_out)
-        .count()
-        != 1
-    {
-        return Ok(false);
+#[derive(Clone, Copy)]
+enum PipeEndpoint {
+    None,
+    One(usize),
+    Many,
+}
+
+impl PipeEndpoint {
+    const fn record(&mut self, index: usize) {
+        *self = match *self {
+            Self::None => Self::One(index),
+            Self::One(_) | Self::Many => Self::Many,
+        };
     }
-    let mut consumers = plan
-        .legs
-        .iter()
-        .enumerate()
-        .filter(|(_, other)| other.token_in == leg.token_out);
-    let Some((index, next)) = consumers.next() else {
-        return Ok(false);
+}
+
+#[derive(Clone, Copy)]
+struct TokenPipeSlot {
+    producer: PipeEndpoint,
+    consumer: PipeEndpoint,
+}
+
+impl TokenPipeSlot {
+    const EMPTY: Self = Self {
+        producer: PipeEndpoint::None,
+        consumer: PipeEndpoint::None,
     };
-    if consumers.next().is_some() || index <= producer || next.amount_in != leg.min_amount_out
-        || (next.venue.funding_mode() == LegFundingMode::ApproveSpender && math.is_none())
-        || !matches!(next.venue.funding_mode(), LegFundingMode::ApproveSpender | LegFundingMode::BurnFromCaller)
-        // Ambient and Carbon encode narrow amounts or nested settlement fields.
-        || matches!(next.venue, SwapVenueEncoding::AmbientCroc { .. }
-            | SwapVenueEncoding::ShiftedDirect { wire_kind: super::ShiftedWireKind::Carbon { .. }, .. }
-            | SwapVenueEncoding::EkuboCore { .. })
+}
+
+struct RuntimePipePlan {
+    pipe_to_consumer: SmallVec<[Option<usize>; 16]>,
+    piped_tokens: Vec<Address>,
+}
+
+#[derive(Clone, Copy)]
+enum PipeDirection {
+    Producer,
+    Consumer,
+}
+
+fn record_small_pipe_endpoint(
+    slots: &mut SmallVec<[(Address, TokenPipeSlot); 16]>,
+    token: Address,
+    index: usize,
+    dir: PipeDirection,
+) {
+    let apply = |slot: &mut TokenPipeSlot| match dir {
+        PipeDirection::Producer => slot.producer.record(index),
+        PipeDirection::Consumer => slot.consumer.record(index),
+    };
+    // Chains most commonly reference the immediately preceding token, so check the tail first.
+    if let Some((last_addr, last_slot)) = slots.last_mut()
+        && *last_addr == token
     {
-        return Ok(false);
+        apply(last_slot);
+        return;
     }
-    let call = encode_swap_leg_call(index, next, plan.executor, plan.executor, plan.deadline)?;
-    Ok(call.args.iter().filter(|arg| is_amount(arg)).count() == 1)
+    if let Some((_, existing)) = slots.iter_mut().find(|(addr, _)| *addr == token) {
+        apply(existing);
+        return;
+    }
+    let mut slot = TokenPipeSlot::EMPTY;
+    apply(&mut slot);
+    slots.push((token, slot));
+}
+
+fn evaluate_pipe_pair(
+    plan: &SwapBatchPlan<'_>,
+    math: Option<Address>,
+    token: Address,
+    slot: TokenPipeSlot,
+    pipe_to_consumer: &mut SmallVec<[Option<usize>; 16]>,
+    piped_tokens: &mut Vec<Address>,
+) {
+    let (PipeEndpoint::One(producer), PipeEndpoint::One(consumer)) = (slot.producer, slot.consumer)
+    else {
+        return;
+    };
+    if consumer <= producer {
+        return;
+    }
+    let (Some(prod_leg), Some(cons_leg)) = (plan.legs.get(producer), plan.legs.get(consumer))
+    else {
+        return;
+    };
+    if (prod_leg.venue.output_capture() != SwapOutputCapture::Uint256 && math.is_none())
+        || cons_leg.amount_in != prod_leg.min_amount_out
+        || !cons_leg.venue.supports_runtime_piped_amount()
+        || (cons_leg.venue.funding_mode() == LegFundingMode::ApproveSpender && math.is_none())
+    {
+        return;
+    }
+    if let Some(entry) = pipe_to_consumer.get_mut(producer) {
+        *entry = Some(consumer);
+    }
+    piped_tokens.push(token);
+}
+
+/// Plans all eligible single-producer -> single-consumer intermediate runtime amount pipes in a
+/// single O(N) pass without throwaway calldata encoding.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single flag reserves one extra slot for the root token snapshot"
+)]
+fn plan_runtime_pipes(
+    plan: &SwapBatchPlan<'_>,
+    math: Option<Address>,
+    reserve_root_slot: bool,
+) -> Result<RuntimePipePlan, LoweringError> {
+    let n = plan.legs.len();
+    let mut pipe_to_consumer: SmallVec<[Option<usize>; 16]> = SmallVec::with_capacity(n);
+    pipe_to_consumer.resize(n, None);
+    if n < 2 {
+        return Ok(RuntimePipePlan {
+            pipe_to_consumer,
+            piped_tokens: Vec::with_capacity(usize::from(reserve_root_slot)),
+        });
+    }
+
+    let mut piped_tokens = Vec::new();
+    if n <= 16 {
+        let mut slots: SmallVec<[(Address, TokenPipeSlot); 16]> = SmallVec::new();
+        for (index, leg) in plan.legs.iter().enumerate() {
+            if leg.token_in != plan.token_in {
+                let in_addr = erc20_addr(leg.token_in, index)?;
+                record_small_pipe_endpoint(&mut slots, in_addr, index, PipeDirection::Consumer);
+            }
+            if leg.token_out != plan.token_out {
+                let out_addr = erc20_addr(leg.token_out, index)?;
+                record_small_pipe_endpoint(&mut slots, out_addr, index, PipeDirection::Producer);
+            }
+        }
+        piped_tokens.reserve(slots.len().saturating_add(usize::from(reserve_root_slot)));
+        for (token, slot) in slots {
+            evaluate_pipe_pair(
+                plan,
+                math,
+                token,
+                slot,
+                &mut pipe_to_consumer,
+                &mut piped_tokens,
+            );
+        }
+    } else {
+        let mut slots: HashMap<Address, TokenPipeSlot> = HashMap::with_capacity(n);
+        for (index, leg) in plan.legs.iter().enumerate() {
+            if leg.token_in != plan.token_in {
+                let in_addr = erc20_addr(leg.token_in, index)?;
+                slots
+                    .entry(in_addr)
+                    .or_insert(TokenPipeSlot::EMPTY)
+                    .consumer
+                    .record(index);
+            }
+            if leg.token_out != plan.token_out {
+                let out_addr = erc20_addr(leg.token_out, index)?;
+                slots
+                    .entry(out_addr)
+                    .or_insert(TokenPipeSlot::EMPTY)
+                    .producer
+                    .record(index);
+            }
+        }
+        piped_tokens.reserve(slots.len().saturating_add(usize::from(reserve_root_slot)));
+        for (token, slot) in slots {
+            evaluate_pipe_pair(
+                plan,
+                math,
+                token,
+                slot,
+                &mut pipe_to_consumer,
+                &mut piped_tokens,
+            );
+        }
+    }
+
+    if piped_tokens.len() > 1 {
+        piped_tokens.sort_unstable();
+    }
+    Ok(RuntimePipePlan {
+        pipe_to_consumer,
+        piped_tokens,
+    })
 }
 
 fn sweep_static_residuals(
@@ -908,11 +1059,9 @@ fn sweep_static_residuals(
     calls: &mut Vec<LoweringCall>,
 ) {
     if plan.executor != plan.holder {
-        for (&token, &amount) in &ledger.remaining_intermediate {
-            if !amount.is_zero() {
-                calls.push(build_erc20_transfer_call(token, plan.holder, amount));
-            }
-        }
+        ledger.for_each_remaining(|token, amount| {
+            calls.push(build_erc20_transfer_call(token, plan.holder, amount));
+        });
     }
 }
 
@@ -991,6 +1140,7 @@ fn start_atomic_program(
     floors: &[SwapOutputFloor],
     leading_root_snapshot_account: Option<Address>,
     extra_call_cap: usize,
+    extra_delta_cap: usize,
 ) -> Result<(Vec<LoweringCall>, SnapshotPostConditionBundle), LoweringError> {
     if plan.deadline == 0 || plan.total_amount_in == U256::MAX {
         return Err(invalid(
@@ -1014,6 +1164,7 @@ fn start_atomic_program(
             account: plan.holder,
             maxSpend: plan.total_amount_in,
         }],
+        snapshotBalanceDeltas: Vec::with_capacity(floors.len().saturating_add(extra_delta_cap)),
         ..SnapshotPostConditionBundle::default()
     };
     for floor in floors {
@@ -1054,26 +1205,24 @@ fn assert_leg_delta(
     check: SwapIntermediateCheck,
 ) -> Result<LoweringCall, LoweringError> {
     let token = erc20_addr(check.token, check.call_index)?;
-    let data = assertSnapshotBalanceDeltasCall {
-        checks: vec![delta(token, check.recipient, check.min_amount_out)],
-    }
-    .abi_encode();
-    Ok(guard_assertion(
-        guard,
-        assertSnapshotBalanceDeltasCall::SELECTOR,
-        &data,
-    ))
-}
-
-fn guard_assertion(guard: Address, selector: [u8; 4], data: &[u8]) -> LoweringCall {
-    let tail = data.get(36..).map_or_default(Bytes::copy_from_slice);
+    // Single-buffer ABI encoding of 1-element `SnapshotBalanceDeltaCheck[]` dynamic tail
+    // (5 words = 160 bytes): len=1, token, account, minIncrease, maxDecrease=0.
+    let mut tail = Vec::with_capacity(160);
+    write_abi_u64(&mut tail, 1);
+    write_abi_address(&mut tail, token);
+    write_abi_address(&mut tail, check.recipient);
+    tail.extend_from_slice(&check.min_amount_out.to_be_bytes::<32>());
+    write_abi_zero(&mut tail);
     let mut call = build_call(
         guard,
-        selector,
-        vec![pinned_dynamic_tail(tail, CallArgRole::GenericStaticWord)],
+        assertSnapshotBalanceDeltasCall::SELECTOR,
+        vec![pinned_dynamic_tail(
+            Bytes::from(tail),
+            CallArgRole::GenericStaticWord,
+        )],
     );
     call.call_kind = CallKind::StaticCall;
-    call
+    Ok(call)
 }
 
 fn finish_program(
@@ -1110,5 +1259,816 @@ fn finish_program(
             codehash_pin_count: 0,
             slot_bindings: Vec::new(),
         },
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests combine ? propagation with assert_eq! diagnostics"
+)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alloy_primitives::{B256, address};
+    use hpm_domain::{AssetId, BlockRef, Chain, ProgramId};
+
+    use super::*;
+    use crate::swap_batch::{CurveLiquidityAbi, SwapBatchLeg, encode_lowering_call_calldata};
+    use crate::{
+        AtomicityRequirement, DebtPositionKind, LoweringPolicy, MakinaInstructionType,
+        MakinaPairedAccounting, MakinaSwapOrderSpec, PostConditionGuardPolicy,
+        SafeErc20ReturnPolicy, WeirollDialect, compile_weiroll_program_for_dialect,
+        compute_makina_core_v2_leaf, compute_makina_leaf, compute_slot_index_bitmap,
+        hash_sorted_pair,
+    };
+
+    const HOLDER: Address = address!("1111111111111111111111111111111111111111");
+    const EXECUTOR: Address = address!("5555555555555555555555555555555555555555");
+    const GUARD: Address = Address::repeat_byte(0x9a);
+    const MATH: Address = Address::repeat_byte(0x9b);
+    const DEADLINE: u64 = 1_900_000_000;
+
+    fn addr_seed(seed: u32) -> Address {
+        let mut b = [0u8; 20];
+        if let Some(first) = b.first_mut() {
+            *first = 0x30;
+        }
+        if let Some(tail) = b.get_mut(16..20) {
+            tail.copy_from_slice(&seed.to_be_bytes());
+        }
+        Address::from(b)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 6-, 64-, and 256-leg runtime piping chains and snapshot ordering"
+    )]
+    #[test]
+    fn runtime_piping_chains_6_64_256_and_snapshot_ordering() -> Result<(), String> {
+        let chain = Chain::EthereumMainnet;
+        let router_v3 = address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45");
+        let router_v2 = address!("7a250d5630B4cF539739dF2C5dAcb4c659F2488D");
+        let router_woofi = address!("4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7");
+        let zero_reset = BTreeSet::new();
+        let config = SwapVmConfig {
+            guard: GUARD,
+            delta_math: Some(MATH),
+        };
+
+        for chain_len in [6usize, 64usize, 256usize] {
+            // Assign intermediate token addresses in descending order so we also verify
+            // `plan_runtime_pipes` restores strictly ascending `Address` snapshot order.
+            let mut legs = Vec::with_capacity(chain_len);
+            let mut amount = U256::from(10_000_000u64);
+            for i in 0..chain_len {
+                let in_seed = u32::try_from(10_000usize.saturating_sub(i))
+                    .map_err(|_| "seed overflow".to_owned())?;
+                let out_seed = in_seed.saturating_sub(1);
+                let min_out = amount.saturating_sub(U256::from(10u64));
+                let venue = match i % 3 {
+                    0 => SwapVenueEncoding::UniV3 {
+                        router: router_v3,
+                        fee_ppm: 500,
+                        has_deadline: false,
+                    },
+                    1 => SwapVenueEncoding::UniV2 { router: router_v2 },
+                    _ => SwapVenueEncoding::WooFiRouter {
+                        router: router_woofi,
+                    },
+                };
+                legs.push(SwapBatchLeg {
+                    pool_address: addr_seed(50_000u32.saturating_add(out_seed)),
+                    token_in: AssetId::erc20(chain, addr_seed(in_seed)),
+                    token_out: AssetId::erc20(chain, addr_seed(out_seed)),
+                    amount_in: amount,
+                    min_amount_out: min_out,
+                    venue,
+                });
+                amount = min_out;
+            }
+            let first = legs.first().ok_or_else(|| "empty legs".to_owned())?;
+            let last = legs.last().ok_or_else(|| "empty legs".to_owned())?;
+            let plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: EXECUTOR,
+                token_in: first.token_in,
+                token_out: last.token_out,
+                total_amount_in: first.amount_in,
+                deadline: DEADLINE,
+                legs: &legs,
+                zero_reset_tokens: &zero_reset,
+            };
+
+            let program = prepare_vm_swap_batch(&plan, config)
+                .map_err(|e| format!("prepare_vm({chain_len}): {e}"))?;
+
+            // Every leg 1..chain_len must be wired via `RuntimeReturn` with `from_call_index < idx`.
+            let piped_swaps = program
+                .calls
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    (c.target == router_v3 || c.target == router_v2 || c.target == router_woofi)
+                        && c.args.iter().any(|a| {
+                            matches!(
+                                a,
+                                CallArg::RuntimeReturn {
+                                    role: CallArgRole::BoundedAmount,
+                                    ..
+                                }
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(piped_swaps.len(), chain_len.saturating_sub(1));
+            for (call_idx, call) in piped_swaps {
+                for arg in &call.args {
+                    if let CallArg::RuntimeReturn {
+                        from_call_index, ..
+                    } = arg
+                    {
+                        assert!(
+                            *from_call_index < call_idx,
+                            "runtime return index {from_call_index} must precede call {call_idx}"
+                        );
+                    }
+                }
+            }
+
+            // Executor snapshot tokens must list piped intermediates in ascending `Address` order
+            // followed by `root` at the end.
+            let exec_snap = program
+                .calls
+                .iter()
+                .find(|c| {
+                    c.selector == Some(snapshotBalancesCall::SELECTOR)
+                        && c.args.first()
+                            == Some(&static_word(
+                                b256_address(EXECUTOR),
+                                CallArgRole::TargetAddress,
+                            ))
+                })
+                .ok_or_else(|| format!("missing executor snapshot for {chain_len} legs"))?;
+            let snap_cd = encode_lowering_call_calldata(exec_snap).map_err(|e| e.to_string())?;
+            let decoded_snap = snapshotBalancesCall::abi_decode_validate(&snap_cd)
+                .map_err(|e| format!("decode executor snapshot: {e}"))?;
+            assert_eq!(decoded_snap.tokens.len(), chain_len);
+            let piped_slice = decoded_snap
+                .tokens
+                .get(..chain_len.saturating_sub(1))
+                .ok_or_else(|| "missing piped tokens slice".to_owned())?;
+            assert!(
+                piped_slice.windows(2).all(|w| match (w.first(), w.get(1)) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => true,
+                }),
+                "piped intermediate snapshot tokens must be strictly ascending"
+            );
+            assert_eq!(decoded_snap.tokens.last(), Some(&addr_seed(10_000)));
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies interleaved non-pipable vs pipable venues and delta_math=None behavior"
+    )]
+    #[test]
+    fn interleaved_non_pipable_and_pipable_venues_pipe_only_eligible_hops() -> Result<(), String> {
+        let chain = Chain::Base;
+        let router_v3 = address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45");
+        let router_v2 = address!("7a250d5630B4cF539739dF2C5dAcb4c659F2488D");
+        let router_lb = address!("b4315e873dBcf96Ffd0acd8EA43f689D8c20fB30");
+        let router_ekubo = address!("8888888888888888888888888888888888888888");
+        let vault_bal2 = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+        let router_meta = address!("cF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43");
+        let curve_pool = address!("36DfE783603522566C046Ba1Fa403C8c6F569220");
+        let router_woofi = address!("4c4AF8DBc524681930a27b2F1Af5bcC8062E6fB7");
+
+        // 8-leg chain alternating non-pipable and pipable consumers:
+        // 0: UniV3 (root -> t1)
+        // 1: BalancerV2Vault (t1 -> t2)           [NON-PIPABLE: nested SingleSwap]
+        // 2: UniV2 (t2 -> t3)                     [PIPABLE from leg 1]
+        // 3: AeroMetaRouter (t3 -> t4)            [NON-PIPABLE: nested bytes]
+        // 4: LiquidityBook (t4 -> t5)             [PIPABLE from leg 3]
+        // 5: EkuboCore (t5 -> t6)                 [NON-PIPABLE: narrow int128]
+        // 6: CurveLiquidity StableNg dep (t6->t7) [NON-PIPABLE: dynamic uint256[]]
+        // 7: WooFiRouter (t7 -> term)             [PIPABLE from leg 6]
+        let t = |i: u32| AssetId::erc20(chain, addr_seed(i));
+        let legs = [
+            SwapBatchLeg {
+                pool_address: addr_seed(100),
+                token_in: t(1),
+                token_out: t(2),
+                amount_in: U256::from(10_000u64),
+                min_amount_out: U256::from(9_900u64),
+                venue: SwapVenueEncoding::UniV3 {
+                    router: router_v3,
+                    fee_ppm: 500,
+                    has_deadline: false,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(101),
+                token_in: t(2),
+                token_out: t(3),
+                amount_in: U256::from(9_900u64),
+                min_amount_out: U256::from(9_800u64),
+                venue: SwapVenueEncoding::BalancerV2Vault {
+                    vault: vault_bal2,
+                    pool_id: B256::repeat_byte(0x11),
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(102),
+                token_in: t(3),
+                token_out: t(4),
+                amount_in: U256::from(9_800u64),
+                min_amount_out: U256::from(9_700u64),
+                venue: SwapVenueEncoding::UniV2 { router: router_v2 },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(103),
+                token_in: t(4),
+                token_out: t(5),
+                amount_in: U256::from(9_700u64),
+                min_amount_out: U256::from(9_600u64),
+                venue: SwapVenueEncoding::AeroMetaRouter {
+                    router: router_meta,
+                    pool: addr_seed(103),
+                    is_cl: true,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(104),
+                token_in: t(5),
+                token_out: t(6),
+                amount_in: U256::from(9_600u64),
+                min_amount_out: U256::from(9_500u64),
+                venue: SwapVenueEncoding::LiquidityBook {
+                    router: router_lb,
+                    bin_step: 20,
+                    version: 2,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(105),
+                token_in: t(6),
+                token_out: t(7),
+                amount_in: U256::from(9_500u64),
+                min_amount_out: U256::from(9_400u64),
+                venue: SwapVenueEncoding::EkuboCore {
+                    router: router_ekubo,
+                    fee: 500,
+                    tick_spacing: 60,
+                    extension: Address::ZERO,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: curve_pool,
+                token_in: t(7),
+                token_out: t(8),
+                amount_in: U256::from(9_400u64),
+                min_amount_out: U256::from(9_300u64),
+                venue: SwapVenueEncoding::CurveLiquidity {
+                    pool: curve_pool,
+                    abi: CurveLiquidityAbi::StableNg,
+                    coin_index: 0,
+                    coin_count: 2,
+                    is_deposit: true,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(107),
+                token_in: t(8),
+                token_out: t(9),
+                amount_in: U256::from(9_300u64),
+                min_amount_out: U256::from(9_200u64),
+                venue: SwapVenueEncoding::WooFiRouter {
+                    router: router_woofi,
+                },
+            },
+        ];
+
+        let zero_reset = BTreeSet::new();
+        let plan = SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: EXECUTOR,
+            token_in: t(1),
+            token_out: t(9),
+            total_amount_in: U256::from(10_000u64),
+            deadline: DEADLINE,
+            legs: &legs,
+            zero_reset_tokens: &zero_reset,
+        };
+        let prog = prepare_vm_swap_batch(
+            &plan,
+            SwapVmConfig {
+                guard: GUARD,
+                delta_math: Some(MATH),
+            },
+        )
+        .map_err(|e| format!("prepare_vm interleaved: {e}"))?;
+
+        let has_runtime_amount = |target: Address| {
+            prog.calls.iter().filter(|c| c.target == target).any(|c| {
+                c.args.iter().any(|a| {
+                    matches!(
+                        a,
+                        CallArg::RuntimeReturn {
+                            role: CallArgRole::BoundedAmount,
+                            ..
+                        }
+                    )
+                })
+            })
+        };
+        assert!(!has_runtime_amount(router_v3));
+        assert!(!has_runtime_amount(vault_bal2));
+        assert!(has_runtime_amount(router_v2));
+        assert!(!has_runtime_amount(router_meta));
+        assert!(has_runtime_amount(router_lb));
+        assert!(!has_runtime_amount(router_ekubo));
+        assert!(!has_runtime_amount(curve_pool));
+        assert!(has_runtime_amount(router_woofi));
+
+        // Without `delta_math`, Uint256 -> BurnFromCaller (Erc4626 redeem) still pipes, while
+        // Uint256 -> ApproveSpender does not.
+        let burn_legs = [
+            SwapBatchLeg {
+                pool_address: addr_seed(200),
+                token_in: t(1),
+                token_out: t(2),
+                amount_in: U256::from(1_000u64),
+                min_amount_out: U256::from(950u64),
+                venue: SwapVenueEncoding::UniV3 {
+                    router: router_v3,
+                    fee_ppm: 500,
+                    has_deadline: false,
+                },
+            },
+            SwapBatchLeg {
+                pool_address: addr_seed(201),
+                token_in: t(2),
+                token_out: t(3),
+                amount_in: U256::from(950u64),
+                min_amount_out: U256::from(900u64),
+                venue: SwapVenueEncoding::Erc4626 { is_deposit: false },
+            },
+        ];
+        let burn_plan = SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: HOLDER,
+            token_in: t(1),
+            token_out: t(3),
+            total_amount_in: U256::from(1_000u64),
+            deadline: DEADLINE,
+            legs: &burn_legs,
+            zero_reset_tokens: &zero_reset,
+        };
+        let burn_prog = prepare_vm_swap_batch(
+            &burn_plan,
+            SwapVmConfig {
+                guard: GUARD,
+                delta_math: None,
+            },
+        )
+        .map_err(|e| format!("prepare_vm burn without delta_math: {e}"))?;
+        let redeem = burn_prog
+            .calls
+            .iter()
+            .find(|c| c.target == addr_seed(201))
+            .ok_or_else(|| "missing ERC-4626 redeem call".to_owned())?;
+        assert!(matches!(
+            redeem.args.first(),
+            Some(CallArg::RuntimeReturn {
+                role: CallArgRole::BoundedAmount,
+                ..
+            })
+        ));
+
+        // Single-buffer `assert_leg_delta` ABI byte-exact parity against `alloy_sol_types`.
+        let check = SwapIntermediateCheck {
+            call_index: 3,
+            recipient: EXECUTOR,
+            token: t(2),
+            min_amount_out: U256::from(950u64),
+        };
+        let delta_call = assert_leg_delta(GUARD, check).map_err(|e| e.to_string())?;
+        let delta_cd = encode_lowering_call_calldata(&delta_call).map_err(|e| e.to_string())?;
+        let expected_cd = assertSnapshotBalanceDeltasCall {
+            checks: vec![delta(addr_seed(2), EXECUTOR, U256::from(950u64))],
+        }
+        .abi_encode();
+        assert_eq!(delta_cd, expected_cd);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies every hoisted Makina validation error matches single-plan lowering verbatim"
+    )]
+    #[test]
+    fn hoisted_makina_context_validation_returns_identical_errors_and_succeeds_for_valid_batch()
+    -> Result<(), String> {
+        let chain = Chain::EthereumMainnet;
+        let router_v3 = address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45");
+        let zero_reset = BTreeSet::new();
+        let config = SwapVmConfig {
+            guard: GUARD,
+            delta_math: Some(MATH),
+        };
+        let leg = SwapBatchLeg {
+            pool_address: addr_seed(400),
+            token_in: AssetId::erc20(chain, addr_seed(1)),
+            token_out: AssetId::erc20(chain, addr_seed(2)),
+            amount_in: U256::from(1_000u64),
+            min_amount_out: U256::from(950u64),
+            venue: SwapVenueEncoding::UniV3 {
+                router: router_v3,
+                fee_ppm: 500,
+                has_deadline: false,
+            },
+        };
+        let legs = [leg];
+        let plan = SwapBatchPlan {
+            chain,
+            holder: HOLDER,
+            executor: HOLDER,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            total_amount_in: leg.amount_in,
+            deadline: DEADLINE,
+            legs: &legs,
+            zero_reset_tokens: &zero_reset,
+        };
+        let plans = [plan, plan, plan, plan];
+        let policy = LoweringPolicy {
+            post_condition_guard_policy: PostConditionGuardPolicy::AllowUnguardedSequential,
+            erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+            ..LoweringPolicy::default()
+        };
+        let module_addr = Address::repeat_byte(0x9c);
+        let base_request = |dialect: MakinaDialect, target_address: Address| {
+            let mut verified_codehashes = BTreeMap::new();
+            for addr in [HOLDER, GUARD, MATH, module_addr, target_address] {
+                verified_codehashes.insert(addr, B256::repeat_byte(0xab));
+            }
+            LoweringRequest {
+                bundle_id: 7,
+                program_id: ProgramId(B256::repeat_byte(0xcd)),
+                wave: 0,
+                required_boundaries: Vec::new(),
+                chain,
+                target: ExecutionTarget::Makina { dialect },
+                sender: HOLDER,
+                executor: HOLDER,
+                target_address,
+                native_value: U256::ZERO,
+                nonce: 1,
+                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: 1,
+                gas_limit: 1_000_000,
+                block_ref: BlockRef {
+                    chain,
+                    number: 10,
+                    hash: B256::repeat_byte(1),
+                    parent_hash: B256::repeat_byte(2),
+                    state_root: B256::repeat_byte(3),
+                    timestamp: DEADLINE.saturating_sub(60),
+                },
+                verified_codehashes,
+                verified_impl_codehashes: BTreeMap::new(),
+                sealed_code_pins: Vec::new(),
+                mandate_hash: B256::repeat_byte(0xee),
+                expires_at_unix_secs: DEADLINE,
+                atomicity: AtomicityRequirement::AtomicSingleTx,
+                calls: Vec::new(),
+                post_condition_guard: None,
+                makina: None,
+            }
+        };
+
+        let make_core_meta = |position_id: U256, dispatch: MakinaDispatchSpec| {
+            MakinaInstructionMetadata::MakinaCoreV2 {
+                position_id,
+                is_debt: false,
+                group_id: U256::ZERO,
+                instruction_type: MakinaInstructionType::Management,
+                affected_tokens: vec![addr_seed(1), addr_seed(2)],
+                position_tokens: vec![addr_seed(2)],
+                dispatch,
+            }
+        };
+
+        // Non-StaticCall accounting command word (`CallKind::Call = 0x01` at flags byte 4)
+        let mut mutating_cmd = [0u8; 32];
+        if let Some(sel) = mutating_cmd.get_mut(0..4) {
+            sel.copy_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
+        }
+        if let Some(flag) = mutating_cmd.get_mut(4) {
+            *flag = 0x01;
+        }
+        if let Some(args) = mutating_cmd.get_mut(5..12) {
+            args.fill(0xff);
+        }
+        if let Some(target) = mutating_cmd.get_mut(12..32) {
+            target.copy_from_slice(addr_seed(900).as_slice());
+        }
+
+        let error_cases: [(MakinaDialect, Address, Option<MakinaContext>); 7] = [
+            // 1. Missing Makina authorization
+            (MakinaDialect::MakinaCoreV2, HOLDER, None),
+            // 2. Zero position_id
+            (
+                MakinaDialect::MakinaCoreV2,
+                HOLDER,
+                Some(MakinaContext {
+                    metadata: make_core_meta(
+                        U256::ZERO,
+                        MakinaDispatchSpec::ManagePosition {
+                            paired_accounting: None,
+                        },
+                    ),
+                    merkle_proof: Vec::new(),
+                    expected_root: B256::repeat_byte(0x11),
+                }),
+            ),
+            // 3. Missing paired accounting on MakinaCoreV2 ManagePosition
+            (
+                MakinaDialect::MakinaCoreV2,
+                HOLDER,
+                Some(MakinaContext {
+                    metadata: make_core_meta(
+                        U256::from(1u64),
+                        MakinaDispatchSpec::ManagePosition {
+                            paired_accounting: None,
+                        },
+                    ),
+                    merkle_proof: Vec::new(),
+                    expected_root: B256::repeat_byte(0x11),
+                }),
+            ),
+            // 4. Non-read-only paired accounting command
+            (
+                MakinaDialect::MakinaCoreV2,
+                HOLDER,
+                Some(MakinaContext {
+                    metadata: make_core_meta(
+                        U256::from(1u64),
+                        MakinaDispatchSpec::ManagePosition {
+                            paired_accounting: Some(MakinaPairedAccounting {
+                                group_id: U256::ZERO,
+                                affected_tokens: vec![addr_seed(1)],
+                                position_tokens: vec![addr_seed(2)],
+                                commands: vec![B256::from(mutating_cmd)],
+                                state: vec![Bytes::from_static(&[0u8; 32])],
+                                state_bitmap: 1u128 << 127,
+                                merkle_proof: Vec::new(),
+                            }),
+                        },
+                    ),
+                    merkle_proof: Vec::new(),
+                    expected_root: B256::repeat_byte(0x11),
+                }),
+            ),
+            // 5. Harvest with external swap_orders
+            (
+                MakinaDialect::MakinaCoreV2,
+                HOLDER,
+                Some(MakinaContext {
+                    metadata: make_core_meta(
+                        U256::from(1u64),
+                        MakinaDispatchSpec::Harvest {
+                            swap_orders: vec![MakinaSwapOrderSpec {
+                                swapper_id: 1,
+                                data: Bytes::from_static(&[0x01]),
+                                input_token: addr_seed(1),
+                                output_token: addr_seed(2),
+                                input_amount: U256::from(10u64),
+                                min_output_amount: U256::from(9u64),
+                            }],
+                        },
+                    ),
+                    merkle_proof: Vec::new(),
+                    expected_root: B256::repeat_byte(0x11),
+                }),
+            ),
+            // 6. MakinaX safe_account != executor
+            (
+                MakinaDialect::MakinaX,
+                module_addr,
+                Some(MakinaContext {
+                    metadata: MakinaInstructionMetadata::MakinaX {
+                        safe_account: EXECUTOR,
+                        module_address: module_addr,
+                        position_id: U256::from(1u64),
+                        is_debt: false,
+                        group_id: U256::ZERO,
+                        instruction_type: MakinaInstructionType::Management,
+                        affected_tokens: vec![addr_seed(1), addr_seed(2)],
+                        position_tokens: vec![addr_seed(2)],
+                        dispatch: MakinaDispatchSpec::ManagePosition {
+                            paired_accounting: None,
+                        },
+                    },
+                    merkle_proof: Vec::new(),
+                    expected_root: B256::repeat_byte(0x11),
+                }),
+            ),
+            // 7. MakinaX module_address != request.target_address
+            (
+                MakinaDialect::MakinaX,
+                addr_seed(999),
+                Some(MakinaContext {
+                    metadata: MakinaInstructionMetadata::MakinaX {
+                        safe_account: HOLDER,
+                        module_address: module_addr,
+                        position_id: U256::from(1u64),
+                        is_debt: false,
+                        group_id: U256::ZERO,
+                        instruction_type: MakinaInstructionType::Management,
+                        affected_tokens: vec![addr_seed(1), addr_seed(2)],
+                        position_tokens: vec![addr_seed(2)],
+                        dispatch: MakinaDispatchSpec::ManagePosition {
+                            paired_accounting: None,
+                        },
+                    },
+                    merkle_proof: Vec::new(),
+                    expected_root: B256::repeat_byte(0x11),
+                }),
+            ),
+        ];
+
+        for (case_idx, (dialect, target_address, ctx)) in error_cases.into_iter().enumerate() {
+            let mut single_req = base_request(dialect, target_address);
+            single_req.makina.clone_from(&ctx);
+            let mut multi_req = base_request(dialect, target_address);
+            multi_req.makina = ctx;
+
+            let single_err = lower_swap_batch_to_makina(&plan, config, single_req, &policy)
+                .err()
+                .ok_or_else(|| format!("case {case_idx} unexpectedly succeeded on single plan"))?;
+            let multi_err = lower_ordered_swap_batches(&plans, Some(config), multi_req, 0, &policy)
+                .err()
+                .ok_or_else(|| {
+                    format!("case {case_idx} unexpectedly succeeded on ordered batch")
+                })?;
+            assert_eq!(
+                multi_err, single_err,
+                "hoisted Makina validation error drifted on case {case_idx}"
+            );
+        }
+
+        // Valid multi-plan MakinaCoreV2 ordered batch with read-only paired accounting succeeds.
+        let mut combined_calls = Vec::new();
+        for p in &plans {
+            let prog = prepare_vm_swap_batch(p, config).map_err(|e| e.to_string())?;
+            combined_calls.extend(prog.calls);
+        }
+        let vm = compile_weiroll_program_for_dialect(
+            &combined_calls,
+            WeirollDialect::MakinaVerifiedVm,
+            &policy,
+        )
+        .map_err(|e| e.to_string())?;
+        let bitmap = compute_slot_index_bitmap(&vm.commitments, vm.state.len())
+            .map_err(|e| e.to_string())?;
+        let mut static_cmd = mutating_cmd;
+        if let Some(flag) = static_cmd.get_mut(4) {
+            *flag = 0x02; // StaticCall
+        }
+        let acct_cmds = vec![B256::from(static_cmd)];
+        let acct_state = vec![Bytes::from_static(&[0u8; 32])];
+        let acct_bitmap = 1u128 << 127;
+        let acct_leaf = compute_makina_core_v2_leaf(
+            U256::from(1u64),
+            DebtPositionKind::Asset,
+            U256::ZERO,
+            MakinaInstructionType::Accounting,
+            &[addr_seed(1)],
+            &[addr_seed(2)],
+            &acct_cmds,
+            &acct_state,
+            acct_bitmap,
+        )
+        .map_err(|e| e.to_string())?;
+        let metadata = make_core_meta(
+            U256::from(1u64),
+            MakinaDispatchSpec::ManagePosition {
+                paired_accounting: Some(MakinaPairedAccounting {
+                    group_id: U256::ZERO,
+                    affected_tokens: vec![addr_seed(1)],
+                    position_tokens: vec![addr_seed(2)],
+                    commands: acct_cmds,
+                    state: acct_state,
+                    state_bitmap: acct_bitmap,
+                    merkle_proof: Vec::new(),
+                }),
+            },
+        );
+        let primary_leaf = compute_makina_leaf(&metadata, &vm.commands, &vm.state, bitmap)
+            .map_err(|e| e.to_string())?;
+        let mut valid_meta = metadata;
+        if let MakinaInstructionMetadata::MakinaCoreV2 {
+            dispatch:
+                MakinaDispatchSpec::ManagePosition {
+                    paired_accounting: Some(paired),
+                },
+            ..
+        } = &mut valid_meta
+        {
+            paired.merkle_proof.push(primary_leaf);
+        }
+        let mut valid_req = base_request(MakinaDialect::MakinaCoreV2, HOLDER);
+        valid_req.makina = Some(MakinaContext {
+            metadata: valid_meta,
+            merkle_proof: vec![acct_leaf],
+            expected_root: hash_sorted_pair(primary_leaf, acct_leaf),
+        });
+        let sealed = lower_ordered_swap_batches(&plans, Some(config), valid_req, 0, &policy)
+            .map_err(|e| format!("valid ordered Makina batch failed: {e}"))?;
+        assert!(!sealed.encoded_envelope.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn residual_intermediate_sweeps_preserve_ascending_address_order_across_small_and_large_ledgers()
+    -> Result<(), String> {
+        let chain = Chain::Base;
+        let router_v2 = address!("7a250d5630B4cF539739dF2C5dAcb4c659F2488D");
+        let zero_reset = BTreeSet::new();
+        let config = SwapVmConfig {
+            guard: GUARD,
+            delta_math: Some(MATH),
+        };
+        let root = AssetId::erc20(chain, addr_seed(1));
+        let term = AssetId::erc20(chain, addr_seed(9_999));
+
+        // 2 unconsumed intermediates exercises IntermediateBalances::Small; 5 exercises Large.
+        for residual_count in [2usize, 5usize] {
+            let mut legs = Vec::with_capacity(residual_count.saturating_add(1));
+            let mut total_in = U256::ZERO;
+            // Produce intermediates in descending address order so we verify ascending sweep sort.
+            for i in (0..residual_count).rev() {
+                let seed = u32::try_from(500usize.saturating_add(i))
+                    .map_err(|_| "seed overflow".to_owned())?;
+                let amt = U256::from(100u64);
+                total_in = total_in.saturating_add(amt);
+                legs.push(SwapBatchLeg {
+                    pool_address: addr_seed(seed.saturating_add(1_000)),
+                    token_in: root,
+                    token_out: AssetId::erc20(chain, addr_seed(seed)),
+                    amount_in: amt,
+                    min_amount_out: U256::from(90u64),
+                    venue: SwapVenueEncoding::UniV2 { router: router_v2 },
+                });
+            }
+            // Add one terminal leg so plan invariants pass.
+            let term_in = U256::from(200u64);
+            total_in = total_in.saturating_add(term_in);
+            legs.push(SwapBatchLeg {
+                pool_address: addr_seed(8_000),
+                token_in: root,
+                token_out: term,
+                amount_in: term_in,
+                min_amount_out: U256::from(180u64),
+                venue: SwapVenueEncoding::UniV2 { router: router_v2 },
+            });
+            let plan = SwapBatchPlan {
+                chain,
+                holder: HOLDER,
+                executor: EXECUTOR,
+                token_in: root,
+                token_out: term,
+                total_amount_in: total_in,
+                deadline: DEADLINE,
+                legs: &legs,
+                zero_reset_tokens: &zero_reset,
+            };
+            let prog = prepare_vm_swap_batch(&plan, config)
+                .map_err(|e| format!("prepare_vm residual({residual_count}): {e}"))?;
+            let sweep_tokens: Vec<Address> = prog
+                .calls
+                .iter()
+                .filter(|c| c.selector == Some(crate::ERC20_TRANSFER_SELECTOR))
+                .map(|c| c.target)
+                .collect();
+            assert_eq!(sweep_tokens.len(), residual_count);
+            assert!(
+                sweep_tokens
+                    .windows(2)
+                    .all(|w| match (w.first(), w.get(1)) {
+                        (Some(a), Some(b)) => a < b,
+                        _ => true,
+                    }),
+                "residual intermediate sweep transfers must be strictly ascending by token address"
+            );
+        }
+        Ok(())
     }
 }
