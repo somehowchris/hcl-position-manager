@@ -36,6 +36,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: sigstore/cosign-installer@v3.7.0
+      - name: Restore Cached Opengrep v2.1.0 Release Artifacts
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/hpm-ci-tools/opengrep-v2.1.0
+          key: opengrep-v2.1.0-d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974
       - name: Install Verified Opengrep v2.1.0 & Scan All Rulesets
         env:
           OPENGREP_VERSION: "v2.1.0"
@@ -44,20 +49,24 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reports
-          TMPDIR="$(mktemp -d)"
-          trap 'rm -rf "${TMPDIR}"' EXIT
+          CACHE_DIR="${HOME}/.cache/hpm-ci-tools/opengrep-${OPENGREP_VERSION}"
+          mkdir -p "${CACHE_DIR}"
           BASE_URL="https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}"
-          curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}"      -o "${TMPDIR}/${OPENGREP_ASSET}"
-          curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}.sig"  -o "${TMPDIR}/${OPENGREP_ASSET}.sig"
-          curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}.cert" -o "${TMPDIR}/${OPENGREP_ASSET}.cert"
-          echo "${OPENGREP_SHA256}  ${TMPDIR}/${OPENGREP_ASSET}" | sha256sum --check --strict
+          if [ ! -f "${CACHE_DIR}/${OPENGREP_ASSET}" ] \
+            || [ ! -f "${CACHE_DIR}/${OPENGREP_ASSET}.sig" ] \
+            || [ ! -f "${CACHE_DIR}/${OPENGREP_ASSET}.cert" ]; then
+            curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}"      -o "${CACHE_DIR}/${OPENGREP_ASSET}"
+            curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}.sig"  -o "${CACHE_DIR}/${OPENGREP_ASSET}.sig"
+            curl -fsSL "${BASE_URL}/${OPENGREP_ASSET}.cert" -o "${CACHE_DIR}/${OPENGREP_ASSET}.cert"
+          fi
+          echo "${OPENGREP_SHA256}  ${CACHE_DIR}/${OPENGREP_ASSET}" | sha256sum --check --strict
           cosign verify-blob \
-            --certificate "${TMPDIR}/${OPENGREP_ASSET}.cert" \
-            --signature "${TMPDIR}/${OPENGREP_ASSET}.sig" \
+            --certificate "${CACHE_DIR}/${OPENGREP_ASSET}.cert" \
+            --signature "${CACHE_DIR}/${OPENGREP_ASSET}.sig" \
             --certificate-identity-regexp '^https://github\.com/opengrep/opengrep/' \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-            "${TMPDIR}/${OPENGREP_ASSET}"
-          sudo install -m 0755 "${TMPDIR}/${OPENGREP_ASSET}" /usr/local/bin/opengrep
+            "${CACHE_DIR}/${OPENGREP_ASSET}"
+          sudo install -m 0755 "${CACHE_DIR}/${OPENGREP_ASSET}" /usr/local/bin/opengrep
           opengrep --version
           # .opengrep/scan.py holds the one definition of the scan (its flags, its rule files and
           # its doctest pass over the Rust that rustdoc compiles from Markdown and doc comments);
@@ -133,6 +142,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Restore Cached Trivy v0.76.2 Release Tarball & Vulnerability DB
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/hpm-ci-tools/trivy-0.76.2
+            ~/.cache/trivy
+          key: trivy-0.76.2-bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf-${{ github.run_id }}
+          restore-keys: |
+            trivy-0.76.2-bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf-
       - name: Install Verified Trivy v0.76.2 & Scan FS, Secrets & IaC
         env:
           TRIVY_VERSION: "0.76.2"
@@ -141,12 +159,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reports
+          CACHE_DIR="${HOME}/.cache/hpm-ci-tools/trivy-${TRIVY_VERSION}"
+          mkdir -p "${CACHE_DIR}"
           TMPDIR="$(mktemp -d)"
           trap 'rm -rf "${TMPDIR}"' EXIT
-          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${TRIVY_ASSET}" \
-            -o "${TMPDIR}/${TRIVY_ASSET}"
-          echo "${TRIVY_SHA256}  ${TMPDIR}/${TRIVY_ASSET}" | sha256sum --check --strict
-          tar -xzf "${TMPDIR}/${TRIVY_ASSET}" -C "${TMPDIR}" trivy
+          if [ ! -f "${CACHE_DIR}/${TRIVY_ASSET}" ]; then
+            curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${TRIVY_ASSET}" \
+              -o "${CACHE_DIR}/${TRIVY_ASSET}"
+          fi
+          echo "${TRIVY_SHA256}  ${CACHE_DIR}/${TRIVY_ASSET}" | sha256sum --check --strict
+          tar -xzf "${CACHE_DIR}/${TRIVY_ASSET}" -C "${TMPDIR}" trivy
           sudo install -m 0755 "${TMPDIR}/trivy" /usr/local/bin/trivy
           trivy --version
           trivy fs \
@@ -708,8 +730,12 @@ jobs:
           set -euo pipefail
           python3 -B verification/creusot/check-kernel-sync.py
           python3 -B verification/creusot/check-kernel-sync.py --self-test
+      - name: Install Stable Rust Toolchain for Creusot Mirrors
+        uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust Build Cache (verification/creusot)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: verification/creusot
+          shared-key: creusot-stable
       - name: Compile the Creusot Mirrors on Stable Rust
-        run: |
-          set -euo pipefail
-          rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable check --manifest-path verification/creusot/Cargo.toml --locked
+        run: cargo +stable check --manifest-path verification/creusot/Cargo.toml --locked
