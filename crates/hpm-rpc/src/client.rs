@@ -2118,89 +2118,156 @@ impl ErpcClient {
         Ok(out)
     }
 
+    async fn fetch_transaction_counts_chunk_batched(
+        &self,
+        header: &SnapshotHeader,
+        chunk: &[Address],
+    ) -> Result<(Vec<(Address, u64)>, Vec<Address>), BatchCallError> {
+        let chain = header.chain;
+        let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
+        let block_id = header.eip1898_block_id();
+        let mut batch = client.new_batch();
+        let mut waiters = Vec::with_capacity(chunk.len());
+        for &addr in chunk {
+            let waiter = batch
+                .add_call::<_, U64>("eth_getTransactionCount", &(addr, block_id))
+                .map_err(|err| {
+                    BatchCallError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail: err.to_string(),
+                    })
+                })?;
+            waiters.push((addr, waiter));
+        }
+        let send_res = {
+            let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                BatchCallError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getTransactionCount",
+                    detail: format!("rpc concurrency semaphore closed: {e}"),
+                })
+            })?;
+            batch.send().await
+        };
+        if let Err(err) = send_res {
+            let detail = err.to_string();
+            if is_json_rpc_batch_unsupported_error(&detail) {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+            return Err(BatchCallError::Rpc(
+                RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getTransactionCount",
+                    detail,
+                }
+                .map_pinned_canonicality(chain, header.block_hash),
+            ));
+        }
+        let mut counts = Vec::with_capacity(waiters.len());
+        let mut retry_addrs = Vec::new();
+        for (addr, waiter) in waiters {
+            match waiter.await {
+                Ok(count) => counts.push((addr, count.to::<u64>())),
+                Err(err) => {
+                    let detail = err.to_string();
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        return Err(BatchCallError::BatchUnsupported);
+                    }
+                    let rpc_err = RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail,
+                    };
+                    if rpc_err.can_retry_pinned_read() {
+                        retry_addrs.push(addr);
+                    } else {
+                        return Err(BatchCallError::Rpc(
+                            rpc_err.map_pinned_canonicality(chain, header.block_hash),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok((counts, retry_addrs))
+    }
+
     async fn get_transaction_counts_pinned_batched(
         &self,
         header: &SnapshotHeader,
         addresses: &[Address],
     ) -> Result<BTreeMap<Address, u64>, BatchCallError> {
-        let chain = header.chain;
-        let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
-        let block_id = header.eip1898_block_id();
+        let _ = self.client_for(header.chain).map_err(BatchCallError::Rpc)?;
         let mut out = BTreeMap::new();
-        let mut retry_addrs = Vec::new();
-
-        for chunk in addresses.chunks(MAX_JSON_RPC_BATCH_ITEMS) {
-            let mut batch = client.new_batch();
-            let mut waiters = Vec::with_capacity(chunk.len());
-            for &addr in chunk {
-                let waiter = batch
-                    .add_call::<_, U64>("eth_getTransactionCount", &(addr, block_id))
-                    .map_err(|err| {
-                        BatchCallError::Rpc(RpcError::RpcCallFailed {
-                            chain,
-                            method: "eth_getTransactionCount",
-                            detail: err.to_string(),
-                        })
-                    })?;
-                waiters.push((addr, waiter));
+        if addresses.is_empty() {
+            return Ok(out);
+        }
+        let retry_addrs = if addresses.len() <= MAX_JSON_RPC_BATCH_ITEMS {
+            let (chunk_counts, chunk_retries) = self
+                .fetch_transaction_counts_chunk_batched(header, addresses)
+                .await?;
+            for (addr, count) in chunk_counts {
+                out.insert(addr, count);
             }
-            let send_res = {
-                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
-                    BatchCallError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail: format!("rpc concurrency semaphore closed: {e}"),
-                    })
-                })?;
-                batch.send().await
-            };
-            if let Err(err) = send_res {
-                let detail = err.to_string();
-                if is_json_rpc_batch_unsupported_error(&detail) {
-                    return Err(BatchCallError::BatchUnsupported);
-                }
-                return Err(BatchCallError::Rpc(
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail,
-                    }
-                    .map_pinned_canonicality(chain, header.block_hash),
-                ));
-            }
-            for (addr, waiter) in waiters {
-                match waiter.await {
-                    Ok(count) => {
-                        out.insert(addr, count.to::<u64>());
+            chunk_retries
+        } else {
+            let mut retry_addrs = Vec::new();
+            let chunk_count = addresses.len().div_ceil(MAX_JSON_RPC_BATCH_ITEMS);
+            let mut fetches = stream::iter(0..chunk_count)
+                .map(|idx| async move {
+                    let start = idx.saturating_mul(MAX_JSON_RPC_BATCH_ITEMS);
+                    let end = start
+                        .saturating_add(MAX_JSON_RPC_BATCH_ITEMS)
+                        .min(addresses.len());
+                    let chunk = addresses.get(start..end).unwrap_or(&[]);
+                    self.fetch_transaction_counts_chunk_batched(header, chunk)
+                        .await
+                })
+                .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            while let Some(res) = fetches.next().await {
+                match res {
+                    Ok((chunk_counts, chunk_retries)) => {
+                        for (addr, count) in chunk_counts {
+                            out.insert(addr, count);
+                        }
+                        retry_addrs.extend(chunk_retries);
                     }
                     Err(err) => {
-                        let detail = err.to_string();
-                        if is_json_rpc_batch_unsupported_error(&detail) {
-                            return Err(BatchCallError::BatchUnsupported);
-                        }
-                        let rpc_err = RpcError::RpcCallFailed {
-                            chain,
-                            method: "eth_getTransactionCount",
-                            detail,
-                        };
-                        if rpc_err.can_retry_pinned_read() {
-                            retry_addrs.push(addr);
-                        } else {
-                            return Err(BatchCallError::Rpc(
-                                rpc_err.map_pinned_canonicality(chain, header.block_hash),
-                            ));
-                        }
+                        drop(fetches);
+                        return Err(err);
                     }
                 }
             }
-        }
+            retry_addrs
+        };
 
-        for addr in retry_addrs {
+        if let &[single] = retry_addrs.as_slice() {
             let count = self
-                .get_transaction_count_pinned(header, addr)
+                .get_transaction_count_pinned(header, single)
                 .await
                 .map_err(BatchCallError::Rpc)?;
-            out.insert(addr, count);
+            out.insert(single, count);
+        } else if !retry_addrs.is_empty() {
+            let mut retries = stream::iter(retry_addrs)
+                .map(|addr| async move {
+                    let count = self
+                        .get_transaction_count_pinned(header, addr)
+                        .await
+                        .map_err(BatchCallError::Rpc)?;
+                    Ok::<(Address, u64), BatchCallError>((addr, count))
+                })
+                .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            while let Some(res) = retries.next().await {
+                match res {
+                    Ok((addr, count)) => {
+                        out.insert(addr, count);
+                    }
+                    Err(err) => {
+                        drop(retries);
+                        return Err(err);
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -3803,6 +3870,445 @@ fn is_non_eoa_nonce_tx(chain: Chain, kind: U64) -> bool {
         // (`SkipNonceChecks = false`) and MUST NOT be excluded!
         Chain::ArbitrumOne => matches!(kind.to::<u64>(), 0x64 | 0x66 | 0x68 | 0x69 | 0x6a),
         Chain::EthereumMainnet => false,
+    }
+}
+
+#[cfg(test)]
+mod nonce_batch_concurrent_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use alloy_primitives::{Address, B256};
+    use hpm_domain::Chain;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Barrier;
+    use url::Url;
+
+    use super::ErpcClient;
+    use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use crate::types::{RpcError, SnapshotHeader};
+
+    #[derive(Clone, Copy)]
+    enum NonceMockMode {
+        Normal,
+        FailBatchUnsupported,
+        FailNonRetryableOnAddr(Address),
+        FailReorgOnAddr(Address),
+        FailRetryPersistentlyOnAddr(Address),
+    }
+
+    struct NonceMockServer {
+        nonces: BTreeMap<Address, u64>,
+        transient_in_batch: BTreeSet<Address>,
+        mode: NonceMockMode,
+        batch_barrier: Option<Arc<Barrier>>,
+        retry_barrier: Option<Arc<Barrier>>,
+        slow_first_chunk: bool,
+        batch_http_reqs: AtomicUsize,
+        single_http_reqs: AtomicUsize,
+    }
+
+    impl NonceMockServer {
+        fn new(nonces: BTreeMap<Address, u64>, mode: NonceMockMode) -> Self {
+            Self {
+                nonces,
+                transient_in_batch: BTreeSet::new(),
+                mode,
+                batch_barrier: None,
+                retry_barrier: None,
+                slow_first_chunk: false,
+                batch_http_reqs: AtomicUsize::new(0),
+                single_http_reqs: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn make_addr(idx: u16) -> Address {
+        let mut raw = [0u8; 20];
+        let bytes = idx.to_be_bytes();
+        raw[0] = 0xAA;
+        raw[18] = bytes[0];
+        raw[19] = bytes[1];
+        Address::from(raw)
+    }
+
+    fn sample_header() -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 25_000_000,
+            block_hash: B256::repeat_byte(0x42),
+            parent_hash: B256::repeat_byte(0x41),
+            state_root: B256::repeat_byte(0x43),
+            timestamp: 1_764_370_000,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x44)),
+        }
+    }
+
+    async fn read_http_body(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(tmp.get(..n)?);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos.saturating_add(4);
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(buf.get(..pos)?);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                let body_end = end.saturating_add(content_length);
+                if buf.len() >= body_end {
+                    return Some(buf.get(end..body_end)?.to_vec());
+                }
+            }
+        }
+        None
+    }
+
+    #[derive(Clone, Copy)]
+    enum RequestShape {
+        BatchItem,
+        SingleCall,
+    }
+
+    fn respond_item(item: &Value, state: &NonceMockServer, shape: RequestShape) -> Value {
+        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+        let addr = item
+            .get("params")
+            .and_then(Value::as_array)
+            .and_then(|p| p.first())
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<Address>().ok())
+            .unwrap_or(Address::ZERO);
+        if matches!(shape, RequestShape::BatchItem) {
+            match state.mode {
+                NonceMockMode::FailNonRetryableOnAddr(target) if target == addr => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "execution reverted" }
+                    });
+                }
+                NonceMockMode::FailReorgOnAddr(target) if target == addr => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "block is not canonical" }
+                    });
+                }
+                _ => {}
+            }
+            if state.transient_in_batch.contains(&addr) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "header not found" }
+                });
+            }
+        } else if let NonceMockMode::FailRetryPersistentlyOnAddr(target) = state.mode
+            && target == addr
+        {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": "internal archive failure" }
+            });
+        }
+        let nonce = state.nonces.get(&addr).copied().unwrap_or(0);
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": format!("0x{nonce:x}")
+        })
+    }
+
+    async fn spawn_nonce_mock(state: Arc<NonceMockServer>) -> ErpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    while let Some(body) = read_http_body(&mut socket).await {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let resp = if let Value::Array(items) = &parsed {
+                            let req_idx = st.batch_http_reqs.fetch_add(1, Ordering::Relaxed);
+                            if matches!(st.mode, NonceMockMode::FailBatchUnsupported) {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": Value::Null,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "batch requests are not supported"
+                                    }
+                                })
+                            } else {
+                                if let Some(barrier) = &st.batch_barrier {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        barrier.wait(),
+                                    )
+                                    .await;
+                                }
+                                if st.slow_first_chunk && req_idx == 0 {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                }
+                                Value::Array(
+                                    items
+                                        .iter()
+                                        .map(|item| {
+                                            respond_item(item, &st, RequestShape::BatchItem)
+                                        })
+                                        .collect(),
+                                )
+                            }
+                        } else {
+                            st.single_http_reqs.fetch_add(1, Ordering::Relaxed);
+                            if let Some(barrier) = &st.retry_barrier {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                                        .await;
+                            }
+                            respond_item(&parsed, &st, RequestShape::SingleCall)
+                        };
+                        let payload = resp.to_string();
+                        let http_resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        if socket.write_all(http_resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid url");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("erpc config");
+        ErpcClient::new(cfg).expect("erpc client")
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_250_addrs_run_concurrently_and_merge_deterministically() {
+        let mut expected = BTreeMap::new();
+        let mut addrs = Vec::with_capacity(250);
+        for idx in 1_u16..=250 {
+            let addr = make_addr(idx);
+            let nonce = u64::from(idx).saturating_mul(7);
+            expected.insert(addr, nonce);
+            addrs.push(addr);
+        }
+        let mut state = NonceMockServer::new(expected.clone(), NonceMockMode::Normal);
+        state.batch_barrier = Some(Arc::new(Barrier::new(3)));
+        state.slow_first_chunk = true;
+        let state = Arc::new(state);
+        let client = spawn_nonce_mock(Arc::clone(&state)).await;
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_transaction_counts_pinned_batch(&sample_header(), &addrs),
+        )
+        .await
+        .expect("all 3 batch chunks must execute concurrently without barrier timeout")
+        .expect("250-addr batch succeeds");
+
+        assert_eq!(got, expected);
+        assert_eq!(state.batch_http_reqs.load(Ordering::Relaxed), 3);
+        assert_eq!(state.single_http_reqs.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn transient_retry_storm_24_addrs_pipelines_concurrently() {
+        let mut expected = BTreeMap::new();
+        let mut addrs = Vec::with_capacity(30);
+        let mut transient = BTreeSet::new();
+        for idx in 1_u16..=30 {
+            let addr = make_addr(idx);
+            expected.insert(addr, u64::from(idx).saturating_add(100));
+            addrs.push(addr);
+            if idx <= 24 {
+                transient.insert(addr);
+            }
+        }
+        let mut state = NonceMockServer::new(expected.clone(), NonceMockMode::Normal);
+        state.transient_in_batch = transient;
+        state.retry_barrier = Some(Arc::new(Barrier::new(24)));
+        let state = Arc::new(state);
+        let client = spawn_nonce_mock(Arc::clone(&state)).await;
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_transaction_counts_pinned_batch(&sample_header(), &addrs),
+        )
+        .await
+        .expect("all 24 transient retries must run concurrently without barrier timeout")
+        .expect("retry storm succeeds");
+
+        assert_eq!(got, expected);
+        assert_eq!(state.batch_http_reqs.load(Ordering::Relaxed), 1);
+        assert_eq!(state.single_http_reqs.load(Ordering::Relaxed), 24);
+    }
+
+    #[tokio::test]
+    async fn single_chunk_single_retry_and_duplicates_behave_identically() {
+        // 1. Single-chunk direct fast path + single direct retry (<= 100 addrs, 1 retry).
+        let mut expected_small = BTreeMap::new();
+        let mut small_addrs = Vec::with_capacity(8);
+        for idx in 1_u16..=8 {
+            let addr = make_addr(idx);
+            expected_small.insert(addr, u64::from(idx));
+            small_addrs.push(addr);
+        }
+        let mut small_state = NonceMockServer::new(expected_small.clone(), NonceMockMode::Normal);
+        small_state.transient_in_batch.insert(make_addr(4));
+        let small_state = Arc::new(small_state);
+        let small_client = spawn_nonce_mock(Arc::clone(&small_state)).await;
+        let got_small = small_client
+            .get_transaction_counts_pinned_batch(&sample_header(), &small_addrs)
+            .await
+            .expect("single-chunk single-retry succeeds");
+        assert_eq!(got_small, expected_small);
+        assert_eq!(small_state.batch_http_reqs.load(Ordering::Relaxed), 1);
+        assert_eq!(small_state.single_http_reqs.load(Ordering::Relaxed), 1);
+
+        // 2. Duplicate addresses across multi-chunk boundaries behave identically on public & internal paths.
+        let mut expected_dup = BTreeMap::new();
+        let mut dup_inputs = Vec::with_capacity(260);
+        for idx in 1_u16..=120 {
+            let addr = make_addr(idx);
+            expected_dup.insert(addr, u64::from(idx).saturating_mul(3));
+            dup_inputs.push(addr);
+        }
+        for idx in (1_u16..=120).rev() {
+            dup_inputs.push(make_addr(idx));
+        }
+        for idx in 1_u16..=20 {
+            dup_inputs.push(make_addr(idx));
+        }
+        let dup_state = Arc::new(NonceMockServer::new(
+            expected_dup.clone(),
+            NonceMockMode::Normal,
+        ));
+        let dup_client = spawn_nonce_mock(dup_state).await;
+        let header = sample_header();
+        let via_public = dup_client
+            .get_transaction_counts_pinned_batch(&header, &dup_inputs)
+            .await
+            .expect("public batch deduplicates");
+        let via_internal = dup_client
+            .get_transaction_counts_pinned_batched(&header, &dup_inputs)
+            .await
+            .ok()
+            .expect("internal batched multi-chunk handles duplicates identically");
+        assert_eq!(via_public, expected_dup);
+        assert_eq!(via_internal, expected_dup);
+    }
+
+    #[tokio::test]
+    async fn fail_closed_error_propagation_and_batch_unsupported_fallback() {
+        let mut expected = BTreeMap::new();
+        let mut addrs = Vec::with_capacity(250);
+        for idx in 1_u16..=250 {
+            let addr = make_addr(idx);
+            expected.insert(addr, u64::from(idx));
+            addrs.push(addr);
+        }
+        let header = sample_header();
+
+        // Non-retryable RPC error in chunk #2 propagates fail-closed.
+        let err_rpc_client = spawn_nonce_mock(Arc::new(NonceMockServer::new(
+            expected.clone(),
+            NonceMockMode::FailNonRetryableOnAddr(make_addr(150)),
+        )))
+        .await;
+        let err_rpc = err_rpc_client
+            .get_transaction_counts_pinned_batch(&header, &addrs)
+            .await
+            .expect_err("non-retryable error must fail closed");
+        assert!(
+            matches!(err_rpc, RpcError::RpcCallFailed { .. }),
+            "expected RpcCallFailed, got {err_rpc:?}"
+        );
+
+        // Canonicality error in chunk #3 maps to ReorgDetected fail-closed.
+        let err_reorg_client = spawn_nonce_mock(Arc::new(NonceMockServer::new(
+            expected.clone(),
+            NonceMockMode::FailReorgOnAddr(make_addr(230)),
+        )))
+        .await;
+        let err_reorg = err_reorg_client
+            .get_transaction_counts_pinned_batch(&header, &addrs)
+            .await
+            .expect_err("canonicality error must fail closed");
+        assert!(
+            matches!(err_reorg, RpcError::ReorgDetected { .. }),
+            "expected ReorgDetected, got {err_reorg:?}"
+        );
+
+        // Persistent error during concurrent retry storm fails closed.
+        let mut retry_fail_state = NonceMockServer::new(
+            expected.clone(),
+            NonceMockMode::FailRetryPersistentlyOnAddr(make_addr(7)),
+        );
+        for idx in 1_u16..=10 {
+            retry_fail_state.transient_in_batch.insert(make_addr(idx));
+        }
+        let retry_fail_client = spawn_nonce_mock(Arc::new(retry_fail_state)).await;
+        let retry_slice = addrs.get(..20).expect("20 addrs");
+        let err_retry = retry_fail_client
+            .get_transaction_counts_pinned_batch(&header, retry_slice)
+            .await
+            .expect_err("failed concurrent retry must fail closed");
+        assert!(
+            matches!(err_retry, RpcError::RpcCallFailed { .. }),
+            "expected RpcCallFailed from retry storm, got {err_retry:?}"
+        );
+
+        // Batch-unsupported response cleanly falls back to concurrent single calls.
+        let fallback_state = Arc::new(NonceMockServer::new(
+            expected.clone(),
+            NonceMockMode::FailBatchUnsupported,
+        ));
+        let fallback_client = spawn_nonce_mock(Arc::clone(&fallback_state)).await;
+        let small_slice = addrs.get(..12).expect("12 addrs");
+        let got_fallback = fallback_client
+            .get_transaction_counts_pinned_batch(&header, small_slice)
+            .await
+            .expect("batch-unsupported must fall back cleanly");
+        assert_eq!(got_fallback.len(), 12);
+        assert_eq!(fallback_state.single_http_reqs.load(Ordering::Relaxed), 12);
     }
 }
 
