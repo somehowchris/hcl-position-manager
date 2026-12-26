@@ -263,6 +263,29 @@ fn encode_rustdocflags(temp_head: &Path, temp_before: &Path) -> Result<String, S
     .join("\x1f"))
 }
 
+/// Keep third-party dependencies outside the disposable publication stage.
+fn prepare_rustdoc_build_dir(workspace_root: &Path) -> Result<PathBuf, String> {
+    // Rustdoc resolves cross-crate links by checking for local documentation
+    // directories. Reusing workspace metadata can start dependent jobs before
+    // those directories exist. Rebuild local crates in the usual dependency order.
+    let build_dir = workspace_root.join("target/docs-rustdoc-build");
+    if build_dir.exists() {
+        let status = Command::new("cargo")
+            .args(["clean", "--workspace", "--locked", "--target-dir"])
+            .arg(&build_dir)
+            .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+            .current_dir(workspace_root)
+            .status()
+            .map_err(|e| format!("failed cleaning rustdoc workspace artifacts: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "rustdoc workspace cleanup failed with status {status}"
+            ));
+        }
+    }
+    Ok(build_dir)
+}
+
 fn build_and_mount_rustdoc(
     workspace_root: &Path,
     dist_public: &Path,
@@ -307,6 +330,7 @@ fn build_and_mount_rustdoc(
 
     let encoded_rustdocflags = encode_rustdocflags(&temp_head, &temp_before)?;
 
+    let build_dir = prepare_rustdoc_build_dir(workspace_root)?;
     let status = Command::new("cargo")
         .args([
             "doc",
@@ -323,6 +347,7 @@ fn build_and_mount_rustdoc(
             "--target-dir",
         ])
         .arg(&staging_target)
+        .env("CARGO_BUILD_BUILD_DIR", &build_dir)
         .env_remove("RUSTDOCFLAGS")
         .env("CARGO_ENCODED_RUSTDOCFLAGS", encoded_rustdocflags)
         .current_dir(workspace_root)
