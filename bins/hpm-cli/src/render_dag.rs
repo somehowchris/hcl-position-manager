@@ -386,16 +386,36 @@ pub fn short_hex(hex_str: &str) -> String {
     if hex_str.len() <= 16 {
         return String::from(hex_str);
     }
-    let prefix: String = hex_str.chars().take(10).collect();
-    let suffix: String = hex_str
-        .chars()
+    if hex_str.is_ascii() {
+        let prefix = hex_str.get(..10).unwrap_or("");
+        let suffix = hex_str.get(hex_str.len().saturating_sub(6)..).unwrap_or("");
+        let mut out = String::with_capacity(19);
+        out.push_str(prefix);
+        out.push('…');
+        out.push_str(suffix);
+        return out;
+    }
+    let prefix_end = hex_str
+        .char_indices()
+        .nth(10)
+        .map_or(hex_str.len(), |(idx, _)| idx);
+    let suffix_start = hex_str
+        .char_indices()
         .rev()
-        .take(6)
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("{prefix}…{suffix}")
+        .nth(5)
+        .map_or(0, |(idx, _)| idx);
+    let prefix = hex_str.get(..prefix_end).unwrap_or("");
+    let suffix = hex_str.get(suffix_start..).unwrap_or("");
+    let mut out = String::with_capacity(
+        prefix
+            .len()
+            .saturating_add('…'.len_utf8())
+            .saturating_add(suffix.len()),
+    );
+    out.push_str(prefix);
+    out.push('…');
+    out.push_str(suffix);
+    out
 }
 
 #[cfg(test)]
@@ -466,5 +486,51 @@ mod tests {
             format_node_token_hint(&duplicate),
             " [in: in 1000] [min_out 2900]"
         );
+    }
+
+    fn reference_short_hex(hex_str: &str) -> String {
+        if hex_str.len() <= 16 {
+            return String::from(hex_str);
+        }
+        let prefix: String = hex_str.chars().take(10).collect();
+        let suffix: String = hex_str
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{prefix}…{suffix}")
+    }
+
+    #[test]
+    fn short_hex_matches_reference_for_ascii_and_multibyte_utf8() {
+        let accented = char::from_u32(0x00E9).unwrap_or('e');
+        let cjk = char::from_u32(0x4E2D).unwrap_or('c');
+        let emoji = char::from_u32(0x1F680).unwrap_or('r');
+
+        let utf8_short_chars = std::iter::repeat_n(emoji, 5).collect::<String>();
+        let utf8_ten_chars = std::iter::repeat_n(accented, 10).collect::<String>();
+        let utf8_long = format!("0x{accented}{cjk}34567890abcdef{emoji}{accented}{cjk}123456");
+
+        let cases = [
+            "",
+            "0x1234",
+            "0x1234567890abcd",
+            "0x1234567890abcde",
+            "0x4220675e03a583ad014db5250be3cd005ffb583ee188d2664d75a149f8e6c76b",
+            utf8_short_chars.as_str(),
+            utf8_ten_chars.as_str(),
+            utf8_long.as_str(),
+        ];
+
+        for input in cases {
+            assert_eq!(
+                short_hex(input),
+                reference_short_hex(input),
+                "short_hex parity mismatch on `{input}`"
+            );
+        }
     }
 }

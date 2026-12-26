@@ -123,7 +123,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     );
 
     // Single spacious interactive opaque Layer B HCL text editor (`hpm.score.editor`)
-    let line_count = sc.buffer.lines().count();
+    let line_count = score_line_count(&sc.buffer, app.hcl_editor.line_count());
     let editor_widget = text_editor(&app.hcl_editor)
         .on_action(DesktopMessage::ScoreEditorAction)
         .key_binding(|key_press| {
@@ -536,6 +536,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .into()
 }
 
+/// O(1) line count derived from `text_editor::Content::line_count()` while preserving exact
+/// `str::lines().count()` semantics for empty buffers and trailing newlines.
+#[inline]
+fn score_line_count(buffer: &str, editor_line_count: usize) -> usize {
+    if buffer.is_empty() {
+        0
+    } else if buffer.as_bytes().last() == Some(&b'\n') {
+        editor_line_count.saturating_sub(1)
+    } else {
+        editor_line_count
+    }
+}
+
 fn pluralize(count: usize, singular: &str, plural: &str) -> String {
     if count == 1 {
         format!("1 {singular}")
@@ -555,7 +568,9 @@ fn humanize_score_mode(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pluralize;
+    use iced::widget::text_editor;
+
+    use super::{pluralize, score_line_count};
 
     #[test]
     fn pluralize_handles_zero_singular_and_plural() {
@@ -569,5 +584,41 @@ mod tests {
         );
         assert_eq!(pluralize(2, "error", "errors"), "2 errors");
         assert_eq!(pluralize(1, "warning", "warnings"), "1 warning");
+    }
+
+    #[test]
+    fn score_line_count_matches_str_lines_across_edge_cases_and_10k_lines() {
+        let mut ten_k_trailing = String::with_capacity(10_000 * 32);
+        for i in 0..10_000_usize {
+            ten_k_trailing.push_str("# line ");
+            ten_k_trailing.push_str(&i.to_string());
+            ten_k_trailing.push('\n');
+        }
+        let ten_k_no_trailing = ten_k_trailing.trim_end_matches('\n').to_owned();
+
+        let cases = [
+            "",
+            "single line without newline",
+            "\n",
+            "\r\n",
+            "one\n",
+            "one\r\n",
+            "one\ntwo",
+            "one\ntwo\n",
+            "one\r\ntwo\r\n",
+            "one\n\nthree\n",
+            ten_k_trailing.as_str(),
+            ten_k_no_trailing.as_str(),
+        ];
+
+        for sample in cases {
+            let content = text_editor::Content::<iced::Renderer>::with_text(sample);
+            assert_eq!(
+                score_line_count(sample, content.line_count()),
+                sample.lines().count(),
+                "O(1) score_line_count diverged from str::lines().count() for len={}",
+                sample.len()
+            );
+        }
     }
 }

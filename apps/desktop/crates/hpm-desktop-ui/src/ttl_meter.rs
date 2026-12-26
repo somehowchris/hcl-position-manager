@@ -5,6 +5,9 @@
 //! - `1..=20`: **Saffron strictly at `<= 20s`** (`saffron-mark` with `saffron-ink` border, or `ink` in `CVD+`)
 //! - `0`: **Garnet strictly on expiry** (`garnet-mark`, `"Expired — Do not sign"`).
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 use hpm_desktop_theme::{
     ColorToken, DesktopTheme, GARNET_TTL_EXPIRED_S, GlacierSymbol, SAFFRON_TTL_WARNING_THRESHOLD_S,
     radius, spacing,
@@ -48,16 +51,38 @@ pub const fn ttl_fill_token(remaining_secs: u64, theme: &DesktopTheme) -> ColorT
     }
 }
 
-/// Format `remaining_secs` as fixed-width tabular `MM:SS` (or `HH:MM:SS` when `>= 1h`).
-#[must_use]
-pub fn format_ttl_clock(remaining_secs: u64) -> String {
+const EXPIRED_TTL_LABEL: &str = "00:00 · Expired — Do not sign";
+const EXPIRING_SOON_SUFFIX: &str = " · Expiring soon";
+
+fn write_ttl_clock(out: &mut String, remaining_secs: u64) {
     let hours = remaining_secs / 3600;
     let mins = (remaining_secs % 3600) / 60;
     let secs = remaining_secs % 60;
     if hours > 0 {
-        format!("{hours:02}:{mins:02}:{secs:02}")
+        let _ = write!(out, "{hours:02}:{mins:02}:{secs:02}");
     } else {
-        format!("{mins:02}:{secs:02}")
+        let _ = write!(out, "{mins:02}:{secs:02}");
+    }
+}
+
+/// Format `remaining_secs` as fixed-width tabular `MM:SS` (or `HH:MM:SS` when `>= 1h`).
+#[must_use]
+pub fn format_ttl_clock(remaining_secs: u64) -> String {
+    let mut out = String::with_capacity(8);
+    write_ttl_clock(&mut out, remaining_secs);
+    out
+}
+
+fn format_ttl_status_text(band: TtlVisualBand, remaining_secs: u64) -> Cow<'static, str> {
+    match band {
+        TtlVisualBand::Rest => Cow::Owned(format_ttl_clock(remaining_secs)),
+        TtlVisualBand::SaffronWarn => {
+            let mut out = String::with_capacity(8 + EXPIRING_SOON_SUFFIX.len());
+            write_ttl_clock(&mut out, remaining_secs);
+            out.push_str(EXPIRING_SOON_SUFFIX);
+            Cow::Owned(out)
+        }
+        TtlVisualBand::Expired => Cow::Borrowed(EXPIRED_TTL_LABEL),
     }
 }
 
@@ -97,22 +122,11 @@ pub fn ttl_meter<'a, Message: 'a>(
     let band = classify_ttl_band(props.remaining_secs);
     let fill_tok = ttl_fill_token(props.remaining_secs, theme);
 
-    let (status_sym, status_text, clock_color) = match band {
-        TtlVisualBand::Rest => (
-            GlacierSymbol::Succeeded,
-            format_ttl_clock(props.remaining_secs),
-            to_iced(p.ink),
-        ),
-        TtlVisualBand::SaffronWarn => (
-            GlacierSymbol::Caution,
-            format!("{} · Expiring soon", format_ttl_clock(props.remaining_secs)),
-            to_iced(p.saffron_ink),
-        ),
-        TtlVisualBand::Expired => (
-            GlacierSymbol::Critical,
-            "00:00 · Expired — Do not sign".to_owned(),
-            to_iced(p.garnet_ink),
-        ),
+    let status_text = format_ttl_status_text(band, props.remaining_secs);
+    let (status_sym, clock_color) = match band {
+        TtlVisualBand::Rest => (GlacierSymbol::Succeeded, to_iced(p.ink)),
+        TtlVisualBand::SaffronWarn => (GlacierSymbol::Caution, to_iced(p.saffron_ink)),
+        TtlVisualBand::Expired => (GlacierSymbol::Critical, to_iced(p.garnet_ink)),
     };
 
     // Integer thousandths (`0..=1000`) used for iced FillPortion layout (zero float division loss).
@@ -190,4 +204,35 @@ pub fn ttl_meter<'a, Message: 'a>(
     .align_y(Alignment::Center);
 
     column![header, track].spacing(6).width(Length::Fill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::{TtlVisualBand, classify_ttl_band, format_ttl_clock, format_ttl_status_text};
+
+    #[test]
+    fn format_ttl_status_text_matches_exact_band_copy_and_borrows_expired() {
+        let expired = format_ttl_status_text(classify_ttl_band(0), 0);
+        assert!(matches!(expired, Cow::Borrowed(_)));
+        assert_eq!(expired.as_ref(), "00:00 · Expired — Do not sign");
+
+        for secs in [1_u64, 9, 20] {
+            let band = classify_ttl_band(secs);
+            assert_eq!(band, TtlVisualBand::SaffronWarn);
+            assert_eq!(
+                format_ttl_status_text(band, secs).as_ref(),
+                format!("{} · Expiring soon", format_ttl_clock(secs))
+            );
+        }
+
+        assert_eq!(format_ttl_clock(21), "00:21");
+        assert_eq!(format_ttl_clock(120), "02:00");
+        assert_eq!(format_ttl_clock(3_661), "01:01:01");
+        assert_eq!(
+            format_ttl_status_text(classify_ttl_band(3_661), 3_661).as_ref(),
+            "01:01:01"
+        );
+    }
 }
