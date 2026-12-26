@@ -372,8 +372,15 @@ fn sealed_proxy_to_verification_mode<D: SimStateRead>(
             expected_impl_codehash: *expected_impl_codehash,
         }),
         SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+            let known: Option<hashbrown::HashSet<[u8; 4]>> = (pin.invoked_selectors.len() > 16
+                && selector_facets.len() > 16)
+                .then(|| selector_facets.iter().map(|f| f.selector).collect());
             for sel in &pin.invoked_selectors {
-                if !selector_facets.iter().any(|f| f.selector == *sel) {
+                let present = known.as_ref().map_or_else(
+                    || selector_facets.iter().any(|f| f.selector == *sel),
+                    |set| set.contains(sel),
+                );
+                if !present {
                     return Err(SimError::VerificationFailed {
                         code: DiagCode::E3032,
                         address: pin.address,
@@ -718,9 +725,28 @@ fn check_unexpected_eip7702_delegations<D: SimStateRead>(
     watch_list.extend(req.allowed_recipients.iter().copied());
     watch_list.sort_unstable();
     watch_list.dedup();
+    let declared_7702: Option<hashbrown::HashSet<Address>> =
+        (has_declared_7702 && watch_list.len() > 8).then(|| {
+            let mut set = hashbrown::HashSet::new();
+            for p in &bundle.sealed_code_pins {
+                if matches!(p.proxy, SealedProxyExpectation::Eip7702DelegatedEoa { .. }) {
+                    set.insert(p.address);
+                }
+            }
+            for c in &req.contract_checks {
+                if matches!(c.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. }) {
+                    set.insert(c.address);
+                }
+            }
+            set
+        });
     let block_hash = req.header.block_hash;
     for addr in watch_list {
-        if has_declared_7702 && is_declared_eip7702_delegation(bundle, req, addr) {
+        let is_declared = declared_7702.as_ref().map_or_else(
+            || has_declared_7702 && is_declared_eip7702_delegation(bundle, req, addr),
+            |set| set.contains(&addr),
+        );
+        if is_declared {
             continue;
         }
         if let Some(delegate) = lookup_eip7702_delegate(state, block_hash, addr, batch_cache)? {
@@ -1282,29 +1308,49 @@ fn run_single_contract_verification(
     let (runtime_code, observed_codehash) =
         read_account_bytecode_and_hash(&session.state_view(), spec.address)?;
     let runtime_bytes = runtime_code.original_byte_slice();
-    let probe = probe_proxy_state(session, spec, runtime_bytes, resolved_beacon)?;
-
-    let obs = LiveContractObservation {
-        address: spec.address,
-        expected_codehash: spec.expected_codehash,
-        runtime_bytecode: runtime_bytes,
-        observed_implementation: probe.observed_impl,
-        implementation_runtime_bytecode: probe
-            .impl_code
-            .as_ref()
-            .map(SimBytecode::original_byte_slice),
-        unitroller_slot2_address: probe.unitroller_slot2,
-        diamond_facets: &probe.diamond_facets,
+    let receipt = if let ProxyVerificationMode::Eip2535Diamond { selector_facets } = &spec.mode
+        && selector_facets.len() > 1
+    {
+        verify_diamond_contract_deduped(
+            session,
+            spec,
+            selector_facets,
+            runtime_bytes,
+            observed_codehash,
+            req.mandate.metamorphic,
+        )?
+    } else {
+        let probe = probe_proxy_state(session, spec, runtime_bytes, resolved_beacon)?;
+        let obs = LiveContractObservation {
+            address: spec.address,
+            expected_codehash: spec.expected_codehash,
+            runtime_bytecode: runtime_bytes,
+            observed_implementation: probe.observed_impl,
+            implementation_runtime_bytecode: probe
+                .impl_code
+                .as_ref()
+                .map(SimBytecode::original_byte_slice),
+            unitroller_slot2_address: probe.unitroller_slot2,
+            diamond_facets: &probe.diamond_facets,
+        };
+        verify_live_contract_with_hash(
+            &spec.mode,
+            &obs,
+            observed_codehash,
+            req.mandate.metamorphic,
+            spec.proxy_policy,
+        )
+        .map_err(|err| map_registry_verify_err(spec.address, err))?
     };
+    local_receipts.insert(cache_key, CachedReceipt::from_receipt(&receipt));
+    if let Some(cache) = batch_cache {
+        cache.insert_receipt(cache_key, &receipt);
+    }
+    Ok(receipt)
+}
 
-    let receipt = verify_live_contract_with_hash(
-        &spec.mode,
-        &obs,
-        observed_codehash,
-        req.mandate.metamorphic,
-        spec.proxy_policy,
-    )
-    .map_err(|err| match err {
+fn map_registry_verify_err(address: Address, err: hpm_registry::RegistryError) -> SimError {
+    match err {
         hpm_registry::RegistryError::VerificationFailed {
             code,
             address,
@@ -1316,14 +1362,177 @@ fn run_single_contract_verification(
         },
         other => SimError::VerificationFailed {
             code: DiagCode::E3031,
-            address: spec.address,
+            address,
             detail: other.to_string(),
         },
-    })?;
-    local_receipts.insert(cache_key, CachedReceipt::from_receipt(&receipt));
-    if let Some(cache) = batch_cache {
-        cache.insert_receipt(cache_key, &receipt);
     }
+}
+
+/// Verifies an EIP-2535 Diamond proxy while caching `(facet_addr -> (SimBytecode, codehash))`
+/// once per unique facet contract instead of re-reading, re-hashing (`keccak256`), and cloning
+/// up to 24 KiB of facet bytecode on every pinned selector.
+///
+/// # Cache Scope Invariant
+/// `facet_cache` is strictly stack-local to a single invocation of this function, bound to one
+/// pinned `session` (`chain_id`, `block_hash`, `block_number`, `timestamp`, `beneficiary`,
+/// `prevrandao`) and one `spec.address` diamond proxy, and is dropped before returning. Facet
+/// observations can never cross-contaminate across blocks, chains, reorgs, or separate proxy
+/// verifications; outer receipt caching remains keyed by `verification_cache_key`.
+fn verify_diamond_contract_deduped(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    spec: &ContractVerificationSpec,
+    selector_facets: &[DiamondFacetPin],
+    runtime_bytes: &[u8],
+    observed_codehash: B256,
+    metamorphic: MetamorphicPolicy,
+) -> Result<LiveVerificationReceipt, SimError> {
+    let mut facet_cache: HashMap<Address, (SimBytecode, B256)> = HashMap::new();
+    let mut resolved: Vec<(DiamondFacetPin, Address, B256)> =
+        Vec::with_capacity(selector_facets.len());
+    let mut seen_selectors: HashMap<[u8; 4], (Address, B256)> =
+        HashMap::with_capacity(selector_facets.len());
+    let mut needs_full_fallback = false;
+    let mut any_drifted = false;
+
+    for pin in selector_facets {
+        let calldata = encode_facet_address_calldata(pin.selector);
+        let facet_addr = static_view_address(session, spec.address, &calldata)?;
+        let (code_is_empty, observed_hash) =
+            if let Some((cached_code, cached_hash)) = facet_cache.get(&facet_addr) {
+                (cached_code.original_byte_slice().is_empty(), *cached_hash)
+            } else {
+                let (facet_code, facet_hash) =
+                    read_account_bytecode_and_hash(&session.state_view(), facet_addr)?;
+                let is_empty = facet_code.original_byte_slice().is_empty();
+                facet_cache.insert(facet_addr, (facet_code, facet_hash));
+                (is_empty, facet_hash)
+            };
+
+        if let Some(&(prev_addr, prev_hash)) = seen_selectors.get(&pin.selector) {
+            if prev_addr != facet_addr || prev_hash != observed_hash {
+                needs_full_fallback = true;
+            }
+        } else {
+            seen_selectors.insert(pin.selector, (facet_addr, observed_hash));
+        }
+
+        if pin.expected_facet_address.is_zero()
+            || pin.expected_facet_codehash.is_zero()
+            || pin.expected_facet_codehash == KECCAK256_EMPTY
+            || facet_addr.is_zero()
+            || code_is_empty
+        {
+            needs_full_fallback = true;
+        } else if facet_addr != pin.expected_facet_address
+            || observed_hash != pin.expected_facet_codehash
+        {
+            if spec.proxy_policy == MutableProxyPolicy::PinImplementationStrict {
+                needs_full_fallback = true;
+            } else {
+                any_drifted = true;
+            }
+        }
+        resolved.push((*pin, facet_addr, observed_hash));
+    }
+
+    if !needs_full_fallback {
+        let mut receipt = finish_diamond_deduped_verification(
+            spec,
+            runtime_bytes,
+            observed_codehash,
+            metamorphic,
+            &facet_cache,
+            resolved,
+        )?;
+        receipt.requires_reapproval |= any_drifted;
+        return Ok(receipt);
+    }
+
+    // Error / anomaly fallback: reuse cached facet bytecodes and delegate to `hpm-registry`
+    // for exact error codes and diagnostic messages.
+    let mut diamond_facets = Vec::with_capacity(resolved.len());
+    for (pin, facet_addr, _) in resolved {
+        let bytes = facet_cache
+            .get(&facet_addr)
+            .map_or_else(Vec::new, |(code, _)| code.original_byte_slice().to_vec());
+        diamond_facets.push(ObservedDiamondFacet {
+            selector: pin.selector,
+            facet_address: facet_addr,
+            facet_runtime_bytecode: bytes,
+        });
+    }
+    let obs = LiveContractObservation {
+        address: spec.address,
+        expected_codehash: spec.expected_codehash,
+        runtime_bytecode: runtime_bytes,
+        observed_implementation: None,
+        implementation_runtime_bytecode: None,
+        unitroller_slot2_address: None,
+        diamond_facets: &diamond_facets,
+    };
+    verify_live_contract_with_hash(
+        &spec.mode,
+        &obs,
+        observed_codehash,
+        metamorphic,
+        spec.proxy_policy,
+    )
+    .map_err(|err| map_registry_verify_err(spec.address, err))
+}
+
+fn finish_diamond_deduped_verification(
+    spec: &ContractVerificationSpec,
+    runtime_bytes: &[u8],
+    observed_codehash: B256,
+    metamorphic: MetamorphicPolicy,
+    facet_cache: &HashMap<Address, (SimBytecode, B256)>,
+    resolved: Vec<(DiamondFacetPin, Address, B256)>,
+) -> Result<LiveVerificationReceipt, SimError> {
+    let unique_count = facet_cache.len();
+    let mut seen_facets: hashbrown::HashSet<Address> =
+        hashbrown::HashSet::with_capacity(unique_count);
+    let mut unique_pins = Vec::with_capacity(unique_count);
+    let mut unique_obs = Vec::with_capacity(unique_count);
+    for &(pin, facet_addr, _) in &resolved {
+        if seen_facets.insert(facet_addr)
+            && let Some((code, _)) = facet_cache.get(&facet_addr)
+        {
+            unique_pins.push(pin);
+            unique_obs.push(ObservedDiamondFacet {
+                selector: pin.selector,
+                facet_address: facet_addr,
+                facet_runtime_bytecode: code.original_byte_slice().to_vec(),
+            });
+        }
+    }
+    let dedup_mode = ProxyVerificationMode::Eip2535Diamond {
+        selector_facets: unique_pins,
+    };
+    let obs = LiveContractObservation {
+        address: spec.address,
+        expected_codehash: spec.expected_codehash,
+        runtime_bytecode: runtime_bytes,
+        observed_implementation: None,
+        implementation_runtime_bytecode: None,
+        unitroller_slot2_address: None,
+        diamond_facets: &unique_obs,
+    };
+    let mut receipt = verify_live_contract_with_hash(
+        &dedup_mode,
+        &obs,
+        observed_codehash,
+        metamorphic,
+        spec.proxy_policy,
+    )
+    .map_err(|err| map_registry_verify_err(spec.address, err))?;
+    receipt.verified_facets = resolved
+        .into_iter()
+        .map(|(pin, facet_addr, observed_hash)| DiamondFacetPin {
+            selector: pin.selector,
+            expected_facet_address: facet_addr,
+            expected_facet_codehash: observed_hash,
+        })
+        .collect();
     Ok(receipt)
 }
 
@@ -1590,5 +1799,449 @@ mod tests {
         )
         .expect_err("different prevrandao must not reuse impl_a cached receipt");
         assert!(matches!(err_rd_b, SimError::VerificationFailed { .. }));
+    }
+
+    // Minimal EIP-2535 diamond mock: `facetAddress(bytes4 sel)` returns `sload(calldataload(4))`.
+    const DIAMOND_MOCK_RUNTIME: [u8; 12] = [
+        0x60, 0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+
+    fn diamond_selector_slot(selector: [u8; 4]) -> U256 {
+        let mut word = [0u8; 32];
+        if let Some(prefix) = word.get_mut(..4) {
+            prefix.copy_from_slice(&selector);
+        }
+        U256::from_be_bytes(word)
+    }
+
+    fn address_to_u256(addr: Address) -> U256 {
+        U256::from_be_bytes(B256::left_padding_from(addr.as_slice()).0)
+    }
+
+    fn verify_diamond_reference(
+        session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+        spec: &ContractVerificationSpec,
+        metamorphic: MetamorphicPolicy,
+    ) -> Result<LiveVerificationReceipt, SimError> {
+        let (runtime_code, observed_codehash) =
+            read_account_bytecode_and_hash(&session.state_view(), spec.address)?;
+        let runtime_bytes = runtime_code.original_byte_slice();
+        let probe = probe_proxy_state(session, spec, runtime_bytes, None)?;
+        let obs = LiveContractObservation {
+            address: spec.address,
+            expected_codehash: spec.expected_codehash,
+            runtime_bytecode: runtime_bytes,
+            observed_implementation: probe.observed_impl,
+            implementation_runtime_bytecode: probe
+                .impl_code
+                .as_ref()
+                .map(SimBytecode::original_byte_slice),
+            unitroller_slot2_address: probe.unitroller_slot2,
+            diamond_facets: &probe.diamond_facets,
+        };
+        verify_live_contract_with_hash(
+            &spec.mode,
+            &obs,
+            observed_codehash,
+            metamorphic,
+            spec.proxy_policy,
+        )
+        .map_err(|err| map_registry_verify_err(spec.address, err))
+    }
+
+    fn build_session(
+        hdr: SnapshotHeader,
+        beneficiary: Address,
+        prevrandao: B256,
+        backend: &SimBackendDb,
+    ) -> Evm2ReplaySession<'_, SimBackendDb> {
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            beneficiary,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim")
+        .with_prevrandao(prevrandao);
+        Evm2ReplaySession::new(sim, backend)
+    }
+
+    #[test]
+    fn diamond_dedup_matches_reference_shared_and_distinct_facets() {
+        let hdr = test_header();
+        let diamond = address!("0x3000000000000000000000000000000000000001");
+        let facet_a = address!("0x30000000000000000000000000000000000000a1");
+        let facet_b = address!("0x30000000000000000000000000000000000000b2");
+        let facet_c = address!("0x30000000000000000000000000000000000000c3");
+        let facet_d = address!("0x30000000000000000000000000000000000000d4");
+
+        // Safe STOP-terminated bytecode payloads (distinct per facet).
+        let mut code_a = vec![0x5bu8; 1024];
+        code_a.push(0x00);
+        let mut code_b = vec![0x60u8; 1024];
+        code_b.push(0x00);
+        let code_c = [0x60u8, 0x03, 0x00];
+        let code_d = [0x60u8, 0x04, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let diamond_hash = snap.insert_contract(diamond, &DIAMOND_MOCK_RUNTIME, U256::ZERO, 1);
+        let hash_a = snap.insert_contract(facet_a, &code_a, U256::ZERO, 1);
+        let hash_b = snap.insert_contract(facet_b, &code_b, U256::ZERO, 1);
+        let hash_c = snap.insert_contract(facet_c, &code_c, U256::ZERO, 1);
+        let hash_d = snap.insert_contract(facet_d, &code_d, U256::ZERO, 1);
+
+        // 16 selectors sharing facet_a and facet_b, plus 2 distinct facets (c, d).
+        let mut pins = Vec::new();
+        for i in 0u8..16u8 {
+            let sel = [0xaa, 0x00, 0x00, i];
+            let (f_addr, f_hash) = if i % 2 == 0 {
+                (facet_a, hash_a)
+            } else {
+                (facet_b, hash_b)
+            };
+            snap.insert_storage(diamond, diamond_selector_slot(sel), address_to_u256(f_addr));
+            pins.push(DiamondFacetPin {
+                selector: sel,
+                expected_facet_address: f_addr,
+                expected_facet_codehash: f_hash,
+            });
+        }
+        for (sel, f_addr, f_hash) in [
+            ([0xbb, 0x00, 0x00, 0x01], facet_c, hash_c),
+            ([0xbb, 0x00, 0x00, 0x02], facet_d, hash_d),
+        ] {
+            snap.insert_storage(diamond, diamond_selector_slot(sel), address_to_u256(f_addr));
+            pins.push(DiamondFacetPin {
+                selector: sel,
+                expected_facet_address: f_addr,
+                expected_facet_codehash: f_hash,
+            });
+        }
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let beneficiary = address!("0x9999000000000000000000000000000000000001");
+        let prevrandao = B256::repeat_byte(0x22);
+        let req = test_request(hdr, beneficiary, prevrandao);
+        let spec = ContractVerificationSpec {
+            address: diamond,
+            expected_codehash: diamond_hash,
+            mode: ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: pins,
+            },
+            proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+
+        let mut fast_session = build_session(hdr, beneficiary, prevrandao, &backend);
+        let mut local = HashMap::new();
+        let fast_receipt = run_single_contract_verification(
+            &mut fast_session,
+            &spec,
+            &req,
+            None,
+            &mut local,
+            None,
+        )
+        .expect("deduped diamond verification must succeed");
+
+        let mut ref_session = build_session(hdr, beneficiary, prevrandao, &backend);
+        let ref_receipt =
+            verify_diamond_reference(&mut ref_session, &spec, req.mandate.metamorphic)
+                .expect("reference diamond verification must succeed");
+
+        assert_eq!(fast_receipt, ref_receipt);
+        assert_eq!(fast_receipt.verified_facets.len(), 18);
+        assert!(!fast_receipt.requires_reapproval);
+    }
+
+    #[test]
+    fn diamond_dedup_rejects_empty_eoa_and_zero_facets_with_exact_error_parity() {
+        let hdr = test_header();
+        let diamond = address!("0x3100000000000000000000000000000000000001");
+        let facet_valid = address!("0x31000000000000000000000000000000000000a1");
+        let facet_eoa = address!("0x31000000000000000000000000000000000000e0");
+        let valid_code = [0x60u8, 0x01, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let diamond_hash = snap.insert_contract(diamond, &DIAMOND_MOCK_RUNTIME, U256::ZERO, 1);
+        let valid_hash = snap.insert_contract(facet_valid, &valid_code, U256::ZERO, 1);
+        snap.insert_eoa(facet_eoa, U256::from(1_000u64), 1);
+
+        let sel_ok = [0x11, 0x00, 0x00, 0x01];
+        let sel_eoa = [0x11, 0x00, 0x00, 0x02];
+        let sel_zero = [0x11, 0x00, 0x00, 0x03];
+        snap.insert_storage(
+            diamond,
+            diamond_selector_slot(sel_ok),
+            address_to_u256(facet_valid),
+        );
+        snap.insert_storage(
+            diamond,
+            diamond_selector_slot(sel_eoa),
+            address_to_u256(facet_eoa),
+        );
+        // sel_zero left unset -> SLOAD returns address(0).
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let beneficiary = address!("0x9999000000000000000000000000000000000002");
+        let prevrandao = B256::repeat_byte(0x33);
+        let req = test_request(hdr, beneficiary, prevrandao);
+
+        for bad_sel in [sel_eoa, sel_zero] {
+            let spec = ContractVerificationSpec {
+                address: diamond,
+                expected_codehash: diamond_hash,
+                mode: ProxyVerificationMode::Eip2535Diamond {
+                    selector_facets: vec![
+                        DiamondFacetPin {
+                            selector: sel_ok,
+                            expected_facet_address: facet_valid,
+                            expected_facet_codehash: valid_hash,
+                        },
+                        DiamondFacetPin {
+                            selector: bad_sel,
+                            expected_facet_address: facet_valid,
+                            expected_facet_codehash: valid_hash,
+                        },
+                    ],
+                },
+                proxy_policy: MutableProxyPolicy::AllowUpgradedWithReapproval,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            };
+
+            let mut fast_session = build_session(hdr, beneficiary, prevrandao, &backend);
+            let mut local = HashMap::new();
+            let fast_err = run_single_contract_verification(
+                &mut fast_session,
+                &spec,
+                &req,
+                None,
+                &mut local,
+                None,
+            )
+            .expect_err("empty/EOA or zero facet must fail closed");
+
+            let mut ref_session = build_session(hdr, beneficiary, prevrandao, &backend);
+            let ref_err =
+                verify_diamond_reference(&mut ref_session, &spec, req.mandate.metamorphic)
+                    .expect_err("reference must also fail closed");
+
+            assert_eq!(fast_err.to_string(), ref_err.to_string());
+            assert!(matches!(
+                fast_err,
+                SimError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn diamond_dedup_allow_upgraded_shared_facet_drift() {
+        let hdr = test_header();
+        let diamond = address!("0x3200000000000000000000000000000000000001");
+        let facet_a = address!("0x32000000000000000000000000000000000000a1");
+        let facet_b = address!("0x32000000000000000000000000000000000000b2");
+        let sel_1 = [0xcc, 0x00, 0x00, 0x01];
+        let sel_2 = [0xcc, 0x00, 0x00, 0x02];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let diamond_hash = snap.insert_contract(diamond, &DIAMOND_MOCK_RUNTIME, U256::ZERO, 1);
+        let hash_a = snap.insert_contract(facet_a, &[0x60u8, 0x0a, 0x00], U256::ZERO, 1);
+        let hash_b = snap.insert_contract(facet_b, &[0x60u8, 0x0b, 0x00], U256::ZERO, 1);
+        snap.insert_storage(
+            diamond,
+            diamond_selector_slot(sel_1),
+            address_to_u256(facet_a),
+        );
+        snap.insert_storage(
+            diamond,
+            diamond_selector_slot(sel_2),
+            address_to_u256(facet_a),
+        );
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let beneficiary = address!("0x9999000000000000000000000000000000000003");
+        let prevrandao = B256::repeat_byte(0x44);
+        let req = test_request(hdr, beneficiary, prevrandao);
+
+        // sel_1 expects facet_a (matches) and sel_2 expects facet_b (drifted onto shared facet_a).
+        let spec_shared_drift = ContractVerificationSpec {
+            address: diamond,
+            expected_codehash: diamond_hash,
+            mode: ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: vec![
+                    DiamondFacetPin {
+                        selector: sel_1,
+                        expected_facet_address: facet_a,
+                        expected_facet_codehash: hash_a,
+                    },
+                    DiamondFacetPin {
+                        selector: sel_2,
+                        expected_facet_address: facet_b,
+                        expected_facet_codehash: hash_b,
+                    },
+                ],
+            },
+            proxy_policy: MutableProxyPolicy::AllowUpgradedWithReapproval,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+        let mut s_fast = build_session(hdr, beneficiary, prevrandao, &backend);
+        let mut local = HashMap::new();
+        let receipt_drift = run_single_contract_verification(
+            &mut s_fast,
+            &spec_shared_drift,
+            &req,
+            None,
+            &mut local,
+            None,
+        )
+        .expect("AllowUpgradedWithReapproval must succeed with reapproval flag");
+        let mut s_ref = build_session(hdr, beneficiary, prevrandao, &backend);
+        let ref_drift =
+            verify_diamond_reference(&mut s_ref, &spec_shared_drift, req.mandate.metamorphic)
+                .expect("reference AllowUpgradedWithReapproval must succeed");
+        assert_eq!(receipt_drift, ref_drift);
+        assert!(receipt_drift.requires_reapproval);
+    }
+
+    fn build_two_selector_diamond_backend(
+        hdr: SnapshotHeader,
+        diamond: Address,
+        facet_a: Address,
+        facet_b: Address,
+        sel_1: [u8; 4],
+        sel_2: [u8; 4],
+        sel_2_facet: Address,
+    ) -> (SimBackendDb, B256, B256) {
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let diamond_hash = snap.insert_contract(diamond, &DIAMOND_MOCK_RUNTIME, U256::ZERO, 1);
+        let hash_a = snap.insert_contract(facet_a, &[0x60u8, 0x0a, 0x00], U256::ZERO, 1);
+        snap.insert_contract(facet_b, &[0x60u8, 0x0b, 0x00], U256::ZERO, 1);
+        snap.insert_storage(
+            diamond,
+            diamond_selector_slot(sel_1),
+            address_to_u256(facet_a),
+        );
+        snap.insert_storage(
+            diamond,
+            diamond_selector_slot(sel_2),
+            address_to_u256(sel_2_facet),
+        );
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        (backend, diamond_hash, hash_a)
+    }
+
+    #[test]
+    fn diamond_dedup_cross_block_reorg_isolation() {
+        let hdr_block_a = test_header();
+        let mut hdr_block_b = hdr_block_a;
+        hdr_block_b.block_number = hdr_block_a.block_number.saturating_add(1);
+        hdr_block_b.block_hash =
+            b256!("0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+
+        let diamond = address!("0x3200000000000000000000000000000000000002");
+        let facet_a = address!("0x32000000000000000000000000000000000000a1");
+        let facet_b = address!("0x32000000000000000000000000000000000000b2");
+        let sel_1 = [0xcc, 0x00, 0x00, 0x01];
+        let sel_2 = [0xcc, 0x00, 0x00, 0x02];
+
+        let (backend_a, diamond_hash, hash_a) = build_two_selector_diamond_backend(
+            hdr_block_a,
+            diamond,
+            facet_a,
+            facet_b,
+            sel_1,
+            sel_2,
+            facet_a,
+        );
+        let (backend_b, _, _) = build_two_selector_diamond_backend(
+            hdr_block_b,
+            diamond,
+            facet_a,
+            facet_b,
+            sel_1,
+            sel_2,
+            facet_b,
+        );
+        let beneficiary = address!("0x9999000000000000000000000000000000000004");
+        let prevrandao = B256::repeat_byte(0x55);
+        let shared_cache = PreStateVerificationCache::new();
+        let spec_strict = ContractVerificationSpec {
+            address: diamond,
+            expected_codehash: diamond_hash,
+            mode: ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: vec![
+                    DiamondFacetPin {
+                        selector: sel_1,
+                        expected_facet_address: facet_a,
+                        expected_facet_codehash: hash_a,
+                    },
+                    DiamondFacetPin {
+                        selector: sel_2,
+                        expected_facet_address: facet_a,
+                        expected_facet_codehash: hash_a,
+                    },
+                ],
+            },
+            proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+
+        let req_a = test_request(hdr_block_a, beneficiary, prevrandao);
+        let mut s_a = build_session(hdr_block_a, beneficiary, prevrandao, &backend_a);
+        let mut local_a = HashMap::new();
+        let receipt_a = run_single_contract_verification(
+            &mut s_a,
+            &spec_strict,
+            &req_a,
+            None,
+            &mut local_a,
+            Some(&shared_cache),
+        )
+        .expect("Block A strict diamond pin must pass");
+        assert!(!receipt_a.requires_reapproval);
+
+        let req_b = test_request(hdr_block_b, beneficiary, prevrandao);
+        let mut s_b = build_session(hdr_block_b, beneficiary, prevrandao, &backend_b);
+        let mut local_b = HashMap::new();
+        let err_b = run_single_contract_verification(
+            &mut s_b,
+            &spec_strict,
+            &req_b,
+            None,
+            &mut local_b,
+            Some(&shared_cache),
+        )
+        .expect_err("Block B upgraded facet must fail closed and never reuse Block A cache");
+        let mut s_b_ref = build_session(hdr_block_b, beneficiary, prevrandao, &backend_b);
+        let ref_err_b =
+            verify_diamond_reference(&mut s_b_ref, &spec_strict, req_b.mandate.metamorphic)
+                .expect_err("reference Block B strict check must fail closed");
+        assert_eq!(err_b.to_string(), ref_err_b.to_string());
+        assert!(matches!(
+            err_b,
+            SimError::VerificationFailed {
+                code: DiagCode::E3032,
+                ..
+            }
+        ));
     }
 }
