@@ -1399,21 +1399,21 @@ fn round_ekubo_sqrt_ratio(ratio: U256, rounding: Rounding) -> U256 {
     U256::MAX
 }
 
-/// Exact inverse of [`get_ekubo_sqrt_ratio_at_tick`] via binary search over
-/// `[MIN_EKUBO_TICK, MAX_EKUBO_TICK]`.
+/// Exact inverse of [`get_ekubo_sqrt_ratio_at_tick`] over `[MIN_EKUBO_TICK, MAX_EKUBO_TICK]`
+/// using pure-integer `u64` Q62 bit-log2 estimation and 1–2 exact boundary snaps.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::InvalidParameters`] if `sqrt_x128` is out of range.
 pub fn get_ekubo_tick_at_sqrt_ratio(sqrt_x128: U256) -> Result<i32, ProtocolError> {
-    get_ekubo_tick_at_sqrt_ratio_bounded(sqrt_x128, MIN_EKUBO_TICK, MAX_EKUBO_TICK)
-}
+    // Exact round(2^42 / log2(sqrt(1.000001))) = round(2 * ln(2) / ln(1.000001) * 2^42).
+    const RECIP_LOG2_SQRT_1P000001_Q42: i128 = 6_096_990_126_779_514_664;
+    // Upper bound on Q22 floor drift is `(1 / log2(sqrt(1.000001))) * 2^-22 ~= 0.33052` ticks.
+    // Adding `~0.3312 * 2^64` centers exact tick ratios on `est == true_tick` (1 snap call) and
+    // keeps every interior ratio within `{true_tick, true_tick + 1}` (at most 2 snap calls).
+    const ESTIMATE_BIAS_Q64: i128 = 6_110_000_000_000_000_000;
+    const Q63: u64 = 1u64 << 63;
 
-fn get_ekubo_tick_at_sqrt_ratio_bounded(
-    sqrt_x128: U256,
-    lo_hint: i32,
-    hi_hint: i32,
-) -> Result<i32, ProtocolError> {
     if sqrt_x128 < MIN_EKUBO_SQRT_RATIO || sqrt_x128 > MAX_EKUBO_SQRT_RATIO {
         return Err(ProtocolError::InvalidParameters(
             "Ekubo sqrtRatioX128 outside [MIN_EKUBO_SQRT_RATIO, MAX_EKUBO_SQRT_RATIO]",
@@ -1422,25 +1422,62 @@ fn get_ekubo_tick_at_sqrt_ratio_bounded(
     if sqrt_x128 == MAX_EKUBO_SQRT_RATIO {
         return Ok(MAX_EKUBO_TICK);
     }
-    let mut lo = lo_hint.min(hi_hint).clamp(MIN_EKUBO_TICK, MAX_EKUBO_TICK);
-    let mut hi = lo_hint.max(hi_hint).clamp(MIN_EKUBO_TICK, MAX_EKUBO_TICK);
-    if lo > MIN_EKUBO_TICK && get_ekubo_sqrt_ratio_at_tick(lo)? > sqrt_x128 {
-        lo = MIN_EKUBO_TICK;
+
+    // `MIN_EKUBO_SQRT_RATIO > 2^64` and `MAX_EKUBO_SQRT_RATIO < 2^192`, so `msb` is in `64..=191`.
+    let msb = sqrt_x128.bit_len().saturating_sub(1);
+    let shifted = if msb >= 62 {
+        sqrt_x128 >> (msb - 62)
+    } else {
+        sqrt_x128 << (62 - msb)
+    };
+    let [mut r, ..] = *shifted.as_limbs();
+
+    // Extract 22 fractional bits of `log2(r / 2^62)` preserving invariant `2^62 <= r < 2^63`.
+    let mut frac: u32 = 0;
+    for _ in 0..22u8 {
+        let sq = (u128::from(r) * u128::from(r)) >> 62;
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = sq.to_le_bytes();
+        let sq_u64 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let bit = u32::from(sq_u64 >= Q63);
+        r = sq_u64 >> bit;
+        frac = (frac << 1) | bit;
     }
-    if hi < MAX_EKUBO_TICK && get_ekubo_sqrt_ratio_at_tick(hi.saturating_add(1))? <= sqrt_x128 {
-        hi = MAX_EKUBO_TICK;
+
+    let msb_i128 =
+        i128::try_from(msb).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    let log2_q22 = ((msb_i128 - 128) << 22) + i128::from(frac);
+    let est_i128 = (log2_q22 * RECIP_LOG2_SQRT_1P000001_Q42 + ESTIMATE_BIAS_Q64) >> 64;
+    let mut tick = i32::try_from(est_i128)
+        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+        .clamp(MIN_EKUBO_TICK, MAX_EKUBO_TICK);
+
+    let r_est = get_ekubo_sqrt_ratio_at_tick(tick)?;
+    if r_est == sqrt_x128 {
+        return Ok(tick);
     }
-    while lo < hi {
-        let diff = hi.saturating_sub(lo);
-        let mid = lo.saturating_add(diff.saturating_add(1) / 2);
-        let mid_ratio = get_ekubo_sqrt_ratio_at_tick(mid)?;
-        if mid_ratio <= sqrt_x128 {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
+    if r_est < sqrt_x128 {
+        while tick < MAX_EKUBO_TICK
+            && get_ekubo_sqrt_ratio_at_tick(tick.saturating_add(1))? <= sqrt_x128
+        {
+            tick = tick.saturating_add(1);
+        }
+    } else {
+        while tick > MIN_EKUBO_TICK {
+            tick = tick.saturating_sub(1);
+            if get_ekubo_sqrt_ratio_at_tick(tick)? <= sqrt_x128 {
+                break;
+            }
         }
     }
-    Ok(lo)
+    Ok(tick)
+}
+
+fn get_ekubo_tick_at_sqrt_ratio_bounded(
+    sqrt_x128: U256,
+    _lo_hint: i32,
+    _hi_hint: i32,
+) -> Result<i32, ProtocolError> {
+    get_ekubo_tick_at_sqrt_ratio(sqrt_x128)
 }
 
 fn ekubo_amount0_delta(
@@ -2120,15 +2157,163 @@ mod tests {
     };
 
     use super::{
-        ClmmFeeSplit, ClmmPoolView, ComputePostTick, MAX_EKUBO_TICK, MAX_SQRT_RATIO, MAX_TICK,
-        MIN_EKUBO_TICK, MIN_SQRT_RATIO, MIN_TICK, PreparedClmmQ96, PreparedEkuboQ128,
-        SwapDirection, ekubo_amount0_delta, ekubo_amount1_delta, ekubo_bitmap_boundary,
-        ekubo_next_sqrt_from_amount0_up, ekubo_next_sqrt_from_amount1_down,
-        get_ekubo_sqrt_ratio_at_tick, get_ekubo_tick_at_sqrt_ratio,
-        get_ekubo_tick_at_sqrt_ratio_bounded, get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio,
-        max_hydrated_input_clmm, quote_clmm_exact_in, quote_clmm_with_fee_split,
-        quote_ekubo_exact_in, quote_ekubo_with_coverage, round_ekubo_sqrt_ratio,
+        ClmmFeeSplit, ClmmPoolView, ComputePostTick, MAX_EKUBO_SQRT_RATIO, MAX_EKUBO_TICK,
+        MAX_SQRT_RATIO, MAX_TICK, MIN_EKUBO_SQRT_RATIO, MIN_EKUBO_TICK, MIN_SQRT_RATIO, MIN_TICK,
+        PreparedClmmQ96, PreparedEkuboQ128, SwapDirection, ekubo_amount0_delta,
+        ekubo_amount1_delta, ekubo_bitmap_boundary, ekubo_next_sqrt_from_amount0_up,
+        ekubo_next_sqrt_from_amount1_down, get_ekubo_sqrt_ratio_at_tick,
+        get_ekubo_tick_at_sqrt_ratio, get_ekubo_tick_at_sqrt_ratio_bounded, get_sqrt_ratio_at_tick,
+        get_tick_at_sqrt_ratio, max_hydrated_input_clmm, quote_clmm_exact_in,
+        quote_clmm_with_fee_split, quote_ekubo_exact_in, quote_ekubo_with_coverage,
+        round_ekubo_sqrt_ratio,
     };
+
+    fn ref_get_ekubo_tick_at_sqrt_ratio(sqrt_x128: U256) -> i32 {
+        if sqrt_x128 == MAX_EKUBO_SQRT_RATIO {
+            return MAX_EKUBO_TICK;
+        }
+        let mut lo: i32 = MIN_EKUBO_TICK;
+        let mut hi: i32 = MAX_EKUBO_TICK;
+        while lo < hi {
+            let diff = hi.saturating_sub(lo);
+            let mid = lo.saturating_add(diff.saturating_add(1) / 2);
+            if get_ekubo_sqrt_ratio_at_tick(mid).unwrap() <= sqrt_x128 {
+                lo = mid;
+            } else {
+                hi = mid.saturating_sub(1);
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn get_ekubo_tick_at_sqrt_ratio_matches_binary_search_across_full_range() {
+        let one = U256::from(1u64);
+        let mut ticks: Vec<i32> = Vec::new();
+        // Extreme lower & upper boundaries, dense band around 0, and 94-bit compact tier edges.
+        for t in MIN_EKUBO_TICK..=(MIN_EKUBO_TICK + 256) {
+            ticks.push(t);
+        }
+        for t in (-44_361_441 - 128)..=(-44_361_441 + 128) {
+            ticks.push(t);
+        }
+        for t in -1_024..=1_024 {
+            ticks.push(t);
+        }
+        for t in (44_361_441 - 128)..=(44_361_441 + 128) {
+            ticks.push(t);
+        }
+        for t in (MAX_EKUBO_TICK - 256)..=MAX_EKUBO_TICK {
+            ticks.push(t);
+        }
+        // Strided full-range sweep across [-88_722_835, +88_722_835].
+        let mut t = MIN_EKUBO_TICK;
+        while t <= MAX_EKUBO_TICK {
+            ticks.push(t);
+            t = t.saturating_add(71_993);
+        }
+
+        for tick in ticks {
+            let ratio = get_ekubo_sqrt_ratio_at_tick(tick).unwrap();
+            assert_eq!(
+                get_ekubo_tick_at_sqrt_ratio(ratio).unwrap(),
+                tick,
+                "exact Ekubo ratio mismatch at tick {tick}"
+            );
+            assert_eq!(
+                get_ekubo_tick_at_sqrt_ratio_bounded(
+                    ratio,
+                    tick.saturating_sub(64),
+                    tick.saturating_add(64)
+                )
+                .unwrap(),
+                tick,
+                "bounded Ekubo ratio mismatch at tick {tick}"
+            );
+            if tick > MIN_EKUBO_TICK {
+                let prev_ratio = ratio - one;
+                let expected_prev = ref_get_ekubo_tick_at_sqrt_ratio(prev_ratio);
+                assert_eq!(
+                    expected_prev,
+                    tick - 1,
+                    "strict monotonicity at tick {tick}"
+                );
+                assert_eq!(
+                    get_ekubo_tick_at_sqrt_ratio(prev_ratio).unwrap(),
+                    expected_prev,
+                    "ratio - 1 mismatch at tick {tick}"
+                );
+            }
+            if tick < MAX_EKUBO_TICK {
+                let plus_one = ratio + one;
+                assert_eq!(
+                    get_ekubo_tick_at_sqrt_ratio(plus_one).unwrap(),
+                    ref_get_ekubo_tick_at_sqrt_ratio(plus_one),
+                    "ratio + 1 mismatch at tick {tick}"
+                );
+                let next_ratio = get_ekubo_sqrt_ratio_at_tick(tick + 1).unwrap();
+                assert!(
+                    next_ratio > ratio,
+                    "Ekubo ratio must strictly increase at {tick}"
+                );
+                let mid_ratio = ratio + ((next_ratio - ratio) >> 1usize);
+                assert_eq!(
+                    get_ekubo_tick_at_sqrt_ratio(mid_ratio).unwrap(),
+                    ref_get_ekubo_tick_at_sqrt_ratio(mid_ratio),
+                    "mid ratio mismatch at tick {tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_ekubo_tick_at_sqrt_ratio_bounded_and_out_of_range_checks() {
+        let one = U256::from(1u64);
+        // Bounded sub-ranges (tight, reversed, and intentionally disjoint hints).
+        for tick in [
+            MIN_EKUBO_TICK,
+            -88_000_000,
+            -44_361_441,
+            -1,
+            0,
+            1_234,
+            44_361_441,
+            88_000_000,
+            MAX_EKUBO_TICK,
+        ] {
+            let ratio = get_ekubo_sqrt_ratio_at_tick(tick).unwrap();
+            for (lo, hi) in [
+                (tick, tick),
+                (tick.saturating_add(10), tick.saturating_sub(10)),
+                (0, 100),
+                (MIN_EKUBO_TICK, 0),
+                (0, MAX_EKUBO_TICK),
+            ] {
+                assert_eq!(
+                    get_ekubo_tick_at_sqrt_ratio_bounded(ratio, lo, hi).unwrap(),
+                    tick,
+                    "bounded ({lo}, {hi}) mismatch at tick {tick}"
+                );
+            }
+        }
+
+        // Out-of-range inputs must fail closed.
+        for bad in [
+            U256::ZERO,
+            MIN_EKUBO_SQRT_RATIO - one,
+            MAX_EKUBO_SQRT_RATIO + one,
+            U256::MAX,
+        ] {
+            assert!(
+                get_ekubo_tick_at_sqrt_ratio(bad).is_err(),
+                "out-of-range Ekubo sqrt_x128 {bad} must fail"
+            );
+            assert!(
+                get_ekubo_tick_at_sqrt_ratio_bounded(bad, MIN_EKUBO_TICK, MAX_EKUBO_TICK).is_err(),
+                "out-of-range bounded Ekubo sqrt_x128 {bad} must fail"
+            );
+        }
+    }
 
     fn ref_get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> i32 {
         if sqrt_price_x96 == MAX_SQRT_RATIO {
@@ -2782,6 +2967,22 @@ mod tests {
                 }
                 (lo, hi) => prop_assert!(false, "every fillable input quotes at both fees: {lo:?} vs {hi:?}"),
             }
+        }
+
+        /// Ekubo Q62 bit-log2 tick recovery matches exact binary search to 0 ticks across
+        /// arbitrary ticks and interior ratios over `[MIN_EKUBO_TICK, MAX_EKUBO_TICK]`.
+        #[test]
+        fn ekubo_tick_recovery_matches_binary_search_proptest(
+            tick in MIN_EKUBO_TICK..MAX_EKUBO_TICK,
+            frac_num in 0u64..1_024u64,
+        ) {
+            let r0 = get_ekubo_sqrt_ratio_at_tick(tick).unwrap();
+            let r1 = get_ekubo_sqrt_ratio_at_tick(tick + 1).unwrap();
+            let probe = r0 + (((r1 - r0) * U256::from(frac_num)) >> 10usize);
+            let got = get_ekubo_tick_at_sqrt_ratio(probe).unwrap();
+            let expected = ref_get_ekubo_tick_at_sqrt_ratio(probe);
+            prop_assert_eq!(got, expected);
+            prop_assert_eq!(got, tick);
         }
     }
 }
