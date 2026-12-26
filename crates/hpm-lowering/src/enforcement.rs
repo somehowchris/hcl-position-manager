@@ -473,13 +473,22 @@ impl EoaStep<'_> {
         &self,
         mut guard: Option<&mut SnapshotPostConditionBundle>,
     ) -> Result<Vec<StepBound>, RoundLoweringError> {
-        if !self.call.pins.iter().any(|(at, _)| *at == self.call.target) {
+        let mut pin_index =
+            (self.call.pins.len() > PIN_INDEX_THRESHOLD).then(|| PinIndex::build(&self.call.pins));
+        let target_pinned = pin_index.as_ref().map_or_else(
+            || self.call.pins.iter().any(|(at, _)| *at == self.call.target),
+            |index| index.contains(self.call.target),
+        );
+        if !target_pinned {
             return Err(RoundLoweringError::UnpinnedTarget {
                 call: self.call.index,
                 target: self.call.target,
             });
         }
         let pricing = self.pricing();
+        let native = AssetId::native(self.call.chain);
+        let mut has_native_max_spent = false;
+        let mut has_deadline = false;
         let mut bounds = Vec::with_capacity(
             self.call
                 .bounds
@@ -488,10 +497,24 @@ impl EoaStep<'_> {
                 .saturating_add(1),
         );
         for declared in &self.call.bounds {
-            let mode = self
-                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut())
+            let mode_res = match (&declared.kind, pin_index.as_mut()) {
+                (BoundKind::CodeIdentity { address, pin }, Some(index)) => {
+                    index.check_and_mark_declared(*address, pin).map(Some)
+                }
+                _ => self.declared_mode_with_guard(declared, pricing, guard.as_deref_mut()),
+            };
+            let mode = mode_res
                 .map_err(|reason| refuse(self.call.index, declared.kind.clone(), reason))?;
             if let Some(mode) = mode {
+                match declared.kind {
+                    BoundKind::MaxSpent { asset, .. } if asset == native => {
+                        has_native_max_spent = true;
+                    }
+                    BoundKind::Deadline { .. } => {
+                        has_deadline = true;
+                    }
+                    _ => {}
+                }
                 bounds.push(StepBound {
                     bound: declared.kind.clone(),
                     mode,
@@ -500,29 +523,38 @@ impl EoaStep<'_> {
         }
         let atomic = guard.is_some();
         if let Some(guard) = guard {
-            let native = AssetId::native(self.call.chain);
-            if !self.call.value.is_zero()
-                && !bounds.iter().any(|bound| matches!(bound.bound, BoundKind::MaxSpent { asset, .. } if asset == native))
-            {
-                let bound = BoundKind::MaxSpent { asset: native, amount: self.call.value };
-                let mode = self.guard_spend(guard, native, self.call.value)
-                    .map_err(|reason| refuse(self.call.index, BoundKind::MaxSpent {
-                        asset: native, amount: self.call.value,
-                    }, reason))?;
+            if !self.call.value.is_zero() && !has_native_max_spent {
+                let bound = BoundKind::MaxSpent {
+                    asset: native,
+                    amount: self.call.value,
+                };
+                let mode = self
+                    .guard_spend(guard, native, self.call.value)
+                    .map_err(|reason| {
+                        refuse(
+                            self.call.index,
+                            BoundKind::MaxSpent {
+                                asset: native,
+                                amount: self.call.value,
+                            },
+                            reason,
+                        )
+                    })?;
                 bounds.push(StepBound { bound, mode });
             }
         } else {
             self.refuse_native_value()?;
         }
-        if !bounds
-            .iter()
-            .any(|b| matches!(b.bound, BoundKind::Deadline { .. }))
-        {
+        if !has_deadline {
             bounds.push(self.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
         }
         for (address, pin) in &self.call.pins {
-            self.refuse_conflicting_pin(*address, pin)?;
-            if !declares_identity(&bounds, *address, pin) {
+            self.refuse_conflicting_pin(*address, pin, pin_index.as_ref())?;
+            let already_declared = pin_index.as_mut().map_or_else(
+                || declares_identity(&bounds, *address, pin),
+                |index| index.mark_emitted(*address),
+            );
+            if !already_declared {
                 bounds.push(StepBound {
                     bound: BoundKind::CodeIdentity {
                         address: *address,
@@ -775,19 +807,22 @@ impl EoaStep<'_> {
         &self,
         address: Address,
         pin: &CodeIdentity,
+        pin_index: Option<&PinIndex<'_>>,
     ) -> Result<(), RoundLoweringError> {
-        self.code_identity_mode(address, pin)
-            .map(drop)
-            .map_err(|reason| {
-                refuse(
-                    self.call.index,
-                    BoundKind::CodeIdentity {
-                        address,
-                        pin: pin.clone(),
-                    },
-                    reason,
-                )
-            })
+        let mode = pin_index.map_or_else(
+            || self.code_identity_mode(address, pin),
+            |index| index.check_pin(address, pin),
+        );
+        mode.map(drop).map_err(|reason| {
+            refuse(
+                self.call.index,
+                BoundKind::CodeIdentity {
+                    address,
+                    pin: pin.clone(),
+                },
+                reason,
+            )
+        })
     }
 
     /// Refuses native value: its max spent is mandatory and has no mode (§6.1 "native value:
@@ -920,11 +955,451 @@ const fn no_deadline_argument(pricing: Pricing) -> Result<EnforcementMode, Unenf
     }
 }
 
+/// Minimum `call.pins.len()` before indexing pins in a single `HashMap` to avoid `O(P^2 + P*B)`
+/// linear scans while keeping small calls zero-extra-allocation.
+const PIN_INDEX_THRESHOLD: usize = 24;
+
+/// State of one contract address in [`PinIndex`].
+enum PinSlot<'a> {
+    /// All pins seen for this address agree on this identity, not yet emitted into `bounds`.
+    Pending(&'a CodeIdentity),
+    /// All pins seen for this address agree on this identity and it has been emitted into `bounds`.
+    Emitted(&'a CodeIdentity),
+    /// At least two pins for this address disagree on their identity.
+    Conflict,
+}
+
+/// Single-allocation `O(P)` index over `BoundCall::pins` preserving exact linear conflict and
+/// deduplication semantics.
+struct PinIndex<'a> {
+    by_address: std::collections::HashMap<Address, PinSlot<'a>>,
+}
+
+impl<'a> PinIndex<'a> {
+    fn build(pins: &'a [(Address, CodeIdentity)]) -> Self {
+        let mut by_address = std::collections::HashMap::with_capacity(pins.len());
+        for (address, pin) in pins {
+            match by_address.entry(*address) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(PinSlot::Pending(pin));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get() {
+                    PinSlot::Pending(held) | PinSlot::Emitted(held) if *held == pin => {}
+                    PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict => {
+                        slot.insert(PinSlot::Conflict);
+                    }
+                },
+            }
+        }
+        Self { by_address }
+    }
+
+    fn contains(&self, address: Address) -> bool {
+        self.by_address.contains_key(&address)
+    }
+
+    fn check_pin(
+        &self,
+        address: Address,
+        pin: &CodeIdentity,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        match self.by_address.get(&address) {
+            None => Ok(EnforcementMode::SimulationGateOnly(
+                SimOnlyReason::CodeIdentityOnEoa,
+            )),
+            Some(PinSlot::Pending(held) | PinSlot::Emitted(held)) if *held == pin => Ok(
+                EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa),
+            ),
+            Some(PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict) => {
+                Err(Unenforceable::IdentityConflict)
+            }
+        }
+    }
+
+    fn check_and_mark_declared(
+        &mut self,
+        address: Address,
+        pin: &CodeIdentity,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        let mode = || EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa);
+        self.by_address.get_mut(&address).map_or_else(
+            || Ok(mode()),
+            |slot| match *slot {
+                PinSlot::Pending(held) if held == pin => {
+                    *slot = PinSlot::Emitted(held);
+                    Ok(mode())
+                }
+                PinSlot::Emitted(held) if held == pin => Ok(mode()),
+                PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict => {
+                    Err(Unenforceable::IdentityConflict)
+                }
+            },
+        )
+    }
+
+    fn mark_emitted(&mut self, address: Address) -> bool {
+        self.by_address
+            .get_mut(&address)
+            .is_some_and(|slot| match *slot {
+                PinSlot::Pending(held) => {
+                    *slot = PinSlot::Emitted(held);
+                    false
+                }
+                PinSlot::Emitted(_) | PinSlot::Conflict => true,
+            })
+    }
+}
+
 /// Whether `bounds` already hold the code identity `pin` of `address`.
 fn declares_identity(bounds: &[StepBound], address: Address, pin: &CodeIdentity) -> bool {
     bounds.iter().any(|b| {
         matches!(&b.bound, BoundKind::CodeIdentity { address: at, pin: held } if *at == address && held == pin)
     })
+}
+
+#[cfg(test)]
+mod pin_index_differential_tests {
+    use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256};
+    use hpm_domain::{AssetId, Chain};
+    use hpm_execution_ir::model::{
+        BoundCall, BoundKind, BoundSource, CodeIdentity, DeclaredBound, EnforcementMode,
+        IntentIndex, SimOnlyReason, StepBound, YieldClassMap,
+    };
+
+    use super::{EoaStep, Pricing, declares_identity, refuse};
+    use crate::guard::SnapshotPostConditionBundle;
+    use crate::v2::RoundLoweringError;
+
+    /// Reference linear oracle preserving the exact pre-`PinIndex` `EoaStep::assign` semantics.
+    fn assign_linear_oracle(
+        step: &EoaStep<'_>,
+        mut guard: Option<&mut SnapshotPostConditionBundle>,
+    ) -> Result<Vec<StepBound>, RoundLoweringError> {
+        if !step.call.pins.iter().any(|(at, _)| *at == step.call.target) {
+            return Err(RoundLoweringError::UnpinnedTarget {
+                call: step.call.index,
+                target: step.call.target,
+            });
+        }
+        let pricing = step.pricing();
+        let mut bounds = Vec::new();
+        for declared in &step.call.bounds {
+            let mode = step
+                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut())
+                .map_err(|reason| refuse(step.call.index, declared.kind.clone(), reason))?;
+            if let Some(mode) = mode {
+                bounds.push(StepBound {
+                    bound: declared.kind.clone(),
+                    mode,
+                });
+            }
+        }
+        let atomic = guard.is_some();
+        if let Some(guard) = guard {
+            let native = AssetId::native(step.call.chain);
+            if !step.call.value.is_zero()
+                && !bounds.iter().any(
+                    |bound| matches!(bound.bound, BoundKind::MaxSpent { asset, .. } if asset == native),
+                )
+            {
+                let bound = BoundKind::MaxSpent {
+                    asset: native,
+                    amount: step.call.value,
+                };
+                let mode = step
+                    .guard_spend(guard, native, step.call.value)
+                    .map_err(|reason| {
+                        refuse(
+                            step.call.index,
+                            BoundKind::MaxSpent {
+                                asset: native,
+                                amount: step.call.value,
+                            },
+                            reason,
+                        )
+                    })?;
+                bounds.push(StepBound { bound, mode });
+            }
+        } else {
+            step.refuse_native_value()?;
+        }
+        if !bounds
+            .iter()
+            .any(|b| matches!(b.bound, BoundKind::Deadline { .. }))
+        {
+            bounds.push(step.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
+        }
+        for (address, pin) in &step.call.pins {
+            step.refuse_conflicting_pin(*address, pin, None)?;
+            if !declares_identity(&bounds, *address, pin) {
+                bounds.push(StepBound {
+                    bound: BoundKind::CodeIdentity {
+                        address: *address,
+                        pin: pin.clone(),
+                    },
+                    mode: EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa),
+                });
+            }
+        }
+        step.require_minimums(&bounds)?;
+        Ok(bounds)
+    }
+
+    fn addr(idx: u16) -> Address {
+        let mut raw = [0_u8; 20];
+        let be = idx.to_be_bytes();
+        raw[0] = 0x55;
+        raw[18] = be[0];
+        raw[19] = be[1];
+        Address::from(raw)
+    }
+
+    fn pin(tag: u8, idx: u16) -> CodeIdentity {
+        let mut raw = [tag; 32];
+        let be = idx.to_be_bytes();
+        raw[30] = be[0];
+        raw[31] = be[1];
+        CodeIdentity::Manifest {
+            id: format!("contract_{tag}_{idx}"),
+            codehash: B256::from(raw),
+            proxy: None,
+        }
+    }
+
+    fn make_call(
+        target: Address,
+        value: U256,
+        bounds: Vec<DeclaredBound>,
+        pins: Vec<(Address, CodeIdentity)>,
+    ) -> BoundCall {
+        BoundCall {
+            index: 3,
+            chain: Chain::Base,
+            intent: IntentIndex(0),
+            target,
+            value,
+            calldata: AlloyBytes::new(),
+            bounds,
+            pins,
+            approval: None,
+            verify: Vec::new(),
+        }
+    }
+
+    fn assert_parity(call: &BoundCall, label: &str) {
+        let holder = addr(0xFFFF);
+        let classes = YieldClassMap::default();
+        let deadline = 1_800_000_000_u64;
+        let step = EoaStep {
+            holder,
+            call,
+            abi_shape: None,
+            classes: &classes,
+            round_deadline: deadline,
+        };
+
+        // 1. EOA mode parity.
+        let actual_eoa = step.assign(None);
+        let oracle_eoa = assign_linear_oracle(&step, None);
+        assert_eq!(actual_eoa, oracle_eoa, "EOA parity mismatch on {label}");
+
+        // 2. Atomic batch-guard mode parity (both Result AND mutated guard bundle).
+        let mut actual_guard = SnapshotPostConditionBundle {
+            deadline: U256::from(deadline),
+            ..SnapshotPostConditionBundle::default()
+        };
+        let mut oracle_guard = actual_guard.clone();
+        let actual_atomic = step.assign(Some(&mut actual_guard));
+        let oracle_atomic = assign_linear_oracle(&step, Some(&mut oracle_guard));
+        assert_eq!(
+            actual_atomic, oracle_atomic,
+            "atomic Result parity mismatch on {label}"
+        );
+        assert_eq!(
+            actual_guard, oracle_guard,
+            "atomic guard parity mismatch on {label}"
+        );
+    }
+
+    #[test]
+    fn differential_parity_across_pin_sizes_duplicates_and_declared_bounds() {
+        let native = AssetId::native(Chain::Base);
+        let deadline = 1_800_000_000_u64;
+
+        for count in [0_u16, 1, 24, 25, 64, 512] {
+            let mut pins = Vec::with_capacity(usize::from(count));
+            for i in 1_u16..=count {
+                pins.push((addr(i), pin(1, i)));
+            }
+            let target = addr(1);
+
+            // Plain case (P=0 tests unpinned target; P>=1 tests clean assign across threshold 24->25).
+            let plain = make_call(target, U256::ZERO, Vec::new(), pins.clone());
+            assert_parity(&plain, &format!("plain_p{count}"));
+
+            // Native value + undeclared/declared MaxSpent and Deadline in atomic & EOA modes.
+            let with_value = make_call(target, U256::from(77_u64), Vec::new(), pins.clone());
+            assert_parity(&with_value, &format!("value_undeclared_p{count}"));
+
+            let declared_native_and_deadline = vec![
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::MaxSpent {
+                        asset: native,
+                        amount: U256::from(77_u64),
+                    },
+                    by: BoundSource::TxValue,
+                },
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::Deadline { unix: deadline },
+                    by: BoundSource::None,
+                },
+            ];
+            let with_declared = make_call(
+                target,
+                U256::from(77_u64),
+                declared_native_and_deadline,
+                pins.clone(),
+            );
+            assert_parity(&with_declared, &format!("value_declared_p{count}"));
+
+            // Duplicate identical pins (including target and tail pins) + matching & extra declared CodeIdentity bounds.
+            if count >= 2 {
+                let mut dup_pins = pins.clone();
+                dup_pins.push((addr(1), pin(1, 1)));
+                dup_pins.push((addr(count), pin(1, count)));
+                dup_pins.insert(1, (addr(2), pin(1, 2)));
+                let declared = vec![
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(1),
+                            pin: pin(1, 1),
+                        },
+                        by: BoundSource::None,
+                    },
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(1),
+                            pin: pin(1, 1),
+                        },
+                        by: BoundSource::None,
+                    },
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(count),
+                            pin: pin(1, count),
+                        },
+                        by: BoundSource::None,
+                    },
+                    DeclaredBound {
+                        call: 3,
+                        kind: BoundKind::CodeIdentity {
+                            address: addr(9_999),
+                            pin: pin(9, 9_999),
+                        },
+                        by: BoundSource::None,
+                    },
+                ];
+                let dup_call = make_call(target, U256::ZERO, declared, dup_pins);
+                assert_parity(&dup_call, &format!("duplicates_and_declared_p{count}"));
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_for_first_conflict_precedence_and_target_pin_conflicts() {
+        for pad in [22_u16, 23, 60, 508] {
+            let mut base_pins: Vec<(Address, CodeIdentity)> = (100_u16
+                ..100_u16.saturating_add(pad))
+                .map(|i| (addr(i), pin(1, i)))
+                .collect();
+            let a = addr(1);
+            let b = addr(2);
+
+            // Order 1: (A, p1), (B, q1), ..., (B, q2), (A, p2) -> A appears FIRST in pins so A must win!
+            let mut order1 = vec![(a, pin(1, 1)), (b, pin(1, 2))];
+            order1.extend(base_pins.iter().cloned());
+            order1.push((b, pin(2, 2)));
+            order1.push((a, pin(2, 1)));
+            assert_parity(
+                &make_call(a, U256::ZERO, Vec::new(), order1.clone()),
+                &format!("multi_conflict_a_first_pad{pad}"),
+            );
+
+            // Order 2: (B, q1), (A, p1), ..., (A, p2), (B, q2) -> B appears FIRST in pins even though A closes sooner!
+            let mut order2 = vec![(b, pin(1, 2)), (a, pin(1, 1))];
+            order2.extend(base_pins.iter().cloned());
+            order2.push((a, pin(2, 1)));
+            order2.push((b, pin(2, 2)));
+            assert_parity(
+                &make_call(a, U256::ZERO, Vec::new(), order2.clone()),
+                &format!("multi_conflict_b_first_pad{pad}"),
+            );
+
+            // Order 3: Unpinned target takes precedence over any pin-list conflict!
+            assert_parity(
+                &make_call(addr(7_777), U256::ZERO, Vec::new(), order1),
+                &format!("unpinned_target_before_conflict_pad{pad}"),
+            );
+
+            // Order 4: Conflict at the very last pair of pins.
+            let mut tail_conflict = Vec::with_capacity(base_pins.len().saturating_add(3));
+            tail_conflict.push((a, pin(1, 1)));
+            tail_conflict.append(&mut base_pins);
+            tail_conflict.push((b, pin(1, 2)));
+            tail_conflict.push((b, pin(2, 2)));
+            assert_parity(
+                &make_call(a, U256::ZERO, Vec::new(), tail_conflict),
+                &format!("tail_conflict_pad{pad}"),
+            );
+
+            // Order 5: Declared CodeIdentity conflicts with one of two conflicting pins -> fails during declared pass!
+            let declared_on_conflicting = vec![DeclaredBound {
+                call: 3,
+                kind: BoundKind::CodeIdentity {
+                    address: a,
+                    pin: pin(1, 1),
+                },
+                by: BoundSource::None,
+            }];
+            assert_parity(
+                &make_call(a, U256::ZERO, declared_on_conflicting, order2),
+                &format!("declared_hits_conflicting_pin_before_b_pad{pad}"),
+            );
+
+            // Order 6: Declared CodeIdentity disagrees with a single non-conflicting pin in call.pins.
+            let mut clean_pins: Vec<(Address, CodeIdentity)> = (1_u16..=pad.saturating_add(3))
+                .map(|i| (addr(i), pin(1, i)))
+                .collect();
+            clean_pins.push((addr(9_001), pin(1, 9_001)));
+            let declared_disagrees = vec![
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::CodeIdentity {
+                        address: addr(2),
+                        pin: pin(1, 2),
+                    },
+                    by: BoundSource::None,
+                },
+                DeclaredBound {
+                    call: 3,
+                    kind: BoundKind::CodeIdentity {
+                        address: addr(3),
+                        pin: pin(9, 3),
+                    },
+                    by: BoundSource::None,
+                },
+            ];
+            assert_parity(
+                &make_call(addr(1), U256::ZERO, declared_disagrees, clean_pins),
+                &format!("declared_disagrees_single_pin_pad{pad}"),
+            );
+        }
+    }
 }
 
 /// Whether `bounds` bound a yield of `asset` in `class` (see `EoaStep::require_minimums`).
