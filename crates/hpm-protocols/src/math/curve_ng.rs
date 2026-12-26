@@ -10,7 +10,543 @@ use hpm_pool_state::CurveStableFlavor;
 use smallvec::SmallVec;
 
 use crate::error::ProtocolError;
-use crate::math::fixed::{WAD, mul_div_down, mul_div_up, mul_wad_down};
+use crate::math::fixed::{WAD, mul_div_down, mul_div_up};
+
+const WAD_U64: u64 = 1_000_000_000_000_000_000;
+const FEE_DENOM_U64: u64 = 10_000_000_000;
+
+/// Möller & Granlund (2011) Algorithm 3 lookup table for `reciprocal_2by1`.
+const RECIP_2BY1_TABLE: [u16; 256] = [
+    2045, 2037, 2029, 2021, 2013, 2005, 1998, 1990, 1983, 1975, 1968, 1960, 1953, 1946, 1938, 1931,
+    1924, 1917, 1910, 1903, 1896, 1889, 1883, 1876, 1869, 1863, 1856, 1849, 1843, 1836, 1830, 1824,
+    1817, 1811, 1805, 1799, 1792, 1786, 1780, 1774, 1768, 1762, 1756, 1750, 1745, 1739, 1733, 1727,
+    1722, 1716, 1710, 1705, 1699, 1694, 1688, 1683, 1677, 1672, 1667, 1661, 1656, 1651, 1646, 1641,
+    1636, 1630, 1625, 1620, 1615, 1610, 1605, 1600, 1596, 1591, 1586, 1581, 1576, 1572, 1567, 1562,
+    1558, 1553, 1548, 1544, 1539, 1535, 1530, 1526, 1521, 1517, 1513, 1508, 1504, 1500, 1495, 1491,
+    1487, 1483, 1478, 1474, 1470, 1466, 1462, 1458, 1454, 1450, 1446, 1442, 1438, 1434, 1430, 1426,
+    1422, 1418, 1414, 1411, 1407, 1403, 1399, 1396, 1392, 1388, 1384, 1381, 1377, 1374, 1370, 1366,
+    1363, 1359, 1356, 1352, 1349, 1345, 1342, 1338, 1335, 1332, 1328, 1325, 1322, 1318, 1315, 1312,
+    1308, 1305, 1302, 1299, 1295, 1292, 1289, 1286, 1283, 1280, 1276, 1273, 1270, 1267, 1264, 1261,
+    1258, 1255, 1252, 1249, 1246, 1243, 1240, 1237, 1234, 1231, 1228, 1226, 1223, 1220, 1217, 1214,
+    1211, 1209, 1206, 1203, 1200, 1197, 1195, 1192, 1189, 1187, 1184, 1181, 1179, 1176, 1173, 1171,
+    1168, 1165, 1163, 1160, 1158, 1155, 1153, 1150, 1148, 1145, 1143, 1140, 1138, 1135, 1133, 1130,
+    1128, 1125, 1123, 1121, 1118, 1116, 1113, 1111, 1109, 1106, 1104, 1102, 1099, 1097, 1095, 1092,
+    1090, 1088, 1086, 1083, 1081, 1079, 1077, 1074, 1072, 1070, 1068, 1066, 1064, 1061, 1059, 1057,
+    1055, 1053, 1051, 1049, 1047, 1044, 1042, 1040, 1038, 1036, 1034, 1032, 1030, 1028, 1026, 1024,
+];
+
+#[inline]
+const fn split_u128(value: u128) -> (u64, u64) {
+    let bytes = value.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    (lo, hi)
+}
+
+#[inline]
+fn join_u128(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+#[inline]
+fn reciprocal_2by1(d: u64) -> u64 {
+    let d0 = d & 1;
+    let idx = usize::from((d >> 55).to_le_bytes()[0]);
+    let d40 = (d >> 24).wrapping_add(1);
+    let d63 = (d >> 1).wrapping_add(d0);
+    let v0 = u64::from(RECIP_2BY1_TABLE.get(idx).copied().unwrap_or(1024));
+    let v1 = (v0 << 11)
+        .wrapping_sub(v0.wrapping_mul(v0).wrapping_mul(d40) >> 40)
+        .wrapping_sub(1);
+    let e1 = (1u64 << 60).wrapping_sub(v1.wrapping_mul(d40));
+    let (v2_corr, _) = split_u128(u128::from(v1).wrapping_mul(u128::from(e1)) >> 47);
+    let v2 = (v1 << 13).wrapping_add(v2_corr);
+    let e = v2
+        .wrapping_mul(d63)
+        .wrapping_neg()
+        .wrapping_add((v2 >> 1).wrapping_mul(d0));
+    let (_, prod_hi) = split_u128(u128::from(v2).wrapping_mul(u128::from(e)));
+    let mut v3 = (v2 << 31).wrapping_add(prod_hi >> 1);
+    let (p_lo, p_hi) = split_u128(u128::from(v3).wrapping_mul(u128::from(d)));
+    let (_, c0) = p_lo.overflowing_add(d);
+    let (s1, c1) = d.overflowing_add(p_hi);
+    let (_, c2) = s1.overflowing_add(u64::from(c0));
+    if !(c1 || c2) {
+        v3 = v3.wrapping_add(1);
+    }
+    v3
+}
+
+#[inline]
+fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let (p_lo, p_hi) = split_u128(u128::from(u1).wrapping_mul(u128::from(v)));
+    let (q0, carry) = p_lo.overflowing_add(u0);
+    let mut q1 = p_hi
+        .wrapping_add(u1)
+        .wrapping_add(u64::from(carry))
+        .wrapping_add(1);
+    let mut rem = u0.wrapping_sub(q1.wrapping_mul(d));
+    if rem > q0 {
+        q1 = q1.wrapping_sub(1);
+        rem = rem.wrapping_add(d);
+    }
+    if rem >= d {
+        q1 = q1.wrapping_add(1);
+        rem = rem.wrapping_sub(d);
+    }
+    (q1, rem)
+}
+
+#[inline]
+fn udiv_3by2_norm(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u128) {
+    let d128 = join_u128(d0, d1);
+    if u2 == d1 {
+        let u_lo = join_u128(u0, u1);
+        let (pos_lo, pos_carry) = u_lo.overflowing_add(d128);
+        let neg = u128::from(d0) << 64;
+        if pos_carry || pos_lo >= neg {
+            return (u64::MAX, pos_lo.wrapping_sub(neg));
+        }
+        let deficit = neg.wrapping_sub(pos_lo);
+        return (u64::MAX - 1, d128.wrapping_sub(deficit));
+    }
+    let (q, rem_hi) = udiv_2by1_norm(u2, u1, d1, v);
+    let lhs = join_u128(u0, rem_hi);
+    let prod = u128::from(q).wrapping_mul(u128::from(d0));
+    if lhs >= prod {
+        return (q, lhs.wrapping_sub(prod));
+    }
+    let deficit = prod.wrapping_sub(lhs);
+    if deficit <= d128 {
+        (q.wrapping_sub(1), d128.wrapping_sub(deficit))
+    } else {
+        (
+            q.wrapping_sub(2),
+            d128.wrapping_sub(deficit.wrapping_sub(d128)),
+        )
+    }
+}
+
+#[inline]
+const fn shl_limbs_4([l0, l1, l2, l3]: [u64; 4], shift: u32) -> [u64; 5] {
+    if shift == 0 {
+        return [l0, l1, l2, l3, 0];
+    }
+    let inv = 64u32.wrapping_sub(shift);
+    [
+        l0.wrapping_shl(shift),
+        l1.wrapping_shl(shift) | l0.wrapping_shr(inv),
+        l2.wrapping_shl(shift) | l1.wrapping_shr(inv),
+        l3.wrapping_shl(shift) | l2.wrapping_shr(inv),
+        l3.wrapping_shr(inv),
+    ]
+}
+
+#[inline]
+fn mul_u128_wide(lhs: u128, rhs: u128) -> [u64; 4] {
+    let (a0, a1) = split_u128(lhs);
+    let (b0, b1) = split_u128(rhs);
+    let (p00_lo, p00_hi) = split_u128(u128::from(a0).wrapping_mul(u128::from(b0)));
+    let p01 = u128::from(a0).wrapping_mul(u128::from(b1));
+    let p10 = u128::from(a1).wrapping_mul(u128::from(b0));
+    let (p11_lo, p11_hi) = split_u128(u128::from(a1).wrapping_mul(u128::from(b1)));
+    let (mid1, c1) = p01.overflowing_add(p10);
+    let (mid2, c2) = mid1.overflowing_add(u128::from(p00_hi));
+    let (r1, mid_hi) = split_u128(mid2);
+    let (r2, c3) = p11_lo.overflowing_add(mid_hi);
+    let r3 = p11_hi
+        .wrapping_add(u64::from(c1))
+        .wrapping_add(u64::from(c2))
+        .wrapping_add(u64::from(c3));
+    [p00_lo, r1, r2, r3]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Recip64 {
+    d_norm: u64,
+    v: u64,
+    shift: u32,
+}
+
+const RECIP_100: Recip64 = Recip64 {
+    shift: 57,
+    d_norm: 0xc800_0000_0000_0000,
+    v: 0x47ae_147a_e147_ae14,
+};
+const RECIP_1000: Recip64 = Recip64 {
+    shift: 54,
+    d_norm: 0xfa00_0000_0000_0000,
+    v: 0x0624_dd2f_1a9f_be76,
+};
+const RECIP_FEE_DENOM: Recip64 = Recip64 {
+    shift: 30,
+    d_norm: 0x9502_f900_0000_0000,
+    v: 0xb7cd_fd9d_7bdb_ab7d,
+};
+const RECIP_WAD: Recip64 = Recip64 {
+    shift: 4,
+    d_norm: 0xde0b_6b3a_7640_0000,
+    v: 0x2725_dd1d_243a_ba0e,
+};
+
+impl Recip64 {
+    #[inline]
+    fn new(d: u64) -> Self {
+        match d {
+            100 => RECIP_100,
+            1_000 => RECIP_1000,
+            FEE_DENOM_U64 => RECIP_FEE_DENOM,
+            WAD_U64 => RECIP_WAD,
+            _ => {
+                let shift = d.leading_zeros();
+                let d_norm = d.wrapping_shl(shift);
+                Self {
+                    d_norm,
+                    v: reciprocal_2by1(d_norm),
+                    shift,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    const fn raw(self) -> u64 {
+        self.d_norm.wrapping_shr(self.shift)
+    }
+
+    #[inline]
+    fn div_rem_u256(self, limbs: [u64; 4]) -> ([u64; 4], bool) {
+        let [l0, l1, l2, l3] = limbs;
+        if (l2 | l3) == 0 {
+            let [u0, u1, u2, _, _] = shl_limbs_4([l0, l1, 0, 0], self.shift);
+            let (q1, r1) = if u2 == 0 && u1 < self.d_norm {
+                (0, u1)
+            } else {
+                udiv_2by1_norm(u2, u1, self.d_norm, self.v)
+            };
+            let (q0, r0) = udiv_2by1_norm(r1, u0, self.d_norm, self.v);
+            return ([q0, q1, 0, 0], r0 != 0);
+        }
+        let [u0, u1, u2, u3, u4] = shl_limbs_4(limbs, self.shift);
+        let (q3, r3) = if l3 == 0 {
+            (0, u3)
+        } else {
+            udiv_2by1_norm(u4, u3, self.d_norm, self.v)
+        };
+        let (q2, r2) = udiv_2by1_norm(r3, u2, self.d_norm, self.v);
+        let (q1, r1) = udiv_2by1_norm(r2, u1, self.d_norm, self.v);
+        let (q0, r0) = udiv_2by1_norm(r1, u0, self.d_norm, self.v);
+        ([q0, q1, q2, q3], r0 != 0)
+    }
+}
+
+/// Compact 32-byte (align 8) 2-limb reciprocal (`raw` is reconstructed via `>> shift`).
+#[derive(Clone, Copy, Debug)]
+struct Recip128 {
+    d1: u64,
+    d0: u64,
+    v: u64,
+    shift: u32,
+}
+
+impl Recip128 {
+    #[inline]
+    fn new(raw: u128) -> Self {
+        let shift = raw.leading_zeros();
+        let norm = raw.wrapping_shl(shift);
+        let (d0, d1) = split_u128(norm);
+        Self {
+            d1,
+            d0,
+            v: reciprocal_2by1(d1),
+            shift,
+        }
+    }
+
+    #[inline]
+    fn raw(self) -> u128 {
+        join_u128(self.d0, self.d1).wrapping_shr(self.shift)
+    }
+
+    #[inline]
+    fn step(self, rem1: u64, rem0: u64, limb: u64) -> (u64, u64, u64) {
+        let (q, rem) = udiv_3by2_norm(rem1, rem0, limb, self.d1, self.d0, self.v);
+        let (lo, hi) = split_u128(rem);
+        (q, hi, lo)
+    }
+
+    #[inline]
+    fn div_rem_u256(self, limbs: [u64; 4]) -> ([u64; 4], bool) {
+        let [l0, l1, l2, l3] = limbs;
+        if (l2 | l3) == 0 {
+            let n128 = join_u128(l0, l1);
+            if n128 < self.raw() {
+                return ([0; 4], n128 != 0);
+            }
+            let [u0, u1, u2, _, _] = shl_limbs_4([l0, l1, 0, 0], self.shift);
+            let (q0, rem) = udiv_3by2_norm(u2, u1, u0, self.d1, self.d0, self.v);
+            return ([q0, 0, 0, 0], rem != 0);
+        }
+        let [u0, u1, u2, u3, u4] = shl_limbs_4(limbs, self.shift);
+        let (q2, r1, r0) = if l3 == 0 {
+            (0, u3, u2)
+        } else {
+            self.step(u4, u3, u2)
+        };
+        let (q1, r1, r0) = self.step(r1, r0, u1);
+        let (q0, rem) = udiv_3by2_norm(r1, r0, u0, self.d1, self.d0, self.v);
+        ([q0, q1, q2, 0], rem != 0)
+    }
+}
+
+/// Compact 40-byte reciprocal wrapper keeping `PreparedCurveSwap` strictly `<= 584 B`.
+#[derive(Clone, Copy, Debug)]
+enum RecipDiv256 {
+    One,
+    U64(Recip64),
+    U128(Recip128),
+    Large(U256),
+}
+
+impl RecipDiv256 {
+    #[inline]
+    fn new(den: U256) -> Self {
+        let [d0, d1, d2, d3] = *den.as_limbs();
+        if (d2 | d3) != 0 {
+            Self::Large(den)
+        } else if d1 != 0 {
+            Self::U128(Recip128::new(join_u128(d0, d1)))
+        } else if d0 == 1 {
+            Self::One
+        } else if d0 != 0 {
+            Self::U64(Recip64::new(d0))
+        } else {
+            Self::Large(den)
+        }
+    }
+
+    #[inline]
+    fn mul_div(self, lhs: U256, rhs: U256, rounding: Rounding) -> Result<U256, ProtocolError> {
+        let [a0, a1, a2, a3] = *lhs.as_limbs();
+        let [b0, b1, b2, b3] = *rhs.as_limbs();
+        if (a2 | a3 | b2 | b3) == 0 {
+            let prod = mul_u128_wide(join_u128(a0, a1), join_u128(b0, b1));
+            match self {
+                Self::One => return Ok(U256::from_limbs(prod)),
+                Self::U64(r) => {
+                    let (q, has_rem) = r.div_rem_u256(prod);
+                    let q_u = U256::from_limbs(q);
+                    return match rounding {
+                        Rounding::Down => Ok(q_u),
+                        Rounding::Up => {
+                            if has_rem {
+                                q_u.checked_add(U256::ONE)
+                                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+                            } else {
+                                Ok(q_u)
+                            }
+                        }
+                    };
+                }
+                Self::U128(r) => {
+                    let (q, has_rem) = r.div_rem_u256(prod);
+                    let q_u = U256::from_limbs(q);
+                    return match rounding {
+                        Rounding::Down => Ok(q_u),
+                        Rounding::Up => {
+                            if has_rem {
+                                q_u.checked_add(U256::ONE)
+                                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+                            } else {
+                                Ok(q_u)
+                            }
+                        }
+                    };
+                }
+                Self::Large(_) => {}
+            }
+        }
+        let den = match self {
+            Self::One => {
+                return lhs
+                    .checked_mul(rhs)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow));
+            }
+            Self::U64(r) => U256::from(r.raw()),
+            Self::U128(r) => U256::from(r.raw()),
+            Self::Large(d) => d,
+        };
+        match rounding {
+            Rounding::Down => mul_div_down(lhs, rhs, den),
+            Rounding::Up => mul_div_up(lhs, rhs, den),
+        }
+    }
+}
+
+/// Exact integer `floor(sqrt(n))` over `U256` using `core::u128::isqrt` + 1 single hardware division.
+#[inline]
+fn isqrt_u256_fast(n: U256) -> U256 {
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    if (l2 | l3) == 0 {
+        if l1 == 0 {
+            return U256::from(l0.isqrt());
+        }
+        return U256::from(join_u128(l0, l1).isqrt());
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_sub(127) / 2;
+    let hi = n >> (shift * 2);
+    let hi_limbs = hi.as_limbs();
+    let seed = join_u128(hi_limbs[0], hi_limbs[1]).isqrt();
+    let x0 = U256::from(seed.wrapping_add(1)) << shift;
+    let q = n.checked_div(x0).unwrap_or(U256::ZERO);
+    let mut x1: U256 = x0.wrapping_add(q) >> 1usize;
+    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
+        x1 = x1.wrapping_sub(U256::ONE);
+    }
+    x1
+}
+
+#[inline]
+fn mul_div_u256_fast(
+    lhs: U256,
+    rhs: U256,
+    den: U256,
+    rounding: Rounding,
+) -> Result<U256, ProtocolError> {
+    let [a0, a1, a2, a3] = *lhs.as_limbs();
+    let [b0, b1, b2, b3] = *rhs.as_limbs();
+    let [d0, d1, d2, d3] = *den.as_limbs();
+    if (a2 | a3 | b2 | b3 | d2 | d3) == 0 && (d0 | d1) != 0 {
+        if let Some(prod128) = join_u128(a0, a1).checked_mul(join_u128(b0, b1)) {
+            let den128 = join_u128(d0, d1);
+            let q = match rounding {
+                Rounding::Down => prod128.checked_div(den128).unwrap_or(0),
+                Rounding::Up => prod128.div_ceil(den128),
+            };
+            return Ok(U256::from(q));
+        }
+        if d1 == 0 && matches!(d0, 100 | 1_000 | FEE_DENOM_U64 | WAD_U64) {
+            let prod = mul_u128_wide(join_u128(a0, a1), join_u128(b0, b1));
+            let (q, has_rem) = Recip64::new(d0).div_rem_u256(prod);
+            let q_u = U256::from_limbs(q);
+            return match rounding {
+                Rounding::Down => Ok(q_u),
+                Rounding::Up => {
+                    if has_rem {
+                        q_u.checked_add(U256::ONE)
+                            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+                    } else {
+                        Ok(q_u)
+                    }
+                }
+            };
+        }
+    }
+    match rounding {
+        Rounding::Down => mul_div_down(lhs, rhs, den),
+        Rounding::Up => mul_div_up(lhs, rhs, den),
+    }
+}
+
+#[inline]
+fn exact_wad_multiple_u64(rate: U256) -> Option<u64> {
+    let [r0, r1, r2, r3] = *rate.as_limbs();
+    if (r2 | r3) == 0 {
+        let r128 = join_u128(r0, r1);
+        let w128 = u128::from(WAD_U64);
+        if r128.wrapping_rem(w128) == 0 {
+            return u64::try_from(r128.checked_div(w128).unwrap_or(0)).ok();
+        }
+    }
+    None
+}
+
+#[inline]
+fn mul_rate_div_wad_fast(
+    val: U256,
+    rate: U256,
+    rate_div_wad: Option<u64>,
+) -> Result<U256, ProtocolError> {
+    if let Some(factor) = rate_div_wad {
+        if factor == 1 {
+            return Ok(val);
+        }
+        if let Some(prod) = val.checked_mul(U256::from(factor)) {
+            return Ok(prod);
+        }
+    }
+    RecipDiv256::U64(RECIP_WAD).mul_div(val, rate, Rounding::Down)
+}
+
+/// Mathematically certified O(1) exact solution to Vyper's `get_y` quadratic Newton loop
+/// `y_{k+1} = floor((y_k^2 + c) / (2 * y_k + b - D))` starting at `y_0 = D`.
+///
+/// Returns `Some(r)` ONLY when ALL four sufficient algebraic conditions are proven with zero
+/// divisions:
+/// 1. `D^2 + c <= U256::MAX` and `2 * D + b <= U256::MAX` (zero overflow across all iterates),
+/// 2. `D >= r` and `2 * r + b > D` (monotone containment `r <= y_k <= D` & convergence in `<= 128 < 255` steps),
+/// 3. `f(r + 1) > 1` (proves `g(y) <= y - 2` for every `y >= r + 2` and `g(r + 1) == r`),
+/// 4. `r^2 + c < (r + 1) * (2 * r + b - D)` (proves `g(r) == r`).
+///
+/// Under (1)-(4), every trajectory from `y_0 = D` terminates at `r` with 0-wei exact Vyper parity.
+#[inline]
+fn solve_curve_y_certified(invariant_d: U256, coeff_b: U256, coeff_c: U256) -> Option<U256> {
+    if invariant_d.is_zero() || coeff_c.is_zero() {
+        return None;
+    }
+    invariant_d.checked_mul(invariant_d)?.checked_add(coeff_c)?;
+    invariant_d.checked_add(invariant_d)?.checked_add(coeff_b)?;
+
+    let s_abs = coeff_b.abs_diff(invariant_d);
+    let four_c = coeff_c.checked_mul(U256::from(4u64))?;
+    let disc = s_abs.checked_mul(s_abs)?.checked_add(four_c)?;
+    let root_disc = isqrt_u256_fast(disc);
+    let r = if invariant_d >= coeff_b {
+        invariant_d.saturating_sub(coeff_b).checked_add(root_disc)? >> 1usize
+    } else {
+        root_disc.checked_sub(s_abs)? >> 1usize
+    };
+
+    if invariant_d < r {
+        return None;
+    }
+    let denom_r = r
+        .checked_add(r)?
+        .checked_add(coeff_b)?
+        .checked_sub(invariant_d)?;
+    if denom_r.is_zero() {
+        return None;
+    }
+    let r1 = r.checked_add(U256::ONE)?;
+    let r1_sq = r1.checked_mul(r1)?;
+    let c_plus_one = coeff_c.checked_add(U256::ONE)?;
+
+    // Condition 3: f(r + 1) > 1
+    let cond3 = if coeff_b >= invariant_d {
+        let term = r1.checked_mul(coeff_b.saturating_sub(invariant_d))?;
+        r1_sq.checked_add(term)? > c_plus_one
+    } else {
+        let term = r1.checked_mul(invariant_d.saturating_sub(coeff_b))?;
+        r1_sq > c_plus_one.checked_add(term)?
+    };
+    if !cond3 {
+        return None;
+    }
+
+    // Condition 4: g(r) == r <=> r^2 + c < (r + 1) * (2r + b - D)
+    let lhs4 = r.checked_mul(r)?.checked_add(coeff_c)?;
+    let rhs4 = r1.checked_mul(denom_r)?;
+    if lhs4 >= rhs4 {
+        return None;
+    }
+
+    Some(r)
+}
 
 /// Curve StableSwap-NG `A_PRECISION` scaling factor (`100`).
 pub const A_PRECISION: u64 = 100;
@@ -132,13 +668,20 @@ pub fn dynamic_fee(
     let step1 = mul_div_down(four.saturating_mul(xpi), WAD, xps2)?;
     let balance_ratio_wad = mul_div_down(step1, xpj, xps2)?;
     let mult_minus_one = mult.saturating_sub(FEE_DENOM);
-    let denom_boost = mul_div_down(mult_minus_one, balance_ratio_wad, WAD)?;
+    let denom_boost =
+        RecipDiv256::U64(RECIP_WAD).mul_div(mult_minus_one, balance_ratio_wad, Rounding::Down)?;
     let denom = FEE_DENOM
         .checked_add(denom_boost)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     // Dynamic fee = (mult * base_fee) / (FEE_DENOM + (mult - FEE_DENOM) * 4*xpi*xpj/(xpi+xpj)^2)
     // Round UP so fee is conservative.
-    let dyn_fee = mul_div_up(mult, fee_u, denom)?;
+    let dl = denom.as_limbs();
+    let dyn_fee = if (dl[2] | dl[3]) == 0 {
+        let prod = u128::from(offpeg_fee_multiplier).wrapping_mul(u128::from(base_fee));
+        U256::from(prod.div_ceil(join_u128(dl[0], dl[1])))
+    } else {
+        mul_div_up(mult, fee_u, denom)?
+    };
     Ok(dyn_fee.max(fee_u).min(FEE_DENOM))
 }
 
@@ -151,6 +694,29 @@ pub fn dynamic_fee(
 /// [`ProtocolError::Math`].
 pub fn compute_d(xp: &[U256], amp_precise: U256) -> Result<U256, ProtocolError> {
     compute_d_with_precision(xp, amp_precise, A_PRECISION)
+}
+
+#[inline]
+fn compute_d_p_step(
+    d: U256,
+    iter: u16,
+    xp_n: &[U256],
+    xp_n_recips: &mut SmallVec<[RecipDiv256; MAX_STACK_COINS]>,
+) -> Result<U256, ProtocolError> {
+    let mut d_p = d;
+    if iter == 0 {
+        for &denom in xp_n {
+            d_p = mul_div_down(d_p, d, denom)?;
+        }
+    } else {
+        if xp_n_recips.is_empty() {
+            xp_n_recips.extend(xp_n.iter().map(|&denom| RecipDiv256::new(denom)));
+        }
+        for &denom_recip in xp_n_recips.iter() {
+            d_p = denom_recip.mul_div(d_p, d, Rounding::Down)?;
+        }
+    }
+    Ok(d_p)
 }
 
 /// Computes the Curve / Balancer `StableSwap` invariant `D` with explicit `a_precision` divisor
@@ -211,11 +777,12 @@ pub fn compute_d_with_precision(
     let n_plus_one = n
         .checked_add(one)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let a_prec_recip = RecipDiv256::new(a_prec);
     let term_s = if a_precision == 1 {
         ann.checked_mul(sum)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
     } else {
-        mul_div_down(ann, sum, a_prec)?
+        a_prec_recip.mul_div(ann, sum, Rounding::Down)?
     };
     let mut xp_n: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(n_usize);
     for &x in xp {
@@ -224,13 +791,11 @@ pub fn compute_d_with_precision(
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
         );
     }
+    let mut xp_n_recips: SmallVec<[RecipDiv256; MAX_STACK_COINS]> = SmallVec::new();
 
     let mut d = sum;
-    for _ in 0..MAX_NEWTON_ITERS {
-        let mut d_p = d;
-        for &denom in &xp_n {
-            d_p = mul_div_down(d_p, d, denom)?;
-        }
+    for iter in 0..MAX_NEWTON_ITERS {
+        let d_p = compute_d_p_step(d, iter, &xp_n, &mut xp_n_recips)?;
         let d_prev = d;
         // D = (Ann * S / a_prec + D_P * N) * D / ((Ann - a_prec) * D / a_prec + (N + 1) * D_P)
         let term_dp_n = d_p
@@ -239,29 +804,23 @@ pub fn compute_d_with_precision(
         let numerator_factor = term_s
             .checked_add(term_dp_n)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-
         let denom_a = if a_precision == 1 {
             ann_minus
                 .checked_mul(d)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
         } else {
-            mul_div_down(ann_minus, d, a_prec)?
+            a_prec_recip.mul_div(ann_minus, d, Rounding::Down)?
         };
-        let denom_b = n_plus_one
-            .checked_mul(d_p)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
         let denom = denom_a
-            .checked_add(denom_b)
+            .checked_add(
+                n_plus_one
+                    .checked_mul(d_p)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+            )
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
-        d = mul_div_down(numerator_factor, d, denom)?;
-
-        let diff = if d >= d_prev {
-            d.saturating_sub(d_prev)
-        } else {
-            d_prev.saturating_sub(d)
-        };
-        if diff <= one {
+        d = mul_div_u256_fast(numerator_factor, d, denom, Rounding::Down)?;
+        if d.abs_diff(d_prev) <= one {
             return Ok(d);
         }
     }
@@ -360,13 +919,6 @@ fn solve_curve_y(
         ));
     }
     let a_prec = U256::from(a_precision);
-    let one = U256::from(1u64);
-    let two = U256::from(2u64);
-
-    let mul_div = match rounding {
-        Rounding::Up => mul_div_up,
-        Rounding::Down => mul_div_down,
-    };
     let mut coeff_c = invariant_d;
     let mut sum_other = U256::ZERO;
     for (idx, &bal) in xp.iter().enumerate() {
@@ -386,20 +938,34 @@ fn solve_curve_y(
         let denom = x_k
             .checked_mul(coin_count)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        coeff_c = mul_div(coeff_c, invariant_d, denom)?;
+        coeff_c = mul_div_u256_fast(coeff_c, invariant_d, denom, rounding)?;
     }
-    coeff_c = mul_div(
-        coeff_c,
-        invariant_d
-            .checked_mul(a_prec)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-        ann.checked_mul(coin_count)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
-    )?;
+    let d_a_prec = invariant_d
+        .checked_mul(a_prec)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let ann_n = ann
+        .checked_mul(coin_count)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    coeff_c = mul_div_u256_fast(coeff_c, d_a_prec, ann_n, rounding)?;
     let coeff_b = sum_other
-        .checked_add(mul_div_down(invariant_d, a_prec, ann)?)
+        .checked_add(mul_div_u256_fast(invariant_d, a_prec, ann, Rounding::Down)?)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
+    solve_curve_y_quadratic(invariant_d, coeff_b, coeff_c)
+}
+
+#[inline]
+fn solve_curve_y_quadratic(
+    invariant_d: U256,
+    coeff_b: U256,
+    coeff_c: U256,
+) -> Result<U256, ProtocolError> {
+    if let Some(certified) = solve_curve_y_certified(invariant_d, coeff_b, coeff_c) {
+        return Ok(certified);
+    }
+
+    let one = U256::from(1u64);
+    let two = U256::from(2u64);
     let mut bal_y = invariant_d;
     for _ in 0..MAX_NEWTON_ITERS {
         let y_prev = bal_y;
@@ -494,35 +1060,234 @@ pub fn quote_curve_with_flavor(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareMode {
+    Batch,
+    SingleShot,
+}
+
+const RECIP_TAG_ONE: u8 = 0;
+const RECIP_TAG_U64: u8 = 1;
+const RECIP_TAG_U128: u8 = 2;
+const RECIP_TAG_LARGE: u8 = 3;
+const RATE_OUT_TAG_ONE: u8 = 4;
+const RATE_OUT_TAG_EXACT_U64: u8 = 5;
+
+const RATE_IN_TAG_ONE: u8 = 0;
+const RATE_IN_TAG_EXACT_U64: u8 = 1;
+const RATE_IN_TAG_GENERAL: u8 = 2;
+
+impl RecipDiv256 {
+    #[inline]
+    fn to_packed(self) -> (u8, [u64; 4]) {
+        match self {
+            Self::One => (RECIP_TAG_ONE, [0; 4]),
+            Self::U64(r) => (RECIP_TAG_U64, [r.d_norm, r.v, u64::from(r.shift), 0]),
+            Self::U128(r) => (RECIP_TAG_U128, [r.d1, r.d0, r.v, u64::from(r.shift)]),
+            Self::Large(d) => (RECIP_TAG_LARGE, *d.as_limbs()),
+        }
+    }
+
+    #[inline]
+    fn from_packed(tag: u8, words: [u64; 4]) -> Self {
+        match tag {
+            RECIP_TAG_ONE => Self::One,
+            RECIP_TAG_U64 => Self::U64(Recip64 {
+                shift: u32::try_from(words[2]).unwrap_or(0),
+                d_norm: words[0],
+                v: words[1],
+            }),
+            RECIP_TAG_U128 => Self::U128(Recip128 {
+                shift: u32::try_from(words[3]).unwrap_or(0),
+                d1: words[0],
+                d0: words[1],
+                v: words[2],
+            }),
+            _ => Self::Large(U256::from_limbs(words)),
+        }
+    }
+}
+
+/// Compact inline storage for suffix `xp[k] * N` reciprocals: stores up to 6 entries
+/// (`MAX_STACK_COINS - 2`, covering all 2..=8 coin Curve pools) inline with zero heap
+/// allocations at 33 bytes/entry (vs 40 bytes for an aligned enum), spilling only for >8 coins.
+#[derive(Debug)]
+struct PackedRecipVec {
+    inline_words: [[u64; 4]; MAX_STACK_COINS - 2],
+    overflow: Option<Box<[RecipDiv256]>>,
+    inline_tags: [u8; MAX_STACK_COINS - 2],
+    inline_len: u8,
+}
+
+impl PackedRecipVec {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline_words: [[0u64; 4]; MAX_STACK_COINS - 2],
+            overflow: None,
+            inline_tags: [0u8; MAX_STACK_COINS - 2],
+            inline_len: 0,
+        }
+    }
+
+    fn from_vec(items: &[RecipDiv256]) -> Self {
+        let mut out = Self::new();
+        let inline_cap = MAX_STACK_COINS - 2;
+        let inline_count = items.len().min(inline_cap);
+        for (idx, &item) in items.iter().take(inline_count).enumerate() {
+            let (tag, words) = item.to_packed();
+            if let Some(slot) = out.inline_words.get_mut(idx) {
+                *slot = words;
+            }
+            if let Some(tag_slot) = out.inline_tags.get_mut(idx) {
+                *tag_slot = tag;
+            }
+        }
+        out.inline_len = u8::try_from(inline_count).unwrap_or(0);
+        if let Some(tail) = items.get(inline_cap..)
+            && !tail.is_empty()
+        {
+            out.overflow = Some(Box::from(tail));
+        }
+        out
+    }
+
+    #[inline]
+    fn fold_coeff_c(
+        &self,
+        mut coeff_c: U256,
+        invariant_d: U256,
+        rounding: Rounding,
+    ) -> Result<U256, ProtocolError> {
+        let len = usize::from(self.inline_len);
+        for (&tag, &words) in self
+            .inline_tags
+            .iter()
+            .zip(self.inline_words.iter())
+            .take(len)
+        {
+            let recip = RecipDiv256::from_packed(tag, words);
+            coeff_c = recip.mul_div(coeff_c, invariant_d, rounding)?;
+        }
+        if let Some(extra) = self.overflow.as_deref() {
+            for &recip in extra {
+                coeff_c = recip.mul_div(coeff_c, invariant_d, rounding)?;
+            }
+        }
+        Ok(coeff_c)
+    }
+}
+
+#[inline]
+fn pack_rate_in(rate_in: U256) -> (u8, [u64; 4]) {
+    if let Some(factor) = exact_wad_multiple_u64(rate_in) {
+        if factor == 1 {
+            return (RATE_IN_TAG_ONE, [0; 4]);
+        }
+        if factor != 0 {
+            return (RATE_IN_TAG_EXACT_U64, [factor, 0, 0, 0]);
+        }
+    }
+    (RATE_IN_TAG_GENERAL, *rate_in.as_limbs())
+}
+
+#[inline]
+fn apply_packed_rate_in(amount_in: U256, tag: u8, words: [u64; 4]) -> Result<U256, ProtocolError> {
+    match tag {
+        RATE_IN_TAG_ONE => Ok(amount_in),
+        RATE_IN_TAG_EXACT_U64 => amount_in
+            .checked_mul(U256::from(words[0]))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow)),
+        _ => {
+            RecipDiv256::U64(RECIP_WAD).mul_div(amount_in, U256::from_limbs(words), Rounding::Down)
+        }
+    }
+}
+
+#[inline]
+fn pack_rate_out(rate_out: U256, mode: PrepareMode) -> (u8, [u64; 4]) {
+    if let Some(factor) = exact_wad_multiple_u64(rate_out) {
+        if factor == 1 {
+            return (RATE_OUT_TAG_ONE, [0; 4]);
+        }
+        if factor != 0 {
+            let r = Recip64::new(factor);
+            return (
+                RATE_OUT_TAG_EXACT_U64,
+                [r.d_norm, r.v, u64::from(r.shift), 0],
+            );
+        }
+    }
+    let recip = match mode {
+        PrepareMode::Batch => RecipDiv256::new(rate_out),
+        PrepareMode::SingleShot => RecipDiv256::Large(rate_out),
+    };
+    recip.to_packed()
+}
+
+#[inline]
+fn unscale_packed_rate_out(
+    scaled: U256,
+    tag: u8,
+    words: [u64; 4],
+    rounding: Rounding,
+) -> Result<U256, ProtocolError> {
+    match tag {
+        RATE_OUT_TAG_ONE => Ok(scaled),
+        RATE_OUT_TAG_EXACT_U64 => {
+            let r = Recip64 {
+                shift: u32::try_from(words[2]).unwrap_or(0),
+                d_norm: words[0],
+                v: words[1],
+            };
+            let (q, has_rem) = r.div_rem_u256(*scaled.as_limbs());
+            let q_u = U256::from_limbs(q);
+            match rounding {
+                Rounding::Down => Ok(q_u),
+                Rounding::Up => {
+                    if has_rem {
+                        q_u.checked_add(U256::ONE)
+                            .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+                    } else {
+                        Ok(q_u)
+                    }
+                }
+            }
+        }
+        _ => RecipDiv256::from_packed(tag, words).mul_div(scaled, WAD, rounding),
+    }
+}
+
 /// Prepared immutable Curve `StableSwap` quote context caching normalized effective rates,
-/// scaled balances `xp`, ramped amplification `A`, and solved invariant `D`.
+/// scaled balances `xp`, ramped amplification `A`, solved invariant `D`, and loop-invariant
+/// `get_y` prefix/suffix terms for O(1) multi-point batch quoting with 0-wei drift.
 #[derive(Debug)]
 pub(crate) struct PreparedCurveSwap {
-    flavor: CurveStableFlavor,
-    a_precision: u64,
-    fee: u64,
-    offpeg_fee_multiplier: u64,
-    admin_fee: u64,
-    coin_in_idx: usize,
-    coin_out_idx: usize,
-    rate_in: U256,
-    rate_out: U256,
     bal_in: U256,
     bal_out: U256,
     xp_in: U256,
     xp_out: U256,
-    xp: SmallVec<[U256; MAX_STACK_COINS]>,
-    amp: U256,
     invariant_d: U256,
+    coeff_b_base: U256,
+    coeff_c_prefix: U256,
+    rate_in_words: [u64; 4],
+    rate_out_words: [u64; 4],
+    ann_n_words: [u64; 4],
+    suffix_recips: PackedRecipVec,
+    fee: u64,
+    offpeg_fee_multiplier: u64,
+    admin_fee: u64,
+    a_precision: u64,
+    coin_count: u16,
+    flavor: CurveStableFlavor,
     rounding: Rounding,
+    rate_in_tag: u8,
+    rate_out_tag: u8,
+    ann_n_tag: u8,
 }
 
 impl PreparedCurveSwap {
     /// Prepares a read-only Curve `StableSwap` context once against an immutable pool view.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validates parameters, normalizes coin rates, and computes invariant D once"
-    )]
     pub(crate) fn prepare(
         pool: &CurveNgPoolView<'_>,
         flavor: CurveStableFlavor,
@@ -530,6 +1295,30 @@ impl PreparedCurveSwap {
         base_virtual_price: Option<U256>,
         (coin_in_idx, coin_out_idx): (usize, usize),
         rounding: Rounding,
+    ) -> Result<Self, ProtocolError> {
+        Self::prepare_inner(
+            pool,
+            flavor,
+            a_precision,
+            base_virtual_price,
+            (coin_in_idx, coin_out_idx),
+            rounding,
+            PrepareMode::Batch,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "shared setup for batch PreparedCurveSwap and single-shot quote_curve_swap"
+    )]
+    fn prepare_inner(
+        pool: &CurveNgPoolView<'_>,
+        flavor: CurveStableFlavor,
+        a_precision: u64,
+        base_virtual_price: Option<U256>,
+        (coin_in_idx, coin_out_idx): (usize, usize),
+        rounding: Rounding,
+        mode: PrepareMode,
     ) -> Result<Self, ProtocolError> {
         if a_precision == 0 {
             return Err(ProtocolError::InvalidParameters(
@@ -541,19 +1330,20 @@ impl PreparedCurveSwap {
                 "Curve fee and admin_fee must be < FEE_DENOM",
             ));
         }
-        let coin_count = pool.balances.len();
-        if coin_count < 2
-            || coin_count != pool.stored_rates.len()
+        let coin_count_usize = pool.balances.len();
+        if coin_count_usize < 2
+            || coin_count_usize != pool.stored_rates.len()
             || coin_in_idx == coin_out_idx
-            || coin_in_idx >= coin_count
-            || coin_out_idx >= coin_count
+            || coin_in_idx >= coin_count_usize
+            || coin_out_idx >= coin_count_usize
         {
             return Err(ProtocolError::InvalidParameters(
                 "invalid Curve StableSwap-NG pool dimensions or coin indices",
             ));
         }
 
-        let mut eff_rates: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(coin_count);
+        let mut eff_rates: SmallVec<[U256; MAX_STACK_COINS]> =
+            SmallVec::with_capacity(coin_count_usize);
         for (idx, &rate) in pool.stored_rates.iter().enumerate() {
             if rate.is_zero() {
                 return Err(ProtocolError::InvalidParameters(
@@ -561,11 +1351,11 @@ impl PreparedCurveSwap {
                 ));
             }
             let adjusted = if flavor == CurveStableFlavor::MetaPool
-                && idx + 1 == coin_count
+                && idx + 1 == coin_count_usize
                 && let Some(vp) = base_virtual_price
                 && !vp.is_zero()
             {
-                mul_wad_down(rate, vp)?
+                RecipDiv256::U64(RECIP_WAD).mul_div(rate, vp, Rounding::Down)?
             } else {
                 rate
             };
@@ -577,9 +1367,13 @@ impl PreparedCurveSwap {
             eff_rates.push(adjusted);
         }
 
-        let mut xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(coin_count);
-        for (bal, rate) in pool.balances.iter().zip(eff_rates.iter()) {
-            xp.push(mul_div_down(*bal, *rate, WAD)?);
+        let mut xp: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(coin_count_usize);
+        for (&bal, &rate) in pool.balances.iter().zip(eff_rates.iter()) {
+            xp.push(mul_rate_div_wad_fast(
+                bal,
+                rate,
+                exact_wad_multiple_u64(rate),
+            )?);
         }
 
         let rate_in = eff_rates
@@ -624,53 +1418,92 @@ impl PreparedCurveSwap {
             });
         }
 
+        let coin_count_u16 = u16::try_from(coin_count_usize)
+            .map_err(|_| ProtocolError::InvalidParameters("Curve pool coin count exceeds u16"))?;
+        let coin_count = U256::from(coin_count_u16);
+        let ann = amp
+            .checked_mul(coin_count)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        if ann.is_zero() {
+            return Err(ProtocolError::InvalidParameters(
+                "Curve StableSwap-NG amp must be > 0",
+            ));
+        }
+        let a_prec = U256::from(a_precision);
+        let _ = invariant_d
+            .checked_mul(a_prec)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let ann_n = ann
+            .checked_mul(coin_count)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let (ann_n_tag, ann_n_words) = match mode {
+            PrepareMode::Batch => RecipDiv256::new(ann_n).to_packed(),
+            PrepareMode::SingleShot => RecipDiv256::Large(ann_n).to_packed(),
+        };
+
+        let mut coeff_c_prefix = invariant_d;
+        let mut sum_other_excl_ij = U256::ZERO;
+        let mut suffix_list: SmallVec<[RecipDiv256; MAX_STACK_COINS - 2]> = SmallVec::new();
+        for (idx, &bal) in xp.iter().enumerate() {
+            if idx == coin_out_idx || idx == coin_in_idx {
+                continue;
+            }
+            if bal.is_zero() {
+                return Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "zero coin balance in Curve compute_y",
+                });
+            }
+            sum_other_excl_ij = sum_other_excl_ij
+                .checked_add(bal)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let denom = bal
+                .checked_mul(coin_count)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            if idx < coin_in_idx {
+                coeff_c_prefix = mul_div_u256_fast(coeff_c_prefix, invariant_d, denom, rounding)?;
+            } else {
+                suffix_list.push(match mode {
+                    PrepareMode::Batch => RecipDiv256::new(denom),
+                    PrepareMode::SingleShot => RecipDiv256::Large(denom),
+                });
+            }
+        }
+        let coeff_b_base = sum_other_excl_ij
+            .checked_add(mul_div_u256_fast(invariant_d, a_prec, ann, Rounding::Down)?)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let (rate_in_tag, rate_in_words) = pack_rate_in(rate_in);
+        let (rate_out_tag, rate_out_words) = pack_rate_out(rate_out, mode);
+
         Ok(Self {
-            flavor,
-            a_precision,
-            fee: pool.fee,
-            offpeg_fee_multiplier: pool.offpeg_fee_multiplier,
-            admin_fee: pool.admin_fee,
-            coin_in_idx,
-            coin_out_idx,
-            rate_in,
-            rate_out,
             bal_in,
             bal_out,
             xp_in,
             xp_out,
-            xp,
-            amp,
             invariant_d,
+            coeff_b_base,
+            coeff_c_prefix,
+            rate_in_words,
+            rate_out_words,
+            ann_n_words,
+            suffix_recips: PackedRecipVec::from_vec(&suffix_list),
+            fee: pool.fee,
+            offpeg_fee_multiplier: pool.offpeg_fee_multiplier,
+            admin_fee: pool.admin_fee,
+            a_precision,
+            coin_count: coin_count_u16,
+            flavor,
             rounding,
+            rate_in_tag,
+            rate_out_tag,
+            ann_n_tag,
         })
     }
 
-    /// Evaluates an exact Curve `StableSwap` quote reusing cached `xp`, `amp`, and invariant `D`.
-    pub(crate) fn quote(&self, amount_in: U256) -> Result<CurveNgSwapQuote, ProtocolError> {
-        if amount_in.is_zero() {
-            return Err(ProtocolError::ZeroInputAmount);
-        }
-        let in_scaled = mul_div_down(amount_in, self.rate_in, WAD)?;
-        let x_new = self
-            .xp_in
-            .checked_add(in_scaled)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-
-        let y = solve_curve_y(
-            Some((self.coin_in_idx, x_new)),
-            self.coin_out_idx,
-            &self.xp,
-            self.amp,
-            self.invariant_d,
-            self.a_precision,
-            self.rounding,
-        )?;
-        let post_y = curve_add(y, U256::ONE)?;
-        let out_scaled = self.xp_out.saturating_sub(post_y);
-
-        // V1 plain pools charge static fee; NG / Meta / Lending support offpeg_fee_multiplier.
-        let eff_fee = match self.flavor {
-            CurveStableFlavor::V1Plain => U256::from(self.fee),
+    #[inline]
+    fn effective_fee(&self, x_new: U256, y: U256, post_y: U256) -> Result<U256, ProtocolError> {
+        match self.flavor {
+            CurveStableFlavor::V1Plain => Ok(U256::from(self.fee)),
             CurveStableFlavor::StableNg
             | CurveStableFlavor::MetaPool
             | CurveStableFlavor::LendingUnderlying => {
@@ -686,28 +1519,85 @@ impl PreparedCurveSwap {
                     >> 1;
                 match self.rounding {
                     Rounding::Up => {
-                        dynamic_fee(mid_in, mid_out, self.fee, self.offpeg_fee_multiplier)?
+                        dynamic_fee(mid_in, mid_out, self.fee, self.offpeg_fee_multiplier)
                     }
                     Rounding::Down => curve_native_dynamic_fee(
                         mid_in,
                         curve_add(self.xp_out, y)? >> 1,
                         self.fee,
                         self.offpeg_fee_multiplier,
-                    )?,
+                    ),
                 }
             }
-        };
+        }
+    }
 
-        let scale_fee = match self.rounding {
-            Rounding::Up => mul_div_up,
-            Rounding::Down => mul_div_down,
-        };
-        let fee_out_scaled = scale_fee(out_scaled, eff_fee, FEE_DENOM)?;
+    /// Evaluates an exact Curve `StableSwap` quote reusing cached `xp`, `amp`, invariant `D`,
+    /// and precomputed loop-invariant `get_y` terms.
+    pub(crate) fn quote(&self, amount_in: U256) -> Result<CurveNgSwapQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        let in_scaled = apply_packed_rate_in(amount_in, self.rate_in_tag, self.rate_in_words)?;
+        let x_new = self
+            .xp_in
+            .checked_add(in_scaled)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        if x_new.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "zero coin balance in Curve compute_y",
+            });
+        }
+
+        let x_new_n = x_new
+            .checked_mul(U256::from(self.coin_count))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let mut coeff_c = mul_div_u256_fast(
+            self.coeff_c_prefix,
+            self.invariant_d,
+            x_new_n,
+            self.rounding,
+        )?;
+        coeff_c = self
+            .suffix_recips
+            .fold_coeff_c(coeff_c, self.invariant_d, self.rounding)?;
+        let d_a_prec = self
+            .invariant_d
+            .checked_mul(U256::from(self.a_precision))
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        coeff_c = RecipDiv256::from_packed(self.ann_n_tag, self.ann_n_words).mul_div(
+            coeff_c,
+            d_a_prec,
+            self.rounding,
+        )?;
+        let coeff_b = self
+            .coeff_b_base
+            .checked_add(x_new)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let y = solve_curve_y_quadratic(self.invariant_d, coeff_b, coeff_c)?;
+        let post_y = curve_add(y, U256::ONE)?;
+        let out_scaled = self.xp_out.saturating_sub(post_y);
+        let eff_fee = self.effective_fee(x_new, y, post_y)?;
+
+        let fee_recip = RecipDiv256::U64(RECIP_FEE_DENOM);
+        let fee_out_scaled = fee_recip.mul_div(out_scaled, eff_fee, self.rounding)?;
         let net_out_scaled = out_scaled.saturating_sub(fee_out_scaled);
 
-        let amount_out = mul_div_down(net_out_scaled, WAD, self.rate_out)?;
-        let fee_paid = scale_fee(fee_out_scaled, WAD, self.rate_out)?;
-        let admin_fee_paid = mul_div_down(fee_paid, U256::from(self.admin_fee), FEE_DENOM)?;
+        let amount_out = unscale_packed_rate_out(
+            net_out_scaled,
+            self.rate_out_tag,
+            self.rate_out_words,
+            Rounding::Down,
+        )?;
+        let fee_paid = unscale_packed_rate_out(
+            fee_out_scaled,
+            self.rate_out_tag,
+            self.rate_out_words,
+            self.rounding,
+        )?;
+        let admin_fee_paid =
+            fee_recip.mul_div(fee_paid, U256::from(self.admin_fee), Rounding::Down)?;
 
         let total_out_from_pool = amount_out
             .checked_add(admin_fee_paid)
@@ -751,13 +1641,14 @@ fn quote_curve_swap(
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
     }
-    let prepared = PreparedCurveSwap::prepare(
+    let prepared = PreparedCurveSwap::prepare_inner(
         pool,
         flavor,
         a_precision,
         base_virtual_price,
         indices,
         rounding,
+        PrepareMode::SingleShot,
     )?;
     prepared.quote(amount_in)
 }
@@ -1156,6 +2047,213 @@ mod metapool_tests {
                 }
             }
             assert_eq!(fast, d, "compute_d mismatch for amp={amp} prec={prec}");
+        }
+    }
+
+    fn ref_vyper_newton_y(invariant_d: U256, coeff_b: U256, coeff_c: U256) -> Option<U256> {
+        let one = U256::from(1u64);
+        let two = U256::from(2u64);
+        let mut y = invariant_d;
+        for _ in 0..MAX_NEWTON_ITERS {
+            let y_prev = y;
+            let num = y.checked_mul(y)?.checked_add(coeff_c)?;
+            let den = two
+                .checked_mul(y)?
+                .checked_add(coeff_b)?
+                .checked_sub(invariant_d)?;
+            y = num.checked_div(den)?;
+            if y.abs_diff(y_prev) <= one {
+                return Some(y);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn prepared_curve_swap_fits_within_baseline_budget_and_matches_single_shot() {
+        assert!(
+            size_of::<PreparedCurveSwap>() <= 584,
+            "PreparedCurveSwap grew to {} bytes (> 584 baseline)",
+            size_of::<PreparedCurveSwap>()
+        );
+
+        let balances_8 = [
+            U256::from(50_000_000u64) * U256::from(1_000_000u64),
+            U256::from(500_000u64) * U256::from(1_000_000u64),
+            U256::from(12_000_000u64) * WAD,
+            U256::from(25_000_000u64) * WAD,
+            U256::from(800_000u64) * U256::from(100_000_000u64),
+            U256::from(40_000_000u64) * WAD,
+            U256::from(1_500_000u64) * WAD,
+            U256::from(30_000_000u64) * WAD,
+        ];
+        // Mix exact WAD multiples (10^12*WAD, 10^10*WAD, WAD) and non-WAD accrual rates (1.073e18).
+        let rates_8 = [
+            U256::from(1_000_000_000_000u64) * WAD,
+            U256::from(1_000_000_000_000u64) * WAD,
+            WAD,
+            U256::from(1_073_123_456_789_012_345u64),
+            U256::from(10_000_000_000u64) * WAD,
+            WAD,
+            U256::from(1_021_999_888_777_666_555u64),
+            WAD,
+        ];
+        let pool_8 = CurveNgPoolView {
+            balances: &balances_8,
+            stored_rates: &rates_8,
+            initial_a: 500_000,
+            future_a: 500_000,
+            initial_a_time: 0,
+            future_a_time: 0,
+            fee: 4_000_000,
+            offpeg_fee_multiplier: 50_000_000_000,
+            admin_fee: 5_000_000_000,
+            now_timestamp: 1_795_000_000,
+        };
+        // Test pairs covering k < i (prefix), k > i (suffix), exact-WAD, and general rate_out.
+        for &(i, j) in &[(0, 1), (0, 3), (3, 0), (4, 6), (7, 2)] {
+            for rounding in [Rounding::Up, Rounding::Down] {
+                let prepared = PreparedCurveSwap::prepare(
+                    &pool_8,
+                    CurveStableFlavor::StableNg,
+                    100,
+                    None,
+                    (i, j),
+                    rounding,
+                )
+                .unwrap();
+                for mult in [1u64, 5, 25] {
+                    let bal_in = balances_8.get(i).copied().unwrap();
+                    let dx = bal_in / U256::from(1000u64) * U256::from(mult);
+                    let batch_q = prepared.quote(dx).unwrap();
+                    let single_q = quote_curve_swap(
+                        &pool_8,
+                        CurveStableFlavor::StableNg,
+                        100,
+                        None,
+                        (i, j),
+                        dx,
+                        rounding,
+                    )
+                    .unwrap();
+                    assert_eq!(batch_q, single_q, "mismatch at ({i},{j}) mult={mult}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_curve_y_certified_and_fallback_match_vyper_newton_bit_for_bit() {
+        // Explicit fallback triggers: coeff_c == 0, D == 0, and D^2 overflow.
+        assert_eq!(
+            solve_curve_y_certified(U256::from(1_000u64), U256::from(500u64), U256::ZERO),
+            None
+        );
+        assert_eq!(
+            solve_curve_y_certified(U256::ZERO, U256::from(500u64), U256::from(100u64)),
+            None
+        );
+        let huge_d = U256::ONE << 130usize;
+        assert_eq!(
+            solve_curve_y_certified(huge_d, U256::from(10u64), U256::from(10u64)),
+            None
+        );
+        // Small boundary where D < r (triggers fallback, still exact via Newton).
+        let d_small = U256::from(10u64);
+        let b_small = U256::from(1u64);
+        let c_small = U256::from(1_000u64);
+        assert_eq!(solve_curve_y_certified(d_small, b_small, c_small), None);
+        assert_eq!(
+            solve_curve_y_quadratic(d_small, b_small, c_small).unwrap(),
+            ref_vyper_newton_y(d_small, b_small, c_small).unwrap()
+        );
+    }
+
+    #[test]
+    fn solve_curve_y_certified_matches_vyper_newton_across_coins_amp_and_precision() {
+        // Extreme A, 2/3/8 coins, imbalanced pools, and all a_precision values.
+        let configs: [(&[U256], u64, u64); 5] = [
+            (
+                &[U256::from(1_000_000u64) * WAD, U256::from(1_000u64) * WAD],
+                1,
+                1,
+            ),
+            (
+                &[U256::from(1_000_000u64) * WAD, U256::from(1_000u64) * WAD],
+                1_000_000,
+                100,
+            ),
+            (
+                &[
+                    U256::from(100_000_000u64) * WAD,
+                    U256::from(100_000u64) * WAD,
+                    U256::from(50_000_000u64) * WAD,
+                ],
+                500_000,
+                100,
+            ),
+            (
+                &[
+                    U256::from(10_000_000u64) * WAD,
+                    U256::from(9_000_000u64) * WAD,
+                    U256::from(11_000_000u64) * WAD,
+                ],
+                200_000,
+                1_000,
+            ),
+            (
+                &[
+                    U256::from(50_000_000u64) * WAD,
+                    U256::from(500_000u64) * WAD,
+                    U256::from(12_000_000u64) * WAD,
+                    U256::from(25_000_000u64) * WAD,
+                    U256::from(800_000u64) * WAD,
+                    U256::from(40_000_000u64) * WAD,
+                    U256::from(1_500_000u64) * WAD,
+                    U256::from(30_000_000u64) * WAD,
+                ],
+                500_000,
+                100,
+            ),
+        ];
+        for (xp, amp_u64, a_prec) in configs {
+            let amp = U256::from(amp_u64);
+            let inv_d = compute_d_with_precision(xp, amp, a_prec).unwrap();
+            let n_coins = U256::from(xp.len());
+            let ann = amp * n_coins;
+            let a_prec_u = U256::from(a_prec);
+            let xp0 = xp.first().copied().unwrap();
+            for rounding in [Rounding::Up, Rounding::Down] {
+                let x_new = xp0 + xp0 / U256::from(10u64);
+                let fast_y =
+                    solve_curve_y(Some((0, x_new)), 1, xp, amp, inv_d, a_prec, rounding).unwrap();
+                let mut coeff_c = inv_d;
+                let mut sum_s = U256::ZERO;
+                for (idx, &bal) in xp.iter().enumerate() {
+                    if idx == 1 {
+                        continue;
+                    }
+                    let xk = if idx == 0 { x_new } else { bal };
+                    sum_s += xk;
+                    coeff_c = match rounding {
+                        Rounding::Up => mul_div_up(coeff_c, inv_d, xk * n_coins).unwrap(),
+                        Rounding::Down => mul_div_down(coeff_c, inv_d, xk * n_coins).unwrap(),
+                    };
+                }
+                coeff_c = match rounding {
+                    Rounding::Up => mul_div_up(coeff_c, inv_d * a_prec_u, ann * n_coins).unwrap(),
+                    Rounding::Down => {
+                        mul_div_down(coeff_c, inv_d * a_prec_u, ann * n_coins).unwrap()
+                    }
+                };
+                let coeff_b = sum_s + mul_div_down(inv_d, a_prec_u, ann).unwrap();
+                assert!(
+                    solve_curve_y_certified(inv_d, coeff_b, coeff_c).is_some(),
+                    "expected O(1) certificate hit for amp={amp_u64} coins={}",
+                    xp.len()
+                );
+                assert_eq!(fast_y, ref_vyper_newton_y(inv_d, coeff_b, coeff_c).unwrap());
+            }
         }
     }
 }

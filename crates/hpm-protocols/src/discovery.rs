@@ -9,7 +9,7 @@ use std::sync::Arc;
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, SolEvent};
 use bytes::Bytes;
-use hpm_domain::{Chain, ProtocolArchetype, ProtocolId, YieldComponentKind};
+use hpm_domain::{Chain, ProtocolArchetype, ProtocolId, ProtocolIdMask, YieldComponentKind};
 use hpm_pool_state::PoolKindTag;
 use hpm_registry::ContractRegistry;
 use serde::{Deserialize, Serialize};
@@ -170,220 +170,219 @@ pub struct DiscoveryProbeSpec {
     pub multicall_probes: Vec<MulticallProbeCall>,
 }
 
+/// Static canonical catalog of event `topic0` log filters (zero allocation to iterate).
+const ALL_POSITION_LOG_FILTERS: [LogTopicFilterSpec; 34] = [
+    LogTopicFilterSpec {
+        protocol: ProtocolId::Weth,
+        event_name: "ERC20.Transfer",
+        topic0: erc20_abi::Transfer::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic1OrTopic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV3,
+        event_name: "ERC721.Transfer",
+        topic0: erc721_abi::Transfer::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic1OrTopic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::MetaMorpho,
+        event_name: "ERC4626.Deposit",
+        topic0: erc4626_abi::Deposit::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::MetaMorpho,
+        event_name: "ERC4626.Withdraw",
+        topic0: erc4626_abi::Withdraw::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic3,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AerodromeV2,
+        event_name: "SolidlyV2.PoolCreated",
+        topic0: solidly_v2_abi::PoolCreated::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AerodromeV2,
+        event_name: "SolidlyV2.Sync",
+        topic0: solidly_v2_abi::Sync::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AerodromeV2,
+        event_name: "SolidlyV2.Swap",
+        topic0: solidly_v2_abi::Swap::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AerodromeV2,
+        event_name: "SolidlyGauge.Deposit",
+        topic0: solidly_v2_abi::Deposit::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AerodromeSlipstream,
+        event_name: "Slipstream.PoolCreated",
+        topic0: solidly_cl_abi::PoolCreated::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV2,
+        event_name: "AaveV2.Deposit",
+        topic0: aave_v3_abi::Deposit::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV3,
+        event_name: "AaveV3.Supply",
+        topic0: aave_v3_abi::Supply::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV3,
+        event_name: "AaveV3.Borrow",
+        topic0: aave_v3_abi::Borrow::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV3,
+        event_name: "AaveV3.Withdraw",
+        topic0: aave_v3_abi::Withdraw::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV3,
+        event_name: "AaveV3.Repay",
+        topic0: aave_v3_abi::Repay::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV4,
+        event_name: "AaveV4.Supply",
+        topic0: aave_v4_abi::Supply::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic3,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::AaveV4,
+        event_name: "AaveV4.Borrow",
+        topic0: aave_v4_abi::Borrow::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic3,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::MoonwellCore,
+        event_name: "Moonwell.Mint",
+        topic0: moonwell_abi::Mint::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::MoonwellCore,
+        event_name: "Moonwell.Borrow",
+        topic0: moonwell_abi::Borrow::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::BeefyClm,
+        event_name: "BeefyCLM.Deposit",
+        topic0: beefy_clm_abi::Deposit::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic1,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::PendleV4,
+        event_name: "Pendle.CreateNewMarket",
+        topic0: pendle_abi::CreateNewMarket::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::PendleV4,
+        event_name: "Pendle.Swap",
+        topic0: pendle_abi::Swap::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::PendleV4,
+        event_name: "Pendle.MintPyFromSy",
+        topic0: pendle_abi::MintPyFromSy::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::SpectraV2,
+        event_name: "Spectra.Mint",
+        topic0: spectra_abi::Mint::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::Makina,
+        event_name: "Makina.Deposit",
+        topic0: makina_abi::Deposit::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV2,
+        event_name: "UniswapV2.PairCreated",
+        topic0: uni_v2_abi::PairCreated::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV2,
+        event_name: "UniswapV2.Sync",
+        topic0: uni_v2_abi::Sync::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV3,
+        event_name: "UniswapV3.PoolCreated",
+        topic0: uni_v3_abi::PoolCreated::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV3,
+        event_name: "UniswapV3.Swap",
+        topic0: uni_v3_abi::Swap::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV4,
+        event_name: "UniswapV4.Initialize",
+        topic0: uni_v4_abi::Initialize::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV4,
+        event_name: "UniswapV4.Swap",
+        topic0: uni_v4_abi::Swap::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::UniswapV4,
+        event_name: "UniswapV4.ModifyLiquidity",
+        topic0: uni_v4_abi::ModifyLiquidity::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic2,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::CurveStableSwapNg,
+        event_name: "CurveNG.PlainPoolDeployed",
+        topic0: tier2_abi::PlainPoolDeployed::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::CurveStableSwapNg,
+        event_name: "CurveNG.TokenExchange",
+        topic0: tier2_abi::TokenExchange::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::Topic1,
+    },
+    LogTopicFilterSpec {
+        protocol: ProtocolId::BalancerV3,
+        event_name: "BalancerV3.Swap",
+        topic0: tier2_abi::Swap::SIGNATURE_HASH,
+        owner_slot: OwnerTopicSlot::GlobalFactory,
+    },
+];
+
 /// Returns the complete canonical catalog of event `topic0` log filters for arbitrary-wallet
 /// position discovery and factory/pool indexing across the Top-50 protocols.
-#[expect(
-    clippy::too_many_lines,
-    reason = "declarative static catalog of canonical EVM event topic0 filters across Top-50 protocols"
-)]
 #[must_use]
 pub fn all_position_log_filters() -> Vec<LogTopicFilterSpec> {
-    vec![
-        LogTopicFilterSpec {
-            protocol: ProtocolId::Weth,
-            event_name: "ERC20.Transfer",
-            topic0: erc20_abi::Transfer::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic1OrTopic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV3,
-            event_name: "ERC721.Transfer",
-            topic0: erc721_abi::Transfer::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic1OrTopic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::MetaMorpho,
-            event_name: "ERC4626.Deposit",
-            topic0: erc4626_abi::Deposit::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::MetaMorpho,
-            event_name: "ERC4626.Withdraw",
-            topic0: erc4626_abi::Withdraw::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic3,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AerodromeV2,
-            event_name: "SolidlyV2.PoolCreated",
-            topic0: solidly_v2_abi::PoolCreated::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AerodromeV2,
-            event_name: "SolidlyV2.Sync",
-            topic0: solidly_v2_abi::Sync::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AerodromeV2,
-            event_name: "SolidlyV2.Swap",
-            topic0: solidly_v2_abi::Swap::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AerodromeV2,
-            event_name: "SolidlyGauge.Deposit",
-            topic0: solidly_v2_abi::Deposit::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AerodromeSlipstream,
-            event_name: "Slipstream.PoolCreated",
-            topic0: solidly_cl_abi::PoolCreated::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV2,
-            event_name: "AaveV2.Deposit",
-            topic0: aave_v3_abi::Deposit::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV3,
-            event_name: "AaveV3.Supply",
-            topic0: aave_v3_abi::Supply::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV3,
-            event_name: "AaveV3.Borrow",
-            topic0: aave_v3_abi::Borrow::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV3,
-            event_name: "AaveV3.Withdraw",
-            topic0: aave_v3_abi::Withdraw::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV3,
-            event_name: "AaveV3.Repay",
-            topic0: aave_v3_abi::Repay::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV4,
-            event_name: "AaveV4.Supply",
-            topic0: aave_v4_abi::Supply::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic3,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::AaveV4,
-            event_name: "AaveV4.Borrow",
-            topic0: aave_v4_abi::Borrow::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic3,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::MoonwellCore,
-            event_name: "Moonwell.Mint",
-            topic0: moonwell_abi::Mint::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::MoonwellCore,
-            event_name: "Moonwell.Borrow",
-            topic0: moonwell_abi::Borrow::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::BeefyClm,
-            event_name: "BeefyCLM.Deposit",
-            topic0: beefy_clm_abi::Deposit::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic1,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::PendleV4,
-            event_name: "Pendle.CreateNewMarket",
-            topic0: pendle_abi::CreateNewMarket::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::PendleV4,
-            event_name: "Pendle.Swap",
-            topic0: pendle_abi::Swap::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::PendleV4,
-            event_name: "Pendle.MintPyFromSy",
-            topic0: pendle_abi::MintPyFromSy::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::SpectraV2,
-            event_name: "Spectra.Mint",
-            topic0: spectra_abi::Mint::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::Makina,
-            event_name: "Makina.Deposit",
-            topic0: makina_abi::Deposit::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV2,
-            event_name: "UniswapV2.PairCreated",
-            topic0: uni_v2_abi::PairCreated::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV2,
-            event_name: "UniswapV2.Sync",
-            topic0: uni_v2_abi::Sync::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV3,
-            event_name: "UniswapV3.PoolCreated",
-            topic0: uni_v3_abi::PoolCreated::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV3,
-            event_name: "UniswapV3.Swap",
-            topic0: uni_v3_abi::Swap::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV4,
-            event_name: "UniswapV4.Initialize",
-            topic0: uni_v4_abi::Initialize::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV4,
-            event_name: "UniswapV4.Swap",
-            topic0: uni_v4_abi::Swap::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::UniswapV4,
-            event_name: "UniswapV4.ModifyLiquidity",
-            topic0: uni_v4_abi::ModifyLiquidity::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic2,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::CurveStableSwapNg,
-            event_name: "CurveNG.PlainPoolDeployed",
-            topic0: tier2_abi::PlainPoolDeployed::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::CurveStableSwapNg,
-            event_name: "CurveNG.TokenExchange",
-            topic0: tier2_abi::TokenExchange::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::Topic1,
-        },
-        LogTopicFilterSpec {
-            protocol: ProtocolId::BalancerV3,
-            event_name: "BalancerV3.Swap",
-            topic0: tier2_abi::Swap::SIGNATURE_HASH,
-            owner_slot: OwnerTopicSlot::GlobalFactory,
-        },
-    ]
+    Vec::from(ALL_POSITION_LOG_FILTERS)
 }
 
 fn factory_event_and_pool_kind(
@@ -476,6 +475,42 @@ fn factory_event_and_pool_kind(
     }
 }
 
+fn is_factory_or_registry_contract(id_str: &str, archetype: ProtocolArchetype) -> bool {
+    id_str.contains("factory")
+        || id_str.contains("registry")
+        || id_str.contains("pool_manager")
+        || id_str.contains("comptroller")
+        || id_str.contains("dynamic_swap_fee_hook")
+        || matches!(
+            archetype,
+            ProtocolArchetype::SolidlyFactoryRegistry
+                | ProtocolArchetype::YieldTokenizationFactory
+                | ProtocolArchetype::LendingRegistry
+                | ProtocolArchetype::MakinaRegistry
+                | ProtocolArchetype::SingletonVaultAmm
+        )
+}
+
+fn build_factory_descriptor(
+    protocol: ProtocolId,
+    chain: Chain,
+    id_str: &str,
+    address: Address,
+    archetype: ProtocolArchetype,
+) -> FactoryDescriptor {
+    let (creation_event_topic0, pool_kind) =
+        factory_event_and_pool_kind(protocol, archetype, id_str);
+    FactoryDescriptor {
+        protocol,
+        chain,
+        manifest_contract_id: Arc::from(id_str),
+        address,
+        archetype,
+        creation_event_topic0,
+        pool_kind,
+    }
+}
+
 /// Extracts all verified factory & registry descriptors on `chain` directly from [`ContractRegistry`].
 #[must_use]
 pub fn factories_for_chain(registry: &ContractRegistry, chain: Chain) -> Vec<FactoryDescriptor> {
@@ -491,37 +526,123 @@ pub fn factories_for_chain(registry: &ContractRegistry, chain: Chain) -> Vec<Fac
             continue;
         };
         let id_str = entry.id.as_str();
-        let is_factory_or_registry = id_str.contains("factory")
-            || id_str.contains("registry")
-            || id_str.contains("pool_manager")
-            || id_str.contains("comptroller")
-            || id_str.contains("dynamic_swap_fee_hook")
-            || matches!(
-                entry.archetype,
-                ProtocolArchetype::SolidlyFactoryRegistry
-                    | ProtocolArchetype::YieldTokenizationFactory
-                    | ProtocolArchetype::LendingRegistry
-                    | ProtocolArchetype::MakinaRegistry
-                    | ProtocolArchetype::SingletonVaultAmm
-            );
-        if !is_factory_or_registry {
+        if !is_factory_or_registry_contract(id_str, entry.archetype) {
             continue;
         }
-
-        let (creation_event_topic0, pool_kind) =
-            factory_event_and_pool_kind(protocol, entry.archetype, id_str);
-
-        out.push(FactoryDescriptor {
+        out.push(build_factory_descriptor(
             protocol,
             chain,
-            manifest_contract_id: Arc::from(id_str),
-            address: entry.address,
-            archetype: entry.archetype,
-            creation_event_topic0,
-            pool_kind,
-        });
+            id_str,
+            entry.address,
+            entry.archetype,
+        ));
     }
     out
+}
+
+#[inline]
+fn encode_single_address_call(selector: [u8; 4], address: Address) -> Bytes {
+    let mut buf = [0u8; 36];
+    buf[0..4].copy_from_slice(&selector);
+    buf[16..36].copy_from_slice(address.as_slice());
+    Bytes::copy_from_slice(&buf)
+}
+
+/// Lazily allocates each distinct 36-byte `(selector || owner)` calldata payload at most once per
+/// discovery run and shares it across all probes via zero-copy `Bytes::clone` refcount bumps.
+struct OwnerCalldataCache {
+    owner: Address,
+    balance_of: Option<Bytes>,
+    aave_v3_account_data: Option<Bytes>,
+    aave_v4_spoke_account: Option<Bytes>,
+    moonwell_account_liquidity: Option<Bytes>,
+    moonwell_borrow_balance: Option<Bytes>,
+    moonwell_rewards: Option<Bytes>,
+    gauge_earned: Option<Bytes>,
+}
+
+impl OwnerCalldataCache {
+    const fn new(owner: Address) -> Self {
+        Self {
+            owner,
+            balance_of: None,
+            aave_v3_account_data: None,
+            aave_v4_spoke_account: None,
+            moonwell_account_liquidity: None,
+            moonwell_borrow_balance: None,
+            moonwell_rewards: None,
+            gauge_earned: None,
+        }
+    }
+
+    #[inline]
+    fn cached(slot: &mut Option<Bytes>, selector: [u8; 4], owner: Address) -> Bytes {
+        let entry = slot.get_or_insert_with(|| encode_single_address_call(selector, owner));
+        Bytes::clone(entry)
+    }
+
+    #[inline]
+    fn balance_of(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.balance_of,
+            erc20_abi::balanceOfCall::SELECTOR,
+            self.owner,
+        )
+    }
+
+    #[inline]
+    fn aave_v3_account_data(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.aave_v3_account_data,
+            aave_v3_abi::getUserAccountDataCall::SELECTOR,
+            self.owner,
+        )
+    }
+
+    #[inline]
+    fn aave_v4_spoke_account(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.aave_v4_spoke_account,
+            aave_v4_abi::getUserAccountDataCall::SELECTOR,
+            self.owner,
+        )
+    }
+
+    #[inline]
+    fn moonwell_account_liquidity(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.moonwell_account_liquidity,
+            moonwell_abi::getAccountLiquidityCall::SELECTOR,
+            self.owner,
+        )
+    }
+
+    #[inline]
+    fn moonwell_borrow_balance(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.moonwell_borrow_balance,
+            moonwell_abi::borrowBalanceStoredCall::SELECTOR,
+            self.owner,
+        )
+    }
+
+    #[inline]
+    fn moonwell_rewards(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.moonwell_rewards,
+            moonwell_abi::getOutstandingRewardsForUserCall::SELECTOR,
+            self.owner,
+        )
+    }
+
+    #[inline]
+    fn gauge_earned(&mut self) -> Bytes {
+        Self::cached(
+            &mut self.gauge_earned,
+            solidly_v2_abi::earnedCall::SELECTOR,
+            self.owner,
+        )
+    }
 }
 
 /// Builds a generalized RPC-only [`DiscoveryProbeSpec`] for ANY arbitrary `owner` on `chain`.
@@ -544,21 +665,32 @@ pub fn build_chain_discovery_spec(
         ));
     }
 
-    let filter_set = |p: ProtocolId| protocols.is_empty() || protocols.contains(&p);
-    let log_filters: Vec<LogTopicFilterSpec> = all_position_log_filters()
-        .into_iter()
-        .filter(|f| {
-            filter_set(f.protocol)
-                || f.event_name == "ERC20.Transfer"
-                || f.event_name == "ERC721.Transfer"
-        })
-        .collect();
-    let factories: Vec<FactoryDescriptor> = factories_for_chain(registry, chain)
-        .into_iter()
-        .filter(|f| filter_set(f.protocol))
-        .collect();
+    let filter_all = protocols.is_empty();
+    let mut mask_bits = 0u128;
+    for &p in protocols {
+        mask_bits |= ProtocolIdMask::from_protocol(p).bits();
+    }
+    let protocol_mask = ProtocolIdMask::new(mask_bits);
+    let matches_protocol = |p: ProtocolId| filter_all || protocol_mask.contains(p);
 
+    let log_filters: Vec<LogTopicFilterSpec> = if filter_all {
+        Vec::from(ALL_POSITION_LOG_FILTERS)
+    } else {
+        let mut out = Vec::with_capacity(ALL_POSITION_LOG_FILTERS.len());
+        for &filter in &ALL_POSITION_LOG_FILTERS {
+            if matches_protocol(filter.protocol)
+                || filter.event_name == "ERC20.Transfer"
+                || filter.event_name == "ERC721.Transfer"
+            {
+                out.push(filter);
+            }
+        }
+        out
+    };
+
+    let mut factories = Vec::new();
     let mut multicall_probes = Vec::new();
+    let mut cache = OwnerCalldataCache::new(owner);
     let target_chain = chain.chain_id();
 
     for entry in registry.iter_contracts() {
@@ -570,15 +702,25 @@ pub fn build_chain_discovery_spec(
         else {
             continue;
         };
-        if !filter_set(protocol) {
+        if !matches_protocol(protocol) {
             continue;
+        }
+        let id_str = entry.id.as_str();
+        if is_factory_or_registry_contract(id_str, entry.archetype) {
+            factories.push(build_factory_descriptor(
+                protocol,
+                chain,
+                id_str,
+                entry.address,
+                entry.archetype,
+            ));
         }
         append_manifest_probes_for_contract(
             entry.address,
-            entry.id.as_str(),
+            id_str,
             protocol,
             entry.archetype,
-            owner,
+            &mut cache,
             &mut multicall_probes,
         );
     }
@@ -592,6 +734,56 @@ pub fn build_chain_discovery_spec(
     })
 }
 
+#[inline]
+const fn static_probe(
+    target: Address,
+    selector: &'static [u8],
+    protocol: ProtocolId,
+    kind: ProbeKind,
+    yield_tag: YieldComponentKind,
+) -> MulticallProbeCall {
+    MulticallProbeCall {
+        target,
+        calldata: Bytes::from_static(selector),
+        allow_failure: true,
+        protocol,
+        kind,
+        yield_tag,
+    }
+}
+
+#[inline]
+fn cached_erc20_balance(
+    protocol: ProtocolId,
+    target: Address,
+    cache: &mut OwnerCalldataCache,
+) -> MulticallProbeCall {
+    MulticallProbeCall {
+        target,
+        calldata: cache.balance_of(),
+        allow_failure: true,
+        protocol,
+        kind: ProbeKind::Erc20BalanceOf,
+        yield_tag: YieldComponentKind::Principal,
+    }
+}
+
+#[inline]
+fn cached_erc721_balance(
+    protocol: ProtocolId,
+    target: Address,
+    cache: &mut OwnerCalldataCache,
+) -> MulticallProbeCall {
+    MulticallProbeCall {
+        target,
+        calldata: cache.balance_of(),
+        allow_failure: true,
+        protocol,
+        kind: ProbeKind::Erc721BalanceOf,
+        yield_tag: YieldComponentKind::Principal,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "closed exhaustive dispatch generating Multicall3 probes across all manifest ProtocolArchetype variants"
@@ -601,77 +793,91 @@ fn append_manifest_probes_for_contract(
     contract_id: &str,
     protocol: ProtocolId,
     archetype: ProtocolArchetype,
-    owner: Address,
+    cache: &mut OwnerCalldataCache,
     out: &mut Vec<MulticallProbeCall>,
 ) {
     match archetype {
         ProtocolArchetype::WrappedNative | ProtocolArchetype::LiquidStaking => {
-            out.push(probe_erc20_balance(protocol, address, owner));
+            out.push(cached_erc20_balance(protocol, address, cache));
             if protocol == ProtocolId::Lido && contract_id == "lido_wsteth_eth" {
-                out.push(MulticallProbeCall {
-                    target: address,
-                    calldata: Bytes::from(tier2_abi::stEthPerTokenCall {}.abi_encode()),
-                    allow_failure: true,
+                out.push(static_probe(
+                    address,
+                    &tier2_abi::stEthPerTokenCall::SELECTOR,
                     protocol,
-                    kind: ProbeKind::LiquidStakingExchangeRate,
-                    yield_tag: YieldComponentKind::NativeYield,
-                });
+                    ProbeKind::LiquidStakingExchangeRate,
+                    YieldComponentKind::NativeYield,
+                ));
             }
         }
         ProtocolArchetype::Erc4626Vault => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(erc4626_abi::totalAssetsCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &erc4626_abi::totalAssetsCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::Erc4626Valuation,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(erc20_abi::totalSupplyCall {}.abi_encode()),
-                allow_failure: true,
+                ProbeKind::Erc4626Valuation,
+                YieldComponentKind::NativeYield,
+            ));
+            out.push(static_probe(
+                address,
+                &erc20_abi::totalSupplyCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::Erc4626Valuation,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
+                ProbeKind::Erc4626Valuation,
+                YieldComponentKind::NativeYield,
+            ));
         }
         ProtocolArchetype::AutoCompounderVault => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(beefy_v7_abi::getPricePerFullShareCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &beefy_v7_abi::getPricePerFullShareCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::BeefyPricePerFullShare,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
+                ProbeKind::BeefyPricePerFullShare,
+                YieldComponentKind::NativeYield,
+            ));
         }
         ProtocolArchetype::LendingPool => {
-            out.push(probe_aave_account_data(protocol, address, owner));
-        }
-        ProtocolArchetype::LendingSpoke => {
-            out.push(probe_aave_v4_spoke_account(address, owner));
-        }
-        ProtocolArchetype::CompoundV2Lending => {
-            out.push(probe_moonwell_account_liquidity(address, owner));
-        }
-        ProtocolArchetype::CompoundV2MToken => {
-            out.push(probe_erc20_balance(protocol, address, owner));
             out.push(MulticallProbeCall {
                 target: address,
-                calldata: Bytes::from(moonwell_abi::exchangeRateStoredCall {}.abi_encode()),
+                calldata: cache.aave_v3_account_data(),
                 allow_failure: true,
                 protocol,
-                kind: ProbeKind::MoonwellMTokenState,
+                kind: ProbeKind::AaveAccountData,
                 yield_tag: YieldComponentKind::NativeYield,
             });
+        }
+        ProtocolArchetype::LendingSpoke => {
             out.push(MulticallProbeCall {
                 target: address,
-                calldata: Bytes::from(
-                    moonwell_abi::borrowBalanceStoredCall { account: owner }.abi_encode(),
-                ),
+                calldata: cache.aave_v4_spoke_account(),
+                allow_failure: true,
+                protocol: ProtocolId::AaveV4,
+                kind: ProbeKind::AaveV4SpokeAccountData,
+                yield_tag: YieldComponentKind::NativeYield,
+            });
+        }
+        ProtocolArchetype::CompoundV2Lending => {
+            out.push(MulticallProbeCall {
+                target: address,
+                calldata: cache.moonwell_account_liquidity(),
+                allow_failure: true,
+                protocol: ProtocolId::MoonwellCore,
+                kind: ProbeKind::MoonwellAccountLiquidity,
+                yield_tag: YieldComponentKind::NativeYield,
+            });
+        }
+        ProtocolArchetype::CompoundV2MToken => {
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &moonwell_abi::exchangeRateStoredCall::SELECTOR,
+                protocol,
+                ProbeKind::MoonwellMTokenState,
+                YieldComponentKind::NativeYield,
+            ));
+            out.push(MulticallProbeCall {
+                target: address,
+                calldata: cache.moonwell_borrow_balance(),
                 allow_failure: true,
                 protocol,
                 kind: ProbeKind::MoonwellMTokenState,
@@ -681,9 +887,7 @@ fn append_manifest_probes_for_contract(
         ProtocolArchetype::IncentiveDistributor if protocol == ProtocolId::MoonwellCore => {
             out.push(MulticallProbeCall {
                 target: address,
-                calldata: Bytes::from(
-                    moonwell_abi::getOutstandingRewardsForUserCall { user: owner }.abi_encode(),
-                ),
+                calldata: cache.moonwell_rewards(),
                 allow_failure: true,
                 protocol,
                 kind: ProbeKind::MoonwellRewardsOwed,
@@ -691,64 +895,66 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::Ve33Gauge => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(probe_gauge_earned(protocol, address, owner));
-        }
-        ProtocolArchetype::SolidlyFactoryRegistry => {
+            out.push(cached_erc20_balance(protocol, address, cache));
             out.push(MulticallProbeCall {
                 target: address,
-                calldata: Bytes::from(solidly_v2_abi::poolFactoriesCall {}.abi_encode()),
+                calldata: cache.gauge_earned(),
                 allow_failure: true,
                 protocol,
-                kind: ProbeKind::FactoryEnumeration,
-                yield_tag: YieldComponentKind::Principal,
+                kind: ProbeKind::GaugePositionAndRewards,
+                yield_tag: YieldComponentKind::IncentiveEmissions,
             });
+        }
+        ProtocolArchetype::SolidlyFactoryRegistry => {
+            out.push(static_probe(
+                address,
+                &solidly_v2_abi::poolFactoriesCall::SELECTOR,
+                protocol,
+                ProbeKind::FactoryEnumeration,
+                YieldComponentKind::Principal,
+            ));
         }
         ProtocolArchetype::ClmmV3 | ProtocolArchetype::ClmmSolidly
             if contract_id.contains("nfpm") =>
         {
-            out.push(probe_erc721_balance(protocol, address, owner));
+            out.push(cached_erc721_balance(protocol, address, cache));
         }
         ProtocolArchetype::SingletonHookAmm if contract_id.contains("position_manager") => {
-            out.push(probe_erc721_balance(protocol, address, owner));
+            out.push(cached_erc721_balance(protocol, address, cache));
         }
         ProtocolArchetype::YieldTokenizationMarket => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(pendle_abi::expiryCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &pendle_abi::expiryCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::PendleMarketSnapshot,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(pendle_abi::readTokensCall {}.abi_encode()),
-                allow_failure: true,
+                ProbeKind::PendleMarketSnapshot,
+                YieldComponentKind::NativeYield,
+            ));
+            out.push(static_probe(
+                address,
+                &pendle_abi::readTokensCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::PendleMarketSnapshot,
-                yield_tag: YieldComponentKind::Principal,
-            });
+                ProbeKind::PendleMarketSnapshot,
+                YieldComponentKind::Principal,
+            ));
         }
         ProtocolArchetype::PrincipalToken if protocol == ProtocolId::SpectraV2 => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(spectra_abi::maturityCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &spectra_abi::maturityCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::SpectraPrincipalSnapshot,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(spectra_abi::getIBTRateCall {}.abi_encode()),
-                allow_failure: true,
+                ProbeKind::SpectraPrincipalSnapshot,
+                YieldComponentKind::NativeYield,
+            ));
+            out.push(static_probe(
+                address,
+                &spectra_abi::getIBTRateCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::SpectraPrincipalSnapshot,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
+                ProbeKind::SpectraPrincipalSnapshot,
+                YieldComponentKind::NativeYield,
+            ));
         }
         ProtocolArchetype::CowcentratedClmVault
         | ProtocolArchetype::StandardizedYield
@@ -756,47 +962,43 @@ fn append_manifest_probes_for_contract(
         | ProtocolArchetype::YieldToken
         | ProtocolArchetype::SolidlyAmmPool
         | ProtocolArchetype::ConstantProductAmmPool => {
-            out.push(probe_erc20_balance(protocol, address, owner));
+            out.push(cached_erc20_balance(protocol, address, cache));
         }
         ProtocolArchetype::StableSwapNgPool => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(tier2_abi::get_virtual_priceCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &tier2_abi::get_virtual_priceCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::CurveVirtualPrice,
-                yield_tag: YieldComponentKind::SwapFees,
-            });
+                ProbeKind::CurveVirtualPrice,
+                YieldComponentKind::SwapFees,
+            ));
         }
         ProtocolArchetype::MakinaMachineVault => {
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(makina_abi::lastTotalAumCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(static_probe(
+                address,
+                &makina_abi::lastTotalAumCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::MakinaMachineSnapshot,
-                yield_tag: YieldComponentKind::NativeYield,
-            });
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(makina_abi::shareTokenCall {}.abi_encode()),
-                allow_failure: true,
+                ProbeKind::MakinaMachineSnapshot,
+                YieldComponentKind::NativeYield,
+            ));
+            out.push(static_probe(
+                address,
+                &makina_abi::shareTokenCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::MakinaMachineSnapshot,
-                yield_tag: YieldComponentKind::Principal,
-            });
+                ProbeKind::MakinaMachineSnapshot,
+                YieldComponentKind::Principal,
+            ));
         }
         ProtocolArchetype::MakinaSecurityModule => {
-            out.push(probe_erc20_balance(protocol, address, owner));
-            out.push(MulticallProbeCall {
-                target: address,
-                calldata: Bytes::from(makina_sm_abi::cooldownDurationCall {}.abi_encode()),
-                allow_failure: true,
+            out.push(cached_erc20_balance(protocol, address, cache));
+            out.push(static_probe(
+                address,
+                &makina_sm_abi::cooldownDurationCall::SELECTOR,
                 protocol,
-                kind: ProbeKind::MakinaSecurityModuleSnapshot,
-                yield_tag: YieldComponentKind::ProtocolFeesPaid,
-            });
+                ProbeKind::MakinaSecurityModuleSnapshot,
+                YieldComponentKind::ProtocolFeesPaid,
+            ));
         }
         _ => {}
     }
@@ -811,7 +1013,7 @@ pub fn probe_erc20_balance(
 ) -> MulticallProbeCall {
     MulticallProbeCall {
         target: token,
-        calldata: Bytes::from(erc20_abi::balanceOfCall { account: owner }.abi_encode()),
+        calldata: encode_single_address_call(erc20_abi::balanceOfCall::SELECTOR, owner),
         allow_failure: true,
         protocol,
         kind: ProbeKind::Erc20BalanceOf,
@@ -828,7 +1030,7 @@ pub fn probe_erc721_balance(
 ) -> MulticallProbeCall {
     MulticallProbeCall {
         target: nfpm,
-        calldata: Bytes::from(erc721_abi::balanceOfCall { owner }.abi_encode()),
+        calldata: encode_single_address_call(erc721_abi::balanceOfCall::SELECTOR, owner),
         allow_failure: true,
         protocol,
         kind: ProbeKind::Erc721BalanceOf,
@@ -862,7 +1064,7 @@ pub fn probe_aave_account_data(
 ) -> MulticallProbeCall {
     MulticallProbeCall {
         target: pool,
-        calldata: Bytes::from(aave_v3_abi::getUserAccountDataCall { user: owner }.abi_encode()),
+        calldata: encode_single_address_call(aave_v3_abi::getUserAccountDataCall::SELECTOR, owner),
         allow_failure: true,
         protocol,
         kind: ProbeKind::AaveAccountData,
@@ -875,7 +1077,7 @@ pub fn probe_aave_account_data(
 pub fn probe_aave_v4_spoke_account(spoke: Address, owner: Address) -> MulticallProbeCall {
     MulticallProbeCall {
         target: spoke,
-        calldata: Bytes::from(aave_v4_abi::getUserAccountDataCall { user: owner }.abi_encode()),
+        calldata: encode_single_address_call(aave_v4_abi::getUserAccountDataCall::SELECTOR, owner),
         allow_failure: true,
         protocol: ProtocolId::AaveV4,
         kind: ProbeKind::AaveV4SpokeAccountData,
@@ -891,8 +1093,9 @@ pub fn probe_moonwell_account_liquidity(
 ) -> MulticallProbeCall {
     MulticallProbeCall {
         target: comptroller,
-        calldata: Bytes::from(
-            moonwell_abi::getAccountLiquidityCall { account: owner }.abi_encode(),
+        calldata: encode_single_address_call(
+            moonwell_abi::getAccountLiquidityCall::SELECTOR,
+            owner,
         ),
         allow_failure: true,
         protocol: ProtocolId::MoonwellCore,
@@ -910,7 +1113,7 @@ pub fn probe_gauge_earned(
 ) -> MulticallProbeCall {
     MulticallProbeCall {
         target: gauge,
-        calldata: Bytes::from(solidly_v2_abi::earnedCall { account: owner }.abi_encode()),
+        calldata: encode_single_address_call(solidly_v2_abi::earnedCall::SELECTOR, owner),
         allow_failure: true,
         protocol,
         kind: ProbeKind::GaugePositionAndRewards,
@@ -964,17 +1167,189 @@ pub fn probe_morpho_position(
     }
 }
 
+#[inline]
+const fn abi_padded_len(len: usize) -> usize {
+    let rem = len % 32;
+    if rem == 0 {
+        len
+    } else {
+        len.saturating_add(32usize.saturating_sub(rem))
+    }
+}
+
+#[inline]
+fn push_abi_usize(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+}
+
 /// Encodes a slice of [`MulticallProbeCall`]s into canonical `Multicall3.aggregate3` calldata
 /// ready for a single `eth_call` at a pinned `EIP-1898` block hash.
 #[must_use]
 pub fn encode_multicall3_aggregate3(probes: &[MulticallProbeCall]) -> Bytes {
-    let mut calls = Vec::with_capacity(probes.len());
+    let count = probes.len();
+    let mut padded_data_total = 0usize;
     for probe in probes {
-        calls.push(mc3_abi::Call3 {
-            target: probe.target,
-            allowFailure: probe.allow_failure,
-            callData: alloy_primitives::Bytes::from(Bytes::clone(&probe.calldata)),
-        });
+        padded_data_total = padded_data_total.saturating_add(abi_padded_len(probe.calldata.len()));
     }
-    Bytes::from(mc3_abi::aggregate3Call { calls }.abi_encode())
+    // 4B selector + 32B outer offset + 32B array len + count * (32B tuple offset + 128B tuple head/len) + padded payloads.
+    let total_len = 68usize
+        .saturating_add(count.saturating_mul(160))
+        .saturating_add(padded_data_total);
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&mc3_abi::aggregate3Call::SELECTOR);
+    push_abi_usize(&mut out, 32);
+    push_abi_usize(&mut out, count);
+
+    let mut tuple_offset = count.saturating_mul(32);
+    for probe in probes {
+        push_abi_usize(&mut out, tuple_offset);
+        let tuple_size = 128usize.saturating_add(abi_padded_len(probe.calldata.len()));
+        tuple_offset = tuple_offset.saturating_add(tuple_size);
+    }
+
+    for probe in probes {
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(probe.target.as_slice());
+        let mut allow_word = [0u8; 32];
+        allow_word[31] = u8::from(probe.allow_failure);
+        out.extend_from_slice(&allow_word);
+        push_abi_usize(&mut out, 96);
+        push_abi_usize(&mut out, probe.calldata.len());
+        out.extend_from_slice(&probe.calldata);
+        let rem = probe.calldata.len() % 32;
+        if rem != 0 {
+            let pad = 32usize.saturating_sub(rem);
+            if let Some(zeros) = [0u8; 32].get(..pad) {
+                out.extend_from_slice(zeros);
+            }
+        }
+    }
+
+    Bytes::from(out)
+}
+
+#[cfg(test)]
+mod discovery_encoding_parity_tests {
+    use std::path::Path;
+
+    use alloy_primitives::address;
+
+    use super::*;
+
+    fn ref_encode_multicall3_aggregate3(probes: &[MulticallProbeCall]) -> Bytes {
+        let calls: Vec<mc3_abi::Call3> = probes
+            .iter()
+            .map(|probe| mc3_abi::Call3 {
+                target: probe.target,
+                allowFailure: probe.allow_failure,
+                callData: alloy_primitives::Bytes::from(Bytes::clone(&probe.calldata)),
+            })
+            .collect();
+        Bytes::from(mc3_abi::aggregate3Call { calls }.abi_encode())
+    }
+
+    #[test]
+    fn encode_multicall3_aggregate3_matches_alloy_sol_types_byte_for_bit() {
+        // Empty batch.
+        assert_eq!(
+            encode_multicall3_aggregate3(&[]),
+            ref_encode_multicall3_aggregate3(&[])
+        );
+
+        // Mixed payload lengths (0, 4, 31, 32, 33, 36, 68, 100) and both allow_failure flags.
+        let owner = address!("1234567890abcdef1234567890abcdef12345678");
+        let mut probes = Vec::new();
+        for (idx, len) in [0usize, 4, 31, 32, 33, 36, 68, 100].into_iter().enumerate() {
+            let mut target_bytes = [0u8; 20];
+            target_bytes[19] = u8::try_from(idx + 1).unwrap();
+            let data: Vec<u8> = (0..len)
+                .map(|b| u8::try_from((b + idx * 7) & 0xFF).unwrap())
+                .collect();
+            probes.push(MulticallProbeCall {
+                target: Address::from(target_bytes),
+                calldata: Bytes::from(data),
+                allow_failure: idx % 2 == 0,
+                protocol: ProtocolId::UniswapV3,
+                kind: ProbeKind::Erc20BalanceOf,
+                yield_tag: YieldComponentKind::Principal,
+            });
+        }
+        probes.push(probe_erc20_balance(ProtocolId::Weth, owner, owner));
+        probes.push(probe_aave_account_data(ProtocolId::AaveV3, owner, owner));
+
+        assert_eq!(
+            encode_multicall3_aggregate3(&probes),
+            ref_encode_multicall3_aggregate3(&probes)
+        );
+    }
+
+    #[test]
+    fn discovery_spec_is_deterministic_and_byte_exact_across_chains_and_subsets() {
+        let registry = ContractRegistry::load_from_dir(Path::new("../../contracts")).unwrap();
+        let owner = address!("abcdefabcdefabcdefabcdefabcdefabcdefabcd");
+        assert!(build_chain_discovery_spec(&registry, Chain::Base, Address::ZERO, &[]).is_err());
+
+        // Single-address calldata parity against SolCall::abi_encode.
+        assert_eq!(
+            probe_erc20_balance(ProtocolId::Weth, owner, owner).calldata,
+            Bytes::from(erc20_abi::balanceOfCall { account: owner }.abi_encode())
+        );
+        assert_eq!(
+            probe_erc721_balance(ProtocolId::UniswapV3, owner, owner).calldata,
+            Bytes::from(erc721_abi::balanceOfCall { owner }.abi_encode())
+        );
+        assert_eq!(
+            probe_aave_account_data(ProtocolId::AaveV3, owner, owner).calldata,
+            Bytes::from(aave_v3_abi::getUserAccountDataCall { user: owner }.abi_encode())
+        );
+        assert_eq!(
+            probe_aave_v4_spoke_account(owner, owner).calldata,
+            Bytes::from(aave_v4_abi::getUserAccountDataCall { user: owner }.abi_encode())
+        );
+        assert_eq!(
+            probe_moonwell_account_liquidity(owner, owner).calldata,
+            Bytes::from(moonwell_abi::getAccountLiquidityCall { account: owner }.abi_encode())
+        );
+        assert_eq!(
+            probe_gauge_earned(ProtocolId::AerodromeV2, owner, owner).calldata,
+            Bytes::from(solidly_v2_abi::earnedCall { account: owner }.abi_encode())
+        );
+
+        let subsets: [&[ProtocolId]; 3] = [
+            &[],
+            &[ProtocolId::AaveV3],
+            &[
+                ProtocolId::Weth,
+                ProtocolId::AerodromeV2,
+                ProtocolId::MoonwellCore,
+                ProtocolId::Lido,
+                ProtocolId::Makina,
+                ProtocolId::PendleV4,
+                ProtocolId::CurveStableSwapNg,
+            ],
+        ];
+        for chain in [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::Optimism,
+            Chain::ArbitrumOne,
+        ] {
+            for subset in subsets {
+                let s1 = build_chain_discovery_spec(&registry, chain, owner, subset).unwrap();
+                let s2 = build_chain_discovery_spec(&registry, chain, owner, subset).unwrap();
+                assert_eq!(s1, s2);
+                assert_eq!(
+                    encode_multicall3_aggregate3(&s1.multicall_probes),
+                    ref_encode_multicall3_aggregate3(&s1.multicall_probes)
+                );
+                // Factories returned in single-pass spec must equal filtered `factories_for_chain`.
+                let expected_factories: Vec<FactoryDescriptor> =
+                    factories_for_chain(&registry, chain)
+                        .into_iter()
+                        .filter(|f| subset.is_empty() || subset.contains(&f.protocol))
+                        .collect();
+                assert_eq!(s1.factories, expected_factories);
+            }
+        }
+    }
 }
