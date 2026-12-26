@@ -5665,15 +5665,15 @@ impl GuardianBroadcaster {
             }
         }
         if txs.len() <= MAX_L2_CANCEL_BATCH_SIZE {
-            return self
+            return Ok(self
                 .submit_l2_raw_bytes_batch_chunk(chain, rpc_url, txs)
-                .await;
+                .await);
         }
 
         let chunks: Vec<&[(B256, &[u8])]> = txs.chunks(MAX_L2_CANCEL_BATCH_SIZE).collect();
         let mut prepared_bodies = Vec::with_capacity(chunks.len());
         for chunk in &chunks {
-            prepared_bodies.push(Self::build_l2_batch_body(chain, chunk)?);
+            prepared_bodies.push(Self::build_l2_batch_body(chunk));
         }
 
         let mut tasks = Vec::with_capacity(chunks.len());
@@ -5730,28 +5730,87 @@ impl GuardianBroadcaster {
         chain: Chain,
         rpc_url: &Url,
         chunk: &[(B256, &[u8])],
-    ) -> Result<Vec<Result<GuardianBroadcastOutcome, GuardianError>>, GuardianError> {
-        let body_bytes = Self::build_l2_batch_body(chain, chunk)?;
-        Ok(self
-            .dispatch_l2_batch_chunk(chain, rpc_url, chunk, body_bytes)
-            .await)
+    ) -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+        let body_bytes = Self::build_l2_batch_body(chunk);
+        self.dispatch_l2_batch_chunk(chain, rpc_url, chunk, body_bytes)
+            .await
     }
 
-    fn build_l2_batch_body(chain: Chain, chunk: &[(B256, &[u8])]) -> Result<Bytes, GuardianError> {
-        let mut requests = Vec::with_capacity(chunk.len());
-        for (idx, &(_expected_hash, raw_eip2718)) in chunk.iter().enumerate() {
-            let id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
-            let raw_hex = format!("0x{}", hex::encode(raw_eip2718));
-            requests.push(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "eth_sendRawTransaction",
-                "params": [raw_hex]
-            }));
+    const fn hex_nibble_lower(nibble: u8) -> u8 {
+        match nibble & 0x0f {
+            0 => b'0',
+            1 => b'1',
+            2 => b'2',
+            3 => b'3',
+            4 => b'4',
+            5 => b'5',
+            6 => b'6',
+            7 => b'7',
+            8 => b'8',
+            9 => b'9',
+            10 => b'a',
+            11 => b'b',
+            12 => b'c',
+            13 => b'd',
+            14 => b'e',
+            _ => b'f',
         }
-        let body = serde_json::Value::Array(requests);
-        Self::serialize_json_rpc_body(&body)
-            .map_err(|detail| GuardianError::SequencerBroadcastFailed { chain, detail })
+    }
+
+    fn push_u64_ascii(buf: &mut Vec<u8>, mut value: u64) {
+        if value == 0 {
+            buf.push(b'0');
+            return;
+        }
+        let mut digits = [0u8; 20];
+        let mut written: usize = 0;
+        for slot in digits.iter_mut().rev() {
+            if value == 0 {
+                break;
+            }
+            let rem = value % 10;
+            value /= 10;
+            *slot = b'0'.saturating_add(u8::try_from(rem).unwrap_or(0));
+            written = written.saturating_add(1);
+        }
+        let start = digits.len().saturating_sub(written);
+        if let Some(slice) = digits.get(start..) {
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    fn encode_l2_batch_entry(buf: &mut Vec<u8>, id: u64, raw_eip2718: &[u8]) {
+        buf.extend_from_slice(br#"{"id":"#);
+        Self::push_u64_ascii(buf, id);
+        buf.extend_from_slice(
+            br#","jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x"#,
+        );
+        for &byte in raw_eip2718 {
+            buf.push(Self::hex_nibble_lower(byte >> 4));
+            buf.push(Self::hex_nibble_lower(byte));
+        }
+        buf.extend_from_slice(br#""]}"#);
+    }
+
+    fn build_l2_batch_body(chunk: &[(B256, &[u8])]) -> Bytes {
+        let mut total_raw_bytes: usize = 0;
+        for &(_expected_hash, raw_eip2718) in chunk {
+            total_raw_bytes = total_raw_bytes.saturating_add(raw_eip2718.len());
+        }
+        let capacity = 2usize
+            .saturating_add(chunk.len().saturating_mul(84))
+            .saturating_add(total_raw_bytes.saturating_mul(2));
+        let mut buf = Vec::with_capacity(capacity);
+        buf.push(b'[');
+        for (idx, &(_expected_hash, raw_eip2718)) in chunk.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            let id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            Self::encode_l2_batch_entry(&mut buf, id, raw_eip2718);
+        }
+        buf.push(b']');
+        Bytes::from(buf)
     }
 
     async fn dispatch_l2_batch_chunk(
@@ -8707,6 +8766,92 @@ mod tests {
                 keccak256(&ref_preimage),
                 "streaming Safe EIP-712 hash must match ABI reference byte-for-byte"
             );
+        }
+    }
+
+    fn reference_l2_batch_body_dom(chunk: &[(B256, &[u8])]) -> Bytes {
+        let mut requests = Vec::with_capacity(chunk.len());
+        for (idx, &(_expected_hash, raw_eip2718)) in chunk.iter().enumerate() {
+            let id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let raw_hex = format!("0x{}", hex::encode(raw_eip2718));
+            requests.push(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "eth_sendRawTransaction",
+                "params": [raw_hex]
+            }));
+        }
+        let body = serde_json::Value::Array(requests);
+        GuardianBroadcaster::serialize_json_rpc_body(&body).expect("reference DOM serialize")
+    }
+
+    #[test]
+    fn direct_l2_batch_body_encoding_is_bit_exact_against_serde_json_value() {
+        // 1. Empty batch
+        let empty: &[(B256, &[u8])] = &[];
+        let got_empty = GuardianBroadcaster::build_l2_batch_body(empty);
+        let ref_empty = reference_l2_batch_body_dom(empty);
+        assert_eq!(got_empty.as_ref(), b"[]");
+        assert_eq!(got_empty, ref_empty);
+        assert_eq!(keccak256(got_empty.as_ref()), keccak256(ref_empty.as_ref()));
+
+        // 2. Single-tx batch (both empty payload and full 0x00..=0xff byte range)
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        for payload in [&[][..], all_bytes.as_slice()] {
+            let single = [(B256::repeat_byte(0x11), payload)];
+            let got = GuardianBroadcaster::build_l2_batch_body(&single);
+            let expected = reference_l2_batch_body_dom(&single);
+            assert_eq!(got, expected, "1-tx direct encode must match DOM bit-exact");
+            assert_eq!(keccak256(got.as_ref()), keccak256(expected.as_ref()));
+        }
+
+        // 3. Normal (8-tx) and Stress (64-tx) batches across deterministic varied payloads
+        for (count, payload_len) in [(8usize, 256usize), (64usize, 1024usize)] {
+            let payloads: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    (0..payload_len)
+                        .map(|j| {
+                            u8::try_from((i.saturating_mul(31).saturating_add(j)) & 0xff)
+                                .unwrap_or(0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let chunk: Vec<(B256, &[u8])> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        B256::repeat_byte(u8::try_from(i & 0xff).unwrap_or(0)),
+                        p.as_slice(),
+                    )
+                })
+                .collect();
+            let got = GuardianBroadcaster::build_l2_batch_body(&chunk);
+            let expected = reference_l2_batch_body_dom(&chunk);
+            assert_eq!(
+                got, expected,
+                "{count}-tx direct encode must match serde_json::Value bit-for-bit"
+            );
+            assert_eq!(keccak256(got.as_ref()), keccak256(expected.as_ref()));
+        }
+
+        // 4. High id boundary values (0, 1, 9, 10, u64::MAX - 1, u64::MAX) + full 0x00..=0xff bytes
+        for id in [0u64, 1, 9, 10, 99, 100, u64::MAX - 1, u64::MAX] {
+            let mut buf = Vec::new();
+            GuardianBroadcaster::encode_l2_batch_entry(&mut buf, id, &all_bytes);
+            let expected_val = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "eth_sendRawTransaction",
+                "params": [format!("0x{}", hex::encode(&all_bytes))]
+            });
+            let expected = serde_json::to_vec(&expected_val).expect("serialize high-id ref");
+            assert_eq!(
+                buf, expected,
+                "direct entry encoding for id={id} must match serde_json::Value bit-for-bit"
+            );
+            assert_eq!(keccak256(&buf), keccak256(&expected));
         }
     }
 
