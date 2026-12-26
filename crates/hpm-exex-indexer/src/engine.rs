@@ -2051,6 +2051,7 @@ fn reconcile_recovered_snapshot(
 
     let entries =
         wal.load_forward_pool_deltas(chain, snap.header.block_number, existing.block_number)?;
+    let mut touched: Vec<PoolId> = Vec::new();
     for (header, pool_undo) in entries {
         if header.parent_hash != snap.header.block_hash {
             return Err(ExExIndexerError::BackfillBootstrapStateRootMismatch {
@@ -2066,11 +2067,12 @@ fn reconcile_recovered_snapshot(
                 header.block_number
             )));
         }
-        apply_forward_delta(&mut snap, &pool_undo.block_delta)?;
+        apply_forward_delta_in_place_recovery(&mut snap, &pool_undo.block_delta)?;
         let aux = decode_aux_delta(&pool_undo.aux_delta_rkyv)?;
         forward_aux_delta_onto_snapshot(&mut snap, &aux)?;
+        collect_recovery_touched_pool_ids(&snap, &pool_undo.block_delta, &aux, &mut touched);
         let next_header = block_header_to_snapshot_header(chain, header);
-        PoolSnapshotMutator::finalize_and_validate(&mut snap, next_header)?;
+        PoolSnapshotMutator::finalize_and_validate_incremental(&mut snap, next_header, &touched)?;
     }
 
     if snap.header.block_number != existing.block_number
@@ -2085,6 +2087,110 @@ fn reconcile_recovered_snapshot(
     }
 
     Ok(snap)
+}
+
+fn apply_forward_delta_in_place_recovery(
+    snapshot: &mut PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+) -> Result<(), ExExIndexerError> {
+    for d in &delta.uni_v2_deltas {
+        let row = usize::try_from(d.row_index).map_err(|_| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(String::from("uni_v2 row_index"))
+        })?;
+        let r0 = snapshot.uni_v2.reserve0.get_mut(row).ok_or_else(|| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(format!("uni_v2 row {row}"))
+        })?;
+        let r1 = snapshot.uni_v2.reserve1.get_mut(row).ok_or_else(|| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(format!("uni_v2 row {row}"))
+        })?;
+        if *r0 != d.prev_reserve0 || *r1 != d.prev_reserve1 {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                "uni_v2 row {row} pre-value mismatch before forward block {}: expected ({}, {}), found ({}, {})",
+                delta.block_number, d.prev_reserve0, d.prev_reserve1, *r0, *r1
+            )));
+        }
+        *r0 = d.next_reserve0;
+        *r1 = d.next_reserve1;
+    }
+
+    for d in &delta.clmm_deltas {
+        let row = usize::try_from(d.row_index).map_err(|_| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(String::from("clmm row_index"))
+        })?;
+        let clmm = match d.protocol {
+            PoolKindTag::UniV3 => &mut snapshot.uni_v3,
+            PoolKindTag::AeroCl => &mut snapshot.aero_cl,
+            PoolKindTag::UniV4 => &mut snapshot.uni_v4.clmm,
+            other => {
+                return Err(ExExIndexerError::PoolSnapshotV8InvariantViolation(format!(
+                    "non-CLMM protocol {other:?} in ClmmDelta"
+                )));
+            }
+        };
+        let sp = clmm.sqrt_price_x96.get_mut(row).ok_or_else(|| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(format!("clmm row {row}"))
+        })?;
+        let tick = clmm.tick.get_mut(row).ok_or_else(|| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(format!("clmm row {row}"))
+        })?;
+        let liq = clmm.liquidity.get_mut(row).ok_or_else(|| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(format!("clmm row {row}"))
+        })?;
+        if *sp != d.prev_sqrt_price_x96 || *tick != d.prev_tick || *liq != d.prev_liquidity {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                "clmm {:?} row {row} pre-value mismatch before forward block {}",
+                d.protocol, delta.block_number
+            )));
+        }
+        *sp = d.next_sqrt_price_x96;
+        *tick = d.next_tick;
+        *liq = d.next_liquidity;
+    }
+
+    Ok(())
+}
+
+fn collect_recovery_touched_pool_ids(
+    snapshot: &PoolSnapshot,
+    delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+    touched: &mut Vec<PoolId>,
+) {
+    touched.clear();
+    for d in &delta.uni_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = snapshot.uni_v2.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &delta.clmm_deltas {
+        if let Ok(row) = usize::try_from(d.row_index) {
+            let ids = match d.protocol {
+                PoolKindTag::UniV3 => snapshot.uni_v3.pool_ids.as_slice(),
+                PoolKindTag::AeroCl => snapshot.aero_cl.pool_ids.as_slice(),
+                PoolKindTag::UniV4 => snapshot.uni_v4.clmm.pool_ids.as_slice(),
+                _ => &[],
+            };
+            if let Some(&pid) = ids.get(row) {
+                touched.push(pid);
+            }
+        }
+    }
+    for d in &aux.aero_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = snapshot.aero_v2.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
+    for d in &aux.erc4626_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = snapshot.erc4626.pool_ids.get(row)
+        {
+            touched.push(pid);
+        }
+    }
 }
 
 fn forward_aux_delta_onto_snapshot(
