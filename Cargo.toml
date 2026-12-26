@@ -249,6 +249,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Keep the reduced xtask binary separate from target/debug/xtask.
+[profile.policy]
+inherits = "dev"
+
 [profile.bench]
 debug = true
 
