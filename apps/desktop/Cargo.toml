@@ -21,8 +21,9 @@ hpm-desktop-ui = { path = "crates/hpm-desktop-ui" }
 
 # Native GPU/CPU Rust desktop UI stack (ADR-031 §9 designated fallback: pure-Rust dlopen,
 # zero WebView/Tauri/Electron, zero missing OS C-library dev headers on Linux or Windows)
-iced = { version = "0.14.0", features = [
+iced = { version = "0.14.0", default-features = false, features = [
     "wgpu",
+    "web-colors",
     "tiny-skia",
     "canvas",
     "image-without-codecs",
@@ -108,3 +109,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
