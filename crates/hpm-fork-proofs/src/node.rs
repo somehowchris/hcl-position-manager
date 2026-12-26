@@ -29,6 +29,7 @@ use alloy_primitives::B256;
 use hpm_domain::Chain;
 use hpm_sim::{BASE_BERYL_TIMESTAMP, MAINNET_BPO2_TIMESTAMP};
 use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::Notify;
 
 use crate::error::ForkProofError;
 use crate::pins::{
@@ -37,6 +38,50 @@ use crate::pins::{
 
 /// How long a stopping node gets between `SIGTERM` and `SIGKILL`.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Maximum polling interval when waiting for a stopping node to exit after `SIGTERM`.
+const EXIT_POLL_CAP_MS: u64 = 20;
+
+/// Capped exponential backoff for polling loops, always clamped to the remaining deadline so
+/// callers wake promptly when a local node responds in ~1 ms without busy-spinning or
+/// overshooting a timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PollBackoff {
+    current_ms: u64,
+    cap_ms: u64,
+}
+
+impl PollBackoff {
+    /// Starts a backoff sequence at `initial_ms` (at least `1 ms`), doubling up to `cap_ms`.
+    #[must_use]
+    pub(crate) const fn new(initial_ms: u64, cap_ms: u64) -> Self {
+        let cap = if cap_ms == 0 { 1 } else { cap_ms };
+        let init = if initial_ms == 0 {
+            1
+        } else if initial_ms > cap {
+            cap
+        } else {
+            initial_ms
+        };
+        Self {
+            current_ms: init,
+            cap_ms: cap,
+        }
+    }
+
+    /// Returns the next sleep duration clamped to `remaining` and advances the schedule
+    /// (`1 -> 2 -> 4 -> 8 -> 16 -> cap_ms`).
+    pub(crate) fn next_delay(&mut self, remaining: Duration) -> Duration {
+        let delay = Duration::from_millis(self.current_ms).min(remaining);
+        let doubled = self.current_ms.saturating_mul(2);
+        self.current_ms = if doubled > self.cap_ms {
+            self.cap_ms
+        } else {
+            doubled
+        };
+        delay
+    }
+}
 
 /// Startup timeout of a node without a remote upstream.
 const LOCAL_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -585,11 +630,16 @@ fn stop_signalling(
 /// Waits up to `grace` for `child` to exit; `None` if it is still running.
 fn wait_for_exit(child: &mut Child, grace: Duration) -> io::Result<Option<ExitStatus>> {
     let start = Instant::now();
+    let mut backoff = PollBackoff::new(1, EXIT_POLL_CAP_MS);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) if start.elapsed() < grace => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                let Some(remaining) = grace.checked_sub(start.elapsed()) else {
+                    return Ok(None);
+                };
+                std::thread::sleep(backoff.next_delay(remaining));
+            }
             Err(e) => {
                 tracing::warn!(pid = child.id(), error = %e, "cannot poll anvil; killing it");
                 return Err(e);
@@ -819,6 +869,7 @@ pub(crate) struct NodeProcess {
     stopped: bool,
     stderr: File,
     listening: Arc<OnceLock<String>>,
+    listening_notify: Arc<Notify>,
     _executable: Arc<NodeExecutable>,
 }
 
@@ -868,6 +919,8 @@ impl NodeProcess {
         let stdout = child.stdout.take();
         let listening = Arc::new(OnceLock::new());
         let announce = Arc::clone(&listening);
+        let listening_notify = Arc::new(Notify::new());
+        let announce_notify = Arc::clone(&listening_notify);
         // From here on, dropping the process stops the child.
         let process = Self {
             child: Arc::new(NodeChild {
@@ -879,6 +932,7 @@ impl NodeProcess {
             stopped: false,
             stderr,
             listening,
+            listening_notify,
             _executable: Arc::clone(executable),
         };
         let stdout = stdout.ok_or_else(|| ForkProofError::AnvilProcess {
@@ -886,7 +940,7 @@ impl NodeProcess {
         })?;
         std::thread::Builder::new()
             .name(String::from("anvil-stdout"))
-            .spawn(move || drain_stdout(stdout, &announce))
+            .spawn(move || drain_stdout(stdout, &announce, &announce_notify))
             .map_err(|e| ForkProofError::AnvilProcess {
                 detail: format!("failed starting the node's output reader: {e}"),
             })?;
@@ -898,6 +952,11 @@ impl NodeProcess {
     /// listener, so it proves the child itself holds those addresses.
     pub(crate) fn listening_on(&self) -> Option<&str> {
         self.listening.get().map(String::as_str)
+    }
+
+    /// Signalled as soon as `drain_stdout` observes the child's `Listening on` line or stdout EOF.
+    pub(crate) fn listening_notify(&self) -> &Notify {
+        &self.listening_notify
     }
 
     /// The process id, for diagnostics.
@@ -1002,19 +1061,23 @@ impl Drop for NodeProcess {
 /// Reads the node's standard output to its end, so the node never blocks on a full pipe, and
 /// sends the addresses of its first `Listening on` line. Every other line, the dev keys of the
 /// banner included, is discarded.
-fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>) {
+fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>, notify: &Notify) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                notify.notify_waiters();
+                return;
+            }
             Ok(_) => {
                 if announce.get().is_none()
                     && let Some(addresses) = listening_addresses(&line)
                 {
                     // Only the first line counts; a later one cannot replace it.
                     let _first = announce.set(addresses);
+                    notify.notify_waiters();
                 }
             }
         }
@@ -1779,5 +1842,110 @@ mod tests {
                 reason: LaunchRefusal::InvalidComputeUnitsPerSecond
             })
         ));
+    }
+
+    #[test]
+    fn poll_backoff_progresses_caps_and_clamps_to_remaining() {
+        let mut receipt = PollBackoff::new(1, 25);
+        let seq_25: Vec<u128> = (0..7)
+            .map(|_| receipt.next_delay(Duration::from_secs(1)).as_millis())
+            .collect();
+        assert_eq!(seq_25, [1, 2, 4, 8, 16, 25, 25]);
+
+        let mut exit = PollBackoff::new(1, EXIT_POLL_CAP_MS);
+        let seq_20: Vec<u128> = (0..7)
+            .map(|_| exit.next_delay(Duration::from_secs(1)).as_millis())
+            .collect();
+        assert_eq!(seq_20, [1, 2, 4, 8, 16, 20, 20]);
+
+        // Clamping to remaining deadline never overshoots, even when remaining is 0.
+        let mut clamped = PollBackoff::new(1, 25);
+        assert_eq!(
+            clamped.next_delay(Duration::from_millis(5)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            clamped.next_delay(Duration::from_millis(5)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            clamped.next_delay(Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(clamped.next_delay(Duration::ZERO), Duration::ZERO);
+
+        // Degenerate zero or initial > cap bounds are normalized safely.
+        let mut normalized = PollBackoff::new(0, 0);
+        assert_eq!(
+            normalized.next_delay(Duration::from_secs(1)),
+            Duration::from_millis(1)
+        );
+        let mut capped_init = PollBackoff::new(50, 20);
+        assert_eq!(
+            capped_init.next_delay(Duration::from_secs(1)),
+            Duration::from_millis(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_stdout_notifies_immediately_on_listening_and_eof() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let make_script = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("anvil");
+            std::fs::write(&bin, body).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut cfg = AnvilLaunchConfig::local_mainnet();
+            cfg.node = AnvilNode::Stock { bin };
+            (dir, cfg)
+        };
+
+        // 1. Wakes promptly on `Listening on ...` line.
+        let (_dir1, cfg1) =
+            make_script("#!/bin/sh\necho 'Listening on 127.0.0.1:41234'\nexec sleep 5\n");
+        let exe1 = Arc::new(cfg1.node.qualify().unwrap());
+        let mut proc1 = NodeProcess::start(&cfg1, &exe1, 41_234).unwrap();
+        let started = Instant::now();
+        loop {
+            let notified = proc1.listening_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if proc1.listening_on() == Some("127.0.0.1:41234") {
+                break;
+            }
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("drain_stdout must wake waiter on Listening on line");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt Notify wakeup, took {:?}",
+            started.elapsed()
+        );
+        let _ = proc1.shut_down();
+
+        // 2. Wakes promptly on stdout EOF when child exits early without listening.
+        let (_dir2, cfg2) = make_script("#!/bin/sh\nexit 1\n");
+        let exe2 = Arc::new(cfg2.node.qualify().unwrap());
+        let proc2 = NodeProcess::start(&cfg2, &exe2, 41_235).unwrap();
+        let eof_start = Instant::now();
+        loop {
+            let notified = proc2.listening_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if proc2.exit_status().unwrap().is_some() {
+                break;
+            }
+            tokio::select! {
+                () = notified => {}
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            assert!(
+                eof_start.elapsed() < Duration::from_secs(2),
+                "early-exiting child did not wake waiter promptly"
+            );
+        }
+        assert_eq!(proc2.listening_on(), None);
     }
 }
