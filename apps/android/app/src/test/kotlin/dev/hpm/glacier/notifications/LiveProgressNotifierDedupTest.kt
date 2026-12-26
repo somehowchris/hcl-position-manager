@@ -1,5 +1,6 @@
 package dev.hpm.glacier.notifications
 
+import androidx.core.app.NotificationManagerCompat
 import dev.hpm.glacier.bridge.BridgeSaga
 import dev.hpm.glacier.bridge.ExternalWalletKind
 import dev.hpm.glacier.bridge.SagaPhase
@@ -162,6 +163,222 @@ class LiveProgressNotifierDedupTest {
         val sentinelColors = LiveProgressNotifier.buildSentinelSegmentColors(accent)
         assertEquals(4, sentinelColors.size)
         assertEquals(accent, sentinelColors[0])
+    }
+
+    @Test
+    fun blockedChannelImportanceNoneNeverCachesAndDeliversImmediatelyAfterUnblock() {
+        val alert = sampleAlert()
+        val alertId = LiveProgressNotifier.sentinelNotificationId(alert.alertId)
+        val alertFp = LiveProgressNotifier.computeSentinelFingerprint(alert, privacyRedacted = false)
+
+        var channelImportance = NotificationManagerCompat.IMPORTANCE_NONE
+        var delivered = 0
+
+        // Channel is disabled (IMPORTANCE_NONE) while app notifications stay enabled:
+        // notify() must be skipped AND the fingerprint must NOT be cached.
+        repeat(5) {
+            val posted = LiveProgressNotifier.deliverIfChanged(
+                notifId = alertId,
+                fingerprint = alertFp,
+                canDeliver = {
+                    LiveProgressNotifier.isChannelDeliverable(
+                        appNotificationsEnabled = true,
+                        channelImportance = channelImportance,
+                        channelGroupBlocked = false,
+                    )
+                },
+            ) {
+                delivered += 1
+            }
+            assertFalse(posted)
+        }
+        assertEquals(0, delivered)
+        assertFalse(LiveProgressNotifier.shouldSkipPosted(alertId, alertFp))
+
+        // User re-enables the Sentinel channel in System Settings: identical alert delivers immediately.
+        channelImportance = NotificationManagerCompat.IMPORTANCE_HIGH
+        val deliveredAfterUnblock = LiveProgressNotifier.deliverIfChanged(
+            notifId = alertId,
+            fingerprint = alertFp,
+            canDeliver = {
+                LiveProgressNotifier.isChannelDeliverable(
+                    appNotificationsEnabled = true,
+                    channelImportance = channelImportance,
+                    channelGroupBlocked = false,
+                )
+            },
+        ) {
+            delivered += 1
+        }
+        assertTrue(deliveredAfterUnblock)
+        assertEquals(1, delivered)
+
+        // Subsequent unchanged ticks deduplicate with zero Binder IPCs.
+        val skippedSteady = LiveProgressNotifier.deliverIfChanged(
+            notifId = alertId,
+            fingerprint = alertFp,
+            canDeliver = { throw AssertionError("Steady-state dedup hit must not query channel state") },
+        ) {
+            delivered += 1
+        }
+        assertFalse(skippedSteady)
+        assertEquals(1, delivered)
+    }
+
+    @Test
+    fun blockedChannelGroupNeverCachesAndDeliversImmediatelyAfterGroupUnblock() {
+        val saga = sampleSaga()
+        val sagaId = LiveProgressNotifier.sagaNotificationId(saga.sagaId)
+        val sagaFp = LiveProgressNotifier.computeSagaFingerprint(saga, isParkedLongHorizon = false, privacyRedacted = false)
+
+        var groupBlocked = true
+        var delivered = 0
+
+        val blockedAttempt = LiveProgressNotifier.deliverIfChanged(
+            notifId = sagaId,
+            fingerprint = sagaFp,
+            canDeliver = {
+                LiveProgressNotifier.isChannelDeliverable(
+                    appNotificationsEnabled = true,
+                    channelImportance = NotificationManagerCompat.IMPORTANCE_DEFAULT,
+                    channelGroupBlocked = groupBlocked,
+                )
+            },
+        ) {
+            delivered += 1
+        }
+        assertFalse(blockedAttempt)
+        assertEquals(0, delivered)
+        assertFalse(LiveProgressNotifier.shouldSkipPosted(sagaId, sagaFp))
+
+        groupBlocked = false
+        val unblockedAttempt = LiveProgressNotifier.deliverIfChanged(
+            notifId = sagaId,
+            fingerprint = sagaFp,
+            canDeliver = {
+                LiveProgressNotifier.isChannelDeliverable(
+                    appNotificationsEnabled = true,
+                    channelImportance = NotificationManagerCompat.IMPORTANCE_DEFAULT,
+                    channelGroupBlocked = groupBlocked,
+                )
+            },
+        ) {
+            delivered += 1
+        }
+        assertTrue(unblockedAttempt)
+        assertEquals(1, delivered)
+    }
+
+    @Test
+    fun blockStateBroadcastInvalidatesGenerationAndRedeliversAllNotificationTypes() {
+        val alert = sampleAlert()
+        val alertId = LiveProgressNotifier.sentinelNotificationId(alert.alertId)
+        val alertFp = LiveProgressNotifier.computeSentinelFingerprint(alert, privacyRedacted = false)
+
+        val intent = sampleSigningIntent()
+        val signingId = LiveProgressNotifier.signingNotificationId(intent.intentId)
+        val signingFp = LiveProgressNotifier.computeSigningFingerprint(intent, 60L, 120, TtlBand.REST, false)
+
+        val saga = sampleSaga()
+        val sagaId = LiveProgressNotifier.sagaNotificationId(saga.sagaId)
+        val sagaFp = LiveProgressNotifier.computeSagaFingerprint(saga, isParkedLongHorizon = false, privacyRedacted = false)
+
+        val txId = LiveProgressNotifier.pendingTxNotificationId("0xabcd…1234")
+        val txFp = LiveProgressNotifier.computePendingTxFingerprint("Base", "0xabcd…1234", 42L, 1, 6, "#54,218,400")
+
+        val initialGen = LiveProgressNotifier.currentBlockStateGeneration()
+        val entries = listOf(
+            alertId to alertFp,
+            signingId to signingFp,
+            sagaId to sagaFp,
+            txId to txFp,
+        )
+
+        var delivered = 0
+        for ((id, fp) in entries) {
+            assertTrue(LiveProgressNotifier.deliverIfChanged(id, fp, canDeliver = { true }) { delivered += 1 })
+            assertTrue(LiveProgressNotifier.shouldSkipPosted(id, fp))
+        }
+        assertEquals(4, delivered)
+
+        // User toggles notification channel / group / app off and back on in System Settings
+        LiveProgressNotifier.onNotificationBlockStateChanged()
+        assertEquals(initialGen + 1L, LiveProgressNotifier.currentBlockStateGeneration())
+
+        // A stale in-flight recordPosted from the prior generation MUST NOT poison the new generation
+        LiveProgressNotifier.recordPosted(alertId, alertFp, generation = initialGen)
+        assertFalse(LiveProgressNotifier.shouldSkipPosted(alertId, alertFp))
+
+        // Every identical alert / signing / saga / tx notification re-delivers immediately
+        for ((id, fp) in entries) {
+            assertTrue(LiveProgressNotifier.deliverIfChanged(id, fp, canDeliver = { true }) { delivered += 1 })
+        }
+        assertEquals(8, delivered)
+
+        // If a channel becomes blocked before broadcast arrives and a changed fingerprint hits it,
+        // the prior cached entry is evicted so reverting to the prior alert after unblock still posts.
+        val changedAlertFp = LiveProgressNotifier.computeSentinelFingerprint(alert.copy(deltaLossBps = 500), privacyRedacted = false)
+        assertFalse(LiveProgressNotifier.deliverIfChanged(alertId, changedAlertFp, canDeliver = { false }) { delivered += 1 })
+        assertFalse(LiveProgressNotifier.shouldSkipPosted(alertId, alertFp))
+        assertTrue(LiveProgressNotifier.deliverIfChanged(alertId, alertFp, canDeliver = { true }) { delivered += 1 })
+        assertEquals(9, delivered)
+    }
+
+    @Test
+    fun steadyStateDedupPreserves38xBinderIpcReduction() {
+        val intent = sampleSigningIntent()
+        val signingId = LiveProgressNotifier.signingNotificationId(intent.intentId)
+        val saga = sampleSaga()
+        val sagaId = LiveProgressNotifier.sagaNotificationId(saga.sagaId)
+        val sagaFp = LiveProgressNotifier.computeSagaFingerprint(saga, isParkedLongHorizon = false, privacyRedacted = false)
+        val txId = LiveProgressNotifier.pendingTxNotificationId("0xabcd…1234")
+        val txFp = LiveProgressNotifier.computePendingTxFingerprint("Base", "0xabcd…1234", 42L, 1, 6, "#54,218,400")
+        val alert = sampleAlert()
+        val alertId = LiveProgressNotifier.sentinelNotificationId(alert.alertId)
+        val alertFp = LiveProgressNotifier.computeSentinelFingerprint(alert, privacyRedacted = false)
+
+        // Pre-seed steady-state saga, tx, and sentinel chips (already visible on device)
+        LiveProgressNotifier.recordPosted(sagaId, sagaFp)
+        LiveProgressNotifier.recordPosted(txId, txFp)
+        LiveProgressNotifier.recordPosted(alertId, alertFp)
+
+        var totalCalls = 0
+        var deliveredPosts = 0
+        var channelChecks = 0
+
+        for (rem in 120L downTo 0L) {
+            totalCalls += 1
+            val band = when {
+                rem <= 0L -> TtlBand.EXPIRED
+                rem <= 20L -> TtlBand.CAUTION
+                else -> TtlBand.REST
+            }
+            val q = LiveProgressNotifier.quantizeSigningRemainingSeconds(rem, band)
+            val fp = LiveProgressNotifier.computeSigningFingerprint(intent, q, 120, band, false)
+            LiveProgressNotifier.deliverIfChanged(
+                notifId = signingId,
+                fingerprint = fp,
+                canDeliver = {
+                    channelChecks += 1
+                    true
+                },
+            ) {
+                deliveredPosts += 1
+            }
+        }
+        repeat(500) {
+            totalCalls += 3
+            LiveProgressNotifier.deliverIfChanged(sagaId, sagaFp, canDeliver = { channelChecks += 1; true }) { deliveredPosts += 1 }
+            LiveProgressNotifier.deliverIfChanged(txId, txFp, canDeliver = { channelChecks += 1; true }) { deliveredPosts += 1 }
+            LiveProgressNotifier.deliverIfChanged(alertId, alertFp, canDeliver = { channelChecks += 1; true }) { deliveredPosts += 1 }
+        }
+
+        // 1,621 calls x 3 baseline Binder IPCs = 4,863 -> 42 delivered posts x 3 = 126 (38.6x cut)
+        assertEquals(1_621, totalCalls)
+        assertEquals(42, deliveredPosts)
+        assertEquals(42, channelChecks)
+        assertEquals(4_863, totalCalls * 3)
+        assertEquals(126, deliveredPosts * 3)
     }
 
     private fun sampleSigningIntent(): SigningIntent = SigningIntent(
