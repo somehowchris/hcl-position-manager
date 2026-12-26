@@ -1503,6 +1503,59 @@ pub fn estimate_pool_gas(
     fallback_gas
 }
 
+/// Compile-time `10^0..=10^36` lookup table (`10^36 < 2^120 < u128::MAX`) eliminating
+/// repeated `U256::pow` loops in [`quote_pool_spot_rate_e18`].
+const POW10_U128: [u128; 37] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000_000,
+];
+
+const TEN_POW_36_U128: u128 = 1_000_000_000_000_000_000_000_000_000_000_000_000;
+const WAD_U128: u128 = 1_000_000_000_000_000_000;
+
+#[inline]
+fn pow10_u128(exp: u8) -> u128 {
+    POW10_U128
+        .get(usize::from(exp))
+        .copied()
+        .unwrap_or(TEN_POW_36_U128)
+}
+
 /// Computes an exact decimal-normalized marginal spot rate in `1e18` WAD (`token_out` per `1.0` `token_in`).
 ///
 /// Used for Stage-1 direct-pool pre-screening by probing `pool_id` with a small canonical input
@@ -1529,21 +1582,53 @@ pub fn quote_pool_spot_rate_e18(
 
     let dx = match probe_amount_in {
         Some(amt) if !amt.is_zero() => amt,
-        _ => {
-            let unit_in = U256::from(10u64).pow(U256::from(in_dec));
-            (unit_in / U256::from(1_000u64)).max(U256::from(1u64))
-        }
+        _ => U256::from((pow10_u128(in_dec) / 1_000).max(1)),
     };
 
     let quote = quote_pool_swap(snapshot, pool_id, token_in, token_out, dx)?;
     if quote.amount_out.is_zero() {
         return Ok(U256::ZERO);
     }
-    // rate_e18 = (amount_out / 10^out_dec) / (dx / 10^in_dec) * 1e18
-    //          = amount_out * 10^in_dec * 1e18 / (dx * 10^out_dec)
-    let scale_in = U256::from(10u64).pow(U256::from(in_dec));
-    let scale_out = U256::from(10u64).pow(U256::from(out_dec));
-    let step1 = mul_div_down(quote.amount_out, scale_in, scale_out)?;
+    // rate_e18 = floor(floor(amount_out * 10^in_dec / 10^out_dec) * 1e18 / dx)
+    // Preserve exact two-step floor semantics while eliminating 3x `U256::pow` and 1x `mul_div_down`.
+    let step1 = match in_dec.cmp(&out_dec) {
+        std::cmp::Ordering::Equal => quote.amount_out,
+        std::cmp::Ordering::Greater => {
+            let scale = pow10_u128(in_dec.saturating_sub(out_dec));
+            if let Some(out_u128) = univ2::u256_to_u128(quote.amount_out)
+                && let Some(scaled) = out_u128.checked_mul(scale)
+            {
+                U256::from(scaled)
+            } else {
+                quote
+                    .amount_out
+                    .checked_mul(U256::from(scale))
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            }
+        }
+        std::cmp::Ordering::Less => {
+            let scale = pow10_u128(out_dec.saturating_sub(in_dec));
+            if let Some(out_u128) = univ2::u256_to_u128(quote.amount_out) {
+                let scaled = out_u128 / scale;
+                if scaled == 0 {
+                    return Ok(U256::ZERO);
+                }
+                U256::from(scaled)
+            } else {
+                let scaled = quote.amount_out / U256::from(scale);
+                if scaled.is_zero() {
+                    return Ok(U256::ZERO);
+                }
+                scaled
+            }
+        }
+    };
+
+    if let (Some(step1_u128), Some(dx_u128)) = (univ2::u256_to_u128(step1), univ2::u256_to_u128(dx))
+        && let Some(prod) = step1_u128.checked_mul(WAD_U128)
+    {
+        return Ok(U256::from(prod / dx_u128));
+    }
     mul_div_down(step1, WAD, dx)
 }
 
@@ -3798,6 +3883,222 @@ mod overlay_size_tests {
             "PoolOverlay must stay compact (~1.3 KB), got {}",
             size_of::<PoolOverlay<'_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod spot_rate_parity_tests {
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_pool_state::{
+        AddressBytes, B256Bytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
+        PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, TokenFlags, TokenId, TokenMeta,
+        U256Bytes, UniV2Flavor, VaultPauseState, WrapperMode,
+    };
+
+    use super::{
+        POW10_U128, WAD, mul_div_down, pow10_u128, quote_pool_spot_rate_e18, quote_pool_swap,
+    };
+    use crate::error::ProtocolError;
+
+    fn quote_pool_spot_rate_e18_reference(
+        snapshot: &PoolSnapshot,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+        probe_amount_in: Option<U256>,
+    ) -> Result<U256, ProtocolError> {
+        let in_dec = snapshot
+            .token_meta(token_in)
+            .map_or(18u8, |m| m.decimals)
+            .min(36);
+        let out_dec = snapshot
+            .token_meta(token_out)
+            .map_or(18u8, |m| m.decimals)
+            .min(36);
+
+        let dx = match probe_amount_in {
+            Some(amt) if !amt.is_zero() => amt,
+            _ => {
+                let unit_in = U256::from(10u64).pow(U256::from(in_dec));
+                (unit_in / U256::from(1_000u64)).max(U256::from(1u64))
+            }
+        };
+
+        let quote = quote_pool_swap(snapshot, pool_id, token_in, token_out, dx)?;
+        if quote.amount_out.is_zero() {
+            return Ok(U256::ZERO);
+        }
+        let scale_in = U256::from(10u64).pow(U256::from(in_dec));
+        let scale_out = U256::from(10u64).pow(U256::from(out_dec));
+        let step1 = mul_div_down(quote.amount_out, scale_in, scale_out)?;
+        mul_div_down(step1, WAD, dx)
+    }
+
+    fn build_univ2_and_vault_snapshot(
+        dec0: u8,
+        dec1: u8,
+        r0: u128,
+        r1: u128,
+        vault_assets: U256,
+        vault_supply: U256,
+    ) -> PoolSnapshot {
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x10)),
+                decimals: dec0,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x11)),
+                decimals: dec1,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Erc4626,
+                flags: active,
+                row_index: 0,
+            },
+        ];
+        let pool_tokens: [&[TokenId]; 2] = [&[TokenId(0), TokenId(1)], &[TokenId(0), TokenId(1)]];
+        let csr_res = PoolGraphCsr::build(2, &pool_tokens, locators);
+        assert!(csr_res.is_ok(), "CSR build for spot-rate test must succeed");
+        let csr = csr_res.unwrap_or_else(|_| PoolGraphCsr::default());
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 8453,
+                block_number: 25_000_000,
+                block_hash: B256Bytes::from(B256::repeat_byte(0x11)),
+                parent_hash: B256Bytes::from(B256::repeat_byte(0x12)),
+                state_root: B256Bytes::from(B256::repeat_byte(0x13)),
+                timestamp: 1_760_000_000,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        snap.uni_v2.pool_ids.push(PoolId(0));
+        snap.uni_v2
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x20)));
+        snap.uni_v2.reserve0.push(r0);
+        snap.uni_v2.reserve1.push(r1);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(105_000);
+        snap.uni_v2.fee_ppm_01.push(3_000);
+        snap.uni_v2.fee_ppm_10.push(3_000);
+        snap.uni_v2.flavor.push(UniV2Flavor::Standard);
+        snap.uni_v2.twamm_virtual_offset0.push(0);
+        snap.uni_v2.twamm_virtual_offset1.push(0);
+
+        snap.erc4626.pool_ids.push(PoolId(1));
+        snap.erc4626
+            .vault_addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x21)));
+        snap.erc4626.asset_token.push(TokenId(0));
+        snap.erc4626.share_token.push(TokenId(1));
+        snap.erc4626
+            .total_assets
+            .push(U256Bytes::from(vault_assets));
+        snap.erc4626
+            .total_supply
+            .push(U256Bytes::from(vault_supply));
+        snap.erc4626.max_deposit.push(U256Bytes::from(U256::MAX));
+        snap.erc4626.max_redeem.push(U256Bytes::from(U256::MAX));
+        snap.erc4626.entry_fee_bps.push(0);
+        snap.erc4626.exit_fee_bps.push(0);
+        snap.erc4626.pause_state.push(VaultPauseState::Active);
+        snap.erc4626.mode.push(WrapperMode::Standard4626);
+        snap
+    }
+
+    #[test]
+    fn pow10_u128_table_matches_u256_pow_exact() {
+        for exp in 0u8..=36 {
+            let expected = U256::from(10u64).pow(U256::from(exp));
+            assert_eq!(
+                U256::from(pow10_u128(exp)),
+                expected,
+                "POW10_U128[{exp}] must equal 10^{exp}"
+            );
+        }
+        assert_eq!(POW10_U128.len(), 37, "POW10_U128 covers 0..=36 inclusive");
+        assert_eq!(
+            pow10_u128(40),
+            pow10_u128(36),
+            "exponents above 36 saturate to 10^36"
+        );
+    }
+
+    #[test]
+    fn spot_rate_fast_path_matches_reference_across_decimals_and_scales() {
+        let decimals = [0u8, 2, 3, 6, 8, 18, 24, 36, 38, 42];
+        let u112_max = (1u128 << 112) - 1;
+        let huge_u256_assets = U256::from(u128::MAX) * U256::from(1_000u64);
+        let huge_u256_supply = U256::from(u128::MAX) * U256::from(500u64);
+
+        let configs = [
+            // Normal reserves
+            (
+                100_000_000_000_000_000_000_000u128,
+                250_000_000_000_000_000_000_000u128,
+                U256::from(2_000_000_000_000_000_000_000u128),
+                U256::from(1_000_000_000_000_000_000_000u128),
+            ),
+            // Tiny reserves (tests `step1 == 0` & `amount_out == 0` boundaries)
+            (
+                5_000u128,
+                7_500u128,
+                U256::from(1_000u64),
+                U256::from(2_000u64),
+            ),
+            // Huge u112::MAX UniV2 reserves + U256 (> u128::MAX) ERC-4626 vault fallback
+            (u112_max, u112_max / 3, huge_u256_assets, huge_u256_supply),
+        ];
+
+        for &(r0, r1, va, vs) in &configs {
+            for &d0 in &decimals {
+                for &d1 in &decimals {
+                    let snap = build_univ2_and_vault_snapshot(d0, d1, r0, r1, va, vs);
+                    for pool_id in [PoolId(0), PoolId(1)] {
+                        for (t_in, t_out) in [(TokenId(0), TokenId(1)), (TokenId(1), TokenId(0))] {
+                            for probe in [
+                                None,
+                                Some(U256::from(1u64)),
+                                Some(U256::from(1_000_000u64)),
+                                Some(U256::from(u128::MAX) + U256::from(1u64)),
+                            ] {
+                                let actual =
+                                    quote_pool_spot_rate_e18(&snap, pool_id, t_in, t_out, probe)
+                                        .map_err(|e| format!("{e:?}"));
+                                let expected = quote_pool_spot_rate_e18_reference(
+                                    &snap, pool_id, t_in, t_out, probe,
+                                )
+                                .map_err(|e| format!("{e:?}"));
+                                assert_eq!(
+                                    actual, expected,
+                                    "spot_rate parity mismatch for d0={d0}, d1={d1}, pool={pool_id:?}, in={t_in:?}, out={t_out:?}, probe={probe:?}, r0={r0}, r1={r1}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
