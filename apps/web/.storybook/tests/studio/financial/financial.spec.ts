@@ -3,7 +3,8 @@ import { AxeBuilder } from "@axe-core/playwright";
 import { STUDIO_NOW, studioFixtures, exitGapRuler } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic,
-  assertZeroOverflowAndClipping, isolateStudio, runStrictAxeAudit, studioViewports,
+  assertZeroOverflowAndClipping, isolateStudio, openStudioStory, runStrictAxeAudit,
+  shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
 
 const screenshots = "/tmp/studio-screenshots-r2/w4-financial";
@@ -35,16 +36,22 @@ test.beforeEach(async ({ page }) => {
 });
 test.afterEach(async ({ page }) => { await assertZeroExternalTraffic(page); });
 
-async function open(page: Page, family: string, option: string, globals = "") {
+async function open(page: Page, family: string, option: string, globals = "", reuseStory = false) {
   const id = "studio-financial-" + family.toLowerCase() + "--option-" + option.toLowerCase();
-  await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=${globals}`);
+  if (reuseStory) {
+    await openStudioStory(page, id, globals);
+  } else {
+    await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=${globals}`);
+  }
   await expect(page.locator("html[data-studio-theme] main.fin")).toBeVisible();
   await page.evaluate(async () => { await document.fonts.ready; });
 }
 
 async function audit(page: Page, name: string) {
   const size = page.viewportSize()!;
-  await page.screenshot({ path: `${screenshots}/${name}-${size.width}.png`, fullPage: true, scale: "css", caret: "hide", animations: "disabled" });
+  if (shouldCaptureStudioScreenshots(screenshots)) {
+    await page.screenshot({ path: `${screenshots}/${name}-${size.width}.png`, fullPage: true, scale: "css", caret: "hide", animations: "disabled" });
+  }
   await assertZeroOverflowAndClipping(page, size);
   await assertSingleGlowClaimant(page);
   await runStrictAxeAudit(page);
@@ -59,7 +66,7 @@ test.describe("Financial baseline", () => {
         await page.setViewportSize(size);
         await session.send("Emulation.setTouchEmulationEnabled", { enabled: size.width === phone.width });
         for (const scheme of ["light", "dark"]) for (const contrast of ["standard", "more"]) for (const cvd of ["off", "plus"]) {
-          await open(page, family, option, `scheme:${scheme};contrast:${contrast};cvd:${cvd};locale:en-US;density:standard`);
+          await open(page, family, option, `scheme:${scheme};contrast:${contrast};cvd:${cvd};locale:en-US;density:standard`, true);
           await expect(page.locator(`html[data-scheme="${scheme}"][data-contrast="${contrast}"][data-cvd="${cvd}"]`)).toHaveCount(1);
           await audit(page, `${family}-${option}-${scheme}-${contrast}-cvd-${cvd}`);
           if (winners[family] === option) {
