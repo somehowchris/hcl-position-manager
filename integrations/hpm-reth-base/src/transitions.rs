@@ -9,22 +9,37 @@ use alloy_consensus::transaction::TxHashRef;
 use alloy_consensus::{BlockHeader, Header, Transaction, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
-use base_common_consensus::{BaseBlock, BasePrimitives, BaseReceipt, BaseTimeUpdateTx};
+use base_common_consensus::{
+    BaseBlock, BasePrimitives, BaseReceipt, BaseTimeUpdateTx, BaseTxEnvelope,
+};
 use hpm_domain::BlockRef;
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
     CommittedBlockTransition, CommittedReceiptLog, DeployedCodeDiff, RawCommittedTx,
     StorageSlotDiff, TxExecutionStatus,
 };
+use hpm_exex_indexer::{
+    Ch3TxMeta, ExtractionWatchSets, channel3_replay_prefix_end, diff_may_expand_watch_sets,
+};
+use hpm_exex_sentinel::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
 use reth_execution_types::{Chain as RethChain, ExecutionOutcome};
 use reth_exex::ExExNotification;
 use reth_primitives_traits::RecoveredBlock;
 use reth_storage_api::HeaderProvider;
+use revm::database::BundleState;
 use revm::database::states::reverts::AccountInfoRevert;
 use revm::database::states::{AccountRevert, AccountStatus, RevertToSlot};
+use revm::state::AccountInfo;
 use smallvec::SmallVec;
 
 use crate::exex::{BASE_CHAIN, BASE_DENIM_TIMESTAMP, BaseExExError};
+
+#[inline]
+fn encode_tx_2718_reusing<T: Encodable2718>(tx: &T, scratch: &mut Vec<u8>) -> Bytes {
+    scratch.clear();
+    tx.encode_2718(scratch);
+    Bytes::copy_from_slice(scratch.as_slice())
+}
 
 /// Extracts Base Denim's millisecond block timestamp from `block`.
 ///
@@ -247,11 +262,18 @@ pub fn chain_to_bundle_diff(chain: &RethChain<BasePrimitives>) -> BundleDiffView
 }
 
 /// Converts every block in a Reth [`RethChain<BasePrimitives>`] into ascending
-/// [`CanonicalBlockFrame`]s preserving Base Denim `BaseTime` millisecond timestamps and raw
-/// EIP-2718 / OP-deposit (`0x7e`) transaction encodings.
-pub fn chain_to_block_frames(chain: &RethChain<BasePrimitives>) -> Vec<CanonicalBlockFrame> {
+/// [`CanonicalBlockFrame`]s, lazily EIP-2718-encoding ONLY transactions for which `should_encode`
+/// returns `true` using a single reusable scratch `Vec<u8>`.
+pub fn chain_to_block_frames_filtered<F>(
+    chain: &RethChain<BasePrimitives>,
+    mut should_encode: F,
+) -> Vec<CanonicalBlockFrame>
+where
+    F: FnMut(usize, usize, Address, Option<Address>, &BaseTxEnvelope, Option<&BaseReceipt>) -> bool,
+{
     let receipts_by_block = chain.execution_outcome().receipts();
     let mut frames = Vec::with_capacity(chain.blocks().len());
+    let mut scratch = Vec::new();
 
     for (block_idx, block) in chain.blocks_iter().enumerate() {
         let header = block.header();
@@ -277,12 +299,27 @@ pub fn chain_to_block_frames(chain: &RethChain<BasePrimitives>) -> Vec<Canonical
                 (TxExecutionStatus::Succeeded, 0)
             };
 
+            let sender = tx_recovered.signer();
+            let to = tx_recovered.to();
+            let raw_eip2718 = if should_encode(
+                block_idx,
+                tx_idx,
+                sender,
+                to,
+                tx_recovered.inner(),
+                receipt_opt,
+            ) {
+                encode_tx_2718_reusing(tx_recovered.inner(), &mut scratch)
+            } else {
+                Bytes::new()
+            };
+
             transactions.push(RawCommittedTx {
                 tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
                 tx_hash: *tx_recovered.tx_hash(),
-                sender: tx_recovered.signer(),
-                to: tx_recovered.to(),
-                raw_eip2718: Bytes::from(tx_recovered.inner().encoded_2718()),
+                sender,
+                to,
+                raw_eip2718,
                 status_code,
                 gas_used,
             });
@@ -301,13 +338,285 @@ pub fn chain_to_block_frames(chain: &RethChain<BasePrimitives>) -> Vec<Canonical
     frames
 }
 
+/// Converts every block in a Reth [`RethChain<BasePrimitives>`] into ascending
+/// [`CanonicalBlockFrame`]s preserving Base Denim `BaseTime` millisecond timestamps and raw
+/// EIP-2718 / OP-deposit (`0x7e`) transaction encodings.
+pub fn chain_to_block_frames(chain: &RethChain<BasePrimitives>) -> Vec<CanonicalBlockFrame> {
+    chain_to_block_frames_filtered(chain, |_, _, _, _, _, _| true)
+}
+
+/// Borrowed sparse overlay walking `&bundle.reverts` in reverse without cloning `BundleState`,
+/// `BundleAccount`, `AccountRevert`, `AccountInfo`, or `bundle.contracts`.
+struct SparseAccountOverlay<'a> {
+    info: Option<&'a AccountInfo>,
+    status: AccountStatus,
+    storage_wiped: bool,
+    storage_overrides: revm::primitives::HashMap<U256, Option<U256>>,
+}
+
+enum AccountOverlayState<'b, 'a> {
+    Unmodified,
+    Deleted,
+    Overridden(&'b SparseAccountOverlay<'a>),
+}
+
+struct SparseAccountView<'b, 'a> {
+    base_acct: Option<&'a revm::database::BundleAccount>,
+    overlay: AccountOverlayState<'b, 'a>,
+}
+
+impl<'a> SparseAccountView<'_, 'a> {
+    #[inline]
+    fn info(&self) -> Option<&'a AccountInfo> {
+        match self.overlay {
+            AccountOverlayState::Overridden(ov) => ov.info,
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Unmodified => self.base_acct.and_then(|a| a.info.as_ref()),
+        }
+    }
+
+    #[inline]
+    fn status(&self) -> Option<AccountStatus> {
+        match self.overlay {
+            AccountOverlayState::Overridden(ov) => Some(ov.status),
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Unmodified => self.base_acct.map(|a| a.status),
+        }
+    }
+
+    #[inline]
+    fn slot_value(&self, slot: U256) -> U256 {
+        match self.overlay {
+            AccountOverlayState::Deleted => U256::ZERO,
+            AccountOverlayState::Overridden(ov) => {
+                if let Some(overridden) = ov.storage_overrides.get(&slot) {
+                    return overridden.unwrap_or(U256::ZERO);
+                }
+                if ov.storage_wiped {
+                    return U256::ZERO;
+                }
+                self.base_acct
+                    .and_then(|a| a.storage.get(&slot))
+                    .map_or(U256::ZERO, |s| s.present_value)
+            }
+            AccountOverlayState::Unmodified => self
+                .base_acct
+                .and_then(|a| a.storage.get(&slot))
+                .map_or(U256::ZERO, |s| s.present_value),
+        }
+    }
+
+    fn for_each_nonzero_slot(&self, mut f: impl FnMut(U256, U256)) {
+        match self.overlay {
+            AccountOverlayState::Deleted => {}
+            AccountOverlayState::Overridden(ov) => {
+                for (&slot, &val_opt) in &ov.storage_overrides {
+                    if let Some(v) = val_opt
+                        && !v.is_zero()
+                    {
+                        f(slot, v);
+                    }
+                }
+                if !ov.storage_wiped
+                    && let Some(base_acct) = self.base_acct
+                {
+                    for (&slot, s_val) in &base_acct.storage {
+                        if !ov.storage_overrides.contains_key(&slot)
+                            && !s_val.present_value.is_zero()
+                        {
+                            f(slot, s_val.present_value);
+                        }
+                    }
+                }
+            }
+            AccountOverlayState::Unmodified => {
+                if let Some(base_acct) = self.base_acct {
+                    for (&slot, s_val) in &base_acct.storage {
+                        if !s_val.present_value.is_zero() {
+                            f(slot, s_val.present_value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SparseRevertOverlay<'a> {
+    base: &'a BundleState,
+    overlays: revm::primitives::HashMap<Address, Option<SparseAccountOverlay<'a>>>,
+}
+
+impl<'a> SparseRevertOverlay<'a> {
+    fn new(base: &'a BundleState) -> Self {
+        Self {
+            base,
+            overlays: revm::primitives::HashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn account_view<'b>(&'b self, address: &Address) -> SparseAccountView<'b, 'a> {
+        let overlay = if self.overlays.is_empty() {
+            AccountOverlayState::Unmodified
+        } else {
+            match self.overlays.get(address) {
+                Some(Some(ov)) => AccountOverlayState::Overridden(ov),
+                Some(None) => AccountOverlayState::Deleted,
+                None => AccountOverlayState::Unmodified,
+            }
+        };
+        let base_acct = match overlay {
+            AccountOverlayState::Deleted => None,
+            AccountOverlayState::Overridden(ov) if ov.storage_wiped => None,
+            AccountOverlayState::Overridden(_) | AccountOverlayState::Unmodified => {
+                self.base.state.get(address)
+            }
+        };
+        SparseAccountView { base_acct, overlay }
+    }
+
+    fn apply_revert(&mut self, address: Address, revert: &'a AccountRevert) {
+        let base_acct = self.base.state.get(&address);
+        let original_info_is_none = base_acct.is_none_or(|a| a.original_info.is_none());
+
+        let slot = self.overlays.entry(address).or_insert_with(|| {
+            base_acct.map(|acct| SparseAccountOverlay {
+                info: acct.info.as_ref(),
+                status: acct.status,
+                storage_wiped: false,
+                storage_overrides: revm::primitives::HashMap::default(),
+            })
+        });
+
+        let ov = slot.get_or_insert_with(|| SparseAccountOverlay {
+            info: None,
+            status: AccountStatus::LoadedNotExisting,
+            storage_wiped: true,
+            storage_overrides: revm::primitives::HashMap::default(),
+        });
+
+        ov.status = revert.previous_status;
+        match &revert.account {
+            AccountInfoRevert::DoNothing => {}
+            AccountInfoRevert::DeleteIt => {
+                ov.info = None;
+                ov.storage_wiped = true;
+                ov.storage_overrides.clear();
+                if original_info_is_none {
+                    *slot = None;
+                }
+                return;
+            }
+            AccountInfoRevert::RevertTo(info) => {
+                ov.info = Some(info);
+            }
+        }
+
+        for (&key, &rev_slot) in &revert.storage {
+            match rev_slot {
+                RevertToSlot::Some(value) => {
+                    ov.storage_overrides.insert(key, Some(value));
+                }
+                RevertToSlot::Destroyed => {
+                    ov.storage_overrides.insert(key, None);
+                }
+            }
+        }
+    }
+}
+
+fn decompose_per_block_diffs(
+    outcome: &ExecutionOutcome<BaseReceipt>,
+    blocks: &[&RecoveredBlock<BaseBlock>],
+) -> Result<Vec<BundleDiffView>, BaseExExError> {
+    if blocks.is_empty() {
+        return Err(BaseExExError::EmptyChainNotification);
+    }
+    if blocks.len() == 1 {
+        return Ok(vec![execution_outcome_to_bundle_diff(outcome, blocks)]);
+    }
+
+    let bundle = outcome.state();
+    let receipts_by_block = outcome.receipts();
+
+    // Multi-block batch with no account/storage/contract diffs: emit per-block receipt logs only.
+    if bundle.state.is_empty() && bundle.contracts.is_empty() && bundle.reverts.is_empty() {
+        let mut diffs = Vec::with_capacity(blocks.len());
+        for (idx, &block) in blocks.iter().enumerate() {
+            let block_receipts = receipts_by_block.get(idx).map_or(&[][..], Vec::as_slice);
+            diffs.push(BundleDiffView {
+                first_block: block.number(),
+                account_diffs: Vec::new(),
+                storage_diffs: Vec::new(),
+                deployed_codes: Vec::new(),
+                receipt_logs: collect_receipt_logs_for_block(block, block_receipts),
+            });
+        }
+        return Ok(diffs);
+    }
+
+    if bundle.reverts.len() != blocks.len() {
+        return Err(BaseExExError::MissingPerBlockReverts {
+            block_count: blocks.len(),
+            revert_count: bundle.reverts.len(),
+        });
+    }
+
+    // Track the earliest block index `< last_idx` where each address appears in `bundle.reverts`
+    // so accounts never touched again in earlier blocks skip overlay materialization completely.
+    let prefix_len = bundle.reverts.len().saturating_sub(1);
+    let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
+        revm::primitives::HashMap::default();
+    for (idx, block_reverts) in bundle.reverts.iter().take(prefix_len).enumerate() {
+        for (addr, _) in block_reverts {
+            earliest_revert_block.entry(*addr).or_insert(idx);
+        }
+    }
+
+    let mut overlay = SparseRevertOverlay::new(bundle);
+    let contracts_catalog = &bundle.contracts;
+    let mut diffs_rev = Vec::with_capacity(blocks.len());
+    let mut ordered_scratch: Vec<(Address, &AccountRevert)> = Vec::new();
+
+    for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
+        let Some(&block) = blocks.get(idx) else {
+            return Err(BaseExExError::EmptyChainNotification);
+        };
+        let block_receipts = receipts_by_block.get(idx).map_or(&[][..], Vec::as_slice);
+        let diff = extract_block_diff_from_sparse_overlay(
+            &overlay,
+            contracts_catalog,
+            block_reverts,
+            &mut ordered_scratch,
+            block,
+            block_receipts,
+        );
+        if idx > 0 {
+            for (address, revert) in block_reverts {
+                if earliest_revert_block
+                    .get(address)
+                    .is_some_and(|&first_idx| first_idx < idx)
+                {
+                    overlay.apply_revert(*address, revert);
+                }
+            }
+        }
+        diffs_rev.push(diff);
+    }
+
+    diffs_rev.reverse();
+    Ok(diffs_rev)
+}
+
 /// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending per-block
 /// [`CommittedBlockTransition`]s (`W2-05a`, `D1-03`).
 ///
 /// - For single-block notifications, delegates directly to [`execution_outcome_to_bundle_diff`].
 /// - For multi-block notifications with per-block `revm` `BundleState::reverts`, walks backward
-///   through `BundleState::revert_latest()` to reconstruct every block's exact pre/post account,
-///   storage, deployed-code, and receipt-log diff without collapsing state onto the tip block.
+///   through `&bundle.reverts` with a zero-clone `SparseRevertOverlay` to reconstruct every
+///   block's exact pre/post account, storage, deployed-code, and receipt-log diff without cloning
+///   `BundleState` or `bundle.contracts`.
 /// - For multi-block notifications with zero state/contract changes, splits per-block receipt logs.
 /// - **Fail-closed:** Returns [`BaseExExError::MissingPerBlockReverts`] if a multi-block
 ///   notification carries non-empty state/contract diffs without matching per-block reverts.
@@ -320,110 +629,224 @@ pub fn chain_to_block_frames(chain: &RethChain<BasePrimitives>) -> Vec<Canonical
 pub fn chain_to_committed_transitions(
     chain: &RethChain<BasePrimitives>,
 ) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
+    chain_to_committed_transitions_filtered(chain, |_, _, _, _, _, _| true)
+}
+
+/// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending per-block
+/// [`CommittedBlockTransition`]s without cloning `BundleState`, lazily EIP-2718-encoding ONLY
+/// transactions accepted by `should_encode` using a single reusable scratch `Vec<u8>`.
+///
+/// # Errors
+///
+/// Returns [`BaseExExError::EmptyChainNotification`] if `chain` has zero blocks, or
+/// [`BaseExExError::MissingPerBlockReverts`] if multi-block state diffs lack matching per-block
+/// reverts.
+pub fn chain_to_committed_transitions_filtered<F>(
+    chain: &RethChain<BasePrimitives>,
+    should_encode: F,
+) -> Result<Vec<CommittedBlockTransition>, BaseExExError>
+where
+    F: FnMut(usize, usize, Address, Option<Address>, &BaseTxEnvelope, Option<&BaseReceipt>) -> bool,
+{
     if chain.is_empty() {
         return Err(BaseExExError::EmptyChainNotification);
     }
-    let frames = chain_to_block_frames(chain);
     let blocks: Vec<&RecoveredBlock<BaseBlock>> = chain.blocks_iter().map(Arc::as_ref).collect();
-    let outcome = chain.execution_outcome();
-
-    if blocks.len() == 1 {
-        let diff = Arc::new(execution_outcome_to_bundle_diff(outcome, &blocks));
-        let Some(frame) = frames.into_iter().next() else {
-            return Err(BaseExExError::EmptyChainNotification);
-        };
-        return Ok(vec![CommittedBlockTransition { frame, diff }]);
-    }
-
-    let bundle = outcome.state();
-    let receipts_by_block = outcome.receipts();
-
-    // Multi-block batch with no account/storage/contract diffs: emit per-block receipt logs only.
-    if bundle.state.is_empty() && bundle.contracts.is_empty() && bundle.reverts.is_empty() {
-        let mut transitions = Vec::with_capacity(blocks.len());
-        for (idx, (frame, &block)) in frames.into_iter().zip(blocks.iter()).enumerate() {
-            let block_receipts = receipts_by_block.get(idx).map_or(&[][..], Vec::as_slice);
-            let diff = BundleDiffView {
-                first_block: block.number(),
-                account_diffs: Vec::new(),
-                storage_diffs: Vec::new(),
-                deployed_codes: Vec::new(),
-                receipt_logs: collect_receipt_logs_for_block(block, block_receipts),
-            };
-            transitions.push(CommittedBlockTransition {
-                frame,
-                diff: Arc::new(diff),
-            });
-        }
-        return Ok(transitions);
-    }
-
-    if bundle.reverts.len() != blocks.len() {
-        return Err(BaseExExError::MissingPerBlockReverts {
-            block_count: blocks.len(),
-            revert_count: bundle.reverts.len(),
-        });
-    }
-
-    let mut working = bundle.clone();
-    let contracts_catalog = &bundle.contracts;
-    let mut transitions_rev = Vec::with_capacity(blocks.len());
-
-    for idx in (0..blocks.len()).rev() {
-        let Some(&block) = blocks.get(idx) else {
-            return Err(BaseExExError::EmptyChainNotification);
-        };
-        let Some(frame) = frames.get(idx).cloned() else {
-            return Err(BaseExExError::EmptyChainNotification);
-        };
-        let block_receipts = receipts_by_block.get(idx).map_or(&[][..], Vec::as_slice);
-        let diff = extract_tip_block_diff_and_revert(
-            &mut working,
-            contracts_catalog,
-            block,
-            block_receipts,
-        );
-        transitions_rev.push(CommittedBlockTransition {
+    let diffs = decompose_per_block_diffs(chain.execution_outcome(), &blocks)?;
+    let frames = chain_to_block_frames_filtered(chain, should_encode);
+    Ok(frames
+        .into_iter()
+        .zip(diffs)
+        .map(|(frame, diff)| CommittedBlockTransition {
             frame,
             diff: Arc::new(diff),
-        });
-    }
-
-    transitions_rev.reverse();
-    Ok(transitions_rev)
+        })
+        .collect())
 }
 
-fn extract_tip_block_diff_and_revert(
-    working: &mut revm::database::BundleState,
-    contracts_catalog: &revm::primitives::B256Map<revm::bytecode::Bytecode>,
+/// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending per-block
+/// [`CommittedBlockTransition`]s for `"hpm-indexer"`, lazily EIP-2718-encoding ONLY the exact
+/// replay prefix `0..=max_admitted_tx_index` required by `ThreeChannelExtractor` when `watch` is
+/// `Some` (zero encoded bytes when `watch` is `None` or zero Channel-3 candidates are admitted).
+///
+/// # Errors
+///
+/// Returns [`BaseExExError::EmptyChainNotification`] if `chain` has zero blocks, or
+/// [`BaseExExError::MissingPerBlockReverts`] if multi-block state diffs lack matching per-block
+/// reverts.
+pub fn chain_to_committed_transitions_for_watch(
+    chain: &RethChain<BasePrimitives>,
+    watch: Option<&ExtractionWatchSets>,
+) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
+    if chain.is_empty() {
+        return Err(BaseExExError::EmptyChainNotification);
+    }
+    let blocks: Vec<&RecoveredBlock<BaseBlock>> = chain.blocks_iter().map(Arc::as_ref).collect();
+    let diffs = decompose_per_block_diffs(chain.execution_outcome(), &blocks)?;
+    let receipts_by_block = chain.execution_outcome().receipts();
+
+    let per_block_prefix_ends: Vec<Option<usize>> = if let Some(watch_sets) = watch {
+        let mut tx_metas: Vec<Ch3TxMeta> = Vec::new();
+        let last_block_idx = blocks.len().saturating_sub(1);
+        let mut prior_block_may_discover = false;
+        let mut ends = Vec::with_capacity(blocks.len());
+        for (idx, &block) in blocks.iter().enumerate() {
+            let prefix_end = if prior_block_may_discover {
+                block.body().transactions.len().checked_sub(1)
+            } else {
+                let block_receipts = receipts_by_block.get(idx).map_or(&[][..], Vec::as_slice);
+                diffs.get(idx).and_then(|diff| {
+                    compute_block_ch3_prefix_end(
+                        block,
+                        block_receipts,
+                        diff,
+                        watch_sets,
+                        &mut tx_metas,
+                    )
+                })
+            };
+            ends.push(prefix_end);
+            if idx < last_block_idx
+                && !prior_block_may_discover
+                && diffs.get(idx).is_some_and(diff_may_expand_watch_sets)
+            {
+                prior_block_may_discover = true;
+            }
+        }
+        ends
+    } else {
+        vec![None; blocks.len()]
+    };
+
+    let frames = chain_to_block_frames_filtered(chain, |block_idx, tx_idx, _, _, _, _| {
+        per_block_prefix_ends
+            .get(block_idx)
+            .and_then(|opt| *opt)
+            .is_some_and(|max_inclusive| tx_idx <= max_inclusive)
+    });
+
+    Ok(frames
+        .into_iter()
+        .zip(diffs)
+        .map(|(frame, diff)| CommittedBlockTransition {
+            frame,
+            diff: Arc::new(diff),
+        })
+        .collect())
+}
+
+/// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending per-block
+/// [`CommittedBlockTransition`]s for `"hpm-sentinel"`, lazily EIP-2718-encoding ONLY transactions
+/// that pass `watchlist.filter_tx` (zero encoded bytes when the watchlist is empty or no tx
+/// matches).
+///
+/// # Errors
+///
+/// Returns [`BaseExExError::EmptyChainNotification`] if `chain` has zero blocks, or
+/// [`BaseExExError::MissingPerBlockReverts`] if multi-block state diffs lack matching per-block
+/// reverts.
+pub fn chain_to_committed_transitions_for_sentinel(
+    chain: &RethChain<BasePrimitives>,
+    watchlist: &WatchlistRegistry,
+) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
+    if watchlist.all_watched_addresses().is_empty() {
+        return chain_to_committed_transitions_filtered(chain, |_, _, _, _, _, _| false);
+    }
+    let mut access_addrs: Vec<Address> = Vec::new();
+    let mut access_slots: Vec<(Address, B256)> = Vec::new();
+    chain_to_committed_transitions_filtered(chain, |_, _, sender, to, envelope, _| {
+        access_addrs.clear();
+        access_slots.clear();
+        if let Some(al) = envelope.access_list() {
+            for item in &al.0 {
+                access_addrs.push(item.address);
+                for &key in &item.storage_keys {
+                    access_slots.push((item.address, key));
+                }
+            }
+        }
+        let is_eip7702_delegated = envelope
+            .authorization_list()
+            .is_some_and(|auths| !auths.is_empty());
+        let summary = CandidateTxSummary {
+            tx_hash: B256::ZERO,
+            from: sender,
+            to,
+            input: envelope.input(),
+            gas_limit: envelope.gas_limit(),
+            access_list_addresses: &access_addrs,
+            access_list_slots: &access_slots,
+            target_code_len: 0,
+            target_age_blocks: u64::MAX,
+            is_eip7702_delegated,
+        };
+        !matches!(watchlist.filter_tx(&summary), PrefilterDecision::Skip)
+    })
+}
+
+fn compute_block_ch3_prefix_end(
+    block: &RecoveredBlock<BaseBlock>,
+    block_receipts: &[BaseReceipt],
+    diff: &BundleDiffView,
+    watch: &ExtractionWatchSets,
+    tx_metas: &mut Vec<Ch3TxMeta>,
+) -> Option<usize> {
+    let tx_count = block.body().transactions.len();
+    if tx_count == 0 {
+        return None;
+    }
+    tx_metas.clear();
+    tx_metas.reserve(tx_count);
+    for (tx_idx, tx_recovered) in block.transactions_recovered().enumerate() {
+        let succeeded = block_receipts.get(tx_idx).is_none_or(TxReceipt::status);
+        tx_metas.push(Ch3TxMeta {
+            tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
+            sender: tx_recovered.signer(),
+            to: tx_recovered.to(),
+            succeeded,
+        });
+    }
+    channel3_replay_prefix_end(block.number(), tx_metas, diff, watch)
+        .and_then(|idx| usize::try_from(idx).ok())
+}
+
+fn extract_block_diff_from_sparse_overlay<'a>(
+    overlay: &SparseRevertOverlay<'a>,
+    contracts_catalog: &'a revm::primitives::B256Map<revm::bytecode::Bytecode>,
+    block_reverts: &'a [(Address, AccountRevert)],
+    ordered_scratch: &mut Vec<(Address, &'a AccountRevert)>,
     block: &RecoveredBlock<BaseBlock>,
     block_receipts: &[BaseReceipt],
 ) -> BundleDiffView {
-    let block_reverts: Vec<(Address, AccountRevert)> =
-        working.reverts.last().cloned().unwrap_or_default();
-
-    let mut post_by_addr: BTreeMap<
-        Address,
-        (Option<revm::database::BundleAccount>, AccountRevert),
-    > = BTreeMap::new();
+    // Deterministic ascending Address ordering using a reusable Vec (preserving last entry if
+    // duplicate addresses occur, matching BTreeMap::insert without per-node heap allocations).
+    ordered_scratch.clear();
+    ordered_scratch.reserve(block_reverts.len());
     for (addr, revert) in block_reverts {
-        let post = working.state.get(&addr).cloned();
-        post_by_addr.insert(addr, (post, revert));
+        ordered_scratch.push((*addr, revert));
     }
-
-    // Rewind working state to exact pre-block state for this block.
-    let _ = working.revert_latest();
+    ordered_scratch.sort_by_key(|(addr, _)| *addr);
 
     let mut buffers = PerBlockDiffBuffers {
         contracts_catalog,
-        account_diffs: Vec::with_capacity(post_by_addr.len()),
+        account_diffs: Vec::with_capacity(ordered_scratch.len()),
         storage_diffs: Vec::new(),
         codes_by_hash: BTreeMap::new(),
     };
 
-    for (address, (post_opt, revert)) in post_by_addr {
-        let pre_opt = working.state.get(&address);
-        collect_per_block_account_diff(address, pre_opt, post_opt.as_ref(), &revert, &mut buffers);
+    let len = ordered_scratch.len();
+    for i in 0..len {
+        let Some(&(address, revert)) = ordered_scratch.get(i) else {
+            continue;
+        };
+        // Skip shadowed earlier duplicate if the next entry shares the same address.
+        if ordered_scratch
+            .get(i.saturating_add(1))
+            .is_some_and(|(next_addr, _)| *next_addr == address)
+        {
+            continue;
+        }
+        collect_per_block_account_diff_sparse(address, overlay, revert, &mut buffers);
     }
 
     let deployed_codes: Vec<DeployedCodeDiff> = buffers
@@ -449,15 +872,20 @@ struct PerBlockDiffBuffers<'a> {
     codes_by_hash: BTreeMap<B256, Bytes>,
 }
 
-fn collect_per_block_account_diff(
+fn collect_per_block_account_diff_sparse<'a>(
     address: Address,
-    pre_opt: Option<&revm::database::BundleAccount>,
-    post_opt: Option<&revm::database::BundleAccount>,
+    overlay: &SparseRevertOverlay<'a>,
     revert: &AccountRevert,
-    buffers: &mut PerBlockDiffBuffers<'_>,
+    buffers: &mut PerBlockDiffBuffers<'a>,
 ) {
-    let prev_info = pre_opt.and_then(|a| a.info.as_ref());
-    let next_info = post_opt.and_then(|a| a.info.as_ref());
+    let view = overlay.account_view(&address);
+    let next_info = view.info();
+    let post_status = view.status();
+    let prev_info = match &revert.account {
+        AccountInfoRevert::DoNothing => next_info,
+        AccountInfoRevert::DeleteIt => None,
+        AccountInfoRevert::RevertTo(info) => Some(info),
+    };
 
     let (prev_nonce, prev_balance, prev_codehash) = prev_info
         .map_or((0, U256::ZERO, KECCAK256_EMPTY), |info| {
@@ -482,25 +910,23 @@ fn collect_per_block_account_diff(
             (info.nonce, info.balance, ch)
         });
 
-    let mut slot_map: BTreeMap<U256, (U256, U256)> = BTreeMap::new();
+    let mut slots: SmallVec<[(U256, U256, U256); 4]> = SmallVec::new();
     for (&slot, &rev_slot) in &revert.storage {
         let prev_val = match rev_slot {
             RevertToSlot::Some(v) => v,
             RevertToSlot::Destroyed => U256::ZERO,
         };
-        let next_val = post_opt
-            .and_then(|a| a.storage.get(&slot))
-            .map_or(U256::ZERO, |s| s.present_value);
+        let next_val = view.slot_value(slot);
         if prev_val != next_val || revert.wipe_storage || next_info.is_none() {
-            slot_map.insert(slot, (prev_val, next_val));
+            slots.push((slot, prev_val, next_val));
         }
     }
     if matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage {
-        for (&slot, s_val) in post_opt.iter().flat_map(|a| a.storage.iter()) {
-            if !slot_map.contains_key(&slot) && !s_val.present_value.is_zero() {
-                slot_map.insert(slot, (U256::ZERO, s_val.present_value));
+        view.for_each_nonzero_slot(|slot, present_val| {
+            if !slots.iter().any(|(s, _, _)| *s == slot) {
+                slots.push((slot, U256::ZERO, present_val));
             }
-        }
+        });
     }
 
     let acct_changed = prev_info.is_some() != next_info.is_some()
@@ -508,12 +934,15 @@ fn collect_per_block_account_diff(
         || prev_balance != next_balance
         || prev_codehash != next_codehash
         || revert.wipe_storage;
-    if !acct_changed && slot_map.is_empty() {
+    if !acct_changed && slots.is_empty() {
         return;
     }
 
-    let status =
-        classify_per_block_transition(prev_info, next_info, post_opt.map(|a| a.status), revert);
+    if slots.len() > 1 {
+        slots.sort_unstable_by_key(|(slot, _, _)| *slot);
+    }
+
+    let status = classify_per_block_transition(prev_info, next_info, post_status, revert);
 
     buffers.account_diffs.push(AccountDiff {
         address,
@@ -526,7 +955,7 @@ fn collect_per_block_account_diff(
         next_codehash,
     });
 
-    for (slot, (prev_value, next_value)) in slot_map {
+    for (slot, prev_value, next_value) in slots {
         buffers.storage_diffs.push(StorageSlotDiff {
             address,
             slot,

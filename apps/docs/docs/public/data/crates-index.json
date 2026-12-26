@@ -534,10 +534,10 @@
       ],
       "name": "hpm-exex-core",
       "public_api_counts": {
-        "consts": 59,
-        "enums": 23,
+        "consts": 60,
+        "enums": 24,
         "functions": 32,
-        "structs": 42,
+        "structs": 44,
         "traits": 0,
         "type_aliases": 1
       },
@@ -573,11 +573,11 @@
         "cctp_domain_to_chain_id",
         "cctp_v2_correlation_key",
         "chainlink_answer_updated_topic",
+        "channel3_replay_prefix_end",
         "classify_static_proxy_kind",
         "compute_deviation_bps_u256",
         "compute_entity_key",
-        "compute_share_price_wad",
-        "decode_balancer_v3_packed_balance"
+        "compute_share_price_wad"
       ],
       "key_structs": [
         "BlockExtractionResult",
@@ -587,18 +587,18 @@
         "BridgeIndexerStateSnapshot",
         "BridgeStateIndexer",
         "BridgeStateSnapshot",
+        "Ch3TxMeta",
         "Channel1Signal",
         "Channel2Signal",
         "Channel3Candidate",
-        "Channel3TraceResult",
-        "CreatedContractSignal"
+        "Channel3TraceResult"
       ],
       "name": "hpm-exex-indexer",
       "public_api_counts": {
         "consts": 63,
         "enums": 12,
-        "functions": 52,
-        "structs": 66,
+        "functions": 54,
+        "structs": 67,
         "traits": 0,
         "type_aliases": 1
       },

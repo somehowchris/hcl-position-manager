@@ -16,14 +16,18 @@ pub use exex::{
     BootstrapPoolSpec, INDEXER_EXEX_ID, MainnetExExConfig, MainnetHostArgs, MonitoredPositionSpec,
     SENTINEL_EXEX_ID, SentinelHostOutcome, SharedMainnetExExBus, bootstrap_pool_snapshot_from_mdbx,
     build_mainnet_onnx_client_config, canonical_mainnet_bootstrap_pools, checkpoint_to_exex_head,
-    default_mainnet_protect_policy, empty_pool_snapshot, extract_block_frames, extract_block_refs,
-    extract_bundle_state_diffs, extract_chain_bundle_diff, extract_committed_transitions,
+    default_mainnet_protect_policy, empty_pool_snapshot, extract_block_frames,
+    extract_block_frames_filtered, extract_block_refs, extract_bundle_state_diffs,
+    extract_chain_bundle_diff, extract_committed_transitions,
+    extract_committed_transitions_filtered, extract_committed_transitions_for_watch,
     load_protect_policy_file, load_verified_seed_snapshot, map_account_status,
     notification_pre_state_pin, notification_state_pin, run_indexer_exex, run_sentinel_exex,
     translate_notification, translate_notification_with_lookup, translate_pool_transaction,
     validate_mainnet_chain_id, validate_mainnet_chain_spec,
 };
-pub use mdbx_bridge::{MdbxBridgeError, MdbxStateBridge, pin_canonical_mdbx_reader};
+pub use mdbx_bridge::{
+    MdbxBridgeError, MdbxStateBridge, PersistentMdbxBridge, pin_canonical_mdbx_reader,
+};
 
 /// Launches an Ethereum Mainnet [`EthereumNode`] with both [`INDEXER_EXEX_ID`] (`"hpm-indexer"`)
 /// and [`SENTINEL_EXEX_ID`] (`"hpm-sentinel"`) installed and wired via [`SharedMainnetExExBus`].

@@ -41,13 +41,15 @@ use hpm_op_reth::{
     FlashblocksPayloadV1, FlashblocksSequenceValidator, FlashblocksValidationOutcome,
     FlashblocksWsConfig, MdbxBridgeError, MdbxStateBridge, OpExExConfig, OpHpmArgs,
     OpMonitoredPosition, OpPoolSeedEntry, OpPoolSeedManifest, OpSentinelEvalConfig,
-    SharedOpExExBus, apply_flashblock_to_sentinel, apply_flashblock_to_sentinel_with_eval,
-    bootstrap_op_initial_pools, build_op_onnx_client_config, build_op_preconf_simulator,
-    checkpoint_to_exex_head, default_optimism_protect_policy, derive_op_flashblock_overlay,
-    empty_pool_snapshot, ensure_optimism_mainnet_chain_id, extract_op_block_transitions,
-    extract_op_chain_bundle_diff, handle_op_indexer_event_with_sentinel, indexer_prestate_pin,
-    parse_flashblock_json, pin_canonical_mdbx_reader, process_op_indexer_notification,
-    stream_flashblocks_once, translate_op_notification_with_lookup,
+    PersistentMdbxBridge, SharedOpExExBus, apply_flashblock_to_sentinel,
+    apply_flashblock_to_sentinel_with_eval, bootstrap_op_initial_pools,
+    build_op_onnx_client_config, build_op_preconf_simulator, checkpoint_to_exex_head,
+    default_optimism_protect_policy, derive_op_flashblock_overlay, empty_pool_snapshot,
+    ensure_optimism_mainnet_chain_id, extract_op_block_transitions,
+    extract_op_block_transitions_for_watch, extract_op_chain_bundle_diff,
+    handle_op_indexer_event_with_sentinel, indexer_prestate_pin, parse_flashblock_json,
+    pin_canonical_mdbx_reader, process_op_indexer_notification, stream_flashblocks_once,
+    translate_op_notification_with_lookup,
 };
 use hpm_pool_state::{AddressBytes, B256Bytes, PoolSnapshot};
 use hpm_sim::{
@@ -1966,13 +1968,13 @@ async fn w2_06_flashblocks_announced_base_env_preserved_across_subblocks_0_1_2_w
     assert_probe_slots_match_base(&accumulated, probe_addr, &announced_base);
 
     // 2. Also replay subblocks 0, 1, 2 through SentinelEngine + FlashblocksSequenceValidator.
-    replay_flashblocks_0_1_2_through_sentinel(
+    Box::pin(replay_flashblocks_0_1_2_through_sentinel(
         genesis_ref,
         pin,
         snap,
         &announced_base,
         [tx0, tx1, tx2],
-    )
+    ))
     .await;
 }
 
@@ -2228,4 +2230,485 @@ fn w2_09_host_strictly_enforces_optimism_mainnet_chain_id_10() {
             "error should identify expected chain 10 and rejected chain {wrong_chain_id}: {msg}"
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w3_op_persistent_mdbx_bridge_reorg_safety_code_cache_and_lazy_transitions() {
+    use hpm_exex_core::{DEFAULT_STATE_CHANNEL_CAPACITY, SharedCodeCache};
+    use hpm_exex_indexer::ExtractionWatchSets;
+
+    let pool = Address::repeat_byte(0x44);
+    let slot = U256::from(8u64);
+    let valid_code = Bytes::from_static(&[0x60, 0x05, 0x60, 0x00, 0x52, 0x00]);
+    let valid_hash = keccak256(&valid_code);
+    let forged_hash = B256::repeat_byte(0xdd);
+
+    let blk1_hash = B256::repeat_byte(0x11);
+    let blk2_hash = B256::repeat_byte(0x22);
+    let reorg_hash = B256::repeat_byte(0x33);
+
+    let p1 = MockEthProvider::default();
+    p1.add_account(
+        pool,
+        ExtendedAccount::new(1, U256::from(10u64))
+            .with_bytecode(Bytes::clone(&valid_code))
+            .extend_storage([(B256::from(slot), U256::from(111u64))]),
+    );
+
+    let p2 = MockEthProvider::default();
+    p2.add_account(
+        pool,
+        ExtendedAccount::new(2, U256::from(20u64))
+            .extend_storage([(B256::from(slot), U256::from(222u64))]),
+    );
+    // Intentionally omit `valid_code` from p2 & p_reorg to prove cross-block caller-side
+    // SharedCodeCache hit serves it without touching the worker/provider!
+    let p_reorg = MockEthProvider::default();
+    p_reorg.add_account(
+        pool,
+        ExtendedAccount::new(9, U256::from(90u64))
+            .extend_storage([(B256::from(slot), U256::from(999u64))]),
+    );
+
+    let shared_cache = SharedCodeCache::new(64);
+    assert!(matches!(
+        shared_cache.insert_verified(
+            forged_hash,
+            hpm_sim::SimBytecode::from_stored(Bytes::from_static(&[0xfe]))
+        ),
+        Err(SimError::VerificationFailed {
+            code: DiagCode::E3031,
+            ..
+        })
+    ));
+    let mut bridge = PersistentMdbxBridge::spawn_with_code_cache(
+        Chain::Optimism,
+        10,
+        blk1_hash,
+        p1.latest().expect("p1 provider"),
+        DEFAULT_STATE_CHANNEL_CAPACITY,
+        shared_cache.share(),
+    )
+    .expect("spawn persistent OP bridge");
+
+    let r1 = bridge.canonical_reader().expect("reader blk1");
+    assert_eq!(
+        r1.storage_at(pool, slot).expect("slot blk1"),
+        U256::from(111u64)
+    );
+    assert_eq!(
+        r1.code_by_hash(valid_hash)
+            .expect("cold bytecode")
+            .original_byte_slice(),
+        valid_code.as_ref()
+    );
+    assert!(matches!(
+        r1.code_by_hash(forged_hash),
+        Err(SimError::MissingWitness { .. })
+    ));
+
+    // Switch head to blk2: mutable storage reflects blk2, stale r1 fails closed, cached code hits!
+    let h2 = bridge
+        .switch_head(11, blk2_hash, p2.latest().expect("p2 provider"))
+        .expect("switch blk2");
+    assert_eq!(
+        h2.storage_at(pool, slot).expect("slot blk2"),
+        U256::from(222u64)
+    );
+    assert!(matches!(
+        r1.storage_at(pool, slot),
+        Err(SimError::ReorgDetected { expected, observed })
+            if expected == blk1_hash && observed == blk2_hash
+    ));
+    assert_eq!(
+        h2.code_by_hash(valid_hash)
+            .expect("warm cross-block hit despite p2 lacking bytecode")
+            .original_byte_slice(),
+        valid_code.as_ref()
+    );
+
+    // Reorg to alternative blk 11: mutable storage updates, h2 fails closed, cached code stays warm!
+    let h_reorg = bridge
+        .switch_head(11, reorg_hash, p_reorg.latest().expect("reorg provider"))
+        .expect("switch reorg");
+    assert_eq!(
+        h_reorg.storage_at(pool, slot).expect("slot reorg"),
+        U256::from(999u64)
+    );
+    assert!(matches!(
+        h2.basic_account(pool),
+        Err(SimError::ReorgDetected { expected, observed })
+            if expected == blk2_hash && observed == reorg_hash
+    ));
+    assert_eq!(
+        h_reorg
+            .code_by_hash(valid_hash)
+            .expect("code warm across reorg")
+            .original_byte_slice(),
+        valid_code.as_ref()
+    );
+
+    bridge.release_head();
+    assert!(matches!(
+        h_reorg.storage_at(pool, slot),
+        Err(SimError::ReorgDetected { .. })
+    ));
+    bridge.shutdown();
+
+    // Verify lazy EIP-2718 encoding on OP multi-tx block: None -> 0 bytes, Some(watch) -> watched + D1-09 predecessor only.
+    let watched_target = Address::repeat_byte(0xaa);
+    let unrelated = Address::repeat_byte(0xbb);
+    let eoa = Address::repeat_byte(0x12);
+    let make_tx = |nonce: u64, to: Address| {
+        OpTransactionSigned::Legacy(alloy_consensus::Signed::new_unhashed(
+            TxLegacy {
+                chain_id: Some(10),
+                nonce,
+                gas_price: 1_000_000,
+                gas_limit: 21_000,
+                to: TxKind::Call(to),
+                value: U256::from(1u64),
+                input: Bytes::from_static(&[0xca, 0xfe]),
+            },
+            Signature::test_signature(),
+        ))
+    };
+    let blk = make_op_block(
+        200,
+        blk1_hash,
+        1_794_000_100,
+        vec![
+            (make_tx(0, unrelated), Address::repeat_byte(0x21)),
+            (make_tx(1, unrelated), eoa), // D1-09 same-sender predecessor
+            (make_tx(2, unrelated), Address::repeat_byte(0x22)),
+            (make_tx(3, watched_target), eoa), // Watched target
+            (make_tx(4, unrelated), Address::repeat_byte(0x23)),
+        ],
+    );
+    let receipts: Vec<OpReceipt> = (0..5u64)
+        .map(|i| {
+            OpReceipt::Legacy(Receipt {
+                status: alloy_consensus::Eip658Value::Eip658(true),
+                cumulative_gas_used: (i + 1) * 21_000,
+                logs: Vec::new(),
+            })
+        })
+        .collect();
+    let chain = RethChain::new(
+        vec![blk],
+        ExecutionOutcome::new(BundleState::default(), vec![receipts], 200, Vec::new()),
+        BTreeMap::new(),
+    );
+
+    let trs_disabled = extract_op_block_transitions_for_watch(&chain, None).expect("disabled");
+    assert!(
+        trs_disabled
+            .first()
+            .expect("blk 0")
+            .frame
+            .transactions
+            .iter()
+            .all(|tx| tx.raw_eip2718.is_empty())
+    );
+
+    let mut watch = ExtractionWatchSets::for_chain(Chain::Optimism);
+    watch.watched_custody_accounts.insert(watched_target);
+    watch.rebuild_addr_flags();
+    let trs_watched =
+        extract_op_block_transitions_for_watch(&chain, Some(&watch)).expect("watched");
+    let txs = &trs_watched.first().expect("blk 0").frame.transactions;
+    for idx in 0..=3usize {
+        assert!(
+            txs.get(idx).is_some_and(|t| !t.raw_eip2718.is_empty()),
+            "complete prefix tx {idx} (0..=3) must be encoded for sound D1-09 replay"
+        );
+    }
+    assert!(
+        txs.get(4).is_some_and(|t| t.raw_eip2718.is_empty()),
+        "tail tx 4 after last candidate must remain empty"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w3_op_codex_p1_ch3_prefix_preserves_other_sender_predecessors_and_post_32_candidates() {
+    use hpm_exex_indexer::{Channel3TriggerReason, ExtractionWatchSets, ThreeChannelExtractor};
+
+    let funder_a = Address::repeat_byte(0xa1);
+    let sender_b = Address::repeat_byte(0xb2);
+    let watched_vault = Address::repeat_byte(0xb9);
+    let reverter_c = Address::repeat_byte(0xc3);
+    let other_d = Address::repeat_byte(0xd4);
+    let ordinary_to = Address::repeat_byte(0x99);
+    let deployed_addr = Address::repeat_byte(0xf6);
+
+    let mut watch = ExtractionWatchSets::for_chain(Chain::Optimism);
+    watch.watched_custody_accounts.insert(watched_vault);
+    watch.rebuild_addr_flags();
+
+    let make_op_tx = |nonce: u64, to: TxKind, value: U256| -> OpTransactionSigned {
+        OpTransactionSigned::Legacy(alloy_consensus::Signed::new_unhashed(
+            TxLegacy {
+                chain_id: Some(Chain::Optimism.chain_id().0),
+                nonce,
+                gas_price: 1_000_000,
+                gas_limit: 50_000,
+                to,
+                value,
+                input: Bytes::new(),
+            },
+            Signature::test_signature(),
+        ))
+    };
+
+    // === P1 #1: Completely non-watched tx 0 (sender A -> sender B) funds sender B's tx 3 to watched_vault ===
+    let two_eth = U256::from(2_000_000_000_000_000_000u128);
+    let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    let tiny_eth = U256::from(1_000_000_000_000_000u128);
+
+    let mut p1_txs = vec![
+        (make_op_tx(0, TxKind::Call(sender_b), two_eth), funder_a),
+        (
+            make_op_tx(0, TxKind::Call(ordinary_to), U256::from(1u64)),
+            reverter_c,
+        ),
+        (
+            make_op_tx(0, TxKind::Call(ordinary_to), U256::from(10u64)),
+            other_d,
+        ),
+        (
+            make_op_tx(0, TxKind::Call(watched_vault), one_eth),
+            sender_b,
+        ),
+    ];
+    let mut p1_receipts = vec![
+        OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(true),
+            cumulative_gas_used: 21_000,
+            logs: Vec::new(),
+        }),
+        OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(false),
+            cumulative_gas_used: 42_000,
+            logs: Vec::new(),
+        }),
+        OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(true),
+            cumulative_gas_used: 63_000,
+            logs: Vec::new(),
+        }),
+        OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(true),
+            cumulative_gas_used: 84_000,
+            logs: Vec::new(),
+        }),
+    ];
+    for i in 4..10usize {
+        p1_txs.push((
+            make_op_tx(0, TxKind::Call(ordinary_to), U256::from(5u64)),
+            Address::repeat_byte(u8::try_from(i.saturating_add(40)).unwrap_or(40)),
+        ));
+        p1_receipts.push(OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(true),
+            cumulative_gas_used: u64::try_from(i.saturating_add(1))
+                .unwrap_or(1)
+                .saturating_mul(21_000),
+            logs: Vec::new(),
+        }));
+    }
+
+    let p1_blk = make_op_block(300, B256::repeat_byte(0x01), 1_794_000_300, p1_txs);
+    let p1_chain = RethChain::new(
+        vec![p1_blk],
+        ExecutionOutcome::new(BundleState::default(), vec![p1_receipts], 300, Vec::new()),
+        BTreeMap::new(),
+    );
+
+    let full_trs = extract_op_block_transitions(&p1_chain).expect("full");
+    let lazy_trs = extract_op_block_transitions_for_watch(&p1_chain, Some(&watch)).expect("lazy");
+    let full_tr = full_trs.first().expect("full tr");
+    let lazy_tr = lazy_trs.first().expect("lazy tr");
+
+    for idx in 0..=3usize {
+        assert!(
+            lazy_tr
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|t| !t.raw_eip2718.is_empty()),
+            "P1 #1 (OP): prefix tx {idx} must be encoded"
+        );
+    }
+    for idx in 4..10usize {
+        assert!(
+            lazy_tr
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|t| t.raw_eip2718.is_empty()),
+            "P1 #1 (OP): tail tx {idx} must remain empty"
+        );
+    }
+
+    let mut snap = OfflineWitnessSnapshot::new();
+    snap.insert_eoa(funder_a, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_eoa(sender_b, tiny_eth, 0);
+    snap.insert_eoa(reverter_c, one_eth, 0);
+    snap.insert_eoa(other_d, one_eth, 0);
+    let parent_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+        snap,
+        WitnessMissPolicy::AllowEmptyAccountLookup,
+    ));
+
+    let extractor = ThreeChannelExtractor::new(Chain::Optimism);
+    let full_res = extractor
+        .extract_block(
+            &full_tr.frame,
+            full_tr.diff.as_ref(),
+            &watch,
+            Some(&parent_reader),
+        )
+        .expect("full extract");
+    let lazy_res = extractor
+        .extract_block(
+            &lazy_tr.frame,
+            lazy_tr.diff.as_ref(),
+            &watch,
+            Some(&parent_reader),
+        )
+        .expect("lazy extract");
+    assert_eq!(lazy_res.ch3_admitted, full_res.ch3_admitted);
+    assert_eq!(lazy_res.ch3_admitted.len(), 1);
+    assert_eq!(lazy_res.ch3_traces.len(), 1);
+    let lazy_trace = lazy_res.ch3_traces.first().expect("lazy trace");
+    let full_trace = full_res.ch3_traces.first().expect("full trace");
+    assert_eq!(lazy_trace.tx_index, 3);
+    assert!(
+        lazy_trace.succeeded,
+        "OP custody tx 3 must succeed using ETH funded by non-watched sender A's tx 0"
+    );
+    assert_eq!(lazy_trace.gas_used, full_trace.gas_used);
+    assert_eq!(lazy_trace.state_delta, full_trace.state_delta);
+
+    // === P1 #2: Contract creation at tx 0 + 38 ordinary successes + custody tx at index 39 ===
+    let mut p2_txs = Vec::with_capacity(55);
+    let mut p2_receipts = Vec::with_capacity(55);
+    for i in 0..55usize {
+        let sender = Address::repeat_byte(u8::try_from(i.saturating_add(1)).unwrap_or(1));
+        let kind = if i == 0 {
+            TxKind::Create
+        } else if i == 39 {
+            TxKind::Call(watched_vault)
+        } else {
+            TxKind::Call(ordinary_to)
+        };
+        p2_txs.push((make_op_tx(0, kind, U256::from(1u64)), sender));
+        p2_receipts.push(OpReceipt::Legacy(Receipt {
+            status: alloy_consensus::Eip658Value::Eip658(true),
+            cumulative_gas_used: u64::try_from(i.saturating_add(1))
+                .unwrap_or(1)
+                .saturating_mul(21_000),
+            logs: Vec::new(),
+        }));
+    }
+    let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+    let codehash = keccak256(&code);
+    let mut p2_bundle = BundleState::default();
+    p2_bundle.contracts.insert(
+        codehash,
+        revm::bytecode::Bytecode::new_raw(Bytes::clone(&code)),
+    );
+    p2_bundle.state.insert(
+        deployed_addr,
+        BundleAccount::new(
+            None,
+            Some(AccountInfo::new(
+                U256::ZERO,
+                1,
+                codehash,
+                revm::bytecode::Bytecode::default(),
+            )),
+            RevmHashMap::default(),
+            AccountStatus::InMemoryChange,
+        ),
+    );
+    let p2_blk = make_op_block(301, B256::repeat_byte(0x02), 1_794_000_302, p2_txs);
+    let p2_chain = RethChain::new(
+        vec![p2_blk],
+        ExecutionOutcome::new(p2_bundle, vec![p2_receipts], 301, Vec::new()),
+        BTreeMap::new(),
+    );
+
+    let p2_transitions =
+        extract_op_block_transitions_for_watch(&p2_chain, Some(&watch)).expect("p2");
+    let p2_transition = p2_transitions.first().expect("p2 tr");
+    for idx in 0..=39usize {
+        assert!(
+            p2_transition
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|t| !t.raw_eip2718.is_empty()),
+            "P1 #2 (OP): prefix tx {idx} (0..=39) must be encoded"
+        );
+    }
+    for idx in 40..55usize {
+        assert!(
+            p2_transition
+                .frame
+                .transactions
+                .get(idx)
+                .is_some_and(|t| t.raw_eip2718.is_empty()),
+            "P1 #2 (OP): tail tx {idx} must remain empty"
+        );
+    }
+    let p2_extract = extractor
+        .extract_block(
+            &p2_transition.frame,
+            p2_transition.diff.as_ref(),
+            &watch,
+            None,
+        )
+        .expect("p2 extract");
+    assert!(p2_extract.ch3_admitted.iter().any(|c| {
+        c.tx_index == 39 && c.reason == Channel3TriggerReason::CustodyOrBridgeDeepWrapper
+    }));
+
+    // === Zero-candidate block -> 0 txs encoded ===
+    let z_txs: Vec<_> = (0..40usize)
+        .map(|i| {
+            (
+                make_op_tx(0, TxKind::Call(ordinary_to), U256::from(1u64)),
+                Address::repeat_byte(u8::try_from(i.saturating_add(1)).unwrap_or(1)),
+            )
+        })
+        .collect();
+    let z_receipts: Vec<_> = (0..40u64)
+        .map(|i| {
+            OpReceipt::Legacy(Receipt {
+                status: alloy_consensus::Eip658Value::Eip658(true),
+                cumulative_gas_used: (i + 1) * 21_000,
+                logs: Vec::new(),
+            })
+        })
+        .collect();
+    let z_blk = make_op_block(302, B256::repeat_byte(0x03), 1_794_000_304, z_txs);
+    let z_chain = RethChain::new(
+        vec![z_blk],
+        ExecutionOutcome::new(BundleState::default(), vec![z_receipts], 302, Vec::new()),
+        BTreeMap::new(),
+    );
+    let zero_transitions =
+        extract_op_block_transitions_for_watch(&z_chain, Some(&watch)).expect("zero");
+    assert!(
+        zero_transitions
+            .first()
+            .expect("z tr")
+            .frame
+            .transactions
+            .iter()
+            .all(|t| t.raw_eip2718.is_empty()),
+        "OP zero-candidate block must encode 0 txs"
+    );
 }
