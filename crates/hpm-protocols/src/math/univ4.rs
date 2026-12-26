@@ -6,10 +6,8 @@
 //! - Hook-policy-guarded exact CLMM swap dispatch.
 
 use alloy_primitives::{Address, B256, I256, U256, keccak256};
-use alloy_sol_types::SolValue;
 use hpm_pool_state::{HookPolicy, SingletonVariant, UniV4PoolKey};
 
-use crate::abi::uniswap_v4 as v4_abi;
 use crate::error::ProtocolError;
 use crate::math::clmm::{
     ClmmFeeSplit, ClmmPoolView, ClmmSwapQuote, ComputePostTick, PreparedClmmQ96, SwapDirection,
@@ -129,7 +127,14 @@ pub struct AllowlistedHookEntry {
     pub codehash: B256,
 }
 
+const UINT24_MAX: u32 = 0x00FF_FFFF;
+const INT24_MIN: i32 = -(1 << 23);
+const INT24_MAX: i32 = (1 << 23) - 1;
+
 /// Computes canonical Uniswap v4 `PoolId = keccak256(abi.encode(PoolKey))`.
+///
+/// Encodes the five static 32-byte ABI words directly into a stack `[u8; 160]` buffer with
+/// exact two's-complement `int24` sign extension when `tick_spacing < 0` (zero heap allocations).
 ///
 /// # Errors
 ///
@@ -143,19 +148,39 @@ pub fn compute_pool_id(key: &UniV4PoolKey) -> Result<B256, ProtocolError> {
             "Uniswap v4 PoolKey requires currency0 < currency1",
         ));
     }
-    let fee_u24 = alloy_primitives::Uint::<24, 1>::try_from(key.fee)
-        .map_err(|_| ProtocolError::InvalidParameters("Uniswap v4 fee exceeds uint24"))?;
-    let tick_i24 = alloy_primitives::Signed::<24, 1>::try_from(key.tick_spacing)
-        .map_err(|_| ProtocolError::InvalidParameters("Uniswap v4 tickSpacing exceeds int24"))?;
+    if key.fee > UINT24_MAX {
+        return Err(ProtocolError::InvalidParameters(
+            "Uniswap v4 fee exceeds uint24",
+        ));
+    }
+    if !(INT24_MIN..=INT24_MAX).contains(&key.tick_spacing) {
+        return Err(ProtocolError::InvalidParameters(
+            "Uniswap v4 tickSpacing exceeds int24",
+        ));
+    }
 
-    let sol_key = v4_abi::PoolKey {
-        currency0: c0,
-        currency1: c1,
-        fee: fee_u24,
-        tickSpacing: tick_i24,
-        hooks: key.hooks.to_address(),
-    };
-    Ok(keccak256(sol_key.abi_encode()))
+    let mut encoded = [0u8; 160];
+    if let Some(dst) = encoded.get_mut(12..32) {
+        dst.copy_from_slice(c0.as_slice());
+    }
+    if let Some(dst) = encoded.get_mut(44..64) {
+        dst.copy_from_slice(c1.as_slice());
+    }
+    if let Some(dst) = encoded.get_mut(92..96) {
+        dst.copy_from_slice(&key.fee.to_be_bytes());
+    }
+    if key.tick_spacing < 0
+        && let Some(dst) = encoded.get_mut(96..124)
+    {
+        dst.fill(0xFF);
+    }
+    if let Some(dst) = encoded.get_mut(124..128) {
+        dst.copy_from_slice(&key.tick_spacing.to_be_bytes());
+    }
+    if let Some(dst) = encoded.get_mut(140..160) {
+        dst.copy_from_slice(key.hooks.to_address().as_slice());
+    }
+    Ok(keccak256(encoded))
 }
 
 /// Returns `true` iff `key` involves native ETH (`Currency(Address::ZERO)`).
@@ -451,5 +476,148 @@ fn sign_extend_i32_to_u256(val: i32) -> U256 {
     } else {
         let mag = U256::from(val.unsigned_abs());
         U256::ZERO.wrapping_sub(mag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_sol_types::SolValue as _;
+    use hpm_pool_state::AddressBytes;
+
+    use crate::abi::uniswap_v4 as v4_abi;
+
+    #[test]
+    fn compute_pool_id_matches_sol_abi_encode_across_negative_zero_and_positive_tick_spacings()
+    -> Result<(), String> {
+        let currency_pairs: &[([u8; 20], [u8; 20], [u8; 20])] = &[
+            ([0x00; 20], [0x01; 20], [0x00; 20]),
+            ([0x11; 20], [0x22; 20], [0xAA; 20]),
+            (
+                [
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                ],
+                [0xFF; 20],
+                [
+                    0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55,
+                    0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+                ],
+            ),
+        ];
+        let tick_spacings: &[i32] = &[
+            INT24_MIN, -887_272, -200, -60, -10, -1, 0, 1, 10, 60, 200, 887_272, INT24_MAX,
+        ];
+        let fees: &[u32] = &[0, 100, 500, 3_000, 10_000, DYNAMIC_FEE_FLAG, UINT24_MAX];
+
+        for &(c0, c1, hooks) in currency_pairs {
+            for &tick_spacing in tick_spacings {
+                for &fee in fees {
+                    let key = UniV4PoolKey {
+                        currency0: AddressBytes(c0),
+                        currency1: AddressBytes(c1),
+                        fee,
+                        tick_spacing,
+                        hooks: AddressBytes(hooks),
+                    };
+                    let got = compute_pool_id(&key).map_err(|e| {
+                        format!("compute_pool_id failed for ts={tick_spacing}: {e}")
+                    })?;
+
+                    let fee_u24 = alloy_primitives::Uint::<24, 1>::try_from(fee)
+                        .map_err(|e| format!("uint24({fee}): {e}"))?;
+                    let tick_i24 = alloy_primitives::Signed::<24, 1>::try_from(tick_spacing)
+                        .map_err(|e| format!("int24({tick_spacing}): {e}"))?;
+                    let sol_key = v4_abi::PoolKey {
+                        currency0: Address::from(c0),
+                        currency1: Address::from(c1),
+                        fee: fee_u24,
+                        tickSpacing: tick_i24,
+                        hooks: Address::from(hooks),
+                    };
+                    let expected = keccak256(sol_key.abi_encode());
+                    if got != expected {
+                        return Err(format!(
+                            "PoolId mismatch for fee={fee} tick_spacing={tick_spacing}: got {got}, expected {expected}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compute_pool_id_rejects_out_of_bounds_int24_uint24_and_unordered_currencies()
+    -> Result<(), String> {
+        let base_key = UniV4PoolKey {
+            currency0: AddressBytes([0x01; 20]),
+            currency1: AddressBytes([0x02; 20]),
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: AddressBytes([0x00; 20]),
+        };
+
+        for &bad_tick in &[i32::MIN, INT24_MIN - 1, INT24_MAX + 1, i32::MAX] {
+            let key = UniV4PoolKey {
+                tick_spacing: bad_tick,
+                ..base_key
+            };
+            if alloy_primitives::Signed::<24, 1>::try_from(bad_tick).is_ok() {
+                return Err(format!("expected {bad_tick} to be out of int24 range"));
+            }
+            if !matches!(
+                compute_pool_id(&key),
+                Err(ProtocolError::InvalidParameters(_))
+            ) {
+                return Err(format!(
+                    "expected InvalidParameters for out-of-range tick_spacing={bad_tick}"
+                ));
+            }
+        }
+
+        for &bad_fee in &[UINT24_MAX + 1, u32::MAX] {
+            let key = UniV4PoolKey {
+                fee: bad_fee,
+                ..base_key
+            };
+            if !matches!(
+                compute_pool_id(&key),
+                Err(ProtocolError::InvalidParameters(_))
+            ) {
+                return Err(format!(
+                    "expected InvalidParameters for out-of-range fee={bad_fee}"
+                ));
+            }
+        }
+
+        let unordered = UniV4PoolKey {
+            currency0: AddressBytes([0x02; 20]),
+            currency1: AddressBytes([0x01; 20]),
+            ..base_key
+        };
+        if !matches!(
+            compute_pool_id(&unordered),
+            Err(ProtocolError::InvalidParameters(_))
+        ) {
+            return Err(String::from(
+                "expected InvalidParameters for currency0 > currency1",
+            ));
+        }
+
+        let equal = UniV4PoolKey {
+            currency0: AddressBytes([0x02; 20]),
+            currency1: AddressBytes([0x02; 20]),
+            ..base_key
+        };
+        if !matches!(
+            compute_pool_id(&equal),
+            Err(ProtocolError::InvalidParameters(_))
+        ) {
+            return Err(String::from(
+                "expected InvalidParameters for currency0 == currency1",
+            ));
+        }
+        Ok(())
     }
 }
