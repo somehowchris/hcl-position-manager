@@ -3088,3 +3088,320 @@ fn r3_ci_fallback_bytecodes_decode_and_match_canonical_guard_codehash() {
         "R3-CI: embedded MockERC20 fallback bytecode must be non-empty"
     );
 }
+
+#[test]
+fn advance_cross_chain_sagas_batches_verification_and_commits_atomically_with_isolation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let saga_store = Arc::new(
+        CrossChainSagaStore::open(tmp.path().join("batch_sagas.redb")).expect("open saga store"),
+    );
+
+    let spoke_pool = address!("0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64");
+    let dst_asset = AssetId::erc20(Chain::Base, TOKEN_ADDR);
+    let delivered = U256::from(1_000_000_000_000_000_000u128);
+    let arrived_block: u64 = 55_000;
+    let arrival_hdr = base_header(arrived_block, 0xD1);
+
+    let saga_ok = B256::repeat_byte(0x61);
+    let saga_dup_loser = B256::repeat_byte(0x62);
+    let saga_pending = B256::repeat_byte(0x63);
+    let saga_timeout = B256::repeat_byte(0x64);
+    let saga_mismatch = B256::repeat_byte(0x65);
+
+    let specs = [
+        (
+            saga_ok,
+            BoundaryId(101),
+            501u32,
+            arrival_hdr.timestamp + 3_600,
+        ),
+        (
+            saga_dup_loser,
+            BoundaryId(101),
+            501u32,
+            arrival_hdr.timestamp + 3_600,
+        ),
+        (
+            saga_pending,
+            BoundaryId(102),
+            502u32,
+            arrival_hdr.timestamp + 3_600,
+        ),
+        (
+            saga_timeout,
+            BoundaryId(103),
+            503u32,
+            arrival_hdr.timestamp + 5,
+        ),
+        (
+            saga_mismatch,
+            BoundaryId(104),
+            504u32,
+            arrival_hdr.timestamp + 3_600,
+        ),
+    ];
+
+    let create_reqs: Vec<CreateSagaRequest> = specs
+        .iter()
+        .map(|&(sid, bid, dep_id, deadline)| CreateSagaRequest {
+            saga_id: sid,
+            boundary_id: bid,
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: SENDER,
+            recipient: SENDER,
+            expected_src_emitter: SRC_SPOKE_POOL,
+            expected_dst_asset: dst_asset,
+            expected_dst_emitter: spoke_pool,
+            expected_source_bridge_id: Some(SourceBridgeCorrelationId::AcrossDepositId(
+                U256::from(dep_id),
+            )),
+            amount_in: delivered,
+            min_amount_out: delivered,
+            fill_deadline_unix_secs: deadline,
+            sla_timeout_unix_secs: deadline + 3_600,
+            now_unix_secs: arrival_hdr.timestamp,
+        })
+        .collect();
+    let _ = saga_store
+        .create_sagas_batch(&create_reqs)
+        .expect("create_sagas_batch");
+
+    for &(sid, _, dep_id, _) in &specs {
+        let _ = saga_store
+            .record_source_broadcasted(
+                sid,
+                SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0x55)),
+                    approval_expires_at_unix_secs: arrival_hdr.timestamp + 600,
+                    source_nonce_lease_digest: B256::repeat_byte(0x56),
+                    source_tx_hash: B256::repeat_byte(0x57),
+                    now_unix_secs: arrival_hdr.timestamp + 1,
+                },
+            )
+            .expect("broadcast");
+        confirm_across_source_via_mock_rpc(
+            &saga_store,
+            sid,
+            dep_id,
+            TOKEN_ADDR,
+            delivered,
+            25_000_000,
+            B256::repeat_byte(0x58),
+            arrival_hdr.timestamp + 2,
+        );
+    }
+
+    // Spawn a mock destination RPC serving ONLY deposit 501 (so saga_ok wins CAS,
+    // saga_dup_loser is DuplicateSuperseded, saga_pending stays Pending, saga_timeout enters
+    // TimeoutReconcile, and saga_mismatch fails request validation cleanly before RPC!).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind dst mock rpc");
+    let port = listener.local_addr().expect("addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let fill_501 = FilledV3Relay {
+        inputToken: TOKEN_ADDR,
+        outputToken: TOKEN_ADDR,
+        inputAmount: delivered,
+        outputAmount: delivered,
+        repaymentChainId: U256::from(1u64),
+        originChainId: U256::from(1u64),
+        depositId: 501,
+        fillDeadline: u32::try_from(arrival_hdr.timestamp + 3_600).expect("deadline u32"),
+        exclusivityDeadline: 0,
+        exclusiveRelayer: Address::ZERO,
+        relayer: SENDER,
+        depositor: SENDER,
+        recipient: SENDER,
+        message: AlloyBytes::new(),
+        relayExecutionInfo: V3RelayExecutionEventInfo {
+            updatedRecipient: Address::ZERO,
+            updatedMessage: AlloyBytes::new(),
+            updatedOutputAmount: U256::ZERO,
+            fillType: 0,
+        },
+    }
+    .encode_log_data();
+    let log_501 = serde_json::json!({
+        "address": format!("{spoke_pool:#x}"),
+        "topics": fill_501.topics().iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+        "data": format!("0x{}", hex::encode(fill_501.data.as_ref())),
+        "blockHash": format!("{:#x}", arrival_hdr.block_hash),
+        "blockNumber": format!("0x{:x}", arrival_hdr.block_number),
+        "transactionHash": format!("{:#x}", B256::repeat_byte(0x94)),
+        "transactionIndex": "0x0",
+        "logIndex": "0x0",
+        "removed": false
+    });
+    let blk_num_hex = format!("0x{:x}", arrival_hdr.block_number);
+    let blk_hash_hex = format!("{:#x}", arrival_hdr.block_hash);
+    let parent_hex = format!("{:#x}", arrival_hdr.parent_hash);
+    let state_hex = format!("{:#x}", arrival_hdr.state_root);
+    let ts_hex = format!("0x{:x}", arrival_hdr.timestamp);
+    let bal_hex = format!("0x{:064x}", delivered * U256::from(2u64));
+
+    let srv = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = vec![0u8; 32_768];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+            let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+            let req: serde_json::Value =
+                serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
+            let id = req
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
+            let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            let result = match method {
+                "eth_getBlockByNumber" | "eth_getBlockByHash" => serde_json::json!({
+                    "number": blk_num_hex,
+                    "hash": blk_hash_hex,
+                    "parentHash": parent_hex,
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": state_hex,
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": ts_hex,
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }),
+                "eth_getLogs" => serde_json::json!([log_501]),
+                "eth_call" => serde_json::json!(bal_hex),
+                _ => serde_json::json!(null),
+            };
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        Chain::Base,
+        Url::parse(&format!("http://127.0.0.1:{port}")).expect("url"),
+    );
+    let erpc = Arc::new(
+        ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                endpoints,
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("cfg"),
+        )
+        .expect("erpc"),
+    );
+    let mut config = RuntimeConfig::strict_defaults(AssetId::native(Chain::Base)).expect("cfg");
+    config.mandate.max_slippage_bps = Bps::new(500).expect("500 bps");
+    let runtime = HpmRuntime::new(config, load_workspace_registry())
+        .with_erpc(erpc)
+        .with_saga_store(Arc::clone(&saga_store));
+
+    let window = ArrivalScanWindow {
+        from_block: arrived_block,
+        to_block: arrived_block + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let mk_adv = |sid: B256, dep_id: u64| AdvanceSagaRequest {
+        saga_id: sid,
+        arrival_request: ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset,
+            recipient: SENDER,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::AcrossV3 {
+                spoke_pool,
+                deposit_id: U256::from(dep_id),
+            },
+        },
+        scan_window: window,
+        now_unix_secs: arrival_hdr.timestamp + 20,
+        post_async_resim: None,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let outcomes = rt
+        .block_on(runtime.advance_cross_chain_sagas(vec![
+            mk_adv(saga_ok, 501),
+            mk_adv(saga_dup_loser, 501),
+            mk_adv(saga_pending, 502),
+            mk_adv(saga_timeout, 503),
+            mk_adv(saga_mismatch, 999), // mismatched deposit_id isolated cleanly!
+        ]))
+        .expect("advance_cross_chain_sagas");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    assert_eq!(outcomes.len(), 5);
+    assert!(
+        matches!(
+            outcomes[0],
+            Ok(SagaAdvanceOutcome::CreditReservedRequiresFreshResim { .. })
+        ),
+        "saga_ok must reserve credit: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(
+            outcomes[1],
+            Ok(SagaAdvanceOutcome::DuplicateSuperseded { winner_saga_id, .. })
+                if winner_saga_id == saga_ok
+        ),
+        "competing saga_dup_loser must be superseded by saga_ok in same batch commit: {:?}",
+        outcomes[1]
+    );
+    assert!(
+        matches!(outcomes[2], Ok(SagaAdvanceOutcome::Pending { .. })),
+        "saga_pending stays Pending: {:?}",
+        outcomes[2]
+    );
+    assert!(
+        matches!(outcomes[3], Ok(SagaAdvanceOutcome::TimeoutReconcile { .. })),
+        "saga_timeout transitions to TimeoutReconcile: {:?}",
+        outcomes[3]
+    );
+    assert!(
+        matches!(outcomes[4], Err(RuntimeError::Bridge(_))),
+        "mismatched saga_mismatch fails closed without tainting siblings: {:?}",
+        outcomes[4]
+    );
+    saga_store
+        .verify_store_invariants()
+        .expect("store invariants pass after batched runtime advancement");
+}

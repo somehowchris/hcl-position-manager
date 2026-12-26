@@ -27,12 +27,13 @@ use hpm_bridge::{
     OP_STACK_SEVEN_DAY_CHALLENGE_SECS, PreAsyncDecision, PreAsyncEligibilityChecks,
     PreconditionStatus, RELAY_ROUTER, RefundCheckOutcome, RefundSemantics,
     RefundVerificationRequest, ReservationCasOutcome, STARGATE_V2_USDC_BASE,
-    SUPERCHAIN_TOKEN_BRIDGE_PREDEPLOY, SagaState, SourceBridgeCorrelationId, SourceBroadcastRecord,
-    StargateTransportMode, SubmissionClaimVerificationQuery, VerifiedArrival,
-    VerifiedSourceConfirmation, canonical_wrapped_native, ccip_chain_selector, cctp_domain,
-    compute_relay_erc20_v3_data_hash, encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces,
-    encode_erc20_transfer, evaluate_pre_async_admission, hyperlane_domain, layerzero_eid,
-    net_chain_local_bridge_demand, select_best_bridge_quote, validate_arrival_request_against_saga,
+    SUPERCHAIN_TOKEN_BRIDGE_PREDEPLOY, SagaBatchWriteOp, SagaBatchWriteResult, SagaState,
+    SourceBridgeCorrelationId, SourceBroadcastRecord, StargateTransportMode,
+    SubmissionClaimVerificationQuery, VerifiedArrival, VerifiedSourceConfirmation,
+    canonical_wrapped_native, ccip_chain_selector, cctp_domain, compute_relay_erc20_v3_data_hash,
+    encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces, encode_erc20_transfer,
+    evaluate_pre_async_admission, hyperlane_domain, layerzero_eid, net_chain_local_bridge_demand,
+    select_best_bridge_quote, validate_arrival_request_against_saga,
 };
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, BlockRef, BorrowAuthority, BoundaryId, Bps, Chain,
@@ -8909,4 +8910,1395 @@ async fn acquire_submission_claims_batch_commits_atomically_and_rolls_back_all_o
     store
         .verify_store_invariants()
         .expect("store invariants pass after atomic batch acquisition");
+}
+
+// ============================================================================
+// 10WH Wave 2: Differential ArrivalVerifier::verify_arrivals, Fault Isolation,
+// O(1) SAGA_BY_BOUNDARY_TABLE Lookups & Batched Durability::Immediate Writes
+// ============================================================================
+
+fn assert_arrival_result_bit_identical(
+    label: &str,
+    batched: &Result<ArrivalCheckOutcome, BridgeError>,
+    sequential: &Result<ArrivalCheckOutcome, BridgeError>,
+) {
+    match (batched, sequential) {
+        (Ok(b), Ok(s)) => assert_eq!(b, s, "{label}: Ok outcomes must be 100% bit-identical"),
+        (Err(b), Err(s)) => {
+            assert_eq!(
+                b.diag_code(),
+                s.diag_code(),
+                "{label}: Err DiagCode must match (batched={b:?}, sequential={s:?})"
+            );
+            assert_eq!(
+                b.to_string(),
+                s.to_string(),
+                "{label}: Err display must match (batched={b:?}, sequential={s:?})"
+            );
+        }
+        (b, s) => assert_eq!(
+            b.is_ok(),
+            s.is_ok(),
+            "{label}: Ok/Err mismatch: batched={b:?}, sequential={s:?}"
+        ),
+    }
+}
+
+struct DifferentialRpcConfig {
+    finalized_number: u64,
+    safe_number: u64,
+    block_hashes: BTreeMap<u64, B256>,
+    logs: Vec<(Address, Vec<B256>, u64, Value)>,
+    eth_call_responses: BTreeMap<(Address, String), Vec<u8>>,
+    support_multicall3: bool,
+    fail_on_call_numbers: BTreeSet<usize>,
+    fail_on_eth_call_keys: BTreeSet<(Address, String)>,
+    fail_on_log_scans: BTreeSet<(Address, u64, u64)>,
+    http_calls: AtomicUsize,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "local JSON-RPC test fixture supporting eth_getLogs, eth_call, Multicall3, and deterministic fault injection"
+)]
+async fn spawn_differential_rpc(cfg: Arc<DifferentialRpcConfig>) -> Result<Url, String> {
+    use alloy_sol_types::SolCall;
+    use hpm_rpc::multicall::{MULTICALL3_ADDRESS, Result3, aggregate3Call, getEthBalanceCall};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("addr failed: {e}"))?
+        .port();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&cfg);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 262_144];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                let call_num = st.http_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = parsed
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let resp = if st.fail_on_call_numbers.contains(&call_num) {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32099, "message": "injected fault on call" }
+                    })
+                } else {
+                    match method {
+                        "eth_getBlockByNumber" => {
+                            let tag = params
+                                .first()
+                                .and_then(Value::as_str)
+                                .unwrap_or("finalized");
+                            let num = match tag {
+                                "finalized" => st.finalized_number,
+                                "safe" => st.safe_number,
+                                hex_num => {
+                                    u64::from_str_radix(hex_num.trim_start_matches("0x"), 16)
+                                        .unwrap_or(st.finalized_number)
+                                }
+                            };
+                            let hash = st.block_hashes.get(&num).copied().unwrap_or(B256::ZERO);
+                            if hash.is_zero() {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": mock_block_json(num, hash) })
+                            }
+                        }
+                        "eth_getBlockByHash" => {
+                            let hash_str = params.first().and_then(Value::as_str).unwrap_or("");
+                            let requested = hash_str.parse::<B256>().unwrap_or(B256::ZERO);
+                            let found = st
+                                .block_hashes
+                                .iter()
+                                .find(|&(_, &h)| h == requested)
+                                .map(|(&num, &h)| mock_block_json(num, h));
+                            found.map_or_else(
+                                || json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
+                                |blk| json!({ "jsonrpc": "2.0", "id": id, "result": blk }),
+                            )
+                        }
+                        "eth_getLogs" => {
+                            let filter = params.first().cloned().unwrap_or_else(|| json!({}));
+                            let from_b = filter
+                                .get("fromBlock")
+                                .and_then(Value::as_str)
+                                .and_then(|s| {
+                                    u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+                                })
+                                .unwrap_or(0);
+                            let to_b = filter
+                                .get("toBlock")
+                                .and_then(Value::as_str)
+                                .and_then(|s| {
+                                    u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+                                })
+                                .unwrap_or(u64::MAX);
+                            let want_addrs: Option<Vec<Address>> =
+                                filter.get("address").and_then(|v| {
+                                    v.as_str()
+                                        .and_then(|s| s.parse::<Address>().ok())
+                                        .map(|a| vec![a])
+                                        .or_else(|| {
+                                            v.as_array().map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(Value::as_str)
+                                                    .filter_map(|s| s.parse::<Address>().ok())
+                                                    .collect()
+                                            })
+                                        })
+                                });
+                            let should_fail_log_scan = want_addrs.as_ref().is_some_and(|addrs| {
+                                addrs.iter().any(|&addr| {
+                                    st.fail_on_log_scans.contains(&(addr, from_b, to_b))
+                                })
+                            });
+                            if should_fail_log_scan {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32097, "message": "injected targeted eth_getLogs failure" }
+                                })
+                            } else {
+                                let topic_filters: Vec<Option<Vec<B256>>> = filter
+                                    .get("topics")
+                                    .and_then(Value::as_array)
+                                    .map_or_default(|arr| {
+                                        arr.iter()
+                                            .map(|slot| {
+                                                if slot.is_null() {
+                                                    None
+                                                } else if let Some(s) = slot.as_str() {
+                                                    s.parse::<B256>().ok().map(|t| vec![t])
+                                                } else {
+                                                    slot.as_array().map(|opts| {
+                                                        opts.iter()
+                                                            .filter_map(Value::as_str)
+                                                            .filter_map(|s| s.parse::<B256>().ok())
+                                                            .collect()
+                                                    })
+                                                }
+                                            })
+                                            .collect()
+                                    });
+                                let out: Vec<Value> = st
+                                    .logs
+                                    .iter()
+                                    .filter(|(addr, topics, bn, _)| {
+                                        if *bn < from_b || *bn > to_b {
+                                            return false;
+                                        }
+                                        if let Some(ref addrs) = want_addrs
+                                            && !addrs.contains(addr)
+                                        {
+                                            return false;
+                                        }
+                                        for (pos, want_slot) in topic_filters.iter().enumerate() {
+                                            if let Some(vals) = want_slot
+                                                && topics.get(pos).is_none_or(|t| !vals.contains(t))
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    })
+                                    .map(|(_, _, _, raw)| raw.clone())
+                                    .collect();
+                                json!({ "jsonrpc": "2.0", "id": id, "result": out })
+                            }
+                        }
+                        "eth_call" => {
+                            let tx_obj = params.first().cloned().unwrap_or_else(|| json!({}));
+                            let to = tx_obj
+                                .get("to")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse::<Address>().ok())
+                                .unwrap_or(Address::ZERO);
+                            let input_hex = tx_obj
+                                .get("input")
+                                .or_else(|| tx_obj.get("data"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x")
+                                .to_ascii_lowercase();
+                            let selector = input_hex.get(..10).unwrap_or("").to_owned();
+                            if st.fail_on_eth_call_keys.contains(&(to, input_hex.clone())) {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32098, "message": "injected per-saga eth_call failure" }
+                                })
+                            } else if to == MULTICALL3_ADDRESS && st.support_multicall3 {
+                                let raw_in = hex::decode(input_hex.trim_start_matches("0x"))
+                                    .unwrap_or_default();
+                                if let Ok(decoded) = aggregate3Call::abi_decode(&raw_in) {
+                                    let mut mc_res = Vec::with_capacity(decoded.calls.len());
+                                    for call in decoded.calls {
+                                        let sub_hex =
+                                            format!("0x{}", hex::encode(call.callData.as_ref()));
+                                        let sub_sel = sub_hex.get(..10).unwrap_or("").to_owned();
+                                        if st
+                                            .fail_on_eth_call_keys
+                                            .contains(&(call.target, sub_hex.clone()))
+                                        {
+                                            mc_res.push(Result3 {
+                                                success: false,
+                                                returnData: AlloyBytes::new(),
+                                            });
+                                        } else if call.target == MULTICALL3_ADDRESS
+                                            && getEthBalanceCall::abi_decode(call.callData.as_ref())
+                                                .is_ok()
+                                        {
+                                            mc_res.push(Result3 {
+                                                success: true,
+                                                returnData: AlloyBytes::from(
+                                                    U256::from(10_000_000_000_000_000_000u128)
+                                                        .abi_encode(),
+                                                ),
+                                            });
+                                        } else {
+                                            let ret = st
+                                                .eth_call_responses
+                                                .get(&(call.target, sub_hex))
+                                                .or_else(|| {
+                                                    st.eth_call_responses
+                                                        .get(&(call.target, sub_sel))
+                                                })
+                                                .cloned()
+                                                .unwrap_or_else(|| vec![0u8; 32]);
+                                            mc_res.push(Result3 {
+                                                success: true,
+                                                returnData: AlloyBytes::from(ret),
+                                            });
+                                        }
+                                    }
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": format!("0x{}", hex::encode(mc_res.abi_encode()))
+                                    })
+                                } else {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": format!("0x{}", "00".repeat(32)) })
+                                }
+                            } else {
+                                let ret = st
+                                    .eth_call_responses
+                                    .get(&(to, input_hex))
+                                    .or_else(|| st.eth_call_responses.get(&(to, selector)))
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![0u8; 32]);
+                                json!({ "jsonrpc": "2.0", "id": id, "result": format!("0x{}", hex::encode(ret)) })
+                            }
+                        }
+                        "eth_getBalance" => {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": "0x8ac7230489e80000" })
+                        }
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("unsupported {method}") }
+                        }),
+                    }
+                };
+                let payload = resp.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive CCTP v2 differential parity test covering 8 scenarios with and without Multicall3"
+)]
+async fn verify_arrivals_differential_parity_cctp_v2_all_cases_with_and_without_multicall3() {
+    let blk_fin = 50_000u64;
+    let blk_unfin = 50_020u64;
+    let blk_reorg = 50_005u64;
+    let hash_fin = B256::repeat_byte(0xA1);
+    let hash_unfin = B256::repeat_byte(0xA2);
+    let hash_reorg_evicted = B256::repeat_byte(0xA3);
+    let hash_reorg_live = B256::repeat_byte(0xA4);
+
+    let mut block_hashes = BTreeMap::new();
+    block_hashes.insert(blk_fin, hash_fin);
+    block_hashes.insert(blk_fin + 10, B256::repeat_byte(0xFF));
+    block_hashes.insert(blk_unfin, hash_unfin);
+    block_hashes.insert(blk_reorg, hash_reorg_live);
+
+    let amt_a = U256::from(2_000_000u64);
+    let amt_b = U256::from(3_500_000u64);
+    let amt_unfin = U256::from(1_500_000u64);
+    let wrong_rcpt = address!("9999999999999999999999999999999999999999");
+
+    let nonce_a = B256::repeat_byte(0x11);
+    let nonce_b = B256::repeat_byte(0x12);
+    let nonce_forged_rcpt = B256::repeat_byte(0x13);
+    let nonce_unused_storage = B256::repeat_byte(0x14);
+    let nonce_pending = B256::repeat_byte(0x15);
+    let nonce_dup = B256::repeat_byte(0x16);
+    let nonce_unfin = B256::repeat_byte(0x17);
+    let nonce_reorg = B256::repeat_byte(0x18);
+
+    let mut logs: Vec<(Address, Vec<B256>, u64, Value)> = Vec::new();
+    let mut push_log =
+        |emitter: Address, topics: &[B256], data: &[u8], bh: B256, bn: u64, tx: B256, idx: u64| {
+            let raw = make_rpc_log(emitter, topics, data, bh, bn, tx, idx);
+            logs.push((emitter, topics.to_vec(), bn, raw));
+        };
+
+    // Multi-log batched tx: Call 1 (nonce_a, amt_a) + Call 2 (nonce_b, amt_b) in SAME tx!
+    let tx_batched = B256::repeat_byte(0xB1);
+    for (idx_base, (nonce, amt)) in [(0u64, (nonce_a, amt_a)), (2u64, (nonce_b, amt_b))] {
+        let mint = MintAndWithdraw {
+            mintRecipient: TEST_RECIPIENT,
+            amount: amt,
+            mintToken: USDC_BASE,
+            feeCollected: U256::ZERO,
+        }
+        .encode_log_data();
+        let msg = MessageReceived {
+            caller: TEST_SENDER,
+            sourceDomain: cctp_domain(Chain::EthereumMainnet),
+            nonce,
+            sender: TEST_SENDER.into_word(),
+            finalityThresholdExecuted: 1_000,
+            messageBody: AlloyBytes::new(),
+        }
+        .encode_log_data();
+        push_log(
+            CCTP_V2_TOKEN_MESSENGER,
+            mint.topics(),
+            mint.data.as_ref(),
+            hash_fin,
+            blk_fin,
+            tx_batched,
+            idx_base,
+        );
+        push_log(
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            msg.topics(),
+            msg.data.as_ref(),
+            hash_fin,
+            blk_fin,
+            tx_batched,
+            idx_base + 1,
+        );
+    }
+
+    // Forged/mismatched recipient tx
+    let tx_forged = B256::repeat_byte(0xB2);
+    let mint_forged = MintAndWithdraw {
+        mintRecipient: wrong_rcpt,
+        amount: amt_a,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    let msg_forged = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: nonce_forged_rcpt,
+        sender: TEST_SENDER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    push_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_forged.topics(),
+        mint_forged.data.as_ref(),
+        hash_fin,
+        blk_fin,
+        tx_forged,
+        10,
+    );
+    push_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_forged.topics(),
+        msg_forged.data.as_ref(),
+        hash_fin,
+        blk_fin,
+        tx_forged,
+        11,
+    );
+
+    // Valid logs but usedNonces == 0
+    let tx_unused = B256::repeat_byte(0xB3);
+    let mint_unused = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: amt_a,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    let msg_unused = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: nonce_unused_storage,
+        sender: TEST_SENDER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    push_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_unused.topics(),
+        mint_unused.data.as_ref(),
+        hash_fin,
+        blk_fin,
+        tx_unused,
+        20,
+    );
+    push_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_unused.topics(),
+        msg_unused.data.as_ref(),
+        hash_fin,
+        blk_fin,
+        tx_unused,
+        21,
+    );
+
+    // Duplicate identical nonce in same block -> ambiguous fail-closed!
+    for (k, tx_byte) in [(30u64, 0xB4u8), (32u64, 0xB5u8)] {
+        let msg_dup = MessageReceived {
+            caller: TEST_SENDER,
+            sourceDomain: cctp_domain(Chain::EthereumMainnet),
+            nonce: nonce_dup,
+            sender: TEST_SENDER.into_word(),
+            finalityThresholdExecuted: 1_000,
+            messageBody: AlloyBytes::new(),
+        }
+        .encode_log_data();
+        push_log(
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            msg_dup.topics(),
+            msg_dup.data.as_ref(),
+            hash_fin,
+            blk_fin,
+            B256::repeat_byte(tx_byte),
+            k,
+        );
+    }
+
+    // Unfinalized fill (blk_unfin > finalized_number = blk_fin + 10)
+    let tx_unfin = B256::repeat_byte(0xB6);
+    let mint_unfin = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: amt_unfin,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    let msg_unfin = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: nonce_unfin,
+        sender: TEST_SENDER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    push_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_unfin.topics(),
+        mint_unfin.data.as_ref(),
+        hash_unfin,
+        blk_unfin,
+        tx_unfin,
+        0,
+    );
+    push_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_unfin.topics(),
+        msg_unfin.data.as_ref(),
+        hash_unfin,
+        blk_unfin,
+        tx_unfin,
+        1,
+    );
+
+    // Reorged fill (block hash evicted!)
+    let tx_reorg = B256::repeat_byte(0xB7);
+    let mint_reorg = MintAndWithdraw {
+        mintRecipient: TEST_RECIPIENT,
+        amount: amt_a,
+        mintToken: USDC_BASE,
+        feeCollected: U256::ZERO,
+    }
+    .encode_log_data();
+    let msg_reorg = MessageReceived {
+        caller: TEST_SENDER,
+        sourceDomain: cctp_domain(Chain::EthereumMainnet),
+        nonce: nonce_reorg,
+        sender: TEST_SENDER.into_word(),
+        finalityThresholdExecuted: 1_000,
+        messageBody: AlloyBytes::new(),
+    }
+    .encode_log_data();
+    push_log(
+        CCTP_V2_TOKEN_MESSENGER,
+        mint_reorg.topics(),
+        mint_reorg.data.as_ref(),
+        hash_reorg_evicted,
+        blk_reorg,
+        tx_reorg,
+        0,
+    );
+    push_log(
+        CCTP_V2_MESSAGE_TRANSMITTER,
+        msg_reorg.topics(),
+        msg_reorg.data.as_ref(),
+        hash_reorg_evicted,
+        blk_reorg,
+        tx_reorg,
+        1,
+    );
+
+    let mut eth_call_responses: BTreeMap<(Address, String), Vec<u8>> = BTreeMap::new();
+    for nonce in [
+        nonce_a,
+        nonce_b,
+        nonce_forged_rcpt,
+        nonce_unfin,
+        nonce_reorg,
+    ] {
+        let cd = format!("0x{}", hex::encode(encode_cctp_v2_used_nonces(nonce)));
+        eth_call_responses.insert(
+            (CCTP_V2_MESSAGE_TRANSMITTER, cd),
+            U256::from(1u64).abi_encode(),
+        );
+    }
+    // nonce_unused_storage returns 0!
+    let unused_cd = format!(
+        "0x{}",
+        hex::encode(encode_cctp_v2_used_nonces(nonce_unused_storage))
+    );
+    eth_call_responses.insert(
+        (CCTP_V2_MESSAGE_TRANSMITTER, unused_cd),
+        U256::ZERO.abi_encode(),
+    );
+    eth_call_responses.insert(
+        (USDC_BASE, selector_hex("balanceOf(address)")),
+        U256::from(10_000_000u64).abi_encode(),
+    );
+
+    let window = ArrivalScanWindow {
+        from_block: blk_fin,
+        to_block: blk_unfin,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let mk_req = |nonce: B256, min_out: U256| {
+        (
+            ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                recipient: TEST_RECIPIENT,
+                min_amount_out: min_out,
+                probe: ArrivalProtocolProbe::CctpV2 {
+                    message_transmitter: CCTP_V2_MESSAGE_TRANSMITTER,
+                    token_messenger: CCTP_V2_TOKEN_MESSENGER,
+                    nonce,
+                },
+            },
+            window,
+        )
+    };
+    let batch = vec![
+        mk_req(nonce_a, U256::from(1_900_000u64)),
+        mk_req(nonce_b, U256::from(3_400_000u64)),
+        mk_req(nonce_forged_rcpt, U256::from(1_000_000u64)),
+        mk_req(nonce_unused_storage, U256::from(1_000_000u64)),
+        mk_req(nonce_pending, U256::from(1_000_000u64)),
+        mk_req(nonce_dup, U256::from(1_000_000u64)),
+        mk_req(nonce_unfin, U256::from(1_400_000u64)),
+        mk_req(nonce_reorg, U256::from(1_000_000u64)),
+    ];
+
+    for support_multicall3 in [true, false] {
+        let cfg = Arc::new(DifferentialRpcConfig {
+            finalized_number: blk_fin + 10,
+            safe_number: blk_fin + 10,
+            block_hashes: block_hashes.clone(),
+            logs: logs.clone(),
+            eth_call_responses: eth_call_responses.clone(),
+            support_multicall3,
+            fail_on_call_numbers: BTreeSet::new(),
+            fail_on_eth_call_keys: BTreeSet::new(),
+            fail_on_log_scans: BTreeSet::new(),
+            http_calls: AtomicUsize::new(0),
+        });
+        let url = spawn_differential_rpc(Arc::clone(&cfg))
+            .await
+            .expect("spawn diff rpc");
+        let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+        let verifier = ArrivalVerifier::new(&erpc);
+
+        let batched = verifier.verify_arrivals(&batch).await;
+        let mut sequential = Vec::with_capacity(batch.len());
+        for (req, win) in &batch {
+            sequential.push(verifier.verify_arrival(req, win).await);
+        }
+
+        assert_eq!(batched.len(), sequential.len());
+        for (i, (b, s)) in batched.iter().zip(sequential.iter()).enumerate() {
+            assert_arrival_result_bit_identical(
+                &format!("cctp_v2 case {i} multicall3={support_multicall3}"),
+                b,
+                s,
+            );
+        }
+        assert!(matches!(
+            batched.first(),
+            Some(Ok(ArrivalCheckOutcome::Finalized(a))) if a.delivered_amount() == amt_a
+        ));
+        assert!(matches!(
+            batched.get(1),
+            Some(Ok(ArrivalCheckOutcome::Finalized(a))) if a.delivered_amount() == amt_b
+        ));
+        assert!(matches!(
+            batched.get(2),
+            Some(Err(BridgeError::ArrivalVerificationFailed { .. }))
+        ));
+        assert!(matches!(
+            batched.get(3),
+            Some(Err(BridgeError::ArrivalVerificationFailed { .. }))
+        ));
+        assert!(matches!(
+            batched.get(4),
+            Some(Ok(ArrivalCheckOutcome::Pending))
+        ));
+        assert!(matches!(
+            batched.get(5),
+            Some(Err(BridgeError::ArrivalVerificationFailed { .. }))
+        ));
+        assert!(matches!(
+            batched.get(6),
+            Some(Ok(ArrivalCheckOutcome::ObservedUnfinalized(a))) if a.delivered_amount() == amt_unfin
+        ));
+        assert!(matches!(
+            batched.get(7),
+            Some(Ok(ArrivalCheckOutcome::Reorged { evicted_block_hash })) if *evicted_block_hash == hash_reorg_evicted
+        ));
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression test covering wide-window coalesced CCTP v2 scan with targeted mint-log RPC faults and differential parity"
+)]
+async fn verify_arrivals_cctp_v2_wide_window_targeted_mint_log_fault_preserves_rpc_error() {
+    let blk_ok = 50_000u64;
+    let blk_fail_1 = blk_ok + hpm_rpc::DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS + 500;
+    let blk_fail_2 = blk_fail_1 + hpm_rpc::DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS + 500;
+    let blk_finalized = blk_fail_2 + 200;
+
+    let hash_ok = B256::repeat_byte(0xD1);
+    let hash_fail_1 = B256::repeat_byte(0xD2);
+    let hash_fail_2 = B256::repeat_byte(0xD3);
+
+    let mut block_hashes = BTreeMap::new();
+    block_hashes.insert(blk_ok, hash_ok);
+    block_hashes.insert(blk_fail_1, hash_fail_1);
+    block_hashes.insert(blk_fail_2, hash_fail_2);
+    block_hashes.insert(blk_finalized, B256::repeat_byte(0xDF));
+
+    let amt_ok = U256::from(2_500_000u64);
+    let nonce_ok = B256::repeat_byte(0x61);
+    let nonce_fail_1 = B256::repeat_byte(0x62);
+    let nonce_fail_2 = B256::repeat_byte(0x63);
+
+    let mut logs: Vec<(Address, Vec<B256>, u64, Value)> = Vec::new();
+    for (nonce, bh, bn, tx_byte) in [
+        (nonce_ok, hash_ok, blk_ok, 0x71u8),
+        (nonce_fail_1, hash_fail_1, blk_fail_1, 0x72u8),
+        (nonce_fail_2, hash_fail_2, blk_fail_2, 0x73u8),
+    ] {
+        let tx = B256::repeat_byte(tx_byte);
+        let mint = MintAndWithdraw {
+            mintRecipient: TEST_RECIPIENT,
+            amount: amt_ok,
+            mintToken: USDC_BASE,
+            feeCollected: U256::ZERO,
+        }
+        .encode_log_data();
+        let msg = MessageReceived {
+            caller: TEST_SENDER,
+            sourceDomain: cctp_domain(Chain::EthereumMainnet),
+            nonce,
+            sender: TEST_SENDER.into_word(),
+            finalityThresholdExecuted: 1_000,
+            messageBody: AlloyBytes::new(),
+        }
+        .encode_log_data();
+        logs.push((
+            CCTP_V2_TOKEN_MESSENGER,
+            mint.topics().to_vec(),
+            bn,
+            make_rpc_log(
+                CCTP_V2_TOKEN_MESSENGER,
+                mint.topics(),
+                mint.data.as_ref(),
+                bh,
+                bn,
+                tx,
+                0,
+            ),
+        ));
+        logs.push((
+            CCTP_V2_MESSAGE_TRANSMITTER,
+            msg.topics().to_vec(),
+            bn,
+            make_rpc_log(
+                CCTP_V2_MESSAGE_TRANSMITTER,
+                msg.topics(),
+                msg.data.as_ref(),
+                bh,
+                bn,
+                tx,
+                1,
+            ),
+        ));
+    }
+
+    let mut eth_call_responses: BTreeMap<(Address, String), Vec<u8>> = BTreeMap::new();
+    for nonce in [nonce_ok, nonce_fail_1, nonce_fail_2] {
+        let cd = format!("0x{}", hex::encode(encode_cctp_v2_used_nonces(nonce)));
+        eth_call_responses.insert(
+            (CCTP_V2_MESSAGE_TRANSMITTER, cd),
+            U256::from(1u64).abi_encode(),
+        );
+    }
+    eth_call_responses.insert(
+        (USDC_BASE, selector_hex("balanceOf(address)")),
+        U256::from(10_000_000u64).abi_encode(),
+    );
+
+    // Inject targeted RPC failures ONLY for the single-block MintAndWithdraw fetches of sagas 1 & 2.
+    let mut fail_on_log_scans = BTreeSet::new();
+    let _ = fail_on_log_scans.insert((CCTP_V2_TOKEN_MESSENGER, blk_fail_1, blk_fail_1));
+    let _ = fail_on_log_scans.insert((CCTP_V2_TOKEN_MESSENGER, blk_fail_2, blk_fail_2));
+
+    let cfg = Arc::new(DifferentialRpcConfig {
+        finalized_number: blk_finalized,
+        safe_number: blk_finalized,
+        block_hashes,
+        logs,
+        eth_call_responses,
+        support_multicall3: true,
+        fail_on_call_numbers: BTreeSet::new(),
+        fail_on_eth_call_keys: BTreeSet::new(),
+        fail_on_log_scans,
+        http_calls: AtomicUsize::new(0),
+    });
+    let url = spawn_differential_rpc(Arc::clone(&cfg))
+        .await
+        .expect("spawn wide-window cctp rpc");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+
+    // Coalesced scan window strictly exceeds DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS so targeted
+    // per-matched-block MintAndWithdraw fetches run instead of Wave-1 speculative scans.
+    let wide_window = ArrivalScanWindow {
+        from_block: blk_ok,
+        to_block: blk_fail_2 + 100,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    assert!(
+        wide_window.to_block - wide_window.from_block > hpm_rpc::DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS
+    );
+    let mk_req = |nonce: B256| {
+        (
+            ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                recipient: TEST_RECIPIENT,
+                min_amount_out: U256::from(2_000_000u64),
+                probe: ArrivalProtocolProbe::CctpV2 {
+                    message_transmitter: CCTP_V2_MESSAGE_TRANSMITTER,
+                    token_messenger: CCTP_V2_TOKEN_MESSENGER,
+                    nonce,
+                },
+            },
+            wide_window,
+        )
+    };
+    let batch = vec![mk_req(nonce_ok), mk_req(nonce_fail_1), mk_req(nonce_fail_2)];
+
+    let batched = verifier.verify_arrivals(&batch).await;
+    let mut sequential = Vec::with_capacity(batch.len());
+    for (req, win) in &batch {
+        sequential.push(verifier.verify_arrival(req, win).await);
+    }
+
+    assert_eq!(batched.len(), 3);
+    assert!(
+        matches!(
+            batched.first(),
+            Some(Ok(ArrivalCheckOutcome::Finalized(a))) if a.delivered_amount() == amt_ok
+        ),
+        "healthy saga 0 must succeed despite sibling targeted mint-log failures: {:?}",
+        batched.first()
+    );
+    for failed_pos in [1usize, 2usize] {
+        let err = batched
+            .get(failed_pos)
+            .and_then(|res| res.as_ref().err())
+            .expect("failed targeted mint-log member must return Err");
+        assert!(
+            matches!(err, BridgeError::Rpc(_)),
+            "saga {failed_pos} must preserve BridgeError::Rpc (not ArrivalVerificationFailed/E7003): {err:?}"
+        );
+        assert_ne!(
+            err.diag_code(),
+            DiagCode::E7003,
+            "saga {failed_pos} must not overwrite RPC error with E7003"
+        );
+    }
+    for (i, (b, s)) in batched.iter().zip(sequential.iter()).enumerate() {
+        assert_arrival_result_bit_identical(
+            &format!("wide-window cctp targeted mint-log fault case {i}"),
+            b,
+            s,
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive AcrossV3 differential parity and shared-RPC fault isolation test"
+)]
+async fn verify_arrivals_differential_parity_across_v3_and_partial_fault_isolation() {
+    let blk_num = 60_000u64;
+    let blk_hash = B256::repeat_byte(0xC1);
+    let mut block_hashes = BTreeMap::new();
+    block_hashes.insert(blk_num, blk_hash);
+    block_hashes.insert(blk_num + 10, B256::repeat_byte(0xCF));
+
+    let rcpt_ok = TEST_RECIPIENT;
+    let rcpt_fault = address!("3333333333333333333333333333333333333333");
+    let rcpt_wrong = address!("4444444444444444444444444444444444444444");
+    let delivered = U256::from(5_000_000u64);
+
+    let mut logs: Vec<(Address, Vec<B256>, u64, Value)> = Vec::new();
+    let mut push_across = |dep_id: u64, rcpt: Address, amt: U256, idx: u64| {
+        let ev = FilledRelay {
+            inputToken: USDC_ETH.into_word(),
+            outputToken: USDC_BASE.into_word(),
+            inputAmount: U256::from(5_010_000u64),
+            outputAmount: amt,
+            repaymentChainId: U256::from(1u64),
+            originChainId: U256::from(1u64),
+            depositId: U256::from(dep_id),
+            fillDeadline: 1_800_000_000,
+            exclusivityDeadline: 0,
+            exclusiveRelayer: B256::ZERO,
+            relayer: TEST_SENDER.into_word(),
+            depositor: TEST_SENDER.into_word(),
+            recipient: rcpt.into_word(),
+            messageHash: B256::ZERO,
+            relayExecutionInfo: TestRelayExecInfo {
+                updatedRecipient: B256::ZERO,
+                updatedMessageHash: B256::ZERO,
+                updatedOutputAmount: U256::ZERO,
+                fillType: 0,
+            },
+        }
+        .encode_log_data();
+        let raw = make_rpc_log(
+            ACROSS_V3_SPOKEPOOL_BASE,
+            ev.topics(),
+            ev.data.as_ref(),
+            blk_hash,
+            blk_num,
+            B256::repeat_byte(u8::try_from(dep_id).unwrap_or(1)),
+            idx,
+        );
+        logs.push((ACROSS_V3_SPOKEPOOL_BASE, ev.topics().to_vec(), blk_num, raw));
+    };
+
+    push_across(1, rcpt_ok, delivered, 0); // valid
+    push_across(2, rcpt_wrong, delivered, 1); // recipient mismatch
+    push_across(3, rcpt_ok, U256::from(1_000_000u64), 2); // under-delivery (< 4_900_000)
+    push_across(4, rcpt_fault, delivered, 3); // balanceOf eth_call injected fault!
+    push_across(5, rcpt_ok, delivered, 4); // valid sibling after fault
+
+    let mut eth_call_responses: BTreeMap<(Address, String), Vec<u8>> = BTreeMap::new();
+    let bal_ok_cd = format!(
+        "0x{}",
+        hex::encode(hpm_bridge::encode_erc20_balance_of(rcpt_ok))
+    );
+    eth_call_responses.insert(
+        (USDC_BASE, bal_ok_cd),
+        U256::from(20_000_000u64).abi_encode(),
+    );
+
+    let bal_fault_cd = format!(
+        "0x{}",
+        hex::encode(hpm_bridge::encode_erc20_balance_of(rcpt_fault))
+    );
+    let mut fail_eth_calls = BTreeSet::new();
+    let _ = fail_eth_calls.insert((USDC_BASE, bal_fault_cd));
+
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let mk_across = |dep_id: u64, rcpt: Address| {
+        (
+            ArrivalVerificationRequest {
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+                recipient: rcpt,
+                min_amount_out: U256::from(4_900_000u64),
+                probe: ArrivalProtocolProbe::AcrossV3 {
+                    spoke_pool: ACROSS_V3_SPOKEPOOL_BASE,
+                    deposit_id: U256::from(dep_id),
+                },
+            },
+            window,
+        )
+    };
+
+    let batch = vec![
+        mk_across(1, rcpt_ok),
+        mk_across(2, rcpt_ok),    // log has rcpt_wrong -> recipient mismatch
+        mk_across(3, rcpt_ok),    // under-delivery
+        mk_across(4, rcpt_fault), // RPC eth_call failure isolated to index 3!
+        mk_across(5, rcpt_ok),    // valid sibling must still succeed!
+        mk_across(99, rcpt_ok),   // pending
+    ];
+
+    // Part A: Differential parity with deterministic per-saga RPC fault (with & without Multicall3)
+    for support_multicall3 in [true, false] {
+        let cfg = Arc::new(DifferentialRpcConfig {
+            finalized_number: blk_num + 10,
+            safe_number: blk_num + 10,
+            block_hashes: block_hashes.clone(),
+            logs: logs.clone(),
+            eth_call_responses: eth_call_responses.clone(),
+            support_multicall3,
+            fail_on_call_numbers: BTreeSet::new(),
+            fail_on_eth_call_keys: fail_eth_calls.clone(),
+            fail_on_log_scans: BTreeSet::new(),
+            http_calls: AtomicUsize::new(0),
+        });
+        let url = spawn_differential_rpc(Arc::clone(&cfg))
+            .await
+            .expect("spawn rpc");
+        let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+        let verifier = ArrivalVerifier::new(&erpc);
+
+        let batched = verifier.verify_arrivals(&batch).await;
+        let mut sequential = Vec::with_capacity(batch.len());
+        for (req, win) in &batch {
+            sequential.push(verifier.verify_arrival(req, win).await);
+        }
+        for (i, (b, s)) in batched.iter().zip(sequential.iter()).enumerate() {
+            assert_arrival_result_bit_identical(
+                &format!("across_v3 case {i} multicall3={support_multicall3}"),
+                b,
+                s,
+            );
+        }
+        assert!(matches!(
+            batched.first(),
+            Some(Ok(ArrivalCheckOutcome::Finalized(_)))
+        ));
+        assert!(matches!(
+            batched.get(1),
+            Some(Err(BridgeError::ArrivalVerificationFailed { .. }))
+        ));
+        assert!(matches!(
+            batched.get(2),
+            Some(Err(BridgeError::ArrivalVerificationFailed { .. }))
+        ));
+        assert!(matches!(batched.get(3), Some(Err(BridgeError::Rpc(_)))));
+        assert!(matches!(
+            batched.get(4),
+            Some(Ok(ArrivalCheckOutcome::Finalized(_)))
+        ));
+        assert!(matches!(
+            batched.get(5),
+            Some(Ok(ArrivalCheckOutcome::Pending))
+        ));
+    }
+
+    // Part B: Fault on shared Wave 1 RPC call #2 triggers isolated per-saga recovery so healthy
+    // siblings STILL succeed cleanly!
+    let mut fail_calls = BTreeSet::new();
+    let _ = fail_calls.insert(2usize);
+    let cfg_shared_fault = Arc::new(DifferentialRpcConfig {
+        finalized_number: blk_num + 10,
+        safe_number: blk_num + 10,
+        block_hashes,
+        logs,
+        eth_call_responses,
+        support_multicall3: true,
+        fail_on_call_numbers: fail_calls,
+        fail_on_eth_call_keys: fail_eth_calls,
+        fail_on_log_scans: BTreeSet::new(),
+        http_calls: AtomicUsize::new(0),
+    });
+    let url_sf = spawn_differential_rpc(Arc::clone(&cfg_shared_fault))
+        .await
+        .expect("spawn shared-fault rpc");
+    let erpc_sf = build_bridge_erpc(Chain::Base, url_sf).expect("erpc");
+    let batched_sf = ArrivalVerifier::new(&erpc_sf).verify_arrivals(&batch).await;
+    assert!(
+        matches!(
+            batched_sf.first(),
+            Some(Ok(ArrivalCheckOutcome::Finalized(_)))
+        ),
+        "healthy saga 0 must recover via isolated fallback when shared Wave-1 RPC faults"
+    );
+    assert!(
+        matches!(
+            batched_sf.get(4),
+            Some(Ok(ArrivalCheckOutcome::Finalized(_)))
+        ),
+        "healthy saga 4 must recover via isolated fallback when shared Wave-1 RPC faults"
+    );
+    assert!(
+        matches!(batched_sf.get(3), Some(Err(BridgeError::Rpc(_)))),
+        "faulted saga 3 must remain isolated as Err(Rpc)"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive O(1) boundary lookup parity and batched Durability::Immediate store invariant test"
+)]
+async fn saga_store_o1_boundary_lookup_parity_and_batched_immediate_write_invariants() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("batch_and_boundary_parity.redb");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn rpc");
+    let store = CrossChainSagaStore::open(&db_path).expect("open store");
+
+    // 1. Atomic create_sagas_batch (50 sagas in ONE Durability::Immediate commit)
+    let mut create_reqs = Vec::new();
+    for i in 0..50u32 {
+        let mut sid = [0u8; 32];
+        sid[0] = 0xE1;
+        sid[28..32].copy_from_slice(&(i + 1).to_be_bytes());
+        create_reqs.push(CreateSagaRequest {
+            saga_id: B256::from(sid),
+            boundary_id: BoundaryId((i % 10) + 1),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+            expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000_000u64),
+            min_amount_out: U256::from(9_900_000u64),
+            fill_deadline_unix_secs: 2_000,
+            sla_timeout_unix_secs: 4_000,
+            now_unix_secs: 1_000,
+        });
+    }
+    let created = store
+        .create_sagas_batch(&create_reqs)
+        .expect("create_sagas_batch");
+    assert_eq!(created.len(), 50);
+    store
+        .verify_store_invariants()
+        .expect("invariants pass after create_sagas_batch");
+
+    // 2. Atomic rollback: execute_batch_immediate with one invalid op MUST roll back ALL ops!
+    let s0 = created.first().expect("created[0]").saga_id;
+    let s1 = created.get(1).expect("created[1]").saga_id;
+    let bad_atomic = store.execute_batch_immediate(&[
+        SagaBatchWriteOp::RecordSourceBroadcasted {
+            saga_id: s0,
+            info: SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x41)),
+                approval_expires_at_unix_secs: 5_000,
+                source_nonce_lease_digest: B256::repeat_byte(0x42),
+                source_tx_hash: B256::repeat_byte(0x43),
+                now_unix_secs: 1_010,
+            },
+        },
+        SagaBatchWriteOp::RecordDestReorged {
+            saga_id: s1, // illegal from Created!
+            evicted_dst_block_hash: B256::repeat_byte(0x44),
+            now_unix_secs: 1_010,
+        },
+    ]);
+    assert!(bad_atomic.is_err(), "atomic batch must reject illegal op");
+    assert_eq!(
+        store.load_saga(s0).expect("load").expect("exists").state,
+        SagaState::Created,
+        "atomic batch rollback must leave s0 untouched in Created"
+    );
+    store
+        .verify_store_invariants()
+        .expect("invariants pass after atomic rollback");
+
+    // 3. Isolated batch: execute_batch_isolated_immediate commits healthy ops & isolates invalid ops!
+    let iso = store
+        .execute_batch_isolated_immediate(&[
+            SagaBatchWriteOp::RecordSourceBroadcasted {
+                saga_id: s0,
+                info: SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0x41)),
+                    approval_expires_at_unix_secs: 5_000,
+                    source_nonce_lease_digest: B256::repeat_byte(0x42),
+                    source_tx_hash: B256::repeat_byte(0x43),
+                    now_unix_secs: 1_010,
+                },
+            },
+            SagaBatchWriteOp::RecordDestReorged {
+                saga_id: s1,
+                evicted_dst_block_hash: B256::repeat_byte(0x44),
+                now_unix_secs: 1_010,
+            },
+            SagaBatchWriteOp::RecordSourceBroadcasted {
+                saga_id: s1,
+                info: SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0x45)),
+                    approval_expires_at_unix_secs: 5_000,
+                    source_nonce_lease_digest: B256::repeat_byte(0x46),
+                    source_tx_hash: B256::repeat_byte(0x47),
+                    now_unix_secs: 1_010,
+                },
+            },
+            SagaBatchWriteOp::RecordSourceFailed {
+                saga_id: s1,
+                reason: std::borrow::Cow::Borrowed("reverted in batch"),
+                now_unix_secs: 1_015,
+            },
+        ])
+        .expect("isolated batch commits");
+    assert!(
+        iso.first().is_some_and(Result::is_ok),
+        "s0 broadcast succeeds"
+    );
+    assert!(
+        iso.get(1).is_some_and(Result::is_err),
+        "illegal s1 DestReorged isolated"
+    );
+    assert!(
+        iso.get(2).is_some_and(Result::is_ok),
+        "s1 broadcast succeeds"
+    );
+    assert!(
+        matches!(iso.get(3), Some(Ok(SagaBatchWriteResult { saga, .. })) if saga.state == SagaState::SourceFailed),
+        "s1 transitions to terminal SourceFailed in same commit"
+    );
+    store
+        .verify_store_invariants()
+        .expect("invariants pass after isolated batch");
+
+    // 4. Global receipt_res CAS inside ONE batched Durability::Immediate commit (AtMostOnceReservation!)
+    let spend = U256::from(9_900_000u64);
+    let wave_55 = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 55, 1).expect("wave 55");
+    let exec_55 = wave_55.attestation.execution_id();
+    let approved_55 = setup_m2_approved_saga(&rpc, &store, 55, 63_920_000, exec_55, spend)
+        .await
+        .expect("approved 55");
+    let approved_56 = setup_m2_approved_saga(&rpc, &store, 56, 63_920_001, exec_55, spend)
+        .await
+        .expect("approved 56");
+
+    // Competing two sagas sharing the exact same deposit_id finalized in ONE batch commit!
+    let comp_a = rpc
+        .create_and_confirm_saga(
+            &store,
+            88,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+        )
+        .await
+        .expect("comp_a");
+    let comp_a_rec = store.load_saga(comp_a).expect("load").expect("exists");
+    let comp_b = B256::repeat_byte(0xF9);
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id: comp_b,
+            boundary_id: BoundaryId(88),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: comp_a_rec.src_chain,
+            dst_chain: comp_a_rec.dst_chain,
+            sender: comp_a_rec.sender,
+            recipient: comp_a_rec.recipient,
+            expected_src_emitter: comp_a_rec.expected_src_emitter,
+            expected_dst_asset: comp_a_rec.expected_dst_asset,
+            expected_dst_emitter: comp_a_rec.expected_dst_emitter,
+            expected_source_bridge_id: comp_a_rec.expected_source_bridge_id,
+            amount_in: comp_a_rec.amount_in,
+            min_amount_out: comp_a_rec.min_amount_out,
+            fill_deadline_unix_secs: comp_a_rec.fill_deadline_unix_secs,
+            sla_timeout_unix_secs: comp_a_rec.sla_timeout_unix_secs,
+            now_unix_secs: 1_000,
+        })
+        .expect("create comp_b");
+    let _ = store
+        .record_source_broadcasted(
+            comp_b,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(B256::repeat_byte(0x71)),
+                approval_expires_at_unix_secs: 5_000,
+                source_nonce_lease_digest: B256::repeat_byte(0x72),
+                source_tx_hash: comp_a_rec.source_tx_hash.expect("src tx"),
+                now_unix_secs: 1_001,
+            },
+        )
+        .expect("bcast comp_b");
+    let conf_b = ArrivalVerifier::new(&rpc.erpc)
+        .verify_source_tx_confirmation(&store, comp_b, 1_002)
+        .await
+        .expect("verify comp_b");
+    let _ = store
+        .record_source_confirmed(&conf_b)
+        .expect("confirm comp_b");
+    let arrival_88 = rpc
+        .mint_arrival(
+            comp_a_rec.expected_source_bridge_id.expect("corr"),
+            63_920_010,
+            B256::repeat_byte(0xAA),
+            B256::repeat_byte(0xAB),
+            0,
+            U256::from(9_950_000u64),
+            ArrivalTestFinality::Finalized,
+        )
+        .await
+        .expect("mint arrival 88");
+
+    let cas_batch = store
+        .execute_batch_immediate(&[
+            SagaBatchWriteOp::FinalizeAndReserveCredit {
+                saga_id: comp_a,
+                arrival: &arrival_88,
+                now_unix_secs: 1_050,
+            },
+            SagaBatchWriteOp::FinalizeAndReserveCredit {
+                saga_id: comp_b,
+                arrival: &arrival_88,
+                now_unix_secs: 1_050,
+            },
+        ])
+        .expect("competing CAS batch");
+    assert!(matches!(
+        cas_batch.first().and_then(|r| r.reservation.as_ref()),
+        Some(ReservationCasOutcome::Reserved(_))
+    ));
+    assert!(matches!(
+        cas_batch.get(1).and_then(|r| r.reservation.as_ref()),
+        Some(ReservationCasOutcome::SupersededBy { winner_saga_id }) if *winner_saga_id == comp_a
+    ));
+    store
+        .verify_store_invariants()
+        .expect("invariants pass after competing CAS batch");
+
+    // 5. O(1) SAGA_BY_BOUNDARY_TABLE lookup bit-for-bit parity vs list_active_sagas() filter!
+    let all_active = store.list_active_sagas().expect("list_active_sagas");
+    for bid_num in 1u32..=100u32 {
+        let bid = BoundaryId(bid_num);
+        let mut expected: Vec<B256> = all_active
+            .iter()
+            .filter(|s| s.boundary_id == bid)
+            .map(|s| s.saga_id)
+            .collect();
+        expected.sort_unstable();
+
+        let mut indexed: Vec<B256> = store
+            .list_active_sagas_for_boundary(bid)
+            .expect("list_active_sagas_for_boundary")
+            .into_iter()
+            .map(|s| s.saga_id)
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(
+            indexed, expected,
+            "O(1) boundary index must match list_active_sagas() filter bit-for-bit for {bid:?}"
+        );
+
+        let expected_approved: Vec<B256> = all_active
+            .iter()
+            .filter(|s| s.boundary_id == bid && s.state == SagaState::PostAsyncApproved)
+            .map(|s| s.saga_id)
+            .collect();
+        let indexed_approved = store.find_unique_approved_saga_for_boundary(bid);
+        if expected_approved.len() == 1 {
+            assert_eq!(
+                indexed_approved.expect("unique approved").saga_id,
+                *expected_approved.first().expect("expected_approved[0]")
+            );
+        } else {
+            assert!(
+                matches!(indexed_approved, Err(BridgeError::ApprovalInvalid { .. })),
+                "non-unique approved boundary {bid:?} must return ApprovalInvalid"
+            );
+        }
+    }
+
+    let multi = store
+        .load_unique_approved_sagas_for_boundaries(&[BoundaryId(55), BoundaryId(56)])
+        .expect("load_unique_approved_sagas_for_boundaries");
+    assert_eq!(multi.first().expect("multi[0]").saga_id, approved_55);
+    assert_eq!(multi.get(1).expect("multi[1]").saga_id, approved_56);
+
+    // Batched submission claim acquire + release in single Durability::Immediate commits!
+    let claims = store
+        .acquire_submission_claims_batch(
+            &[
+                (BoundaryId(55), wave_55.attestation),
+                (BoundaryId(56), wave_55.attestation),
+            ],
+            1_125,
+        )
+        .expect("acquire_submission_claims_batch");
+    assert_eq!(claims.len(), 2);
+    store
+        .verify_store_invariants()
+        .expect("invariants pass after batch claim acquire");
+    store
+        .release_submission_claims_batch(claims)
+        .expect("release_submission_claims_batch");
+    store
+        .verify_store_invariants()
+        .expect("invariants pass after batch claim release");
 }

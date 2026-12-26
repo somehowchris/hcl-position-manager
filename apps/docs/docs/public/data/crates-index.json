@@ -231,9 +231,9 @@
       "name": "hpm-bridge",
       "public_api_counts": {
         "consts": 23,
-        "enums": 17,
+        "enums": 18,
         "functions": 90,
-        "structs": 47,
+        "structs": 48,
         "traits": 0,
         "type_aliases": 0
       },
