@@ -2137,6 +2137,7 @@ impl NotificationRateLimiter {
             });
             self.rebuild_ts_expiry_queue();
             self.rebuild_correlation_expiry_queue();
+            self.last_prune_unix_ms = now_unix_ms;
             return;
         }
         self.last_prune_unix_ms = now_unix_ms;
@@ -3241,6 +3242,215 @@ mod tests {
             matches!(d_expired, NotificationDecision::Deliver { .. }),
             "t2 inserted at backward timestamp 1_500_000 must expire after 30m cooldown"
         );
+    }
+
+    #[test]
+    fn rate_limiter_post_backward_jump_stays_on_fast_queue_path() {
+        let focus = FocusPolicy::default();
+
+        // Verify `last_prune_unix_ms` resets on backward jump so subsequent monotonically
+        // increasing timestamps stay on the fast queue-pruning path (no repeated `.retain()`
+        // or queue rebuilds while timestamps remain below the pre-jump high-water mark).
+        let mut fast_limiter = NotificationRateLimiter::new();
+        let _ = fast_limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::Silent,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("high-water"),
+                now_unix_ms: 10_000_000,
+            },
+            focus,
+        );
+        assert_eq!(fast_limiter.last_prune_unix_ms, 10_000_000);
+
+        // Clock jumps backward to 5_000_000.
+        let _ = fast_limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::Silent,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("back-jump"),
+                now_unix_ms: 5_000_000,
+            },
+            focus,
+        );
+        assert_eq!(
+            fast_limiter.last_prune_unix_ms, 5_000_000,
+            "backward clock jump must reset last_prune_unix_ms to the jumped timestamp"
+        );
+
+        // Insert a key twice at monotonic timestamps to create one in-window stale queue entry
+        // (`queue.len() == map.len() + 1`, well below the `2 * M + 64` compaction bound).
+        // If any subsequent monotonic `prune_expired` erroneously re-entered the backward-jump
+        // `.retain()` + `rebuild_*` branch, both queues would shrink back to `map.len()`.
+        fast_limiter.record_correlation("stale.corr", 5_001_000);
+        fast_limiter.record_correlation("stale.corr", 5_002_000);
+        fast_limiter.record_ts_last("stale.ts", 5_001_000);
+        fast_limiter.record_ts_last("stale.ts", 5_002_000);
+        assert_eq!(fast_limiter.correlation_windows.len(), 1);
+        assert_eq!(fast_limiter.correlation_expiry_queue.len(), 2);
+        assert_eq!(fast_limiter.ts_last_by_collapse.len(), 1);
+        assert_eq!(fast_limiter.ts_expiry_queue.len(), 2);
+
+        for step in 1u64..=80u64 {
+            let ts = 5_002_000 + step * 1_000; // 5_003_000 ..= 5_082_000 (all < 10_000_000)
+            let _ = fast_limiter.evaluate(
+                &NotificationCandidate {
+                    tier: NotificationTier::Silent,
+                    topic: PushTopicKind::Sentinel,
+                    collapse_id: format!("mono.{step}"),
+                    now_unix_ms: ts,
+                },
+                focus,
+            );
+            assert_eq!(
+                fast_limiter.last_prune_unix_ms, ts,
+                "monotonic timestamp below pre-jump watermark must advance last_prune_unix_ms at step={step}"
+            );
+            assert_eq!(
+                fast_limiter.correlation_expiry_queue.len(),
+                fast_limiter.correlation_windows.len() + 1,
+                "fast queue path must not rebuild correlation_expiry_queue at step={step}"
+            );
+            assert_eq!(
+                fast_limiter.ts_expiry_queue.len(),
+                fast_limiter.ts_last_by_collapse.len() + 1,
+                "fast queue path must not rebuild ts_expiry_queue at step={step}"
+            );
+        }
+
+        // At 5_091_000 the stale correlation entry (5_001_000) pops via the fast queue path while
+        // the fresh correlation entry (5_002_000) remains live, and the stale ts entry still waits
+        // for its 30m cooldown.
+        fast_limiter.prune_expired(5_091_000);
+        assert_eq!(fast_limiter.last_prune_unix_ms, 5_091_000);
+        assert_eq!(
+            fast_limiter
+                .correlation_windows
+                .get("stale.corr")
+                .map(|b| b.window_start_ms),
+            Some(5_002_000)
+        );
+        assert_eq!(fast_limiter.correlation_expiry_queue.len(), 1);
+        assert_eq!(fast_limiter.ts_expiry_queue.len(), 2);
+
+        // At 5_092_000 the fresh correlation entry expires via the fast queue path.
+        fast_limiter.prune_expired(5_092_000);
+        assert!(fast_limiter.correlation_windows.is_empty());
+        assert!(fast_limiter.correlation_expiry_queue.is_empty());
+    }
+
+    #[test]
+    fn rate_limiter_post_backward_jump_matches_full_scan_pruning() {
+        enum Op {
+            Prune(u64),
+            Corr(&'static str, u64),
+            Ts(&'static str, u64),
+        }
+
+        // Exact parity with full-scan `.retain()` pruning across backward clock jumps followed
+        // by monotonic bursts (both surviving pre-jump future keys and newly inserted keys).
+        let mut limiter = NotificationRateLimiter::new();
+        let mut ref_corr: BTreeMap<String, u64> = BTreeMap::new();
+        let mut ref_ts: BTreeMap<String, u64> = BTreeMap::new();
+
+        let ops = [
+            // Initial monotonic climb to 5_000_000.
+            Op::Corr("old_c", 3_800_000),
+            Op::Ts("old_t", 2_000_000),
+            Op::Corr("mid_c", 4_950_000),
+            Op::Ts("mid_t", 3_900_000),
+            Op::Corr("hi_c", 5_000_000),
+            Op::Ts("hi_t", 5_000_000),
+            // Backward jump to 4_000_000: expires old_c & old_t, retains mid_c/hi_c/mid_t/hi_t.
+            Op::Prune(4_000_000),
+            // Monotonic events strictly below pre-jump 5_000_000 watermark.
+            Op::Corr("post_a", 4_010_000),
+            Op::Ts("post_ta", 4_010_000),
+            Op::Corr("post_b", 4_050_000),
+            Op::Prune(4_099_999),          // post_a still live (89_999ms)
+            Op::Prune(4_100_000),          // post_a expires (90_000ms), post_b/mid_c/hi_c remain
+            Op::Corr("post_b", 4_120_000), // refresh post_b inside window
+            Op::Prune(4_140_000), // old post_b timestamp (4_050_000) expires, refreshed 4_120_000 stays
+            Op::Prune(4_210_000), // refreshed post_b expires
+            // Second backward jump followed by monotonic climb past pre-jump watermark.
+            Op::Prune(4_150_000),
+            Op::Corr("post_c", 4_200_000),
+            Op::Prune(4_290_000), // post_c expires
+            Op::Prune(5_039_999), // mid_c (4_950_000) still live (89_999ms)
+            Op::Prune(5_040_000), // mid_c expires, hi_c (5_000_000) still live
+            Op::Prune(5_090_000), // hi_c expires
+            Op::Prune(5_699_999), // mid_t (3_900_000) still live (1_799_999ms)
+            Op::Prune(5_700_000), // mid_t expires, post_ta (4_010_000) & hi_t (5_000_000) remain
+            Op::Prune(5_810_000), // post_ta expires, hi_t remains
+            Op::Prune(6_800_000), // hi_t expires
+        ];
+
+        for (idx, op) in ops.into_iter().enumerate() {
+            let ts = match op {
+                Op::Prune(t) => {
+                    limiter.prune_expired(t);
+                    t
+                }
+                Op::Corr(key, t) => {
+                    limiter.prune_expired(t);
+                    limiter.record_correlation(key, t);
+                    ref_corr.insert(String::from(key), t);
+                    t
+                }
+                Op::Ts(key, t) => {
+                    limiter.prune_expired(t);
+                    limiter.record_ts_last(key, t);
+                    ref_ts.insert(String::from(key), t);
+                    t
+                }
+            };
+            ref_corr.retain(|_, start| t_elapsed(ts, *start) < CORRELATION_COALESCE_WINDOW_MS);
+            ref_ts.retain(|_, last| t_elapsed(ts, *last) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS);
+
+            assert_eq!(
+                limiter.last_prune_unix_ms, ts,
+                "last_prune_unix_ms must match current timestamp at op={idx}"
+            );
+            let actual_corr: BTreeMap<String, u64> = limiter
+                .correlation_windows
+                .iter()
+                .map(|(k, b)| (String::from(k.as_ref()), b.window_start_ms))
+                .collect();
+            let actual_ts: BTreeMap<String, u64> = limiter
+                .ts_last_by_collapse
+                .iter()
+                .map(|(k, &v)| (String::from(k.as_ref()), v))
+                .collect();
+            assert_eq!(
+                actual_corr, ref_corr,
+                "correlation_windows parity mismatch at op={idx}, ts={ts}"
+            );
+            assert_eq!(
+                actual_ts, ref_ts,
+                "ts_last_by_collapse parity mismatch at op={idx}, ts={ts}"
+            );
+
+            let mut prev_corr_ts = 0u64;
+            for &(q_ts, _) in &limiter.correlation_expiry_queue {
+                assert!(
+                    q_ts >= prev_corr_ts,
+                    "correlation_expiry_queue out of order at op={idx}"
+                );
+                prev_corr_ts = q_ts;
+            }
+            let mut prev_ts_ts = 0u64;
+            for &(q_ts, _) in &limiter.ts_expiry_queue {
+                assert!(
+                    q_ts >= prev_ts_ts,
+                    "ts_expiry_queue out of order at op={idx}"
+                );
+                prev_ts_ts = q_ts;
+            }
+        }
+    }
+
+    const fn t_elapsed(now_unix_ms: u64, recorded_unix_ms: u64) -> u64 {
+        now_unix_ms.saturating_sub(recorded_unix_ms)
     }
 
     #[test]
