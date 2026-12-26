@@ -127,7 +127,17 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Restore Rust Build Cache (tools/native-harness + apps/desktop)
+        if: matrix.platform_key != 'macos'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
+        with:
+          workspaces: |
+            tools/native-harness
+            apps/desktop
+          shared-key: native-desktop-rust-${{ runner.os }}
+
       - name: Restore Rust Build Cache (tools/native-harness)
+        if: matrix.platform_key == 'macos'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
         with:
           workspaces: tools/native-harness
@@ -156,6 +166,15 @@ jobs:
       - name: Build hpm-native-harness Binary
         shell: bash
         run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+
+      - name: Upload Linux hpm-native-harness Binary for Downstream Summary Job
+        if: matrix.platform_key == 'linux'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-harness-bin-linux
+          path: tools/native-harness/target/debug/hpm-native-harness
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Enforce INV-CLI-06 Zero-Custody & Banned-Crate Isolation (ADR-031 §7)
         if: matrix.platform_key == 'linux'
@@ -623,11 +642,13 @@ jobs:
       - name: Install Pinned Rust Toolchain (1.100.0)
         uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
 
-      - name: Restore Rust Build Cache (tools/native-harness)
+      - name: Restore Rust Build Cache (tools/native-harness + integrations/hpm-app-ffi)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
         with:
-          workspaces: tools/native-harness
-          shared-key: native-harness-${{ runner.os }}
+          workspaces: |
+            tools/native-harness
+            integrations/hpm-app-ffi
+          shared-key: native-android-rust-${{ runner.os }}
 
       - name: Restore Android AVD & Gradle Cache (if apps/android exists)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
@@ -775,10 +796,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Pinned Rust Toolchain (1.100.0)
+      - name: Reuse Prebuilt Linux hpm-native-harness Binary (if available)
+        id: download-harness-bin
+        continue-on-error: true
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0 (v6)
+        with:
+          name: native-harness-bin-linux
+          path: tools/native-harness/target/debug
+
+      - name: Mark Downloaded hpm-native-harness Executable
+        if: steps.download-harness-bin.outcome == 'success'
+        shell: bash
+        run: chmod +x tools/native-harness/target/debug/hpm-native-harness
+
+      - name: Install Pinned Rust Toolchain (1.100.0, fallback only)
+        if: steps.download-harness-bin.outcome != 'success'
         uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
 
-      - name: Restore Rust Build Cache (tools/native-harness)
+      - name: Restore Rust Build Cache (tools/native-harness, fallback only)
+        if: steps.download-harness-bin.outcome != 'success'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
         with:
           workspaces: tools/native-harness
@@ -789,7 +825,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build hpm-native-harness Binary
+      - name: Build hpm-native-harness Binary (fallback only)
+        if: steps.download-harness-bin.outcome != 'success'
         shell: bash
         run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
 
