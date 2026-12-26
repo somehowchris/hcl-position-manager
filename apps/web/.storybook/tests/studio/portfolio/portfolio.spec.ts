@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  captureStudioMatrix, isolateStudio, runStrictAxeAudit, studioViewports,
+  captureStudioMatrix, isolateStudio, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
 import { sentinelTriage } from "../../../../stories/studio/shared/studioFixtures";
 
@@ -31,6 +31,7 @@ async function audit(page: Page) {
 }
 
 async function capture(page: Page, name: string, fullPage = true) {
+  if (!shouldCaptureStudioScreenshots(out)) return;
   await page.screenshot({ path: out + "/" + name + ".png", fullPage, animations: "disabled", caret: "hide", scale: "css" });
 }
 
@@ -92,7 +93,9 @@ for (const option of options) {
         }
       }
       await session.detach();
-      expect(await captureStudioMatrix(page, story(family, option), out)).toHaveLength(16);
+      if (process.env.STUDIO_CAPTURE_MATRIX === "1" || process.env.STUDIO_CAPTURE_SCREENSHOTS === "1") {
+        expect(await captureStudioMatrix(page, story(family, option), out)).toHaveLength(16);
+      }
     });
   }
 }

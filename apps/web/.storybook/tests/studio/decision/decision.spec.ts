@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { signGates, STUDIO_NOW, studioFixtures, walletVerification, webVerdicts } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  isolateStudio, runStrictAxeAudit, studioViewports,
+  isolateStudio, openStudioStory, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
 
 const output = "/tmp/studio-screenshots-r2/w2-decision";
@@ -20,10 +20,14 @@ test.afterEach(async ({ page }) => {
   await assertZeroExternalTraffic(page);
 });
 
-async function open(page: Page, family: string, option: string, globals = "scheme:light") {
+async function open(page: Page, family: string, option: string, globals = "scheme:light", reuseStory = false) {
   const story = option === "compare" ? option : "option-" + option;
   const id = "studio-decision-" + family.toLowerCase() + "--" + story;
-  await page.goto("/iframe.html?id=" + id + "&viewMode=story&globals=" + globals);
+  if (reuseStory && story !== "compare") {
+    await openStudioStory(page, id, globals);
+  } else {
+    await page.goto("/iframe.html?id=" + id + "&viewMode=story&globals=" + globals);
+  }
   if (story === "compare") {
     await expect(page.locator(".studio-frames iframe")).toHaveCount(3);
     for (const frame of page.frames().slice(1)) await expect(frame.locator(root)).toBeVisible();
@@ -34,6 +38,7 @@ async function open(page: Page, family: string, option: string, globals = "schem
 }
 
 async function capture(page: Page, name: string) {
+  if (!shouldCaptureStudioScreenshots(output)) return;
   await page.screenshot({ path: output + "/" + name + ".png", animations: "disabled",
     caret: "hide", fullPage: true, scale: "css" });
 }
@@ -325,7 +330,7 @@ for (const family of families) {
         for (const contrast of ["standard", "more"]) {
           for (const cvd of ["off", "plus"]) {
             const globals = "scheme:" + scheme + ";contrast:" + contrast + ";cvd:" + cvd;
-            await open(page, family, option, globals);
+            await open(page, family, option, globals, true);
             await expect(page.locator("html")).toHaveAttribute("data-scheme", scheme);
             await expect(page.locator("html")).toHaveAttribute("data-contrast", contrast);
             await expect(page.locator("html")).toHaveAttribute("data-cvd", cvd);

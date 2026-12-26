@@ -4,7 +4,7 @@ import {
 } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertZeroExternalTraffic, assertZeroOverflowAndClipping, captureStudioMatrix,
-  isolateStudio, runStrictAxeAudit, studioViewports,
+  isolateStudio, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
 
 const families = [
@@ -35,7 +35,9 @@ async function open(page: Page, family: Family, option: Option, globals = "") {
 }
 
 async function audit(page: Page, file: string, fullPage = true) {
-  await page.screenshot({ path: `${dir}/${file}.png`, animations: "disabled", scale: "css", fullPage });
+  if (shouldCaptureStudioScreenshots(dir)) {
+    await page.screenshot({ path: `${dir}/${file}.png`, animations: "disabled", scale: "css", fullPage });
+  }
   await assertZeroOverflowAndClipping(page, page.viewportSize()!);
   await assertSingleGlowClaimant(page);
   await runStrictAxeAudit(page);
