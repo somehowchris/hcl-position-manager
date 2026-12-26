@@ -926,25 +926,52 @@ test.describe("Gate 5 — Live Backend E2E, Offline 503, Live Expiry, CLS == 0 &
       "overflow_uint256_value",
       "leading_zero_decimal",
     ] as const;
+    // Load `/` once cleanly so Review Desk starts un-sealed, then swap only the `/api/hpm/**`
+    // fixture route per fault while awaiting each fresh `POST /api/hpm/v1/execute` response.
+    await page.unroute("**/api/hpm/**");
+    await installFixtureRoutes(page, { reviewKind: "clean" });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    await waitForStableRender(page);
+
+    let faultExecuteCount = 0;
+    const faultSignBtn = page.getByTestId("sign-execute-btn");
+    const unsignedExportRegion = page.getByRole("complementary", {
+      name: "Unsigned export",
+    });
     for (const fault of m6Faults) {
       await page.unroute("**/api/hpm/**");
       await installFixtureRoutes(page, {
         reviewKind: "clean",
         executeFault: fault,
       });
-      await page.goto("/", { waitUntil: "domcontentloaded" });
-      await page.locator('[data-app-ready="true"]').waitFor();
-      await waitForStableRender(page);
-      await page.getByTestId("sign-execute-btn").click();
+      const [execResponse] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.url().includes("/api/hpm/v1/execute") &&
+            res.request().method() === "POST",
+        ),
+        faultSignBtn.click(),
+      ]);
+      expect(
+        execResponse.request().method(),
+        `M6 fault '${fault}' must issue a fresh POST /api/hpm/v1/execute request`,
+      ).toBe("POST");
+      faultExecuteCount += 1;
+      await expect(
+        faultSignBtn,
+        `M6 fault '${fault}' must finish verifying and leave export retryable`,
+      ).toBeEnabled();
       await expect(
         page.getByTestId("sealed-confirmation"),
         `M6 fault '${fault}' must NOT render sealed-confirmation`,
       ).toHaveCount(0);
       await expect(
-        page.getByRole("complementary", { name: "Unsigned export" }),
+        unsignedExportRegion,
         `M6 fault '${fault}' must surface explicit export rejection`,
       ).toContainText(/Nothing was exported|did not contain a verified/i);
     }
+    expect(faultExecuteCount).toBe(m6Faults.length);
     await page.unroute("**/api/hpm/**");
     await installFixtureRoutes(page, { reviewKind: "clean" });
 
