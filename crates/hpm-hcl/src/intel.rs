@@ -2302,6 +2302,125 @@ pub fn complete_at_cursor_with_arena(
     }
 }
 
+const INTEL_EIP55_CACHE_SLOTS: usize = 512;
+
+type IntelEip55Slot = Option<(alloy_primitives::Address, [u8; 42])>;
+
+std::thread_local! {
+    static INTEL_EIP55_CACHE: std::cell::RefCell<Box<[IntelEip55Slot]>> =
+        std::cell::RefCell::new(vec![None; INTEL_EIP55_CACHE_SLOTS].into_boxed_slice());
+}
+
+#[inline]
+fn starts_with_ascii_ci(candidate: &str, prefix: &str) -> bool {
+    candidate
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    let Some((&first, rest)) = n.split_first() else {
+        return true;
+    };
+    let h = haystack.as_bytes();
+    let Some(max_start) = h.len().checked_sub(n.len()) else {
+        return false;
+    };
+    let first_lo = first.to_ascii_lowercase();
+    let first_hi = first.to_ascii_uppercase();
+    for (idx, &b) in h.iter().enumerate() {
+        if idx > max_start {
+            break;
+        }
+        if (b == first_lo || b == first_hi)
+            && h.get(idx.saturating_add(1)..idx.saturating_add(n.len()))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(rest))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn starts_with_dotted_ascii_ci(ns: &str, name: &str, prefix: &str) -> bool {
+    let p = prefix.as_bytes();
+    let ns_b = ns.as_bytes();
+    if let Some(head) = ns_b.get(..p.len()) {
+        return head.eq_ignore_ascii_case(p);
+    }
+    let Some((p_ns, p_rest)) = p.split_at_checked(ns_b.len()) else {
+        return false;
+    };
+    if !ns_b.eq_ignore_ascii_case(p_ns) {
+        return false;
+    }
+    let Some((&dot, p_name)) = p_rest.split_first() else {
+        return false;
+    };
+    dot == b'.'
+        && name
+            .as_bytes()
+            .get(..p_name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p_name))
+}
+
+#[inline]
+fn intel_eip55_slot(addr: alloy_primitives::Address) -> usize {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let w2 = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
+    let mixed = (w0 ^ w1.rotate_left(17) ^ w2.rotate_left(35)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    usize::try_from(mixed >> 55).unwrap_or(0)
+}
+
+#[inline]
+fn format_intel_eip55_cached(addr: alloy_primitives::Address) -> [u8; 42] {
+    let slot = intel_eip55_slot(addr);
+    INTEL_EIP55_CACHE.with(|cell| {
+        if let Ok(mut table) = cell.try_borrow_mut()
+            && let Some(entry) = table.get_mut(slot)
+        {
+            if let Some((cached_addr, cached_buf)) = *entry
+                && cached_addr == addr
+            {
+                return cached_buf;
+            }
+            let checksum = addr.to_checksum(None);
+            let buf = <[u8; 42]>::try_from(checksum.as_bytes()).unwrap_or([b'0'; 42]);
+            *entry = Some((addr, buf));
+            return buf;
+        }
+        let checksum = addr.to_checksum(None);
+        <[u8; 42]>::try_from(checksum.as_bytes()).unwrap_or([b'0'; 42])
+    })
+}
+
 fn complete_contract_methods(
     contract_alias: &str,
     prefix: &str,
@@ -2316,16 +2435,10 @@ fn complete_contract_methods(
         return Vec::new();
     };
 
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     for funcs in abi.functions.values() {
         for func in funcs {
-            if !prefix.is_empty()
-                && !func
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-            {
+            if !prefix.is_empty() && !starts_with_ascii_ci(func.name.as_str(), prefix) {
                 continue;
             }
             let sig = format_abi_signature(func);
@@ -2375,7 +2488,6 @@ fn complete_string_attr_value(
     registry: Option<&ContractRegistry>,
 ) -> Vec<CompletionItemDto> {
     let mut items = Vec::new();
-    let prefix_lower = prefix.to_ascii_lowercase();
 
     match attr_name {
         "chain" | "source_chain" | "dest_chain" => {
@@ -2385,7 +2497,7 @@ fn complete_string_attr_value(
                 ("arbitrum", "Arbitrum One (chain_id 42161)"),
                 ("optimism", "OP Mainnet (chain_id 10)"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2400,7 +2512,7 @@ fn complete_string_attr_value(
                     "Sequential EIP-1559 EOA calldata transactions",
                 ),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2416,7 +2528,7 @@ fn complete_string_attr_value(
                     "Run source chain first; defer all destination waves",
                 ),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2435,7 +2547,7 @@ fn complete_string_attr_value(
                 ("debt", "Protocol debt liability token"),
                 ("bridge_intent", "Cross-chain bridge settlement receipt"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 45));
                 }
             }
@@ -2450,7 +2562,7 @@ fn complete_string_attr_value(
                 ("lending_supply", "Lending market collateral supply"),
                 ("yield_tokenization", "Principal/yield token split layer"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 40));
                 }
             }
@@ -2460,7 +2572,7 @@ fn complete_string_attr_value(
                 ("1.0.0", "Imperative Stage-1 HCL strategy schema"),
                 ("2.0.0", "Declarative desired-state strategy schema"),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 50));
                 }
             }
@@ -2476,7 +2588,7 @@ fn complete_string_attr_value(
                     "Allow all supported chains & verified protocols",
                 ),
             ] {
-                if slug.starts_with(prefix_lower.as_str()) {
+                if starts_with_ascii_ci(slug, prefix) {
                     items.push(value_item(slug, desc, 40));
                 }
             }
@@ -2484,12 +2596,7 @@ fn complete_string_attr_value(
         "source" => {
             if let Some(cat) = catalog {
                 for info in cat.iter_modules() {
-                    if !prefix.is_empty()
-                        && !info
-                            .path
-                            .to_ascii_lowercase()
-                            .contains(prefix_lower.as_str())
-                    {
+                    if !prefix.is_empty() && !contains_ascii_ci(info.path.as_str(), prefix) {
                         continue;
                     }
                     let protos = if info.protocols.is_empty() {
@@ -2516,7 +2623,7 @@ fn complete_string_attr_value(
         "template" => {
             // Local templates + imported module templates
             for (name, tpl) in &syms.templates {
-                if name.to_ascii_lowercase().contains(prefix_lower.as_str()) {
+                if contains_ascii_ci(name.as_str(), prefix) {
                     let params_doc = format_param_list(&tpl.params);
                     items.push(CompletionItemDto {
                         label: String::from(name.as_str()),
@@ -2535,11 +2642,7 @@ fn complete_string_attr_value(
                         continue;
                     };
                     for (full_name, tpl) in cat.exported_templates_for_alias(&m.alias, src) {
-                        if !prefix.is_empty()
-                            && !full_name
-                                .to_ascii_lowercase()
-                                .contains(prefix_lower.as_str())
-                        {
+                        if !prefix.is_empty() && !contains_ascii_ci(full_name.as_str(), prefix) {
                             continue;
                         }
                         let params_doc = format_param_list(&tpl.params);
@@ -2575,25 +2678,40 @@ fn complete_string_attr_value(
                     {
                         continue;
                     }
-                    if !prefix.is_empty()
-                        && !contract
-                            .id
-                            .as_str()
-                            .to_ascii_lowercase()
-                            .contains(prefix_lower.as_str())
-                    {
+                    if !prefix.is_empty() && !contains_ascii_ci(contract.id.as_str(), prefix) {
                         continue;
                     }
+                    let checksum_buf = format_intel_eip55_cached(contract.address);
+                    let checksum = std::str::from_utf8(&checksum_buf).unwrap_or("");
+                    let proto = contract.protocol.as_str();
+                    let mut detail = String::with_capacity(
+                        proto
+                            .len()
+                            .saturating_add(chain_slug.len())
+                            .saturating_add(4),
+                    );
+                    detail.push_str(proto);
+                    detail.push_str(" · ");
+                    detail.push_str(chain_slug);
+                    let mut doc = String::with_capacity(
+                        proto
+                            .len()
+                            .saturating_add(chain_slug.len())
+                            .saturating_add(checksum.len())
+                            .saturating_add(9),
+                    );
+                    doc.push_str(proto);
+                    doc.push_str(" on ");
+                    doc.push_str(chain_slug);
+                    doc.push_str(" (`");
+                    doc.push_str(checksum);
+                    doc.push_str("`)");
                     items.push(CompletionItemDto {
                         label: String::from(contract.id.as_str()),
                         insert_text: String::from(contract.id.as_str()),
                         kind: CompletionKindDto::Contract,
-                        detail: format!("{} · {chain_slug}", contract.protocol),
-                        documentation: Some(format!(
-                            "{} on {chain_slug} (`{}`)",
-                            contract.protocol,
-                            contract.address.to_checksum(None)
-                        )),
+                        detail,
+                        documentation: Some(doc),
                         replace_span: None,
                         boost: 45,
                     });
@@ -2601,12 +2719,11 @@ fn complete_string_attr_value(
             }
         }
         "protocol" => {
-            let mut seen = BTreeSet::new();
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
             if let Some(cat) = catalog {
                 for info in cat.iter_modules() {
                     for proto in &info.protocols {
-                        if seen.insert(String::from(proto.as_str()))
-                            && proto.to_ascii_lowercase().contains(prefix_lower.as_str())
+                        if contains_ascii_ci(proto.as_str(), prefix) && seen.insert(proto.as_str())
                         {
                             items.push(value_item(proto.as_str(), info.path.as_str(), 40));
                         }
@@ -2623,9 +2740,7 @@ fn complete_string_attr_value(
                 "uniswap_v3",
                 "across_v3",
             ] {
-                if seen.insert(String::from(fallback_proto))
-                    && fallback_proto.starts_with(prefix_lower.as_str())
-                {
+                if starts_with_ascii_ci(fallback_proto, prefix) && seen.insert(fallback_proto) {
                     items.push(value_item(fallback_proto, "Built-in protocol", 35));
                 }
             }
@@ -2646,17 +2761,12 @@ fn complete_member_access(
     syms: &DocumentSymbols,
     catalog: Option<&ProtocolCatalogIndex>,
 ) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
 
     match root {
         "asset" => {
             for asset in syms.assets.values() {
-                if !asset
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(asset.name.as_str(), prefix) {
                     continue;
                 }
                 let chain = asset.chain.as_deref().unwrap_or("unknown");
@@ -2684,11 +2794,7 @@ fn complete_member_access(
         }
         "position" => {
             for pos in syms.positions.values() {
-                if !pos
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(pos.name.as_str(), prefix) {
                     continue;
                 }
                 let chain = pos.chain.as_deref().unwrap_or("unknown");
@@ -2710,11 +2816,7 @@ fn complete_member_access(
         }
         "module" => {
             for m in syms.modules.values() {
-                if !m
-                    .alias
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(m.alias.as_str(), prefix) {
                     continue;
                 }
                 let src = m.source.as_deref().unwrap_or("");
@@ -2734,11 +2836,7 @@ fn complete_member_access(
         }
         "var" | "input" | "variable" => {
             for inp in syms.inputs.values() {
-                if !inp
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(inp.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2757,11 +2855,7 @@ fn complete_member_access(
         }
         "locals" | "local" => {
             for loc in syms.locals.values() {
-                if !loc
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(loc.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2777,11 +2871,7 @@ fn complete_member_access(
         }
         "read" => {
             for r in syms.reads.values() {
-                if !r
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(r.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2797,11 +2887,7 @@ fn complete_member_access(
         }
         "action" => {
             for act in syms.actions.values() {
-                if !act
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(act.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2821,11 +2907,7 @@ fn complete_member_access(
         }
         "use" => {
             for u in syms.uses.values() {
-                if !u
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-                {
+                if !starts_with_ascii_ci(u.name.as_str(), prefix) {
                     continue;
                 }
                 items.push(CompletionItemDto {
@@ -2850,12 +2932,10 @@ fn complete_member_access(
             {
                 for (full_name, tpl) in cat.exported_templates_for_alias(&m.alias, src) {
                     let suffix = full_name
-                        .strip_prefix(&format!("{other}."))
+                        .strip_prefix(other)
+                        .and_then(|rest| rest.strip_prefix('.'))
                         .unwrap_or(full_name.as_str());
-                    if suffix
-                        .to_ascii_lowercase()
-                        .starts_with(prefix_lower.as_str())
-                    {
+                    if starts_with_ascii_ci(suffix, prefix) {
                         items.push(CompletionItemDto {
                             label: String::from(suffix),
                             insert_text: String::from(suffix),
@@ -2897,7 +2977,7 @@ fn complete_use_param_keys(
     }
 
     // Collect already-specified keys in `params = { ... }` or `params { ... }`.
-    let mut existing = BTreeSet::new();
+    let mut existing: BTreeSet<&str> = BTreeSet::new();
     if let Some(params_attr) = arena.find_attr(use_block, "params")
         && let Some(expr) = arena.get_expr(params_attr.value)
         && let ExprKind::Object(entries) = expr.kind
@@ -2906,7 +2986,7 @@ fn complete_use_param_keys(
             if let ObjectKeyKind::Ident(sym) = entry.key
                 && let Some(k) = arena.resolve(sym)
             {
-                existing.insert(String::from(k));
+                existing.insert(k);
             }
         }
     }
@@ -2916,19 +2996,18 @@ fn complete_use_param_keys(
                 if let Some(a) = arena.get_attr(aid)
                     && let Some(k) = arena.resolve(a.key)
                 {
-                    existing.insert(String::from(k));
+                    existing.insert(k);
                 }
             }
         }
     }
 
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     for key in expected {
         if existing.contains(key.as_str()) {
             continue;
         }
-        if !prefix.is_empty() && !key.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(key.as_str(), prefix) {
             continue;
         }
         items.push(CompletionItemDto {
@@ -2956,7 +3035,6 @@ fn complete_expr_values(
     syms: &DocumentSymbols,
     catalog: Option<&ProtocolCatalogIndex>,
 ) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
 
     // Prioritize contextually relevant namespaces based on attribute key!
@@ -2994,20 +3072,17 @@ fn complete_expr_values(
 
     if wants_bool {
         for b in ["true", "false"] {
-            if b.starts_with(prefix_lower.as_str()) {
+            if starts_with_ascii_ci(b, prefix) {
                 items.push(value_item(b, "Boolean literal", 75));
             }
         }
     }
 
     for asset in syms.assets.values() {
-        let full = format!("asset.{}", asset.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str())
-            || asset
-                .name
-                .to_ascii_lowercase()
-                .starts_with(prefix_lower.as_str())
+        if starts_with_dotted_ascii_ci("asset", asset.name.as_str(), prefix)
+            || starts_with_ascii_ci(asset.name.as_str(), prefix)
         {
+            let full = format!("asset.{}", asset.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -3025,13 +3100,10 @@ fn complete_expr_values(
     }
 
     for pos in syms.positions.values() {
-        let full = format!("position.{}", pos.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str())
-            || pos
-                .name
-                .to_ascii_lowercase()
-                .starts_with(prefix_lower.as_str())
+        if starts_with_dotted_ascii_ci("position", pos.name.as_str(), prefix)
+            || starts_with_ascii_ci(pos.name.as_str(), prefix)
         {
+            let full = format!("position.{}", pos.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -3045,8 +3117,8 @@ fn complete_expr_values(
     }
 
     for inp in syms.inputs.values() {
-        let full = format!("var.{}", inp.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+        if starts_with_dotted_ascii_ci("var", inp.name.as_str(), prefix) {
+            let full = format!("var.{}", inp.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -3060,8 +3132,8 @@ fn complete_expr_values(
     }
 
     for loc in syms.locals.values() {
-        let full = format!("locals.{}", loc.name);
-        if full.to_ascii_lowercase().starts_with(prefix_lower.as_str()) {
+        if starts_with_dotted_ascii_ci("locals", loc.name.as_str(), prefix) {
+            let full = format!("locals.{}", loc.name);
             items.push(CompletionItemDto {
                 label: String::from(full.as_str()),
                 insert_text: full,
@@ -3076,11 +3148,7 @@ fn complete_expr_values(
 
     // All 19 Stage-0 pure builtins.
     for spec in BUILTIN_SPECS {
-        if spec
-            .name
-            .to_ascii_lowercase()
-            .starts_with(prefix_lower.as_str())
-        {
+        if starts_with_ascii_ci(spec.name, prefix) {
             items.push(CompletionItemDto {
                 label: String::from(spec.name),
                 insert_text: format!("{}()", spec.name),
@@ -3095,13 +3163,9 @@ fn complete_expr_values(
 
     // Contract namespaces for `call = ...`
     if attr_key == Some("call") {
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for c in syms.contracts.values() {
-            if seen.insert(String::from(c.alias.as_str()))
-                && c.alias
-                    .to_ascii_lowercase()
-                    .starts_with(prefix_lower.as_str())
-            {
+            if starts_with_ascii_ci(c.alias.as_str(), prefix) && seen.insert(c.alias.as_str()) {
                 items.push(CompletionItemDto {
                     label: format!("{}::", c.alias),
                     insert_text: format!("{}::", c.alias),
@@ -3119,10 +3183,8 @@ fn complete_expr_values(
                     && let Some(info) = cat.get_module(src)
                 {
                     for c in &info.contracts {
-                        if seen.insert(String::from(c.alias.as_str()))
-                            && c.alias
-                                .to_ascii_lowercase()
-                                .starts_with(prefix_lower.as_str())
+                        if starts_with_ascii_ci(c.alias.as_str(), prefix)
+                            && seen.insert(c.alias.as_str())
                         {
                             items.push(CompletionItemDto {
                                 label: format!("{}::", c.alias),
@@ -3152,7 +3214,6 @@ fn complete_block_body(
     prefix: &str,
     existing_attrs: &BTreeSet<String>,
 ) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
 
     let allowed = if kind == BlockKind::Use {
@@ -3165,7 +3226,7 @@ fn complete_block_body(
         if existing_attrs.contains(attr) {
             continue;
         }
-        if !prefix.is_empty() && !attr.starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(attr, prefix) {
             continue;
         }
         let insert_text = if attr == "params" {
@@ -3188,7 +3249,7 @@ fn complete_block_body(
         let Some(kw) = nested.keyword() else {
             continue;
         };
-        if !prefix.is_empty() && !kw.starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(kw, prefix) {
             continue;
         }
         let summary = block_schema_summary(kw);
@@ -3207,13 +3268,12 @@ fn complete_block_body(
 }
 
 fn complete_top_level_blocks(prefix: &str) -> Vec<CompletionItemDto> {
-    let prefix_lower = prefix.to_ascii_lowercase();
     let mut items = Vec::new();
     for spec in BLOCK_SCHEMAS {
         if !matches!(spec.category, "top_level" | "action") {
             continue;
         }
-        if !prefix.is_empty() && !spec.kind.starts_with(prefix_lower.as_str()) {
+        if !prefix.is_empty() && !starts_with_ascii_ci(spec.kind, prefix) {
             continue;
         }
         let insert_text = if spec.kind == "locals" {
@@ -5385,6 +5445,285 @@ mod tests {
 
     use super::*;
     use crate::{CompileMode, CompileOptions, ModuleResolutionPolicy, compile_str};
+
+    #[test]
+    fn ascii_ci_matchers_match_naive_to_ascii_lowercase_across_boundaries() {
+        let candidates = [
+            "",
+            "a",
+            "A",
+            "asset",
+            "Asset_USDC",
+            "AAVE_v3_Pool",
+            "héllo",
+            "HÉLLO",
+            "🚀usdc",
+            "a.b",
+            "position.long_name_123",
+        ];
+        let prefixes = [
+            "",
+            "a",
+            "A",
+            "ass",
+            "ASS",
+            "asset",
+            "ASSET.",
+            "asset.",
+            "asset_",
+            "asset.usdc",
+            "ASSET.USDC",
+            "aave",
+            "V3",
+            "pool",
+            "h",
+            "H",
+            "hé",
+            "HÉ",
+            "hÉ",
+            "🚀",
+            "🚀US",
+            "too_long_prefix_exceeding_everything_here",
+        ];
+
+        for &cand in &candidates {
+            let cand_lower = cand.to_ascii_lowercase();
+            for &pref in &prefixes {
+                let pref_lower = pref.to_ascii_lowercase();
+                assert_eq!(
+                    starts_with_ascii_ci(cand, pref),
+                    cand_lower.starts_with(pref_lower.as_str()),
+                    "starts_with_ascii_ci mismatch for cand={cand:?}, pref={pref:?}"
+                );
+                assert_eq!(
+                    contains_ascii_ci(cand, pref),
+                    cand_lower.contains(pref_lower.as_str()),
+                    "contains_ascii_ci mismatch for cand={cand:?}, pref={pref:?}"
+                );
+            }
+        }
+
+        let namespaces = ["", "asset", "position", "var", "locals", "Éx"];
+        let names = ["", "usdc", "WETH_Base", "é_tok", "🚀x", "a.b"];
+        let dotted_prefixes = [
+            "",
+            "a",
+            "AS",
+            "asset",
+            "ASSET",
+            "asset.",
+            "ASSET.",
+            "asset_",
+            "asset.u",
+            "ASSET.USDC",
+            "asset.usdc_extra",
+            "position.weth",
+            "POSITION.WETH_BASE",
+            "var.",
+            "locals.é",
+            "ÉX.🚀X",
+            "éx.🚀x",
+            ".",
+            ".usdc",
+            ".a.b",
+        ];
+        for &ns in &namespaces {
+            for &name in &names {
+                let full_lower = format!("{ns}.{name}").to_ascii_lowercase();
+                for &pref in &dotted_prefixes {
+                    let pref_lower = pref.to_ascii_lowercase();
+                    assert_eq!(
+                        starts_with_dotted_ascii_ci(ns, name, pref),
+                        full_lower.starts_with(pref_lower.as_str()),
+                        "starts_with_dotted_ascii_ci mismatch for ns={ns:?}, name={name:?}, pref={pref:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intel_eip55_cache_matches_to_checksum_across_hits_evictions_and_collisions() {
+        // Exercise > 2x cache capacity (1,200 distinct addresses) to force hits, slot collisions,
+        // and evictions across every byte of the 20-byte address.
+        let mut addrs = Vec::with_capacity(1_200);
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for i in 0u32..1_200 {
+            let mut raw = [0u8; 20];
+            if i == 0 {
+                // Zero address
+            } else if i == 1 {
+                raw = [0xff; 20];
+            } else if i < 600 {
+                // Sequential addresses differing only in trailing bytes
+                let bytes = i.to_be_bytes();
+                if let Some(tail) = raw.get_mut(16..20) {
+                    tail.copy_from_slice(&bytes);
+                }
+            } else {
+                let a = next_u64().to_le_bytes();
+                let b = next_u64().to_le_bytes();
+                let c = next_u64().to_le_bytes();
+                if let Some(p0) = raw.get_mut(0..8) {
+                    p0.copy_from_slice(&a);
+                }
+                if let Some(p1) = raw.get_mut(8..16) {
+                    p1.copy_from_slice(&b);
+                }
+                if let Some(p2) = raw.get_mut(16..20)
+                    && let Some(c4) = c.get(0..4)
+                {
+                    p2.copy_from_slice(c4);
+                }
+            }
+            addrs.push(alloy_primitives::Address::from(raw));
+        }
+
+        // First pass: cold misses + evictions.
+        for &addr in &addrs {
+            let cached = format_intel_eip55_cached(addr);
+            let expected = addr.to_checksum(None);
+            assert_eq!(
+                std::str::from_utf8(&cached).unwrap(),
+                expected,
+                "EIP-55 cache cold/eviction mismatch for {addr:?}"
+            );
+        }
+        // Second pass in reverse + immediate re-reads to test warm hits and re-evictions.
+        for &addr in addrs.iter().rev() {
+            let first = format_intel_eip55_cached(addr);
+            let second = format_intel_eip55_cached(addr);
+            let expected = addr.to_checksum(None);
+            assert_eq!(first, second, "repeated EIP-55 cache hit must be identical");
+            assert_eq!(
+                std::str::from_utf8(&second).unwrap(),
+                expected,
+                "EIP-55 cache warm-hit mismatch for {addr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_blake3_parity_on_registry_workload() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let reg = ContractRegistry::load_from_dir(&dir).unwrap();
+
+        let reg_src = "contract \"c\" {\n  registry_ref = \"AAVE\"\n}\n";
+        let reg_mapper = Utf16Mapper::new(reg_src);
+        let reg_pos = reg_src.find("AAVE").unwrap() + 4;
+        let reg_u16 = reg_mapper.byte_to_utf16(reg_pos);
+        let reg_arena = parse_best_effort(reg_src, Some(reg_pos));
+        let reg_syms = DocumentSymbols::from_arena(&reg_arena);
+        let cold = complete_at_cursor_with_arena(
+            reg_src,
+            reg_u16,
+            &reg_mapper,
+            &reg_arena,
+            &reg_syms,
+            None,
+            Some(&reg),
+        );
+        let warm = complete_at_cursor_with_arena(
+            reg_src,
+            reg_u16,
+            &reg_mapper,
+            &reg_arena,
+            &reg_syms,
+            None,
+            Some(&reg),
+        );
+        assert!(!cold.items.is_empty(), "expected AAVE registry matches");
+        assert_eq!(
+            blake3::hash(&serde_json::to_vec(&cold).unwrap()),
+            blake3::hash(&serde_json::to_vec(&warm).unwrap()),
+            "cold and warm registry completion responses must have identical BLAKE3 digests"
+        );
+        for item in &warm.items {
+            assert!(
+                item.label.to_ascii_lowercase().contains("aave"),
+                "unexpected non-matching registry label {}",
+                item.label
+            );
+        }
+    }
+
+    #[test]
+    fn completion_parity_on_large_symbol_workload() {
+        let mut big = String::new();
+        for i in 0..250 {
+            let _ = writeln!(big, "asset \"Tok_{i:03}\" {{\n  chain = \"base\"\n}}");
+        }
+        for i in 0..250 {
+            let _ = writeln!(big, "position \"Pos_{i:03}\" {{\n  chain = \"base\"\n}}");
+        }
+        for i in 0..100 {
+            let _ = writeln!(big, "input \"Inp_{i:03}\" {{\n  type = \"amount\"\n}}");
+        }
+        big.push_str("locals {\n");
+        for i in 0..100 {
+            let _ = writeln!(big, "  Loc_{i:03} = 1");
+        }
+        big.push_str("}\nportfolio \"p\" {\n  base_currency = asset.TOK_04\n}\n");
+        let big_mapper = Utf16Mapper::new(&big);
+        let big_pos = big.find("asset.TOK_04").unwrap() + "asset.TOK_04".len();
+        let big_u16 = big_mapper.byte_to_utf16(big_pos);
+        let big_arena = parse_best_effort(&big, Some(big_pos));
+        let big_syms = DocumentSymbols::from_arena(&big_arena);
+        let resp = complete_at_cursor_with_arena(
+            &big,
+            big_u16,
+            &big_mapper,
+            &big_arena,
+            &big_syms,
+            None,
+            None,
+        );
+        assert_eq!(
+            resp.items.len(),
+            10,
+            "expected exactly Tok_040..=Tok_049 via case-insensitive member prefix, got {}",
+            resp.items.len()
+        );
+        assert_eq!(
+            resp.items.first().map(|i| i.label.as_str()),
+            Some("Tok_040"),
+            "member access completion should preserve original symbol casing"
+        );
+
+        let big_expr = big.replace("asset.TOK_04", "TOK_04");
+        let expr_mapper = Utf16Mapper::new(&big_expr);
+        let expr_pos = big_expr.find("TOK_04").unwrap() + "TOK_04".len();
+        let expr_u16 = expr_mapper.byte_to_utf16(expr_pos);
+        let expr_arena = parse_best_effort(&big_expr, Some(expr_pos));
+        let expr_syms = DocumentSymbols::from_arena(&expr_arena);
+        let expr_resp = complete_at_cursor_with_arena(
+            &big_expr,
+            expr_u16,
+            &expr_mapper,
+            &expr_arena,
+            &expr_syms,
+            None,
+            None,
+        );
+        assert_eq!(
+            expr_resp.items.len(),
+            10,
+            "expected exactly asset.Tok_040..=asset.Tok_049 in expr completion, got {}",
+            expr_resp.items.len()
+        );
+        assert_eq!(
+            expr_resp.items.first().map(|i| i.label.as_str()),
+            Some("asset.Tok_040"),
+            "expr completion should preserve dotted label"
+        );
+    }
 
     #[test]
     fn utf16_mapper_handles_ellipsis_emoji_and_crlf() {
