@@ -2017,9 +2017,9 @@ mod tests {
         let envelope = TxEnvelope::Eip1559(signed);
         let raw_bytes = Bytes::from(envelope.encoded_2718());
 
-        let mut frame = sample_block_frame(Chain::EthereumMainnet, 999);
+        let mut frame = sample_block_frame(Chain::EthereumMainnet, 0);
+        frame.header.number = 999;
         frame.excess_blob_gas = Some(0);
-        frame.transactions.clear();
         frame.transactions.push(RawCommittedTx {
             tx_index: 0,
             tx_hash: B256::repeat_byte(0x77),
@@ -2142,7 +2142,8 @@ mod tests {
             .encoded_2718(),
         );
 
-        let mut frame = sample_block_frame(Chain::EthereumMainnet, 1_001);
+        let mut frame = sample_block_frame(Chain::EthereumMainnet, 0);
+        frame.header.number = 1_001;
         frame.excess_blob_gas = Some(0);
         frame.transactions = vec![
             RawCommittedTx {
@@ -2213,7 +2214,8 @@ mod tests {
         let mut new_word = [0u8; 32];
         new_word[12..32].copy_from_slice(new_impl.as_slice());
 
-        let frame = sample_block_frame(Chain::Base, 25_000_000);
+        let mut frame = sample_block_frame(Chain::Base, 0);
+        frame.header.number = 25_000_000;
         let diff = BundleDiffView {
             first_block: 25_000_000,
             storage_diffs: vec![StorageSlotDiff {
