@@ -96,17 +96,203 @@ probe_client_version() {
 }
 
 ONNX_PID=""
+BENCH_BUILD_PID=""
+ONNX_BUILD_PID=""
+PROBE_PIDS=()
+CLEANUP_DONE=0
 TMP_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hpm-real-fork-bench.XXXXXX")"
 chmod 700 "${TMP_RUN_DIR}"
 
-cleanup() {
-  if [[ -n "${ONNX_PID}" ]]; then
-    kill "${ONNX_PID}" >/dev/null 2>&1 || true
-    wait "${ONNX_PID}" >/dev/null 2>&1 || true
-  fi
-  rm -rf "${TMP_RUN_DIR}"
+collect_descendant_pids() {
+  local roots=("$@")
+  [[ "${#roots[@]}" -gt 0 ]] || return 0
+  local root_csv
+  root_csv="$(IFS=,; echo "${roots[*]}")"
+  ps -eo pid=,ppid= 2>/dev/null | awk -v roots="${root_csv}" '
+    BEGIN {
+      n = split(roots, r, ",")
+      for (i = 1; i <= n; i++) {
+        if (r[i] != "") seen[r[i] + 0] = 1
+      }
+    }
+    {
+      pid = $1 + 0
+      ppid = $2 + 0
+      children[ppid] = children[ppid] " " pid
+    }
+    END {
+      qhead = 1
+      qtail = 0
+      for (i = 1; i <= n; i++) {
+        if (r[i] != "") {
+          qtail++
+          q[qtail] = r[i] + 0
+        }
+      }
+      while (qhead <= qtail) {
+        cur = q[qhead++]
+        m = split(children[cur], ch, " ")
+        for (j = 1; j <= m; j++) {
+          if (ch[j] != "") {
+            c = ch[j] + 0
+            if (!(c in seen)) {
+              seen[c] = 1
+              print c
+              qtail++
+              q[qtail] = c
+            }
+          }
+        }
+      }
+    }
+  ' 2>/dev/null || true
 }
+
+is_pid_running() {
+  local pid="$1"
+  kill -0 "${pid}" >/dev/null 2>&1 || return 1
+  local state
+  state="$(ps -o stat= -p "${pid}" 2>/dev/null | tr -d '[:space:]')" || return 1
+  [[ -n "${state}" && "${state:0:1}" != "Z" ]]
+}
+
+terminate_tracked_jobs() {
+  local tracked=()
+  local pid
+  if [[ -n "${BENCH_BUILD_PID}" ]]; then
+    tracked+=("${BENCH_BUILD_PID}")
+  fi
+  if [[ -n "${ONNX_BUILD_PID}" ]]; then
+    tracked+=("${ONNX_BUILD_PID}")
+  fi
+  if [[ -n "${ONNX_PID}" ]]; then
+    tracked+=("${ONNX_PID}")
+  fi
+  if [[ "${#PROBE_PIDS[@]}" -gt 0 ]]; then
+    for pid in "${PROBE_PIDS[@]}"; do
+      if [[ -n "${pid}" ]]; then
+        tracked+=("${pid}")
+      fi
+    done
+  fi
+
+  if [[ "${#tracked[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  local desc=()
+  local desc_raw dpid
+  desc_raw="$(collect_descendant_pids "${tracked[@]}")"
+  if [[ -n "${desc_raw}" ]]; then
+    while IFS= read -r dpid; do
+      if [[ -n "${dpid}" ]]; then
+        desc+=("${dpid}")
+      fi
+    done <<< "${desc_raw}"
+  fi
+
+  # Terminate tracked jobs and their descendants (e.g. rustc under cargo, curl under probe
+  # subshells) because asynchronous Bash jobs inherit SIGINT as ignored.
+  for pid in "${tracked[@]}"; do
+    kill -TERM "${pid}" >/dev/null 2>&1 || true
+  done
+  if [[ "${#desc[@]}" -gt 0 ]]; then
+    for pid in "${desc[@]}"; do
+      kill -TERM "${pid}" >/dev/null 2>&1 || true
+    done
+  fi
+
+  local _i alive
+  for _i in $(seq 1 40); do
+    alive=0
+    for pid in "${tracked[@]}"; do
+      if is_pid_running "${pid}"; then
+        alive=1
+        break
+      fi
+    done
+    if [[ "${alive}" -eq 0 && "${#desc[@]}" -gt 0 ]]; then
+      for pid in "${desc[@]}"; do
+        if is_pid_running "${pid}"; then
+          alive=1
+          break
+        fi
+      done
+    fi
+    if [[ "${alive}" -eq 0 ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+
+  local more_desc=()
+  local more_desc_raw
+  more_desc_raw="$(collect_descendant_pids "${tracked[@]}")"
+  if [[ -n "${more_desc_raw}" ]]; then
+    while IFS= read -r dpid; do
+      if [[ -n "${dpid}" ]]; then
+        more_desc+=("${dpid}")
+      fi
+    done <<< "${more_desc_raw}"
+  fi
+
+  for pid in "${tracked[@]}"; do
+    if is_pid_running "${pid}"; then
+      kill -KILL "${pid}" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ "${#desc[@]}" -gt 0 ]]; then
+    for pid in "${desc[@]}"; do
+      if is_pid_running "${pid}"; then
+        kill -KILL "${pid}" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+  if [[ "${#more_desc[@]}" -gt 0 ]]; then
+    for pid in "${more_desc[@]}"; do
+      if is_pid_running "${pid}"; then
+        kill -KILL "${pid}" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+
+  for pid in "${tracked[@]}"; do
+    wait "${pid}" >/dev/null 2>&1 || true
+  done
+
+  BENCH_BUILD_PID=""
+  ONNX_BUILD_PID=""
+  ONNX_PID=""
+  PROBE_PIDS=()
+}
+
+cleanup() {
+  if [[ "${CLEANUP_DONE}" -eq 1 ]]; then
+    return 0
+  fi
+  CLEANUP_DONE=1
+  set +e
+  terminate_tracked_jobs
+  if [[ -n "${TMP_RUN_DIR:-}" && -d "${TMP_RUN_DIR}" ]]; then
+    rm -rf "${TMP_RUN_DIR}"
+  fi
+}
+
+on_interrupt() {
+  trap '' INT TERM
+  cleanup
+  exit 130
+}
+
+on_terminate() {
+  trap '' INT TERM
+  cleanup
+  exit 143
+}
+
 trap cleanup EXIT
+trap on_interrupt INT
+trap on_terminate TERM
 
 # 1. Pre-compile real_fork_bench and (optionally) isolated hpm-onnx-sidecar outside the timed
 #    envelope. Overlap the two builds whenever they target disjoint CARGO_TARGET_DIRs (separate
@@ -132,10 +318,12 @@ if [[ "${BUILD_ONNX}" -eq 1 && "${ONNX_TARGET_DIR}" != "${CARGO_TARGET_DIR}" ]];
 
   BENCH_BUILD_RC=0
   wait "${BENCH_BUILD_PID}" || BENCH_BUILD_RC=$?
+  BENCH_BUILD_PID=""
   cat "${BENCH_BUILD_LOG}" >&2
 
   ONNX_BUILD_RC=0
   wait "${ONNX_BUILD_PID}" || ONNX_BUILD_RC=$?
+  ONNX_BUILD_PID=""
   cat "${ONNX_BUILD_LOG}" >&2
 
   if [[ "${BENCH_BUILD_RC}" -ne 0 ]]; then
@@ -233,9 +421,11 @@ if [[ -n "${ARB_URL}" ]]; then
 fi
 
 if [[ "${#PROBE_PIDS[@]}" -gt 0 ]]; then
-  for pid in "${PROBE_PIDS[@]}"; do
-    wait "${pid}" || true
+  for i in "${!PROBE_PIDS[@]}"; do
+    wait "${PROBE_PIDS[i]}" || true
+    unset 'PROBE_PIDS[i]'
   done
+  PROBE_PIDS=()
 fi
 
 RETH_VERSION=""
