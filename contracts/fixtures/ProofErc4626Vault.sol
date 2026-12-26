@@ -83,7 +83,8 @@ contract ProofErc4626Vault {
     /// @notice Assets the vault holds, donations included.
     function totalAssets() public view returns (uint256 assets) {
         address underlying = asset;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, 0x70a08231)
             mstore(0x20, address())
             let ok := staticcall(gas(), underlying, 0x1c, 0x24, 0x00, 0x20)
@@ -299,7 +300,8 @@ contract ProofErc4626Vault {
     function _pullAsset(address from, uint256 amount) private {
         address underlying = asset;
         bool success;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             let ptr := mload(0x40)
             mstore(ptr, 0x23b872dd)
             mstore(add(ptr, 0x20), from)
@@ -320,7 +322,8 @@ contract ProofErc4626Vault {
     function _pushAsset(address to, uint256 amount) private {
         address underlying = asset;
         bool success;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             let ptr := mload(0x40)
             mstore(ptr, 0xa9059cbb)
             mstore(add(ptr, 0x20), to)

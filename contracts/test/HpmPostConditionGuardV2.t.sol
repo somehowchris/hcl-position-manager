@@ -22,7 +22,8 @@ contract MockCreate2Factory {
     error Create2DeployFailed();
 
     function deploy(bytes32 salt, bytes memory initCode) external returns (address deployed) {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             deployed := create2(0, add(initCode, 0x20), mload(initCode), salt)
         }
         if (deployed == address(0)) {
@@ -189,11 +190,13 @@ contract MockProtocolView {
         bytes memory out = new bytes(len * 32);
         for (uint256 i = 0; i < len; ++i) {
             uint256 val = _words[i];
-            assembly ("memory-safe") {
+            /// @solidity memory-safe-assembly
+            assembly {
                 mstore(add(add(out, 0x20), mul(i, 32)), val)
             }
         }
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             return(add(out, 0x20), mload(out))
         }
     }
@@ -210,7 +213,8 @@ contract MockRawBytesTarget {
 
     fallback() external {
         bytes memory p = _payload;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             return(add(p, 0x20), mload(p))
         }
     }
@@ -228,7 +232,8 @@ contract MockRevertingTarget {
 
     fallback() external {
         if (_mode == 0) {
-            assembly ("memory-safe") {
+            /// @solidity memory-safe-assembly
+            assembly {
                 revert(0, 0)
             }
         } else if (_mode == 1) {
@@ -317,7 +322,8 @@ contract MockSafeExecutor {
         for (uint256 i = 0; i < len; ++i) {
             (bool ok, bytes memory ret) = calls[i].target.call(calls[i].data);
             if (!ok) {
-                assembly ("memory-safe") {
+                /// @solidity memory-safe-assembly
+                assembly {
                     revert(add(ret, 0x20), mload(ret))
                 }
             }

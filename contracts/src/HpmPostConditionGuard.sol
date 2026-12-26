@@ -506,7 +506,8 @@ contract HpmPostConditionGuard {
         bool ok;
         uint256 retLen;
         uint256 rawWord;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, selector)
             ok := staticcall(gas(), proxy, 0x00, 0x04, 0x00, 0x20)
             retLen := returndatasize()
@@ -736,7 +737,8 @@ contract HpmPostConditionGuard {
     /// @dev Calls `IERC20View(token).balanceOf(account)` in scratch space with O(1) memory,
     ///      exact revert bubbling, and bounded 32-byte return copy.
     function _erc20BalanceOf(address token, address account) internal view returns (uint256 bal) {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, 0x70a08231)
             mstore(0x20, account)
             let ok := staticcall(gas(), token, 0x1c, 0x24, 0x00, 0x20)
@@ -759,7 +761,8 @@ contract HpmPostConditionGuard {
         view
         returns (uint256 remaining)
     {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             let ptr := mload(0x40)
             mstore(ptr, 0xdd62ed3e)
             mstore(add(ptr, 0x20), owner)
@@ -779,7 +782,8 @@ contract HpmPostConditionGuard {
     /// @dev Calls `IBeaconView(beacon).implementation()` in scratch space with O(1) memory,
     ///      exact revert bubbling, clean-address validation, and bounded 32-byte return copy.
     function _beaconImplementation(address beacon) internal view returns (address impl) {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, 0x5c60da1b)
             let ok := staticcall(gas(), beacon, 0x1c, 0x04, 0x00, 0x20)
             if iszero(ok) {
@@ -805,7 +809,8 @@ contract HpmPostConditionGuard {
         view
         returns (address facet)
     {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, 0xcdffacc6)
             mstore(0x20, selector)
             let ok := staticcall(gas(), diamond, 0x1c, 0x24, 0x00, 0x20)
@@ -832,7 +837,8 @@ contract HpmPostConditionGuard {
         view
         returns (uint256 totalDebtBase, uint256 healthFactor)
     {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, 0xbf92857c)
             mstore(0x20, account)
             let ptr := mload(0x40)
@@ -856,7 +862,8 @@ contract HpmPostConditionGuard {
         view
         returns (uint256 errorCode, uint256 liquidity, uint256 shortfall)
     {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, 0x5ec88c79)
             mstore(0x20, account)
             let ptr := mload(0x40)
@@ -884,7 +891,8 @@ contract HpmPostConditionGuard {
         pure
         returns (bytes32 slot)
     {
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             let ptr := mload(0x40)
             mstore(ptr, callerAddr)
             mstore(add(ptr, 0x20), account)
@@ -904,7 +912,8 @@ contract HpmPostConditionGuard {
         unchecked {
             stored = balance + 1;
         }
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             tstore(slot, stored)
         }
     }
@@ -913,7 +922,8 @@ contract HpmPostConditionGuard {
     function _loadSnapshot(address account, address token) internal view returns (uint256) {
         bytes32 slot = _snapshotSlot(msg.sender, account, token);
         uint256 stored;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             stored := tload(slot)
         }
         if (stored == 0) {

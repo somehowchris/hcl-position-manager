@@ -419,7 +419,8 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         }
         bool ok;
         uint256 retLen;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             mstore(0x00, selector)
             mstore(0x04, arg)
             ok := staticcall(gas(), target, 0x00, 0x24, 0x00, 0x20)
@@ -447,7 +448,8 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         }
         bool ok;
         uint256 retLen;
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             let ptr := mload(0x40)
             calldatacopy(ptr, callData.offset, callData.length)
             ok := staticcall(gas(), target, ptr, callData.length, 0, 0)
@@ -467,7 +469,8 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         if (retLen < endOffset) {
             revert StaticCallReturnDataOutOfBounds(target, wordOffset, retLen);
         }
-        assembly ("memory-safe") {
+        /// @solidity memory-safe-assembly
+        assembly {
             returndatacopy(0x00, byteOffset, 32)
             word := mload(0x00)
         }
