@@ -2263,27 +2263,372 @@ struct PairScope<'a> {
     tokens: &'a BTreeSet<Address>,
 }
 
+fn extend_pair_factory_matches(
+    matched: &mut Vec<PersistedDiscoveredPool>,
+    seen: &mut BTreeSet<[u8; 32]>,
+    scope: PairScope<'_>,
+    max: usize,
+    batch: Vec<PersistedDiscoveredPool>,
+) {
+    let remaining = max.saturating_sub(matched.len());
+    if remaining == 0 {
+        return;
+    }
+    matched.extend(
+        batch
+            .into_iter()
+            .filter(|record| seed_touches_pair(&record.seed, scope.tokens))
+            .filter(|record| seen.insert(record.seed.storage_key_hash()))
+            .take(remaining),
+    );
+}
+
 async fn probe_pair_factory_tail(
     mut end: usize,
     scope: PairScope<'_>,
-    mut probe: impl AsyncFnMut(usize, usize) -> Result<Vec<PersistedDiscoveredPool>, IndexerError>,
+    probe: impl AsyncFn(usize, usize) -> Result<Vec<PersistedDiscoveredPool>, IndexerError>,
 ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+    const WAVE_CONCURRENCY: usize = 16;
     let max = DEFAULT_MAX_POOLS_PER_FACTORY;
+    if end == 0 {
+        return Ok(Vec::new());
+    }
     let mut matched = Vec::new();
     let mut seen = BTreeSet::new();
     while end > 0 && matched.len() < max {
-        let count = end.min(max);
-        let batch = probe(end, count).await?;
-        matched.extend(
-            batch
-                .into_iter()
-                .filter(|record| seed_touches_pair(&record.seed, scope.tokens))
-                .filter(|record| seen.insert(record.seed.storage_key_hash()))
-                .take(max - matched.len()),
-        );
-        end -= count;
+        if end <= max {
+            let batch = probe(end, end).await?;
+            extend_pair_factory_matches(&mut matched, &mut seen, scope, max, batch);
+            break;
+        }
+        let mut wave_len = 0usize;
+        let mut running = Vec::with_capacity(WAVE_CONCURRENCY);
+        while end > 0 && wave_len < WAVE_CONCURRENCY {
+            let count = end.min(max);
+            running.push((wave_len, Box::pin(probe(end, count))));
+            end -= count;
+            wave_len += 1;
+        }
+
+        let mut slots: Vec<Option<Result<Vec<PersistedDiscoveredPool>, IndexerError>>> =
+            (0..wave_len).map(|_| None).collect();
+        let mut next_slot = 0usize;
+
+        while !running.is_empty() {
+            let (position, result) = std::future::poll_fn(|cx| {
+                for (position, (_, pass)) in running.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(result) = pass.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((position, result));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            let (slot_idx, _) = running.swap_remove(position);
+            if let Some(entry) = slots.get_mut(slot_idx) {
+                *entry = Some(result);
+            }
+            while let Some(slot) = slots.get_mut(next_slot).and_then(Option::take) {
+                next_slot += 1;
+                let batch = slot?;
+                extend_pair_factory_matches(&mut matched, &mut seen, scope, max, batch);
+                if matched.len() >= max {
+                    return Ok(matched);
+                }
+            }
+        }
     }
     Ok(matched)
+}
+
+#[cfg(test)]
+mod pair_factory_tail_wave_tests {
+    use std::borrow::Cow;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alloy_primitives::Address;
+    use hpm_pool_state::AddressBytes;
+    use tokio::sync::{Barrier, Notify};
+
+    use super::{
+        DEFAULT_MAX_POOLS_PER_FACTORY, IndexerError, PairScope, PersistedDiscoveredPool,
+        probe_pair_factory_tail, seed_touches_pair,
+    };
+    use crate::store::ArchivedPoolSeedPayload;
+
+    fn test_addr(tag: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        let tag_bytes = tag.to_be_bytes();
+        bytes[16] = tag_bytes[0];
+        bytes[17] = tag_bytes[1];
+        bytes[18] = tag_bytes[2];
+        bytes[19] = tag_bytes[3];
+        Address::from(bytes)
+    }
+
+    fn make_record(pool_tag: u32, token0: Address, token1: Address) -> PersistedDiscoveredPool {
+        PersistedDiscoveredPool {
+            discovered_block: 1,
+            factory_address: AddressBytes::from(test_addr(0xFFFF_0001)),
+            fee_cap_ppm: 3_000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: AddressBytes::from(test_addr(pool_tag)),
+                token0: AddressBytes::from(token0),
+                token1: AddressBytes::from(token1),
+                fee_bps: 30,
+                gas_overhead: 120_000,
+                expected_codehash: None,
+            },
+        }
+    }
+
+    fn reference_sequential(
+        mut end: usize,
+        scope: PairScope<'_>,
+        mut probe: impl FnMut(usize, usize) -> Result<Vec<PersistedDiscoveredPool>, IndexerError>,
+    ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+        let max = DEFAULT_MAX_POOLS_PER_FACTORY;
+        let mut matched = Vec::new();
+        let mut seen = BTreeSet::new();
+        while end > 0 && matched.len() < max {
+            let count = end.min(max);
+            let batch = probe(end, count)?;
+            matched.extend(
+                batch
+                    .into_iter()
+                    .filter(|record| seed_touches_pair(&record.seed, scope.tokens))
+                    .filter(|record| seen.insert(record.seed.storage_key_hash()))
+                    .take(max - matched.len()),
+            );
+            end -= count;
+        }
+        Ok(matched)
+    }
+
+    #[test]
+    fn probe_pair_factory_tail_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let tokens = BTreeSet::from([test_addr(1), test_addr(2)]);
+        let scope = PairScope { tokens: &tokens };
+        let fut = probe_pair_factory_tail(256, scope, async |_end, _count| Ok(Vec::new()));
+        assert_send(&fut);
+    }
+
+    #[tokio::test]
+    async fn probe_pair_factory_tail_barrier_out_of_order_matches_sequential() {
+        let tok_a = test_addr(10);
+        let tok_b = test_addr(20);
+        let tok_other = test_addr(99);
+        let tokens = BTreeSet::from([tok_a, tok_b]);
+        let scope = PairScope { tokens: &tokens };
+
+        let total = 512usize; // 8 windows of 64 in one wave
+        let num_windows = 8usize;
+        let barrier = Arc::new(Barrier::new(num_windows));
+        let done_slots = Arc::new(AtomicUsize::new(0));
+        let release_order: Arc<Vec<Notify>> =
+            Arc::new((0..num_windows).map(|_| Notify::new()).collect());
+
+        let build_batch = move |end: usize, count: usize| -> Vec<PersistedDiscoveredPool> {
+            let window_idx = (total - end) / 64;
+            let base = u32::try_from(end).unwrap_or(0);
+            let mut out = vec![
+                // Non-matching pool (must be filtered)
+                make_record(base.saturating_add(10_000), tok_a, tok_other),
+                // Matching unique pool for this window
+                make_record(base, tok_a, tok_b),
+                // Shared duplicate across adjacent windows to verify `seen` dedup order
+                make_record(
+                    u32::try_from(window_idx / 2)
+                        .unwrap_or(0)
+                        .saturating_add(50_000),
+                    tok_a,
+                    tok_b,
+                ),
+            ];
+            if count < 64 {
+                out.push(make_record(base.saturating_add(1), tok_b, tok_a));
+            }
+            out
+        };
+
+        let expected = reference_sequential(total, scope, |e, c| Ok(build_batch(e, c)))
+            .expect("sequential reference");
+
+        let barrier_ref = Arc::clone(&barrier);
+        let release_ref = Arc::clone(&release_order);
+        let done_ref = Arc::clone(&done_slots);
+        let actual = probe_pair_factory_tail(total, scope, async move |end, count| {
+            let slot = (total - end) / 64;
+            // Proves all 8 windows execute concurrently in the wave; sequential would deadlock.
+            let _ = barrier_ref.wait().await;
+            // Force strictly reverse completion order: slot 7 completes first, slot 0 last.
+            if slot + 1 < num_windows
+                && let Some(notify) = release_ref.get(slot)
+            {
+                notify.notified().await;
+            }
+            let batch = build_batch(end, count);
+            let _ = done_ref.fetch_add(1, Ordering::SeqCst);
+            if let Some(notify) = slot.checked_sub(1).and_then(|prev| release_ref.get(prev)) {
+                notify.notify_one();
+            }
+            Ok(batch)
+        })
+        .await
+        .expect("parallel wave probe");
+
+        assert_eq!(done_slots.load(Ordering::SeqCst), num_windows);
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn probe_pair_factory_tail_partial_and_empty_tails() {
+        let tok_a = test_addr(10);
+        let tok_b = test_addr(20);
+        let tokens = BTreeSet::from([tok_a, tok_b]);
+        let scope = PairScope { tokens: &tokens };
+
+        // Empty tail: 0 invocations.
+        let empty_calls = Arc::new(AtomicUsize::new(0));
+        let empty_calls_ref = Arc::clone(&empty_calls);
+        let empty_res = probe_pair_factory_tail(0, scope, async move |_end, _count| {
+            let _ = empty_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        })
+        .await
+        .expect("empty tail");
+        assert_eq!(empty_res.len(), 0);
+        assert_eq!(empty_calls.load(Ordering::SeqCst), 0);
+
+        // Single-window fast path (`total <= 64`).
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let single_calls_ref = Arc::clone(&single_calls);
+        let single_res = probe_pair_factory_tail(40, scope, async move |end, count| {
+            assert_eq!((end, count), (40, 40));
+            let _ = single_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![make_record(40, tok_a, tok_b)])
+        })
+        .await
+        .expect("single window");
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(single_res.len(), 1);
+
+        // Partial tail (`total = 150` -> `(150, 64)`, `(86, 64)`, `(22, 22)`).
+        let seen_windows = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_windows);
+        let make_partial = move |end: usize, count: usize| {
+            let tag = u32::try_from(end * 100 + count).unwrap_or(0);
+            vec![make_record(tag, tok_a, tok_b)]
+        };
+        let expected =
+            reference_sequential(150, scope, |e, c| Ok(make_partial(e, c))).expect("ref");
+        let actual = probe_pair_factory_tail(150, scope, async move |end, count| {
+            seen_ref.lock().await.push((end, count));
+            Ok(make_partial(end, count))
+        })
+        .await
+        .expect("partial tail");
+        let mut recorded = seen_windows.lock().await.clone();
+        recorded.sort_unstable();
+        assert_eq!(recorded, vec![(22, 22), (86, 64), (150, 64)]);
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn probe_pair_factory_tail_early_fill_stops_before_second_wave() {
+        let tok_a = test_addr(10);
+        let tok_b = test_addr(20);
+        let tokens = BTreeSet::from([tok_a, tok_b]);
+        let scope = PairScope { tokens: &tokens };
+
+        let total = 2048usize; // 2 full waves of 16 windows
+        let wave2_calls = Arc::new(AtomicUsize::new(0));
+        let wave2_ref = Arc::clone(&wave2_calls);
+
+        let build_batch = move |end: usize, _count: usize| -> Vec<PersistedDiscoveredPool> {
+            let slot = (total - end) / 64;
+            if slot < 2 {
+                let start = u32::try_from(slot * 40 + 1).unwrap_or(1);
+                (0u32..40u32)
+                    .map(|offset| make_record(start + offset, tok_a, tok_b))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let expected = reference_sequential(total, scope, |e, c| Ok(build_batch(e, c)))
+            .expect("sequential ref");
+        assert_eq!(expected.len(), DEFAULT_MAX_POOLS_PER_FACTORY);
+
+        let actual = probe_pair_factory_tail(total, scope, async move |end, count| {
+            if end <= 1024 {
+                let _ = wave2_ref.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(build_batch(end, count))
+        })
+        .await
+        .expect("early fill");
+
+        assert_eq!(actual, expected);
+        assert_eq!(wave2_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_pair_factory_tail_error_precedence_and_early_fill_suppression() {
+        let tok_a = test_addr(10);
+        let tok_b = test_addr(20);
+        let tokens = BTreeSet::from([tok_a, tok_b]);
+        let scope = PairScope { tokens: &tokens };
+        let total = 512usize; // 8 windows in one wave
+
+        // Case A: slot 5 fails BEFORE slot 2; slot 2's error MUST win (exact sequential order).
+        let slot5_failed = Arc::new(Notify::new());
+        let slot5_ref = Arc::clone(&slot5_failed);
+        let err = probe_pair_factory_tail(total, scope, async move |end, _count| {
+            let slot = (total - end) / 64;
+            if slot == 5 {
+                slot5_ref.notify_one();
+                return Err(IndexerError::InvalidInput(Cow::Borrowed("slot-5-error")));
+            }
+            if slot == 2 {
+                slot5_ref.notified().await;
+                return Err(IndexerError::InvalidInput(Cow::Borrowed("slot-2-error")));
+            }
+            Ok(Vec::new())
+        })
+        .await
+        .expect_err("must propagate earliest failing slot");
+        assert!(
+            err.to_string().contains("slot-2-error"),
+            "expected slot-2-error precedence, got: {err}"
+        );
+
+        // Case B: slot 5 fails BEFORE slot 0 finishes, but slot 0 fills `max` -> returns Ok.
+        let slot5_done = Arc::new(Notify::new());
+        let slot5_done_ref = Arc::clone(&slot5_done);
+        let res = probe_pair_factory_tail(total, scope, async move |end, _count| {
+            let slot = (total - end) / 64;
+            if slot == 5 {
+                slot5_done_ref.notify_one();
+                return Err(IndexerError::InvalidInput(Cow::Borrowed("late-slot-5")));
+            }
+            if slot == 0 {
+                slot5_done_ref.notified().await;
+                let max_u32 = u32::try_from(DEFAULT_MAX_POOLS_PER_FACTORY).unwrap_or(64);
+                return Ok((1u32..=max_u32)
+                    .map(|idx| make_record(idx, tok_a, tok_b))
+                    .collect());
+            }
+            Ok(Vec::new())
+        })
+        .await
+        .expect("early-fill in slot 0 must suppress later slot error");
+        assert_eq!(res.len(), DEFAULT_MAX_POOLS_PER_FACTORY);
+    }
 }
 
 impl FactoryIndexScan {
