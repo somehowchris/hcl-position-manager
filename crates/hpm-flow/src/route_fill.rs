@@ -148,17 +148,14 @@ pub fn fill_routed_queries(
 
     // 1. Validate every `(query, answer)` up-front via `hpm_kernel::verify_flow_rewrite` and
     //    compute exact-sum approvals across all queries BEFORE mutating `arena`!
-    let mut spenders_by_chain: BTreeMap<Chain, BTreeMap<&str, Address>> = BTreeMap::new();
-    for ((chain, venue), &addr) in &config.venue_spenders {
-        spenders_by_chain
-            .entry(*chain)
-            .or_default()
-            .insert(venue.as_str(), addr);
-    }
+    let spender_index = VenueSpenderIndex::from_map(&config.venue_spenders);
+    let mut scratch = ValidationScratch::default();
     let mut validated: Vec<ValidatedFill<'_>> = Vec::with_capacity(queries.len());
     let mut exact_approvals: BTreeMap<(HolderRef, Address, Address), u128> = BTreeMap::new();
     let mut terminal_min_out_by_holder_asset: BTreeMap<(HolderRef, AssetId), U256> =
         BTreeMap::new();
+    let mut total_swap_legs = 0usize;
+    let mut total_edges_estimate = 0usize;
 
     for query in queries {
         let answer = answers.get(query.id).ok_or_else(|| {
@@ -167,33 +164,34 @@ pub fn fill_routed_queries(
                 query.id
             ))
         })?;
-        let fill = validate_query_answer(query, answer, config, &spenders_by_chain)?;
-        for &(token, spender, amt) in &fill.leg_approvals {
-            let entry = exact_approvals
-                .entry((query.holder, token, spender))
-                .or_insert(0);
-            let next = entry.checked_add(amt).ok_or_else(|| {
-                FlowGraphError::InvalidInput(format!(
-                    "exact-sum approval overflow for token {token:#x} spender {spender:#x}"
-                ))
-            })?;
-            if next == u128::MAX {
-                return Err(FlowGraphError::InvalidInput(format!(
-                    "INV-DS-06 violation: uncapped u128::MAX approval for token {token:#x}"
-                )));
-            }
-            *entry = next;
-        }
-        let out_entry = terminal_min_out_by_holder_asset
-            .entry((query.holder, fill.asset_out))
-            .or_insert(U256::ZERO);
-        *out_entry = out_entry
-            .checked_add(U256::from(fill.enforced_min_out))
-            .ok_or_else(|| {
-                FlowGraphError::InvalidInput("terminal min_out sum overflowed U256".to_owned())
-            })?;
+        let fill = validate_query_answer(query, answer, config, &spender_index, &mut scratch)?;
+        accumulate_query_totals(
+            query.holder,
+            &fill,
+            &scratch.leg_approvals,
+            &mut exact_approvals,
+            &mut terminal_min_out_by_holder_asset,
+        )?;
+        total_swap_legs = total_swap_legs.saturating_add(fill.legs.len());
+        let consumer_edges = if config.demand_consumer_nodes.contains_key(&query.id) {
+            scratch.terminal_leg_outs.len()
+        } else {
+            0
+        };
+        let intermediate_hop_edges = fill.legs.len().saturating_sub(scratch.root_leg_ins.len());
+        total_edges_estimate = total_edges_estimate
+            .saturating_add(scratch.leg_approvals.len())
+            .saturating_add(consumer_edges)
+            .saturating_add(intermediate_hop_edges);
         validated.push(fill);
     }
+
+    // Pre-reserve exact vertex count (`approvals + swap legs`) and estimated edges to prevent
+    // geometric reallocations of 656-byte `FlowVertex` entries during materialization.
+    arena.reserve(
+        exact_approvals.len().saturating_add(total_swap_legs),
+        total_edges_estimate,
+    );
 
     // 2. Materialize one exact-sum `Approval` vertex per `(holder, token, spender)`.
     let mut approval_nodes: BTreeMap<(HolderRef, Address, Address), GraphIdx> = BTreeMap::new();
@@ -212,8 +210,15 @@ pub fn fill_routed_queries(
 
     // 3. Materialize `ConvexSwap` vertices and wire causal `Approval` & `TokenFlow` edges.
     let mut filled = Vec::with_capacity(validated.len());
+    let mut producers_scratch = ProducersByAssetScratch::new();
     for fill in validated {
-        let record = materialize_query_swaps(arena, &fill, &approval_nodes, config)?;
+        let record = materialize_query_swaps(
+            arena,
+            &fill,
+            &approval_nodes,
+            config,
+            &mut producers_scratch,
+        )?;
         filled.push(record);
     }
 
@@ -248,6 +253,181 @@ pub fn fill_routed_queries(
     })
 }
 
+/// Flat stack-backed `(Chain, &str) -> Address` spender index built in sorted order from
+/// [`RouteFillConfig::venue_spenders`] (zero heap allocations for `<= 8` spenders, `O(log N)`
+/// binary-search fallback for large spender tables).
+struct VenueSpenderIndex<'a> {
+    entries: SmallVec<[(Chain, &'a str, Address); 8]>,
+}
+
+impl<'a> VenueSpenderIndex<'a> {
+    fn from_map(map: &'a BTreeMap<(Chain, String), Address>) -> Self {
+        let mut entries = SmallVec::with_capacity(map.len());
+        for ((chain, venue), &addr) in map {
+            entries.push((*chain, venue.as_str(), addr));
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    fn get(&self, chain: Chain, venue: &str) -> Option<Address> {
+        if self.entries.len() <= 16 {
+            self.entries
+                .iter()
+                .find(|&&(c, v, _)| c == chain && v == venue)
+                .map(|&(_, _, addr)| addr)
+        } else {
+            self.entries
+                .binary_search_by(|&(c, v, _)| c.cmp(&chain).then_with(|| v.cmp(venue)))
+                .ok()
+                .and_then(|idx| self.entries.get(idx))
+                .map(|&(_, _, addr)| addr)
+        }
+    }
+}
+
+/// Reusable stack-backed validation temporaries cleared once per query across `fill_routed_queries`.
+#[derive(Default)]
+struct ValidationScratch {
+    root_leg_ins: SmallVec<[u128; 4]>,
+    terminal_leg_outs: SmallVec<[u128; 4]>,
+    available_intermediate: SmallVec<[(Address, U256); 4]>,
+    leg_approvals: SmallVec<[(Address, Address, u128); 4]>,
+}
+
+impl ValidationScratch {
+    fn clear(&mut self) {
+        self.root_leg_ins.clear();
+        self.terminal_leg_outs.clear();
+        self.available_intermediate.clear();
+        self.leg_approvals.clear();
+    }
+}
+
+/// Reusable stack-backed map of intermediate asset -> producing swap vertices, cleared per query.
+type ProducersByAssetScratch = SmallVec<[(AssetId, SmallVec<[GraphIdx; 2]>); 4]>;
+
+/// Per-leg resolved ERC-20 approval `(token, spender)` pairs for one validated query.
+type LegSpenderList = SmallVec<[Option<(Address, Address)>; 4]>;
+
+fn accumulate_query_totals(
+    holder: HolderRef,
+    fill: &ValidatedFill<'_>,
+    leg_approvals: &[(Address, Address, u128)],
+    exact_approvals: &mut BTreeMap<(HolderRef, Address, Address), u128>,
+    terminal_min_out_by_holder_asset: &mut BTreeMap<(HolderRef, AssetId), U256>,
+) -> Result<(), FlowGraphError> {
+    for &(token, spender, amt) in leg_approvals {
+        let entry = exact_approvals.entry((holder, token, spender)).or_insert(0);
+        let next = entry.checked_add(amt).ok_or_else(|| {
+            FlowGraphError::InvalidInput(format!(
+                "exact-sum approval overflow for token {token:#x} spender {spender:#x}"
+            ))
+        })?;
+        if next == u128::MAX {
+            return Err(FlowGraphError::InvalidInput(format!(
+                "INV-DS-06 violation: uncapped u128::MAX approval for token {token:#x}"
+            )));
+        }
+        *entry = next;
+    }
+    let out_entry = terminal_min_out_by_holder_asset
+        .entry((holder, fill.asset_out))
+        .or_insert(U256::ZERO);
+    *out_entry = out_entry
+        .checked_add(U256::from(fill.enforced_min_out))
+        .ok_or_else(|| {
+            FlowGraphError::InvalidInput("terminal min_out sum overflowed U256".to_owned())
+        })?;
+    Ok(())
+}
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Formats `value` in base-10 into a 40-byte stack buffer using a 2-digit lookup table (zero heap
+/// allocations, zero `core::fmt` overhead).
+#[inline]
+fn fmt_u128_stack(mut value: u128, buf: &mut [u8; 40]) -> &str {
+    if value == 0 {
+        return "0";
+    }
+    let mut cursor = buf.len();
+    while value >= 100 {
+        let rem = usize::try_from(value % 100).unwrap_or(0);
+        value /= 100;
+        let lut_idx = rem.saturating_mul(2);
+        cursor = cursor.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(cursor..cursor.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if value >= 10 {
+        let lut_idx = usize::try_from(value).unwrap_or(0).saturating_mul(2);
+        cursor = cursor.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(cursor..cursor.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        let digit = u8::try_from(value).unwrap_or(0).saturating_add(b'0');
+        cursor = cursor.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(cursor) {
+            *slot = digit;
+        }
+    }
+    buf.get(cursor..)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or("0")
+}
+
+/// Appends `0x` + 40 lowercase hex characters for `addr` directly into `out` (matching `{addr:#x}`).
+#[inline]
+fn push_addr_lower_hex(out: &mut String, addr: Address) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 42];
+    if let Some(prefix) = buf.get_mut(..2) {
+        prefix.copy_from_slice(b"0x");
+    }
+    if let Some(hex_dst) = buf.get_mut(2..) {
+        for ([d0, d1], &byte) in hex_dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(addr.as_slice().iter())
+        {
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0F);
+            if let Some(&h) = HEX.get(hi) {
+                *d0 = h;
+            }
+            if let Some(&l) = HEX.get(lo) {
+                *d1 = l;
+            }
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn prefixed_decimal(prefix: &str, digits: &str) -> String {
+    let mut out = String::with_capacity(prefix.len().saturating_add(digits.len()));
+    out.push_str(prefix);
+    out.push_str(digits);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApprovalZeroReset {
     NotRequired,
@@ -261,15 +441,8 @@ struct ValidatedFill<'a> {
     asset_out: AssetId,
     total_amount_in: u128,
     enforced_min_out: u128,
-    leg_approvals: Vec<(Address, Address, u128)>,
-    leg_spenders: Vec<Option<(Address, Address)>>,
-}
-
-struct CheckedLegs {
-    root_leg_ins: Vec<u128>,
-    terminal_leg_outs: Vec<u128>,
-    leg_approvals: Vec<(Address, Address, u128)>,
-    leg_spenders: Vec<Option<(Address, Address)>>,
+    pricing: Option<&'a RouteFillPricing>,
+    leg_spenders: LegSpenderList,
 }
 
 const fn asset_ledger_key(asset: AssetId) -> Address {
@@ -285,13 +458,11 @@ fn validate_query_legs(
     legs: &[SwapLegSpec],
     asset_in: AssetId,
     asset_out: AssetId,
-    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
-) -> Result<CheckedLegs, FlowGraphError> {
-    let mut root_leg_ins: Vec<u128> = Vec::new();
-    let mut terminal_leg_outs: Vec<u128> = Vec::new();
-    let mut available_intermediate: BTreeMap<Address, U256> = BTreeMap::new();
-    let mut leg_approvals: Vec<(Address, Address, u128)> = Vec::new();
-    let mut leg_spenders: Vec<Option<(Address, Address)>> = Vec::with_capacity(legs.len());
+    spender_index: &VenueSpenderIndex<'_>,
+    scratch: &mut ValidationScratch,
+) -> Result<LegSpenderList, FlowGraphError> {
+    scratch.clear();
+    let mut leg_spenders: LegSpenderList = SmallVec::with_capacity(legs.len());
 
     for (idx, leg) in legs.iter().enumerate() {
         if leg.token_in.chain != query.holder.chain || leg.token_out.chain != query.holder.chain {
@@ -325,13 +496,14 @@ fn validate_query_legs(
             )));
         }
         if leg.token_in == asset_in {
-            root_leg_ins.push(leg_in);
+            scratch.root_leg_ins.push(leg_in);
         } else {
             let in_key = asset_ledger_key(leg.token_in);
-            let observed = available_intermediate
-                .get(&in_key)
-                .copied()
-                .unwrap_or(U256::ZERO);
+            let slot = scratch
+                .available_intermediate
+                .iter_mut()
+                .find(|(k, _)| *k == in_key);
+            let observed = slot.as_ref().map_or(U256::ZERO, |(_, v)| *v);
             let Some(remaining) = observed.checked_sub(leg.amount_in) else {
                 return Err(FlowGraphError::RewriteWitnessRejected {
                     asset: leg.token_in,
@@ -341,8 +513,8 @@ fn validate_query_legs(
                     ),
                 });
             };
-            if let Some(slot) = available_intermediate.get_mut(&in_key) {
-                *slot = remaining;
+            if let Some((_, bal)) = slot {
+                *bal = remaining;
             }
         }
 
@@ -356,31 +528,33 @@ fn validate_query_legs(
             });
         }
         if leg.token_out == asset_out {
-            terminal_leg_outs.push(leg_min_out);
+            scratch.terminal_leg_outs.push(leg_min_out);
         } else {
             let out_key = asset_ledger_key(leg.token_out);
-            let entry = available_intermediate.entry(out_key).or_insert(U256::ZERO);
-            *entry = entry.checked_add(leg.min_out).ok_or_else(|| {
-                FlowGraphError::InvalidInput(format!(
-                    "RouteQueryId({}) leg #{idx} intermediate output sum overflowed U256",
-                    query.id
-                ))
-            })?;
+            if let Some((_, bal)) = scratch
+                .available_intermediate
+                .iter_mut()
+                .find(|(k, _)| *k == out_key)
+            {
+                *bal = bal.checked_add(leg.min_out).ok_or_else(|| {
+                    FlowGraphError::InvalidInput(format!(
+                        "RouteQueryId({}) leg #{idx} intermediate output sum overflowed U256",
+                        query.id
+                    ))
+                })?;
+            } else {
+                scratch.available_intermediate.push((out_key, leg.min_out));
+            }
         }
 
-        let spender_opt = resolve_leg_approval(query, venue, leg, spenders_by_chain)?;
+        let spender_opt = resolve_leg_approval(query, venue, leg, spender_index)?;
         if let Some((token_addr, spender)) = spender_opt {
-            leg_approvals.push((token_addr, spender, leg_in));
+            scratch.leg_approvals.push((token_addr, spender, leg_in));
         }
         leg_spenders.push(spender_opt);
     }
 
-    Ok(CheckedLegs {
-        root_leg_ins,
-        terminal_leg_outs,
-        leg_approvals,
-        leg_spenders,
-    })
+    Ok(leg_spenders)
 }
 
 fn verify_fill_conservation_kernel(
@@ -447,8 +621,9 @@ fn verify_fill_conservation_kernel(
 fn validate_query_answer<'a>(
     query: &'a RouteQuery,
     answer: &'a RouteAnswer,
-    config: &RouteFillConfig,
-    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
+    config: &'a RouteFillConfig,
+    spender_index: &VenueSpenderIndex<'_>,
+    scratch: &mut ValidationScratch,
 ) -> Result<ValidatedFill<'a>, FlowGraphError> {
     let RouteAnswer::Routed {
         venue,
@@ -467,7 +642,8 @@ fn validate_query_answer<'a>(
         )));
     };
 
-    validate_route_pricing(query.id, legs.len(), config.route_pricing.get(&query.id))?;
+    let pricing = config.route_pricing.get(&query.id);
+    validate_route_pricing(query.id, legs.len(), pricing)?;
 
     if legs.is_empty() {
         return Err(FlowGraphError::InvalidInput(format!(
@@ -527,15 +703,23 @@ fn validate_query_answer<'a>(
         FlowGraphError::InvalidInput(format!("RouteQueryId({}) min_out overflows u128", query.id))
     })?;
 
-    let checked = validate_query_legs(query, venue, legs, asset_in, asset_out, spenders_by_chain)?;
+    let leg_spenders = validate_query_legs(
+        query,
+        venue,
+        legs,
+        asset_in,
+        asset_out,
+        spender_index,
+        scratch,
+    )?;
     let enforced_min_out = verify_fill_conservation_kernel(
         query.id,
         asset_in,
         asset_out,
         total_amount_in,
         answer_min_out,
-        &checked.root_leg_ins,
-        &checked.terminal_leg_outs,
+        &scratch.root_leg_ins,
+        &scratch.terminal_leg_outs,
     )?;
 
     Ok(ValidatedFill {
@@ -545,8 +729,8 @@ fn validate_query_answer<'a>(
         asset_out,
         total_amount_in,
         enforced_min_out,
-        leg_approvals: checked.leg_approvals,
-        leg_spenders: checked.leg_spenders,
+        pricing,
+        leg_spenders,
     })
 }
 
@@ -576,7 +760,7 @@ fn resolve_leg_approval(
     query: &RouteQuery,
     venue: &str,
     leg: &SwapLegSpec,
-    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
+    spender_index: &VenueSpenderIndex<'_>,
 ) -> Result<Option<(Address, Address)>, FlowGraphError> {
     let AssetKind::Erc20(token_addr) = leg.token_in.kind else {
         return Ok(None);
@@ -584,10 +768,7 @@ fn resolve_leg_approval(
     match &leg.kind {
         LegKind::WrapNative => Ok(None),
         LegKind::Pool { pools, .. } => {
-            if let Some(&spender) = spenders_by_chain
-                .get(&query.holder.chain)
-                .and_then(|by_venue| by_venue.get(venue))
-            {
+            if let Some(spender) = spender_index.get(query.holder.chain, venue) {
                 if spender.is_zero() {
                     return Err(FlowGraphError::InvalidInput(format!(
                         "venue `{venue}` mapped to address(0) spender"
@@ -618,9 +799,19 @@ fn push_approval_vertex(
     config: &RouteFillConfig,
 ) -> Result<GraphIdx, FlowGraphError> {
     let token_asset = AssetId::erc20(holder.chain, token);
+    let mut amt_buf = [0u8; 40];
+    let amt_str = fmt_u128_stack(amount, &mut amt_buf);
+    // "approve:" (8) + addr (42) + "->" (2) + addr (42) + ":" (1) + amt_str
+    let mut label = String::with_capacity(95usize.saturating_add(amt_str.len()));
+    label.push_str("approve:");
+    push_addr_lower_hex(&mut label, token);
+    label.push_str("->");
+    push_addr_lower_hex(&mut label, spender);
+    label.push(':');
+    label.push_str(amt_str);
     let vertex = FlowVertex {
         idx: GraphIdx(0),
-        label: format!("approve:{token:#x}->{spender:#x}:{amount}"),
+        label,
         kind: FlowNodeKind::Update,
         chain: holder.chain,
         position_id: None,
@@ -641,8 +832,8 @@ fn push_approval_vertex(
         entitlements: SmallVec::new(),
         token_in: smallvec![TokenAmountDto {
             asset: token_asset,
-            amount_raw: amount.to_string(),
-            display: format!("approve {amount}"),
+            amount_raw: String::from(amt_str),
+            display: prefixed_decimal("approve ", amt_str),
         }],
         token_out: SmallVec::new(),
         min_amount_out: None,
@@ -667,9 +858,31 @@ fn build_swap_leg_vertex(
     leg_min_out: u128,
     config: &RouteFillConfig,
 ) -> FlowVertex {
+    let mut qid_buf = [0u8; 40];
+    let qid_str = fmt_u128_stack(u128::from(fill.query.id.0), &mut qid_buf);
+    let mut idx_buf = [0u8; 40];
+    let idx_str = fmt_u128_stack(u128::try_from(idx).unwrap_or(0), &mut idx_buf);
+    let mut in_buf = [0u8; 40];
+    let in_str = fmt_u128_stack(leg_in, &mut in_buf);
+    let mut out_buf = [0u8; 40];
+    let out_str = fmt_u128_stack(leg_min_out, &mut out_buf);
+
+    // "route_fill:q" (12) + qid + ":leg" (4) + idx + ":" (1) + venue
+    let label_cap = 17usize
+        .saturating_add(qid_str.len())
+        .saturating_add(idx_str.len())
+        .saturating_add(fill.venue.len());
+    let mut label = String::with_capacity(label_cap);
+    label.push_str("route_fill:q");
+    label.push_str(qid_str);
+    label.push_str(":leg");
+    label.push_str(idx_str);
+    label.push(':');
+    label.push_str(fill.venue);
+
     FlowVertex {
         idx: GraphIdx(0),
-        label: format!("route_fill:q{}:leg{}:{}", fill.query.id.0, idx, fill.venue),
+        label,
         kind: FlowNodeKind::ConvexSwap,
         chain: fill.query.holder.chain,
         position_id: None,
@@ -690,14 +903,14 @@ fn build_swap_leg_vertex(
         entitlements: SmallVec::new(),
         token_in: smallvec![TokenAmountDto {
             asset: leg.token_in,
-            amount_raw: leg_in.to_string(),
-            display: format!("in {leg_in}"),
+            amount_raw: String::from(in_str),
+            display: prefixed_decimal("in ", in_str),
         }],
         token_out: SmallVec::new(),
         min_amount_out: Some(TokenAmountDto {
             asset: leg.token_out,
-            amount_raw: format!("{leg_min_out}"),
-            display: format!("min_out {leg_min_out}"),
+            amount_raw: String::from(out_str),
+            display: prefixed_decimal("min_out ", out_str),
         }),
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: PreAsyncSafetyFlags::default(),
@@ -709,9 +922,8 @@ fn build_swap_leg_vertex(
             min_amount_out: leg_min_out,
             exact_min_amount_out: Some(U256::from(leg_min_out)),
             max_slippage_bps: config.default_max_slippage_bps,
-            isolated_gas_units: config
-                .route_pricing
-                .get(&fill.query.id)
+            isolated_gas_units: fill
+                .pricing
                 .and_then(|pricing| pricing.leg_gas_units.get(idx))
                 .copied()
                 .unwrap_or(DEFAULT_SWAP_LEG_GAS_UNITS),
@@ -725,9 +937,10 @@ fn materialize_query_swaps(
     fill: &ValidatedFill<'_>,
     approval_nodes: &BTreeMap<(HolderRef, Address, Address), GraphIdx>,
     config: &RouteFillConfig,
+    producers_by_asset: &mut ProducersByAssetScratch,
 ) -> Result<FilledRouteRecord, FlowGraphError> {
     let mut swap_nodes = Vec::with_capacity(fill.legs.len());
-    let mut producers_by_asset: BTreeMap<AssetId, Vec<GraphIdx>> = BTreeMap::new();
+    producers_by_asset.clear();
     let consumer_opt = config.demand_consumer_nodes.get(&fill.query.id).copied();
 
     for (idx, leg) in fill.legs.iter().enumerate() {
@@ -758,7 +971,10 @@ fn materialize_query_swaps(
             })?;
         }
 
-        if let Some(upstream_nodes) = producers_by_asset.get(&leg.token_in) {
+        if let Some((_, upstream_nodes)) = producers_by_asset
+            .iter()
+            .find(|(asset, _)| *asset == leg.token_in)
+        {
             for &up_idx in upstream_nodes {
                 arena.push_edge(FlowGraphEdge {
                     from: up_idx,
@@ -782,11 +998,13 @@ fn materialize_query_swaps(
                     base_value_raw: None,
                 })?;
             }
+        } else if let Some((_, nodes)) = producers_by_asset
+            .iter_mut()
+            .find(|(asset, _)| *asset == leg.token_out)
+        {
+            nodes.push(swap_idx);
         } else {
-            producers_by_asset
-                .entry(leg.token_out)
-                .or_default()
-                .push(swap_idx);
+            producers_by_asset.push((leg.token_out, smallvec![swap_idx]));
         }
 
         swap_nodes.push(swap_idx);
@@ -798,18 +1016,9 @@ fn materialize_query_swaps(
         swap_nodes,
         total_amount_in: fill.total_amount_in,
         enforced_min_out: fill.enforced_min_out,
-        total_gas_units: config
-            .route_pricing
-            .get(&fill.query.id)
-            .map(|price| price.total_gas_units),
-        total_fee_in_output_units: config
-            .route_pricing
-            .get(&fill.query.id)
-            .map(|price| price.total_fee_in_output_units),
-        total_fee_in_base_units: config
-            .route_pricing
-            .get(&fill.query.id)
-            .map(|price| price.total_fee_in_base_units),
+        total_gas_units: fill.pricing.map(|price| price.total_gas_units),
+        total_fee_in_output_units: fill.pricing.map(|price| price.total_fee_in_output_units),
+        total_fee_in_base_units: fill.pricing.map(|price| price.total_fee_in_base_units),
     })
 }
 
@@ -1347,6 +1556,253 @@ mod tests {
         let report = fill_routed_queries(&mut arena, &[query], &conserved, &cfg)?;
         assert_eq!(report.filled.len(), 1);
         assert_eq!(report.filled.first().map(|r| r.enforced_min_out), Some(580));
+        Ok(())
+    }
+
+    #[test]
+    fn fmt_u128_stack_and_addr_hex_match_std_formatting_on_edge_values() {
+        let mut buf = [0u8; 40];
+        for v in [
+            0u128,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999,
+            1_000,
+            99_999,
+            1_000_000_000_000_000_000,
+            u128::from(u64::MAX),
+            u128::MAX.saturating_sub(1),
+            u128::MAX,
+        ] {
+            assert_eq!(
+                fmt_u128_stack(v, &mut buf),
+                format!("{v}"),
+                "fmt_u128_stack mismatch for {v}"
+            );
+        }
+
+        for addr in [Address::ZERO, HOLDER, EXECUTOR, ROUTER_V3, USDC, WSTETH] {
+            let mut out = String::with_capacity(42);
+            push_addr_lower_hex(&mut out, addr);
+            assert_eq!(
+                out,
+                format!("{addr:#x}"),
+                "push_addr_lower_hex mismatch for {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn venue_spender_index_handles_inline_and_spilled_binary_search_tables() {
+        let mut map = BTreeMap::new();
+        for idx in 0u8..24 {
+            let chain = if idx % 2 == 0 {
+                Chain::Base
+            } else {
+                Chain::EthereumMainnet
+            };
+            let venue = format!("venue_{idx:02}");
+            let addr = Address::repeat_byte(idx.saturating_add(1));
+            map.insert((chain, venue), addr);
+        }
+        let index = VenueSpenderIndex::from_map(&map);
+        for ((chain, venue), expected) in &map {
+            assert_eq!(
+                index.get(*chain, venue.as_str()),
+                Some(*expected),
+                "spilled VenueSpenderIndex lookup mismatch for ({chain}, {venue})"
+            );
+        }
+        assert_eq!(index.get(Chain::Base, "unknown_venue"), None);
+        assert_eq!(index.get(Chain::Optimism, "venue_00"), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-query, multi-leg DTO and report parity fixture exercising spilled VenueSpenderIndex and u128::MAX-scale amounts"
+    )]
+    fn route_fill_dto_and_report_parity_across_multileg_spilled_spenders_and_large_amounts()
+    -> Result<(), FlowGraphError> {
+        let chain = Chain::Base;
+        let holder = HolderRef {
+            chain,
+            holder: HOLDER,
+        };
+        let weth = AssetId::erc20(chain, WETH);
+        let usdc = AssetId::erc20(chain, USDC);
+        let wsteth = AssetId::erc20(chain, WSTETH);
+        let huge_in = u128::MAX.saturating_sub(2);
+        let huge_mid = u128::MAX.saturating_sub(10);
+        let huge_out = u128::MAX.saturating_sub(20);
+
+        let mut cfg = RouteFillConfig::new(ExecutionTarget::Multicall3, EXECUTOR);
+        // Populate 18 venues (>8 inline SmallVec capacity AND >16 binary-search threshold).
+        for idx in 0u8..18 {
+            cfg.venue_spenders.insert(
+                (chain, format!("dex_{idx:02}")),
+                Address::repeat_byte(idx.saturating_add(0x10)),
+            );
+        }
+        cfg.venue_spenders
+            .insert((chain, "uniswap_v3".to_owned()), ROUTER_V3);
+
+        let queries = [
+            RouteQuery {
+                id: RouteQueryId(7),
+                holder,
+                kind: RouteQueryKind::SpendBucket {
+                    bucket: BucketId(B256::repeat_byte(0x11)),
+                    asset_in: weth,
+                    amount_in: U256::from(huge_in),
+                    asset_out: wsteth,
+                },
+                demand: IntentIndex(0),
+            },
+            RouteQuery {
+                id: RouteQueryId(9),
+                holder,
+                kind: RouteQueryKind::CoverDeficit {
+                    asset_in: weth,
+                    asset_out: usdc,
+                    amount_out: U256::from(500u64),
+                },
+                demand: IntentIndex(1),
+            },
+        ];
+
+        let mut answers = RouteAnswers::default();
+        answers.answers.insert(
+            RouteQueryId(7),
+            RouteAnswer::Routed {
+                venue: "uniswap_v3".to_owned(),
+                legs: vec![
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_A],
+                        },
+                        token_in: weth,
+                        token_out: usdc,
+                        amount_in: U256::from(huge_in),
+                        min_out: U256::from(huge_mid),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: v3_slug()?,
+                            pools: vec![POOL_B],
+                        },
+                        token_in: usdc,
+                        token_out: wsteth,
+                        amount_in: U256::from(huge_mid),
+                        min_out: U256::from(huge_out),
+                    },
+                ],
+                amount_in: U256::from(huge_in),
+                min_out: U256::from(huge_out),
+            },
+        );
+        answers.answers.insert(
+            RouteQueryId(9),
+            RouteAnswer::Routed {
+                venue: "dex_17".to_owned(),
+                legs: vec![SwapLegSpec {
+                    kind: LegKind::Pool {
+                        pool_kind: v3_slug()?,
+                        pools: vec![POOL_A],
+                    },
+                    token_in: weth,
+                    token_out: usdc,
+                    amount_in: U256::from(1u64),
+                    min_out: U256::from(500u64),
+                }],
+                amount_in: U256::from(1u64),
+                min_out: U256::from(500u64),
+            },
+        );
+        cfg.route_pricing.insert(
+            RouteQueryId(7),
+            RouteFillPricing {
+                leg_gas_units: vec![111_000, 122_000],
+                total_gas_units: 250_000,
+                total_fee_in_output_units: U256::from(99u64),
+                total_fee_in_base_units: U256::from(123u64),
+            },
+        );
+
+        let mut arena = FlowDagArena::new();
+        let report = fill_routed_queries(&mut arena, &queries, &answers, &cfg)?;
+
+        // 3 distinct (holder, token, spender) approvals + 3 swap legs = 6 vertices.
+        assert_eq!(arena.node_count(), 6);
+        // 3 ResourceOrder approval edges + 1 intermediate TokenFlow edge = 4 edges.
+        assert_eq!(arena.edge_count(), 4);
+        assert_eq!(report.filled.len(), 2);
+
+        let vertex_dtos: Vec<_> = arena.vertices().iter().map(FlowVertex::to_dto).collect();
+        let edge_dtos: Vec<_> = arena.edges().iter().map(FlowGraphEdge::to_dto).collect();
+        assert_eq!(vertex_dtos.len(), 6);
+        assert_eq!(edge_dtos.len(), 4);
+        let huge_mid_str = format!("{huge_mid}");
+        assert!(
+            edge_dtos.iter().any(|e| e.kind == DependencyKind::TokenFlow
+                && e.amount_raw.as_deref() == Some(huge_mid_str.as_str())),
+            "intermediate USDC TokenFlow edge DTO must carry exact huge_mid amount"
+        );
+        assert_eq!(
+            edge_dtos
+                .iter()
+                .filter(|e| e.kind == DependencyKind::ResourceOrder)
+                .count(),
+            3,
+            "all three ERC-20 swap legs must carry ResourceOrder approval edges"
+        );
+        assert!(
+            vertex_dtos
+                .iter()
+                .any(|v| v.label == "route_fill:q9:leg0:dex_17"),
+            "spilled VenueSpenderIndex (>16 entries) swap vertex DTO must materialize cleanly"
+        );
+
+        let weth_appr = report
+            .approval_nodes
+            .get(&(holder, WETH, ROUTER_V3))
+            .copied()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing WETH approval".to_owned()))?;
+        let Some(weth_v) = arena.get(weth_appr) else {
+            return Err(FlowGraphError::InvalidNode(weth_appr, arena.node_count()));
+        };
+        assert_eq!(
+            weth_v.label,
+            format!("approve:{WETH:#x}->{ROUTER_V3:#x}:{huge_in}")
+        );
+        assert_eq!(
+            weth_v.token_in.first().map(|t| t.amount_raw.as_str()),
+            Some(format!("{huge_in}").as_str())
+        );
+
+        let q7_leg1_idx = report
+            .filled
+            .first()
+            .and_then(|r| r.swap_nodes.get(1))
+            .copied()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing q7 leg1".to_owned()))?;
+        let Some(q7_leg1) = arena.get(q7_leg1_idx) else {
+            return Err(FlowGraphError::InvalidNode(q7_leg1_idx, arena.node_count()));
+        };
+        assert_eq!(q7_leg1.label, "route_fill:q7:leg1:uniswap_v3");
+        assert_eq!(
+            q7_leg1.min_amount_out.as_ref().map(|m| m.display.as_str()),
+            Some(format!("min_out {huge_out}").as_str())
+        );
+        assert_eq!(
+            report.filled.first().and_then(|r| r.total_gas_units),
+            Some(250_000)
+        );
+        assert_eq!(arena.topo_order_verified()?.len(), 6);
         Ok(())
     }
 }
