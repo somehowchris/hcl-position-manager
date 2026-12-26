@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { FleetPositionRow } from "@/lib/api/types";
 import { usePlotWidth } from "@/lib/usePlotWidth";
 import { type Candidate, Num, Page, Risk, Ruler, cap, explanation, fleet, focusInView, label, tag } from "./Portfolio";
 import "./scatter.css";
@@ -7,6 +8,129 @@ const points = fleet.filter(row => row.markBase !== null && row.markBase > 0 && 
   .sort((a, b) => a.markBase! - b.markBase!);
 const exceptions = points.filter(row => row.gapBps! > cap);
 const initial = points.indexOf(exceptions.at(-1)!);
+const LOG_DOMAIN_SPAN = Math.log(160000 / 2000);
+const CELL_KEY_OFFSET = 1_048_576;
+const CELL_KEY_STRIDE = 2_097_152;
+
+export type ScatterMark = {
+  readonly row: FleetPositionRow;
+  readonly x: number;
+  readonly y: number;
+};
+
+export type ScatterLayout = {
+  readonly left: number;
+  readonly right: number;
+  readonly floor: number;
+  readonly marks: readonly ScatterMark[];
+  readonly clusters: readonly (readonly ScatterMark[])[];
+  readonly alerts: readonly (readonly ScatterMark[])[];
+  readonly alertGroupByMarkIndex: Int32Array;
+  readonly densest: number;
+  readonly nominal: number;
+  readonly maxAlerts: number;
+};
+
+// Preserve all points in the hit test, slider and table. At chart resolution
+// group nominal points by screen cell and overlapping alerts by severity using
+// spatial hash buckets in O(N) while preserving earliest-group tie breaking.
+export function computeScatterLayout(
+  pts: readonly FleetPositionRow[],
+  width: number,
+  height: number,
+  capValue: number,
+): ScatterLayout {
+  const left = 37;
+  const right = width - 16;
+  const floor = height - 29;
+  const xSpan = right - left;
+  const ySpan = floor - 40;
+
+  const marks: ScatterMark[] = [];
+  const bins = new Map<number | string, ScatterMark[]>();
+  const alerts: ScatterMark[][] = [];
+  const alertBuckets = new Map<string, Map<number, Map<number, number>>>();
+  const alertGroupByMarkIndex = new Int32Array(pts.length);
+  alertGroupByMarkIndex.fill(-1);
+
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i]!;
+    const mx = left + xSpan * Math.log(p.markBase! / 2000) / LOG_DOMAIN_SPAN;
+    const my = floor - p.gapBps! * ySpan / 320;
+    const mark: ScatterMark = { row: p, x: mx, y: my };
+    marks.push(mark);
+
+    if (p.exceptionNote || p.gapBps! > capValue) {
+      let byY = alertBuckets.get(p.riskBand);
+      if (!byY) {
+        byY = new Map<number, Map<number, number>>();
+        alertBuckets.set(p.riskBand, byY);
+      }
+      let byBx = byY.get(my);
+      if (!byBx) {
+        byBx = new Map<number, number>();
+        byY.set(my, byBx);
+      }
+      const bx = Math.floor(mx / 12);
+      let bestIdx = -1;
+      for (let offset = -1; offset <= 1; offset++) {
+        const gIdx = byBx.get(bx + offset);
+        if (gIdx === undefined) continue;
+        if (bestIdx !== -1 && gIdx >= bestIdx) continue;
+        if (Math.abs(alerts[gIdx]![0]!.x - mx) < 12) {
+          bestIdx = gIdx;
+        }
+      }
+      if (bestIdx !== -1) {
+        alerts[bestIdx]!.push(mark);
+        alertGroupByMarkIndex[i] = bestIdx;
+      } else {
+        const newIdx = alerts.length;
+        byBx.set(bx, newIdx);
+        alerts.push([mark]);
+        alertGroupByMarkIndex[i] = newIdx;
+      }
+      continue;
+    }
+
+    const cx = Math.floor(mx / 12);
+    const cy = Math.floor(my / 10);
+    const key: number | string =
+      cx >= -CELL_KEY_OFFSET && cx < CELL_KEY_OFFSET && cy >= -CELL_KEY_OFFSET && cy < CELL_KEY_OFFSET
+        ? (cx + CELL_KEY_OFFSET) * CELL_KEY_STRIDE + (cy + CELL_KEY_OFFSET)
+        : cx + "/" + cy;
+    const bin = bins.get(key);
+    if (bin) bin.push(mark);
+    else bins.set(key, [mark]);
+  }
+
+  const clusters = [...bins.values()];
+  let densest = -Infinity;
+  let nominal = 0;
+  for (let i = 0; i < clusters.length; i++) {
+    const len = clusters[i]!.length;
+    nominal += len;
+    if (len > densest) densest = len;
+  }
+  let maxAlerts = -Infinity;
+  for (let i = 0; i < alerts.length; i++) {
+    const len = alerts[i]!.length;
+    if (len > maxAlerts) maxAlerts = len;
+  }
+
+  return {
+    left,
+    right,
+    floor,
+    marks,
+    clusters,
+    alerts,
+    alertGroupByMarkIndex,
+    densest,
+    nominal,
+    maxAlerts,
+  };
+}
 
 export function FleetScatter({ option }: Candidate) {
   const [index, setIndex] = useState(initial);
@@ -16,33 +140,13 @@ export function FleetScatter({ option }: Candidate) {
   const gridNavigation = useRef(false);
   const row = points[index]!;
   const height = option === "C" ? 225 : width < 500 ? 280 : 334;
-  const left = 37, right = width - 16, floor = height - 29;
-  const x = (amount: number) => left + (right - left) * Math.log(amount / 2000) / Math.log(160000 / 2000);
+  const layout = useMemo(() => computeScatterLayout(points, width, height, cap), [width, height]);
+  const { left, right, floor, marks, clusters, alerts, alertGroupByMarkIndex, densest, nominal, maxAlerts } = layout;
+  const x = (amount: number) => left + (right - left) * Math.log(amount / 2000) / LOG_DOMAIN_SPAN;
   const y = (gap: number) => floor - gap * (floor - 40) / 320;
-  const marks = points.map(p => ({ row: p, x: x(p.markBase!), y: y(p.gapBps!) }));
   const selected = marks[index]!;
+  const selectedAlertGroup = alertGroupByMarkIndex[index] ?? -1;
   const pinX = Math.max(left + 38, Math.min(right - 38, selected.x));
-  // Preserve all points in the hit test, slider and table. At chart resolution
-  // group nominal points by screen cell and overlapping alerts by severity.
-  const bins = new Map<string, typeof marks>();
-  const alerts: (typeof marks)[] = [];
-  for (const mark of marks) {
-    if (mark.row.exceptionNote || mark.row.gapBps! > cap) {
-      const neighbor = alerts.find(group => Math.abs(group[0]!.x - mark.x) < 12 &&
-        group[0]!.row.riskBand === mark.row.riskBand && group[0]!.y === mark.y);
-      if (neighbor) neighbor.push(mark);
-      else alerts.push([mark]);
-      continue;
-    }
-    const key = Math.floor(mark.x / 12) + "/" + Math.floor(mark.y / 10);
-    const bin = bins.get(key);
-    if (bin) bin.push(mark);
-    else bins.set(key, [mark]);
-  }
-  const clusters = [...bins.values()];
-  const densest = Math.max(...clusters.map(group => group.length));
-  const nominal = clusters.reduce((sum, group) => sum + group.length, 0);
-  const maxAlerts = Math.max(...alerts.map(group => group.length));
   const tickValues = width < 480 ? [2500, 10000, 50000, 125000] : [2500, 5000, 10000, 25000, 50000, 100000];
   const pageSize = option === "C" ? 11 : 5;
   const start = Math.min(points.length - pageSize, Math.max(0, index - Math.floor(pageSize / 2)));
@@ -96,8 +200,8 @@ export function FleetScatter({ option }: Candidate) {
           return <circle key={p.row.positionId} cx={p.x} cy={p.y} data-count={group.length}
             r={Math.min(4, 2 + Math.log2(group.length) / 2)} fill="var(--tone-slate-solid)" />;
         })}
-        {alerts.map(group => {
-          const p = group.includes(selected) ? selected : group[0]!;
+        {alerts.map((group, gi) => {
+          const p = gi === selectedAlertGroup ? selected : group[0]!;
           return <g key={p.row.positionId} transform={"translate(" + p.x + " " + p.y + ")"}>
             {p.row.gapBps! > cap ? <path d="M0 -5 5 0 0 5 -5 0Z" fill="var(--loss-mark)" /> :
               <path d="M0 -4 4 3 -4 3Z" fill="var(--tone-saffron-border)" />}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
 import type { HclAnalyzeResponse, LspEngineMode } from "@/features/score/lsp/types";
 import { studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
@@ -19,6 +19,35 @@ const titles = {
   DependencyGraph: "Strategy dependencies",
   ProtocolCatalog: "Protocol library",
 };
+
+export function computeLineStarts(source: string): number[] {
+  const starts = [0];
+  let pos = 0;
+  while (true) {
+    const nl = source.indexOf("\n", pos);
+    if (nl === -1) break;
+    starts.push(nl + 1);
+    pos = nl + 1;
+  }
+  return starts;
+}
+
+export function lineNumberAtOffset(
+  lineStarts: readonly number[],
+  cursor: number,
+  sourceLength?: number,
+): number {
+  const offset =
+    cursor < 0 && sourceLength !== undefined ? Math.max(0, sourceLength + cursor) : cursor;
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid]! <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
+}
 
 export function HclEditor({ option, family = "HclEditor" }: Candidate & { family?: Family }) {
   const problems = family === "Diagnostics";
@@ -185,6 +214,9 @@ export function HclEditor({ option, family = "HclEditor" }: Candidate & { family
       target?.scrollIntoView({ block: "start" });
     });
   }
+  const lineStarts = useMemo(() => computeLineStarts(source), [source]);
+  const currentLine = lineNumberAtOffset(lineStarts, cursor, source.length);
+  const totalLines = lineStarts.length;
   const selected = snapshot?.graph.nodes.find(
     (n) => n.span && cursor >= n.span.start_utf16 && cursor < n.span.end_utf16,
   );
@@ -220,7 +252,7 @@ export function HclEditor({ option, family = "HclEditor" }: Candidate & { family
         </span>
         <span>{dirty ? "Unsaved edits" : "Fixture 07"}</span>
         <span>
-          Ln {source.slice(0, cursor).split("\n").length} / {source.split("\n").length}
+          Ln {currentLine} / {totalLines}
         </span>
       </div>
     </section>
