@@ -1436,7 +1436,7 @@ mod tests {
             Chain::Base,
             &ReadKind::Logs {
                 address: TOKEN,
-                topics: [Some(B256::repeat_byte(0x02)), None, None, Some(B256::ZERO)],
+                topics: Box::new([Some(B256::repeat_byte(0x02)), None, None, Some(B256::ZERO)]),
                 from_block: 64_184_800,
             },
         );

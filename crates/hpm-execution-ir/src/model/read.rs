@@ -113,8 +113,9 @@ pub enum ReadKind {
     Logs {
         /// Emitting contract.
         address: Address,
-        /// Topic filter; `None` matches any topic.
-        topics: [Option<B256>; 4],
+        /// Topic filter; `None` matches any topic. Boxed so rare `Logs` variants do not bloat
+        /// every `ReadKind` and `ReadCall` by 104 bytes.
+        topics: Box<[Option<B256>; 4]>,
         /// First block scanned.
         from_block: u64,
     },
@@ -144,7 +145,7 @@ impl WriteCanonical for ReadKind {
                 from_block,
             } => {
                 w.write_u8(5).write_address(*address);
-                for topic in topics {
+                for topic in topics.as_ref() {
                     topic.write_canonical(w);
                 }
                 w.write_u64(*from_block);
@@ -293,7 +294,7 @@ pub(in crate::model) mod tests {
             },
             ReadKind::Logs {
                 address: TARGET,
-                topics: [Some(B256::repeat_byte(0x02)), None, Some(B256::ZERO), None],
+                topics: Box::new([Some(B256::repeat_byte(0x02)), None, Some(B256::ZERO), None]),
                 from_block: 64_184_800,
             },
         ]
@@ -370,5 +371,60 @@ pub(in crate::model) mod tests {
         ));
         assert!(refuses::<ReadKind>(r#"{"trace":{}}"#));
         assert!(refuses::<ReadOutcome>(r#"{"unavailable":"gave_up"}"#));
+    }
+
+    #[test]
+    fn model_read_kind_and_read_call_sizes_stay_compact() {
+        assert!(
+            size_of::<ReadKind>() <= 64,
+            "ReadKind must stay <= 64 bytes (got {} bytes)",
+            size_of::<ReadKind>()
+        );
+        assert!(
+            size_of::<ReadCall>() <= 96,
+            "ReadCall must stay <= 96 bytes (got {} bytes)",
+            size_of::<ReadCall>()
+        );
+    }
+
+    #[test]
+    fn model_read_logs_boxed_topics_preserves_wire_json_and_canonical_id_parity() {
+        let topic0 = B256::repeat_byte(0x02);
+        let topic2 = B256::ZERO;
+        let kind = ReadKind::Logs {
+            address: TARGET,
+            topics: Box::new([Some(topic0), None, Some(topic2), None]),
+            from_block: 64_184_800,
+        };
+
+        let expected_json = format!(
+            r#"{{"logs":{{"address":"{TARGET:#x}","topics":["{topic0:#x}",null,"{topic2:#x}",null],"from_block":64184800}}}}"#
+        );
+        let actual_json = serde_json::to_string(&kind).ok();
+        assert_eq!(
+            actual_json.as_deref(),
+            Some(expected_json.as_str()),
+            "boxed ReadKind::Logs topics must serialize to the exact flat JSON array wire format"
+        );
+        let decoded: Option<ReadKind> = serde_json::from_str(&expected_json).ok();
+        assert_eq!(
+            decoded,
+            Some(kind.clone()),
+            "flat JSON topics array must deserialize cleanly into boxed ReadKind::Logs"
+        );
+
+        let id = ReadCallId::of(Chain::Base, &kind);
+        let mut manual = CanonicalWriter::new("hpm.dev/v2/read-call");
+        manual.write_u64(8453).write_u8(5).write_address(TARGET);
+        Some(topic0).write_canonical(&mut manual);
+        Option::<B256>::None.write_canonical(&mut manual);
+        Some(topic2).write_canonical(&mut manual);
+        Option::<B256>::None.write_canonical(&mut manual);
+        manual.write_u64(64_184_800);
+        assert_eq!(
+            id.0,
+            manual.finalize(),
+            "ReadCallId BLAKE3 digest for boxed ReadKind::Logs must stay bit-identical"
+        );
     }
 }
