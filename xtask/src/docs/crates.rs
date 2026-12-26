@@ -5,8 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use serde_json::{Value, json};
 use syn::visit::{self, Visit};
@@ -52,6 +55,21 @@ struct PublicApi {
 const ALL_ITEMS_PAGE: &str = "all.html";
 
 impl PublicApi {
+    fn merge(&mut self, other: Self) {
+        self.structs.extend(other.structs);
+        self.enums.extend(other.enums);
+        self.fns.extend(other.fns);
+        self.consts.extend(other.consts);
+        self.types.extend(other.types);
+        self.traits.extend(other.traits);
+        for (name, mut locs) in other.locations {
+            self.locations.entry(name).or_default().append(&mut locs);
+        }
+        self.module_is_pub.extend(other.module_is_pub);
+        self.root_reexports.extend(other.root_reexports);
+        self.root_glob_reexports.extend(other.root_glob_reexports);
+    }
+
     fn record(&mut self, page_prefix: &'static str, name: &str) {
         if self.fn_depth == 0 {
             self.locations
@@ -291,6 +309,14 @@ fn collect_root_reexports(tree: &UseTree, prefix: &mut Vec<String>, api: &mut Pu
     }
 }
 
+struct PendingCrate {
+    name: String,
+    version: String,
+    workspace_deps: Vec<String>,
+    readme_lead: String,
+    job_count: usize,
+}
+
 struct CrateSummary {
     name: String,
     rustdoc_ident: String,
@@ -327,7 +353,9 @@ pub(super) fn generate(
         .and_then(Value::as_array)
         .ok_or_else(|| String::from("cargo metadata missing packages"))?;
 
-    let mut crates: BTreeMap<String, CrateSummary> = BTreeMap::new();
+    let mut pending: Vec<PendingCrate> = Vec::new();
+    let mut all_jobs: Vec<FileScanJob> = Vec::new();
+
     for pkg in packages {
         let Some(name) = pkg.get("name").and_then(Value::as_str) else {
             continue;
@@ -362,7 +390,11 @@ pub(super) fn generate(
         ws_deps.dedup();
 
         let crate_dir = Path::new(manifest_path).parent().unwrap_or(workspace_root);
-        let api = scan_crate_public_api(&crate_dir.join("src"))?;
+        let src_dir = crate_dir.join("src");
+        let job_start = all_jobs.len();
+        collect_crate_scan_jobs(&src_dir, &mut all_jobs)?;
+        let job_count = all_jobs.len().saturating_sub(job_start);
+
         let readme_lead = if name == "hpm-cli" {
             String::from(
                 "11-subcommand clap CLI binary and library (init, check, protocols, index, plan, simulate, diff, execute, status, serve, analyze).",
@@ -371,16 +403,34 @@ pub(super) fn generate(
             extract_readme_lead(&crate_dir.join("README.md"))
         };
 
+        pending.push(PendingCrate {
+            name: name.to_owned(),
+            version,
+            workspace_deps: ws_deps,
+            readme_lead,
+            job_count,
+        });
+    }
+
+    let mut parsed_iter = scan_file_jobs_parallel(&all_jobs)?.into_iter();
+    let mut crates: BTreeMap<String, CrateSummary> = BTreeMap::new();
+    for item in pending {
+        let mut api = PublicApi::default();
+        for file_api in parsed_iter.by_ref().take(item.job_count) {
+            api.merge(file_api);
+        }
+        let excluded_from_rustdoc = item.name == "hpm-fork-proofs";
+        let rustdoc_ident = item.name.replace('-', "_");
         crates.insert(
-            name.to_owned(),
+            item.name.clone(),
             CrateSummary {
-                name: name.to_owned(),
-                rustdoc_ident: name.replace('-', "_"),
-                version,
-                workspace_deps: ws_deps,
-                readme_lead,
+                name: item.name,
+                rustdoc_ident,
+                version: item.version,
+                workspace_deps: item.workspace_deps,
+                readme_lead: item.readme_lead,
                 api,
-                excluded_from_rustdoc: name == "hpm-fork-proofs",
+                excluded_from_rustdoc,
             },
         );
     }
@@ -704,25 +754,130 @@ fn file_module_path(src_dir: &Path, file: &Path) -> Vec<String> {
     parts
 }
 
-fn scan_crate_public_api(src_dir: &Path) -> Result<PublicApi, String> {
-    let mut api = PublicApi::default();
+/// Cap worker concurrency to avoid SMT cache thrashing and per-thread syn AST arena bloat.
+const MAX_WORKERS: usize = 16;
+
+struct FileScanJob {
+    path: PathBuf,
+    module_path: Vec<String>,
+    size: u64,
+}
+
+fn collect_crate_scan_jobs(src_dir: &Path, out: &mut Vec<FileScanJob>) -> Result<(), String> {
     let mut rs_files = Vec::new();
     collect_rs_files(src_dir, &mut rs_files)?;
-    rs_files.sort();
-
-    for path in rs_files {
-        let src = fs::read_to_string(&path)
-            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-        let parsed = syn::parse_file(&src)
-            .map_err(|e| format!("syn parse failed on {}: {e}", path.display()))?;
-        api.current_module = file_module_path(src_dir, &path);
-        api.visit_file(&parsed);
+    rs_files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, size) in rs_files {
+        let module_path = file_module_path(src_dir, &path);
+        out.push(FileScanJob {
+            path,
+            module_path,
+            size,
+        });
     }
+    Ok(())
+}
+
+fn scan_file_single(path: &Path, module_path: Vec<String>) -> Result<PublicApi, String> {
+    let src =
+        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    let parsed = syn::parse_file(&src)
+        .map_err(|e| format!("syn parse failed on {}: {e}", path.display()))?;
+    let mut api = PublicApi {
+        current_module: module_path,
+        ..PublicApi::default()
+    };
+    api.visit_file(&parsed);
     api.current_module.clear();
     Ok(api)
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// Parses and visits `jobs` in parallel using LPT (largest-file-first) scheduling, returning
+/// per-file [`PublicApi`] summaries in the exact deterministic order of `jobs`.
+fn scan_file_jobs_parallel(jobs: &[FileScanJob]) -> Result<Vec<PublicApi>, String> {
+    if jobs.len() <= 1 {
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            out.push(scan_file_single(&job.path, job.module_path.clone())?);
+        }
+        return Ok(out);
+    }
+
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by(|a, b| {
+        let size_a = jobs.get(*a).map_or(0, |j| j.size);
+        let size_b = jobs.get(*b).map_or(0, |j| j.size);
+        size_b.cmp(&size_a).then_with(|| a.cmp(b))
+    });
+
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_WORKERS)
+        .min(jobs.len());
+    let next_job = AtomicUsize::new(0);
+    let order_ref = order.as_slice();
+
+    let per_worker: Vec<Vec<(usize, Result<PublicApi, String>)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(&orig_idx) = order_ref.get(pos) else {
+                        break;
+                    };
+                    if let Some(job) = jobs.get(orig_idx) {
+                        let res = scan_file_single(&job.path, job.module_path.clone());
+                        local.push((orig_idx, res));
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    vec![(
+                        0,
+                        Err(String::from("crates API scanner worker thread panicked")),
+                    )]
+                })
+            })
+            .collect()
+    });
+
+    let mut slots: Vec<Option<Result<PublicApi, String>>> = (0..jobs.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (idx, res) in batch {
+            if let Some(slot) = slots.get_mut(idx) {
+                *slot = Some(res);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(jobs.len());
+    for slot in slots {
+        let api = slot.ok_or_else(|| String::from("missing parallel crate API scan result"))??;
+        out.push(api);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn scan_crate_public_api(src_dir: &Path) -> Result<PublicApi, String> {
+    let mut jobs = Vec::new();
+    collect_crate_scan_jobs(src_dir, &mut jobs)?;
+    let parsed = scan_file_jobs_parallel(&jobs)?;
+    let mut api = PublicApi::default();
+    for file_api in parsed {
+        api.merge(file_api);
+    }
+    Ok(api)
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<(), String> {
     let dir_meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -752,7 +907,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         if meta.is_dir() {
             collect_rs_files(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
+            out.push((path, meta.len()));
         }
     }
     Ok(())
@@ -1201,12 +1356,14 @@ fn push_source_only_api(summary: &CrateSummary, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        CRATE_LAYERS, CRATE_PAGE_EXTRAS, CRATE_SUMMARIES, HeadingSlugger, TEST_ONLY_NOTES,
-        file_module_path, markdown_heading,
+        CRATE_LAYERS, CRATE_PAGE_EXTRAS, CRATE_SUMMARIES, HeadingSlugger, PublicApi,
+        TEST_ONLY_NOTES, collect_crate_scan_jobs, file_module_path, markdown_heading,
+        scan_crate_public_api, scan_file_single,
     };
+    use crate::scratch::Scratch;
 
     #[test]
     fn every_page_extra_names_a_summarized_crate() {
@@ -1308,5 +1465,123 @@ mod tests {
         assert_eq!(module("pipeline.rs"), ["pipeline"], "a file is a module");
         assert_eq!(module("db/mod.rs"), ["db"], "mod.rs names its directory");
         assert_eq!(module("db/witness.rs"), ["db", "witness"], "nested modules");
+    }
+
+    fn assert_public_api_eq(actual: &PublicApi, expected: &PublicApi) {
+        assert_eq!(actual.structs, expected.structs);
+        assert_eq!(actual.enums, expected.enums);
+        assert_eq!(actual.fns, expected.fns);
+        assert_eq!(actual.consts, expected.consts);
+        assert_eq!(actual.types, expected.types);
+        assert_eq!(actual.traits, expected.traits);
+        assert_eq!(actual.module_is_pub, expected.module_is_pub);
+        assert_eq!(actual.root_reexports, expected.root_reexports);
+        assert_eq!(actual.root_glob_reexports, expected.root_glob_reexports);
+        assert_eq!(actual.locations.len(), expected.locations.len());
+        for (name, exp_locs) in &expected.locations {
+            let act_locs = actual
+                .locations
+                .get(name)
+                .expect("location key present in parallel scan");
+            let act_pairs: Vec<_> = act_locs
+                .iter()
+                .map(|l| (l.page_prefix, l.module.as_slice()))
+                .collect();
+            let exp_pairs: Vec<_> = exp_locs
+                .iter()
+                .map(|l| (l.page_prefix, l.module.as_slice()))
+                .collect();
+            assert_eq!(
+                act_pairs, exp_pairs,
+                "deterministic location order for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_crate_api_scan_matches_sequential_deterministically() {
+        let scratch = Scratch::new("crates-parallel-parity");
+        scratch.write(
+            "src/lib.rs",
+            "pub mod alpha;\nmod internal;\npub mod nested;\n\
+             pub use internal::HiddenStruct;\npub use internal::glob_mod::*;\n\
+             pub struct RootStruct;\npub const ROOT_CONST: u8 = 1;\n\
+             pub fn root_fn() { pub struct InsideFnIgnored; }\n\
+             #[cfg(test)]\nmod tests { pub struct TestOnlyIgnored; }\n",
+        );
+        scratch.write(
+            "src/alpha.rs",
+            &format!(
+                "// {}\npub struct SharedName;\npub enum AlphaKind {{ A, B }}\n\
+                 pub type AlphaAlias = u64;\npub trait AlphaTrait {{}}\n",
+                "x".repeat(4096)
+            ),
+        );
+        scratch.write(
+            "src/internal.rs",
+            "pub mod glob_mod { pub fn glob_fn() {} }\npub struct HiddenStruct;\n\
+             pub struct SharedName;\n",
+        );
+        scratch.write(
+            "src/nested/mod.rs",
+            "pub mod leaf;\npub fn nested_fn() {}\n",
+        );
+        scratch.write(
+            "src/nested/leaf.rs",
+            &format!(
+                "// {}\npub struct SharedName;\npub const LEAF_C: usize = 7;\n",
+                "y".repeat(8192)
+            ),
+        );
+        for i in 0..10usize {
+            let pad = "z".repeat(i.saturating_mul(700));
+            scratch.write(
+                &format!("src/extra_{i:02}.rs"),
+                &format!("// {pad}\npub struct Extra{i};\npub fn extra_fn_{i}() {{}}\n"),
+            );
+        }
+
+        let src_dir = scratch.root().join("src");
+        let mut jobs = Vec::new();
+        collect_crate_scan_jobs(&src_dir, &mut jobs).expect("collect jobs");
+        let mut sequential = PublicApi::default();
+        for job in &jobs {
+            let one = scan_file_single(&job.path, job.module_path.clone()).expect("seq scan");
+            sequential.merge(one);
+        }
+
+        for _ in 0..3 {
+            let parallel = scan_crate_public_api(&src_dir).expect("parallel scan");
+            assert_public_api_eq(&parallel, &sequential);
+            assert_eq!(
+                parallel.rustdoc_page("HiddenStruct", &[]),
+                sequential.rustdoc_page("HiddenStruct", &[])
+            );
+            assert_eq!(
+                parallel.rustdoc_page(
+                    "SharedName",
+                    &[String::from("nested"), String::from("leaf")]
+                ),
+                sequential.rustdoc_page(
+                    "SharedName",
+                    &[String::from("nested"), String::from("leaf")]
+                )
+            );
+            assert!(!parallel.structs.contains("TestOnlyIgnored"));
+        }
+
+        // Also verify parity on a real workspace crate (`hpm-domain`).
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let domain_src = ws_root.join("crates/hpm-domain/src");
+        let mut domain_jobs = Vec::new();
+        collect_crate_scan_jobs(&domain_src, &mut domain_jobs).expect("domain jobs");
+        let mut domain_seq = PublicApi::default();
+        for job in &domain_jobs {
+            let one = scan_file_single(&job.path, job.module_path.clone()).expect("domain seq");
+            domain_seq.merge(one);
+        }
+        let domain_par = scan_crate_public_api(&domain_src).expect("domain par");
+        assert_public_api_eq(&domain_par, &domain_seq);
     }
 }
