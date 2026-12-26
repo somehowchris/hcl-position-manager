@@ -2,8 +2,10 @@
 //! without re-lowering (`SPEC-03 §3.1`, `FC-01`/`FC-02`/`FC-08`/`FC-10`).
 #![deny(clippy::arithmetic_side_effects)]
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 mod certificate;
 mod execute;
@@ -133,18 +135,147 @@ impl BatchSimCaches {
     }
 }
 
-struct WorkerSessions<'a> {
-    replay: Option<Evm2ReplaySession<'a, SimBackendDb>>,
-    pre_views: LazyPreViewSession<'a>,
+/// Bounded per-thread LRU warm session pool capacity.
+///
+/// Retaining the `Arc<SimBackendDb>` handle inside each resident slot guarantees `Arc::ptr_eq`
+/// matching is 100% immune to allocator ABA address recycling while strictly bounding retained
+/// backing memory to at most two distinct databases per thread.
+const WARM_WORKER_POOL_SLOTS: usize = 2;
+
+struct WorkerSessions {
+    backend: Arc<SimBackendDb>,
+    replay: Option<Evm2ReplaySession<'static, SimBackendDb>>,
+    pre_views: LazyPreViewSession<'static>,
 }
 
-impl<'a> WorkerSessions<'a> {
-    const fn new(backend: &'a SimBackendDb) -> Self {
+impl WorkerSessions {
+    fn new_owned(backend: &SimBackendDb) -> Self {
+        let shared = Arc::new(backend.share());
         Self {
+            pre_views: LazyPreViewSession::new_owned(Arc::clone(&shared)),
+            backend: shared,
             replay: None,
-            pre_views: LazyPreViewSession::new(backend),
         }
     }
+
+    fn reset_overlay_for_reuse(&mut self) {
+        if let Some(sess) = &mut self.replay {
+            sess.reset_candidate_overlay();
+        }
+    }
+
+    fn invalidate_cached_reads(&mut self) {
+        if let Some(sess) = &mut self.replay {
+            sess.invalidate_cached_reads();
+        }
+        self.pre_views.invalidate_cached_reads();
+    }
+}
+
+/// Bounded 2-slot per-thread LRU cache of warm [`WorkerSessions`].
+struct WarmWorkerPool {
+    slots: Vec<WorkerSessions>,
+}
+
+impl WarmWorkerPool {
+    const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    fn take_matching(&mut self, backend: &SimBackendDb) -> Option<WorkerSessions> {
+        let pos = self
+            .slots
+            .iter()
+            .position(|entry| entry.backend.same_backing(backend))?;
+        Some(self.slots.remove(pos))
+    }
+
+    fn insert_mru(&mut self, mut worker: WorkerSessions) {
+        worker.reset_overlay_for_reuse();
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|entry| entry.backend.same_backing(&worker.backend))
+        {
+            self.slots.remove(pos);
+        }
+        while self.slots.len() >= WARM_WORKER_POOL_SLOTS {
+            let _ = self.slots.pop();
+        }
+        self.slots.insert(0, worker);
+    }
+}
+
+thread_local! {
+    static WARM_WORKER_POOL: RefCell<WarmWorkerPool> = const { RefCell::new(WarmWorkerPool::new()) };
+}
+
+/// RAII lease borrowing a warm [`WorkerSessions`] from the calling thread's bounded 2-slot LRU
+/// pool and returning it with a guaranteed clean overlay on drop (or discarding it fail-closed on
+/// unwind). Never holds a `RefCell` borrow across simulation execution, so re-entrant calls are
+/// safe.
+struct PooledWorkerLease {
+    worker: Option<WorkerSessions>,
+    return_to_pool: bool,
+}
+
+impl PooledWorkerLease {
+    fn acquire_pooled(backend: &SimBackendDb) -> Self {
+        let cached = WARM_WORKER_POOL.with(|pool| pool.borrow_mut().take_matching(backend));
+        let worker = cached.map_or_else(
+            || WorkerSessions::new_owned(backend),
+            |mut w| {
+                w.reset_overlay_for_reuse();
+                if matches!(backend, SimBackendDb::ErpcFork(_)) {
+                    // TMPO19-24: live fork DB caches can be cleared externally between calls;
+                    // flush mutable account/storage/blockhash reads while preserving immutable
+                    // `cache.contracts` (bytecode + SIMD jump tables) and warm EVM pools.
+                    w.invalidate_cached_reads();
+                }
+                w
+            },
+        );
+        Self {
+            worker: Some(worker),
+            return_to_pool: true,
+        }
+    }
+
+    fn acquire_ephemeral(backend: &SimBackendDb) -> Self {
+        Self {
+            worker: Some(WorkerSessions::new_owned(backend)),
+            return_to_pool: false,
+        }
+    }
+
+    const fn worker_mut(&mut self) -> Option<&mut WorkerSessions> {
+        self.worker.as_mut()
+    }
+}
+
+impl Drop for PooledWorkerLease {
+    fn drop(&mut self) {
+        if !self.return_to_pool || std::thread::panicking() {
+            return;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = WARM_WORKER_POOL.try_with(|pool| {
+                if let Ok(mut guard) = pool.try_borrow_mut() {
+                    guard.insert_mru(worker);
+                }
+            });
+        }
+    }
+}
+
+static CACHED_AVAILABLE_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+/// Returns cached hardware parallelism once per process, avoiding repeated Linux
+/// `/proc/self/mountinfo` + `/sys/fs/cgroup` VFS syscalls on every `simulate_candidates` batch.
+#[inline]
+fn available_sim_parallelism() -> usize {
+    *CACHED_AVAILABLE_PARALLELISM
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 }
 
 /// Process-wide cap on concurrently spawned simulation CPU worker threads across overlapping
@@ -290,9 +421,9 @@ impl Simulator {
         req: &SimulationRequest<'_>,
     ) -> Result<SimulationOutput, SimError> {
         let access_list_mode = self.access_list_mode.unwrap_or(AccessListMode::Enabled);
-        let mut worker = WorkerSessions::new(&self.backend);
+        let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
         let output =
-            self.simulate_with_worker(&mut worker, bundle, req, None, access_list_mode, None)?;
+            self.simulate_with_lease(&mut lease, bundle, req, None, access_list_mode, None)?;
         if output.report.certificate.is_some() {
             self.backend.verify_canonical_before_certification()?;
         }
@@ -337,9 +468,7 @@ impl Simulator {
             Option<&Range<usize>>,
         )],
     ) -> usize {
-        let max_workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(DEFAULT_SIM_CPU_WORKERS);
+        let max_workers = available_sim_parallelism().min(DEFAULT_SIM_CPU_WORKERS);
         // Remote `ErpcFork` batches overlap network RTTs across candidates up to the process-wide
         // worker budget, whereas small in-memory `OfflineWitness` batches run faster on a single
         // warm `WorkerSessions` without paying OS thread creation + cold per-worker `Evm2`
@@ -383,18 +512,11 @@ impl Simulator {
         }
 
         let outputs: Vec<Result<SimulationOutput, SimError>> = if items.len() == 1 {
-            let mut worker = WorkerSessions::new(&self.backend);
+            let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
             items
                 .into_iter()
                 .map(|(bundle, req, range)| {
-                    self.simulate_with_worker(
-                        &mut worker,
-                        bundle,
-                        req,
-                        range,
-                        access_list_mode,
-                        None,
-                    )
+                    self.simulate_with_lease(&mut lease, bundle, req, range, access_list_mode, None)
                 })
                 .collect()
         } else {
@@ -406,12 +528,12 @@ impl Simulator {
             );
             let worker_count = worker_lease.leased_extra.saturating_add(1);
             if worker_count <= 1 {
-                let mut worker = WorkerSessions::new(&self.backend);
+                let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
                 items
                     .into_iter()
                     .map(|(bundle, req, range)| {
-                        self.simulate_with_worker(
-                            &mut worker,
+                        self.simulate_with_lease(
+                            &mut lease,
                             bundle,
                             req,
                             range,
@@ -431,12 +553,12 @@ impl Simulator {
                     let first_pair = item_chunks.next().zip(slot_chunks.next());
                     for (item_chunk, slot_chunk) in item_chunks.zip(slot_chunks) {
                         scope.spawn(move || {
-                            let mut worker = WorkerSessions::new(&self.backend);
+                            let mut lease = PooledWorkerLease::acquire_ephemeral(&self.backend);
                             for (&(bundle, req, range), out_slot) in
                                 item_chunk.iter().zip(slot_chunk.iter_mut())
                             {
-                                *out_slot = Some(self.simulate_with_worker(
-                                    &mut worker,
+                                *out_slot = Some(self.simulate_with_lease(
+                                    &mut lease,
                                     bundle,
                                     req,
                                     range,
@@ -447,12 +569,12 @@ impl Simulator {
                         });
                     }
                     if let Some((item_chunk, slot_chunk)) = first_pair {
-                        let mut worker = WorkerSessions::new(&self.backend);
+                        let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
                         for (&(bundle, req, range), out_slot) in
                             item_chunk.iter().zip(slot_chunk.iter_mut())
                         {
-                            *out_slot = Some(self.simulate_with_worker(
-                                &mut worker,
+                            *out_slot = Some(self.simulate_with_lease(
+                                &mut lease,
                                 bundle,
                                 req,
                                 range,
@@ -470,6 +592,23 @@ impl Simulator {
             self.backend.verify_canonical_before_certification()?;
         }
         Ok(outputs)
+    }
+
+    fn simulate_with_lease(
+        &self,
+        lease: &mut PooledWorkerLease,
+        bundle: &LoweredBundle,
+        req: &SimulationRequest<'_>,
+        balance_range: Option<&Range<usize>>,
+        access_list_mode: AccessListMode,
+        caches: Option<&BatchSimCaches>,
+    ) -> Result<SimulationOutput, SimError> {
+        let Some(worker) = lease.worker_mut() else {
+            return Err(SimError::EvmExecutionError(
+                "missing simulation worker".to_owned(),
+            ));
+        };
+        self.simulate_with_worker(worker, bundle, req, balance_range, access_list_mode, caches)
     }
 
     fn seed_shared_op_base_l1_params(
@@ -534,9 +673,9 @@ impl Simulator {
         Ok(chain_sim)
     }
 
-    fn simulate_with_worker<'a>(
-        &'a self,
-        worker: &mut WorkerSessions<'a>,
+    fn simulate_with_worker(
+        &self,
+        worker: &mut WorkerSessions,
         bundle: &LoweredBundle,
         req: &SimulationRequest<'_>,
         balance_range: Option<&Range<usize>>,
@@ -561,7 +700,10 @@ impl Simulator {
                 sess.reset_for_chain_sim(chain_sim);
                 sess
             }
-            slot @ None => slot.insert(Evm2ReplaySession::new(chain_sim, &self.backend)),
+            slot @ None => slot.insert(Evm2ReplaySession::new_owned(
+                chain_sim,
+                Arc::clone(&worker.backend),
+            )),
         };
         if let Some(batch_caches) = caches {
             self.seed_shared_op_base_l1_params(session, req.header.block_hash, batch_caches);
@@ -989,5 +1131,445 @@ mod base_differential_parity_tests {
             U256::from(1_000_000u64),
             Bytes::new(),
         );
+    }
+}
+
+#[cfg(test)]
+mod warm_worker_pool_isolation_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alloy_primitives::{Address, B256, U256, address};
+    use bytes::Bytes;
+    use hpm_domain::{
+        AssetId, BorrowAuthority, Bps, Chain, ExecutionTarget, HealthBand, MandateMode,
+        MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
+    };
+    use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
+    use hpm_rpc::SnapshotHeader;
+
+    use super::{
+        AssetBasePrice, BaseL1FeeConfig, PostConditionEnforcement, RegistryEnforcement,
+        SimulationRequest, Simulator, available_sim_parallelism,
+    };
+    use crate::access_list::AccessListMode;
+    use crate::chain_rules::{MAINNET_BPO2_TIMESTAMP, SimulationBlockMode};
+    use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy};
+
+    const SENDER: Address = address!("0x1000000000000000000000000000000000000001");
+    const RECEIVER: Address = address!("0x2000000000000000000000000000000000000002");
+    const COINBASE: Address = address!("0x3000000000000000000000000000000000000003");
+    const VAULT: Address = address!("0x4000000000000000000000000000000000000004");
+    const REVERTER: Address = address!("0x5000000000000000000000000000000000000005");
+
+    /// Mutating vault bytecode: `new = SLOAD(0) + CALLDATALOAD(0); SSTORE(0, new); SSTORE(1, CALLVALUE); LOG1(topic=0xAA, new); RETURN(new)`.
+    fn vault_bytecode() -> Vec<u8> {
+        vec![
+            0x60, 0x00, 0x35, 0x60, 0x00, 0x54, 0x01, 0x80, 0x60, 0x00, 0x55, 0x34, 0x60, 0x01,
+            0x55, 0x80, 0x60, 0x00, 0x52, 0x60, 0xaa, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x60, 0x20,
+            0x60, 0x00, 0xf3,
+        ]
+    }
+
+    /// Always-reverting contract bytecode (`PUSH1 0; PUSH1 0; REVERT`).
+    fn revert_bytecode() -> Vec<u8> {
+        vec![0x60, 0x00, 0x60, 0x00, 0xfd]
+    }
+
+    fn mainnet_header() -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 25_800_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xA9),
+            state_root: B256::repeat_byte(0xAB),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 3_600,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(50_000_000),
+            prevrandao: Some(B256::repeat_byte(0x77)),
+        }
+    }
+
+    fn build_db(initial_slot0: u64, receiver_bal: u64) -> OfflineWitnessDb {
+        let header = mainnet_header();
+        let mut snap = OfflineWitnessSnapshot::pinned_to(header);
+        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_eoa(RECEIVER, U256::from(receiver_bal), 0);
+        snap.insert_contract(VAULT, &vault_bytecode(), U256::from(5_000u64), 1);
+        snap.insert_storage(VAULT, U256::ZERO, U256::from(initial_slot0));
+        snap.insert_storage(VAULT, U256::from(1u64), U256::ZERO);
+        snap.insert_contract(REVERTER, &revert_bytecode(), U256::ZERO, 1);
+        snap.insert_empty_account(COINBASE);
+        OfflineWitnessDb::new(snap, WitnessMissPolicy::FailClosed)
+    }
+
+    fn sample_mandate() -> RiskMandate {
+        let mut chains = BTreeSet::new();
+        chains.insert(Chain::EthereumMainnet);
+        let mut protocols = BTreeSet::new();
+        protocols.insert(ProtocolId::Weth);
+        let health =
+            HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden).expect("health");
+        RiskMandate {
+            name: "pool-test-mandate".to_owned(),
+            chains,
+            protocols,
+            max_slippage_bps: Bps::new(50).expect("bps"),
+            max_drain_bps: Bps::new(500).expect("bps"),
+            health,
+            mode: MandateMode::Passive,
+            raw_calldata: RawCalldataPolicy::Allowed,
+            metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+        }
+    }
+
+    fn build_req<'a>(header: SnapshotHeader) -> SimulationRequest<'a> {
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            AssetId::native(Chain::EthereumMainnet),
+            AssetBasePrice::one(),
+        );
+        let mut recipients = BTreeSet::new();
+        recipients.insert(RECEIVER);
+        recipients.insert(VAULT);
+        recipients.insert(REVERTER);
+        SimulationRequest {
+            plan_id: PlanId(B256::repeat_byte(0x22)),
+            header,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary: COINBASE,
+            prevrandao: B256::repeat_byte(0x77),
+            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+            mandate: sample_mandate(),
+            base_currency: AssetId::native(Chain::EthereumMainnet),
+            expected_execution_id: None,
+            postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+            registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
+            registry: None,
+            contract_checks: Vec::new(),
+            tracked_balances: Vec::new(),
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients: recipients,
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices: prices,
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: 256,
+        }
+    }
+
+    fn build_raw_bundle(
+        bundle_id: u32,
+        header: SnapshotHeader,
+        txs: &[(Address, U256, Bytes)],
+    ) -> LoweredBundle {
+        let mandate_hash = sample_mandate().canonical_hash();
+        let first_to = txs.first().map_or(RECEIVER, |(to, _, _)| *to);
+        let total_val = txs
+            .iter()
+            .fold(U256::ZERO, |acc, (_, val, _)| acc.saturating_add(*val));
+        let sealed_txs: Vec<SealedTxEnvelope> = txs
+            .iter()
+            .enumerate()
+            .map(|(idx, (to, value, data))| SealedTxEnvelope {
+                to: *to,
+                value: *value,
+                nonce: u64::try_from(idx).expect("u64"),
+                data: Bytes::clone(data),
+            })
+            .collect();
+        let raw_txs: Vec<RawCallTx> = txs
+            .iter()
+            .map(|(to, value, data)| RawCallTx {
+                to: *to,
+                value: *value,
+                call_data: Bytes::clone(data),
+            })
+            .collect();
+        LoweredBundle {
+            bundle_id,
+            program_id: ProgramId(B256::repeat_byte(0x11)),
+            wave: 0,
+            chain: Chain::EthereumMainnet,
+            target: ExecutionTarget::RawCalldata,
+            sender: SENDER,
+            executor: SENDER,
+            target_address: first_to,
+            native_value: total_val,
+            nonce: 0,
+            max_fee_per_gas: 5_000_000_000,
+            max_priority_fee_per_gas: 2_000_000_000,
+            gas_limit: 250_000,
+            block_ref: header.to_block_ref(),
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash,
+            expires_at_unix_secs: header.timestamp.saturating_add(600),
+            transactions: sealed_txs,
+            required_boundaries: Vec::new(),
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: None,
+            payload: LoweredPayload::RawCalldata { txs: raw_txs },
+        }
+    }
+
+    fn vault_delta_calldata(delta: u64) -> Bytes {
+        Bytes::copy_from_slice(&U256::from(delta).to_be_bytes::<32>())
+    }
+
+    fn first_vault_return_word(out: &super::SimulationOutput) -> U256 {
+        let frame = out.call_frames.first().expect("vault call frame emitted");
+        U256::from_be_slice(frame.output.as_ref())
+    }
+
+    #[test]
+    fn pooled_worker_session_isolates_state_mutations_across_calls_on_same_db() {
+        // Run on a dedicated thread so TLS state is completely isolated from parallel tests.
+        std::thread::spawn(|| {
+            let header = mainnet_header();
+            let db = build_db(100, 1_234);
+            let sim = Simulator::new(SimBackendDb::OfflineWitness(db));
+            let req = build_req(header);
+
+            // 1. Mutating bundle: SSTORE(0, 100 + 777 = 877), SSTORE(1, 25_000), nonce 0 -> 1.
+            let b_mutate = build_raw_bundle(
+                1,
+                header,
+                &[(VAULT, U256::from(25_000u64), vault_delta_calldata(777))],
+            );
+            let out_cold = sim
+                .simulate_bundle(&b_mutate, &req)
+                .expect("mutating bundle succeeds");
+            assert!(out_cold.report.success);
+            assert_eq!(first_vault_return_word(&out_cold), U256::from(877u64));
+            assert!(out_cold.report.state_diff_summary.storage_writes >= 2);
+
+            // 2. Clean bundle on the EXACT SAME pooled session at nonce 0: must see clean slot 0
+            //    (100 + 1 = 101, NOT 878!) and untouched nonce 0 / sender balance!
+            let b_clean = build_raw_bundle(
+                2,
+                header,
+                &[(VAULT, U256::from(500u64), vault_delta_calldata(1))],
+            );
+            let out_clean = sim
+                .simulate_bundle(&b_clean, &req)
+                .expect("clean bundle succeeds at nonce 0 on reused session");
+            assert!(out_clean.report.success);
+            assert_eq!(
+                first_vault_return_word(&out_clean),
+                U256::from(101u64),
+                "reused pooled session MUST NOT leak prior SSTORE mutations"
+            );
+
+            // 3. Reverting bundle on the same pooled session, followed by another clean bundle.
+            let b_revert = build_raw_bundle(3, header, &[(REVERTER, U256::ZERO, Bytes::new())]);
+            let out_revert = sim
+                .simulate_bundle(&b_revert, &req)
+                .expect("revert bundle returns SimulationOutput");
+            assert!(!out_revert.report.success);
+
+            let b_after_revert = build_raw_bundle(
+                4,
+                header,
+                &[(VAULT, U256::from(10u64), vault_delta_calldata(5))],
+            );
+            let out_after_revert = sim
+                .simulate_bundle(&b_after_revert, &req)
+                .expect("clean bundle after revert succeeds at nonce 0");
+            assert!(out_after_revert.report.success);
+            assert_eq!(
+                first_vault_return_word(&out_after_revert),
+                U256::from(105u64)
+            );
+
+            // 4. Re-running Bundle 1 on warm pool must match cold execution bit-for-bit.
+            let out_warm = sim
+                .simulate_bundle(&b_mutate, &req)
+                .expect("warm re-run succeeds");
+            let cold_json = serde_json::to_vec(&out_cold.report).expect("serialize cold");
+            let warm_json = serde_json::to_vec(&out_warm.report).expect("serialize warm");
+            assert_eq!(
+                blake3::hash(&cold_json),
+                blake3::hash(&warm_json),
+                "cold and warm pooled SimulationReport must match bit-for-bit"
+            );
+        })
+        .join()
+        .expect("isolation test thread panicked");
+    }
+
+    #[test]
+    fn pooled_worker_lru_evicts_after_two_distinct_dbs_and_drops_arcs_cleanly() {
+        std::thread::spawn(|| {
+            let header = mainnet_header();
+            let req = build_req(header);
+            let bundle = build_raw_bundle(
+                10,
+                header,
+                &[(VAULT, U256::from(100u64), vault_delta_calldata(1))],
+            );
+
+            let db0 = build_db(100, 1_000);
+            let db1 = build_db(200, 2_000);
+            let db2 = build_db(300, 3_000);
+            let db3 = build_db(400, 4_000);
+
+            // Verify `same_backing` distinguishes shared vs distinct backing Arcs.
+            let b0 = SimBackendDb::OfflineWitness(db0.share());
+            let b0_dup = b0.share();
+            let b1 = SimBackendDb::OfflineWitness(db1.share());
+            assert!(b0.same_backing(&b0_dup));
+            assert!(!b0.same_backing(&b1));
+            drop(b0);
+            drop(b0_dup);
+            drop(b1);
+
+            let sim0 = Simulator::new(SimBackendDb::OfflineWitness(db0.share()));
+            let sim1 = Simulator::new(SimBackendDb::OfflineWitness(db1.share()));
+            let sim2 = Simulator::new(SimBackendDb::OfflineWitness(db2.share()));
+            let sim3 = Simulator::new(SimBackendDb::OfflineWitness(db3.share()));
+
+            // Baseline: caller `dbN` + `simN` = strong_count 2 before TLS caches anything.
+            assert_eq!(db0.snapshot_strong_count(), 2);
+
+            // Run db0 -> cached in TLS slot 0 (strong_count = 3).
+            let o0 = sim0.simulate_bundle(&bundle, &req).expect("sim0");
+            assert_eq!(first_vault_return_word(&o0), U256::from(101u64));
+            assert_eq!(db0.snapshot_strong_count(), 3);
+
+            // Run db1 -> cached in slot 0, db0 moves to slot 1 (both strong_count = 3).
+            let o1 = sim1.simulate_bundle(&bundle, &req).expect("sim1");
+            assert_eq!(first_vault_return_word(&o1), U256::from(201u64));
+            assert_eq!(db0.snapshot_strong_count(), 3);
+            assert_eq!(db1.snapshot_strong_count(), 3);
+
+            // Run db2 -> evicts LRU db0 (db0 drops back to 2; db1 & db2 remain 3).
+            let o2 = sim2.simulate_bundle(&bundle, &req).expect("sim2");
+            assert_eq!(first_vault_return_word(&o2), U256::from(301u64));
+            assert_eq!(
+                db0.snapshot_strong_count(),
+                2,
+                "evicted db0 Arc must be dropped immediately from TLS slot"
+            );
+            assert_eq!(db1.snapshot_strong_count(), 3);
+            assert_eq!(db2.snapshot_strong_count(), 3);
+
+            // Re-run db1 -> cache hit promotes db1 to MRU slot 0; db2 moves to LRU slot 1.
+            let o1_hit = sim1.simulate_bundle(&bundle, &req).expect("sim1 hit");
+            assert_eq!(first_vault_return_word(&o1_hit), U256::from(201u64));
+            assert_eq!(db1.snapshot_strong_count(), 3);
+            assert_eq!(db2.snapshot_strong_count(), 3);
+
+            // Run db3 -> evicts LRU db2 (NOT MRU db1!).
+            let o3 = sim3.simulate_bundle(&bundle, &req).expect("sim3");
+            assert_eq!(first_vault_return_word(&o3), U256::from(401u64));
+            assert_eq!(
+                db2.snapshot_strong_count(),
+                2,
+                "LRU db2 must be evicted when db3 enters the 2-slot pool"
+            );
+            assert_eq!(db1.snapshot_strong_count(), 3);
+            assert_eq!(db3.snapshot_strong_count(), 3);
+
+            // Dropping simulators and cycling away leaves caller-held db0 at strong_count == 1.
+            drop(sim0);
+            assert_eq!(db0.snapshot_strong_count(), 1);
+        })
+        .join()
+        .expect("LRU eviction test thread panicked");
+    }
+
+    #[test]
+    fn simulate_candidates_multithreaded_and_batched_parity_matches_unpooled_baseline() {
+        assert!(available_sim_parallelism() >= 1);
+        let header = mainnet_header();
+        let db = build_db(100, 1_234);
+        let sim = Simulator::new(SimBackendDb::OfflineWitness(db.share()))
+            .with_access_list_mode(AccessListMode::Disabled);
+        let req = build_req(header);
+
+        // 20 candidates x 2 txs = 40 total txs -> triggers multi-threaded `std::thread::scope`
+        // execution in `batch_worker_count` for `OfflineWitness` (>= 16 items && >= 32 txs).
+        let bundles: Vec<LoweredBundle> = (0u64..20)
+            .map(|i| {
+                build_raw_bundle(
+                    u32::try_from(i.saturating_add(1)).expect("u32"),
+                    header,
+                    &[
+                        (
+                            VAULT,
+                            U256::from(100u64.saturating_add(i)),
+                            vault_delta_calldata(i.saturating_add(1)),
+                        ),
+                        (
+                            RECEIVER,
+                            U256::from(1_000u64.saturating_add(i.saturating_mul(10))),
+                            Bytes::new(),
+                        ),
+                    ],
+                )
+            })
+            .collect();
+        let pairs: Vec<(&LoweredBundle, &SimulationRequest<'_>)> =
+            bundles.iter().map(|b| (b, &req)).collect();
+
+        let cold_batch = sim
+            .simulate_candidates(&pairs)
+            .expect("cold multithreaded batch succeeds");
+        let warm_batch = sim
+            .simulate_candidates(&pairs)
+            .expect("warm multithreaded batch succeeds");
+
+        assert_eq!(cold_batch.len(), bundles.len());
+        assert_eq!(warm_batch.len(), bundles.len());
+
+        // Compare every candidate against an unpooled fresh-thread single-bundle execution.
+        for (idx, ((cold_res, warm_res), bundle)) in cold_batch
+            .iter()
+            .zip(warm_batch.iter())
+            .zip(bundles.iter())
+            .enumerate()
+        {
+            let cold_out = cold_res.as_ref().expect("cold candidate ok");
+            let warm_out = warm_res.as_ref().expect("warm candidate ok");
+            let expected_slot0 =
+                U256::from(101u64.saturating_add(u64::try_from(idx).expect("u64")));
+            assert_eq!(first_vault_return_word(cold_out), expected_slot0);
+            assert_eq!(first_vault_return_word(warm_out), expected_slot0);
+
+            let cold_hash =
+                blake3::hash(&serde_json::to_vec(&cold_out.report).expect("serialize cold"));
+            let warm_hash =
+                blake3::hash(&serde_json::to_vec(&warm_out.report).expect("serialize warm"));
+            assert_eq!(
+                cold_hash, warm_hash,
+                "candidate {idx} cold vs warm report hash mismatch"
+            );
+
+            // Spot-check unpooled fresh-thread baseline parity for representative candidates.
+            if idx == 0 || idx == 9 || idx == 19 {
+                let db_isolated = db.share();
+                let bundle_clone = bundle.clone();
+                let isolated_hash = std::thread::spawn(move || {
+                    let iso_sim = Simulator::new(SimBackendDb::OfflineWitness(db_isolated))
+                        .with_access_list_mode(AccessListMode::Disabled);
+                    let iso_req = build_req(header);
+                    let iso_out = iso_sim
+                        .simulate_bundle(&bundle_clone, &iso_req)
+                        .expect("isolated single bundle ok");
+                    blake3::hash(&serde_json::to_vec(&iso_out.report).expect("serialize iso"))
+                })
+                .join()
+                .expect("isolated thread");
+                assert_eq!(
+                    cold_hash, isolated_hash,
+                    "candidate {idx} batched multi-threaded output must match unpooled baseline"
+                );
+            }
+        }
     }
 }

@@ -726,12 +726,35 @@ enum ViewOnlyEngine<'a> {
 /// candidates.
 pub(crate) struct ViewOnlyEvmSession<'a, B: SimStateRead> {
     chain_sim: ChainSimulator,
-    base: &'a B,
+    base: SessionBase<'a, B>,
     engine: ViewOnlyEngine<'a>,
     last_db_error: Arc<LastDbErrorSlot>,
     db_stats: Arc<AtomicDbCounters>,
 }
 
+impl<'a, B: SimStateRead + 'a> ViewOnlyEvmSession<'a, B> {
+    #[must_use]
+    pub(crate) fn new_owned(chain_sim: ChainSimulator, base: Arc<B>) -> Self {
+        let last_db_error = Arc::new(LastDbErrorSlot::default());
+        let db_stats = Arc::new(AtomicDbCounters::default());
+        let engine = build_view_only_engine(
+            &chain_sim,
+            ArcStateRead(Arc::clone(&base)),
+            Arc::clone(&last_db_error),
+            Arc::clone(&db_stats),
+            chain_sim.memory_limit_bytes(),
+        );
+        Self {
+            chain_sim,
+            base: SessionBase::Owned(base),
+            engine,
+            last_db_error,
+            db_stats,
+        }
+    }
+}
+
+#[cfg(test)]
 impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
     #[must_use]
     pub(crate) fn new(chain_sim: ChainSimulator, base: &'a B) -> Self {
@@ -747,10 +770,24 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
         );
         Self {
             chain_sim,
-            base,
+            base: SessionBase::Borrowed(base),
             engine,
             last_db_error,
             db_stats,
+        }
+    }
+}
+
+impl<B: SimStateRead> ViewOnlyEvmSession<'_, B> {
+    pub(crate) fn invalidate_cached_reads(&mut self) {
+        match &mut self.engine {
+            ViewOnlyEngine::Ethereum(view_evm) => {
+                clear_mutable_cache_keep_contracts(view_evm.overlay_db_mut());
+            }
+            ViewOnlyEngine::OpBase(view_evm) => {
+                clear_mutable_cache_keep_contracts(view_evm.overlay_db_mut());
+                clear_op_base_l1_cache(view_evm);
+            }
         }
     }
 
@@ -795,14 +832,22 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
             self.chain_sim = chain_sim.share();
             return;
         }
-        let layered = LayeredOverlayDb::new(self.base);
-        self.engine = build_view_only_engine(
-            chain_sim,
-            layered,
-            Arc::clone(&self.last_db_error),
-            Arc::clone(&self.db_stats),
-            memory_limit,
-        );
+        self.engine = match &self.base {
+            SessionBase::Borrowed(base) => build_view_only_engine(
+                chain_sim,
+                LayeredOverlayDb::new(*base),
+                Arc::clone(&self.last_db_error),
+                Arc::clone(&self.db_stats),
+                memory_limit,
+            ),
+            SessionBase::Owned(base) => build_view_only_engine(
+                chain_sim,
+                ArcStateRead(Arc::clone(base)),
+                Arc::clone(&self.last_db_error),
+                Arc::clone(&self.db_stats),
+                memory_limit,
+            ),
+        };
         self.chain_sim = chain_sim.share();
     }
 
@@ -821,7 +866,7 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
         {
             return execute_base_b20_fallback_view(
                 ctx,
-                self.base,
+                self.base.as_ref(),
                 DEFAULT_VIEW_CALLER,
                 to,
                 calldata,
@@ -918,7 +963,7 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
         if needs_b20_fallback && let ChainSimulator::BaseMainnet(ref ctx) = self.chain_sim {
             return execute_base_b20_fallback_view(
                 ctx,
-                self.base,
+                self.base.as_ref(),
                 DEFAULT_VIEW_CALLER,
                 to,
                 calldata,
@@ -2690,9 +2735,9 @@ fn build_replay_engine<'a, S: SimStateRead + 'a>(
     }
 }
 
-fn build_view_only_engine<'a, B: SimStateRead>(
+fn build_view_only_engine<'a, S: SimStateRead + 'a>(
     chain_sim: &ChainSimulator,
-    layered: LayeredOverlayDb<'a, B>,
+    layered: S,
     last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,
@@ -2714,9 +2759,9 @@ fn build_view_only_engine<'a, B: SimStateRead>(
     }
 }
 
-fn build_eth_view_evm<'a, B: SimStateRead>(
+fn build_eth_view_evm<'a, S: SimStateRead + 'a>(
     ctx: &MainnetSimContext,
-    layered: LayeredOverlayDb<'a, B>,
+    layered: S,
     last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,
@@ -2739,9 +2784,9 @@ fn build_eth_view_evm<'a, B: SimStateRead>(
     ))
 }
 
-fn build_op_base_view_evm<'a, B: SimStateRead>(
+fn build_op_base_view_evm<'a, S: SimStateRead + 'a>(
     ctx: &BaseSimContext,
-    layered: LayeredOverlayDb<'a, B>,
+    layered: S,
     last_error: Arc<LastDbErrorSlot>,
     stats: Arc<AtomicDbCounters>,
     memory_limit_bytes: u64,

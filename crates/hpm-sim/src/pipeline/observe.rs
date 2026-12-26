@@ -3,6 +3,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
@@ -200,20 +201,36 @@ pub(super) const fn encode_allowance_calldata(owner: Address, spender: Address) 
 /// Allocates strictly ONE `view_evm` engine (zero unused `tx_evm` / 32 KiB `StackBacking`) and
 /// stays warm across candidates on the same worker thread.
 pub(super) struct LazyPreViewSession<'a> {
-    backend: &'a SimBackendDb,
+    backend: Arc<SimBackendDb>,
     session: Option<ViewOnlyEvmSession<'a, SimBackendDb>>,
 }
 
-impl<'a> LazyPreViewSession<'a> {
-    pub(super) const fn new(backend: &'a SimBackendDb) -> Self {
+impl LazyPreViewSession<'static> {
+    pub(super) const fn new_owned(backend: Arc<SimBackendDb>) -> Self {
         Self {
             backend,
             session: None,
         }
     }
+}
 
-    pub(super) const fn backend(&self) -> &'a SimBackendDb {
-        self.backend
+impl<'a> LazyPreViewSession<'a> {
+    #[cfg(test)]
+    pub(super) fn new(backend: &SimBackendDb) -> Self {
+        Self {
+            backend: Arc::new(backend.share()),
+            session: None,
+        }
+    }
+
+    pub(super) fn backend(&self) -> &SimBackendDb {
+        self.backend.as_ref()
+    }
+
+    pub(super) fn invalidate_cached_reads(&mut self) {
+        if let Some(sess) = &mut self.session {
+            sess.invalidate_cached_reads();
+        }
     }
 
     fn view_session_mut(
@@ -225,7 +242,10 @@ impl<'a> LazyPreViewSession<'a> {
                 sess.ensure_chain_sim(chain_sim);
                 sess
             }
-            slot @ None => slot.insert(ViewOnlyEvmSession::new(chain_sim.share(), self.backend)),
+            slot @ None => slot.insert(ViewOnlyEvmSession::new_owned(
+                chain_sim.share(),
+                Arc::clone(&self.backend),
+            )),
         }
     }
 
