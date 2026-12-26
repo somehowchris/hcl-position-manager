@@ -20,7 +20,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::iter;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -31,7 +31,7 @@ use hpm_execution_ir::model::{
 };
 
 use crate::enforcement::{
-    assign_atomic, assign_eoa, verify_allowance_caps, verify_exact_approvals,
+    assign_atomic, assign_eoa, verify_allowance_caps, verify_exact_approvals, yields_for_call,
 };
 use crate::guard::SnapshotPostConditionBundle;
 use crate::multicall3::ERC20_APPROVE_SELECTOR;
@@ -248,10 +248,11 @@ fn refuse_unenforced_spends(
     calls: &[BoundCall],
     classes: &YieldClassMap,
 ) -> Result<(), RoundLoweringError> {
-    let mut unenforced: BTreeMap<AssetId, u16> = BTreeMap::new();
+    let mut unenforced: HashMap<AssetId, u16> = HashMap::new();
     for call in calls {
-        if let Some((asset, producer)) = spent_assets(call)
-            .find_map(|asset| unenforced.get(&asset).map(|&producer| (asset, producer)))
+        if !unenforced.is_empty()
+            && let Some((asset, producer)) = spent_assets(call)
+                .find_map(|asset| unenforced.get(&asset).map(|&producer| (asset, producer)))
         {
             return Err(RoundLoweringError::UnenforcedCreditSpent {
                 call: call.index,
@@ -286,12 +287,8 @@ fn discovered_yields<'a>(
     call: &'a BoundCall,
     classes: &'a YieldClassMap,
 ) -> impl Iterator<Item = AssetId> + 'a {
-    let classified = classes
-        .by_call
-        .iter()
-        .filter(|&(&(index, _), &(class, _))| {
-            index == call.index && class == YieldClass::Discovered
-        })
+    let classified = yields_for_call(classes, call.index)
+        .filter(|&(_, &(class, _))| class == YieldClass::Discovered)
         .map(|(&(_, asset), _)| asset);
     let declared = call.bounds.iter().filter_map(|b| match b.kind {
         BoundKind::MinReceived {
