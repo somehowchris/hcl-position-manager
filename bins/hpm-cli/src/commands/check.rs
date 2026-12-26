@@ -60,14 +60,15 @@ pub fn run(
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    let regs = WorkspaceRegistries::load(workspace_root)?;
     let source_text =
         fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+    let input_bindings = parse_var_bindings(&args.vars)?;
 
+    let regs = WorkspaceRegistries::load_for_strategy_source(workspace_root, source_text.as_str())?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Check);
-    opts.input_bindings = parse_var_bindings(&args.vars)?;
+    opts.input_bindings = input_bindings;
 
     let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
     let error_count = outcome
@@ -158,4 +159,55 @@ pub fn run(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{CliTheme, ColorMode};
+
+    #[test]
+    fn check_fails_fast_on_missing_file_and_bad_var_without_touching_workspace() {
+        let broken_workspace = tempfile::tempdir().expect("tempdir");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+
+        // Missing file fails with CliError::Io (exit 7) before workspace/protocols loading.
+        let missing_args = CheckArgs {
+            file: broken_workspace.path().join("does-not-exist.hcl"),
+            vars: Vec::new(),
+            strict: false,
+            json: false,
+        };
+        let missing_err = run(
+            &missing_args,
+            Some(broken_workspace.path()),
+            OutputFormat::Human,
+            style,
+        )
+        .expect_err("missing file must fail fast");
+        assert!(matches!(missing_err, CliError::Io { .. }));
+        assert_eq!(missing_err.exit_code_u8(), 7);
+
+        // Invalid --var fails with CliError::Usage (exit 7) before workspace/protocols loading.
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").expect("write minimal.hcl");
+        let bad_var_args = CheckArgs {
+            file: existing_file,
+            vars: vec![String::from("BAD")],
+            strict: false,
+            json: false,
+        };
+        let bad_var_err = run(
+            &bad_var_args,
+            Some(broken_workspace.path()),
+            OutputFormat::Human,
+            style,
+        )
+        .expect_err("invalid --var must fail fast");
+        assert!(matches!(
+            bad_var_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --var 'BAD'")
+        ));
+        assert_eq!(bad_var_err.exit_code_u8(), 7);
+    }
 }
