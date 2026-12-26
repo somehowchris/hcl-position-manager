@@ -5,7 +5,7 @@
 //! zero I/O, zero `hpm-runtime` dependency, zero `dyn`, zero `unsafe`, and checked arithmetic
 //! throughout.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use alloy_json_abi::{Event, EventParam, Param};
 use alloy_primitives::{Address, B256, Bytes, I256, Log, U256, b256};
@@ -250,7 +250,13 @@ pub fn decode_logs(
     }
 
     let bound_id = decode_binds(rules, logs, holder)?;
-    let (proceeds, booked_log_indices) = decode_yields(chain, rules, logs, swap_senders)?;
+    let book_mode = if rules.outputs.is_empty() {
+        BookingMode::Skip
+    } else {
+        BookingMode::Track
+    };
+    let (proceeds, booked_log_indices) =
+        decode_yields(chain, rules, logs, swap_senders, book_mode)?;
     let surplus = decode_surplus(rules, logs, holder, swap_senders, &booked_log_indices)?;
 
     Ok(DecodedLogs {
@@ -308,57 +314,314 @@ fn decode_binds(
     Ok(found_id)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookingMode {
+    Skip,
+    Track,
+}
+
+enum BookedLogIndices {
+    Inline(SmallVec<[u32; 8]>),
+    Large(BTreeSet<u32>),
+}
+
+impl BookedLogIndices {
+    fn new() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+
+    fn insert(&mut self, log_index: u32) {
+        match self {
+            Self::Inline(list) => {
+                if list.contains(&log_index) {
+                    return;
+                }
+                if list.len() < 8 {
+                    list.push(log_index);
+                } else {
+                    let mut set = BTreeSet::new();
+                    for &idx in list.iter() {
+                        set.insert(idx);
+                    }
+                    set.insert(log_index);
+                    *self = Self::Large(set);
+                }
+            }
+            Self::Large(set) => {
+                set.insert(log_index);
+            }
+        }
+    }
+
+    fn contains(&self, log_index: u32) -> bool {
+        match self {
+            Self::Inline(list) => list.contains(&log_index),
+            Self::Large(set) => set.contains(&log_index),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FieldLoc {
     Indexed(usize),
     Data(usize),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct NeededDataMask {
+    low_bits: u64,
+    overflow_all: bool,
+}
+
+impl NeededDataMask {
+    fn mark(&mut self, idx: usize) {
+        if let Ok(shift) = u32::try_from(idx)
+            && shift < 64
+        {
+            self.low_bits |= 1_u64 << shift;
+        } else {
+            self.overflow_all = true;
+        }
+    }
+
+    const fn union(self, other: Self) -> Self {
+        Self {
+            low_bits: self.low_bits | other.low_bits,
+            overflow_all: self.overflow_all || other.overflow_all,
+        }
+    }
+
+    fn is_needed(self, idx: usize) -> bool {
+        if self.overflow_all {
+            return true;
+        }
+        u32::try_from(idx).is_ok_and(|shift| shift < 64 && (self.low_bits & (1_u64 << shift)) != 0)
+    }
+
+    const fn is_superset_of(self, other: Self) -> bool {
+        if other.overflow_all && !self.overflow_all {
+            return false;
+        }
+        (self.low_bits & other.low_bits) == other.low_bits
+    }
+}
+
 #[derive(Debug)]
 struct CompiledEventSpec<'a> {
     expected_topics: usize,
-    indexed_types: Vec<SolType>,
-    non_indexed_types: Vec<SolType>,
-    field_index: BTreeMap<&'a str, FieldLoc>,
+    indexed_types: SmallVec<[SolType; 4]>,
+    non_indexed_types: SmallVec<[SolType; 4]>,
+    field_index: SmallVec<[(&'a str, FieldLoc); 6]>,
+}
+
+impl CompiledEventSpec<'_> {
+    #[inline]
+    fn field_loc(&self, field: &str) -> Option<FieldLoc> {
+        self.field_index
+            .iter()
+            .find(|(name, _)| *name == field)
+            .map(|&(_, loc)| loc)
+    }
+}
+
+enum DecodedSlot {
+    Value(AbiValue),
+    Validated,
 }
 
 struct CompiledYieldRule<'a> {
-    event_spec: Result<CompiledEventSpec<'a>, String>,
+    rule_idx: usize,
+    topic: B256,
+    event_spec: Option<Result<CompiledEventSpec<'a>, String>>,
+    needed_data: NeededDataMask,
     is_erc20_transfer: bool,
     expected_from: Option<Address>,
 }
 
-struct DecodedEventView<'a, 'b> {
-    spec: &'a CompiledEventSpec<'a>,
-    indexed_vals: &'b [AbiValue],
-    data_vals: &'b [AbiValue],
+enum DecodedEventView<'a, 'b> {
+    Compiled {
+        spec: &'b CompiledEventSpec<'a>,
+        indexed_vals: &'b [AbiValue],
+        data_vals: &'b [DecodedSlot],
+    },
+    Erc20Transfer {
+        names: [&'a str; 3],
+        indexed_vals: &'b [AbiValue; 2],
+        value: &'b AbiValue,
+    },
 }
 
 impl<'b> DecodedEventView<'_, 'b> {
     fn get(&self, field: &str) -> Option<&'b AbiValue> {
-        match self.spec.field_index.get(field).copied()? {
-            FieldLoc::Indexed(idx) => self.indexed_vals.get(idx),
-            FieldLoc::Data(idx) => self.data_vals.get(idx),
+        match self {
+            Self::Compiled {
+                spec,
+                indexed_vals,
+                data_vals,
+            } => match spec.field_loc(field)? {
+                FieldLoc::Indexed(idx) => indexed_vals.get(idx),
+                FieldLoc::Data(idx) => match data_vals.get(idx)? {
+                    DecodedSlot::Value(val) => Some(val),
+                    DecodedSlot::Validated => None,
+                },
+            },
+            Self::Erc20Transfer {
+                names,
+                indexed_vals,
+                value,
+            } => {
+                // Match `BTreeMap::insert` overwrite order: later duplicate param names win.
+                if names[2] == field {
+                    return Some(value);
+                }
+                if names[1] == field {
+                    return indexed_vals.get(1);
+                }
+                if names[0] == field {
+                    return indexed_vals.first();
+                }
+                None
+            }
         }
     }
 }
 
-type YieldRuleIndex = HashMap<(Address, B256), SmallVec<[usize; 2]>>;
+struct LogAddressSet {
+    inline: SmallVec<[Address; 16]>,
+    large: HashSet<Address>,
+}
 
-fn compile_yield_rules(
-    rules: &ReceiptRules,
-) -> Result<(Vec<CompiledYieldRule<'_>>, YieldRuleIndex), DecodeError> {
-    let mut compiled = Vec::with_capacity(rules.yields.len());
-    let mut by_emitter_topic: YieldRuleIndex = HashMap::new();
+impl LogAddressSet {
+    fn from_logs(logs: &[DecodableLog]) -> Self {
+        let mut inline: SmallVec<[Address; 16]> = SmallVec::new();
+        for log in logs {
+            if log.topics.is_empty() {
+                continue;
+            }
+            if !inline.contains(&log.address) {
+                if inline.len() < 16 {
+                    inline.push(log.address);
+                } else {
+                    let mut large = HashSet::with_capacity(logs.len().min(32));
+                    for addr in inline {
+                        large.insert(addr);
+                    }
+                    for rest in logs {
+                        if !rest.topics.is_empty() {
+                            large.insert(rest.address);
+                        }
+                    }
+                    return Self {
+                        inline: SmallVec::new(),
+                        large,
+                    };
+                }
+            }
+        }
+        Self {
+            inline,
+            large: HashSet::new(),
+        }
+    }
 
-    for (idx, rule) in rules.yields.iter().enumerate() {
+    fn contains(&self, addr: Address) -> bool {
+        if self.large.is_empty() {
+            self.inline.contains(&addr)
+        } else {
+            self.large.contains(&addr)
+        }
+    }
+}
+
+enum ActiveYieldLookup {
+    Inline,
+    Indexed(HashMap<(Address, B256), SmallVec<[usize; 2]>>),
+}
+
+struct CompiledYieldSet<'a> {
+    active: SmallVec<[CompiledYieldRule<'a>; 4]>,
+    lookup: ActiveYieldLookup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YieldEventKind {
+    Erc20Transfer,
+    General,
+}
+
+fn rule_needed_data_mask(
+    rule: &YieldRule,
+    spec: &CompiledEventSpec<'_>,
+    kind: YieldEventKind,
+) -> NeededDataMask {
+    let mut mask = NeededDataMask::default();
+    let mut mark_field = |name: &str| {
+        if let Some(FieldLoc::Data(idx)) = spec.field_loc(name) {
+            mask.mark(idx);
+        }
+    };
+    for (field, _) in &rule.filter {
+        mark_field(field.as_str());
+    }
+    if let Some(asset_field) = rule.asset_field.as_deref() {
+        mark_field(asset_field);
+    }
+    mark_field(rule.amount_field.as_str());
+    if matches!(kind, YieldEventKind::Erc20Transfer) {
+        mark_field("from");
+        mark_field("to");
+    }
+    mask
+}
+
+fn rule_event_topic(event: &Event) -> (B256, bool) {
+    if is_erc20_transfer_event(event) && event.name == "Transfer" {
+        return (TRANSFER_TOPIC, true);
+    }
+    let topic = event.selector();
+    let is_transfer = topic == TRANSFER_TOPIC && is_erc20_transfer_event(event);
+    (topic, is_transfer)
+}
+
+fn log_matches_rule_emitter_and_topic(
+    logs: &[DecodableLog],
+    rule: &YieldRule,
+    topic: B256,
+) -> bool {
+    logs.iter().any(|log| {
+        log.topics.first().copied() == Some(topic) && rule.emitters.contains_key(&log.address)
+    })
+}
+
+fn compile_active_yield_rules<'a>(
+    rules: &'a ReceiptRules,
+    logs: &[DecodableLog],
+) -> Result<CompiledYieldSet<'a>, DecodeError> {
+    for rule in &rules.yields {
         if rule.event.anonymous {
             return Err(DecodeError::AnonymousEvent {
                 event: String::from(rule.event.name.as_str()),
             });
         }
-        let topic = rule.event.selector();
-        let is_erc20_transfer = topic == TRANSFER_TOPIC && is_erc20_transfer_event(&rule.event);
+    }
+    if logs.is_empty() {
+        return Ok(CompiledYieldSet {
+            active: SmallVec::new(),
+            lookup: ActiveYieldLookup::Inline,
+        });
+    }
+
+    let log_addrs = LogAddressSet::from_logs(logs);
+    let mut active: SmallVec<[CompiledYieldRule<'a>; 4]> = SmallVec::new();
+
+    for (rule_idx, rule) in rules.yields.iter().enumerate() {
+        if !rule.emitters.keys().any(|&addr| log_addrs.contains(addr)) {
+            continue;
+        }
+        let (topic, is_erc20_transfer) = rule_event_topic(&rule.event);
+        if !log_matches_rule_emitter_and_topic(logs, rule, topic) {
+            continue;
+        }
         let expected_from =
             rule.filter
                 .iter()
@@ -367,21 +630,62 @@ fn compile_yield_rules(
                     AbiValue::Address(addr) => Some(*addr),
                     _ => None,
                 });
-        let event_spec = compile_event_spec(&rule.event);
-        compiled.push(CompiledYieldRule {
+        let (event_spec, needed_data) = if is_erc20_transfer {
+            (None, NeededDataMask::default())
+        } else {
+            let compiled = compile_event_spec(&rule.event);
+            let mask = compiled.as_ref().map_or_else(
+                |_| NeededDataMask::default(),
+                |spec| rule_needed_data_mask(rule, spec, YieldEventKind::General),
+            );
+            (Some(compiled), mask)
+        };
+        active.push(CompiledYieldRule {
+            rule_idx,
+            topic,
             event_spec,
+            needed_data,
             is_erc20_transfer,
             expected_from,
         });
-        for &emitter in rule.emitters.keys() {
-            by_emitter_topic
-                .entry((emitter, topic))
-                .or_default()
-                .push(idx);
-        }
     }
 
-    Ok((compiled, by_emitter_topic))
+    let lookup = if active.len() <= 4 {
+        ActiveYieldLookup::Inline
+    } else {
+        let mut by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>> =
+            HashMap::with_capacity(active.len());
+        for (active_idx, compiled) in active.iter().enumerate() {
+            if let Some(rule) = rules.yields.get(compiled.rule_idx) {
+                for &emitter in rule.emitters.keys() {
+                    if log_addrs.contains(emitter) {
+                        by_emitter_topic
+                            .entry((emitter, compiled.topic))
+                            .or_default()
+                            .push(active_idx);
+                    }
+                }
+            }
+        }
+        ActiveYieldLookup::Indexed(by_emitter_topic)
+    };
+
+    Ok(CompiledYieldSet { active, lookup })
+}
+
+fn ensure_compiled_spec<'a>(compiled: &mut CompiledYieldRule<'a>, rule: &'a YieldRule) {
+    if compiled.event_spec.is_none() {
+        let spec_res = compile_event_spec(&rule.event);
+        if let Ok(ref spec) = spec_res {
+            let kind = if compiled.is_erc20_transfer {
+                YieldEventKind::Erc20Transfer
+            } else {
+                YieldEventKind::General
+            };
+            compiled.needed_data = rule_needed_data_mask(rule, spec, kind);
+        }
+        compiled.event_spec = Some(spec_res);
+    }
 }
 
 fn decode_yields(
@@ -389,31 +693,61 @@ fn decode_yields(
     rules: &ReceiptRules,
     logs: &[DecodableLog],
     swap_senders: &BTreeSet<Address>,
-) -> Result<(Vec<Proceed>, BTreeSet<u32>), DecodeError> {
+    book_mode: BookingMode,
+) -> Result<(Vec<Proceed>, BookedLogIndices), DecodeError> {
     if rules.yields.is_empty() {
-        return Ok((Vec::new(), BTreeSet::new()));
+        return Ok((Vec::new(), BookedLogIndices::new()));
     }
 
-    let (compiled_rules, rules_by_emitter_topic) = compile_yield_rules(rules)?;
+    let mut yield_set = compile_active_yield_rules(rules, logs)?;
+    if yield_set.active.is_empty() {
+        return Ok((Vec::new(), BookedLogIndices::new()));
+    }
+
     let mut proceeds = Vec::new();
-    let mut booked_log_indices = BTreeSet::new();
+    let mut booked_log_indices = BookedLogIndices::new();
+    let mut inline_candidates: SmallVec<[usize; 4]> = SmallVec::new();
 
     for log in logs {
         let Some(topic0) = log.topics.first().copied() else {
             continue;
         };
-        let Some(candidate_indices) = rules_by_emitter_topic.get(&(log.address, topic0)) else {
-            continue;
+        let candidates: &[usize] = match &yield_set.lookup {
+            ActiveYieldLookup::Inline => {
+                inline_candidates.clear();
+                for (active_idx, compiled) in yield_set.active.iter().enumerate() {
+                    if compiled.topic == topic0
+                        && rules
+                            .yields
+                            .get(compiled.rule_idx)
+                            .is_some_and(|r| r.emitters.contains_key(&log.address))
+                    {
+                        inline_candidates.push(active_idx);
+                    }
+                }
+                inline_candidates.as_slice()
+            }
+            ActiveYieldLookup::Indexed(map) => {
+                let Some(found) = map.get(&(log.address, topic0)) else {
+                    continue;
+                };
+                found.as_slice()
+            }
         };
+        if candidates.is_empty() {
+            continue;
+        }
         if let Some(proceed) = match_log_against_yield_candidates(
             chain,
             rules,
-            &compiled_rules,
-            candidate_indices,
+            &mut yield_set.active,
+            candidates,
             log,
             swap_senders,
         )? {
-            booked_log_indices.insert(log.log_index);
+            if matches!(book_mode, BookingMode::Track) {
+                booked_log_indices.insert(log.log_index);
+            }
             proceeds.push(proceed);
         }
     }
@@ -421,17 +755,68 @@ fn decode_yields(
     Ok((proceeds, booked_log_indices))
 }
 
+fn match_single_erc20_transfer_candidate(
+    chain: Chain,
+    rule: &YieldRule,
+    expected_from: Option<Address>,
+    log: &DecodableLog,
+    swap_senders: &BTreeSet<Address>,
+) -> Result<Option<Proceed>, DecodeError> {
+    let fail = |reason: &str| DecodeError::EventDecodeFailed {
+        event: String::from(rule.event.name.as_str()),
+        log_index: log.log_index,
+        reason: String::from(reason),
+    };
+    let [_, t1, t2] = log.topics.as_slice() else {
+        return Err(fail("topic count does not match event ABI"));
+    };
+    let from =
+        decode_topic_address(*t1).ok_or_else(|| fail("dirty upper bytes in ABI address word"))?;
+    let to =
+        decode_topic_address(*t2).ok_or_else(|| fail("dirty upper bytes in ABI address word"))?;
+    let word = read_word(log.data.as_ref(), 0).map_err(|r| fail(&r))?;
+    let amount_val = AbiValue::Uint(U256::from_be_bytes(word), 256);
+    let indexed_vals = [AbiValue::Address(from), AbiValue::Address(to)];
+
+    let (Some(p0), Some(p1), Some(p2)) = (
+        rule.event.inputs.first(),
+        rule.event.inputs.get(1),
+        rule.event.inputs.get(2),
+    ) else {
+        return Err(fail("invalid ERC-20 Transfer ABI"));
+    };
+    let decoded = DecodedEventView::Erc20Transfer {
+        names: [p0.name.as_str(), p1.name.as_str(), p2.name.as_str()],
+        indexed_vals: &indexed_vals,
+        value: &amount_val,
+    };
+
+    if is_unrelated_swap_transfer(expected_from, &decoded, swap_senders) {
+        return Ok(None);
+    }
+    if !filter_matches(rule, &decoded) {
+        return Err(DecodeError::FilterMismatch {
+            event: String::from(rule.event.name.as_str()),
+            log_index: log.log_index,
+        });
+    }
+    build_matched_proceed(chain, rule, log, &decoded)
+}
+
+type CachedTopics = SmallVec<[(usize, SmallVec<[AbiValue; 4]>); 1]>;
+type CachedPayloads = SmallVec<[(usize, NeededDataMask, SmallVec<[DecodedSlot; 4]>); 1]>;
+
 fn find_or_decode_indexed_topics(
     compiled_rules: &[CompiledYieldRule<'_>],
     spec: &CompiledEventSpec<'_>,
-    rule_idx: usize,
+    active_idx: usize,
     event_name: &str,
     log: &DecodableLog,
-    cache: &mut SmallVec<[(usize, Vec<AbiValue>); 1]>,
+    cache: &mut CachedTopics,
 ) -> Result<usize, DecodeError> {
     for (cache_idx, (provider_idx, _)) in cache.iter().enumerate() {
         if let Some(provider) = compiled_rules.get(*provider_idx)
-            && let Ok(provider_spec) = &provider.event_spec
+            && let Some(Ok(provider_spec)) = &provider.event_spec
             && provider_spec.indexed_types == spec.indexed_types
         {
             return Ok(cache_idx);
@@ -439,36 +824,38 @@ fn find_or_decode_indexed_topics(
     }
     let decoded = decode_log_indexed_topics(log, event_name, spec)?;
     let cache_idx = cache.len();
-    cache.push((rule_idx, decoded));
+    cache.push((active_idx, decoded));
     Ok(cache_idx)
 }
 
 fn find_or_decode_non_indexed_payload(
     compiled_rules: &[CompiledYieldRule<'_>],
     spec: &CompiledEventSpec<'_>,
-    rule_idx: usize,
+    active_idx: usize,
+    needed_mask: NeededDataMask,
     event_name: &str,
     log: &DecodableLog,
-    cache: &mut SmallVec<[(usize, Vec<AbiValue>); 1]>,
+    cache: &mut CachedPayloads,
 ) -> Result<usize, DecodeError> {
-    for (cache_idx, (provider_idx, _)) in cache.iter().enumerate() {
+    for (cache_idx, (provider_idx, cached_mask, _)) in cache.iter().enumerate() {
         if let Some(provider) = compiled_rules.get(*provider_idx)
-            && let Ok(provider_spec) = &provider.event_spec
+            && let Some(Ok(provider_spec)) = &provider.event_spec
             && provider_spec.non_indexed_types == spec.non_indexed_types
+            && cached_mask.is_superset_of(needed_mask)
         {
             return Ok(cache_idx);
         }
     }
-    let decoded = decode_log_non_indexed_data(log, event_name, spec)?;
+    let decoded = decode_log_non_indexed_data(log, event_name, spec, needed_mask)?;
     let cache_idx = cache.len();
-    cache.push((rule_idx, decoded));
+    cache.push((active_idx, needed_mask, decoded));
     Ok(cache_idx)
 }
 
 #[derive(Default)]
 struct LogDecodeCache {
-    topics: SmallVec<[(usize, Vec<AbiValue>); 1]>,
-    payloads: SmallVec<[(usize, Vec<AbiValue>); 1]>,
+    topics: CachedTopics,
+    payloads: CachedPayloads,
 }
 
 impl LogDecodeCache {
@@ -476,14 +863,15 @@ impl LogDecodeCache {
         &mut self,
         compiled_rules: &[CompiledYieldRule<'_>],
         spec: &CompiledEventSpec<'_>,
-        rule_idx: usize,
+        active_idx: usize,
+        needed_mask: NeededDataMask,
         event_name: &str,
         log: &DecodableLog,
     ) -> Result<(usize, usize), DecodeError> {
         let topics_idx = find_or_decode_indexed_topics(
             compiled_rules,
             spec,
-            rule_idx,
+            active_idx,
             event_name,
             log,
             &mut self.topics,
@@ -491,7 +879,8 @@ impl LogDecodeCache {
         let payload_idx = find_or_decode_non_indexed_payload(
             compiled_rules,
             spec,
-            rule_idx,
+            active_idx,
+            needed_mask,
             event_name,
             log,
             &mut self.payloads,
@@ -499,51 +888,90 @@ impl LogDecodeCache {
         Ok((topics_idx, payload_idx))
     }
 
-    fn view<'a>(
-        &self,
-        spec: &'a CompiledEventSpec<'a>,
+    fn view<'a, 'b>(
+        &'b self,
+        spec: &'b CompiledEventSpec<'a>,
         topics_idx: usize,
         payload_idx: usize,
-    ) -> Option<DecodedEventView<'a, '_>> {
+    ) -> Option<DecodedEventView<'a, 'b>> {
         let (_, indexed_vals) = self.topics.get(topics_idx)?;
-        let (_, data_vals) = self.payloads.get(payload_idx)?;
-        Some(DecodedEventView {
+        let (_, _, data_vals) = self.payloads.get(payload_idx)?;
+        Some(DecodedEventView::Compiled {
             spec,
-            indexed_vals,
-            data_vals,
+            indexed_vals: indexed_vals.as_slice(),
+            data_vals: data_vals.as_slice(),
         })
     }
 }
 
-fn match_log_against_yield_candidates(
+fn match_log_against_yield_candidates<'a>(
     chain: Chain,
-    rules: &ReceiptRules,
-    compiled_rules: &[CompiledYieldRule<'_>],
+    rules: &'a ReceiptRules,
+    compiled_rules: &mut [CompiledYieldRule<'a>],
     candidate_indices: &[usize],
     log: &DecodableLog,
     swap_senders: &BTreeSet<Address>,
 ) -> Result<Option<Proceed>, DecodeError> {
+    if let [only_idx] = candidate_indices
+        && let Some(compiled) = compiled_rules.get(*only_idx)
+        && compiled.is_erc20_transfer
+        && let Some(rule) = rules.yields.get(compiled.rule_idx)
+    {
+        return match_single_erc20_transfer_candidate(
+            chain,
+            rule,
+            compiled.expected_from,
+            log,
+            swap_senders,
+        );
+    }
+
+    for &active_idx in candidate_indices {
+        if let Some(compiled) = compiled_rules.get_mut(active_idx)
+            && let Some(rule) = rules.yields.get(compiled.rule_idx)
+        {
+            ensure_compiled_spec(compiled, rule);
+        }
+    }
+
+    let mut union_needed = NeededDataMask::default();
+    for &active_idx in candidate_indices {
+        if let Some(compiled) = compiled_rules.get(active_idx) {
+            union_needed = union_needed.union(compiled.needed_data);
+        }
+    }
+
     let mut cache = LogDecodeCache::default();
     let mut matched: Option<(usize, usize, usize)> = None;
     let mut all_skipped_as_swap_transfer = true;
 
-    for &idx in candidate_indices {
-        let (Some(rule), Some(compiled)) = (rules.yields.get(idx), compiled_rules.get(idx)) else {
+    for &active_idx in candidate_indices {
+        let Some(compiled) = compiled_rules.get(active_idx) else {
             continue;
         };
-        let spec = match &compiled.event_spec {
-            Ok(spec) => spec,
-            Err(reason) => {
+        let Some(rule) = rules.yields.get(compiled.rule_idx) else {
+            continue;
+        };
+        let spec = match compiled.event_spec.as_ref() {
+            Some(Ok(spec)) => spec,
+            Some(Err(reason)) => {
                 return Err(DecodeError::EventDecodeFailed {
                     event: String::from(rule.event.name.as_str()),
                     log_index: log.log_index,
                     reason: String::from(reason.as_str()),
                 });
             }
+            None => continue,
         };
 
-        let (topics_idx, payload_idx) =
-            cache.decode_for_rule(compiled_rules, spec, idx, rule.event.name.as_str(), log)?;
+        let (topics_idx, payload_idx) = cache.decode_for_rule(
+            compiled_rules,
+            spec,
+            active_idx,
+            union_needed,
+            rule.event.name.as_str(),
+            log,
+        )?;
         let Some(decoded) = cache.view(spec, topics_idx, payload_idx) else {
             continue;
         };
@@ -561,7 +989,7 @@ fn match_log_against_yield_candidates(
                     log_index: log.log_index,
                 });
             }
-            matched = Some((idx, topics_idx, payload_idx));
+            matched = Some((active_idx, topics_idx, payload_idx));
         }
     }
 
@@ -569,10 +997,11 @@ fn match_log_against_yield_candidates(
         return Ok(None);
     }
 
-    let Some((rule_idx, topics_idx, payload_idx)) = matched else {
+    let Some((active_idx, topics_idx, payload_idx)) = matched else {
         let event_name = candidate_indices
             .first()
-            .and_then(|i| rules.yields.get(*i))
+            .and_then(|i| compiled_rules.get(*i))
+            .and_then(|c| rules.yields.get(c.rule_idx))
             .map_or_else(String::new, |r| String::from(r.event.name.as_str()));
         return Err(DecodeError::FilterMismatch {
             event: event_name,
@@ -580,11 +1009,13 @@ fn match_log_against_yield_candidates(
         });
     };
 
-    let (Some(rule), Some(compiled)) = (rules.yields.get(rule_idx), compiled_rules.get(rule_idx))
-    else {
+    let Some(compiled) = compiled_rules.get(active_idx) else {
         return Ok(None);
     };
-    let Ok(spec) = &compiled.event_spec else {
+    let Some(rule) = rules.yields.get(compiled.rule_idx) else {
+        return Ok(None);
+    };
+    let Some(Ok(spec)) = &compiled.event_spec else {
         return Ok(None);
     };
     let Some(decoded) = cache.view(spec, topics_idx, payload_idx) else {
@@ -738,9 +1169,112 @@ fn resolve_yield_amount(
 
 struct SurplusAccumulator {
     token: AssetId,
+    token_addr: Address,
     min_sum: U256,
     received: U256,
     lowest_log_index: Option<u32>,
+}
+
+fn finalize_surplus(
+    accumulators: impl IntoIterator<Item = SurplusAccumulator>,
+) -> Vec<SwapSurplus> {
+    let mut surplus = Vec::new();
+    for acc in accumulators {
+        if let Some(excess) = acc.received.checked_sub(acc.min_sum)
+            && !excess.is_zero()
+            && let Some(log_index) = acc.lowest_log_index
+        {
+            surplus.push(SwapSurplus {
+                token: acc.token,
+                amount: excess,
+                log_index,
+            });
+        }
+    }
+    surplus
+}
+
+fn decode_surplus_small(
+    rules: &ReceiptRules,
+    logs: &[DecodableLog],
+    holder: Address,
+    swap_senders: &BTreeSet<Address>,
+    booked_log_indices: &BookedLogIndices,
+) -> Result<Vec<SwapSurplus>, DecodeError> {
+    let mut min_sums: SmallVec<[(AssetId, U256); 4]> = SmallVec::new();
+    for out in &rules.outputs {
+        if out.to != holder {
+            return Err(DecodeError::OutputRecipientMismatch {
+                expected: holder,
+                actual: out.to,
+            });
+        }
+        if let Some((_, sum)) = min_sums.iter_mut().find(|(t, _)| *t == out.token) {
+            *sum = sum
+                .checked_add(out.enforced_min)
+                .ok_or(DecodeError::AmountOverflow { token: out.token })?;
+        } else {
+            min_sums.push((out.token, out.enforced_min));
+        }
+    }
+    if min_sums.len() > 1 {
+        min_sums.sort_unstable_by_key(|(token, _)| *token);
+    }
+
+    let mut accumulators: SmallVec<[SurplusAccumulator; 4]> = SmallVec::new();
+    for (token, min_sum) in min_sums {
+        if let AssetKind::Erc20(token_addr) = token.kind {
+            accumulators.push(SurplusAccumulator {
+                token,
+                token_addr,
+                min_sum,
+                received: U256::ZERO,
+                lowest_log_index: None,
+            });
+        }
+    }
+    if accumulators.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    for log in logs {
+        if !accumulators.iter().any(|acc| acc.token_addr == log.address) {
+            continue;
+        }
+        if booked_log_indices.contains(log.log_index) {
+            continue;
+        }
+        let [t0, t1, t2] = log.topics.as_slice() else {
+            continue;
+        };
+        if *t0 != TRANSFER_TOPIC || log.data.len() != 32 {
+            continue;
+        }
+        let Some(from) = decode_topic_address(*t1) else {
+            continue;
+        };
+        let Some(to) = decode_topic_address(*t2) else {
+            continue;
+        };
+        if to != holder || !swap_senders.contains(&from) {
+            continue;
+        }
+        let value = U256::from_be_slice(log.data.as_ref());
+        for acc in &mut accumulators {
+            if acc.token_addr == log.address {
+                acc.received = acc
+                    .received
+                    .checked_add(value)
+                    .ok_or(DecodeError::AmountOverflow { token: acc.token })?;
+                acc.lowest_log_index = Some(
+                    acc.lowest_log_index
+                        .map_or(log.log_index, |prev| prev.min(log.log_index)),
+                );
+            }
+        }
+    }
+
+    Ok(finalize_surplus(accumulators))
 }
 
 fn decode_surplus(
@@ -748,10 +1282,13 @@ fn decode_surplus(
     logs: &[DecodableLog],
     holder: Address,
     swap_senders: &BTreeSet<Address>,
-    booked_log_indices: &BTreeSet<u32>,
+    booked_log_indices: &BookedLogIndices,
 ) -> Result<Vec<SwapSurplus>, DecodeError> {
     if rules.outputs.is_empty() {
         return Ok(Vec::new());
+    }
+    if rules.outputs.len() <= 4 {
+        return decode_surplus_small(rules, logs, holder, swap_senders, booked_log_indices);
     }
 
     let mut min_by_token: BTreeMap<AssetId, U256> = BTreeMap::new();
@@ -778,6 +1315,7 @@ fn decode_surplus(
         let acc_idx = accumulators.len();
         accumulators.push(SurplusAccumulator {
             token,
+            token_addr,
             min_sum,
             received: U256::ZERO,
             lowest_log_index: None,
@@ -793,7 +1331,7 @@ fn decode_surplus(
         let Some(acc_indices) = by_token_addr.get(&log.address) else {
             continue;
         };
-        if booked_log_indices.contains(&log.log_index) {
+        if booked_log_indices.contains(log.log_index) {
             continue;
         }
         let [t0, t1, t2] = log.topics.as_slice() else {
@@ -826,21 +1364,7 @@ fn decode_surplus(
         }
     }
 
-    let mut surplus = Vec::new();
-    for acc in accumulators {
-        if let Some(excess) = acc.received.checked_sub(acc.min_sum)
-            && !excess.is_zero()
-            && let Some(log_index) = acc.lowest_log_index
-        {
-            surplus.push(SwapSurplus {
-                token: acc.token,
-                amount: excess,
-                log_index,
-            });
-        }
-    }
-
-    Ok(surplus)
+    Ok(finalize_surplus(accumulators))
 }
 
 fn copy_resource_address(
@@ -858,11 +1382,23 @@ fn copy_resource_address(
 // Pure Solidity ABI event & tuple decoder (zero dyn, zero unsafe, checked math)
 // ============================================================================
 
+fn insert_field_index<'a>(
+    field_index: &mut SmallVec<[(&'a str, FieldLoc); 6]>,
+    name: &'a str,
+    loc: FieldLoc,
+) {
+    if let Some((_, existing)) = field_index.iter_mut().find(|(k, _)| *k == name) {
+        *existing = loc;
+    } else {
+        field_index.push((name, loc));
+    }
+}
+
 fn compile_event_spec(event: &Event) -> Result<CompiledEventSpec<'_>, String> {
-    let mut indexed_types = Vec::new();
-    let mut indexed_names: Vec<&str> = Vec::new();
-    let mut non_indexed_types = Vec::new();
-    let mut non_indexed_names: Vec<&str> = Vec::new();
+    let mut indexed_types: SmallVec<[SolType; 4]> = SmallVec::new();
+    let mut indexed_names: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut non_indexed_types: SmallVec<[SolType; 4]> = SmallVec::new();
+    let mut non_indexed_names: SmallVec<[&str; 4]> = SmallVec::new();
 
     for param in &event.inputs {
         let sol_ty = parse_event_param_type(param)?;
@@ -880,12 +1416,12 @@ fn compile_event_spec(event: &Event) -> Result<CompiledEventSpec<'_>, String> {
         .checked_add(1)
         .ok_or_else(|| String::from("topic count overflow"))?;
 
-    let mut field_index: BTreeMap<&str, FieldLoc> = BTreeMap::new();
+    let mut field_index: SmallVec<[(&str, FieldLoc); 6]> = SmallVec::new();
     for (idx, name) in indexed_names.into_iter().enumerate() {
-        field_index.insert(name, FieldLoc::Indexed(idx));
+        insert_field_index(&mut field_index, name, FieldLoc::Indexed(idx));
     }
     for (idx, name) in non_indexed_names.into_iter().enumerate() {
-        field_index.insert(name, FieldLoc::Data(idx));
+        insert_field_index(&mut field_index, name, FieldLoc::Data(idx));
     }
 
     Ok(CompiledEventSpec {
@@ -900,7 +1436,7 @@ fn decode_log_indexed_topics(
     log: &DecodableLog,
     event_name: &str,
     spec: &CompiledEventSpec<'_>,
-) -> Result<Vec<AbiValue>, DecodeError> {
+) -> Result<SmallVec<[AbiValue; 4]>, DecodeError> {
     let fail = |reason: &str| DecodeError::EventDecodeFailed {
         event: String::from(event_name),
         log_index: log.log_index,
@@ -909,7 +1445,7 @@ fn decode_log_indexed_topics(
     if log.topics.len() != spec.expected_topics {
         return Err(fail("topic count does not match event ABI"));
     }
-    let mut values = Vec::with_capacity(spec.indexed_types.len());
+    let mut values: SmallVec<[AbiValue; 4]> = SmallVec::with_capacity(spec.indexed_types.len());
     let mut topic_idx: usize = 1;
     for sol_ty in &spec.indexed_types {
         let topic = log
@@ -930,7 +1466,8 @@ fn decode_log_non_indexed_data(
     log: &DecodableLog,
     event_name: &str,
     spec: &CompiledEventSpec<'_>,
-) -> Result<Vec<AbiValue>, DecodeError> {
+    needed_mask: NeededDataMask,
+) -> Result<SmallVec<[DecodedSlot; 4]>, DecodeError> {
     let fail = |reason: &str| DecodeError::EventDecodeFailed {
         event: String::from(event_name),
         log_index: log.log_index,
@@ -940,16 +1477,26 @@ fn decode_log_non_indexed_data(
         if !log.data.is_empty() {
             return Err(fail("unexpected non-empty data for fully indexed event"));
         }
-        return Ok(Vec::new());
+        return Ok(SmallVec::new());
     }
-    decode_non_indexed_tuple(log.data.as_ref(), &spec.non_indexed_types).map_err(|r| fail(&r))
+    decode_non_indexed_tuple(log.data.as_ref(), &spec.non_indexed_types, needed_mask)
+        .map_err(|r| fail(&r))
 }
 
-fn decode_non_indexed_tuple(data: &[u8], types: &[SolType]) -> Result<Vec<AbiValue>, String> {
+fn decode_non_indexed_tuple(
+    data: &[u8],
+    types: &[SolType],
+    needed_mask: NeededDataMask,
+) -> Result<SmallVec<[DecodedSlot; 4]>, String> {
     let mut head_offset: usize = 0;
-    let mut out = Vec::with_capacity(types.len());
-    for ty in types {
-        let value = decode_head_item(data, head_offset, ty, 1)?;
+    let mut out: SmallVec<[DecodedSlot; 4]> = SmallVec::with_capacity(types.len());
+    for (idx, ty) in types.iter().enumerate() {
+        let slot = if needed_mask.is_needed(idx) {
+            DecodedSlot::Value(decode_head_item(data, head_offset, ty, 1)?)
+        } else {
+            validate_head_item(data, head_offset, ty, 1)?;
+            DecodedSlot::Validated
+        };
         let words = ty
             .static_word_count()
             .ok_or_else(|| String::from("ABI head size overflow"))?;
@@ -959,13 +1506,20 @@ fn decode_non_indexed_tuple(data: &[u8], types: &[SolType]) -> Result<Vec<AbiVal
         head_offset = head_offset
             .checked_add(advance)
             .ok_or_else(|| String::from("ABI head offset overflow"))?;
-        out.push(value);
+        out.push(slot);
     }
     Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum SolType {
+struct SolType {
+    kind: SolTypeKind,
+    dynamic: bool,
+    static_words: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SolTypeKind {
     Bool,
     Address,
     Uint(u16),
@@ -973,40 +1527,63 @@ enum SolType {
     FixedBytes(u8),
     Bytes,
     Text,
-    FixedArray(Box<Self>, usize),
-    Array(Box<Self>),
-    Tuple(Vec<(Option<String>, Self)>),
+    FixedArray(Box<SolType>, usize),
+    Array(Box<SolType>),
+    Tuple(Vec<(Option<String>, SolType)>),
 }
 
 impl SolType {
-    fn is_dynamic(&self) -> bool {
-        match self {
-            Self::Bool | Self::Address | Self::Uint(_) | Self::Int(_) | Self::FixedBytes(_) => {
-                false
-            }
-            Self::Bytes | Self::Text | Self::Array(_) => true,
-            Self::FixedArray(inner, len) => *len > 0 && inner.is_dynamic(),
-            Self::Tuple(elems) => elems.iter().any(|(_, ty)| ty.is_dynamic()),
+    fn from_kind(kind: SolTypeKind) -> Self {
+        let dynamic = match &kind {
+            SolTypeKind::Bool
+            | SolTypeKind::Address
+            | SolTypeKind::Uint(_)
+            | SolTypeKind::Int(_)
+            | SolTypeKind::FixedBytes(_) => false,
+            SolTypeKind::Bytes | SolTypeKind::Text | SolTypeKind::Array(_) => true,
+            SolTypeKind::FixedArray(inner, len) => *len > 0 && inner.dynamic,
+            SolTypeKind::Tuple(elems) => elems.iter().any(|(_, ty)| ty.dynamic),
+        };
+        let static_words = if dynamic {
+            Some(1)
+        } else {
+            compute_static_words(&kind)
+        };
+        Self {
+            kind,
+            dynamic,
+            static_words,
         }
     }
 
-    fn static_word_count(&self) -> Option<usize> {
-        if self.is_dynamic() {
-            return Some(1);
-        }
-        match self {
-            Self::Bool | Self::Address | Self::Uint(_) | Self::Int(_) | Self::FixedBytes(_) => {
-                Some(1)
+    #[inline]
+    const fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    #[inline]
+    const fn static_word_count(&self) -> Option<usize> {
+        self.static_words
+    }
+}
+
+fn compute_static_words(kind: &SolTypeKind) -> Option<usize> {
+    match kind {
+        SolTypeKind::Bool
+        | SolTypeKind::Address
+        | SolTypeKind::Uint(_)
+        | SolTypeKind::Int(_)
+        | SolTypeKind::FixedBytes(_)
+        | SolTypeKind::Bytes
+        | SolTypeKind::Text
+        | SolTypeKind::Array(_) => Some(1),
+        SolTypeKind::FixedArray(inner, len) => inner.static_words?.checked_mul(*len),
+        SolTypeKind::Tuple(elems) => {
+            let mut total: usize = 0;
+            for (_, ty) in elems {
+                total = total.checked_add(ty.static_words?)?;
             }
-            Self::FixedArray(inner, len) => inner.static_word_count()?.checked_mul(*len),
-            Self::Tuple(elems) => {
-                let mut total: usize = 0;
-                for (_, ty) in elems {
-                    total = total.checked_add(ty.static_word_count()?)?;
-                }
-                Some(total)
-            }
-            Self::Bytes | Self::Text | Self::Array(_) => Some(1),
+            Some(total)
         }
     }
 }
@@ -1029,30 +1606,39 @@ fn parse_sol_type(ty: &str, components: &[Param], depth: u8) -> Result<SolType, 
 
     if let Some(base) = ty.strip_suffix("[]") {
         let inner = parse_sol_type(base, components, next_depth)?;
-        return Ok(SolType::Array(Box::new(inner)));
+        return Ok(SolType::from_kind(SolTypeKind::Array(Box::new(inner))));
     }
     if let Some(open) = ty.rfind('[')
         && ty.ends_with(']')
     {
-        let base = &ty[..open];
-        let len_str = &ty[open.checked_add(1).ok_or_else(|| String::from("slice"))?
-            ..ty.len()
-                .checked_sub(1)
-                .ok_or_else(|| String::from("slice"))?];
+        let base = ty
+            .get(..open)
+            .ok_or_else(|| String::from("invalid fixed array slice"))?;
+        let start = open.checked_add(1).ok_or_else(|| String::from("slice"))?;
+        let end = ty
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| String::from("slice"))?;
+        let len_str = ty
+            .get(start..end)
+            .ok_or_else(|| String::from("invalid fixed array slice"))?;
         let len = len_str
             .parse::<usize>()
             .map_err(|_| String::from("invalid fixed array length"))?;
         let inner = parse_sol_type(base, components, next_depth)?;
-        return Ok(SolType::FixedArray(Box::new(inner), len));
+        return Ok(SolType::from_kind(SolTypeKind::FixedArray(
+            Box::new(inner),
+            len,
+        )));
     }
 
-    match ty {
-        "bool" => Ok(SolType::Bool),
-        "address" => Ok(SolType::Address),
-        "bytes" => Ok(SolType::Bytes),
-        "string" => Ok(SolType::Text),
-        "uint" => Ok(SolType::Uint(256)),
-        "int" => Ok(SolType::Int(256)),
+    let kind = match ty {
+        "bool" => SolTypeKind::Bool,
+        "address" => SolTypeKind::Address,
+        "bytes" => SolTypeKind::Bytes,
+        "string" => SolTypeKind::Text,
+        "uint" => SolTypeKind::Uint(256),
+        "int" => SolTypeKind::Int(256),
         "tuple" => {
             let mut out = Vec::with_capacity(components.len());
             for comp in components {
@@ -1064,53 +1650,56 @@ fn parse_sol_type(ty: &str, components: &[Param], depth: u8) -> Result<SolType, 
                 };
                 out.push((name, comp_ty));
             }
-            Ok(SolType::Tuple(out))
+            SolTypeKind::Tuple(out)
         }
-        other => {
-            if let Some(bits_str) = other.strip_prefix("uint") {
-                let bits = bits_str
-                    .parse::<u16>()
-                    .map_err(|_| String::from("invalid uint width"))?;
-                if bits == 0 || bits > 256 || bits % 8 != 0 {
-                    return Err(String::from("invalid uint bit width"));
-                }
-                return Ok(SolType::Uint(bits));
-            }
-            if let Some(bits_str) = other.strip_prefix("int") {
-                let bits = bits_str
-                    .parse::<u16>()
-                    .map_err(|_| String::from("invalid int width"))?;
-                if bits == 0 || bits > 256 || bits % 8 != 0 {
-                    return Err(String::from("invalid int bit width"));
-                }
-                return Ok(SolType::Int(bits));
-            }
-            if let Some(len_str) = other.strip_prefix("bytes") {
-                let size = len_str
-                    .parse::<u8>()
-                    .map_err(|_| String::from("invalid bytesN width"))?;
-                if size == 0 || size > 32 {
-                    return Err(String::from("invalid bytesN byte width"));
-                }
-                return Ok(SolType::FixedBytes(size));
-            }
-            Err(format!("unsupported Solidity ABI type `{other}`"))
+        other => parse_scalar_width_kind(other)?,
+    };
+    Ok(SolType::from_kind(kind))
+}
+
+fn parse_scalar_width_kind(other: &str) -> Result<SolTypeKind, String> {
+    if let Some(bits_str) = other.strip_prefix("uint") {
+        let bits = bits_str
+            .parse::<u16>()
+            .map_err(|_| String::from("invalid uint width"))?;
+        if bits == 0 || bits > 256 || bits % 8 != 0 {
+            return Err(String::from("invalid uint bit width"));
         }
+        return Ok(SolTypeKind::Uint(bits));
     }
+    if let Some(bits_str) = other.strip_prefix("int") {
+        let bits = bits_str
+            .parse::<u16>()
+            .map_err(|_| String::from("invalid int width"))?;
+        if bits == 0 || bits > 256 || bits % 8 != 0 {
+            return Err(String::from("invalid int bit width"));
+        }
+        return Ok(SolTypeKind::Int(bits));
+    }
+    if let Some(len_str) = other.strip_prefix("bytes") {
+        let size = len_str
+            .parse::<u8>()
+            .map_err(|_| String::from("invalid bytesN width"))?;
+        if size == 0 || size > 32 {
+            return Err(String::from("invalid bytesN byte width"));
+        }
+        return Ok(SolTypeKind::FixedBytes(size));
+    }
+    Err(format!("unsupported Solidity ABI type `{other}`"))
 }
 
 fn decode_indexed_topic(topic: B256, sol_ty: &SolType) -> Result<AbiValue, String> {
-    match sol_ty {
-        SolType::Bool
-        | SolType::Address
-        | SolType::Uint(_)
-        | SolType::Int(_)
-        | SolType::FixedBytes(_) => decode_static_word(topic.0, sol_ty),
-        SolType::Bytes
-        | SolType::Text
-        | SolType::Array(_)
-        | SolType::FixedArray(_, _)
-        | SolType::Tuple(_) => Ok(AbiValue::FixedBytes(topic, 32)),
+    match sol_ty.kind {
+        SolTypeKind::Bool
+        | SolTypeKind::Address
+        | SolTypeKind::Uint(_)
+        | SolTypeKind::Int(_)
+        | SolTypeKind::FixedBytes(_) => decode_static_word(topic.0, sol_ty),
+        SolTypeKind::Bytes
+        | SolTypeKind::Text
+        | SolTypeKind::Array(_)
+        | SolTypeKind::FixedArray(_, _)
+        | SolTypeKind::Tuple(_) => Ok(AbiValue::FixedBytes(topic, 32)),
     }
 }
 
@@ -1123,23 +1712,23 @@ fn decode_topic_address(topic: B256) -> Option<Address> {
 }
 
 fn decode_static_word(word: [u8; 32], sol_ty: &SolType) -> Result<AbiValue, String> {
-    match sol_ty {
-        SolType::Bool => {
+    match sol_ty.kind {
+        SolTypeKind::Bool => {
             if word[..31].iter().any(|&b| b != 0) || word[31] > 1 {
                 return Err(String::from("invalid ABI bool word"));
             }
             Ok(AbiValue::Bool(word[31] == 1))
         }
-        SolType::Address => {
+        SolTypeKind::Address => {
             if word[..12].iter().any(|&b| b != 0) {
                 return Err(String::from("dirty upper bytes in ABI address word"));
             }
             Ok(AbiValue::Address(Address::from_slice(&word[12..32])))
         }
-        SolType::Uint(bits) => {
+        SolTypeKind::Uint(bits) => {
             let val = U256::from_be_bytes(word);
-            if *bits < 256 {
-                let shift = usize::from(*bits);
+            if bits < 256 {
+                let shift = usize::from(bits);
                 let max = U256::ONE
                     .checked_shl(shift)
                     .and_then(|v| v.checked_sub(U256::ONE))
@@ -1148,13 +1737,13 @@ fn decode_static_word(word: [u8; 32], sol_ty: &SolType) -> Result<AbiValue, Stri
                     return Err(String::from("ABI uint value exceeds declared bit width"));
                 }
             }
-            Ok(AbiValue::Uint(val, *bits))
+            Ok(AbiValue::Uint(val, bits))
         }
-        SolType::Int(bits) => {
+        SolTypeKind::Int(bits) => {
             let raw = U256::from_be_bytes(word);
             let signed = I256::from_raw(raw);
-            if *bits < 256 {
-                let byte_width = usize::from(*bits) / 8;
+            if bits < 256 {
+                let byte_width = usize::from(bits) / 8;
                 let pad_len = 32_usize
                     .checked_sub(byte_width)
                     .ok_or_else(|| String::from("int width overflow"))?;
@@ -1170,17 +1759,17 @@ fn decode_static_word(word: [u8; 32], sol_ty: &SolType) -> Result<AbiValue, Stri
                     return Err(String::from("ABI int word not properly sign-extended"));
                 }
             }
-            Ok(AbiValue::Int(signed, *bits))
+            Ok(AbiValue::Int(signed, bits))
         }
-        SolType::FixedBytes(size) => {
-            let size_usize = usize::from(*size);
+        SolTypeKind::FixedBytes(size) => {
+            let size_usize = usize::from(size);
             let trailing = word
                 .get(size_usize..)
                 .ok_or_else(|| String::from("bytesN size out of bounds"))?;
             if trailing.iter().any(|&b| b != 0) {
                 return Err(String::from("dirty trailing bytes in ABI bytesN word"));
             }
-            Ok(AbiValue::FixedBytes(B256::from(word), *size))
+            Ok(AbiValue::FixedBytes(B256::from(word), size))
         }
         _ => Err(String::from("expected static scalar ABI type")),
     }
@@ -1253,8 +1842,8 @@ fn decode_head_item(
     let tail = data
         .get(tail_offset..)
         .ok_or_else(|| String::from("ABI dynamic offset out of bounds"))?;
-    match ty {
-        SolType::Bytes => {
+    match &ty.kind {
+        SolTypeKind::Bytes => {
             let len = read_usize_word(tail, 0)?;
             let end = 32_usize
                 .checked_add(len)
@@ -1264,7 +1853,7 @@ fn decode_head_item(
                 .ok_or_else(|| String::from("ABI bytes truncated"))?;
             Ok(AbiValue::Bytes(Bytes::copy_from_slice(bytes)))
         }
-        SolType::Text => {
+        SolTypeKind::Text => {
             let len = read_usize_word(tail, 0)?;
             let end = 32_usize
                 .checked_add(len)
@@ -1276,22 +1865,22 @@ fn decode_head_item(
                 .map_err(|_| String::from("ABI string is not valid UTF-8"))?;
             Ok(AbiValue::Text(String::from(text)))
         }
-        SolType::Array(inner) => {
+        SolTypeKind::Array(inner) => {
             let len = read_usize_word(tail, 0)?;
             let body = tail
                 .get(32..)
                 .ok_or_else(|| String::from("ABI array body truncated"))?;
             decode_array_body(body, inner, len, next_depth)
         }
-        SolType::FixedArray(inner, len) => decode_array_body(tail, inner, *len, next_depth),
-        SolType::Tuple(elems) => Ok(AbiValue::Tuple(decode_tuple_slice(
+        SolTypeKind::FixedArray(inner, len) => decode_array_body(tail, inner, *len, next_depth),
+        SolTypeKind::Tuple(elems) => Ok(AbiValue::Tuple(decode_tuple_slice(
             tail, elems, next_depth,
         )?)),
-        SolType::Bool
-        | SolType::Address
-        | SolType::Uint(_)
-        | SolType::Int(_)
-        | SolType::FixedBytes(_) => Err(String::from("scalar type cannot be dynamic")),
+        SolTypeKind::Bool
+        | SolTypeKind::Address
+        | SolTypeKind::Uint(_)
+        | SolTypeKind::Int(_)
+        | SolTypeKind::FixedBytes(_) => Err(String::from("scalar type cannot be dynamic")),
     }
 }
 
@@ -1307,31 +1896,192 @@ fn decode_static_at(
     let next_depth = depth
         .checked_add(1)
         .ok_or_else(|| String::from("depth overflow"))?;
-    match ty {
-        SolType::Bool
-        | SolType::Address
-        | SolType::Uint(_)
-        | SolType::Int(_)
-        | SolType::FixedBytes(_) => {
+    match &ty.kind {
+        SolTypeKind::Bool
+        | SolTypeKind::Address
+        | SolTypeKind::Uint(_)
+        | SolTypeKind::Int(_)
+        | SolTypeKind::FixedBytes(_) => {
             let word = read_word(data, offset)?;
             decode_static_word(word, ty)
         }
-        SolType::FixedArray(inner, len) => {
+        SolTypeKind::FixedArray(inner, len) => {
             let sub = data
                 .get(offset..)
                 .ok_or_else(|| String::from("ABI fixed array out of bounds"))?;
             decode_array_body(sub, inner, *len, next_depth)
         }
-        SolType::Tuple(elems) => {
+        SolTypeKind::Tuple(elems) => {
             let sub = data
                 .get(offset..)
                 .ok_or_else(|| String::from("ABI static tuple out of bounds"))?;
             Ok(AbiValue::Tuple(decode_tuple_slice(sub, elems, next_depth)?))
         }
-        SolType::Bytes | SolType::Text | SolType::Array(_) => {
+        SolTypeKind::Bytes | SolTypeKind::Text | SolTypeKind::Array(_) => {
             Err(String::from("dynamic type decoded as static"))
         }
     }
+}
+
+fn validate_tuple_slice(
+    data: &[u8],
+    elems: &[(Option<String>, SolType)],
+    depth: u8,
+) -> Result<(), String> {
+    if depth >= MAX_ABI_DEPTH {
+        return Err(String::from("ABI decode depth limit exceeded"));
+    }
+    let next_depth = depth
+        .checked_add(1)
+        .ok_or_else(|| String::from("depth overflow"))?;
+    let mut head_offset: usize = 0;
+
+    for (_, ty) in elems {
+        validate_head_item(data, head_offset, ty, next_depth)?;
+        let words = ty
+            .static_word_count()
+            .ok_or_else(|| String::from("ABI head size overflow"))?;
+        let advance = words
+            .checked_mul(32)
+            .ok_or_else(|| String::from("ABI head byte size overflow"))?;
+        head_offset = head_offset
+            .checked_add(advance)
+            .ok_or_else(|| String::from("ABI head offset overflow"))?;
+    }
+    Ok(())
+}
+
+fn validate_head_item(
+    data: &[u8],
+    head_offset: usize,
+    ty: &SolType,
+    depth: u8,
+) -> Result<(), String> {
+    if depth >= MAX_ABI_DEPTH {
+        return Err(String::from("ABI decode depth limit exceeded"));
+    }
+    let next_depth = depth
+        .checked_add(1)
+        .ok_or_else(|| String::from("depth overflow"))?;
+    if !ty.is_dynamic() {
+        return validate_static_at(data, head_offset, ty, next_depth);
+    }
+    let tail_offset = read_usize_word(data, head_offset)?;
+    let tail = data
+        .get(tail_offset..)
+        .ok_or_else(|| String::from("ABI dynamic offset out of bounds"))?;
+    match &ty.kind {
+        SolTypeKind::Bytes => {
+            let len = read_usize_word(tail, 0)?;
+            let end = 32_usize
+                .checked_add(len)
+                .ok_or_else(|| String::from("bytes length overflow"))?;
+            let _bytes = tail
+                .get(32..end)
+                .ok_or_else(|| String::from("ABI bytes truncated"))?;
+            Ok(())
+        }
+        SolTypeKind::Text => {
+            let len = read_usize_word(tail, 0)?;
+            let end = 32_usize
+                .checked_add(len)
+                .ok_or_else(|| String::from("string length overflow"))?;
+            let raw = tail
+                .get(32..end)
+                .ok_or_else(|| String::from("ABI string truncated"))?;
+            let _text = std::str::from_utf8(raw)
+                .map_err(|_| String::from("ABI string is not valid UTF-8"))?;
+            Ok(())
+        }
+        SolTypeKind::Array(inner) => {
+            let len = read_usize_word(tail, 0)?;
+            let body = tail
+                .get(32..)
+                .ok_or_else(|| String::from("ABI array body truncated"))?;
+            validate_array_body(body, inner, len, next_depth)
+        }
+        SolTypeKind::FixedArray(inner, len) => validate_array_body(tail, inner, *len, next_depth),
+        SolTypeKind::Tuple(elems) => validate_tuple_slice(tail, elems, next_depth),
+        SolTypeKind::Bool
+        | SolTypeKind::Address
+        | SolTypeKind::Uint(_)
+        | SolTypeKind::Int(_)
+        | SolTypeKind::FixedBytes(_) => Err(String::from("scalar type cannot be dynamic")),
+    }
+}
+
+fn validate_static_at(data: &[u8], offset: usize, ty: &SolType, depth: u8) -> Result<(), String> {
+    if depth >= MAX_ABI_DEPTH {
+        return Err(String::from("ABI decode depth limit exceeded"));
+    }
+    let next_depth = depth
+        .checked_add(1)
+        .ok_or_else(|| String::from("depth overflow"))?;
+    match &ty.kind {
+        SolTypeKind::Uint(256) | SolTypeKind::Int(256) | SolTypeKind::FixedBytes(32) => {
+            let end = offset
+                .checked_add(32)
+                .ok_or_else(|| String::from("ABI offset overflow"))?;
+            if end > data.len() {
+                return Err(String::from("ABI data truncated"));
+            }
+            Ok(())
+        }
+        SolTypeKind::Bool
+        | SolTypeKind::Address
+        | SolTypeKind::Uint(_)
+        | SolTypeKind::Int(_)
+        | SolTypeKind::FixedBytes(_) => {
+            let word = read_word(data, offset)?;
+            let _ = decode_static_word(word, ty)?;
+            Ok(())
+        }
+        SolTypeKind::FixedArray(inner, len) => {
+            let sub = data
+                .get(offset..)
+                .ok_or_else(|| String::from("ABI fixed array out of bounds"))?;
+            validate_array_body(sub, inner, *len, next_depth)
+        }
+        SolTypeKind::Tuple(elems) => {
+            let sub = data
+                .get(offset..)
+                .ok_or_else(|| String::from("ABI static tuple out of bounds"))?;
+            validate_tuple_slice(sub, elems, next_depth)
+        }
+        SolTypeKind::Bytes | SolTypeKind::Text | SolTypeKind::Array(_) => {
+            Err(String::from("dynamic type decoded as static"))
+        }
+    }
+}
+
+fn validate_array_body(body: &[u8], inner: &SolType, len: usize, depth: u8) -> Result<(), String> {
+    if depth >= MAX_ABI_DEPTH {
+        return Err(String::from("ABI decode depth limit exceeded"));
+    }
+    let elem_words = inner
+        .static_word_count()
+        .ok_or_else(|| String::from("array element size overflow"))?;
+    let elem_stride = elem_words
+        .checked_mul(32)
+        .ok_or_else(|| String::from("array element stride overflow"))?;
+    let total_head = len
+        .checked_mul(elem_stride)
+        .ok_or_else(|| String::from("array head size overflow"))?;
+    if total_head > body.len() {
+        return Err(String::from("ABI array truncated"));
+    }
+
+    let next_depth = depth
+        .checked_add(1)
+        .ok_or_else(|| String::from("depth overflow"))?;
+    let mut head_offset: usize = 0;
+    for _ in 0..len {
+        validate_head_item(body, head_offset, inner, next_depth)?;
+        head_offset = head_offset
+            .checked_add(elem_stride)
+            .ok_or_else(|| String::from("array head offset overflow"))?;
+    }
+    Ok(())
 }
 
 fn decode_array_body(
@@ -1940,5 +2690,421 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn encode_complex_tuple_array_data(amount: U256, tuple_count: usize) -> Vec<u8> {
+        // Non-indexed: (uint256 amount, (address,uint256,bytes32,uint128)[] items)
+        let cap = 96_usize.saturating_add(tuple_count.saturating_mul(128));
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_slice(&amount.to_be_bytes::<32>());
+        buf.extend_from_slice(&U256::from(64_u64).to_be_bytes::<32>());
+        buf.extend_from_slice(&U256::from(tuple_count).to_be_bytes::<32>());
+        for i in 0..tuple_count {
+            let mut addr_word = [0_u8; 32];
+            addr_word[31] = u8::try_from(i & 0xff).unwrap_or(0);
+            buf.extend_from_slice(&addr_word);
+            buf.extend_from_slice(&U256::from(i.saturating_mul(17)).to_be_bytes::<32>());
+            buf.extend_from_slice(
+                B256::repeat_byte(u8::try_from(i & 0xff).unwrap_or(0)).as_slice(),
+            );
+            buf.extend_from_slice(&U256::from(i.saturating_add(1)).to_be_bytes::<32>());
+        }
+        buf
+    }
+
+    #[test]
+    fn receipt_decode_rejects_anonymous_event_even_when_unmatched_or_empty_logs() {
+        let mut anon_ev = Event::parse("event SecretYield(uint256 amount)").expect("valid");
+        anon_ev.anonymous = true;
+        let rules = ReceiptRules {
+            binds: None,
+            yields: vec![YieldRule {
+                source: ResourceAddress::new("anon_pos", None).expect("valid"),
+                policy: None,
+                emitters: BTreeMap::from([(GAUGE, GAUGE)]),
+                event: anon_ev,
+                filter: Vec::new(),
+                asset_field: None,
+                amount_field: String::from("amount"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            }],
+            outputs: Vec::new(),
+        };
+
+        let err_empty = decode_logs(Chain::Base, &rules, &[], HOLDER, &BTreeSet::new())
+            .expect_err("anonymous event must fail even with empty logs");
+        assert_eq!(
+            err_empty,
+            DecodeError::AnonymousEvent {
+                event: String::from("SecretYield"),
+            }
+        );
+
+        let unrelated_log = erc20_transfer_log(REWARD_TOKEN, OTHER, HOLDER, U256::from(10_u64), 1);
+        let err_unmatched = decode_logs(
+            Chain::Base,
+            &rules,
+            &[unrelated_log],
+            HOLDER,
+            &BTreeSet::new(),
+        )
+        .expect_err("anonymous event must fail even when emitter unmatched");
+        assert_eq!(
+            err_unmatched,
+            DecodeError::AnonymousEvent {
+                event: String::from("SecretYield"),
+            }
+        );
+    }
+
+    fn make_complex_claim_rules(
+        event: Event,
+        extra_filter: Option<(String, AbiValue)>,
+    ) -> ReceiptRules {
+        ReceiptRules {
+            binds: None,
+            yields: vec![YieldRule {
+                source: ResourceAddress::new("complex_pos", None).expect("valid"),
+                policy: None,
+                emitters: BTreeMap::from([(GAUGE, GAUGE)]),
+                event,
+                filter: extra_filter.map_or_else(
+                    || vec![(String::from("recipient"), AbiValue::Address(HOLDER))],
+                    |extra| {
+                        vec![
+                            (String::from("recipient"), AbiValue::Address(HOLDER)),
+                            extra,
+                        ]
+                    },
+                ),
+                asset_field: Some(String::from("token")),
+                amount_field: String::from("amount"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            }],
+            outputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn receipt_decode_unreferenced_tuple_array_matches_referenced_and_validates_fail_closed() {
+        let complex_ev = Event::parse(
+            "event ComplexClaim(address indexed recipient, address indexed token, uint256 amount, (address,uint256,bytes32,uint128)[] items)",
+        )
+        .expect("valid event");
+        let topic = complex_ev.selector();
+
+        let small_bytes = encode_complex_tuple_array_data(U256::from(77_000_u64), 1);
+        let expected_items = AbiValue::Array(vec![AbiValue::Tuple(vec![
+            (None, AbiValue::Address(Address::ZERO)),
+            (None, AbiValue::Uint(U256::ZERO, 256)),
+            (None, AbiValue::FixedBytes(B256::repeat_byte(0), 32)),
+            (None, AbiValue::Uint(U256::from(1_u64), 128)),
+        ])]);
+        let small_log = DecodableLog {
+            address: GAUGE,
+            topics: vec![topic, addr_topic(HOLDER), addr_topic(REWARD_TOKEN)],
+            data: Bytes::from(small_bytes),
+            log_index: 2,
+            removed: false,
+        };
+        let unref_rules = make_complex_claim_rules(complex_ev.clone(), None);
+        let ref_rules =
+            make_complex_claim_rules(complex_ev, Some((String::from("items"), expected_items)));
+        let dec_unref = decode_logs(
+            Chain::Base,
+            &unref_rules,
+            std::slice::from_ref(&small_log),
+            HOLDER,
+            &BTreeSet::new(),
+        )
+        .expect("unreferenced decode must succeed");
+        let dec_ref = decode_logs(
+            Chain::Base,
+            &ref_rules,
+            &[small_log],
+            HOLDER,
+            &BTreeSet::new(),
+        )
+        .expect("referenced decode must succeed");
+        assert_eq!(dec_unref, dec_ref);
+
+        let valid_bytes = encode_complex_tuple_array_data(U256::from(77_000_u64), 64);
+        let valid_log = DecodableLog {
+            address: GAUGE,
+            topics: vec![topic, addr_topic(HOLDER), addr_topic(REWARD_TOKEN)],
+            data: Bytes::from(valid_bytes.clone()),
+            log_index: 5,
+            removed: false,
+        };
+        let decoded = decode_logs(
+            Chain::Base,
+            &unref_rules,
+            std::slice::from_ref(&valid_log),
+            HOLDER,
+            &BTreeSet::new(),
+        )
+        .expect("valid 64-element payload must decode");
+        assert_eq!(
+            decoded.proceeds.first().map(|p| p.amount),
+            Some(U256::from(77_000_u64))
+        );
+
+        let mut dirty_addr = valid_bytes.clone();
+        if let Some(b) = dirty_addr.get_mut(96) {
+            *b = 0xff;
+        }
+        let mut bad_uint128 = valid_bytes.clone();
+        if let Some(b) = bad_uint128.get_mut(192) {
+            *b = 0x01;
+        }
+        let truncated = valid_bytes
+            .get(..valid_bytes.len().saturating_sub(32))
+            .expect("slice")
+            .to_vec();
+        for bad_data in [dirty_addr, bad_uint128, truncated] {
+            let bad_log = DecodableLog {
+                data: Bytes::from(bad_data),
+                ..valid_log.clone()
+            };
+            assert!(
+                matches!(
+                    decode_logs(
+                        Chain::Base,
+                        &unref_rules,
+                        &[bad_log],
+                        HOLDER,
+                        &BTreeSet::new()
+                    ),
+                    Err(DecodeError::EventDecodeFailed { log_index: 5, .. })
+                ),
+                "corrupted unreferenced tuple array must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_decode_unreferenced_string_rejects_invalid_utf8_fail_closed() {
+        let str_ev =
+            Event::parse("event NoteClaim(uint256 amount, string memo)").expect("valid event");
+        let mut bad_utf8_data = Vec::new();
+        bad_utf8_data.extend_from_slice(&U256::from(500_u64).to_be_bytes::<32>());
+        bad_utf8_data.extend_from_slice(&U256::from(64_u64).to_be_bytes::<32>());
+        bad_utf8_data.extend_from_slice(&U256::from(2_u64).to_be_bytes::<32>());
+        let mut word = [0_u8; 32];
+        word[0] = 0xff;
+        word[1] = 0xfe;
+        bad_utf8_data.extend_from_slice(&word);
+        let str_rules = ReceiptRules {
+            binds: None,
+            yields: vec![YieldRule {
+                source: ResourceAddress::new("note_pos", None).expect("valid"),
+                policy: None,
+                emitters: BTreeMap::from([(GAUGE, GAUGE)]),
+                event: str_ev.clone(),
+                filter: Vec::new(),
+                asset_field: None,
+                amount_field: String::from("amount"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            }],
+            outputs: Vec::new(),
+        };
+        let bad_utf8_log = DecodableLog {
+            address: GAUGE,
+            topics: vec![str_ev.selector()],
+            data: Bytes::from(bad_utf8_data),
+            log_index: 9,
+            removed: false,
+        };
+        assert!(
+            matches!(
+                decode_logs(
+                    Chain::Base,
+                    &str_rules,
+                    &[bad_utf8_log],
+                    HOLDER,
+                    &BTreeSet::new(),
+                ),
+                Err(DecodeError::EventDecodeFailed { log_index: 9, .. })
+            ),
+            "invalid UTF-8 in unreferenced string field must fail closed"
+        );
+    }
+
+    #[test]
+    fn receipt_decode_single_candidate_erc20_transfer_handles_renamed_fields_and_dirty_topics() {
+        let renamed_transfer =
+            Event::parse("event Transfer(address indexed src, address indexed dst, uint256 wad)")
+                .expect("valid");
+        let single_rules = ReceiptRules {
+            binds: None,
+            yields: vec![YieldRule {
+                source: ResourceAddress::new("single_xfer", None).expect("valid"),
+                policy: None,
+                emitters: BTreeMap::from([(REWARD_TOKEN, GAUGE)]),
+                event: renamed_transfer,
+                filter: vec![
+                    (String::from("src"), AbiValue::Address(GAUGE)),
+                    (String::from("dst"), AbiValue::Address(HOLDER)),
+                ],
+                asset_field: None,
+                amount_field: String::from("wad"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            }],
+            outputs: Vec::new(),
+        };
+        let log_ok = erc20_transfer_log(REWARD_TOKEN, GAUGE, HOLDER, U256::from(420_u64), 3);
+        let decoded_single = decode_logs(
+            Chain::Base,
+            &single_rules,
+            std::slice::from_ref(&log_ok),
+            HOLDER,
+            &BTreeSet::new(),
+        )
+        .expect("renamed single-candidate ERC-20 transfer must succeed");
+        assert_eq!(
+            decoded_single.proceeds.first().map(|p| p.amount),
+            Some(U256::from(420_u64))
+        );
+
+        let mut dirty_topic = addr_topic(GAUGE);
+        dirty_topic.0[0] = 0x01;
+        let bad_topic_log = DecodableLog {
+            address: REWARD_TOKEN,
+            topics: vec![TRANSFER_TOPIC, dirty_topic, addr_topic(HOLDER)],
+            data: u256_data(U256::from(420_u64)),
+            log_index: 4,
+            removed: false,
+        };
+        assert!(
+            matches!(
+                decode_logs(
+                    Chain::Base,
+                    &single_rules,
+                    &[bad_topic_log],
+                    HOLDER,
+                    &BTreeSet::new(),
+                ),
+                Err(DecodeError::EventDecodeFailed { log_index: 4, .. })
+            ),
+            "dirty topic address must fail closed on single-candidate Transfer path"
+        );
+    }
+
+    fn make_transfer_yield_rule(
+        name: &str,
+        token: Address,
+        from: Address,
+        event: Event,
+    ) -> YieldRule {
+        YieldRule {
+            source: ResourceAddress::new(name, None).expect("valid"),
+            policy: None,
+            emitters: BTreeMap::from([(token, from)]),
+            event,
+            filter: vec![
+                (String::from("from"), AbiValue::Address(from)),
+                (String::from("to"), AbiValue::Address(HOLDER)),
+            ],
+            asset_field: None,
+            amount_field: String::from("value"),
+            native_alias: None,
+            program_assets: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn receipt_decode_multi_candidate_transfer_indexed_fanout_and_large_surplus_parity() {
+        let std_transfer =
+            Event::parse("event Transfer(address indexed from, address indexed to, uint256 value)")
+                .expect("valid");
+        let mut yields = vec![
+            make_transfer_yield_rule("xfer_gauge", REWARD_TOKEN, GAUGE, std_transfer.clone()),
+            make_transfer_yield_rule("xfer_pool", REWARD_TOKEN, POOL_A, std_transfer.clone()),
+        ];
+        let mut logs = vec![
+            erc20_transfer_log(REWARD_TOKEN, GAUGE, HOLDER, U256::from(100_u64), 1),
+            erc20_transfer_log(REWARD_TOKEN, POOL_A, HOLDER, U256::from(200_u64), 2),
+        ];
+        for i in 0_u8..5 {
+            let tok = Address::repeat_byte(0xc0_u8.saturating_add(i));
+            yields.push(make_transfer_yield_rule(
+                &format!("fanout_{i}"),
+                tok,
+                MANAGER,
+                std_transfer.clone(),
+            ));
+            let base_idx = 10_u32.saturating_add(u32::from(i).saturating_mul(2));
+            logs.push(erc20_transfer_log(
+                tok,
+                MANAGER,
+                HOLDER,
+                U256::from(50_u64),
+                base_idx,
+            ));
+            logs.push(erc20_transfer_log(
+                tok,
+                MANAGER,
+                HOLDER,
+                U256::from(60_u64),
+                base_idx.saturating_add(1),
+            ));
+        }
+
+        let mut outputs = Vec::new();
+        for i in 0_u8..5 {
+            let tok = Address::repeat_byte(0xd0_u8.saturating_add(i));
+            outputs.push(OutputRule {
+                token: AssetId::erc20(Chain::Base, tok),
+                to: HOLDER,
+                bucket: BucketId(B256::repeat_byte(i.saturating_add(1))),
+                enforced_min: U256::from(100_u64),
+            });
+            logs.push(erc20_transfer_log(
+                tok,
+                ROUTER,
+                HOLDER,
+                U256::from(100_u64.saturating_add(u64::from(i).saturating_add(1))),
+                50_u32.saturating_add(u32::from(i)),
+            ));
+        }
+        outputs.push(OutputRule {
+            token: AssetId::erc20(Chain::Base, REWARD_TOKEN),
+            to: HOLDER,
+            bucket: BucketId(B256::repeat_byte(0x99)),
+            enforced_min: U256::from(50_u64),
+        });
+
+        let rules = ReceiptRules {
+            binds: None,
+            yields,
+            outputs,
+        };
+        let senders = BTreeSet::from([ROUTER, GAUGE]);
+        let decoded = decode_logs(Chain::Base, &rules, &logs, HOLDER, &senders)
+            .expect("indexed fanout + large booked set + large surplus must succeed");
+        assert_eq!(
+            decoded.proceeds.len(),
+            12,
+            "all 12 matched yield logs must book"
+        );
+        assert_eq!(
+            decoded.surplus.len(),
+            5,
+            "only 5 unbooked output tokens yield surplus"
+        );
+        let mut prev_token: Option<AssetId> = None;
+        for entry in &decoded.surplus {
+            if let Some(prev) = prev_token {
+                assert!(
+                    prev < entry.token,
+                    "surplus must stay in ascending AssetId order"
+                );
+            }
+            prev_token = Some(entry.token);
+        }
     }
 }
