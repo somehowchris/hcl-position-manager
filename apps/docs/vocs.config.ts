@@ -24,11 +24,25 @@ const SITE_ORIGIN = (process.env.DOCS_SITE_ORIGIN ?? 'https://somehowchris.githu
   .trim()
   .replace(/\/+$/, '')
 const CANONICAL_PREFIX = `${SITE_ORIGIN}${BASE_PATH}`
+const INCLUDE_LINE_RE = /^\s*(?:\/\/|#)\s*\[!include\s+~\/([^\s\]]+)\]\s*$/
+const SITE_LINK_PREFIX = `](${SITE_ORIGIN}/`
+const CANONICAL_LINK_PREFIX = `](${CANONICAL_PREFIX}/`
+const REL_LINK_RE = BASE_PATH
+  ? new RegExp(
+      `\\]\\(\\/(?!${BASE_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(1)}(?:\\/|$)|\\/)`,
+      'g',
+    )
+  : null
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 function extractRegion(content: string, regionName: string): string {
   const lines = content.split(/\r?\n/)
-  const startRe = new RegExp(`(?://|#)\\s*#region\\s+${regionName}\\b`)
-  const endRe = new RegExp(`(?://|#)\\s*#endregion\\s+${regionName}\\b`)
+  const escaped = escapeRegExp(regionName)
+  const startRe = new RegExp(`(?://|#)\\s*#region\\s+${escaped}\\b`)
+  const endRe = new RegExp(`(?://|#)\\s*#endregion\\s+${escaped}\\b`)
   let inside = false
   const out: string[] = []
   for (const line of lines) {
@@ -46,51 +60,73 @@ function extractRegion(content: string, regionName: string): string {
   return out.length > 0 ? out.join('\n') : content.trimEnd()
 }
 
-function expandIncludeDirectives(markdown: string): string {
+function expandIncludeDirectives(
+  markdown: string,
+  fileCache: Map<string, string>,
+  includeCache: Map<string, string>,
+): string {
+  if (!markdown.includes('[!include')) {
+    return markdown.includes('\r') ? markdown.replaceAll('\r\n', '\n') : markdown
+  }
   const lines = markdown.split(/\r?\n/)
   const out: string[] = []
-  const includeRe = /^\s*(?:\/\/|#)\s*\[!include\s+~\/([^\s\]]+)\]\s*$/
 
   for (const line of lines) {
-    const match = includeRe.exec(line)
+    if (!line.includes('[!include')) {
+      out.push(line)
+      continue
+    }
+    const match = INCLUDE_LINE_RE.exec(line)
     if (!match) {
       out.push(line)
       continue
     }
     const targetSpec = match[1]
-    const colonIdx = targetSpec.lastIndexOf(':')
-    const relFile = colonIdx > 0 ? targetSpec.slice(0, colonIdx) : targetSpec
-    const region = colonIdx > 0 ? targetSpec.slice(colonIdx + 1) : undefined
+    let expanded = includeCache.get(targetSpec)
+    if (expanded === undefined) {
+      const colonIdx = targetSpec.lastIndexOf(':')
+      const relFile = colonIdx > 0 ? targetSpec.slice(0, colonIdx) : targetSpec
+      const region = colonIdx > 0 ? targetSpec.slice(colonIdx + 1) : undefined
 
-    const absFile = path.resolve(DOCS_DIR, relFile)
-    if (fs.existsSync(absFile)) {
-      // Confined as Vocs confines its own includes: the resolved real path (`..`, symlinks)
-      // must stay under docs/, so the Markdown mirrors and llms-full.txt cannot publish a repo
-      // file such as an internal review or the held-out example 04.
-      const realFile = fs.realpathSync(absFile)
-      if (realFile !== DOCS_REAL_DIR && !realFile.startsWith(DOCS_REAL_DIR + path.sep)) {
-        throw new Error(
-          `markdown.output.transform: [!include ~/${targetSpec}] resolves outside ${DOCS_REAL_DIR}: ${realFile}`,
-        )
+      let raw = fileCache.get(relFile)
+      if (raw === undefined) {
+        const absFile = path.resolve(DOCS_DIR, relFile)
+        if (!fs.existsSync(absFile)) {
+          throw new Error(
+            `markdown.output.transform: missing [!include ~/${targetSpec}] target at ${absFile}`,
+          )
+        }
+        // Confined as Vocs confines its own includes: the resolved real path (`..`, symlinks)
+        // must stay under docs/, so the Markdown mirrors and llms-full.txt cannot publish a repo
+        // file such as an internal review or the held-out example 04.
+        const realFile = fs.realpathSync(absFile)
+        if (realFile !== DOCS_REAL_DIR && !realFile.startsWith(DOCS_REAL_DIR + path.sep)) {
+          throw new Error(
+            `markdown.output.transform: [!include ~/${targetSpec}] resolves outside ${DOCS_REAL_DIR}: ${realFile}`,
+          )
+        }
+        raw = fs.readFileSync(realFile, 'utf8')
+        fileCache.set(relFile, raw)
       }
-      const raw = fs.readFileSync(realFile, 'utf8')
-      const expanded = region ? extractRegion(raw, region) : raw.trimEnd()
-      out.push(expanded)
-    } else {
-      throw new Error(`markdown.output.transform: missing [!include ~/${targetSpec}] target at ${absFile}`)
+      expanded = region ? extractRegion(raw, region) : raw.trimEnd()
+      includeCache.set(targetSpec, expanded)
     }
+    out.push(expanded)
   }
 
   return out.join('\n')
 }
 
 function prefixBasePathLinks(markdown: string): string {
-  if (!BASE_PATH) return markdown
-  const escapedBase = BASE_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const relLinkRe = new RegExp(`\\]\\(\\/(?!${escapedBase.slice(1)}(?:\\/|$)|\\/)`, 'g')
-  return markdown
-    .replaceAll(`](${SITE_ORIGIN}/`, `](${CANONICAL_PREFIX}/`)
-    .replace(relLinkRe, `](${CANONICAL_PREFIX}/`)
+  if (!REL_LINK_RE || !markdown.includes('](')) return markdown
+  let result = markdown
+  if (result.includes(SITE_LINK_PREFIX)) {
+    result = result.replaceAll(SITE_LINK_PREFIX, CANONICAL_LINK_PREFIX)
+  }
+  if (result.includes('](/')) {
+    result = result.replace(REL_LINK_RE, CANONICAL_LINK_PREFIX)
+  }
+  return result
 }
 
 export default defineConfig({
@@ -151,10 +187,12 @@ export default defineConfig({
     output: {
       validation: 'fail',
       transform({ index, pages }) {
+        const fileCache = new Map<string, string>()
+        const includeCache = new Map<string, string>()
         const nextPages = Object.fromEntries(
           Object.entries(pages).map(([route, content]) => [
             route,
-            prefixBasePathLinks(expandIncludeDirectives(content)),
+            prefixBasePathLinks(expandIncludeDirectives(content, fileCache, includeCache)),
           ]),
         )
         const nextIndex = prefixBasePathLinks(index)
