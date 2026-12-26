@@ -2446,3 +2446,1633 @@ fn build_delta(
         empty_optional_columns_before: previous_empty_columns(snapshot),
     }))
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtendedDeltaDirection {
+    Forward,
+    Reverse,
+}
+
+#[derive(Clone, Copy)]
+struct ExtendedUntouchedSpan {
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ExtendedBorrowedWrite {
+    row: usize,
+    dst_start: usize,
+    dst_end: usize,
+    delta_idx: usize,
+    new_len_u32: u32,
+}
+
+struct ExtendedPageBatchPlan {
+    old_total: usize,
+    new_total: usize,
+    spans: Vec<ExtendedUntouchedSpan>,
+    writes: Vec<ExtendedBorrowedWrite>,
+}
+
+fn is_contiguous_extended_ranges(ranges: &[RangeU32], total_entries: usize) -> bool {
+    let mut cursor = 0usize;
+    for range in ranges {
+        let Ok(start) = usize::try_from(range.start) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(range.len) else {
+            return false;
+        };
+        if start != cursor {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(len) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == total_entries
+}
+
+fn has_duplicate_extended_pool_ids(deltas: &[ExtendedPoolDelta]) -> bool {
+    if deltas.len() <= 1 {
+        return false;
+    }
+    let mut strictly_asc = true;
+    let mut strictly_desc = true;
+    let mut prev: Option<u32> = None;
+    for delta in deltas {
+        let cur = delta.pool.0;
+        if let Some(p) = prev {
+            if cur <= p {
+                strictly_asc = false;
+            }
+            if cur >= p {
+                strictly_desc = false;
+            }
+        }
+        prev = Some(cur);
+    }
+    if strictly_asc || strictly_desc {
+        return false;
+    }
+    let mut ids: Vec<u32> = Vec::with_capacity(deltas.len());
+    for delta in deltas {
+        ids.push(delta.pool.0);
+    }
+    ids.sort_unstable();
+    ids.windows(2).any(|pair| matches!(pair, [a, b] if a == b))
+}
+
+impl NativeClmmState {
+    fn matches_table(&self, table: &ClmmSoA, row: usize) -> Result<bool, IndexerError> {
+        let range = *table.tick_page_range.get(row).ok_or_else(invalid_row)?;
+        let (ticks, net, gross) = table.ticks.page_with_gross(range).ok_or_else(invalid_row)?;
+        let fee_ppm = *table.fee_ppm.get(row).ok_or_else(invalid_row)?;
+        let sqrt_price = *table.sqrt_price_x96.get(row).ok_or_else(invalid_row)?;
+        let tick = *table.tick.get(row).ok_or_else(invalid_row)?;
+        let liquidity = *table.liquidity.get(row).ok_or_else(invalid_row)?;
+        let tick_spacing = *table.tick_spacing.get(row).ok_or_else(invalid_row)?;
+        let coverage = *table
+            .hydrated_word_bounds
+            .get(row)
+            .ok_or_else(invalid_row)?;
+        let ambient_liq = table.ambient_liq.get(row).copied().unwrap_or_default();
+        let fee_otz_ppm = table.fee_otz_ppm.get(row).copied().unwrap_or(fee_ppm);
+        let protocol_fees = [
+            table
+                .protocol_fee_01_ppm
+                .get(row)
+                .copied()
+                .unwrap_or_default(),
+            table
+                .protocol_fee_10_ppm
+                .get(row)
+                .copied()
+                .unwrap_or_default(),
+        ];
+        let protocol_take = table.protocol_take.get(row).copied().unwrap_or_default();
+
+        if self.sqrt_price != sqrt_price
+            || self.tick != tick
+            || self.liquidity != liquidity
+            || self.ambient_liq != ambient_liq
+            || self.fee_ppm != fee_ppm
+            || self.fee_otz_ppm != fee_otz_ppm
+            || self.protocol_fees != protocol_fees
+            || self.protocol_take != protocol_take
+            || self.tick_spacing != tick_spacing
+            || self.coverage != coverage
+            || ticks.len() != self.ticks.len()
+        {
+            return Ok(false);
+        }
+        Ok(ticks
+            .iter()
+            .zip(net)
+            .zip(gross)
+            .zip(self.ticks.iter())
+            .all(|(((&t, &n), &g), &(et, en, eg))| t == et && n == en && g == eg))
+    }
+
+    fn write_scalars(&self, table: &mut ClmmSoA, row: usize) -> Result<(), IndexerError> {
+        *table.sqrt_price_x96.get_mut(row).ok_or_else(invalid_row)? = self.sqrt_price;
+        *table.tick.get_mut(row).ok_or_else(invalid_row)? = self.tick;
+        *table.liquidity.get_mut(row).ok_or_else(invalid_row)? = self.liquidity;
+        *table.fee_ppm.get_mut(row).ok_or_else(invalid_row)? = self.fee_ppm;
+        let rows = table.pool_ids.len();
+        write_optional(
+            &mut table.protocol_fee_01_ppm,
+            rows,
+            row,
+            self.protocol_fees[0],
+        )?;
+        write_optional(
+            &mut table.protocol_fee_10_ppm,
+            rows,
+            row,
+            self.protocol_fees[1],
+        )?;
+        write_optional(&mut table.protocol_take, rows, row, self.protocol_take)?;
+        if let Some(fee) = table.fee_otz_ppm.get_mut(row) {
+            *fee = self.fee_otz_ppm;
+        }
+        if let Some(liquidity) = table.ambient_liq.get_mut(row) {
+            *liquidity = self.ambient_liq;
+        }
+        *table.tick_spacing.get_mut(row).ok_or_else(invalid_row)? = self.tick_spacing;
+        if let Some(spacing) = table.tick_spacing_ext.get_mut(row) {
+            *spacing = u32::try_from(self.tick_spacing).map_err(|_| invalid_row())?;
+        }
+        *table
+            .hydrated_word_bounds
+            .get_mut(row)
+            .ok_or_else(invalid_row)? = self.coverage;
+        Ok(())
+    }
+}
+
+fn overwrite_clmm_ticks_same_len(
+    table: &mut ClmmSoA,
+    row: usize,
+    replacement: &[(i32, i128, u128)],
+) -> Result<(), IndexerError> {
+    let range = *table.tick_page_range.get(row).ok_or_else(invalid_row)?;
+    let std::ops::Range { start, end } = flat_range(range)?;
+    let ticks = table
+        .ticks
+        .tick_idx
+        .get_mut(start..end)
+        .filter(|s| s.len() == replacement.len())
+        .ok_or_else(invalid_row)?;
+    let net = table
+        .ticks
+        .liquidity_net
+        .get_mut(start..end)
+        .filter(|s| s.len() == replacement.len())
+        .ok_or_else(invalid_row)?;
+    let gross = table
+        .ticks
+        .liquidity_gross
+        .get_mut(start..end)
+        .filter(|s| s.len() == replacement.len())
+        .ok_or_else(invalid_row)?;
+    for (((t, n), g), &(nt, nn, ng)) in ticks
+        .iter_mut()
+        .zip(net.iter_mut())
+        .zip(gross.iter_mut())
+        .zip(replacement.iter())
+    {
+        *t = nt;
+        *n = nn;
+        *g = ng;
+    }
+    Ok(())
+}
+
+fn overwrite_discrete_bins_same_len(
+    table: &mut DiscreteBinSoA,
+    row: usize,
+    replacement: &[(i32, u128, u128)],
+) -> Result<(), IndexerError> {
+    let range = *table.bin_page_range.get(row).ok_or_else(invalid_row)?;
+    let std::ops::Range { start, end } = flat_range(range)?;
+    let ids = table
+        .bins
+        .bin_id
+        .get_mut(start..end)
+        .filter(|s| s.len() == replacement.len())
+        .ok_or_else(invalid_row)?;
+    let xs = table
+        .bins
+        .reserve_x
+        .get_mut(start..end)
+        .filter(|s| s.len() == replacement.len())
+        .ok_or_else(invalid_row)?;
+    let ys = table
+        .bins
+        .reserve_y
+        .get_mut(start..end)
+        .filter(|s| s.len() == replacement.len())
+        .ok_or_else(invalid_row)?;
+    for (((id, x), y), &(nid, nx, ny)) in ids
+        .iter_mut()
+        .zip(xs.iter_mut())
+        .zip(ys.iter_mut())
+        .zip(replacement.iter())
+    {
+        *id = nid;
+        *x = nx;
+        *y = ny;
+    }
+    Ok(())
+}
+
+impl ExtendedPoolState {
+    fn matches_snapshot(
+        &self,
+        snapshot: &PoolSnapshot,
+        pool: PoolId,
+    ) -> Result<bool, IndexerError> {
+        let loc = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
+        let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+        match (self, loc.protocol_tag) {
+            (Self::NativeClmm(expected), PoolKindTag::UniV3) => {
+                expected.matches_table(&snapshot.uni_v3, row)
+            }
+            (
+                Self::DiscreteBin {
+                    active_id,
+                    bin_step,
+                    base_factor,
+                    var_fee_ctl,
+                    vol_accum,
+                    fee_a_in_ppm,
+                    fee_b_in_ppm,
+                    protocol_fees,
+                    protocol_share_bps,
+                    id_reference,
+                    volatility_reference,
+                    max_volatility_accumulator,
+                    filter_period,
+                    decay_period,
+                    reduction_factor,
+                    time_of_last_update,
+                    bins,
+                },
+                PoolKindTag::DiscreteBin,
+            ) => {
+                let t = &snapshot.discrete_bin;
+                let cur_active = *t.active_id.get(row).ok_or_else(invalid_row)?;
+                let cur_step = *t.bin_step.get(row).ok_or_else(invalid_row)?;
+                let cur_base = *t.base_factor.get(row).ok_or_else(invalid_row)?;
+                let cur_var = *t.var_fee_ctl.get(row).ok_or_else(invalid_row)?;
+                let cur_vol = *t.vol_accum.get(row).ok_or_else(invalid_row)?;
+                let cur_fee_a = *t.fee_a_in_ppm.get(row).ok_or_else(invalid_row)?;
+                let cur_fee_b = *t.fee_b_in_ppm.get(row).ok_or_else(invalid_row)?;
+                let range = *t.bin_page_range.get(row).ok_or_else(invalid_row)?;
+                let (ids, xs, ys) = t.bins.page(range).ok_or_else(invalid_row)?;
+                let cur_pfees = [
+                    t.protocol_fee_01_ppm.get(row).copied().unwrap_or_default(),
+                    t.protocol_fee_10_ppm.get(row).copied().unwrap_or_default(),
+                ];
+                let cur_pshare = t.protocol_share_bps.get(row).copied().unwrap_or_default();
+                let cur_id_ref = t.id_reference.get(row).copied().unwrap_or_default();
+                let cur_vol_ref = t.volatility_reference.get(row).copied().unwrap_or_default();
+                let cur_max_vol = t
+                    .max_volatility_accumulator
+                    .get(row)
+                    .copied()
+                    .unwrap_or_default();
+                let cur_filter = t.filter_period.get(row).copied().unwrap_or_default();
+                let cur_decay = t.decay_period.get(row).copied().unwrap_or_default();
+                let cur_red = t.reduction_factor.get(row).copied().unwrap_or_default();
+                let cur_ts = t.time_of_last_update.get(row).copied().unwrap_or_default();
+
+                if *active_id != cur_active
+                    || *bin_step != cur_step
+                    || *base_factor != cur_base
+                    || *var_fee_ctl != cur_var
+                    || *vol_accum != cur_vol
+                    || *fee_a_in_ppm != cur_fee_a
+                    || *fee_b_in_ppm != cur_fee_b
+                    || *protocol_fees != cur_pfees
+                    || *protocol_share_bps != cur_pshare
+                    || *id_reference != cur_id_ref
+                    || *volatility_reference != cur_vol_ref
+                    || *max_volatility_accumulator != cur_max_vol
+                    || *filter_period != cur_filter
+                    || *decay_period != cur_decay
+                    || *reduction_factor != cur_red
+                    || *time_of_last_update != cur_ts
+                    || ids.len() != bins.len()
+                {
+                    return Ok(false);
+                }
+                Ok(ids
+                    .iter()
+                    .zip(xs)
+                    .zip(ys)
+                    .zip(bins.iter())
+                    .all(|(((&id, &x), &y), &(bid, bx, by))| id == bid && x == bx && y == by))
+            }
+            _ => Ok(Self::read(snapshot, pool)? == *self),
+        }
+    }
+
+    fn validate_target_write_preconditions(
+        &self,
+        expected: &Self,
+        snapshot: &PoolSnapshot,
+        pool: PoolId,
+    ) -> Result<(), IndexerError> {
+        let loc = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
+        let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+        if std::mem::discriminant(self) != std::mem::discriminant(expected) {
+            return Err(invalid_row());
+        }
+        match (self, loc.protocol_tag) {
+            (Self::DiscreteBin { bins, .. }, PoolKindTag::DiscreteBin) => {
+                let _ = u32::try_from(bins.len()).map_err(|_| invalid_row())?;
+                Ok(())
+            }
+            (Self::NativeClmm(state), PoolKindTag::UniV3) => {
+                if snapshot.uni_v3.tick_spacing_ext.get(row).is_some() {
+                    let _ = u32::try_from(state.tick_spacing).map_err(|_| invalid_row())?;
+                }
+                let _ = u32::try_from(state.ticks.len()).map_err(|_| invalid_row())?;
+                Ok(())
+            }
+            (
+                Self::CowBPool {
+                    balances, weights, ..
+                },
+                PoolKindTag::Balancer,
+            ) => {
+                let range = *snapshot
+                    .balancer
+                    .token_range
+                    .get(row)
+                    .ok_or_else(invalid_row)?;
+                let len = usize::try_from(range.len).map_err(|_| invalid_row())?;
+                if balances.len() != len || weights.len() != len {
+                    return Err(invalid_row());
+                }
+                Ok(())
+            }
+            (
+                Self::CurveCrypto {
+                    balances,
+                    price_scale,
+                    precisions,
+                    ..
+                },
+                PoolKindTag::CurveCrypto,
+            ) => {
+                let range = *snapshot
+                    .curve_crypto
+                    .coin_range
+                    .get(row)
+                    .ok_or_else(invalid_row)?;
+                let len = usize::try_from(range.len).map_err(|_| invalid_row())?;
+                if balances.len() != len || price_scale.len() != len || precisions.len() != len {
+                    return Err(invalid_row());
+                }
+                Ok(())
+            }
+            (
+                Self::GyroElliptic {
+                    balances,
+                    scaling_factors,
+                    ..
+                },
+                PoolKindTag::GyroElliptic,
+            ) => {
+                let range = *snapshot.gyro.token_range.get(row).ok_or_else(invalid_row)?;
+                let len = usize::try_from(range.len).map_err(|_| invalid_row())?;
+                if balances.len() != len || scaling_factors.len() != len {
+                    return Err(invalid_row());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn write_discrete_bin_scalars(
+        &self,
+        table: &mut DiscreteBinSoA,
+        row: usize,
+    ) -> Result<(), IndexerError> {
+        let Self::DiscreteBin {
+            active_id,
+            bin_step,
+            base_factor,
+            var_fee_ctl,
+            vol_accum,
+            fee_a_in_ppm,
+            fee_b_in_ppm,
+            protocol_fees,
+            protocol_share_bps,
+            id_reference,
+            volatility_reference,
+            max_volatility_accumulator,
+            filter_period,
+            decay_period,
+            reduction_factor,
+            time_of_last_update,
+            ..
+        } = self
+        else {
+            return Err(invalid_row());
+        };
+        let rows = table.pool_ids.len();
+        write_optional(&mut table.protocol_fee_01_ppm, rows, row, protocol_fees[0])?;
+        write_optional(&mut table.protocol_fee_10_ppm, rows, row, protocol_fees[1])?;
+        write_optional(
+            &mut table.protocol_share_bps,
+            rows,
+            row,
+            *protocol_share_bps,
+        )?;
+        write_optional(&mut table.filter_period, rows, row, *filter_period)?;
+        write_optional(&mut table.decay_period, rows, row, *decay_period)?;
+        write_optional(&mut table.reduction_factor, rows, row, *reduction_factor)?;
+        write_optional(
+            &mut table.time_of_last_update,
+            rows,
+            row,
+            *time_of_last_update,
+        )?;
+        *table.active_id.get_mut(row).ok_or_else(invalid_row)? = *active_id;
+        *table.bin_step.get_mut(row).ok_or_else(invalid_row)? = *bin_step;
+        *table.base_factor.get_mut(row).ok_or_else(invalid_row)? = *base_factor;
+        *table.var_fee_ctl.get_mut(row).ok_or_else(invalid_row)? = *var_fee_ctl;
+        *table.vol_accum.get_mut(row).ok_or_else(invalid_row)? = *vol_accum;
+        *table.fee_a_in_ppm.get_mut(row).ok_or_else(invalid_row)? = *fee_a_in_ppm;
+        *table.fee_b_in_ppm.get_mut(row).ok_or_else(invalid_row)? = *fee_b_in_ppm;
+        write_optional(&mut table.id_reference, rows, row, *id_reference)?;
+        write_optional(
+            &mut table.volatility_reference,
+            rows,
+            row,
+            *volatility_reference,
+        )?;
+        write_optional(
+            &mut table.max_volatility_accumulator,
+            rows,
+            row,
+            *max_volatility_accumulator,
+        )?;
+        Ok(())
+    }
+}
+
+fn prepare_extended_page_batch_plan(
+    ranges: &[RangeU32],
+    old_total: usize,
+    mut row_ops: Vec<(usize, usize, usize)>,
+) -> Result<ExtendedPageBatchPlan, IndexerError> {
+    row_ops.sort_unstable_by_key(|&(row, _, _)| row);
+    let mut spans = Vec::with_capacity(row_ops.len().saturating_add(1));
+    let mut writes = Vec::with_capacity(row_ops.len());
+    let mut prev_old_end = 0usize;
+    let mut new_cursor = 0usize;
+
+    for (row, delta_idx, new_len) in row_ops {
+        let range = *ranges.get(row).ok_or_else(invalid_row)?;
+        let std::ops::Range {
+            start: old_start,
+            end: old_end,
+        } = flat_range(range)?;
+        if old_start > prev_old_end {
+            let span_len = old_start.saturating_sub(prev_old_end);
+            spans.push(ExtendedUntouchedSpan {
+                old_start: prev_old_end,
+                old_end: old_start,
+                new_start: new_cursor,
+            });
+            new_cursor = new_cursor.checked_add(span_len).ok_or_else(invalid_row)?;
+        }
+        let new_len_u32 = u32::try_from(new_len).map_err(|_| invalid_row())?;
+        let dst_start = new_cursor;
+        let dst_end = dst_start.checked_add(new_len).ok_or_else(invalid_row)?;
+        writes.push(ExtendedBorrowedWrite {
+            row,
+            dst_start,
+            dst_end,
+            delta_idx,
+            new_len_u32,
+        });
+        new_cursor = dst_end;
+        prev_old_end = old_end;
+    }
+
+    if old_total > prev_old_end {
+        let span_len = old_total.saturating_sub(prev_old_end);
+        spans.push(ExtendedUntouchedSpan {
+            old_start: prev_old_end,
+            old_end: old_total,
+            new_start: new_cursor,
+        });
+        new_cursor = new_cursor.checked_add(span_len).ok_or_else(invalid_row)?;
+    }
+
+    let _ = u32::try_from(new_cursor).map_err(|_| invalid_row())?;
+    Ok(ExtendedPageBatchPlan {
+        old_total,
+        new_total: new_cursor,
+        spans,
+        writes,
+    })
+}
+
+fn shift_column_two_sweep<T: Copy + Default>(
+    col: &mut Vec<T>,
+    old_total: usize,
+    new_total: usize,
+    spans: &[ExtendedUntouchedSpan],
+) {
+    if new_total > old_total {
+        col.resize(new_total, T::default());
+    }
+    for span in spans {
+        if span.new_start < span.old_start {
+            col.copy_within(span.old_start..span.old_end, span.new_start);
+        }
+    }
+    for span in spans.iter().rev() {
+        if span.new_start > span.old_start {
+            col.copy_within(span.old_start..span.old_end, span.new_start);
+        }
+    }
+    if new_total < old_total {
+        col.truncate(new_total);
+    }
+}
+
+fn commit_discrete_bin_batch_plan(
+    table: &mut DiscreteBinSoA,
+    plan: &ExtendedPageBatchPlan,
+    deltas: &[ExtendedPoolDelta],
+    direction: ExtendedDeltaDirection,
+) {
+    shift_column_two_sweep(
+        &mut table.bins.bin_id,
+        plan.old_total,
+        plan.new_total,
+        &plan.spans,
+    );
+    shift_column_two_sweep(
+        &mut table.bins.reserve_x,
+        plan.old_total,
+        plan.new_total,
+        &plan.spans,
+    );
+    shift_column_two_sweep(
+        &mut table.bins.reserve_y,
+        plan.old_total,
+        plan.new_total,
+        &plan.spans,
+    );
+
+    for write in &plan.writes {
+        let Some(delta) = deltas.get(write.delta_idx) else {
+            continue;
+        };
+        let target = match direction {
+            ExtendedDeltaDirection::Forward => delta.next.as_ref().unwrap_or(&delta.previous),
+            ExtendedDeltaDirection::Reverse => &delta.previous,
+        };
+        if let ExtendedPoolState::DiscreteBin { bins, .. } = target
+            && write.dst_end > write.dst_start
+            && let (Some(dst_id), Some(dst_x), Some(dst_y)) = (
+                table.bins.bin_id.get_mut(write.dst_start..write.dst_end),
+                table.bins.reserve_x.get_mut(write.dst_start..write.dst_end),
+                table.bins.reserve_y.get_mut(write.dst_start..write.dst_end),
+            )
+        {
+            for (((id, x), y), &(bid, bx, by)) in dst_id
+                .iter_mut()
+                .zip(dst_x.iter_mut())
+                .zip(dst_y.iter_mut())
+                .zip(bins.iter())
+            {
+                *id = bid;
+                *x = bx;
+                *y = by;
+            }
+        }
+        if let Some(slot) = table.bin_page_range.get_mut(write.row) {
+            slot.len = write.new_len_u32;
+        }
+    }
+    let mut cursor = 0u32;
+    for range in &mut table.bin_page_range {
+        range.start = cursor;
+        cursor = cursor.saturating_add(range.len);
+    }
+}
+
+fn commit_native_clmm_batch_plan(
+    table: &mut ClmmSoA,
+    plan: &ExtendedPageBatchPlan,
+    deltas: &[ExtendedPoolDelta],
+    direction: ExtendedDeltaDirection,
+) {
+    shift_column_two_sweep(
+        &mut table.ticks.tick_idx,
+        plan.old_total,
+        plan.new_total,
+        &plan.spans,
+    );
+    shift_column_two_sweep(
+        &mut table.ticks.liquidity_net,
+        plan.old_total,
+        plan.new_total,
+        &plan.spans,
+    );
+    shift_column_two_sweep(
+        &mut table.ticks.liquidity_gross,
+        plan.old_total,
+        plan.new_total,
+        &plan.spans,
+    );
+
+    for write in &plan.writes {
+        let Some(delta) = deltas.get(write.delta_idx) else {
+            continue;
+        };
+        let target = match direction {
+            ExtendedDeltaDirection::Forward => delta.next.as_ref().unwrap_or(&delta.previous),
+            ExtendedDeltaDirection::Reverse => &delta.previous,
+        };
+        if let ExtendedPoolState::NativeClmm(state) = target
+            && write.dst_end > write.dst_start
+            && let (Some(dst_t), Some(dst_n), Some(dst_g)) = (
+                table.ticks.tick_idx.get_mut(write.dst_start..write.dst_end),
+                table
+                    .ticks
+                    .liquidity_net
+                    .get_mut(write.dst_start..write.dst_end),
+                table
+                    .ticks
+                    .liquidity_gross
+                    .get_mut(write.dst_start..write.dst_end),
+            )
+        {
+            for (((t, n), g), &(nt, nn, ng)) in dst_t
+                .iter_mut()
+                .zip(dst_n.iter_mut())
+                .zip(dst_g.iter_mut())
+                .zip(state.ticks.iter())
+            {
+                *t = nt;
+                *n = nn;
+                *g = ng;
+            }
+        }
+        if let Some(slot) = table.tick_page_range.get_mut(write.row) {
+            slot.len = write.new_len_u32;
+        }
+    }
+    let mut cursor = 0u32;
+    for range in &mut table.tick_page_range {
+        range.start = cursor;
+        cursor = cursor.saturating_add(range.len);
+    }
+}
+
+/// Atomic sequential fallback used when any `PoolId` appears more than once in `deltas`
+/// (chained `A -> B -> C` transitions). Rolls back all previously applied deltas on mid-batch
+/// error so `snapshot` remains untouched.
+fn apply_extended_pool_deltas_sequential_atomic(
+    snapshot: &mut PoolSnapshot,
+    deltas: &[ExtendedPoolDelta],
+    direction: ExtendedDeltaDirection,
+) -> Result<(), IndexerError> {
+    let reverse = matches!(direction, ExtendedDeltaDirection::Reverse);
+    let empty_before = previous_empty_columns(snapshot);
+    let mut applied = 0usize;
+    let len = deltas.len();
+    for step in 0..len {
+        let idx = if reverse {
+            len.saturating_sub(1).saturating_sub(step)
+        } else {
+            step
+        };
+        let Some(delta) = deltas.get(idx) else {
+            continue;
+        };
+        if let Err(err) = delta.apply(snapshot, reverse) {
+            for undo_step in (0..applied).rev() {
+                let undo_idx = if reverse {
+                    len.saturating_sub(1).saturating_sub(undo_step)
+                } else {
+                    undo_step
+                };
+                if let Some(prev_delta) = deltas.get(undo_idx) {
+                    let _ = prev_delta.apply(snapshot, !reverse);
+                }
+            }
+            for (index, clear_col) in optional_columns().into_iter().enumerate() {
+                if empty_before & (1u64 << index) != 0 {
+                    clear_col(snapshot);
+                }
+            }
+            return Err(err);
+        }
+        applied = applied.saturating_add(1);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "atomic read-only precondition verification followed by O(T + P) in-place two-sweep compaction directly from borrowed delta slices"
+)]
+fn apply_extended_pool_deltas_batch(
+    snapshot: &mut PoolSnapshot,
+    deltas: &[ExtendedPoolDelta],
+    direction: ExtendedDeltaDirection,
+) -> Result<(), IndexerError> {
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    if has_duplicate_extended_pool_ids(deltas) {
+        return apply_extended_pool_deltas_sequential_atomic(snapshot, deltas, direction);
+    }
+
+    let len = deltas.len();
+    let reverse = matches!(direction, ExtendedDeltaDirection::Reverse);
+    let mut bin_len_changes = 0usize;
+    let mut clmm_len_changes = 0usize;
+
+    // Phase 1: strictly read-only precondition validation across every delta before mutating
+    // any scalar, optional column, bitmap, bin, or tick in `snapshot`.
+    for step in 0..len {
+        let idx = if reverse {
+            len.saturating_sub(1).saturating_sub(step)
+        } else {
+            step
+        };
+        let Some(delta) = deltas.get(idx) else {
+            continue;
+        };
+        let next = delta.next.as_ref().unwrap_or(&delta.previous);
+        let (expected, target, active_before) = if reverse {
+            (next, &delta.previous, delta.active_after)
+        } else {
+            (&delta.previous, next, delta.active_before)
+        };
+        if snapshot.bitmaps.active_pools.contains(delta.pool.0) != active_before
+            || !expected.matches_snapshot(snapshot, delta.pool)?
+        {
+            return Err(PoolStateError::JournalIntegrity(format!(
+                "extended AMM row or eligibility mismatch for pool {}",
+                delta.pool.0,
+            ))
+            .into());
+        }
+        if expected != target {
+            target.validate_target_write_preconditions(expected, snapshot, delta.pool)?;
+            match (expected, target) {
+                (
+                    ExtendedPoolState::DiscreteBin { bins: exp_bins, .. },
+                    ExtendedPoolState::DiscreteBin { bins: tgt_bins, .. },
+                ) if exp_bins.len() != tgt_bins.len() => {
+                    bin_len_changes = bin_len_changes.saturating_add(1);
+                }
+                (
+                    ExtendedPoolState::NativeClmm(exp_clmm),
+                    ExtendedPoolState::NativeClmm(tgt_clmm),
+                ) if exp_clmm.ticks.len() != tgt_clmm.ticks.len() => {
+                    clmm_len_changes = clmm_len_changes.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Build O(T + P) in-place compaction plans (still strictly read-only!) whenever >= 2
+    // length-changing deltas target a contiguous row-ordered bin or CLMM tick table.
+    let bin_plan = if bin_len_changes >= 2
+        && snapshot.discrete_bin.bins.bin_id.len() == snapshot.discrete_bin.bins.reserve_x.len()
+        && snapshot.discrete_bin.bins.bin_id.len() == snapshot.discrete_bin.bins.reserve_y.len()
+        && is_contiguous_extended_ranges(
+            &snapshot.discrete_bin.bin_page_range,
+            snapshot.discrete_bin.bins.bin_id.len(),
+        ) {
+        let mut ops = Vec::with_capacity(bin_len_changes);
+        for (idx, delta) in deltas.iter().enumerate() {
+            let next = delta.next.as_ref().unwrap_or(&delta.previous);
+            let (expected, target) = if reverse {
+                (next, &delta.previous)
+            } else {
+                (&delta.previous, next)
+            };
+            if expected != target
+                && let (
+                    ExtendedPoolState::DiscreteBin { bins: exp_bins, .. },
+                    ExtendedPoolState::DiscreteBin { bins: tgt_bins, .. },
+                ) = (expected, target)
+                && exp_bins.len() != tgt_bins.len()
+            {
+                let loc = snapshot.csr.locator(delta.pool).ok_or_else(invalid_row)?;
+                let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+                ops.push((row, idx, tgt_bins.len()));
+            }
+        }
+        Some(prepare_extended_page_batch_plan(
+            &snapshot.discrete_bin.bin_page_range,
+            snapshot.discrete_bin.bins.bin_id.len(),
+            ops,
+        )?)
+    } else {
+        None
+    };
+
+    let clmm_plan = if clmm_len_changes >= 2
+        && snapshot.uni_v3.ticks.tick_idx.len() == snapshot.uni_v3.ticks.liquidity_net.len()
+        && snapshot.uni_v3.ticks.tick_idx.len() == snapshot.uni_v3.ticks.liquidity_gross.len()
+        && is_contiguous_extended_ranges(
+            &snapshot.uni_v3.tick_page_range,
+            snapshot.uni_v3.ticks.tick_idx.len(),
+        ) {
+        let mut ops = Vec::with_capacity(clmm_len_changes);
+        for (idx, delta) in deltas.iter().enumerate() {
+            let next = delta.next.as_ref().unwrap_or(&delta.previous);
+            let (expected, target) = if reverse {
+                (next, &delta.previous)
+            } else {
+                (&delta.previous, next)
+            };
+            if expected != target
+                && let (
+                    ExtendedPoolState::NativeClmm(exp_clmm),
+                    ExtendedPoolState::NativeClmm(tgt_clmm),
+                ) = (expected, target)
+                && exp_clmm.ticks.len() != tgt_clmm.ticks.len()
+            {
+                let loc = snapshot.csr.locator(delta.pool).ok_or_else(invalid_row)?;
+                let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+                ops.push((row, idx, tgt_clmm.ticks.len()));
+            }
+        }
+        Some(prepare_extended_page_batch_plan(
+            &snapshot.uni_v3.tick_page_range,
+            snapshot.uni_v3.ticks.tick_idx.len(),
+            ops,
+        )?)
+    } else {
+        None
+    };
+
+    // Phase 2: commit all validated mutations in-place.
+    let used_bin_batch = bin_plan.is_some();
+    if let Some(plan) = &bin_plan {
+        commit_discrete_bin_batch_plan(&mut snapshot.discrete_bin, plan, deltas, direction);
+    }
+    let used_clmm_batch = clmm_plan.is_some();
+    if let Some(plan) = &clmm_plan {
+        commit_native_clmm_batch_plan(&mut snapshot.uni_v3, plan, deltas, direction);
+    }
+
+    for step in 0..len {
+        let idx = if reverse {
+            len.saturating_sub(1).saturating_sub(step)
+        } else {
+            step
+        };
+        let Some(delta) = deltas.get(idx) else {
+            continue;
+        };
+        let next = delta.next.as_ref().unwrap_or(&delta.previous);
+        let (expected, target, active_after) = if reverse {
+            (next, &delta.previous, delta.active_before)
+        } else {
+            (&delta.previous, next, delta.active_after)
+        };
+        if expected != target {
+            match (expected, target) {
+                (
+                    ExtendedPoolState::DiscreteBin { bins: exp_bins, .. },
+                    ExtendedPoolState::DiscreteBin { bins: tgt_bins, .. },
+                ) => {
+                    let loc = snapshot.csr.locator(delta.pool).ok_or_else(invalid_row)?;
+                    let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+                    target.write_discrete_bin_scalars(&mut snapshot.discrete_bin, row)?;
+                    if exp_bins.len() == tgt_bins.len() {
+                        if exp_bins != tgt_bins {
+                            overwrite_discrete_bins_same_len(
+                                &mut snapshot.discrete_bin,
+                                row,
+                                tgt_bins,
+                            )?;
+                        }
+                    } else if !used_bin_batch {
+                        replace_bins(&mut snapshot.discrete_bin, row, tgt_bins)?;
+                    }
+                }
+                (
+                    ExtendedPoolState::NativeClmm(exp_clmm),
+                    ExtendedPoolState::NativeClmm(tgt_clmm),
+                ) => {
+                    let loc = snapshot.csr.locator(delta.pool).ok_or_else(invalid_row)?;
+                    let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+                    tgt_clmm.write_scalars(&mut snapshot.uni_v3, row)?;
+                    if exp_clmm.ticks.len() == tgt_clmm.ticks.len() {
+                        if exp_clmm.ticks != tgt_clmm.ticks {
+                            overwrite_clmm_ticks_same_len(
+                                &mut snapshot.uni_v3,
+                                row,
+                                &tgt_clmm.ticks,
+                            )?;
+                        }
+                    } else if !used_clmm_batch {
+                        let std::ops::Range { start, end } = resize_page(
+                            &mut snapshot.uni_v3.tick_page_range,
+                            row,
+                            tgt_clmm.ticks.len(),
+                        )?;
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .tick_idx
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.0)),
+                        );
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .liquidity_net
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.1)),
+                        );
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .liquidity_gross
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.2)),
+                        );
+                    }
+                }
+                _ => {
+                    target.write(snapshot, delta.pool)?;
+                }
+            }
+        }
+        if active_after {
+            snapshot.bitmaps.active_pools.insert(delta.pool.0);
+        } else {
+            snapshot.bitmaps.active_pools.remove(delta.pool.0);
+        }
+    }
+    Ok(())
+}
+
+impl ExtendedPoolDelta {
+    pub(crate) fn apply_batch_forward(
+        deltas: &[Self],
+        snapshot: &mut PoolSnapshot,
+    ) -> Result<(), IndexerError> {
+        apply_extended_pool_deltas_batch(snapshot, deltas, ExtendedDeltaDirection::Forward)
+    }
+
+    pub(crate) fn apply_batch_reverse(
+        deltas: &[Self],
+        snapshot: &mut PoolSnapshot,
+    ) -> Result<(), IndexerError> {
+        apply_extended_pool_deltas_batch(snapshot, deltas, ExtendedDeltaDirection::Reverse)
+    }
+}
+
+#[cfg(test)]
+mod extended_refresh_batch_tests {
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_pool_state::{
+        AddressBytes, B256Bytes, BinFlavor, BinPageStore, ClmmSoA, DiscreteBinSoA, PoolBitmaps,
+        PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot,
+        PoolSnapshotHeader, RangeU32, TickPageStore, TickWordCoverage, U256Bytes, UniV2SoA,
+    };
+
+    use super::{ExtendedPoolDelta, ExtendedPoolState, NativeClmmState, previous_empty_columns};
+
+    fn test_addr(id: u32) -> AddressBytes {
+        let mut b = [0u8; 20];
+        if let Some(tail) = b.get_mut(16..20) {
+            tail.copy_from_slice(&id.to_be_bytes());
+        }
+        AddressBytes::from(Address::from(b))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs a realistic multi-partition snapshot fixture for DiscreteBin, NativeClmm, and UniV2"
+    )]
+    fn build_mixed_snapshot(
+        bin_rows: &[&[(i32, u128, u128)]],
+        clmm_rows: &[&[(i32, i128, u128)]],
+        v2_count: usize,
+    ) -> PoolSnapshot {
+        let total_pools = bin_rows.len() + clmm_rows.len() + v2_count;
+        let mut locators = Vec::with_capacity(total_pools);
+        let mut bitmaps = PoolBitmaps::default();
+
+        // DiscreteBin pools: PoolId(0..bin_rows.len())
+        let mut bin_ids = Vec::with_capacity(bin_rows.len());
+        let mut bin_addrs = Vec::with_capacity(bin_rows.len());
+        let mut bin_ranges = Vec::with_capacity(bin_rows.len());
+        let mut bin_store = BinPageStore::default();
+        let mut cursor = 0u32;
+        for (row, entries) in bin_rows.iter().enumerate() {
+            let pid = PoolId(u32::try_from(locators.len()).unwrap_or(0));
+            bin_ids.push(pid);
+            bin_addrs.push(test_addr(pid.0));
+            bitmaps.active_pools.insert(pid.0);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::DiscreteBin,
+                flags: PoolFlags::new(PoolFlags::VERIFIED_CODEHASH),
+                row_index: u32::try_from(row).unwrap_or(0),
+            });
+            let len = u32::try_from(entries.len()).unwrap_or(0);
+            bin_ranges.push(RangeU32 { start: cursor, len });
+            cursor = cursor.saturating_add(len);
+            for &(id, x, y) in *entries {
+                bin_store.bin_id.push(id);
+                bin_store.reserve_x.push(x);
+                bin_store.reserve_y.push(y);
+            }
+        }
+
+        // NativeClmm (UniV3) pools
+        let mut clmm_ids = Vec::with_capacity(clmm_rows.len());
+        let mut clmm_addrs = Vec::with_capacity(clmm_rows.len());
+        let mut clmm_ranges = Vec::with_capacity(clmm_rows.len());
+        let mut tick_store = TickPageStore::default();
+        let mut tcursor = 0u32;
+        for (row, entries) in clmm_rows.iter().enumerate() {
+            let pid = PoolId(u32::try_from(locators.len()).unwrap_or(0));
+            clmm_ids.push(pid);
+            clmm_addrs.push(test_addr(pid.0));
+            bitmaps.active_pools.insert(pid.0);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags: PoolFlags::new(PoolFlags::VERIFIED_CODEHASH),
+                row_index: u32::try_from(row).unwrap_or(0),
+            });
+            let len = u32::try_from(entries.len()).unwrap_or(0);
+            clmm_ranges.push(RangeU32 {
+                start: tcursor,
+                len,
+            });
+            tcursor = tcursor.saturating_add(len);
+            for &(t, n, g) in *entries {
+                tick_store.tick_idx.push(t);
+                tick_store.liquidity_net.push(n);
+                tick_store.liquidity_gross.push(g);
+            }
+        }
+
+        // Non-extended UniV2 pools
+        let mut v2_ids = Vec::with_capacity(v2_count);
+        let mut v2_addrs = Vec::with_capacity(v2_count);
+        for row in 0..v2_count {
+            let pid = PoolId(u32::try_from(locators.len()).unwrap_or(0));
+            v2_ids.push(pid);
+            v2_addrs.push(test_addr(pid.0));
+            bitmaps.active_pools.insert(pid.0);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: PoolFlags::new(PoolFlags::VERIFIED_CODEHASH),
+                row_index: u32::try_from(row).unwrap_or(0),
+            });
+        }
+
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 8453,
+                block_number: 500,
+                block_hash: B256Bytes::from(B256::ZERO),
+                parent_hash: B256Bytes::from(B256::ZERO),
+                state_root: B256Bytes::from(B256::ZERO),
+                timestamp: 1_750_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr {
+                num_tokens: 0,
+                num_pools: u32::try_from(total_pools).unwrap_or(0),
+                token_offsets: vec![0],
+                token_pool_indices: Vec::new(),
+                pool_offsets: vec![0; total_pools + 1],
+                pool_token_indices: Vec::new(),
+                pool_locator: locators,
+            },
+            bitmaps,
+        );
+        snap.discrete_bin = DiscreteBinSoA {
+            pool_ids: bin_ids,
+            addresses: bin_addrs,
+            pool_key_id: vec![B256Bytes::from(B256::ZERO); bin_rows.len()],
+            flavor: vec![BinFlavor::LiquidityBook; bin_rows.len()],
+            active_id: vec![8_388_608; bin_rows.len()],
+            bin_step: vec![10; bin_rows.len()],
+            base_factor: vec![5000; bin_rows.len()],
+            var_fee_ctl: vec![0; bin_rows.len()],
+            vol_accum: vec![0; bin_rows.len()],
+            fee_a_in_ppm: vec![1000; bin_rows.len()],
+            fee_b_in_ppm: vec![1000; bin_rows.len()],
+            bin_page_range: bin_ranges,
+            bins: bin_store,
+            ..DiscreteBinSoA::default()
+        };
+        snap.uni_v3 = ClmmSoA {
+            pool_ids: clmm_ids,
+            addresses: clmm_addrs,
+            sqrt_price_x96: vec![U256Bytes::from(U256::from(1u128 << 96)); clmm_rows.len()],
+            tick: vec![0; clmm_rows.len()],
+            liquidity: vec![1_000_000; clmm_rows.len()],
+            fee_ppm: vec![500; clmm_rows.len()],
+            tick_spacing: vec![60; clmm_rows.len()],
+            hydrated_word_bounds: vec![TickWordCoverage::default(); clmm_rows.len()],
+            tick_page_range: clmm_ranges,
+            ticks: tick_store,
+            ..ClmmSoA::default()
+        };
+        snap.uni_v2 = UniV2SoA {
+            pool_ids: v2_ids,
+            addresses: v2_addrs,
+            reserve0: vec![1_000_000; v2_count],
+            reserve1: vec![2_000_000; v2_count],
+            fee_bps: vec![30; v2_count],
+            ..UniV2SoA::default()
+        };
+        snap
+    }
+
+    #[derive(Clone, Copy)]
+    enum ActiveAfter {
+        Active,
+        Inactive,
+    }
+
+    fn mk_bin_delta(
+        snap: &PoolSnapshot,
+        pool: PoolId,
+        new_active_id: i32,
+        new_bins: Vec<(i32, u128, u128)>,
+        eligibility: ActiveAfter,
+    ) -> ExtendedPoolDelta {
+        let previous = ExtendedPoolState::read(snap, pool).expect("read discrete bin");
+        let next = match &previous {
+            ExtendedPoolState::DiscreteBin {
+                bin_step,
+                base_factor,
+                var_fee_ctl,
+                vol_accum,
+                fee_a_in_ppm,
+                fee_b_in_ppm,
+                protocol_fees,
+                protocol_share_bps,
+                id_reference,
+                volatility_reference,
+                max_volatility_accumulator,
+                filter_period,
+                decay_period,
+                reduction_factor,
+                time_of_last_update,
+                ..
+            } => Some(ExtendedPoolState::DiscreteBin {
+                active_id: new_active_id,
+                bin_step: *bin_step,
+                base_factor: *base_factor,
+                var_fee_ctl: *var_fee_ctl,
+                vol_accum: vol_accum.saturating_add(7),
+                fee_a_in_ppm: *fee_a_in_ppm,
+                fee_b_in_ppm: *fee_b_in_ppm,
+                protocol_fees: *protocol_fees,
+                protocol_share_bps: *protocol_share_bps,
+                id_reference: *id_reference,
+                volatility_reference: *volatility_reference,
+                max_volatility_accumulator: *max_volatility_accumulator,
+                filter_period: *filter_period,
+                decay_period: *decay_period,
+                reduction_factor: *reduction_factor,
+                time_of_last_update: *time_of_last_update,
+                bins: new_bins,
+            }),
+            _ => None,
+        }
+        .expect("expected DiscreteBin");
+        let active_before = snap.bitmaps.active_pools.contains(pool.0);
+        ExtendedPoolDelta {
+            pool,
+            previous,
+            next: Some(next),
+            active_before,
+            active_after: matches!(eligibility, ActiveAfter::Active),
+            empty_optional_columns_before: previous_empty_columns(snap),
+        }
+    }
+
+    fn mk_clmm_delta(
+        snap: &PoolSnapshot,
+        pool: PoolId,
+        new_tick: i32,
+        new_ticks: Vec<(i32, i128, u128)>,
+        eligibility: ActiveAfter,
+    ) -> ExtendedPoolDelta {
+        let previous = ExtendedPoolState::read(snap, pool).expect("read clmm");
+        let next = match &previous {
+            ExtendedPoolState::NativeClmm(st) => {
+                Some(ExtendedPoolState::NativeClmm(NativeClmmState {
+                    sqrt_price: st.sqrt_price,
+                    tick: new_tick,
+                    liquidity: st.liquidity.saturating_add(13),
+                    ambient_liq: st.ambient_liq,
+                    fee_ppm: st.fee_ppm,
+                    fee_otz_ppm: st.fee_otz_ppm,
+                    protocol_fees: st.protocol_fees,
+                    protocol_take: st.protocol_take,
+                    tick_spacing: st.tick_spacing,
+                    coverage: st.coverage,
+                    ticks: new_ticks,
+                }))
+            }
+            _ => None,
+        }
+        .expect("expected NativeClmm");
+        let active_before = snap.bitmaps.active_pools.contains(pool.0);
+        ExtendedPoolDelta {
+            pool,
+            previous,
+            next: Some(next),
+            active_before,
+            active_after: matches!(eligibility, ActiveAfter::Active),
+            empty_optional_columns_before: previous_empty_columns(snap),
+        }
+    }
+
+    fn mk_v2_delta(snap: &PoolSnapshot, pool: PoolId, r0: u128, r1: u128) -> ExtendedPoolDelta {
+        let previous = ExtendedPoolState::read(snap, pool).expect("read v2");
+        let active = snap.bitmaps.active_pools.contains(pool.0);
+        ExtendedPoolDelta {
+            pool,
+            previous,
+            next: Some(ExtendedPoolState::NativeV2 {
+                reserves: [r0, r1],
+                fees: [3000, 3000],
+                fee_bps: 30,
+            }),
+            active_before: active,
+            active_after: active,
+            empty_optional_columns_before: previous_empty_columns(snap),
+        }
+    }
+
+    fn assert_batch_vs_seq_parity(base: &PoolSnapshot, deltas: &[ExtendedPoolDelta], label: &str) {
+        let mut batched = base.clone();
+        let mut sequential = base.clone();
+        assert!(
+            ExtendedPoolDelta::apply_batch_forward(deltas, &mut batched).is_ok(),
+            "{label}: batch forward must succeed"
+        );
+        for d in deltas {
+            assert!(
+                d.apply(&mut sequential, false).is_ok(),
+                "{label}: sequential forward must succeed"
+            );
+        }
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            sequential
+                .to_rkyv_bytes()
+                .expect("sequential rkyv")
+                .as_slice(),
+            "{label}: forward full rkyv parity"
+        );
+
+        assert!(
+            ExtendedPoolDelta::apply_batch_reverse(deltas, &mut batched).is_ok(),
+            "{label}: batch reverse must succeed"
+        );
+        if let Some(first) = deltas.first() {
+            first.restore_optional_columns(&mut batched);
+        }
+        for d in deltas.iter().rev() {
+            assert!(
+                d.apply(&mut sequential, true).is_ok(),
+                "{label}: sequential reverse must succeed"
+            );
+        }
+        if let Some(first) = deltas.first() {
+            first.restore_optional_columns(&mut sequential);
+        }
+        assert_eq!(
+            batched
+                .to_rkyv_bytes()
+                .expect("batched rev rkyv")
+                .as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+            "{label}: reverse roundtrip must restore exact base snapshot"
+        );
+        assert_eq!(
+            batched
+                .to_rkyv_bytes()
+                .expect("batched rev rkyv")
+                .as_slice(),
+            sequential.to_rkyv_bytes().expect("seq rev rkyv").as_slice(),
+            "{label}: reverse parity vs sequential"
+        );
+    }
+
+    #[test]
+    fn mixed_grow_shrink_zero_shift_all_three_totals_for_discrete_bin() {
+        let bin_rows: [&[(i32, u128, u128)]; 7] = [
+            &[(10, 1, 2), (11, 3, 4), (12, 5, 6)],
+            &[(20, 7, 8), (21, 9, 10)],
+            &[(30, 11, 12), (31, 13, 14)],
+            &[(40, 15, 16), (41, 17, 18), (42, 19, 20)],
+            &[(50, 21, 22), (51, 23, 24)],
+            &[(60, 25, 26)],
+            &[(70, 27, 28), (71, 29, 30)],
+        ];
+        let base = build_mixed_snapshot(&bin_rows, &[], 0);
+        let act = ActiveAfter::Active;
+        let inact = ActiveAfter::Inactive;
+
+        let bin_equal = vec![
+            mk_bin_delta(&base, PoolId(0), 10, vec![(10, 9, 9)], act),
+            mk_bin_delta(
+                &base,
+                PoolId(2),
+                30,
+                vec![(30, 1, 1), (31, 2, 2), (32, 3, 3), (33, 4, 4)],
+                act,
+            ),
+            mk_bin_delta(
+                &base,
+                PoolId(4),
+                50,
+                vec![(50, 5, 5), (51, 6, 6), (52, 7, 7)],
+                act,
+            ),
+            mk_bin_delta(&base, PoolId(6), 70, vec![(70, 8, 8)], act),
+        ];
+        let bin_grow = vec![
+            mk_bin_delta(&base, PoolId(0), 10, vec![(10, 1, 1)], act),
+            mk_bin_delta(
+                &base,
+                PoolId(2),
+                30,
+                vec![(30, 1, 1), (31, 2, 2), (32, 3, 3), (33, 4, 4), (34, 5, 5)],
+                act,
+            ),
+            mk_bin_delta(
+                &base,
+                PoolId(4),
+                50,
+                vec![(50, 5, 5), (51, 6, 6), (52, 7, 7), (53, 8, 8)],
+                act,
+            ),
+        ];
+        let bin_shrink = vec![
+            mk_bin_delta(
+                &base,
+                PoolId(0),
+                10,
+                vec![(10, 1, 1), (11, 2, 2), (12, 3, 3), (13, 4, 4)],
+                act,
+            ),
+            mk_bin_delta(&base, PoolId(2), 30, vec![], inact),
+            mk_bin_delta(&base, PoolId(4), 50, vec![], inact),
+        ];
+        assert_batch_vs_seq_parity(&base, &bin_equal, "bin_equal");
+        assert_batch_vs_seq_parity(&base, &bin_grow, "bin_grow");
+        assert_batch_vs_seq_parity(&base, &bin_shrink, "bin_shrink");
+    }
+
+    #[test]
+    fn mixed_grow_shrink_zero_shift_all_three_totals_for_native_clmm() {
+        let clmm_rows: [&[(i32, i128, u128)]; 7] = [
+            &[(0, 10, 10), (60, 20, 20), (120, 30, 30)],
+            &[(10, 100, 100), (20, 200, 200)],
+            &[(0, 1, 1), (60, 2, 2)],
+            &[(5, 50, 50), (15, 60, 60), (25, 70, 70)],
+            &[(0, 7, 7), (60, 8, 8)],
+            &[(100, 90, 90)],
+            &[(0, 3, 3), (60, 4, 4)],
+        ];
+        let base = build_mixed_snapshot(&[], &clmm_rows, 0);
+        let act = ActiveAfter::Active;
+        let inact = ActiveAfter::Inactive;
+
+        let clmm_equal = vec![
+            mk_clmm_delta(&base, PoolId(0), 60, vec![(0, 10, 10)], act),
+            mk_clmm_delta(
+                &base,
+                PoolId(2),
+                60,
+                vec![(0, 1, 1), (60, 2, 2), (120, 3, 3), (180, 4, 4)],
+                act,
+            ),
+            mk_clmm_delta(
+                &base,
+                PoolId(4),
+                60,
+                vec![(0, 7, 7), (60, 8, 8), (120, 9, 9)],
+                act,
+            ),
+            mk_clmm_delta(&base, PoolId(6), 60, vec![(0, 3, 3)], act),
+        ];
+        let clmm_grow = vec![
+            mk_clmm_delta(&base, PoolId(0), 60, vec![(0, 11, 11)], act),
+            mk_clmm_delta(
+                &base,
+                PoolId(2),
+                60,
+                vec![(0, 1, 1), (60, 2, 2), (120, 3, 3), (180, 4, 4), (240, 5, 5)],
+                act,
+            ),
+            mk_clmm_delta(
+                &base,
+                PoolId(4),
+                60,
+                vec![(0, 7, 7), (60, 8, 8), (120, 9, 9), (180, 10, 10)],
+                act,
+            ),
+        ];
+        let clmm_shrink = vec![
+            mk_clmm_delta(
+                &base,
+                PoolId(0),
+                60,
+                vec![(0, 10, 10), (60, 20, 20), (120, 30, 30), (180, 40, 40)],
+                act,
+            ),
+            mk_clmm_delta(&base, PoolId(2), 60, vec![], inact),
+            mk_clmm_delta(&base, PoolId(4), 60, vec![], inact),
+        ];
+        assert_batch_vs_seq_parity(&base, &clmm_equal, "clmm_equal");
+        assert_batch_vs_seq_parity(&base, &clmm_grow, "clmm_grow");
+        assert_batch_vs_seq_parity(&base, &clmm_shrink, "clmm_shrink");
+    }
+
+    #[test]
+    fn same_len_and_mixed_bin_clmm_non_extended_batch_parity() {
+        let base = build_mixed_snapshot(
+            &[
+                &[(10, 1, 2), (11, 3, 4)],
+                &[(20, 5, 6), (21, 7, 8)],
+                &[(30, 9, 10)],
+            ],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30)]],
+            2,
+        );
+        let act = ActiveAfter::Active;
+        let same_len_deltas = vec![
+            mk_bin_delta(&base, PoolId(0), 11, vec![(10, 11, 12), (11, 13, 14)], act),
+            mk_bin_delta(&base, PoolId(1), 21, vec![(20, 15, 16), (21, 17, 18)], act),
+            mk_clmm_delta(
+                &base,
+                PoolId(3),
+                60,
+                vec![(0, 100, 100), (60, 200, 200)],
+                act,
+            ),
+        ];
+        assert_batch_vs_seq_parity(&base, &same_len_deltas, "same_len");
+
+        let mixed_deltas = vec![
+            mk_bin_delta(&base, PoolId(0), 11, vec![(10, 99, 99)], act),
+            mk_v2_delta(&base, PoolId(5), 5_555_555, 6_666_666),
+            mk_clmm_delta(
+                &base,
+                PoolId(3),
+                60,
+                vec![(0, 10, 10), (60, 20, 20), (120, 30, 30)],
+                act,
+            ),
+            mk_bin_delta(&base, PoolId(1), 21, vec![(20, 50, 60), (21, 70, 80)], act),
+            mk_bin_delta(
+                &base,
+                PoolId(2),
+                31,
+                vec![(30, 1, 2), (31, 3, 4), (32, 5, 6)],
+                act,
+            ),
+            mk_clmm_delta(&base, PoolId(4), 120, vec![], ActiveAfter::Inactive),
+            mk_v2_delta(&base, PoolId(6), 7_777_777, 8_888_888),
+        ];
+        assert_batch_vs_seq_parity(&base, &mixed_deltas, "mixed_variants");
+    }
+
+    #[test]
+    fn duplicate_pool_id_chained_deltas_and_atomicity() {
+        let base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6)]],
+            &[&[(0, 10, 10)]],
+            0,
+        );
+        let act = ActiveAfter::Active;
+        let d1 = mk_bin_delta(
+            &base,
+            PoolId(0),
+            11,
+            vec![(10, 10, 20), (11, 30, 40), (12, 50, 60)],
+            act,
+        );
+        let mut mid = base.clone();
+        assert!(d1.apply(&mut mid, false).is_ok(), "d1 apply");
+        let d2 = mk_bin_delta(&mid, PoolId(0), 12, vec![(12, 500, 600)], act);
+        let d_other = mk_bin_delta(&base, PoolId(1), 21, vec![(20, 9, 9), (21, 8, 8)], act);
+
+        let chained = vec![d1.clone(), d_other.clone(), d2];
+        assert_batch_vs_seq_parity(&base, &chained, "duplicate_pool_id_chained");
+
+        let bad_d2 = mk_bin_delta(&base, PoolId(0), 99, vec![(99, 1, 1)], act);
+        let bad_chain = vec![d1, d_other, bad_d2];
+        let mut snap = base.clone();
+        let err = ExtendedPoolDelta::apply_batch_forward(&bad_chain, &mut snap);
+        assert!(err.is_err(), "broken A->B / A->X chain must error");
+        assert_eq!(
+            snap.to_rkyv_bytes().expect("snap rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+            "duplicate-PoolId mid-batch error must leave snapshot completely untouched"
+        );
+    }
+
+    #[test]
+    fn mid_batch_mismatch_is_strictly_atomic_with_exact_error_parity() {
+        let base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6)], &[(30, 7, 8)]],
+            &[&[(0, 10, 10)]],
+            1,
+        );
+        let act = ActiveAfter::Active;
+        let d0 = mk_bin_delta(
+            &base,
+            PoolId(0),
+            11,
+            vec![(10, 1, 1), (11, 2, 2), (12, 3, 3)],
+            act,
+        );
+        let d1 = mk_bin_delta(&base, PoolId(1), 21, vec![(20, 9, 9), (21, 8, 8)], act);
+        let mut bad_d2 = mk_bin_delta(&base, PoolId(2), 31, vec![(30, 4, 4)], act);
+        bad_d2.active_before = false;
+
+        let deltas = vec![d0, d1, bad_d2];
+        let mut batched = base.clone();
+        let batch_err = ExtendedPoolDelta::apply_batch_forward(&deltas, &mut batched);
+
+        let mut seq = base.clone();
+        let mut seq_err = Ok(());
+        for d in &deltas {
+            if let Err(e) = d.apply(&mut seq, false) {
+                seq_err = Err(e);
+                break;
+            }
+        }
+        assert!(batch_err.is_err(), "mid-batch mismatch must fail");
+        assert_eq!(
+            batch_err.err().map(|e| e.to_string()),
+            seq_err.err().map(|e| e.to_string()),
+            "exact error message parity on mismatch"
+        );
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+            "snapshot must be completely untouched on mid-batch mismatch"
+        );
+    }
+
+    #[test]
+    fn non_contiguous_page_range_fallback_matches_sequential() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2)], &[(20, 3, 4), (21, 5, 6)]],
+            &[&[(0, 10, 10)], &[(0, 20, 20), (60, 30, 30)]],
+            0,
+        );
+        base.discrete_bin.bin_page_range =
+            vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+        base.uni_v3.tick_page_range =
+            vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+        let act = ActiveAfter::Active;
+        let deltas = vec![
+            mk_bin_delta(
+                &base,
+                PoolId(0),
+                21,
+                vec![(20, 9, 9), (21, 8, 8), (22, 7, 7)],
+                act,
+            ),
+            mk_bin_delta(&base, PoolId(1), 11, vec![(10, 5, 5), (11, 6, 6)], act),
+            mk_clmm_delta(&base, PoolId(2), 60, vec![(0, 1, 1)], act),
+            mk_clmm_delta(&base, PoolId(3), 60, vec![(0, 2, 2), (60, 3, 3)], act),
+        ];
+        assert_batch_vs_seq_parity(&base, &deltas, "non_contiguous_fallback");
+    }
+}

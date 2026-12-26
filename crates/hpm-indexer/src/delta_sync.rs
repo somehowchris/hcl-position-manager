@@ -5476,9 +5476,7 @@ pub(crate) fn apply_forward_auxiliary_delta(
     for d in &aux.pendle_deltas {
         apply_pendle_delta_forward(working, d)?;
     }
-    for delta in &aux.extended_pool_deltas {
-        delta.apply(working, false)?;
-    }
+    crate::hydration::ExtendedPoolDelta::apply_batch_forward(&aux.extended_pool_deltas, working)?;
     Ok(())
 }
 
@@ -5495,9 +5493,10 @@ fn apply_reverse_auxiliary_deltas(
             apply_structural_swap_reverse(working, aux, swap)?;
             continue;
         }
-        for delta in aux.extended_pool_deltas.iter().rev() {
-            delta.apply(working, true)?;
-        }
+        crate::hydration::ExtendedPoolDelta::apply_batch_reverse(
+            &aux.extended_pool_deltas,
+            working,
+        )?;
         if let Some(first) = aux.extended_pool_deltas.first() {
             first.restore_optional_columns(working);
         }
