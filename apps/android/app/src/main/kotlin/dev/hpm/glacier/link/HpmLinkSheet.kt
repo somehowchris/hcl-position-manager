@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +47,8 @@ import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
 import java.security.SecureRandom
 
+private val LINK_RNG: SecureRandom = SecureRandom()
+
 /**
  * `HPM-LINK/1` Cross-Ecosystem Continuity Sheet (`SPEC-17 §4.2`, `NAT-009`, `P0-08`).
  *
@@ -57,11 +60,46 @@ import java.security.SecureRandom
  *   using a freshly generated 32-byte `SecureRandom` responder ephemeral public key.
  * - Zero hardcoded demo keys, zero sample fallback payloads, zero self-sealed verification bypasses.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HpmLinkSheet(
     sessions: List<HpmLinkSession>,
     nowUnixMs: Long,
+    onDeriveVisualSas: (initiatorPk: ByteArray, responderPk: ByteArray, sasSalt: ByteArray) -> String,
+    onPairFromQr: (
+        peerName: String,
+        platform: String,
+        host: String,
+        port: Int,
+        sas6: String,
+        qrJson: String,
+        responderPkHex: String,
+    ) -> Unit,
+    onConfirmSas: (sessionId: String) -> Unit,
+    onRevokeSession: (sessionId: String, reasonCode: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val nowUnixMsState = rememberUpdatedState(nowUnixMs)
+    val nowUnixMsProvider = remember(nowUnixMsState) { { nowUnixMsState.value } }
+    HpmLinkSheet(
+        sessions = sessions,
+        nowUnixMsProvider = nowUnixMsProvider,
+        onDeriveVisualSas = onDeriveVisualSas,
+        onPairFromQr = onPairFromQr,
+        onConfirmSas = onConfirmSas,
+        onRevokeSession = onRevokeSession,
+        onDismiss = onDismiss,
+    )
+}
+
+/**
+ * Provider-isolated overload of [HpmLinkSheet] that defers reading [nowUnixMsProvider] until
+ * the QR pair action runs, preventing 1Hz clock ticks from recomposing the sheet tree.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun HpmLinkSheet(
+    sessions: List<HpmLinkSession>,
+    nowUnixMsProvider: () -> Long,
     onDeriveVisualSas: (initiatorPk: ByteArray, responderPk: ByteArray, sasSalt: ByteArray) -> String,
     onPairFromQr: (
         peerName: String,
@@ -194,11 +232,11 @@ fun HpmLinkSheet(
             OutlinedButton(
                 onClick = {
                     val trimmed = qrInput.trim()
-                    HpmLinkNsdDiscovery.parsePairingQr(trimmed, nowUnixMs = nowUnixMs).fold(
+                    HpmLinkNsdDiscovery.parsePairingQr(trimmed, nowUnixMs = nowUnixMsProvider()).fold(
                         onSuccess = { qr ->
                             val initPk = qr.initiatorPkBytes()!!
                             val salt = qr.sasSaltBytes()!!
-                            val responderPk = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                            val responderPk = ByteArray(32).also { LINK_RNG.nextBytes(it) }
                             val responderPkHex = Blake3.toLowerHex(responderPk)
                             val sas = onDeriveVisualSas(initPk, responderPk, salt)
                             val matchedLan = discoveredPeers.firstOrNull {

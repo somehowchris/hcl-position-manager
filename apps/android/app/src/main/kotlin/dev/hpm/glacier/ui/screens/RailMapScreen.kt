@@ -10,7 +10,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +33,7 @@ import dev.hpm.glacier.design.GlacierPillTone
 import dev.hpm.glacier.design.GlacierStatusGlyph
 import dev.hpm.glacier.design.GlacierStatusGlyphView
 import dev.hpm.glacier.design.LocalGlacierColors
+import dev.hpm.glacier.design.LocalGlacierMotionConfig
 import dev.hpm.glacier.design.LocalGlacierSpacing
 import dev.hpm.glacier.design.LocalGlacierType
 import dev.hpm.glacier.design.RailMapBundleUi
@@ -166,6 +171,23 @@ fun RailMapScreen(
         }
 
         // Synchronized Accessible Steps Table (SPEC-16 §5.3)
+        // Bounded maxHeight prevents infinite-height nesting inside the parent verticalScroll Column
+        // while virtualizing large DAGs to O(1) visible LayoutNodes.
+        val stepsListState = rememberLazyListState()
+        val motionConfig = LocalGlacierMotionConfig.current
+        androidx.compose.runtime.LaunchedEffect(slice.selectedStepId, slice.steps.size) {
+            val targetIdx = slice.steps.indexOfFirst { it.stepId == slice.selectedStepId }
+            if (targetIdx >= 0) {
+                val alreadyVisible = stepsListState.layoutInfo.visibleItemsInfo.any { it.index == targetIdx }
+                if (!alreadyVisible) {
+                    if (motionConfig.reducedMotion) {
+                        stepsListState.scrollToItem(targetIdx)
+                    } else {
+                        stepsListState.animateScrollToItem(targetIdx)
+                    }
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -175,40 +197,53 @@ fun RailMapScreen(
             Spacer(modifier = Modifier.height(8.dp))
             Text("Steps table", style = type.title, color = colors.ink)
             Spacer(modifier = Modifier.height(8.dp))
-            slice.steps.forEach { step ->
-                val isSelected = step.stepId == slice.selectedStepId
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .glacierMinTouchTarget()
-                        .background(if (isSelected) colors.signalWash else colors.canvas)
-                        .clickable { onSelectStep(step.stepId) }
-                        .semantics { role = Role.Button }
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    GlacierStatusGlyphView(
-                        glyph = GlacierStatusGlyph.fromSymbolId(step.glyphId),
-                        size = 18.dp,
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("${step.label} (${step.protocol})", style = type.bodyMediumWeight, color = colors.ink)
-                        Text("${step.chainLabel} \u00b7 ${step.loweredSelector}", style = type.axisTick, color = colors.ink3)
+            LazyColumn(
+                state = stepsListState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 480.dp),
+            ) {
+                itemsIndexed(
+                    items = slice.steps,
+                    key = { idx, step -> "${idx}_${step.stepId}" },
+                    contentType = { _, _ -> "railmap_step" },
+                ) { _, step ->
+                    val isSelected = step.stepId == slice.selectedStepId
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .glacierMinTouchTarget()
+                                .background(if (isSelected) colors.signalWash else colors.canvas)
+                                .clickable { onSelectStep(step.stepId) }
+                                .semantics { role = Role.Button }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            GlacierStatusGlyphView(
+                                glyph = GlacierStatusGlyph.fromSymbolId(step.glyphId),
+                                size = 18.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${step.label} (${step.protocol})", style = type.bodyMediumWeight, color = colors.ink)
+                                Text("${step.chainLabel} \u00b7 ${step.loweredSelector}", style = type.axisTick, color = colors.ink3)
+                            }
+                            val isReadOnlyStep = step.loweredSelector.equals("eth_getLogs", ignoreCase = true) ||
+                                step.loweredSelector.startsWith("eth_call", ignoreCase = true)
+                            Text(
+                                text = when {
+                                    step.gasEstimate > 0L -> "${step.gasEstimate}"
+                                    isReadOnlyStep -> "RPC"
+                                    else -> "Est."
+                                },
+                                style = type.hash,
+                                color = colors.ink2,
+                            )
+                        }
+                        HorizontalDivider(color = colors.lineHair)
                     }
-                    val isReadOnlyStep = step.loweredSelector.equals("eth_getLogs", ignoreCase = true) ||
-                        step.loweredSelector.startsWith("eth_call", ignoreCase = true)
-                    Text(
-                        text = when {
-                            step.gasEstimate > 0L -> "${step.gasEstimate}"
-                            isReadOnlyStep -> "RPC"
-                            else -> "Est."
-                        },
-                        style = type.hash,
-                        color = colors.ink2,
-                    )
                 }
-                HorizontalDivider(color = colors.lineHair)
             }
         }
     }
