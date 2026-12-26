@@ -15,12 +15,21 @@ graphs with exact golden-vector parity (<= 15 bps drift, target 0 bps).
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import math
 import pathlib
 import struct
 from typing import Iterable, Sequence
+
+_F32_STRUCT = struct.Struct("<f")
+_F32_PACK = _F32_STRUCT.pack
+_F32_UNPACK = _F32_STRUCT.unpack
+_INV_256_F32 = _F32_UNPACK(_F32_PACK(1.0 / 256.0))[0]
+_TOKEN_NORM_F32: tuple[float, ...] = tuple(
+    array.array("f", (float(x) * _INV_256_F32 for x in range(258)))
+)
 
 # ---------------------------------------------------------------------------
 # ONNX Protobuf Constants (verified against onnx.proto / tract-onnx 0.23.11)
@@ -207,42 +216,150 @@ def make_model(
 # Deterministic INT8 Static Quantization Helpers & Reference Evaluator
 # ---------------------------------------------------------------------------
 def quantize_i8_symmetric(mat: Sequence[Sequence[float]]) -> tuple[list[int], float, list[list[float]]]:
-    flat = [v for row in mat for v in row]
-    max_abs = max((abs(v) for v in flat), default=0.0)
+    max_abs = 0.0
+    for row in mat:
+        for v in row:
+            av = -v if v < 0.0 else v
+            if av > max_abs:
+                max_abs = av
     scale = (max_abs / 127.0) if max_abs > 1e-8 else (1.0 / 127.0)
     # Round scale to f32 exactness so Python reference matches ONNX f32 exactly
-    scale_f32 = struct.unpack("<f", struct.pack("<f", scale))[0]
+    scale_f32 = _F32_UNPACK(_F32_PACK(scale))[0]
+    pack = _F32_PACK
+    unpack = _F32_UNPACK
+    deq_lut: dict[int, float] = {0: 0.0}
+    val_cache: dict[float, tuple[int, float]] = {0.0: (0, 0.0)}
     q_flat: list[int] = []
+    q_extend = q_flat.extend
     deq_mat: list[list[float]] = []
+    deq_mat_append = deq_mat.append
     for row in mat:
+        q_row: list[int] = []
         deq_row: list[float] = []
+        qr_append = q_row.append
+        dr_append = deq_row.append
         for v in row:
-            q = int(round(v / scale_f32))
-            q = max(-127, min(127, q))
-            q_flat.append(q)
-            deq_row.append(_f32(float(q) * scale_f32))
-        deq_mat.append(deq_row)
+            cached = val_cache.get(v)
+            if cached is not None:
+                q, deq = cached
+            else:
+                q = int(round(v / scale_f32))
+                if q < -127:
+                    q = -127
+                elif q > 127:
+                    q = 127
+                deq = deq_lut.get(q)
+                if deq is None:
+                    deq = unpack(pack(float(q) * scale_f32))[0]
+                    deq_lut[q] = deq
+                val_cache[v] = (q, deq)
+            qr_append(q)
+            dr_append(deq)
+        q_extend(q_row)
+        deq_mat_append(deq_row)
     return q_flat, scale_f32, deq_mat
 
 
 def _f32(x: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", x))[0]
+    return _F32_UNPACK(_F32_PACK(x))[0]
+
+
+def _compile_sparse_cols(
+    mat: Sequence[Sequence[float]],
+) -> tuple[tuple[tuple[int, float], ...], ...]:
+    inner = len(mat)
+    cols = len(mat[0]) if inner else 0
+    return tuple(
+        tuple((k, mat[k][c]) for k in range(inner) if mat[k][c] != 0.0)
+        for c in range(cols)
+    )
+
+
+def _compile_token_sparse_cols(
+    mat: Sequence[Sequence[float]],
+) -> tuple[tuple, ...]:
+    """Precompile non-zero columns with shared 258-entry f32 product LUTs."""
+    inner = len(mat)
+    cols = len(mat[0]) if inner else 0
+    prod_luts: dict[float, tuple[float, ...]] = {}
+    compiled_cols = []
+    for c in range(cols):
+        nz_k: list[int] = []
+        nz_luts: list[tuple[float, ...]] = []
+        first_w = 0.0
+        uniform = True
+        for k in range(inner):
+            w = mat[k][c]
+            if w == 0.0:
+                continue
+            lut = prod_luts.get(w)
+            if lut is None:
+                lut = tuple(array.array("f", (x * w for x in _TOKEN_NORM_F32)))
+                prod_luts[w] = lut
+            if not nz_k:
+                first_w = w
+            elif w != first_w:
+                uniform = False
+            nz_k.append(k)
+            nz_luts.append(lut)
+        if not nz_k:
+            compiled_cols.append((0, 0, 0, ()))
+        elif uniform and nz_k[-1] - nz_k[0] + 1 == len(nz_k):
+            compiled_cols.append((1, nz_k[0], nz_k[-1] + 1, nz_luts[0]))
+        elif len(nz_k) == inner:
+            compiled_cols.append((2, 0, inner, tuple(nz_luts)))
+        else:
+            compiled_cols.append((3, 0, 0, tuple(zip(nz_k, nz_luts))))
+    return tuple(compiled_cols)
+
+
+def _matvec_sparse(
+    vec: Sequence[float],
+    sparse_cols: Sequence[Sequence[tuple[int, float]]],
+) -> list[float]:
+    pack = _F32_PACK
+    unpack = _F32_UNPACK
+    out: list[float] = []
+    for col in sparse_cols:
+        acc = 0.0
+        for k, w in col:
+            x = vec[k]
+            if x == 0.0:
+                continue
+            acc = unpack(pack(acc + unpack(pack(x * w))[0]))[0]
+        out.append(acc)
+    return out
+
+
+def _matvec_token_sparse(
+    tokens: Sequence[int],
+    sparse_cols: Sequence[tuple],
+) -> list[float]:
+    pack = _F32_PACK
+    unpack = _F32_UNPACK
+    out: list[float] = []
+    for kind, start, stop, data in sparse_cols:
+        acc = 0.0
+        if kind == 1:
+            for tok in tokens[start:stop]:
+                if tok:
+                    acc = unpack(pack(acc + data[tok]))[0]
+        elif kind == 2:
+            for tok, prod_lut in zip(tokens, data):
+                if tok:
+                    acc = unpack(pack(acc + prod_lut[tok]))[0]
+        elif kind == 3:
+            for k, prod_lut in data:
+                tok = tokens[k]
+                if tok:
+                    acc = unpack(pack(acc + prod_lut[tok]))[0]
+        out.append(acc)
+    return out
 
 
 def _matmul_2d(a: Sequence[Sequence[float]], b: Sequence[Sequence[float]]) -> list[list[float]]:
-    rows = len(a)
-    inner = len(b)
-    cols = len(b[0])
-    out = []
-    for r in range(rows):
-        row_out = []
-        for c in range(cols):
-            acc = 0.0
-            for k in range(inner):
-                acc = _f32(acc + _f32(a[r][k] * b[k][c]))
-            row_out.append(acc)
-        out.append(row_out)
-    return out
+    sparse_cols = _compile_sparse_cols(b)
+    return [_matvec_sparse(row, sparse_cols) for row in a]
 
 
 def softmax_hamilton_bps(logits: Sequence[float], temperature_q16: int = TEMPERATURE_Q16) -> tuple[list[int], int]:
@@ -315,6 +432,7 @@ TIER_A_META_SCALES: list[float] = [
     0.05,           # 30: PUSH4
     0.05,           # 31: REVERT
 ]
+_TIER_A_META_SCALES_F32: tuple[float, ...] = tuple(array.array("f", TIER_A_META_SCALES))
 
 
 def build_tier_a_weights():
@@ -449,9 +567,15 @@ def build_tier_a_weights():
 
     return {
         "w_cd_q": w_cd_q, "s_cd": s_cd, "w_cd_deq": w_cd_deq,
+        "w_cd_tok_sparse": _compile_token_sparse_cols(w_cd_deq),
         "w_tc_q": w_tc_q, "s_tc": s_tc, "w_tc_deq": w_tc_deq,
-        "w1_q": w1_q, "s1": s1, "w1_deq": w1_deq, "b1": [_f32(x) for x in b1],
-        "w2_q": w2_q, "s2": s2, "w2_deq": w2_deq, "b2": [_f32(x) for x in b2],
+        "w_tc_tok_sparse": _compile_token_sparse_cols(w_tc_deq),
+        "w1_q": w1_q, "s1": s1, "w1_deq": w1_deq,
+        "w1_sparse": _compile_sparse_cols(w1_deq),
+        "b1": [_f32(x) for x in b1],
+        "w2_q": w2_q, "s2": s2, "w2_deq": w2_deq,
+        "w2_sparse": _compile_sparse_cols(w2_deq),
+        "b2": [_f32(x) for x in b2],
     }
 
 
@@ -531,25 +655,53 @@ def eval_tier_a_reference(
     target_code_tokens: Sequence[int],
     tier_a_meta: Sequence[int],
 ) -> list[float]:
-    inv = _f32(1.0 / 256.0)
-    cd_norm = [_f32(float(x) * inv) for x in calldata_tokens]
-    cd_mean = _f32(sum(cd_norm) / float(len(cd_norm)))
-    cd_feat = _matmul_2d([cd_norm], w["w_cd_deq"])[0]
+    pack = _F32_PACK
+    unpack = _F32_UNPACK
+    tok_lut = _TOKEN_NORM_F32
+    tanh = math.tanh
 
-    tc_norm = [_f32(float(x) * inv) for x in target_code_tokens]
-    tc_mean = _f32(sum(tc_norm) / float(len(tc_norm)))
-    tc_feat = _matmul_2d([tc_norm], w["w_tc_deq"])[0]
+    cd_sum = 0.0
+    for x in calldata_tokens:
+        cd_sum += tok_lut[x]
+    cd_mean = unpack(pack(cd_sum / float(len(calldata_tokens))))[0]
+    w_cd_tok = w.get("w_cd_tok_sparse")
+    if w_cd_tok is None:
+        w_cd_tok = _compile_token_sparse_cols(w["w_cd_deq"])
+    cd_feat = _matvec_token_sparse(calldata_tokens, w_cd_tok)
 
+    tc_sum = 0.0
+    for x in target_code_tokens:
+        tc_sum += tok_lut[x]
+    tc_mean = unpack(pack(tc_sum / float(len(target_code_tokens))))[0]
+    w_tc_tok = w.get("w_tc_tok_sparse")
+    if w_tc_tok is None:
+        w_tc_tok = _compile_token_sparse_cols(w["w_tc_deq"])
+    tc_feat = _matvec_token_sparse(target_code_tokens, w_tc_tok)
+
+    scales = _TIER_A_META_SCALES_F32
     meta_bounded = [
-        _f32(math.tanh(_f32(float(tier_a_meta[i]) * _f32(TIER_A_META_SCALES[i]))))
+        0.0
+        if (tier_a_meta[i] == 0 or scales[i] == 0.0)
+        else unpack(pack(tanh(unpack(pack(float(tier_a_meta[i]) * scales[i]))[0])))[0]
         for i in range(32)
     ]
 
-    fused = [cd_mean] + cd_feat + [tc_mean] + tc_feat + meta_bounded
-    h1_pre = _matmul_2d([fused], w["w1_deq"])[0]
-    h1 = [max(0.0, _f32(h1_pre[j] + w["b1"][j])) for j in range(16)]
-    logits_pre = _matmul_2d([h1], w["w2_deq"])[0]
-    return [_f32(logits_pre[c] + w["b2"][c]) for c in range(8)]
+    fused = [cd_mean, *cd_feat, tc_mean, *tc_feat, *meta_bounded]
+    w1_sparse = w.get("w1_sparse")
+    if w1_sparse is None:
+        w1_sparse = _compile_sparse_cols(w["w1_deq"])
+    h1_pre = _matvec_sparse(fused, w1_sparse)
+    b1 = w["b1"]
+    h1 = [
+        v if v > 0.0 else 0.0
+        for v in (unpack(pack(h1_pre[j] + b1[j]))[0] for j in range(16))
+    ]
+    w2_sparse = w.get("w2_sparse")
+    if w2_sparse is None:
+        w2_sparse = _compile_sparse_cols(w["w2_deq"])
+    logits_pre = _matvec_sparse(h1, w2_sparse)
+    b2 = w["b2"]
+    return [unpack(pack(logits_pre[c] + b2[c]))[0] for c in range(8)]
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +725,9 @@ TIER_B_FRAME_META_SCALES: list[float] = [
     0.1,            # 14: emitted_logs_count
     0.25,           # 15: reverted_child_count
 ]
+_TIER_B_FRAME_META_SCALES_F32: tuple[float, ...] = tuple(
+    array.array("f", TIER_B_FRAME_META_SCALES)
+)
 
 TIER_B_STATE_DIFF_SCALES: list[float] = [
     1.0 / 32.0,     # 0: total_frames
@@ -602,6 +757,9 @@ TIER_B_STATE_DIFF_SCALES: list[float] = [
     1.0 / 2500.0,   # 24: net_attacker_profit_ratio_bps
     1.0 / 5000.0,   # 25: watched_position_delta_loss_bps
 ] + [0.0] * 38      # 26..64 reserved forward-compatible slots
+_TIER_B_STATE_DIFF_SCALES_F32: tuple[float, ...] = tuple(
+    array.array("f", TIER_B_STATE_DIFF_SCALES)
+)
 
 
 def build_tier_b_weights():
@@ -760,13 +918,18 @@ def build_tier_b_weights():
 
     return {
         "w_fcd_q": w_fcd_q, "s_fcd": s_fcd, "w_fcd_deq": w_fcd_deq,
+        "w_fcd_tok_sparse": _compile_token_sparse_cols(w_fcd_deq),
         "w_frame_q": w_frame_q, "s_frame": s_frame, "w_frame_deq": w_frame_deq,
+        "w_frame_sparse": _compile_sparse_cols(w_frame_deq),
         "b_frame": [_f32(x) for x in b_frame],
         "w_score_q": w_score_q, "s_score": s_score, "w_score_deq": w_score_deq,
+        "w_score_sparse": _compile_sparse_cols(w_score_deq),
         "b_score": [_f32(x) for x in b_score],
         "w_b1_q": w_b1_q, "s_b1": s_b1, "w_b1_deq": w_b1_deq,
+        "w_b1_sparse": _compile_sparse_cols(w_b1_deq),
         "b_b1": [_f32(x) for x in b_b1],
         "w_b2_q": w_b2_q, "s_b2": s_b2, "w_b2_deq": w_b2_deq,
+        "w_b2_sparse": _compile_sparse_cols(w_b2_deq),
         "b_b2": [_f32(x) for x in b_b2],
     }
 
@@ -861,36 +1024,88 @@ def eval_tier_b_reference(
     frame_meta: Sequence[Sequence[int]],
     state_diff_features: Sequence[int],
 ) -> tuple[list[float], list[float]]:
-    inv = _f32(1.0 / 256.0)
+    pack = _F32_PACK
+    unpack = _F32_UNPACK
+    tok_lut = _TOKEN_NORM_F32
+    tanh = math.tanh
+    fm_scales = _TIER_B_FRAME_META_SCALES_F32
+    sd_scales = _TIER_B_STATE_DIFF_SCALES_F32
+
+    w_fcd_tok = w.get("w_fcd_tok_sparse")
+    if w_fcd_tok is None:
+        w_fcd_tok = _compile_token_sparse_cols(w["w_fcd_deq"])
+    w_frame_sparse = w.get("w_frame_sparse")
+    if w_frame_sparse is None:
+        w_frame_sparse = _compile_sparse_cols(w["w_frame_deq"])
+    w_score_sparse = w.get("w_score_sparse")
+    if w_score_sparse is None:
+        w_score_sparse = _compile_sparse_cols(w["w_score_deq"])
+    b_frame = w["b_frame"]
+    b_score_0 = w["b_score"][0]
+
     frame_h: list[list[float]] = []
     frame_scores: list[float] = []
+    frame_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[list[float], float]] = {}
+
     for f in range(32):
-        fcd_norm = [_f32(float(x) * inv) for x in frame_calldata_tokens[f]]
-        fcd_mean = _f32(sum(fcd_norm) / 256.0)
-        fcd_feat = _matmul_2d([fcd_norm], w["w_fcd_deq"])[0]
+        raw_fcd = frame_calldata_tokens[f]
+        raw_fm = frame_meta[f]
+        cache_key = (tuple(raw_fcd), tuple(raw_fm))
+        cached = frame_cache.get(cache_key)
+        if cached is not None:
+            h, score = cached
+            frame_h.append(h)
+            frame_scores.append(score)
+            continue
+
+        fcd_sum = 0.0
+        for x in raw_fcd:
+            fcd_sum += tok_lut[x]
+        fcd_mean = unpack(pack(fcd_sum / 256.0))[0]
+        fcd_feat = _matvec_token_sparse(raw_fcd, w_fcd_tok)
         fm_norm = [
-            _f32(math.tanh(_f32(float(frame_meta[f][j]) * _f32(TIER_B_FRAME_META_SCALES[j]))))
+            0.0
+            if (raw_fm[j] == 0 or fm_scales[j] == 0.0)
+            else unpack(pack(tanh(unpack(pack(float(raw_fm[j]) * fm_scales[j]))[0])))[0]
             for j in range(16)
         ]
-        f_in = [fcd_mean] + fcd_feat + fm_norm
-        h_pre = _matmul_2d([f_in], w["w_frame_deq"])[0]
-        h = [max(0.0, _f32(h_pre[k] + w["b_frame"][k])) for k in range(8)]
+        f_in = [fcd_mean, *fcd_feat, *fm_norm]
+        h_pre = _matvec_sparse(f_in, w_frame_sparse)
+        h = [
+            v if v > 0.0 else 0.0
+            for v in (unpack(pack(h_pre[k] + b_frame[k]))[0] for k in range(8))
+        ]
+        sc_pre = _matvec_sparse(h, w_score_sparse)[0]
+        score = unpack(pack(sc_pre + b_score_0))[0]
+        frame_cache[cache_key] = (h, score)
         frame_h.append(h)
-        sc_pre = _matmul_2d([h], w["w_score_deq"])[0][0]
-        frame_scores.append(_f32(sc_pre + w["b_score"][0]))
+        frame_scores.append(score)
 
     frame_max = [max(frame_h[f][k] for f in range(32)) for k in range(8)]
-    frame_avg = [_f32(sum(frame_h[f][k] for f in range(32)) / 32.0) for k in range(8)]
+    frame_avg = [unpack(pack(sum(frame_h[f][k] for f in range(32)) / 32.0))[0] for k in range(8)]
     sd_norm = [
-        _f32(math.tanh(_f32(float(state_diff_features[i]) * _f32(TIER_B_STATE_DIFF_SCALES[i]))))
+        0.0
+        if (state_diff_features[i] == 0 or sd_scales[i] == 0.0)
+        else unpack(pack(tanh(unpack(pack(float(state_diff_features[i]) * sd_scales[i]))[0])))[0]
         for i in range(64)
     ]
 
-    fused = frame_max + frame_avg + sd_norm
-    hb1_pre = _matmul_2d([fused], w["w_b1_deq"])[0]
-    hb1 = [max(0.0, _f32(hb1_pre[j] + w["b_b1"][j])) for j in range(16)]
-    logits_pre = _matmul_2d([hb1], w["w_b2_deq"])[0]
-    logits = [_f32(logits_pre[c] + w["b_b2"][c]) for c in range(8)]
+    fused = [*frame_max, *frame_avg, *sd_norm]
+    w_b1_sparse = w.get("w_b1_sparse")
+    if w_b1_sparse is None:
+        w_b1_sparse = _compile_sparse_cols(w["w_b1_deq"])
+    hb1_pre = _matvec_sparse(fused, w_b1_sparse)
+    b_b1 = w["b_b1"]
+    hb1 = [
+        v if v > 0.0 else 0.0
+        for v in (unpack(pack(hb1_pre[j] + b_b1[j]))[0] for j in range(16))
+    ]
+    w_b2_sparse = w.get("w_b2_sparse")
+    if w_b2_sparse is None:
+        w_b2_sparse = _compile_sparse_cols(w["w_b2_deq"])
+    logits_pre = _matvec_sparse(hb1, w_b2_sparse)
+    b_b2 = w["b_b2"]
+    logits = [unpack(pack(logits_pre[c] + b_b2[c]))[0] for c in range(8)]
     return logits, frame_scores
 
 

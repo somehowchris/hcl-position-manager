@@ -18,10 +18,12 @@ use hpm_accounting::{
     export_historical_csv, export_historical_json,
 };
 use hpm_api::dto::{
-    AnalyzeResponse, ClaimGraphSummaryDto, CompileResponse, ComponentReadiness, DualValuationDto,
-    GuardPinReceiptDto, HistoricalAnalyticsExportDto, PlanApiResponse, PortfolioSnapshotDto,
-    PositionNodeDto, ReadinessResponse, SignedBaseAmountWire, SimulateResponse,
-    SimulationCertificateDto, SimulationReportDto, TaxLotDto, UnsignedEip1559TxDto,
+    AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, CompileResponse, ComponentReadiness,
+    DualValuationDto, FrictionBreakdownDto, GuardPinReceiptDto, HistoricalAnalyticsExportDto,
+    PlanApiResponse, PortfolioSnapshotDto, PositionNodeDto, ReadinessResponse,
+    SignedBaseAmountWire, SimulateResponse, SimulationCertificateDto, SimulationReportDto,
+    TaxLotDto, UnsignedEip1559TxDto, YieldBreakdownItemDto, completeness_str,
+    inefficiency_status_str, valuation_outcome_str,
 };
 use hpm_api::{
     EventBus, StreamEventEnvelope, build_openapi_json, build_problem, build_protocol_catalog,
@@ -34,17 +36,16 @@ use hpm_domain::{
     DiagCode, DiagnosticEnvelope, DualValuation, ExecutionDag, ExecutionTarget, FlowEdge, FlowNode,
     FlowNodeKind, FrictionBreakdown, GasBreakdown, GraphIdx, Health, InefficiencyStatus, Known,
     MakinaDialect, NettedFlowRecord, NodeStateDto, OptimizationSummary, PlanId, PlanResponse,
-    PortfolioSnapshot, PositionId, PositionNode, ProgramId, ProtocolId, Ratio, ReceiptStandard,
-    SCHEMA_VERSION, SignedBaseAmountDto, SimulationCertificate, SimulationReport, Stage,
-    StateDiffSummary, TokenAmountDto, TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
-    YieldBreakdownItem, YieldComponentKind,
+    PositionId, ProgramId, ProtocolId, Ratio, ReceiptStandard, SCHEMA_VERSION,
+    SimulationCertificate, SimulationReport, Stage, StateDiffSummary, TokenAmountDto,
+    TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
 };
 use hpm_hcl::{CompileMode, RenderTheme, compile_str, render_envelope};
 use hpm_kernel::CustodyNodeMode;
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 use http::StatusCode;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 /// Frozen clock pinned across all deterministic UI fixtures (`2026-11-28T14:30:00Z`, `SPEC-11 §1.3`).
@@ -166,131 +167,160 @@ fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
         .map_err(|err| format!("failed creating {}: {err}", out_dir.display()))?;
 
     let contracts_dir = workspace_root.join("contracts");
-    let contract_registry = ContractRegistry::load_from_dir(&contracts_dir)
-        .map_err(|err| format!("failed loading ContractRegistry: {err}"))?;
-    let protocol_registry = ProtocolModuleRegistry::load_from_workspace(workspace_root)
-        .map_err(|err| format!("failed loading ProtocolModuleRegistry: {err}"))?;
 
-    let mut manifest_entries: Vec<FixtureManifestEntry> = Vec::with_capacity(12);
+    // Wave 1: run registry loads, OpenAPI generation, heavy 520-position fleet emission, and the
+    // six registry-independent scenario fixtures concurrently while preserving canonical manifest
+    // ordering `[0..=10]`.
+    let (contract_registry, protocol_registry, e00, e01, e02, e03, e04, e05, e06, e10) =
+        std::thread::scope(|scope| {
+            let h_contracts = scope.spawn(|| {
+                ContractRegistry::load_from_dir(&contracts_dir)
+                    .map_err(|err| format!("failed loading ContractRegistry: {err}"))
+            });
+            let h_protocols = scope.spawn(|| {
+                ProtocolModuleRegistry::load_from_workspace(workspace_root)
+                    .map_err(|err| format!("failed loading ProtocolModuleRegistry: {err}"))
+            });
+            let h_openapi = scope.spawn(|| {
+                let openapi_json = build_openapi_json();
+                write_fixture_bytes(
+                    out_dir,
+                    "openapi.json",
+                    "OpenAPI 3.1.0 specification generated via utoipa 5",
+                    openapi_json.into_bytes(),
+                )
+            });
+            let h_f04 = scope.spawn(|| write_fixture_04_ledger_wall_520(out_dir));
 
-    // 0. Machine-generated OpenAPI 3.1.0 document
-    let openapi_json = build_openapi_json();
-    write_fixture_raw(
-        out_dir,
-        "openapi.json",
-        "OpenAPI 3.1.0 specification generated via utoipa 5",
-        &openapi_json,
-        &mut manifest_entries,
-    )?;
+            let f01 = build_fixture_01_review_desk()?;
+            let e01 = write_fixture_json(
+                out_dir,
+                "01-review-desk-dual-valuation.json",
+                "Review Desk Ghost-vs-Solid dual-valuation gap (Tier 1 Clean & Tier 2 Caution)",
+                &f01,
+                18_432,
+            )?;
 
-    // 1. Review Desk Ghost-vs-Solid dual-valuation gap
-    let f01 = build_fixture_01_review_desk()?;
-    write_fixture_json(
-        out_dir,
-        "01-review-desk-dual-valuation.json",
-        "Review Desk Ghost-vs-Solid dual-valuation gap (Tier 1 Clean & Tier 2 Caution)",
-        &f01,
-        &mut manifest_entries,
-    )?;
+            let f02 = build_fixture_02_rail_map_fc07()?;
+            let e02 = write_fixture_json(
+                out_dir,
+                "02-rail-map-multiwave-fc07.json",
+                "Rail Map multi-wave cross-chain FC-07 DAG (parallel_pre_async vs sequential_source_first)",
+                &f02,
+                28_672,
+            )?;
 
-    // 2. Rail Map multi-wave cross-chain FC-07 DAG
-    let f02 = build_fixture_02_rail_map_fc07()?;
-    write_fixture_json(
-        out_dir,
-        "02-rail-map-multiwave-fc07.json",
-        "Rail Map multi-wave cross-chain FC-07 DAG (parallel_pre_async vs sequential_source_first)",
-        &f02,
-        &mut manifest_entries,
-    )?;
+            let f03 = build_fixture_03_strata_4layer()?;
+            let e03 = write_fixture_json(
+                out_dir,
+                "03-strata-4layer-nested.json",
+                "Strata 4-layer nested position (ETH -> WETH -> Beefy CLM -> Pendle v4 PT, FC-09 deduplicated)",
+                &f03,
+                32_768,
+            )?;
 
-    // 3. Strata 4-layer nested position (ETH -> WETH -> Beefy CLM -> Pendle v4 PT)
-    let f03 = build_fixture_03_strata_4layer()?;
-    write_fixture_json(
-        out_dir,
-        "03-strata-4layer-nested.json",
-        "Strata 4-layer nested position (ETH -> WETH -> Beefy CLM -> Pendle v4 PT, FC-09 deduplicated)",
-        &f03,
-        &mut manifest_entries,
-    )?;
+            let f05 = build_fixture_05_historical_analytics()?;
+            let e05 = write_fixture_json(
+                out_dir,
+                "05-historical-analytics-reconcile.json",
+                "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
+                &f05,
+                81_920,
+            )?;
 
-    // 4. Ledger Wall 500+ position fleet (520 deterministic positions)
-    let f04 = build_fixture_04_ledger_wall_520()?;
-    write_fixture_json(
-        out_dir,
-        "04-ledger-wall-fleet-500.json",
-        "Ledger Wall 520-position multi-chain fleet",
-        &f04,
-        &mut manifest_entries,
-    )?;
+            let f06 = build_fixture_06_hazard_slab()?;
+            let e06 = write_fixture_json(
+                out_dir,
+                "06-hazard-slab-guard-anomaly.json",
+                "HpmPostConditionGuard critical anomaly & Garnet Hazard Slab (blocks_approval = true)",
+                &f06,
+                10_240,
+            )?;
 
-    // 5. Historical Analytics TWR/MWR/lots reconciliation
-    let f05 = build_fixture_05_historical_analytics()?;
-    write_fixture_json(
-        out_dir,
-        "05-historical-analytics-reconcile.json",
-        "Historical Analytics 90-day multi-chain TWR/MWR/lots + RFC 4180 CSV/JSON reconciliation",
-        &f05,
-        &mut manifest_entries,
-    )?;
+            let f10 = build_fixture_10_live_sse_transcript()?;
+            let e10 = write_fixture_json(
+                out_dir,
+                "10-live-sse-transcript.json",
+                "Live SSE event transcript with Last-Event-ID cursors, stream.resync_required & WS frames",
+                &f10,
+                8_192,
+            )?;
 
-    // 6. HpmPostConditionGuard anomaly / Garnet Hazard Slab
-    let f06 = build_fixture_06_hazard_slab()?;
-    write_fixture_json(
-        out_dir,
-        "06-hazard-slab-guard-anomaly.json",
-        "HpmPostConditionGuard critical anomaly & Garnet Hazard Slab (blocks_approval = true)",
-        &f06,
-        &mut manifest_entries,
-    )?;
+            let contract_registry = h_contracts
+                .join()
+                .map_err(|_| String::from("ContractRegistry worker thread panicked"))??;
+            let protocol_registry = h_protocols
+                .join()
+                .map_err(|_| String::from("ProtocolModuleRegistry worker thread panicked"))??;
+            let e00 = h_openapi
+                .join()
+                .map_err(|_| String::from("openapi.json worker thread panicked"))??;
+            let e04 = h_f04
+                .join()
+                .map_err(|_| String::from("fixture 04 worker thread panicked"))??;
 
-    // 7. Score Editor ADR-025 protocol catalog + real hpm-hcl compile & diagnostics
-    let f07 = build_fixture_07_score_editor_catalog(&protocol_registry, &contract_registry)?;
-    let module_count = protocol_registry.len();
-    let protocol_count = f07
-        .get("catalog")
-        .and_then(|c| c.get("protocol_count"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let f07_desc = format!(
-        "Score Editor ADR-025 {module_count}-module protocol catalog, {protocol_count} protocols, compiled 4-layer strategy & diagnostics"
-    );
-    write_fixture_json(
-        out_dir,
-        "07-score-editor-catalog.json",
-        &f07_desc,
-        &f07,
-        &mut manifest_entries,
-    )?;
+            Ok::<_, String>((
+                contract_registry,
+                protocol_registry,
+                e00,
+                e01,
+                e02,
+                e03,
+                e04,
+                e05,
+                e06,
+                e10,
+            ))
+        })?;
 
-    // 8. Empty / onboarding state
-    let f08 = build_fixture_08_empty_onboarding(&protocol_registry, &contract_registry);
-    write_fixture_json(
-        out_dir,
-        "08-empty-onboarding.json",
-        "Clean empty & onboarding state with verified starter HCL strategy",
-        &f08,
-        &mut manifest_entries,
-    )?;
+    // Wave 2: registry-dependent fixtures (07, 08, 09) executed concurrently.
+    let (e07, e08, e09) = std::thread::scope(|scope| {
+        let h_f07 = scope.spawn(|| {
+            let f07 = build_fixture_07_score_editor_catalog(&protocol_registry, &contract_registry)?;
+            let module_count = protocol_registry.len();
+            let protocol_count = f07
+                .get("catalog")
+                .and_then(|c| c.get("protocol_count"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let f07_desc = format!(
+                "Score Editor ADR-025 {module_count}-module protocol catalog, {protocol_count} protocols, compiled 4-layer strategy & diagnostics"
+            );
+            write_fixture_json(
+                out_dir,
+                "07-score-editor-catalog.json",
+                &f07_desc,
+                &f07,
+                147_456,
+            )
+        });
 
-    // 9. Degraded RPC/quorum warning + Unpriced/Locked + expired certificate
-    let f09 = build_fixture_09_degraded_rpc_quorum(&protocol_registry, &contract_registry)?;
-    write_fixture_json(
-        out_dir,
-        "09-degraded-rpc-quorum.json",
-        "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
-        &f09,
-        &mut manifest_entries,
-    )?;
+        let f08 = build_fixture_08_empty_onboarding(&protocol_registry, &contract_registry);
+        let e08 = write_fixture_json(
+            out_dir,
+            "08-empty-onboarding.json",
+            "Clean empty & onboarding state with verified starter HCL strategy",
+            &f08,
+            4_096,
+        )?;
 
-    // 10. Live SSE event transcript + WebSocket samples
-    let f10 = build_fixture_10_live_sse_transcript()?;
-    write_fixture_json(
-        out_dir,
-        "10-live-sse-transcript.json",
-        "Live SSE event transcript with Last-Event-ID cursors, stream.resync_required & WS frames",
-        &f10,
-        &mut manifest_entries,
-    )?;
+        let f09 = build_fixture_09_degraded_rpc_quorum(&protocol_registry, &contract_registry)?;
+        let e09 = write_fixture_json(
+            out_dir,
+            "09-degraded-rpc-quorum.json",
+            "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
+            &f09,
+            8_192,
+        )?;
+
+        let e07 = h_f07
+            .join()
+            .map_err(|_| String::from("fixture 07 worker thread panicked"))??;
+
+        Ok::<_, String>((e07, e08, e09))
+    })?;
+
+    let manifest_entries = vec![e00, e01, e02, e03, e04, e05, e06, e07, e08, e09, e10];
 
     // Write deterministic manifest.json (clock ISO derived directly from FROZEN_UNIX_SECS!)
     let manifest = FixtureManifest {
@@ -300,11 +330,11 @@ fn run_into(workspace_root: &Path, out_dir: &Path) -> Result<String, String> {
         fixture_count: manifest_entries.len(),
         files: manifest_entries,
     };
-    let manifest_json = serde_json::to_string_pretty(&manifest)
+    let mut manifest_bytes = Vec::with_capacity(4_096);
+    serde_json::to_writer_pretty(&mut manifest_bytes, &manifest)
         .map_err(|err| format!("failed serializing manifest.json: {err}"))?;
-    let mut manifest_with_nl = manifest_json;
-    manifest_with_nl.push('\n');
-    fs::write(out_dir.join("manifest.json"), manifest_with_nl.as_bytes())
+    manifest_bytes.push(b'\n');
+    fs::write(out_dir.join("manifest.json"), &manifest_bytes)
         .map_err(|err| format!("failed writing fixtures/ui/manifest.json: {err}"))?;
 
     Ok(format!(
@@ -318,35 +348,32 @@ fn write_fixture_json<T: Serialize>(
     filename: &str,
     scenario: &str,
     payload: &T,
-    entries: &mut Vec<FixtureManifestEntry>,
-) -> Result<(), String> {
-    let serialized = serde_json::to_string_pretty(payload)
+    capacity_hint: usize,
+) -> Result<FixtureManifestEntry, String> {
+    let mut buf = Vec::with_capacity(capacity_hint);
+    serde_json::to_writer_pretty(&mut buf, payload)
         .map_err(|err| format!("failed serializing {filename}: {err}"))?;
-    write_fixture_raw(out_dir, filename, scenario, &serialized, entries)
+    write_fixture_bytes(out_dir, filename, scenario, buf)
 }
 
-fn write_fixture_raw(
+fn write_fixture_bytes(
     out_dir: &Path,
     filename: &str,
     scenario: &str,
-    content: &str,
-    entries: &mut Vec<FixtureManifestEntry>,
-) -> Result<(), String> {
-    let mut normalized = String::from(content);
-    if !normalized.ends_with('\n') {
-        normalized.push('\n');
+    mut bytes: Vec<u8>,
+) -> Result<FixtureManifestEntry, String> {
+    if bytes.last() != Some(&b'\n') {
+        bytes.push(b'\n');
     }
-    let bytes = normalized.as_bytes();
-    let digest = hex::encode(Sha256::digest(bytes));
+    let digest = hex::encode(Sha256::digest(&bytes));
     let dest = out_dir.join(filename);
-    fs::write(&dest, bytes).map_err(|err| format!("failed writing {}: {err}", dest.display()))?;
-    entries.push(FixtureManifestEntry {
+    fs::write(&dest, &bytes).map_err(|err| format!("failed writing {}: {err}", dest.display()))?;
+    Ok(FixtureManifestEntry {
         file: String::from(filename),
         scenario: String::from(scenario),
         bytes: bytes.len(),
         sha256: digest,
-    });
-    Ok(())
+    })
 }
 
 const fn pinned_mainnet_block() -> BlockRef {
@@ -373,14 +400,6 @@ const fn pinned_base_block() -> BlockRef {
 
 const fn usdc_base_asset() -> AssetId {
     AssetId::erc20(Chain::Base, USDC_BASE)
-}
-
-fn signed_usdc(raw: &str, display: &str) -> SignedBaseAmountDto {
-    SignedBaseAmountDto {
-        denom: usdc_base_asset(),
-        raw_signed: String::from(raw),
-        display: String::from(display),
-    }
 }
 
 fn sha_pin(reg: &ProtocolModuleRegistry, path: &str) -> Result<String, String> {
@@ -1348,13 +1367,304 @@ fn build_fixture_03_strata_4layer() -> Result<serde_json::Value, String> {
 // Fixture 04: Ledger Wall 520-Position Multi-Chain Fleet
 // ============================================================================
 
+/// Zero-copy canonical-alphabetical JSON view over [`SignedBaseAmountWire`].
+#[derive(Serialize)]
+struct SortedSignedBaseAmount<'a> {
+    denom: &'a str,
+    display: &'a str,
+    raw_signed: &'a str,
+}
+
+impl<'a> SortedSignedBaseAmount<'a> {
+    const fn from_wire(w: &'a SignedBaseAmountWire) -> Self {
+        Self {
+            denom: w.denom.as_str(),
+            display: w.display.as_str(),
+            raw_signed: w.raw_signed.as_str(),
+        }
+    }
+}
+
+/// Zero-copy canonical-alphabetical JSON view over [`FrictionBreakdownDto`].
+#[expect(
+    clippy::struct_field_names,
+    reason = "exact canonical JSON field names matching FrictionBreakdownDto"
+)]
+#[derive(Serialize)]
+struct SortedFrictionBreakdown<'a> {
+    gas_cost_base: &'a str,
+    protocol_exit_fees_base: &'a str,
+    slippage_base: &'a str,
+    unexplained_leak_base: &'a str,
+}
+
+impl<'a> SortedFrictionBreakdown<'a> {
+    const fn from_dto(fb: &'a FrictionBreakdownDto) -> Self {
+        Self {
+            gas_cost_base: fb.gas_cost_base.as_str(),
+            protocol_exit_fees_base: fb.protocol_exit_fees_base.as_str(),
+            slippage_base: fb.slippage_base.as_str(),
+            unexplained_leak_base: fb.unexplained_leak_base.as_str(),
+        }
+    }
+}
+
+/// Zero-copy canonical-alphabetical JSON view over [`DualValuationDto`].
+#[derive(Serialize)]
+struct SortedDualValuation<'a> {
+    base_currency: &'a str,
+    completeness: &'a str,
+    friction_breakdown: SortedFrictionBreakdown<'a>,
+    inefficiency_gap_base: Option<&'a str>,
+    inefficiency_gap_bps: Option<u32>,
+    joint_realizable_base: Option<&'a str>,
+    mark_outcome: &'a str,
+    onchain_mark_base: Option<&'a str>,
+    status: &'a str,
+    swap_realizable_base: Option<&'a str>,
+    unwind_outcome: &'a str,
+}
+
+impl<'a> SortedDualValuation<'a> {
+    fn from_dto(dv: &'a DualValuationDto) -> Self {
+        Self {
+            base_currency: dv.base_currency.as_str(),
+            completeness: dv.completeness.as_str(),
+            friction_breakdown: SortedFrictionBreakdown::from_dto(&dv.friction_breakdown),
+            inefficiency_gap_base: dv.inefficiency_gap_base.as_deref(),
+            inefficiency_gap_bps: dv.inefficiency_gap_bps,
+            joint_realizable_base: dv.joint_realizable_base.as_deref(),
+            mark_outcome: dv.mark_outcome.as_str(),
+            onchain_mark_base: dv.onchain_mark_base.as_deref(),
+            status: dv.status.as_str(),
+            swap_realizable_base: dv.swap_realizable_base.as_deref(),
+            unwind_outcome: dv.unwind_outcome.as_str(),
+        }
+    }
+}
+
+/// Zero-copy canonical-alphabetical JSON view over [`BlockRefDto`].
+#[derive(Serialize)]
+struct SortedBlockRef<'a> {
+    chain: &'a str,
+    chain_id: u64,
+    hash: &'a str,
+    number: u64,
+    parent_hash: &'a str,
+    state_root: &'a str,
+    timestamp: u64,
+}
+
+impl<'a> SortedBlockRef<'a> {
+    const fn from_dto(b: &'a BlockRefDto) -> Self {
+        Self {
+            chain: b.chain.as_str(),
+            chain_id: b.chain_id,
+            hash: b.hash.as_str(),
+            number: b.number,
+            parent_hash: b.parent_hash.as_str(),
+            state_root: b.state_root.as_str(),
+            timestamp: b.timestamp,
+        }
+    }
+}
+
+struct SortedBlockRefSlice<'a>(&'a [BlockRefDto]);
+
+impl Serialize for SortedBlockRefSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(SortedBlockRef::from_dto))
+    }
+}
+
+/// Zero-copy canonical-alphabetical JSON view over [`YieldBreakdownItemDto`].
+#[derive(Serialize)]
+struct SortedYieldBreakdownItem<'a> {
+    amount_base: SortedSignedBaseAmount<'a>,
+    kind: &'a str,
+    source_asset: Option<&'a str>,
+}
+
+impl<'a> SortedYieldBreakdownItem<'a> {
+    fn from_dto(item: &'a YieldBreakdownItemDto) -> Self {
+        Self {
+            amount_base: SortedSignedBaseAmount::from_wire(&item.amount_base),
+            kind: item.kind.as_str(),
+            source_asset: item.source_asset.as_deref(),
+        }
+    }
+}
+
+struct SortedYieldBreakdownSlice<'a>(&'a [YieldBreakdownItemDto]);
+
+impl Serialize for SortedYieldBreakdownSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(SortedYieldBreakdownItem::from_dto))
+    }
+}
+
+/// Zero-copy canonical-alphabetical JSON view over [`PositionNodeDto`].
+#[derive(Serialize)]
+struct SortedPositionNode<'a> {
+    accrued_yield_base: SortedSignedBaseAmount<'a>,
+    base_currency: &'a str,
+    chain: &'a str,
+    children: SortedPositionNodeSlice<'a>,
+    dual_valuation: SortedDualValuation<'a>,
+    fees_base: SortedSignedBaseAmount<'a>,
+    health_factor_bps: Option<u32>,
+    incentives_base: SortedSignedBaseAmount<'a>,
+    is_look_through_only: bool,
+    label: &'a str,
+    layer_depth: u8,
+    layer_kind: &'a str,
+    position_id: &'a str,
+    principal_base: SortedSignedBaseAmount<'a>,
+    protocol: &'a str,
+    realized_pnl_base: SortedSignedBaseAmount<'a>,
+    receipt_asset: &'a str,
+    receipt_quantity_raw: &'a str,
+    risk_flags: &'a [String],
+    unrealized_pnl_base: SortedSignedBaseAmount<'a>,
+    yield_breakdown: SortedYieldBreakdownSlice<'a>,
+}
+
+impl<'a> SortedPositionNode<'a> {
+    fn from_dto(node: &'a PositionNodeDto) -> Self {
+        Self {
+            accrued_yield_base: SortedSignedBaseAmount::from_wire(&node.accrued_yield_base),
+            base_currency: node.base_currency.as_str(),
+            chain: node.chain.as_str(),
+            children: SortedPositionNodeSlice(&node.children),
+            dual_valuation: SortedDualValuation::from_dto(&node.dual_valuation),
+            fees_base: SortedSignedBaseAmount::from_wire(&node.fees_base),
+            health_factor_bps: node.health_factor_bps,
+            incentives_base: SortedSignedBaseAmount::from_wire(&node.incentives_base),
+            is_look_through_only: node.is_look_through_only,
+            label: node.label.as_str(),
+            layer_depth: node.layer_depth,
+            layer_kind: node.layer_kind.as_str(),
+            position_id: node.position_id.as_str(),
+            principal_base: SortedSignedBaseAmount::from_wire(&node.principal_base),
+            protocol: node.protocol.as_str(),
+            realized_pnl_base: SortedSignedBaseAmount::from_wire(&node.realized_pnl_base),
+            receipt_asset: node.receipt_asset.as_str(),
+            receipt_quantity_raw: node.receipt_quantity_raw.as_str(),
+            risk_flags: &node.risk_flags,
+            unrealized_pnl_base: SortedSignedBaseAmount::from_wire(&node.unrealized_pnl_base),
+            yield_breakdown: SortedYieldBreakdownSlice(&node.yield_breakdown),
+        }
+    }
+}
+
+struct SortedPositionNodeSlice<'a>(&'a [PositionNodeDto]);
+
+impl Serialize for SortedPositionNodeSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(SortedPositionNode::from_dto))
+    }
+}
+
+/// Zero-copy canonical-alphabetical JSON view over [`PortfolioSnapshotDto`] (without `claim_graph`).
+#[derive(Serialize)]
+struct SortedPortfolioSnapshot<'a> {
+    base_currency: &'a str,
+    block_refs: SortedBlockRefSlice<'a>,
+    completeness: &'a str,
+    observed_unix_ms: u64,
+    owner: &'a str,
+    positions: SortedPositionNodeSlice<'a>,
+    schema_version: &'a str,
+    total_accrued_yield_base: SortedSignedBaseAmount<'a>,
+    total_dual_valuation: SortedDualValuation<'a>,
+    total_fees_base: SortedSignedBaseAmount<'a>,
+    total_incentives_base: SortedSignedBaseAmount<'a>,
+    total_principal_base: SortedSignedBaseAmount<'a>,
+    total_realized_pnl_base: SortedSignedBaseAmount<'a>,
+    total_unrealized_pnl_base: SortedSignedBaseAmount<'a>,
+}
+
+impl<'a> SortedPortfolioSnapshot<'a> {
+    fn from_dto(dto: &'a PortfolioSnapshotDto) -> Self {
+        Self {
+            base_currency: dto.base_currency.as_str(),
+            block_refs: SortedBlockRefSlice(&dto.block_refs),
+            completeness: dto.completeness.as_str(),
+            observed_unix_ms: dto.observed_unix_ms,
+            owner: dto.owner.as_str(),
+            positions: SortedPositionNodeSlice(&dto.positions),
+            schema_version: dto.schema_version.as_str(),
+            total_accrued_yield_base: SortedSignedBaseAmount::from_wire(
+                &dto.total_accrued_yield_base,
+            ),
+            total_dual_valuation: SortedDualValuation::from_dto(&dto.total_dual_valuation),
+            total_fees_base: SortedSignedBaseAmount::from_wire(&dto.total_fees_base),
+            total_incentives_base: SortedSignedBaseAmount::from_wire(&dto.total_incentives_base),
+            total_principal_base: SortedSignedBaseAmount::from_wire(&dto.total_principal_base),
+            total_realized_pnl_base: SortedSignedBaseAmount::from_wire(
+                &dto.total_realized_pnl_base,
+            ),
+            total_unrealized_pnl_base: SortedSignedBaseAmount::from_wire(
+                &dto.total_unrealized_pnl_base,
+            ),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SortedRiskFlagDescriptions<'a> {
+    elevated_spread: &'a str,
+    health_factor_watch: &'a str,
+    high_exit_friction: &'a str,
+}
+
+#[derive(Serialize)]
+struct SortedFleetFixture<'a> {
+    frozen_unix_secs: u64,
+    portfolio: SortedPortfolioSnapshot<'a>,
+    position_count: usize,
+    risk_flag_descriptions: SortedRiskFlagDescriptions<'a>,
+    scenario: &'a str,
+    schema_version: &'a str,
+}
+
+fn dual_valuation_dto_with_base(dv: DualValuation, base_currency: &str) -> DualValuationDto {
+    DualValuationDto {
+        base_currency: String::from(base_currency),
+        mark_outcome: String::from(valuation_outcome_str(dv.mark_outcome)),
+        unwind_outcome: String::from(valuation_outcome_str(dv.unwind_outcome)),
+        onchain_mark_base: dv.onchain_mark_base,
+        swap_realizable_base: dv.swap_realizable_base,
+        joint_realizable_base: dv.joint_realizable_base,
+        inefficiency_gap_base: dv.inefficiency_gap_base,
+        inefficiency_gap_bps: dv.inefficiency_gap_bps,
+        friction_breakdown: FrictionBreakdownDto {
+            slippage_base: dv.friction_breakdown.slippage_base,
+            protocol_exit_fees_base: dv.friction_breakdown.protocol_exit_fees_base,
+            gas_cost_base: dv.friction_breakdown.gas_cost_base,
+            unexplained_leak_base: dv.friction_breakdown.unexplained_leak_base,
+        },
+        status: String::from(inefficiency_status_str(dv.status)),
+        completeness: String::from(completeness_str(dv.completeness)),
+    }
+}
+
+fn signed_wire(denom: &str, raw_signed: String, display: String) -> SignedBaseAmountWire {
+    SignedBaseAmountWire {
+        denom: String::from(denom),
+        raw_signed,
+        display,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "generates 520 deterministic multi-chain multi-protocol positions with authentic DualValuation spreads and risk bands"
 )]
-fn build_fixture_04_ledger_wall_520() -> Result<serde_json::Value, String> {
+fn write_fixture_04_ledger_wall_520(out_dir: &Path) -> Result<FixtureManifestEntry, String> {
     const FLEET_COUNT: usize = 520;
     let base_usdc = usdc_base_asset();
+    let base_usdc_str = format!("{base_usdc}");
     let policy = DualValuationPolicy::standard(Bps::new(250).map_err(|e| format!("{e}"))?, 5);
 
     // Strictly chain-accurate (chain, protocol, layer_kind, receipt_asset, market_label) specs:
@@ -1562,7 +1872,12 @@ fn build_fixture_04_ledger_wall_520() -> Result<serde_json::Value, String> {
         ),
     ];
 
-    let mut positions: Vec<PositionNode> = Vec::with_capacity(FLEET_COUNT);
+    let receipt_asset_strs: Vec<String> = chain_protocols
+        .iter()
+        .map(|&(chain, _, _, addr, _)| format!("{}", AssetId::erc20(chain, addr)))
+        .collect();
+
+    let mut positions: Vec<PositionNodeDto> = Vec::with_capacity(FLEET_COUNT);
     let mut sum_mark: u128 = 0;
     let mut sum_real: u128 = 0;
     let mut sum_principal: u128 = 0;
@@ -1571,16 +1886,18 @@ fn build_fixture_04_ledger_wall_520() -> Result<serde_json::Value, String> {
 
     for i in 0..FLEET_COUNT {
         let i_u64 = u64::try_from(i).unwrap_or(0);
-        let (chain, proto_slug, layer_kind, receipt_addr, market_label) = chain_protocols
-            .get(i % chain_protocols.len())
-            .copied()
-            .unwrap_or((
+        let spec_idx = i % chain_protocols.len();
+        let (chain, proto_slug, layer_kind, receipt_addr, market_label) =
+            chain_protocols.get(spec_idx).copied().unwrap_or((
                 Chain::Base,
                 "pendle_v4",
                 "yield_tokenization",
                 PENDLE_PT_BASE,
                 "PT-mooAeroCLM 25DEC2026",
             ));
+        let receipt_asset_str = receipt_asset_strs
+            .get(spec_idx)
+            .map_or(base_usdc_str.as_str(), String::as_str);
 
         // Deterministic mark between $2,500 and $145,000 USDC (6 decimals)
         let mark_usdc: u64 =
@@ -1668,36 +1985,56 @@ fn build_fixture_04_ledger_wall_520() -> Result<serde_json::Value, String> {
         let display_principal = format_usdc_display(u128::from(principal_usdc));
         let display_yield = format_usdc_display(u128::from(yield_usdc));
         let display_fee = format_usdc_display(u128::from(fee_usdc));
+        let yield_raw_signed = format!("+{yield_usdc}");
+        let yield_display_signed = format!("+{display_yield}");
 
-        positions.push(PositionNode {
-            position_id: pos_id,
+        positions.push(PositionNodeDto {
+            position_id: String::from(pos_id.as_str()),
             label: format!("{market_label} · pos-{:03}", i + 1),
-            chain,
+            chain: String::from(chain.slug()),
             protocol: String::from(proto_slug),
             layer_depth: u8::try_from(i % 4).unwrap_or(0),
             layer_kind: String::from(layer_kind),
             is_look_through_only: false,
-            receipt_asset: AssetId::erc20(chain, receipt_addr),
+            receipt_asset: String::from(receipt_asset_str),
             receipt_quantity_raw: synthetic_receipt_quantity_raw(receipt_addr, mark_usdc),
-            base_currency: base_usdc,
-            principal_base: signed_usdc(&format!("{principal_usdc}"), &display_principal),
-            accrued_yield_base: signed_usdc(
-                &format!("+{yield_usdc}"),
-                &format!("+{display_yield}"),
+            base_currency: String::from(base_usdc_str.as_str()),
+            principal_base: signed_wire(
+                &base_usdc_str,
+                format!("{principal_usdc}"),
+                display_principal,
             ),
-            incentives_base: signed_usdc("0", "0.00 USDC"),
-            fees_base: signed_usdc(&format!("-{fee_usdc}"), &format!("-{display_fee}")),
-            realized_pnl_base: signed_usdc("0", "0.00 USDC"),
-            unrealized_pnl_base: signed_usdc(
-                &format!("+{yield_usdc}"),
-                &format!("+{display_yield}"),
+            accrued_yield_base: signed_wire(
+                &base_usdc_str,
+                String::from(yield_raw_signed.as_str()),
+                String::from(yield_display_signed.as_str()),
             ),
-            yield_breakdown: vec![YieldBreakdownItem {
-                kind: YieldComponentKind::NativeYield,
+            incentives_base: signed_wire(
+                &base_usdc_str,
+                String::from("0"),
+                String::from("0.00 USDC"),
+            ),
+            fees_base: signed_wire(
+                &base_usdc_str,
+                format!("-{fee_usdc}"),
+                format!("-{display_fee}"),
+            ),
+            realized_pnl_base: signed_wire(
+                &base_usdc_str,
+                String::from("0"),
+                String::from("0.00 USDC"),
+            ),
+            unrealized_pnl_base: signed_wire(
+                &base_usdc_str,
+                String::from(yield_raw_signed.as_str()),
+                String::from(yield_display_signed.as_str()),
+            ),
+            yield_breakdown: vec![YieldBreakdownItemDto {
+                kind: String::from("native_yield"),
                 source_asset: None,
-                amount_base: signed_usdc(&format!("+{yield_usdc}"), &format!("+{display_yield}")),
+                amount_base: signed_wire(&base_usdc_str, yield_raw_signed, yield_display_signed),
             }],
-            dual_valuation: dv,
+            dual_valuation: dual_valuation_dto_with_base(dv, &base_usdc_str),
             health_factor_bps: hf_bps,
             risk_flags,
             children: Vec::new(),
@@ -1720,48 +2057,73 @@ fn build_fixture_04_ledger_wall_520() -> Result<serde_json::Value, String> {
     )
     .map_err(|e| format!("fleet total dv: {e}"))?;
 
-    let snapshot = PortfolioSnapshot {
+    let total_yield_raw = format!("+{sum_yield}");
+    let total_yield_display = format!("+{}", format_usdc_display(sum_yield));
+    let dto = PortfolioSnapshotDto {
         schema_version: String::from(SCHEMA_VERSION),
-        owner: SYNTH_OWNER,
-        base_currency: base_usdc,
-        block_refs: vec![pinned_mainnet_block(), pinned_base_block()],
+        owner: SYNTH_OWNER.to_checksum(None),
+        base_currency: String::from(base_usdc_str.as_str()),
+        block_refs: vec![
+            BlockRefDto::from_domain(pinned_mainnet_block()),
+            BlockRefDto::from_domain(pinned_base_block()),
+        ],
         observed_unix_ms: FROZEN_UNIX_MS,
-        total_dual_valuation: total_dv,
-        total_principal_base: signed_usdc(
-            &format!("{sum_principal}"),
-            &format_usdc_display(sum_principal),
+        total_dual_valuation: dual_valuation_dto_with_base(total_dv, &base_usdc_str),
+        total_principal_base: signed_wire(
+            &base_usdc_str,
+            format!("{sum_principal}"),
+            format_usdc_display(sum_principal),
         ),
-        total_accrued_yield_base: signed_usdc(
-            &format!("+{sum_yield}"),
-            &format!("+{}", format_usdc_display(sum_yield)),
+        total_accrued_yield_base: signed_wire(
+            &base_usdc_str,
+            String::from(total_yield_raw.as_str()),
+            String::from(total_yield_display.as_str()),
         ),
-        total_incentives_base: signed_usdc("0", "0.00 USDC"),
-        total_fees_base: signed_usdc(
-            &format!("-{sum_fees}"),
-            &format!("-{}", format_usdc_display(sum_fees)),
+        total_incentives_base: signed_wire(
+            &base_usdc_str,
+            String::from("0"),
+            String::from("0.00 USDC"),
         ),
-        total_realized_pnl_base: signed_usdc("0", "0.00 USDC"),
-        total_unrealized_pnl_base: signed_usdc(
-            &format!("+{sum_yield}"),
-            &format!("+{}", format_usdc_display(sum_yield)),
+        total_fees_base: signed_wire(
+            &base_usdc_str,
+            format!("-{sum_fees}"),
+            format!("-{}", format_usdc_display(sum_fees)),
+        ),
+        total_realized_pnl_base: signed_wire(
+            &base_usdc_str,
+            String::from("0"),
+            String::from("0.00 USDC"),
+        ),
+        total_unrealized_pnl_base: signed_wire(
+            &base_usdc_str,
+            total_yield_raw,
+            total_yield_display,
         ),
         positions,
-        completeness: ValuationCompleteness::Complete,
+        completeness: String::from(completeness_str(ValuationCompleteness::Complete)),
+        claim_graph: None,
     };
 
-    let dto = PortfolioSnapshotDto::from_domain(&snapshot, None);
-    Ok(serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "scenario": "ledger_wall_fleet_520",
-        "frozen_unix_secs": FROZEN_UNIX_SECS,
-        "position_count": FLEET_COUNT,
-        "risk_flag_descriptions": {
-            "high_exit_friction": "High exit friction: simulated unwind spread (>= 250 bps) exceeds the active RiskMandate ceiling.",
-            "elevated_spread": "Elevated mark-to-exit spread: realizable unwind friction (100-249 bps) requires Tier-2 caution confirmation.",
-            "health_factor_watch": "Health factor watch: lending collateral ratio (HF < 1.35) is approaching liquidation buffer thresholds."
+    let fixture = SortedFleetFixture {
+        frozen_unix_secs: FROZEN_UNIX_SECS,
+        portfolio: SortedPortfolioSnapshot::from_dto(&dto),
+        position_count: FLEET_COUNT,
+        risk_flag_descriptions: SortedRiskFlagDescriptions {
+            elevated_spread: "Elevated mark-to-exit spread: realizable unwind friction (100-249 bps) requires Tier-2 caution confirmation.",
+            health_factor_watch: "Health factor watch: lending collateral ratio (HF < 1.35) is approaching liquidation buffer thresholds.",
+            high_exit_friction: "High exit friction: simulated unwind spread (>= 250 bps) exceeds the active RiskMandate ceiling.",
         },
-        "portfolio": dto
-    }))
+        scenario: "ledger_wall_fleet_520",
+        schema_version: SCHEMA_VERSION,
+    };
+
+    write_fixture_json(
+        out_dir,
+        "04-ledger-wall-fleet-500.json",
+        "Ledger Wall 520-position multi-chain fleet",
+        &fixture,
+        1_500_000,
+    )
 }
 
 fn format_usdc_display(raw: u128) -> String {
@@ -2193,8 +2555,6 @@ fn build_fixture_07_score_editor_catalog(
     protocol_registry: &ProtocolModuleRegistry,
     contract_registry: &ContractRegistry,
 ) -> Result<serde_json::Value, String> {
-    let catalog = build_protocol_catalog(protocol_registry, contract_registry);
-
     let weth_sha = sha_pin(protocol_registry, "protocols/weth/protocol.hcl")?;
     let clm_sha = sha_pin(protocol_registry, "protocols/beefy_clm/protocol.hcl")?;
     let pendle_sha = sha_pin(protocol_registry, "protocols/pendle_v4/protocol.hcl")?;
@@ -2294,22 +2654,6 @@ use "clm_pos" {{
 "#
     );
 
-    let opts = protocol_registry.build_compile_options(CompileMode::Check);
-    let valid_outcome = compile_str(
-        "strategies/glacier_4layer.hcl",
-        valid_strategy.as_str(),
-        Some(contract_registry),
-        &opts,
-    );
-    if valid_outcome.diagnostics.has_errors() {
-        return Err(format!(
-            "fixture 07 valid_strategy unexpectedly failed to compile: {:?}",
-            valid_outcome.diagnostics.diagnostics
-        ));
-    }
-    let valid_compile =
-        CompileResponse::from_outcome(&valid_outcome, valid_strategy.as_str(), None);
-
     // Deliberately invalid HCL exercising real hpm-hcl diagnostics (E3023 ERC-721 into Pendle + W3014 checksum)
     let broken_strategy = format!(
         r#"workspace "broken_nft_to_pendle" {{
@@ -2365,25 +2709,62 @@ position "illegal_pendle" {{
 "#
     );
 
-    let broken_outcome = compile_str(
-        "strategies/broken_nft_to_pendle.hcl",
-        broken_strategy.as_str(),
-        Some(contract_registry),
-        &opts,
-    );
-    let sf = hpm_domain::SourceFile::new(
-        hpm_domain::FileId(0),
-        "strategies/broken_nft_to_pendle.hcl",
-        broken_strategy.as_str(),
-    )
-    .map_err(|e| format!("fixture 07 broken_strategy SourceFile construction failed: {e}"))?;
-    let rendered_miette = Some(render_envelope(
-        &broken_outcome.diagnostics,
-        &sf,
-        RenderTheme::UnicodeNoColor,
-    ));
-    let broken_compile =
-        CompileResponse::from_outcome(&broken_outcome, broken_strategy.as_str(), rendered_miette);
+    let opts = protocol_registry.build_compile_options(CompileMode::Check);
+    let (catalog, valid_compile, broken_compile) = std::thread::scope(|scope| {
+        let h_catalog =
+            scope.spawn(|| build_protocol_catalog(protocol_registry, contract_registry));
+        let h_valid = scope.spawn(|| {
+            let valid_outcome = compile_str(
+                "strategies/glacier_4layer.hcl",
+                valid_strategy.as_str(),
+                Some(contract_registry),
+                &opts,
+            );
+            if valid_outcome.diagnostics.has_errors() {
+                return Err(format!(
+                    "fixture 07 valid_strategy unexpectedly failed to compile: {:?}",
+                    valid_outcome.diagnostics.diagnostics
+                ));
+            }
+            Ok(CompileResponse::from_outcome(
+                &valid_outcome,
+                valid_strategy.as_str(),
+                None,
+            ))
+        });
+
+        let broken_outcome = compile_str(
+            "strategies/broken_nft_to_pendle.hcl",
+            broken_strategy.as_str(),
+            Some(contract_registry),
+            &opts,
+        );
+        let sf = hpm_domain::SourceFile::new(
+            hpm_domain::FileId(0),
+            "strategies/broken_nft_to_pendle.hcl",
+            broken_strategy.as_str(),
+        )
+        .map_err(|e| format!("fixture 07 broken_strategy SourceFile construction failed: {e}"))?;
+        let rendered_miette = Some(render_envelope(
+            &broken_outcome.diagnostics,
+            &sf,
+            RenderTheme::UnicodeNoColor,
+        ));
+        let broken_compile = CompileResponse::from_outcome(
+            &broken_outcome,
+            broken_strategy.as_str(),
+            rendered_miette,
+        );
+
+        let catalog = h_catalog
+            .join()
+            .map_err(|_| String::from("fixture 07 catalog worker thread panicked"))?;
+        let valid_compile = h_valid
+            .join()
+            .map_err(|_| String::from("fixture 07 valid compile worker thread panicked"))??;
+
+        Ok::<_, String>((catalog, valid_compile, broken_compile))
+    })?;
 
     Ok(serde_json::json!({
         "schema_version": SCHEMA_VERSION,

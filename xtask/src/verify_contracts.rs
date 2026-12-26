@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use alloy_json_abi::JsonAbi;
 use alloy_primitives::keccak256;
 use hpm_domain::{Chain, ChainId, ProtocolArchetype};
 use hpm_execution_ir::guard_artifact::{
@@ -156,13 +155,14 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
         ));
     }
 
-    // Independent pass parsing every single disk ABI directly (SHA-256 already verified by ContractRegistry).
+    // Every disk ABI matches `manifest_abis` and was already SHA-256 + `JsonAbi` verified
+    // when building `ContractRegistry::from_manifest`; assert each is indexed in the registry.
     for rel in &disk_abis {
-        let full = contracts_dir.join(rel);
-        let raw =
-            fs::read(&full).map_err(|e| format!("failed reading ABI {}: {e}", full.display()))?;
-        let _abi: JsonAbi =
-            serde_json::from_slice(&raw).map_err(|e| format!("invalid JsonAbi in {rel}: {e}"))?;
+        if registry.abi_ref(rel).is_none() {
+            return Err(format!(
+                "ABI {rel} was not indexed by ContractRegistry::from_manifest"
+            ));
+        }
     }
 
     let guard_pins = check_guard_pins(&registry)?;

@@ -41,7 +41,8 @@
 //! base-anvil's lock, manifest and Cargo config to the names of the same checkout
 //! ([`pinned_checkout`], [`overrides_in`]).
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -50,6 +51,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value as Json;
 use toml::{Table, Value};
 use url::Url;
@@ -788,85 +791,182 @@ struct Resolved {
     edges: Vec<MemberEdge>,
 }
 
+#[derive(Deserialize)]
+struct RawMetadata<'a> {
+    #[serde(borrow, default)]
+    workspace_members: Option<Vec<Cow<'a, str>>>,
+    #[serde(borrow, default)]
+    packages: Option<Vec<RawMetaPackage<'a>>>,
+    #[serde(borrow, default)]
+    resolve: Option<RawMetaResolve<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaPackage<'a> {
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    version: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    source: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    manifest_path: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    dependencies: Option<Vec<RawMetaDependency<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaDependency<'a> {
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    source: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaResolve<'a> {
+    #[serde(borrow, default)]
+    nodes: Option<Vec<RawMetaNode<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaNode<'a> {
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    deps: Option<Vec<RawMetaNodeDep<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct RawMetaNodeDep<'a> {
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pkg: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct LockFile {
+    #[serde(default)]
+    package: Vec<LockPackage>,
+}
+
+#[derive(Deserialize)]
+struct LockPackage {
+    name: Option<String>,
+    version: Option<String>,
+    source: Option<String>,
+    replace: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PackageNameManifest {
+    package: Option<PackageNameSection>,
+}
+
+#[derive(Deserialize)]
+struct PackageNameSection {
+    name: Option<String>,
+}
+
 impl Resolved {
+    #[cfg(test)]
     fn from_metadata(metadata: &Json, cargo_home: PathBuf) -> Result<Self, BaseRevError> {
+        let bytes = serde_json::to_vec(metadata)
+            .map_err(|err| BaseRevError::Metadata(format!("unreadable JSON: {err}")))?;
+        Self::from_metadata_bytes(&bytes, cargo_home)
+    }
+
+    fn from_metadata_bytes(bytes: &[u8], cargo_home: PathBuf) -> Result<Self, BaseRevError> {
+        let raw: RawMetadata<'_> = serde_json::from_slice(bytes)
+            .map_err(|err| BaseRevError::Metadata(format!("unreadable JSON: {err}")))?;
         let malformed = |what: &str| BaseRevError::Metadata(format!("no {what} in its output"));
-        let member_ids: BTreeSet<&str> = metadata
-            .get("workspace_members")
-            .and_then(Json::as_array)
-            .ok_or_else(|| malformed("workspace_members"))?
-            .iter()
-            .filter_map(Json::as_str)
-            .collect();
-        let packages = metadata
-            .get("packages")
-            .and_then(Json::as_array)
+        let member_list = raw
+            .workspace_members
+            .as_deref()
+            .ok_or_else(|| malformed("workspace_members"))?;
+        let member_ids: HashSet<&str> = member_list.iter().map(Cow::as_ref).collect();
+        let raw_packages = raw
+            .packages
+            .as_deref()
             .ok_or_else(|| malformed("packages"))?;
         let mut resolved = Self {
             cargo_home,
-            members: Vec::new(),
-            packages: Vec::new(),
+            members: Vec::with_capacity(member_ids.len()),
+            packages: Vec::with_capacity(raw_packages.len()),
             requests: Vec::new(),
             edges: Vec::new(),
         };
-        for package in packages {
-            let text = |key: &str| package.get(key).and_then(Json::as_str);
-            let id = text("id").ok_or_else(|| malformed("package id"))?;
-            let name = text("name").ok_or_else(|| malformed("package name"))?;
-            let manifest_path = text("manifest_path")
+        let mut id_to_name: HashMap<&str, &str> = HashMap::with_capacity(member_ids.len());
+        for package in raw_packages {
+            let id = package
+                .id
+                .as_deref()
+                .ok_or_else(|| malformed("package id"))?;
+            let name = package
+                .name
+                .as_deref()
+                .ok_or_else(|| malformed("package name"))?;
+            let manifest_path = package
+                .manifest_path
+                .as_deref()
                 .map(PathBuf::from)
                 .ok_or_else(|| malformed("package manifest_path"))?;
             if member_ids.contains(id) {
+                id_to_name.insert(id, name);
                 resolved.members.push(manifest_path.clone());
-                let dependencies = package.get("dependencies").and_then(Json::as_array);
-                for dependency in dependencies.into_iter().flatten() {
-                    let field = |key: &str| dependency.get(key).and_then(Json::as_str);
-                    if let Some(source) = field("source").filter(|s| BaseSource::parse(s).is_some())
-                    {
-                        resolved.requests.push(MemberRequest {
-                            member: String::from(name),
-                            dependency: String::from(field("name").unwrap_or("?")),
-                            source: String::from(source),
-                        });
+                if let Some(dependencies) = package.dependencies.as_deref() {
+                    for dependency in dependencies {
+                        if let Some(source) = dependency
+                            .source
+                            .as_deref()
+                            .filter(|s| BaseSource::parse(s).is_some())
+                        {
+                            resolved.requests.push(MemberRequest {
+                                member: String::from(name),
+                                dependency: String::from(dependency.name.as_deref().unwrap_or("?")),
+                                source: String::from(source),
+                            });
+                        }
                     }
                 }
             }
             resolved.packages.push(MetaPackage {
                 id: String::from(id),
                 name: String::from(name),
-                version: String::from(text("version").unwrap_or("?")),
-                source: text("source").map(String::from),
+                version: String::from(package.version.as_deref().unwrap_or("?")),
+                source: package.source.as_deref().map(String::from),
                 manifest_path,
             });
         }
-        let nodes = metadata
-            .get("resolve")
-            .and_then(|resolve| resolve.get("nodes"))
-            .and_then(Json::as_array)
+        let nodes = raw
+            .resolve
+            .as_ref()
+            .and_then(|resolve| resolve.nodes.as_deref())
             .ok_or_else(|| malformed("resolve.nodes"))?;
         for node in nodes {
-            let Some(id) = node.get("id").and_then(Json::as_str) else {
+            let Some(id) = node.id.as_deref() else {
                 return Err(malformed("resolve node id"));
             };
             if !member_ids.contains(id) {
                 continue;
             }
-            let member = resolved
-                .packages
-                .iter()
-                .find(|package| package.id == id)
-                .map_or_else(|| String::from(id), |package| package.name.clone());
-            let deps = node.get("deps").and_then(Json::as_array);
-            for dep in deps.into_iter().flatten() {
-                let field = |key: &str| dep.get(key).and_then(Json::as_str);
-                let (Some(crate_name), Some(package_id)) = (field("name"), field("pkg")) else {
-                    return Err(malformed("resolve dependency name or pkg"));
-                };
-                resolved.edges.push(MemberEdge {
-                    member: member.clone(),
-                    crate_name: String::from(crate_name),
-                    package_id: String::from(package_id),
-                });
+            let member = id_to_name.get(id).copied().unwrap_or(id);
+            if let Some(deps) = node.deps.as_deref() {
+                for dep in deps {
+                    let (Some(crate_name), Some(package_id)) =
+                        (dep.name.as_deref(), dep.pkg.as_deref())
+                    else {
+                        return Err(malformed("resolve dependency name or pkg"));
+                    };
+                    resolved.edges.push(MemberEdge {
+                        member: String::from(member),
+                        crate_name: String::from(crate_name),
+                        package_id: String::from(package_id),
+                    });
+                }
             }
         }
         Ok(resolved)
@@ -953,30 +1053,43 @@ fn locate_checkout(resolved: &Resolved, commit: CommitId<'_>) -> Result<PathBuf,
 
 /// Reads the checkout at `root`: its `HEAD`, its `git status`, and its package names.
 fn inspect_checkout(root: &Path) -> Result<Checkout, BaseRevError> {
-    let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .ok()
-        .map(|out| String::from(out.trim()));
-    let dirty = match git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-        ],
-    ) {
-        Ok(status) => status
-            .lines()
-            .filter(|line| *line != CHECKOUT_MARKER_STATUS)
-            .map(String::from)
-            .collect(),
-        Err(reason) => vec![format!("git status failed: {reason}")],
-    };
-    Ok(Checkout {
-        root: root.to_path_buf(),
-        head,
-        dirty,
-        names: package_names(root)?,
+    std::thread::scope(|scope| {
+        let head_handle = scope.spawn(|| {
+            git(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .ok()
+                .map(|out| String::from(out.trim()))
+        });
+        let dirty_handle = scope.spawn(|| {
+            match git(
+                root,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                ],
+            ) {
+                Ok(status) => status
+                    .lines()
+                    .filter(|line| *line != CHECKOUT_MARKER_STATUS)
+                    .map(String::from)
+                    .collect(),
+                Err(reason) => vec![format!("git status failed: {reason}")],
+            }
+        });
+        let names = package_names(root)?;
+        let head = head_handle.join().map_err(|_| {
+            BaseRevError::Metadata(String::from("git rev-parse worker thread panicked"))
+        })?;
+        let dirty = dirty_handle.join().map_err(|_| {
+            BaseRevError::Metadata(String::from("git status worker thread panicked"))
+        })?;
+        Ok(Checkout {
+            root: root.to_path_buf(),
+            head,
+            dirty,
+            names,
+        })
     })
 }
 
@@ -1016,15 +1129,10 @@ fn package_names(root: &Path) -> Result<BTreeSet<String>, BaseRevError> {
                 pending.push(path);
             } else if kind.is_file() && entry.file_name() == ROOT_MANIFEST {
                 let shown = path.display().to_string();
-                let name = toml::from_str::<Table>(&read(&path, &shown)?)
+                let name = toml::from_str::<PackageNameManifest>(&read(&path, &shown)?)
                     .ok()
-                    .and_then(|manifest| {
-                        manifest
-                            .get("package")
-                            .and_then(Value::as_table)
-                            .and_then(|package| string_at(package, "name"))
-                            .map(String::from)
-                    });
+                    .and_then(|manifest| manifest.package)
+                    .and_then(|package| package.name);
                 names.extend(name);
             }
         }
@@ -1153,14 +1261,15 @@ impl Report {
 
     /// Records the lockfile's packages resolved from `base/base` or named like a package of the
     /// pinned tree.
-    fn lock(&mut self, lock: &Table, commit: CommitId<'_>, names: Option<&BTreeSet<String>>) {
+    fn lock(&mut self, lock: &LockFile, commit: CommitId<'_>, names: Option<&BTreeSet<String>>) {
         let pinned = commit.pinned_source();
-        let packages = lock.get("package").and_then(Value::as_array).into_iter();
-        for package in packages.flatten().filter_map(Value::as_table) {
-            let (Some(name), label) = (string_at(package, "name"), package_label(package)) else {
+        for package in &lock.package {
+            let Some(name) = package.name.as_deref() else {
                 continue;
             };
-            let source = string_at(package, "source");
+            let version = package.version.as_deref().unwrap_or("?");
+            let label = || format!("{name} {version}");
+            let source = package.source.as_deref();
             let mut flagged = false;
             if let Some(base) = source.and_then(BaseSource::parse) {
                 self.locked = self.locked.saturating_add(1);
@@ -1168,32 +1277,30 @@ impl Report {
                 if base.resolved() != Some(commit.0) {
                     flagged = true;
                     self.drift.push(Drift::Locked {
-                        package: label.clone(),
+                        package: label(),
                         resolved: String::from(base.resolved().unwrap_or("no commit")),
                     });
                 } else if !base.requests(commit) {
                     flagged = true;
                     self.drift.push(Drift::LockedRequest {
-                        package: label.clone(),
+                        package: label(),
                         request: String::from(base.request.unwrap_or("no ref")),
                     });
                 }
             }
-            if let Some(replace) = string_at(package, "replace") {
+            if let Some(replace) = package.replace.as_deref() {
                 self.drift.push(Drift::LockedReplace {
-                    package: label.clone(),
+                    package: label(),
                     replace: String::from(replace),
                 });
             }
             if names.is_some_and(|names| names.contains(name)) {
                 if source == Some(pinned.as_str()) {
-                    self.locked_pinned.insert((
-                        String::from(name),
-                        String::from(string_at(package, "version").unwrap_or("?")),
-                    ));
+                    self.locked_pinned
+                        .insert((String::from(name), String::from(version)));
                 } else if !flagged {
                     self.drift.push(Drift::LockedSubstitute {
-                        package: label,
+                        package: label(),
                         source: String::from(source.unwrap_or("no source (a path package)")),
                     });
                 }
@@ -1464,11 +1571,6 @@ fn names_base_source(name: &str) -> bool {
     is_base_repo(url)
 }
 
-fn package_label(package: &Table) -> String {
-    let field = |key| string_at(package, key).unwrap_or("?");
-    format!("{} {}", field("name"), field("version"))
-}
-
 /// The string value of `key` in `table`, if it holds one.
 fn string_at<'t>(table: &'t Table, key: &str) -> Option<&'t str> {
     table.get(key).and_then(Value::as_str)
@@ -1644,18 +1746,45 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
     check_resolved_workspace(workspace_root).map_err(|err| err.to_string())
 }
 
+fn parse_lockfile(workspace_root: &Path) -> Result<LockFile, BaseRevError> {
+    let text = read(&workspace_root.join(LOCKFILE), LOCKFILE)?;
+    toml::from_str(&text).map_err(|source| BaseRevError::Toml {
+        path: String::from(LOCKFILE),
+        source,
+    })
+}
+
 fn check_resolved_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
     let root = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let script = read(&root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?;
     let commit = node_commit(&script).map_err(BaseRevError::NodeCommit)?;
-    let graph = resolve_graph(&root, commit)?;
-    let configs = configs_in_scope(&root, &graph.resolved.cargo_home);
-    check(&root, commit, Some(&graph), &configs)
+    let home = cargo_home()?;
+    let configs = configs_in_scope(&root, &home);
+    let (graph, preloaded) = std::thread::scope(|scope| {
+        let graph_handle = scope.spawn(|| resolve_graph_with_home(&root, commit, home));
+        let preloaded = preload_workspace(&root, &configs);
+        let graph = graph_handle.join().map_err(|_| {
+            BaseRevError::Metadata(String::from("resolve_graph worker thread panicked"))
+        })?;
+        Ok::<_, BaseRevError>((graph, preloaded))
+    })?;
+    let graph = graph?;
+    let preloaded = preloaded?;
+    check_preloaded(&root, commit, Some(&graph), preloaded)
 }
 
 /// What Cargo resolves for the workspace at `root`, and its checkout of `commit`.
 fn resolve_graph(root: &Path, commit: CommitId<'_>) -> Result<Graph, BaseRevError> {
-    let resolved = Resolved::from_metadata(&cargo_metadata(root)?, cargo_home()?)?;
+    resolve_graph_with_home(root, commit, cargo_home()?)
+}
+
+fn resolve_graph_with_home(
+    root: &Path,
+    commit: CommitId<'_>,
+    home: PathBuf,
+) -> Result<Graph, BaseRevError> {
+    let metadata_bytes = cargo_metadata_bytes(root)?;
+    let resolved = Resolved::from_metadata_bytes(&metadata_bytes, home)?;
     let checkout = match locate_checkout(&resolved, commit) {
         Ok(checkout_root) => Ok(inspect_checkout(&checkout_root)?),
         Err(drift) => Err(drift),
@@ -1773,8 +1902,8 @@ fn cargo_home() -> Result<PathBuf, BaseRevError> {
 }
 
 /// `cargo metadata --locked --format-version 1` of the workspace, run with the Cargo that runs
-/// `xtask` (`$CARGO`).
-fn cargo_metadata(root: &Path) -> Result<Json, BaseRevError> {
+/// `xtask` (`$CARGO`), returning raw UTF-8 JSON bytes for zero-copy deserialization.
+fn cargo_metadata_bytes(root: &Path) -> Result<Vec<u8>, BaseRevError> {
     let cargo = env::var_os("CARGO")
         .filter(|cargo| !cargo.is_empty())
         .unwrap_or_else(|| OsString::from("cargo"));
@@ -1795,8 +1924,7 @@ fn cargo_metadata(root: &Path) -> Result<Json, BaseRevError> {
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|err| BaseRevError::Metadata(format!("unreadable JSON: {err}")))
+    Ok(output.stdout)
 }
 
 /// Every Cargo config file Cargo reads for a build in `root`: `.cargo/config{,.toml}` in `root`
@@ -1814,6 +1942,46 @@ fn configs_in_scope(root: &Path, cargo_home: &Path) -> Vec<PathBuf> {
     configs
 }
 
+/// Workspace manifests, Cargo configs, and lockfile preloaded concurrently with `cargo metadata`.
+struct PreloadedWorkspace {
+    manifests: Vec<(String, Table)>,
+    seen: BTreeSet<PathBuf>,
+    configs: Vec<(String, Table)>,
+    lockfile: LockFile,
+}
+
+fn preload_workspace(
+    workspace_root: &Path,
+    configs: &[PathBuf],
+) -> Result<PreloadedWorkspace, BaseRevError> {
+    let root_manifest = parse(workspace_root, ROOT_MANIFEST)?;
+    let root_manifest_path = workspace_root.join(ROOT_MANIFEST);
+    let mut seen =
+        BTreeSet::from([fs::canonicalize(&root_manifest_path).unwrap_or(root_manifest_path)]);
+    let member_list: Vec<String> = members(&root_manifest)?
+        .into_iter()
+        .map(|member| format!("{}/{ROOT_MANIFEST}", member.trim_end_matches('/')))
+        .collect();
+    let mut manifests = Vec::with_capacity(member_list.len().saturating_add(1));
+    manifests.push((String::from(ROOT_MANIFEST), root_manifest));
+    for path in member_list {
+        let full = workspace_root.join(&path);
+        let canonical = fs::canonicalize(&full).unwrap_or(full);
+        if seen.insert(canonical) {
+            let parsed = parse(workspace_root, &path)?;
+            manifests.push((path, parsed));
+        }
+    }
+    let loaded_configs = load_configs(workspace_root, configs)?;
+    let lockfile = parse_lockfile(workspace_root)?;
+    Ok(PreloadedWorkspace {
+        manifests,
+        seen,
+        configs: loaded_configs,
+        lockfile,
+    })
+}
+
 /// The file checks on `workspace_root` and its own Cargo configs, without `cargo metadata`.
 #[cfg(test)]
 fn check_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
@@ -1825,39 +1993,40 @@ fn check_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
 
 /// The check on `workspace_root` against `commit`, with the Cargo configs `configs` and, when
 /// given, what Cargo resolved and the checkout it builds from.
+#[cfg(test)]
 fn check(
     workspace_root: &Path,
     commit: CommitId<'_>,
     graph: Option<&Graph>,
     configs: &[PathBuf],
 ) -> Result<String, BaseRevError> {
+    let preloaded = preload_workspace(workspace_root, configs)?;
+    check_preloaded(workspace_root, commit, graph, preloaded)
+}
+
+fn check_preloaded(
+    workspace_root: &Path,
+    commit: CommitId<'_>,
+    graph: Option<&Graph>,
+    mut preloaded: PreloadedWorkspace,
+) -> Result<String, BaseRevError> {
     let names = graph.and_then(Graph::names);
-    let root_manifest = parse(workspace_root, ROOT_MANIFEST)?;
     let mut report = Report::default();
-    report.manifest(ROOT_MANIFEST, &root_manifest, commit, names);
-    let root_manifest_path = workspace_root.join(ROOT_MANIFEST);
-    let mut seen =
-        BTreeSet::from([fs::canonicalize(&root_manifest_path).unwrap_or(root_manifest_path)]);
-    for member in members(&root_manifest)? {
-        let path = format!("{}/{ROOT_MANIFEST}", member.trim_end_matches('/'));
-        let full = workspace_root.join(&path);
-        let canonical = fs::canonicalize(&full).unwrap_or(full);
-        if seen.insert(canonical) {
-            report.manifest(&path, &parse(workspace_root, &path)?, commit, names);
-        }
+    for (path, manifest) in &preloaded.manifests {
+        report.manifest(path, manifest, commit, names);
     }
     for member in graph.iter().flat_map(|graph| &graph.resolved.members) {
         let canonical = fs::canonicalize(member).unwrap_or_else(|_| member.clone());
-        if seen.insert(canonical) {
+        if preloaded.seen.insert(canonical) {
             let path = shown(workspace_root, member);
             let manifest = parse_toml(&path, &read(member, &path)?)?;
             report.manifest(&path, &manifest, commit, names);
         }
     }
-    for (path, table) in load_configs(workspace_root, configs)? {
-        report.config(&path, &table, names);
+    for (path, table) in &preloaded.configs {
+        report.config(path, table, names);
     }
-    report.lock(&parse(workspace_root, LOCKFILE)?, commit, names);
+    report.lock(&preloaded.lockfile, commit, names);
     if let Some(graph) = graph {
         report.graph(graph, commit);
     }
@@ -3308,6 +3477,30 @@ mod tests {
         }
         let distinct: BTreeSet<_> = configs.iter().collect();
         assert_eq!(distinct.len(), configs.len(), "no config is read twice");
+    }
+
+    #[test]
+    fn base_rev_from_metadata_bytes_rejects_malformed_and_missing_sections() {
+        let home = PathBuf::from(CARGO_HOME);
+        assert!(matches!(
+            Resolved::from_metadata_bytes(b"{not-json", home.clone()),
+            Err(BaseRevError::Metadata(msg)) if msg.contains("unreadable JSON")
+        ));
+        assert!(matches!(
+            Resolved::from_metadata_bytes(b"{}", home.clone()),
+            Err(BaseRevError::Metadata(msg)) if msg.contains("no workspace_members")
+        ));
+        assert!(matches!(
+            Resolved::from_metadata_bytes(br#"{"workspace_members":[]}"#, home.clone()),
+            Err(BaseRevError::Metadata(msg)) if msg.contains("no packages")
+        ));
+        assert!(matches!(
+            Resolved::from_metadata_bytes(
+                br#"{"workspace_members":[],"packages":[]}"#,
+                home
+            ),
+            Err(BaseRevError::Metadata(msg)) if msg.contains("no resolve.nodes")
+        ));
     }
 
     #[test]
