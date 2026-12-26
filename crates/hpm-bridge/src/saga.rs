@@ -6097,6 +6097,43 @@ fn audit_saga_row(
     Ok(())
 }
 
+impl CrossChainSagaStore {
+    /// Opens an ephemeral in-memory [`CrossChainSagaStore`] backed by `redb`'s
+    /// [`InMemoryBackend`](redb::backends::InMemoryBackend) with all primary and secondary index
+    /// tables initialized identically to [`CrossChainSagaStore::open`].
+    ///
+    /// Intended for high-throughput stateless simulations, property tests, and ephemeral dry runs
+    /// that exercise the same `redb` ACID transaction and TLA+ invariant semantics without
+    /// per-transaction filesystem `fdatasync` overhead. Production execution paths must continue
+    /// to use [`CrossChainSagaStore::open`] for crash-durable persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on in-memory `redb` creation or table initialization
+    /// failure.
+    pub fn open_in_memory() -> Result<Self, BridgeError> {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| {
+                BridgeError::Storage(format!("failed opening in-memory saga redb: {e}"))
+            })?;
+        let mut write_txn = db
+            .begin_write()
+            .map_err(|e| BridgeError::Storage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| BridgeError::Storage(format!("set_durability failed: {e}")))?;
+        init_and_backfill_tables(&write_txn)?;
+        write_txn
+            .commit()
+            .map_err(|e| BridgeError::Storage(format!("initial saga commit failed: {e}")))?;
+        Ok(Self {
+            db,
+            write_epoch: AtomicU64::new(1),
+        })
+    }
+}
+
 #[cfg(test)]
 mod write_epoch_tests {
     use alloy_primitives::{B256, U256, address};
@@ -6132,6 +6169,85 @@ mod write_epoch_tests {
             sla_timeout_unix_secs: 1_800_003_600,
             now_unix_secs: 1_795_000_000,
         }
+    }
+
+    #[test]
+    fn open_in_memory_matches_on_disk_round_trip_and_invariants() {
+        let tmp = TempDir::new().expect("temp dir");
+        let disk = CrossChainSagaStore::open(tmp.path().join("parity.redb")).expect("open disk");
+        let mem = CrossChainSagaStore::open_in_memory().expect("open in-memory");
+
+        assert_eq!(mem.write_epoch(), disk.write_epoch());
+        assert!(disk.verify_store_invariants().is_ok());
+        assert!(mem.verify_store_invariants().is_ok());
+        assert_eq!(
+            mem.list_active_sagas().expect("mem active"),
+            disk.list_active_sagas().expect("disk active")
+        );
+
+        let saga_a = B256::repeat_byte(0x41);
+        let saga_b = B256::repeat_byte(0x42);
+        let created_disk_a = disk
+            .create_saga(sample_create_req(saga_a))
+            .expect("disk create a");
+        let created_mem_a = mem
+            .create_saga(sample_create_req(saga_a))
+            .expect("mem create a");
+        assert_eq!(created_mem_a, created_disk_a);
+        assert!(disk.create_saga(sample_create_req(saga_a)).is_err());
+        assert!(mem.create_saga(sample_create_req(saga_a)).is_err());
+
+        let _ = disk
+            .create_saga(sample_create_req(saga_b))
+            .expect("disk create b");
+        let _ = mem
+            .create_saga(sample_create_req(saga_b))
+            .expect("mem create b");
+        assert_eq!(
+            mem.list_active_sagas().expect("mem active after create"),
+            disk.list_active_sagas().expect("disk active after create")
+        );
+
+        let broadcast = SourceBroadcastRecord {
+            source_exec_id: ExecutionId(B256::repeat_byte(0x19)),
+            approval_expires_at_unix_secs: 1_800_000_000,
+            source_nonce_lease_digest: B256::repeat_byte(0x29),
+            source_tx_hash: B256::repeat_byte(0x39),
+            now_unix_secs: 1_795_000_120,
+        };
+        let bcast_disk = disk
+            .record_source_broadcasted(saga_a, broadcast)
+            .expect("disk broadcast");
+        let bcast_mem = mem
+            .record_source_broadcasted(saga_a, broadcast)
+            .expect("mem broadcast");
+        assert_eq!(bcast_mem, bcast_disk);
+        assert!(disk.verify_store_invariants().is_ok());
+        assert!(mem.verify_store_invariants().is_ok());
+
+        let failed_disk = disk
+            .record_source_failed(saga_a, "reverted onchain", 1_795_000_240)
+            .expect("disk fail");
+        let failed_mem = mem
+            .record_source_failed(saga_a, "reverted onchain", 1_795_000_240)
+            .expect("mem fail");
+        assert_eq!(failed_mem, failed_disk);
+
+        assert_eq!(mem.write_epoch(), disk.write_epoch());
+        assert_eq!(
+            mem.load_saga(saga_a).expect("mem load a"),
+            disk.load_saga(saga_a).expect("disk load a")
+        );
+        assert_eq!(
+            mem.load_saga(saga_b).expect("mem load b"),
+            disk.load_saga(saga_b).expect("disk load b")
+        );
+        assert_eq!(
+            mem.list_active_sagas().expect("mem final active"),
+            disk.list_active_sagas().expect("disk final active")
+        );
+        assert!(disk.verify_store_invariants().is_ok());
+        assert!(mem.verify_store_invariants().is_ok());
     }
 
     #[test]
