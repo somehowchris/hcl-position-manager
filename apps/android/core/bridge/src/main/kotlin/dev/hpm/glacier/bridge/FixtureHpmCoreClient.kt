@@ -156,26 +156,37 @@ class FixtureHpmCoreClient(
                     fleetRev = revs.fleetRev + 1L,
                     reviewRev = revs.reviewRev + 1L,
                 )
-                val nextRows = p.fleetRows.map { r ->
-                    FleetPositionRow(
-                        positionId = r.id,
-                        label = r.label,
-                        protocol = r.protocol,
-                        chainLabel = r.chain,
-                        holderShort = "",
-                        realizableDisplay = formatMicroUsdc(r.iceRealizableRaw),
-                        realizableMinor = r.iceRealizableRaw,
-                        markDisplay = formatMicroUsdc(r.firnMarkRaw),
-                        delta24hDisplay = formatSignedMicroUsdc(r.delta24hRaw),
-                        exitGapBps = r.exitGapBps,
-                        healthFactorBps = r.healthFactorBps,
-                        glyphId = if (r.needsAttention) "hpm.status.caution" else "hpm.status.succeeded",
-                        needsAttentionReason = r.attentionReason,
+                val nextRows = ArrayList<FleetPositionRow>(p.fleetRows.size)
+                var totalMark = 0L
+                var totalReal = 0L
+                var totalDelta = 0L
+                var minHealthFactorBps: Int? = null
+                for (r in p.fleetRows) {
+                    totalMark += r.firnMarkRaw
+                    totalReal += r.iceRealizableRaw
+                    totalDelta += r.delta24hRaw
+                    val hf = r.healthFactorBps
+                    if (hf != null && (minHealthFactorBps == null || hf < minHealthFactorBps)) {
+                        minHealthFactorBps = hf
+                    }
+                    nextRows.add(
+                        FleetPositionRow(
+                            positionId = r.id,
+                            label = r.label,
+                            protocol = r.protocol,
+                            chainLabel = r.chain,
+                            holderShort = "",
+                            realizableDisplay = formatMicroUsdc(r.iceRealizableRaw),
+                            realizableMinor = r.iceRealizableRaw,
+                            markDisplay = formatMicroUsdc(r.firnMarkRaw),
+                            delta24hDisplay = formatSignedMicroUsdc(r.delta24hRaw),
+                            exitGapBps = r.exitGapBps,
+                            healthFactorBps = hf,
+                            glyphId = if (r.needsAttention) "hpm.status.caution" else "hpm.status.succeeded",
+                            needsAttentionReason = r.attentionReason,
+                        ),
                     )
                 }
-                val totalMark = p.fleetRows.sumOf { it.firnMarkRaw }
-                val totalReal = p.fleetRows.sumOf { it.iceRealizableRaw }
-                val totalDelta = p.fleetRows.sumOf { it.delta24hRaw }
                 val weightedGap = if (totalMark > 0L) {
                     (((totalMark - totalReal).coerceAtLeast(0L) * 10_000L) / totalMark).toInt()
                 } else {
@@ -198,7 +209,7 @@ class FixtureHpmCoreClient(
                     accountingMarkDisplay = formatMicroUsdc(totalMark),
                     delta24hDisplay = formatSignedMicroUsdc(totalDelta),
                     weightedExitGapBps = weightedGap,
-                    minHealthFactorBps = nextRows.mapNotNull { it.healthFactorBps }.minOrNull(),
+                    minHealthFactorBps = minHealthFactorBps,
                     rows = nextRows,
                 )
                 effects += AppEffect.PushWidgetSnapshot
@@ -1808,29 +1819,108 @@ class FixtureHpmCoreClient(
     }
 
     override fun analyzeHcl(source: String): List<HclDiagnostic> {
-        val out = mutableListOf<HclDiagnostic>()
-        val lines = source.lines()
-        lines.forEachIndexed { idx, line ->
-            val trimmed = line.trim()
-            if (trimmed.contains("private_key") || trimmed.contains("mnemonic")) {
-                out += HclDiagnostic(
-                    code = "E4012",
-                    severity = DiagnosticSeverity.ERROR,
-                    line = idx + 1,
-                    column = 1,
-                    message = "Signer custody attributes are forbidden in HCL strategies (INV-CLI-06).",
+        var nextPriv = source.indexOf("private_key")
+        var nextMnem = source.indexOf("mnemonic")
+        var nextSlip = source.indexOf("slippage_bps")
+        if (nextPriv < 0 && nextMnem < 0 && nextSlip < 0) return emptyList()
+
+        val out = ArrayList<HclDiagnostic>(4)
+        val len = source.length
+        val firstCr = source.indexOf('\r')
+        val hasCr = firstCr >= 0
+        var nextNl = if (hasCr) source.indexOf('\n') else -1
+        var nextCr = firstCr
+        var next500 = -2
+        var lineStart = 0
+        var lineNo = 1
+
+        while (true) {
+            var target = Int.MAX_VALUE
+            if (nextPriv in 0 until target) target = nextPriv
+            if (nextMnem in 0 until target) target = nextMnem
+            if (nextSlip in 0 until target) target = nextSlip
+            if (target == Int.MAX_VALUE) break
+
+            val lineEnd: Int
+            val nextLineStart: Int
+            if (!hasCr) {
+                while (true) {
+                    val nl = source.indexOf('\n', lineStart)
+                    if (nl < 0 || nl >= target) {
+                        lineEnd = if (nl < 0) len else nl
+                        nextLineStart = if (nl < 0) len else nl + 1
+                        break
+                    }
+                    lineStart = nl + 1
+                    lineNo++
+                }
+            } else {
+                while (true) {
+                    if (nextNl in 0 until lineStart) nextNl = source.indexOf('\n', lineStart)
+                    if (nextCr in 0 until lineStart) nextCr = source.indexOf('\r', lineStart)
+                    val br = when {
+                        nextNl < 0 && nextCr < 0 -> -1
+                        nextNl < 0 -> nextCr
+                        nextCr < 0 -> nextNl
+                        nextCr < nextNl -> nextCr
+                        else -> nextNl
+                    }
+                    if (br < 0 || br >= target) {
+                        lineEnd = if (br < 0) len else br
+                        nextLineStart = when {
+                            br < 0 -> len
+                            source[br] == '\r' && br + 1 < len && source[br + 1] == '\n' -> br + 2
+                            else -> br + 1
+                        }
+                        break
+                    }
+                    lineStart = if (source[br] == '\r' && br + 1 < len && source[br + 1] == '\n') br + 2 else br + 1
+                    lineNo++
+                }
+            }
+
+            if (nextPriv in lineStart until lineEnd || nextMnem in lineStart until lineEnd) {
+                out.add(
+                    HclDiagnostic(
+                        code = "E4012",
+                        severity = DiagnosticSeverity.ERROR,
+                        line = lineNo,
+                        column = 1,
+                        message = "Signer custody attributes are forbidden in HCL strategies (INV-CLI-06).",
+                    ),
                 )
             }
-            if (trimmed.startsWith("slippage_bps") && trimmed.contains("500")) {
-                out += HclDiagnostic(
-                    code = "W2104",
-                    severity = DiagnosticSeverity.WARNING,
-                    line = idx + 1,
-                    column = 1,
-                    message = "Slippage ceiling 500 bps exceeds default institutional band (<= 100 bps).",
-                    quickFixLabel = "Lower to 50 bps",
-                )
+            if (nextSlip in lineStart until lineEnd) {
+                var firstNonWs = lineStart
+                while (firstNonWs < lineEnd && source[firstNonWs].isWhitespace()) {
+                    firstNonWs++
+                }
+                if (nextSlip == firstNonWs) {
+                    val search500From = nextSlip + 12
+                    if (next500 == -2 || (next500 >= 0 && next500 < search500From)) {
+                        next500 = source.indexOf("500", search500From)
+                    }
+                    if (next500 in search500From until lineEnd) {
+                        out.add(
+                            HclDiagnostic(
+                                code = "W2104",
+                                severity = DiagnosticSeverity.WARNING,
+                                line = lineNo,
+                                column = 1,
+                                message = "Slippage ceiling 500 bps exceeds default institutional band (<= 100 bps).",
+                                quickFixLabel = "Lower to 50 bps",
+                            ),
+                        )
+                    }
+                }
             }
+
+            if (lineEnd >= len) break
+            if (nextPriv in 0 until nextLineStart) nextPriv = source.indexOf("private_key", nextLineStart)
+            if (nextMnem in 0 until nextLineStart) nextMnem = source.indexOf("mnemonic", nextLineStart)
+            if (nextSlip in 0 until nextLineStart) nextSlip = source.indexOf("slippage_bps", nextLineStart)
+            lineStart = nextLineStart
+            lineNo++
         }
         return out
     }
@@ -1955,14 +2045,38 @@ class FixtureHpmCoreClient(
             val isNeg = microUnits < 0L
             val absVal = if (microUnits == Long.MIN_VALUE) Long.MAX_VALUE else if (isNeg) -microUnits else microUnits
             val whole = absVal / 1_000_000L
-            val cents = (absVal % 1_000_000L) / 10_000L
-            val grouped = groupThousands(whole)
-            val sign = when {
-                isNeg -> "\u2212"
-                explicitPlus && absVal > 0L -> "+"
-                else -> ""
+            val cents = ((absVal % 1_000_000L) / 10_000L).toInt()
+            val buf = CharArray(32)
+            var pos = 32
+            buf[--pos] = 'C'
+            buf[--pos] = 'D'
+            buf[--pos] = 'S'
+            buf[--pos] = 'U'
+            buf[--pos] = ' '
+            buf[--pos] = ('0'.code + (cents % 10)).toChar()
+            buf[--pos] = ('0'.code + (cents / 10)).toChar()
+            buf[--pos] = '.'
+            var w = whole
+            if (w == 0L) {
+                buf[--pos] = '0'
+            } else {
+                var groupDigits = 0
+                while (w > 0L) {
+                    if (groupDigits == 3) {
+                        buf[--pos] = ','
+                        groupDigits = 0
+                    }
+                    buf[--pos] = ('0'.code + (w % 10L).toInt()).toChar()
+                    w /= 10L
+                    groupDigits++
+                }
             }
-            return "$sign$grouped.${cents.toString().padStart(2, '0')} USDC"
+            if (isNeg) {
+                buf[--pos] = '\u2212'
+            } else if (explicitPlus && absVal > 0L) {
+                buf[--pos] = '+'
+            }
+            return String(buf, pos, 32 - pos)
         }
 
         private fun formatSignedMicroUsdc(microUnits: Long): String =
@@ -1975,18 +2089,6 @@ class FixtureHpmCoreClient(
             val frac = abs % 100L
             val sign = if (isNeg) "\u2212" else "+"
             return "$sign$whole.${frac.toString().padStart(2, '0')}%"
-        }
-
-        private fun groupThousands(value: Long): String {
-            val raw = value.toString()
-            if (raw.length <= 3) return raw
-            val sb = StringBuilder(raw.length + raw.length / 3)
-            val rem = raw.length % 3
-            for (i in raw.indices) {
-                if (i > 0 && (i - rem) % 3 == 0) sb.append(',')
-                sb.append(raw[i])
-            }
-            return sb.toString()
         }
 
         fun buildExternalWalletUri(
