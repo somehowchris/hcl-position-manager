@@ -9,7 +9,6 @@
 //! - `<scenario>.accesskit.json` (native `accesskit::TreeUpdate` matching AT-SPI2 / UIA schema)
 //! - `manifest.json` (machine-readable index of all captures + SHA-256 digests + test hook config).
 
-use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -27,9 +26,9 @@ use hpm_app_core::{
     SigningIntentStatus, SimulationCertificateMeta, StatusTone, TestHarnessConfig, ThemeMode,
     WalletVerificationView,
 };
-use hpm_desktop_theme::bundled_font_blobs;
 use hpm_desktop_ui::{
-    current_platform_label, font_sans, is_valid_canonical_id, to_iced, to_iced_theme,
+    current_platform_label, font_sans, is_valid_canonical_id, register_bundled_fonts_zero_copy,
+    to_iced, to_iced_theme,
 };
 use iced::advanced::graphics::text::font_system;
 use iced::advanced::renderer::Headless as _;
@@ -56,15 +55,21 @@ const DEMO_CALLDATA_KECCAK: &str =
 const DEMO_OP_WITHDRAWAL_TX_HASH: &str =
     "0xbbbb1111cccc2222dddd3333eeee4444ffff555500006666777788889999aaaa";
 
-/// Ensure bundled offline Geist Sans & Geist Mono TTFs are registered once in `cosmic-text`.
+/// Ensure bundled offline Instrument Serif, Geist Sans, and Geist Mono TTFs are registered once
+/// in `iced`'s global `cosmic-text` font system without copying the static font blobs.
+///
+/// Upstream `iced_graphics 0.14` initializes its private `FONT_SYSTEM` `OnceLock` via
+/// `cosmic_text::FontSystem::new_with_fonts` with no `iced::Settings` or feature toggle to skip
+/// `load_system_fonts()` without patching `iced_graphics` (which would mutate `Cargo.lock`).
+/// Preserving the host DB also keeps `Iced-Icons.ttf` and fallback glyphs (`▾`, `◆`, `Δ`, emoji)
+/// absent from the 4 bundled TTF cmaps; for zero-scan standalone shaping call
+/// [`hpm_desktop_ui::build_bundled_font_system`].
 pub fn ensure_bundled_fonts_loaded() {
     REGISTER_FONTS.call_once(|| {
         let mut sys = font_system()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for blob in bundled_font_blobs() {
-            sys.load_font(Cow::Borrowed(blob));
-        }
+        register_bundled_fonts_zero_copy(sys.raw().db_mut());
     });
 }
 

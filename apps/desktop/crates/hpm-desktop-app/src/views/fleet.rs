@@ -10,20 +10,24 @@
 //!   hover/toggle showing `"N moves pending"`, values hard-cutting in place, with the **Shared
 //!   Log Exit-Gap Ruler (`1bp–100%`)** inline on every row!
 
+use std::borrow::Cow;
+
 use hpm_app_core::{
     AmountFormatSpec, FleetRowView, FleetSlice, FleetSortBy, PrivacyMode, Route, SignDisplay,
     StatusTone, TruncateMode, format_amount_i128, format_grouped_u128, format_health_factor_bps,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
 use hpm_desktop_ui::{
-    BadgeTone, DEFAULT_MANDATE_CAP_BPS, GapMapDot, font_display, font_mono, font_sans,
-    font_sans_medium, gap_map_canvas_with_privacy, log_exit_gap_ruler_inline, status_badge,
-    status_glyph, to_iced,
+    BadgeTone, DEFAULT_MANDATE_CAP_BPS, font_display, font_mono, font_sans, font_sans_medium,
+    gap_map_canvas_with_privacy, log_exit_gap_ruler_inline, status_badge, status_glyph, to_iced,
 };
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
-use crate::store::{DEFAULT_FLEET_WINDOW_ROWS, DesktopMessage, HpmDesktopApp};
+use crate::store::{
+    DEFAULT_FLEET_WINDOW_ROWS, DesktopMessage, FleetGapCounts, FleetGapProjection, HpmDesktopApp,
+    OwnedFleetGapProjection, project_fleet_gap_dots,
+};
 use crate::views::{dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, section_rule};
 
 /// Render the Portfolio Fleet virtualized Ledger Wall (`ui-v3/fleet-1440.png` parity).
@@ -89,10 +93,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     // Full-bleed dark panorama header band (`ui-v3/fleet-1440.png`)
     let locale = app.snapshot.shell.locale;
     let visible_rows = app.visible_fleet_rows();
-    let chain_chips = if app.all_known_chains.is_empty() {
-        collect_chain_chips(fl)
+    let chain_chips: Cow<'_, [String]> = if app.all_known_chains.is_empty() {
+        Cow::Owned(collect_chain_chips(fl))
     } else {
-        app.all_known_chains.clone()
+        Cow::Borrowed(&app.all_known_chains)
     };
     let distinct_chains = chain_chips.len().max(1);
     let pos_noun = if fl.total_count == 1 {
@@ -230,59 +234,43 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     ]
     .width(Length::Fill);
 
-    // Count Nominal / Caution / Critical for scatter legend
-    let mut crit_count = 0_usize;
-    let mut caut_count = 0_usize;
-    let mut nom_count = 0_usize;
-    for r in visible_rows {
-        if r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS {
-            crit_count += 1;
-        } else if r.needs_attention {
-            caut_count += 1;
+    // Reuse cached `GapMapDot` projection & legend counts invalidated only on `FLEET` mutations (`O(1)` borrow!).
+    let fallback_projection: Option<OwnedFleetGapProjection> =
+        if app.cached_fleet_gap_projection().is_some() {
+            None
         } else {
-            nom_count += 1;
+            Some(project_fleet_gap_dots(
+                visible_rows,
+                app.fleet_selected_row_id.as_deref(),
+            ))
+        };
+    let proj = if let Some(cached) = app.cached_fleet_gap_projection() {
+        cached
+    } else if let Some(ref fb) = fallback_projection {
+        FleetGapProjection {
+            dots: &fb.dots,
+            counts: fb.counts,
+            selected_idx: fb.selected_idx,
         }
-    }
-
-    let selected_row = app
-        .fleet_selected_row_id
-        .as_deref()
-        .and_then(|id| visible_rows.iter().find(|r| r.id == id))
-        .or_else(|| visible_rows.first());
-
-    // True whole-USDC realizable sizes for shared `log10` scatter plot (`hpm.fleet.gap-map`)
-    let dots: Vec<GapMapDot> = visible_rows
-        .iter()
-        .map(|r| {
-            let unit_div = 10_i128.saturating_pow(u32::from(r.ice_realizable.decimals));
-            let whole_usd = if unit_div > 0 {
-                u64::try_from((r.realizable_raw.max(0) / unit_div).max(1)).unwrap_or(u64::MAX)
-            } else {
-                u64::try_from(r.realizable_raw.max(1)).unwrap_or(u64::MAX)
-            };
-            let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
-            let is_sel = selected_row.is_some_and(|s| s.id == r.id);
-            GapMapDot {
-                label: r.label.clone(),
-                size_usd_whole: whole_usd,
-                gap_bps: r.exit_gap_bps,
-                needs_attention: r.needs_attention,
-                is_critical: is_crit,
-                is_selected: is_sel,
-            }
-        })
-        .collect();
+    } else {
+        FleetGapProjection {
+            dots: &[],
+            counts: FleetGapCounts::default(),
+            selected_idx: None,
+        }
+    };
+    let selected_row = proj.selected_idx.and_then(|idx| visible_rows.get(idx));
 
     let legend = row![
-        text(format!("● Nominal ({nom_count})"))
+        text(format!("● Nominal ({})", proj.counts.nominal))
             .size(11.8)
             .font(font_sans())
             .color(to_iced(p.lagoon_ink)),
-        text(format!("△ Caution ({caut_count})"))
+        text(format!("△ Caution ({})", proj.counts.caution))
             .size(11.8)
             .font(font_sans())
             .color(to_iced(p.saffron_ink)),
-        text(format!("◆ Critical ({crit_count})"))
+        text(format!("◆ Critical ({})", proj.counts.critical))
             .size(11.8)
             .font(font_sans())
             .color(to_iced(p.garnet_ink)),
@@ -297,7 +285,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .font(font_sans_medium())
             .color(ink_c),
         section_rule(theme),
-        gap_map_canvas_with_privacy(&dots, privacy_redacted, theme),
+        gap_map_canvas_with_privacy(proj.dots, privacy_redacted, theme),
         legend,
         text(format!(
             "Positions plotted · {}  Realizable size on a log scale against exit friction; outliers above the 250 bps cap are labeled directly.",
@@ -371,8 +359,17 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         || "—".to_owned(),
         |bps| format_health_factor_bps(bps, app.snapshot.shell.locale),
     );
-    let attention_rows: Vec<_> = fl.rows.iter().filter(|r| r.needs_attention).collect();
-    let shown_attn = attention_rows.len().min(4);
+    let mut total_attention = 0_usize;
+    let mut top_attention: Vec<&FleetRowView> = Vec::with_capacity(4);
+    for r in &fl.rows {
+        if r.needs_attention {
+            if top_attention.len() < 4 {
+                top_attention.push(r);
+            }
+            total_attention += 1;
+        }
+    }
+    let shown_attn = top_attention.len();
 
     let mut exc_col = column![
         row![
@@ -389,7 +386,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     to_iced(p.lagoon_ink)
                 }),
             container(text("")).width(Length::Fill),
-            text(format!("{shown_attn} of {}", attention_rows.len()))
+            text(format!("{shown_attn} of {total_attention}"))
                 .size(11.5)
                 .font(font_sans())
                 .color(ink3_c),
@@ -405,7 +402,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(6)
     .width(Length::FillPortion(10));
 
-    if attention_rows.is_empty() {
+    if top_attention.is_empty() {
         exc_col = exc_col.push(
             container(
                 text("All positions within 250 bps exit-gap mandate.")
@@ -416,7 +413,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .padding([12, 0]),
         );
     } else {
-        for ar in attention_rows.iter().take(4) {
+        for ar in top_attention {
             let is_crit =
                 ar.tone == StatusTone::Garnet || ar.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
             let tag_c = if is_crit {
@@ -578,7 +575,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(8)
     .align_y(Alignment::Center);
 
-    for chain_slug in &chain_chips {
+    for chain_slug in chain_chips.iter() {
         let is_active = fl
             .chain_filter
             .as_deref()

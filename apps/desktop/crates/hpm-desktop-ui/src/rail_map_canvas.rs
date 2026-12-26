@@ -5,6 +5,8 @@
 //! (`[ATOMIC · WEIROLL]`), bridge diamonds (`parallel_pre_async` vs `sequential_source_first`),
 //! deterministic DAG-hash layout (`0px` shift on status ticks), and `>= 11px` semantic zoom floor.
 
+use std::collections::HashMap;
+
 use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path, Stroke, Text};
@@ -90,28 +92,70 @@ struct RailMapProgram<Message> {
     on_select: fn(String) -> Message,
 }
 
-impl<Message> RailMapProgram<Message> {
-    fn col_count(&self) -> usize {
-        self.props
-            .nodes
-            .iter()
-            .map(|n| n.column)
-            .max()
-            .map_or(1, |m| m.saturating_add(1))
+#[derive(Clone, Copy, Debug)]
+struct NodeLayoutMetrics {
+    pad_left: f32,
+    col_step: f32,
+    node_w: f32,
+    lane_h: f32,
+    node_h: f32,
+}
+
+impl NodeLayoutMetrics {
+    fn new(col_count: usize, lane_count: usize, zoom: f32, bounds: Rectangle) -> Self {
+        let z = zoom.clamp(0.4, 2.0);
+        let cols = col_count.max(1);
+        let cols_f = f32::from(u16::try_from(cols).unwrap_or(1));
+        let pad_left = 108.0 * z.min(1.05);
+        let pad_right = 28.0;
+        let avail_w = (bounds.width - pad_left - pad_right).max(240.0);
+        let gap_w = if cols > 1 {
+            (avail_w * 0.065).clamp(40.0, 76.0) * z
+        } else {
+            0.0
+        };
+        let total_gaps = gap_w * f32::from(u16::try_from(cols.saturating_sub(1)).unwrap_or(0));
+        let fit_node_w = (avail_w * z - total_gaps) / cols_f;
+        let min_w = (112.0 * z).max(88.0);
+        let max_w = (380.0 * z).max(min_w);
+        let node_w = fit_node_w.clamp(min_w, max_w);
+        let col_step = node_w + gap_w;
+
+        let lane_count_f = f32::from(u16::try_from(lane_count.max(1)).unwrap_or(1));
+        let lane_h = (bounds.height / lane_count_f).max(96.0);
+        let node_h = (58.0 * z).clamp(32.0, 74.0);
+        Self {
+            pad_left,
+            col_step,
+            node_w,
+            lane_h,
+            node_h,
+        }
     }
 
-    fn node_rect(&self, node: &RailNodeItem, bounds: Rectangle) -> Rectangle {
-        compute_node_rect(
-            node.column,
-            node.lane,
-            self.col_count(),
-            self.props.lanes.len().max(1),
-            self.props.zoom,
-            bounds,
-        )
+    fn rect_for(self, column: usize, lane: usize) -> Rectangle {
+        let col_f = f32::from(u16::try_from(column).unwrap_or(0));
+        let lane_f = f32::from(u16::try_from(lane).unwrap_or(0));
+        let x = self.pad_left + col_f * self.col_step;
+        let y = lane_f * self.lane_h + (self.lane_h - self.node_h) * 0.5;
+        Rectangle {
+            x,
+            y,
+            width: self.node_w,
+            height: self.node_h,
+        }
     }
 }
 
+fn compute_col_count(nodes: &[RailNodeItem]) -> usize {
+    nodes
+        .iter()
+        .map(|n| n.column)
+        .max()
+        .map_or(1, |m| m.saturating_add(1))
+}
+
+#[cfg(test)]
 fn compute_node_rect(
     column: usize,
     lane: usize,
@@ -120,39 +164,107 @@ fn compute_node_rect(
     zoom: f32,
     bounds: Rectangle,
 ) -> Rectangle {
-    let z = zoom.clamp(0.4, 2.0);
-    let cols = col_count.max(1);
-    let cols_f = f32::from(u16::try_from(cols).unwrap_or(1));
-    let pad_left = 108.0 * z.min(1.05);
-    let pad_right = 28.0;
-    let avail_w = (bounds.width - pad_left - pad_right).max(240.0);
-    let gap_w = if cols > 1 {
-        (avail_w * 0.065).clamp(40.0, 76.0) * z
-    } else {
-        0.0
-    };
-    let total_gaps = gap_w * f32::from(u16::try_from(cols.saturating_sub(1)).unwrap_or(0));
-    let fit_node_w = (avail_w * z - total_gaps) / cols_f;
-    let min_w = (112.0 * z).max(88.0);
-    let max_w = (380.0 * z).max(min_w);
-    let node_w = fit_node_w.clamp(min_w, max_w);
-    let col_step = node_w + gap_w;
+    NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds).rect_for(column, lane)
+}
 
-    let lane_count_f = f32::from(u16::try_from(lane_count.max(1)).unwrap_or(1));
-    let lane_h = (bounds.height / lane_count_f).max(96.0);
-    let node_h = (58.0 * z).clamp(32.0, 74.0);
+/// Precomputed atomic bundle corner-tick bounding box in first-appearance order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleBounds<'a> {
+    /// Atomic bundle identifier.
+    pub bundle_id: &'a str,
+    /// Leftmost bracket X coordinate.
+    pub min_x: f32,
+    /// Topmost bracket Y coordinate.
+    pub min_y: f32,
+    /// Rightmost bracket X coordinate.
+    pub max_x: f32,
+    /// Bottommost bracket Y coordinate.
+    pub max_y: f32,
+}
 
-    let col_f = f32::from(u16::try_from(column).unwrap_or(0));
-    let lane_f = f32::from(u16::try_from(lane).unwrap_or(0));
+/// Pre-indexed `O(N + E)` layout computed once per `RailMapCanvas::draw` pass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RailMapLayout<'a> {
+    /// Bounding rectangle for each node at the matching index in `props.nodes`.
+    pub node_rects: Vec<Rectangle>,
+    /// Ordered atomic bundle brackets in first-appearance node order.
+    pub bundles: Vec<BundleBounds<'a>>,
+    /// Resolved `(edge_index, src_node_index, dst_node_index)` triples for valid edges.
+    pub resolved_edges: Vec<(usize, usize, usize)>,
+}
 
-    let x = pad_left + col_f * col_step;
-    let y = lane_f * lane_h + (lane_h - node_h) * 0.5;
-    Rectangle {
-        x,
-        y,
-        width: node_w,
-        height: node_h,
+/// Build the pre-indexed `O(N + E)` node, bundle, and edge layout for [`RailMapProps`].
+#[must_use]
+pub fn build_rail_map_layout<'a>(props: &'a RailMapProps, bounds: Rectangle) -> RailMapLayout<'a> {
+    let col_count = compute_col_count(&props.nodes);
+    let lane_count = props.lanes.len().max(1);
+    let metrics = NodeLayoutMetrics::new(col_count, lane_count, props.zoom, bounds);
+
+    let mut node_rects = Vec::with_capacity(props.nodes.len());
+    let mut id_to_idx: HashMap<&'a str, usize> = HashMap::with_capacity(props.nodes.len());
+    let mut bundle_to_slot: HashMap<&'a str, usize> = HashMap::new();
+    let mut bundles: Vec<BundleBounds<'a>> = Vec::new();
+
+    for (idx, node) in props.nodes.iter().enumerate() {
+        let r = metrics.rect_for(node.column, node.lane);
+        node_rects.push(r);
+        id_to_idx.entry(node.id.as_str()).or_insert(idx);
+
+        if let Some(bid) = node.bundle_id.as_deref() {
+            let b_min_x = r.x - 10.0;
+            let b_min_y = r.y - 16.0;
+            let b_max_x = r.x + r.width + 10.0;
+            let b_max_y = r.y + r.height + 10.0;
+            if let Some(&slot) = bundle_to_slot.get(bid) {
+                if let Some(entry) = bundles.get_mut(slot) {
+                    entry.min_x = entry.min_x.min(b_min_x);
+                    entry.min_y = entry.min_y.min(b_min_y);
+                    entry.max_x = entry.max_x.max(b_max_x);
+                    entry.max_y = entry.max_y.max(b_max_y);
+                }
+            } else {
+                let slot = bundles.len();
+                bundle_to_slot.insert(bid, slot);
+                bundles.push(BundleBounds {
+                    bundle_id: bid,
+                    min_x: f32::MAX.min(b_min_x),
+                    min_y: f32::MAX.min(b_min_y),
+                    max_x: f32::MIN.max(b_max_x),
+                    max_y: f32::MIN.max(b_max_y),
+                });
+            }
+        }
     }
+
+    let mut resolved_edges = Vec::with_capacity(props.edges.len());
+    for (edge_idx, edge) in props.edges.iter().enumerate() {
+        if let (Some(&src_idx), Some(&dst_idx)) = (
+            id_to_idx.get(edge.from_id.as_str()),
+            id_to_idx.get(edge.to_id.as_str()),
+        ) {
+            resolved_edges.push((edge_idx, src_idx, dst_idx));
+        }
+    }
+
+    RailMapLayout {
+        node_rects,
+        bundles,
+        resolved_edges,
+    }
+}
+
+/// Zero-allocation `O(N)` hit-test finding the first node rectangle containing `pos`.
+#[must_use]
+pub fn hit_test_rail_map(props: &RailMapProps, bounds: Rectangle, pos: Point) -> Option<&str> {
+    let col_count = compute_col_count(&props.nodes);
+    let lane_count = props.lanes.len().max(1);
+    let metrics = NodeLayoutMetrics::new(col_count, lane_count, props.zoom, bounds);
+    for node in &props.nodes {
+        if metrics.rect_for(node.column, node.lane).contains(pos) {
+            return Some(node.id.as_str());
+        }
+    }
+    None
 }
 
 impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
@@ -169,15 +281,11 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             event,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
         ) && let Some(pos) = cursor.position_in(bounds)
+            && let Some(node_id) = hit_test_rail_map(&self.props, bounds, pos)
         {
-            for node in &self.props.nodes {
-                let rect = self.node_rect(node, bounds);
-                if rect.contains(pos) {
-                    return Some(
-                        canvas::Action::publish((self.on_select)(node.id.clone())).and_capture(),
-                    );
-                }
-            }
+            return Some(
+                canvas::Action::publish((self.on_select)(node_id.to_owned())).and_capture(),
+            );
         }
         None
     }
@@ -195,6 +303,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
         let w = bounds.width.max(1.0);
         let h = bounds.height.max(1.0);
         let show_labels = self.props.zoom >= 0.5;
+        let layout = build_rail_map_layout(&self.props, bounds);
 
         // Opaque Layer B canvas ground
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.surface));
@@ -229,29 +338,12 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             });
         }
 
-        // 2. Corner-tick atomic bundle brackets (`[ATOMIC]`)
-        let mut seen_bundles: Vec<&str> = Vec::new();
-        for node in &self.props.nodes {
-            if let Some(bid) = node.bundle_id.as_deref()
-                && !seen_bundles.contains(&bid)
-            {
-                seen_bundles.push(bid);
-            }
-        }
-        for bid in seen_bundles {
-            let mut min_x = f32::MAX;
-            let mut min_y = f32::MAX;
-            let mut max_x = f32::MIN;
-            let mut max_y = f32::MIN;
-            for node in &self.props.nodes {
-                if node.bundle_id.as_deref() == Some(bid) {
-                    let r = self.node_rect(node, bounds);
-                    min_x = min_x.min(r.x - 10.0);
-                    min_y = min_y.min(r.y - 16.0);
-                    max_x = max_x.max(r.x + r.width + 10.0);
-                    max_y = max_y.max(r.y + r.height + 10.0);
-                }
-            }
+        // 2. Corner-tick atomic bundle brackets (`[ATOMIC]`, pre-indexed O(N))
+        for bundle in &layout.bundles {
+            let min_x = bundle.min_x;
+            let min_y = bundle.min_y;
+            let max_x = bundle.max_x;
+            let max_y = bundle.max_y;
             if max_x > min_x {
                 let tick = 10.0;
                 let bracket_stroke = Stroke::default()
@@ -290,7 +382,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 }
                 if show_labels {
                     frame.fill_text(Text {
-                        content: format!("ATOMIC · {bid}"),
+                        content: format!("ATOMIC · {}", bundle.bundle_id),
                         position: Point::new(min_x + 14.0, min_y - 2.0),
                         color: to_iced(p.ink_3),
                         size: 11.0.into(), // semantic floor >= 11px
@@ -301,13 +393,13 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
         }
 
-        // 3. Edges (90°/45° elbow paths + circular port dots)
-        for edge in &self.props.edges {
-            let from = self.props.nodes.iter().find(|n| n.id == edge.from_id);
-            let to = self.props.nodes.iter().find(|n| n.id == edge.to_id);
-            if let (Some(src), Some(dst)) = (from, to) {
-                let rs = self.node_rect(src, bounds);
-                let rd = self.node_rect(dst, bounds);
+        // 3. Edges (90°/45° elbow paths + circular port dots, pre-indexed O(E))
+        for &(edge_idx, src_idx, dst_idx) in &layout.resolved_edges {
+            if let (Some(edge), Some(&rs), Some(&rd)) = (
+                self.props.edges.get(edge_idx),
+                layout.node_rects.get(src_idx),
+                layout.node_rects.get(dst_idx),
+            ) {
                 let p0 = Point::new(rs.x + rs.width, rs.y + rs.height * 0.5);
                 let p1 = Point::new(rd.x, rd.y + rd.height * 0.5);
                 let mid_x = f32::midpoint(p0.x, p1.x);
@@ -362,9 +454,8 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
         }
 
-        // 4. Pill nodes (`12px` radius)
-        for node in &self.props.nodes {
-            let r = self.node_rect(node, bounds);
+        // 4. Pill nodes (`12px` radius, precomputed rects O(N))
+        for (node, &r) in self.props.nodes.iter().zip(&layout.node_rects) {
             let selected = self.props.selected_id.as_deref() == Some(node.id.as_str());
             let (fill, border_c, border_w) = node_colors(p, node, selected);
 
@@ -513,7 +604,11 @@ fn truncate_label(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rectangle, chars_for_width, compute_node_rect};
+    use super::{
+        GlacierSymbol, Point, RailEdgeItem, RailMapProps, RailNodeItem, Rectangle,
+        build_rail_map_layout, chars_for_width, compute_col_count, compute_node_rect,
+        hit_test_rail_map,
+    };
 
     #[test]
     fn node_rects_fill_wide_canvas_proportionally_without_overlap() {
@@ -535,5 +630,137 @@ mod tests {
         assert!(c2.x - (c1.x + c1.width) >= 40.0);
         assert!(c2.x + c2.width <= bounds.width - 20.0);
         assert!(c2.x + c2.width >= bounds.width - 40.0);
+    }
+
+    #[test]
+    fn preindexed_layout_and_hit_test_match_naive_reference_bit_for_bit() {
+        let lanes = vec![
+            "Ethereum".to_owned(),
+            "Base".to_owned(),
+            "Arbitrum".to_owned(),
+        ];
+        let mut nodes = Vec::new();
+        for i in 0..36_usize {
+            let bundle_id = match i % 6 {
+                0 | 2 => Some("weiroll-a".to_owned()),
+                1 | 4 => Some("weiroll-b".to_owned()),
+                3 => Some(format!("bndl-{}", i / 6)),
+                _ => None,
+            };
+            nodes.push(RailNodeItem {
+                id: format!("n{i}"),
+                title: format!("Step {i}"),
+                subtitle: "call()".to_owned(),
+                chain: lanes.get(i % lanes.len()).cloned().unwrap_or_default(),
+                lane: i % lanes.len(),
+                column: i / lanes.len(),
+                symbol: GlacierSymbol::Succeeded,
+                is_bridge: i % 5 == 0,
+                bundle_id,
+                is_live_glow: i == 3,
+            });
+        }
+        let mut edges = Vec::new();
+        for i in 1..nodes.len() {
+            edges.push(RailEdgeItem {
+                from_id: format!("n{}", i - 1),
+                to_id: format!("n{i}"),
+                label: "1,000 USDC".to_owned(),
+                is_async: i % 5 == 0,
+            });
+        }
+        // Add a dangling edge to verify graceful skip parity
+        edges.push(RailEdgeItem {
+            from_id: "n0".to_owned(),
+            to_id: "missing-node".to_owned(),
+            label: "orphan".to_owned(),
+            is_async: false,
+        });
+
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1_240.0,
+            height: 310.0,
+        };
+
+        for zoom in [0.4_f32, 1.0, 1.6] {
+            let props = RailMapProps {
+                lanes: lanes.clone(),
+                layout_hash: "deadbeef".to_owned(),
+                nodes: nodes.clone(),
+                edges: edges.clone(),
+                selected_id: Some("n5".to_owned()),
+                zoom,
+            };
+            let layout = build_rail_map_layout(&props, bounds);
+            let cols = compute_col_count(&props.nodes);
+            let lane_count = props.lanes.len().max(1);
+
+            // 1. Exact bit-for-bit node rect parity
+            assert_eq!(layout.node_rects.len(), props.nodes.len());
+            for (node, &rect) in props.nodes.iter().zip(&layout.node_rects) {
+                let expected =
+                    compute_node_rect(node.column, node.lane, cols, lane_count, zoom, bounds);
+                assert_eq!(rect.x.to_bits(), expected.x.to_bits());
+                assert_eq!(rect.y.to_bits(), expected.y.to_bits());
+                assert_eq!(rect.width.to_bits(), expected.width.to_bits());
+                assert_eq!(rect.height.to_bits(), expected.height.to_bits());
+            }
+
+            // 2. Exact first-appearance bundle order and bit-for-bit bounds parity
+            let mut expected_bundles: Vec<&str> = Vec::new();
+            for n in &props.nodes {
+                if let Some(bid) = n.bundle_id.as_deref()
+                    && !expected_bundles.contains(&bid)
+                {
+                    expected_bundles.push(bid);
+                }
+            }
+            assert_eq!(layout.bundles.len(), expected_bundles.len());
+            for (actual, &expected_bid) in layout.bundles.iter().zip(&expected_bundles) {
+                assert_eq!(actual.bundle_id, expected_bid);
+                let mut min_x = f32::MAX;
+                let mut min_y = f32::MAX;
+                let mut max_x = f32::MIN;
+                let mut max_y = f32::MIN;
+                for n in &props.nodes {
+                    if n.bundle_id.as_deref() == Some(expected_bid) {
+                        let r = compute_node_rect(n.column, n.lane, cols, lane_count, zoom, bounds);
+                        min_x = min_x.min(r.x - 10.0);
+                        min_y = min_y.min(r.y - 16.0);
+                        max_x = max_x.max(r.x + r.width + 10.0);
+                        max_y = max_y.max(r.y + r.height + 10.0);
+                    }
+                }
+                assert_eq!(actual.min_x.to_bits(), min_x.to_bits());
+                assert_eq!(actual.min_y.to_bits(), min_y.to_bits());
+                assert_eq!(actual.max_x.to_bits(), max_x.to_bits());
+                assert_eq!(actual.max_y.to_bits(), max_y.to_bits());
+            }
+
+            // 3. Exact edge resolution parity (dangling edge omitted)
+            assert_eq!(layout.resolved_edges.len(), props.nodes.len() - 1);
+            for &(edge_idx, src_idx, dst_idx) in &layout.resolved_edges {
+                let edge = props.edges.get(edge_idx);
+                let src = props.nodes.get(src_idx);
+                let dst = props.nodes.get(dst_idx);
+                assert_eq!(edge.map(|e| e.from_id.as_str()), src.map(|n| n.id.as_str()));
+                assert_eq!(edge.map(|e| e.to_id.as_str()), dst.map(|n| n.id.as_str()));
+            }
+
+            // 4. Exact hit-test parity on node centers and empty gaps
+            for (node, &r) in props.nodes.iter().zip(&layout.node_rects) {
+                let center = Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+                assert_eq!(
+                    hit_test_rail_map(&props, bounds, center),
+                    Some(node.id.as_str())
+                );
+            }
+            assert_eq!(
+                hit_test_rail_map(&props, bounds, Point::new(4.0, 4.0)),
+                None
+            );
+        }
     }
 }

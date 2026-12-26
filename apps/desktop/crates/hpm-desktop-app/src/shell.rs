@@ -36,7 +36,9 @@ use iced::{
     Shadow, Size, Theme, Vector,
 };
 
-use crate::store::{DesktopMessage, HpmDesktopApp, WidthClass};
+use crate::store::{
+    DEFAULT_A11Y_WINDOW_ROWS, DEFAULT_FLEET_WINDOW_ROWS, DesktopMessage, HpmDesktopApp, WidthClass,
+};
 use crate::views::{self, hairline_kv_row, section_rule};
 
 /// The 4 unified top-level desktop navigation destinations (`SPEC-16` / Fable 5.2 F5).
@@ -205,6 +207,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
                 .scroller_width(6)
                 .margin(1),
         ))
+        .on_scroll(|viewport| DesktopMessage::MainCanvasScrolled {
+            offset_y_px: viewport.absolute_offset().y,
+            content_height_px: viewport.content_bounds().height,
+            viewport_height_px: viewport.bounds().height,
+        })
         .style(move |t, status| {
             let mut st = scrollable::default(t, status);
             let active = matches!(
@@ -2011,12 +2018,37 @@ pub fn map_key_event(
             Route::RailMap | Route::Strata | Route::Fleet | Route::Sagas
         )
     {
+        let page_step = if route == Route::Fleet {
+            isize::try_from(DEFAULT_FLEET_WINDOW_ROWS).unwrap_or(20)
+        } else {
+            isize::try_from(DEFAULT_A11Y_WINDOW_ROWS).unwrap_or(40)
+        };
         return match key {
             Key::Named(keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowLeft) => {
                 Some(DesktopMessage::RouteStepSelection(-1))
             }
             Key::Named(keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowRight) => {
                 Some(DesktopMessage::RouteStepSelection(1))
+            }
+            Key::Named(keyboard::key::Named::PageUp)
+                if matches!(route, Route::Strata | Route::RailMap | Route::Fleet) =>
+            {
+                Some(DesktopMessage::A11yWindowStep(-page_step))
+            }
+            Key::Named(keyboard::key::Named::PageDown)
+                if matches!(route, Route::Strata | Route::RailMap | Route::Fleet) =>
+            {
+                Some(DesktopMessage::A11yWindowStep(page_step))
+            }
+            Key::Named(keyboard::key::Named::Home)
+                if matches!(route, Route::Strata | Route::RailMap | Route::Fleet) =>
+            {
+                Some(DesktopMessage::A11yWindowStep(isize::MIN))
+            }
+            Key::Named(keyboard::key::Named::End)
+                if matches!(route, Route::Strata | Route::RailMap | Route::Fleet) =>
+            {
+                Some(DesktopMessage::A11yWindowStep(isize::MAX))
             }
             Key::Named(keyboard::key::Named::Enter) => Some(DesktopMessage::RouteActivateSelection),
             _ => None,

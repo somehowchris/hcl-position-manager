@@ -3,6 +3,8 @@
 //! Renders the vector pan/zoom execution DAG canvas alongside zoom controls, atomic bundle chips,
 //! and a synchronized accessible Steps Table (`hpm.railmap.steps-grid`).
 
+use std::collections::HashSet;
+
 use hpm_app_core::PrivacyMode;
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, GlowClaimant};
 use hpm_desktop_ui::{
@@ -111,14 +113,20 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         })
         .collect();
 
+    let async_node_ids: HashSet<&str> = rm
+        .nodes
+        .iter()
+        .filter(|n| n.is_async_boundary)
+        .map(|n| n.id.as_str())
+        .collect();
+
     let edges: Vec<RailEdgeItem> = rm
         .edges
         .iter()
         .map(|e| {
-            let is_async = rm
-                .nodes
-                .iter()
-                .any(|n| (n.id == e.from_id || n.id == e.to_id) && n.is_async_boundary);
+            let is_async = !async_node_ids.is_empty()
+                && (async_node_ids.contains(e.from_id.as_str())
+                    || async_node_ids.contains(e.to_id.as_str()));
             let trimmed_label = e.label.trim();
             let dedup_label = e
                 .amount_display

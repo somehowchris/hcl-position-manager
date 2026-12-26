@@ -1,9 +1,12 @@
 //! `iced::Color` & bundled offline Geist `iced::Font` adapters over `hpm-desktop-theme`.
 
+use std::sync::Arc;
+
 use hpm_desktop_theme::{
     ColorToken, DesktopTheme, FONT_FAMILY_BRAND_SERIF, FONT_FAMILY_DISPLAY, FONT_FAMILY_MONO,
-    FONT_FAMILY_SANS,
+    FONT_FAMILY_SANS, bundled_font_blobs,
 };
+use iced::advanced::graphics::text::cosmic_text;
 use iced::font::{Family, Stretch, Style, Weight};
 use iced::{Color, Font};
 
@@ -83,6 +86,35 @@ pub const fn font_mono() -> Font {
         stretch: Stretch::Normal,
         style: Style::Normal,
     }
+}
+
+/// Register all 4 embedded Glacier Ledger TTF blobs into `db` zero-copy (`Arc<&'static [u8]>`,
+/// avoiding `Vec<u8>` heap copies) and pin generic family defaults to our bundled voices.
+pub fn register_bundled_fonts_zero_copy(db: &mut cosmic_text::fontdb::Database) {
+    for blob in bundled_font_blobs() {
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(blob)));
+    }
+    db.set_sans_serif_family(FONT_FAMILY_SANS);
+    db.set_serif_family(FONT_FAMILY_BRAND_SERIF);
+    db.set_monospace_family(FONT_FAMILY_MONO);
+}
+
+/// Build a zero-copy, bundled-only `fontdb::Database` (zero OS font scan).
+///
+/// Loads strictly the 4 embedded Glacier Ledger TTF blobs (`Instrument Serif`, `Geist`
+/// Regular/Medium, `Geist Mono`) and pins generic sans/serif/monospace fallbacks to them.
+#[must_use]
+pub fn build_bundled_font_db() -> cosmic_text::fontdb::Database {
+    let mut db = cosmic_text::fontdb::Database::new();
+    register_bundled_fonts_zero_copy(&mut db);
+    db
+}
+
+/// Build a standalone bundled-only [`cosmic_text::FontSystem`] via `new_with_locale_and_db`
+/// without scanning host OS font directories.
+#[must_use]
+pub fn build_bundled_font_system() -> cosmic_text::FontSystem {
+    cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_owned(), build_bundled_font_db())
 }
 
 /// Build an explicit Glacier Ledger [`iced::widget::text_input::Style`] (opaque `raised` ground,
