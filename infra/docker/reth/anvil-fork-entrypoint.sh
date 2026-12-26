@@ -67,11 +67,11 @@ rpc_post_hex_result() {
   { exec 3<>"/dev/tcp/${host}/${port}"; } 2>/dev/null || return 1
   if ! printf 'POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
     "${path}" "${authority}" "${#body}" "${body}" >&3 2>/dev/null; then
-    exec 3<&- 3>&- 2>/dev/null || true
+    { exec 3<&- 3>&-; } 2>/dev/null || true
     return 1
   fi
   if ! IFS= read -r -t 3 status_line <&3 2>/dev/null; then
-    exec 3<&- 3>&- 2>/dev/null || true
+    { exec 3<&- 3>&-; } 2>/dev/null || true
     return 1
   fi
   status_line=${status_line%$'\r'}
@@ -82,14 +82,14 @@ rpc_post_hex_result() {
     else
       rc=$?
       if (( rc > 128 )); then
-        exec 3<&- 3>&- 2>/dev/null || true
+        { exec 3<&- 3>&-; } 2>/dev/null || true
         return 1
       fi
       resp+="${line}"
       break
     fi
   done
-  exec 3<&- 3>&- 2>/dev/null || true
+  { exec 3<&- 3>&-; } 2>/dev/null || true
 
   [[ "${status_line}" =~ ${status_re} ]] || return 1
   [[ "${resp}" =~ ${result_re} ]] || return 1

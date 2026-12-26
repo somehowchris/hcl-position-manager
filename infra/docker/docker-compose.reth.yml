@@ -200,12 +200,12 @@ services:
               RESP+="$$LINE";
             else
               RC=$$?;
-              if (( RC > 128 )); then exec 3<&- 3>&- 2>/dev/null || true; exit 1; fi;
+              if (( RC > 128 )); then { exec 3<&- 3>&-; } 2>/dev/null || true; exit 1; fi;
               RESP+="$$LINE";
               break;
             fi;
           done;
-          exec 3<&- 3>&- 2>/dev/null || true;
+          { exec 3<&- 3>&-; } 2>/dev/null || true;
           STATUS_RE='^HTTP/[0-9.]+[[:space:]]+200([[:space:]]|$$)';
           RESULT_RE='"result"[[:space:]]*:[[:space:]]*"0x[0-9a-fA-F]+"';
           [[ "$$STATUS" =~ $$STATUS_RE ]] && [[ "$$RESP" =~ $$RESULT_RE ]]
@@ -283,12 +283,12 @@ services:
               RESP+="$$LINE";
             else
               RC=$$?;
-              if (( RC > 128 )); then exec 3<&- 3>&- 2>/dev/null || true; exit 1; fi;
+              if (( RC > 128 )); then { exec 3<&- 3>&-; } 2>/dev/null || true; exit 1; fi;
               RESP+="$$LINE";
               break;
             fi;
           done;
-          exec 3<&- 3>&- 2>/dev/null || true;
+          { exec 3<&- 3>&-; } 2>/dev/null || true;
           STATUS_RE='^HTTP/[0-9.]+[[:space:]]+200([[:space:]]|$$)';
           RESULT_RE='"result"[[:space:]]*:[[:space:]]*"0x[0-9a-fA-F]+"';
           [[ "$$STATUS" =~ $$STATUS_RE ]] && [[ "$$RESP" =~ $$RESULT_RE ]]
