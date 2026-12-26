@@ -22,10 +22,10 @@ use alloy_sol_types::{SolCall, sol};
 use hashbrown::{HashMap, HashSet};
 use hpm_indexer::{AeroV2AuxDelta, Erc4626AuxDelta, ReversibleAuxiliaryDelta};
 use hpm_pool_state::{
-    AddressBytes, ClmmDelta, CustodyKind, PoolBitmaps, PoolGraphCsr, PoolId, PoolKindTag,
-    PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolVenueMeta, RangeU32, ReversibleBlockDelta,
-    SolidlyCurveKind, TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Delta,
-    VaultPauseState,
+    AddressBytes, ClmmDelta, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
+    PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolVenueMeta, RangeU32,
+    ReversibleBlockDelta, SolidlyCurveKind, TickWordCoverage, TokenFlags, TokenId, TokenMeta,
+    U256Bytes, UniV2Delta, VaultPauseState,
 };
 use hpm_protocols::abi::solidly_v2 as solidly_v2_abi;
 use hpm_protocols::math::erc4626::vault_wide_max_redeem_shares;
@@ -35,6 +35,7 @@ use hpm_protocols::math::univ4::{
     pool_tick_info_slot as univ4_tick_info_slot,
 };
 use hpm_sim::{Evm2ReplaySession, SimStateRead};
+use smallvec::SmallVec;
 
 use crate::discovery::{
     DiscoveredEntityRecord, DiscoveredPoolParams, InitialLiquidity, pool_kind_from_u8,
@@ -579,6 +580,8 @@ pub struct SlotDecoderRegistry {
     bindings: HashMap<(Address, B256), SlotLayoutKind>,
     last_verified_block: HashMap<(Address, B256), u64>,
     failed_over_bindings: HashSet<(Address, B256)>,
+    /// Reverse index `address -> pinned codehashes` enabling O(1) `invalidate_address`.
+    codehashes_by_address: HashMap<Address, SmallVec<[B256; 1]>>,
     cross_verify_interval: u64,
 }
 
@@ -591,6 +594,7 @@ impl SlotDecoderRegistry {
             bindings: HashMap::new(),
             last_verified_block: HashMap::new(),
             failed_over_bindings: HashSet::new(),
+            codehashes_by_address: HashMap::new(),
             cross_verify_interval: CROSS_VERIFY_INTERVAL_BLOCKS,
         }
     }
@@ -600,6 +604,13 @@ impl SlotDecoderRegistry {
     pub const fn with_cross_verify_interval(mut self, interval_blocks: u64) -> Self {
         self.cross_verify_interval = interval_blocks;
         self
+    }
+
+    fn track_address_codehash(&mut self, address: Address, codehash: B256) {
+        let hashes = self.codehashes_by_address.entry(address).or_default();
+        if !hashes.contains(&codehash) {
+            hashes.push(codehash);
+        }
     }
 
     /// Registers a codehash-pinned Tier-A [`SlotLayoutKind`] for `(address, verified_impl_codehash)`.
@@ -613,10 +624,13 @@ impl SlotDecoderRegistry {
         layout: SlotLayoutKind,
     ) {
         let key = (address, verified_impl_codehash);
-        if self.failed_over_bindings.contains(&key) {
-            self.bindings.insert(key, SlotLayoutKind::LocalViewFallback);
+        let effective_layout = if self.failed_over_bindings.contains(&key) {
+            SlotLayoutKind::LocalViewFallback
         } else {
-            self.bindings.insert(key, layout);
+            layout
+        };
+        if self.bindings.insert(key, effective_layout).is_none() {
+            self.track_address_codehash(address, verified_impl_codehash);
         }
     }
 
@@ -642,12 +656,16 @@ impl SlotDecoderRegistry {
             .contains(&(address, verified_impl_codehash))
     }
 
-    /// Invalidates every cached Tier-A binding for `address` (called immediately on any `E3032`
-    /// proxy/beacon implementation change).
+    /// Invalidates every cached Tier-A binding for `address` in O(1) (called immediately on any
+    /// `E3032` proxy/beacon implementation change).
     pub fn invalidate_address(&mut self, address: Address) {
-        self.bindings.retain(|&(addr, _), _| addr != address);
-        self.last_verified_block
-            .retain(|&(addr, _), _| addr != address);
+        if let Some(codehashes) = self.codehashes_by_address.remove(&address) {
+            for codehash in codehashes {
+                let key = (address, codehash);
+                self.bindings.remove(&key);
+                self.last_verified_block.remove(&key);
+            }
+        }
     }
 
     /// Permanently disables Tier-A slot decoding for `(address, verified_impl_codehash)` and
@@ -655,7 +673,13 @@ impl SlotDecoderRegistry {
     pub fn force_permanent_failover(&mut self, address: Address, verified_impl_codehash: B256) {
         let key = (address, verified_impl_codehash);
         self.failed_over_bindings.insert(key);
-        self.bindings.insert(key, SlotLayoutKind::LocalViewFallback);
+        if self
+            .bindings
+            .insert(key, SlotLayoutKind::LocalViewFallback)
+            .is_none()
+        {
+            self.track_address_codehash(address, verified_impl_codehash);
+        }
     }
 
     fn needs_cross_verify(&self, key: (Address, B256), block_number: u64) -> bool {
@@ -1727,36 +1751,23 @@ impl PoolSnapshotMutator {
             }
         };
 
-        // Rebuild CSR borrowing existing pool->token slices directly from `snapshot.csr`
-        // (eliminating N_pools per-pool `Vec<TokenId>` clones!).
+        // Append directly into CSR via contiguous slice merge and update bitmaps incrementally.
         let new_pair = [t0, t1];
-        let new_csr = {
-            let existing_count = usize::try_from(snapshot.csr.num_pools).unwrap_or(0);
-            let mut pool_token_slices: Vec<&[TokenId]> =
-                Vec::with_capacity(existing_count.saturating_add(1));
-            for pid_raw in 0..snapshot.csr.num_pools {
-                pool_token_slices
-                    .push(snapshot.csr.tokens_for_pool(PoolId(pid_raw)).unwrap_or(&[]));
-            }
-            pool_token_slices.push(new_pair.as_slice());
-
-            let mut locators = Vec::with_capacity(existing_count.saturating_add(1));
-            locators.extend_from_slice(&snapshot.csr.pool_locator);
-            locators.push(PoolLocator {
-                protocol_tag: kind,
-                flags,
-                row_index,
-            });
-
-            let num_tokens = u32::try_from(snapshot.tokens.len()).map_err(|_| {
-                ExExIndexerError::PoolSnapshotV8InvariantViolation(
-                    "token table exceeds u32::MAX".to_owned(),
-                )
-            })?;
-            PoolGraphCsr::build(num_tokens, &pool_token_slices, locators)
-                .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?
+        let new_locator = PoolLocator {
+            protocol_tag: kind,
+            flags,
+            row_index,
         };
-        snapshot.csr = new_csr;
+        let old_num_pools = snapshot.csr.num_pools;
+        let num_tokens = u32::try_from(snapshot.tokens.len()).map_err(|_| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(
+                "token table exceeds u32::MAX".to_owned(),
+            )
+        })?;
+        snapshot
+            .csr
+            .append_pools(num_tokens, &[new_pair.as_slice()], &[new_locator])
+            .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
 
         if !snapshot.venue_meta.is_empty()
             && let Some(meta) = venue_meta
@@ -1764,8 +1775,12 @@ impl PoolSnapshotMutator {
             snapshot.venue_meta.push(meta);
         }
 
-        // Rebuild bitmaps strictly from CSR locators (enforcing active_pools quarantine!).
-        snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+        update_bitmaps_after_append(
+            &mut snapshot.bitmaps,
+            &snapshot.csr,
+            old_num_pools,
+            &[new_locator],
+        );
         snapshot
             .validate_invariants()
             .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
@@ -1773,9 +1788,9 @@ impl PoolSnapshotMutator {
     }
 
     /// Structurally admits a batch of newly discovered AMM pools (`UniV2`, `AeroV2`, `UniV3`,
-    /// `AeroCl`) in ONE CSR rebuild, ONE `PoolBitmaps::from_csr` rebuild, and ONE
-    /// [`PoolSnapshot::validate_invariants`] check, borrowing existing token slices directly from
-    /// `snapshot.csr` (zero per-pool `Vec<TokenId>` clones) and updating `pool_addr_index` in O(1).
+    /// `AeroCl`) in ONE incremental CSR append, ONE incremental [`PoolBitmaps`] update, and ONE
+    /// [`PoolSnapshot::validate_invariants`] check, pre-filtering unadmissible/duplicate records
+    /// with zero heap allocations before resolving referenced tokens.
     ///
     /// Unsupported pool kinds (e.g. `UniV4`) and pools with unhydrated venue parameters or token
     /// decimals are skipped BEFORE mutating `snapshot.tokens` (`D1-11`, `D1-12`).
@@ -1786,7 +1801,7 @@ impl PoolSnapshotMutator {
     /// or snapshot invariants fail.
     #[expect(
         clippy::too_many_lines,
-        reason = "batched atomic structural insertion performing a single CSR, bitmap, and invariant rebuild per block"
+        reason = "batched atomic structural insertion performing pre-filter, incremental CSR append, bitmap update, and invariant validation"
     )]
     pub fn admit_discovered_amm_pools_batch(
         snapshot: &mut PoolSnapshot,
@@ -1798,20 +1813,10 @@ impl PoolSnapshotMutator {
             return Ok(Vec::new());
         }
 
-        let mut token_index: HashMap<AddressBytes, TokenId> =
-            HashMap::with_capacity(snapshot.tokens.len().saturating_add(records.len()));
-        for (idx, meta) in snapshot.tokens.iter().enumerate() {
-            if let Ok(id) = u32::try_from(idx) {
-                token_index.entry(meta.address).or_insert(TokenId(id));
-            }
-        }
-
-        let mut admitted_ids: Vec<PoolId> = Vec::new();
-        let mut new_pairs: Vec<[TokenId; 2]> = Vec::new();
-        let mut new_locators: Vec<PoolLocator> = Vec::new();
-        let mut next_pid_raw = snapshot.csr.num_pools;
-
-        for &(record, ref venue_meta) in records {
+        // Pre-filter structurally admissible, non-duplicate AMM records BEFORE building any token
+        // lookup table so unadmissible / UniV4 / duplicate batches exit with zero heap allocations.
+        let mut candidates: SmallVec<[usize; SMALL_TOKEN_RESOLVE_BATCH_LIMIT]> = SmallVec::new();
+        for (idx, &(record, _)) in records.iter().enumerate() {
             let hpm_exex_core::DiscoveredEntityKind::AmmPool {
                 address,
                 pool_kind_tag,
@@ -1840,11 +1845,54 @@ impl PoolSnapshotMutator {
             if pool_addr_index.contains_key(address) {
                 continue;
             }
+            if !has_admissible_kind_params(kind, &record.pool_params) {
+                continue;
+            }
+            candidates.push(idx);
+        }
+
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut token_lookup = build_batch_token_lookup(snapshot, records, &candidates);
+
+        let mut admitted_ids: Vec<PoolId> = Vec::new();
+        let mut new_pairs: SmallVec<[[TokenId; 2]; SMALL_TOKEN_RESOLVE_BATCH_LIMIT]> =
+            SmallVec::new();
+        let mut new_locators: SmallVec<[PoolLocator; SMALL_TOKEN_RESOLVE_BATCH_LIMIT]> =
+            SmallVec::new();
+        let old_num_pools = snapshot.csr.num_pools;
+        let mut next_pid_raw = old_num_pools;
+
+        for &rec_idx in &candidates {
+            let Some(&(record, ref venue_meta)) = records.get(rec_idx) else {
+                continue;
+            };
+            let hpm_exex_core::DiscoveredEntityKind::AmmPool {
+                address,
+                pool_kind_tag,
+                tokens,
+                ..
+            } = &record.entity
+            else {
+                continue;
+            };
+            let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
+                continue;
+            };
+            let (Some(&tok0_bytes), Some(&tok1_bytes)) = (tokens.first(), tokens.get(1)) else {
+                continue;
+            };
+            // Re-check for duplicate pool addresses appearing multiple times in the same batch.
+            if pool_addr_index.contains_key(address) {
+                continue;
+            }
 
             // D1-12: Validate real venue parameters & token decimals BEFORE mutating `snapshot.tokens`!
             let Some(resolved) = resolve_admissible_pool_params(
                 snapshot,
-                Some(&token_index),
+                Some(&token_lookup),
                 kind,
                 tok0_bytes,
                 tok1_bytes,
@@ -1855,13 +1903,13 @@ impl PoolSnapshotMutator {
 
             let t0 = ensure_token_indexed_with_decimals(
                 snapshot,
-                &mut token_index,
+                &mut token_lookup,
                 tok0_bytes,
                 resolved.dec0,
             )?;
             let t1 = ensure_token_indexed_with_decimals(
                 snapshot,
-                &mut token_index,
+                &mut token_lookup,
                 tok1_bytes,
                 resolved.dec1,
             )?;
@@ -1962,6 +2010,9 @@ impl PoolSnapshotMutator {
             {
                 snapshot.venue_meta.push(meta);
             }
+            if admitted_ids.is_empty() {
+                admitted_ids.reserve(candidates.len());
+            }
             admitted_ids.push(new_pid);
         }
 
@@ -1969,32 +2020,26 @@ impl PoolSnapshotMutator {
             return Ok(admitted_ids);
         }
 
-        let new_csr = {
-            let existing_count = usize::try_from(snapshot.csr.num_pools).unwrap_or(0);
-            let total_pools = existing_count.saturating_add(new_pairs.len());
-            let mut pool_token_slices: Vec<&[TokenId]> = Vec::with_capacity(total_pools);
-            for pid_raw in 0..snapshot.csr.num_pools {
-                pool_token_slices
-                    .push(snapshot.csr.tokens_for_pool(PoolId(pid_raw)).unwrap_or(&[]));
-            }
-            for pair in &new_pairs {
-                pool_token_slices.push(pair.as_slice());
-            }
-
-            let mut locators = Vec::with_capacity(total_pools);
-            locators.extend_from_slice(&snapshot.csr.pool_locator);
-            locators.extend_from_slice(&new_locators);
-
-            let num_tokens = u32::try_from(snapshot.tokens.len()).map_err(|_| {
-                ExExIndexerError::PoolSnapshotV8InvariantViolation(
-                    "token table exceeds u32::MAX".to_owned(),
-                )
-            })?;
-            PoolGraphCsr::build(num_tokens, &pool_token_slices, locators)
-                .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?
-        };
-        snapshot.csr = new_csr;
-        snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+        let mut new_pair_slices: SmallVec<[&[TokenId]; SMALL_TOKEN_RESOLVE_BATCH_LIMIT]> =
+            SmallVec::with_capacity(new_pairs.len());
+        for pair in &new_pairs {
+            new_pair_slices.push(pair.as_slice());
+        }
+        let num_tokens = u32::try_from(snapshot.tokens.len()).map_err(|_| {
+            ExExIndexerError::PoolSnapshotV8InvariantViolation(
+                "token table exceeds u32::MAX".to_owned(),
+            )
+        })?;
+        snapshot
+            .csr
+            .append_pools(num_tokens, &new_pair_slices, &new_locators)
+            .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
+        update_bitmaps_after_append(
+            &mut snapshot.bitmaps,
+            &snapshot.csr,
+            old_num_pools,
+            &new_locators,
+        );
         snapshot
             .validate_invariants()
             .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
@@ -2160,12 +2205,165 @@ struct ResolvedAmmAdmissionParams {
     kind_params: ResolvedPoolKindParams,
 }
 
+/// Maximum candidate batch size resolved via zero-allocation single-pass token lookup before
+/// building a full `HashMap<AddressBytes, TokenId>` over `snapshot.tokens`.
+const SMALL_TOKEN_RESOLVE_BATCH_LIMIT: usize = 16;
+
+struct BatchTokenLookup {
+    small: SmallVec<[(AddressBytes, TokenId); 32]>,
+    full: Option<HashMap<AddressBytes, TokenId>>,
+}
+
+impl BatchTokenLookup {
+    fn get(&self, target: AddressBytes) -> Option<TokenId> {
+        if let Some(map) = self.full.as_ref() {
+            return map.get(&target).copied();
+        }
+        self.small
+            .iter()
+            .find(|&&(addr, _)| addr == target)
+            .map(|&(_, id)| id)
+    }
+
+    fn insert(&mut self, target: AddressBytes, id: TokenId) {
+        if let Some(map) = self.full.as_mut() {
+            map.insert(target, id);
+            return;
+        }
+        if !self.small.iter().any(|&(addr, _)| addr == target) {
+            self.small.push((target, id));
+        }
+    }
+}
+
+fn build_batch_token_lookup(
+    snapshot: &PoolSnapshot,
+    records: &[(&DiscoveredEntityRecord, Option<PoolVenueMeta>)],
+    candidates: &[usize],
+) -> BatchTokenLookup {
+    if candidates.len() <= SMALL_TOKEN_RESOLVE_BATCH_LIMIT {
+        let mut distinct: SmallVec<[AddressBytes; 32]> = SmallVec::new();
+        for &rec_idx in candidates {
+            if let Some(&(record, _)) = records.get(rec_idx)
+                && let hpm_exex_core::DiscoveredEntityKind::AmmPool { tokens, .. } = &record.entity
+                && let (Some(&t0), Some(&t1)) = (tokens.first(), tokens.get(1))
+            {
+                if !distinct.contains(&t0) {
+                    distinct.push(t0);
+                }
+                if !distinct.contains(&t1) {
+                    distinct.push(t1);
+                }
+            }
+        }
+
+        let mut resolved: SmallVec<[(AddressBytes, TokenId); 32]> = SmallVec::new();
+        let mut found: SmallVec<[bool; 32]> = SmallVec::new();
+        found.resize(distinct.len(), false);
+        let mut remaining = distinct.len();
+
+        if remaining > 0 {
+            for (idx, meta) in snapshot.tokens.iter().enumerate() {
+                for (pos, &wanted) in distinct.iter().enumerate() {
+                    if let Some(seen) = found.get_mut(pos)
+                        && !*seen
+                        && meta.address == wanted
+                    {
+                        if let Ok(id) = u32::try_from(idx) {
+                            resolved.push((wanted, TokenId(id)));
+                        }
+                        *seen = true;
+                        remaining = remaining.saturating_sub(1);
+                        break;
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        return BatchTokenLookup {
+            small: resolved,
+            full: None,
+        };
+    }
+
+    let mut token_index: HashMap<AddressBytes, TokenId> =
+        HashMap::with_capacity(snapshot.tokens.len().saturating_add(candidates.len()));
+    for (idx, meta) in snapshot.tokens.iter().enumerate() {
+        if let Ok(id) = u32::try_from(idx) {
+            token_index.entry(meta.address).or_insert(TokenId(id));
+        }
+    }
+    BatchTokenLookup {
+        small: SmallVec::new(),
+        full: Some(token_index),
+    }
+}
+
+fn update_bitmaps_after_append(
+    bitmaps: &mut PoolBitmaps,
+    csr: &PoolGraphCsr,
+    old_num_pools: u32,
+    new_locators: &[PoolLocator],
+) {
+    let mut existing_indexed: u64 = 0;
+    for bm in &bitmaps.by_protocol {
+        existing_indexed = existing_indexed.saturating_add(bm.len());
+    }
+    if existing_indexed != u64::from(old_num_pools) {
+        *bitmaps = PoolBitmaps::from_csr(csr);
+        return;
+    }
+
+    // Match `PoolBitmaps::from_csr` bit-for-bit: base CSR bitmaps leave liquid_tier_pools and
+    // touching_hubs empty while incrementally updating by_protocol, active_pools, and hook_safe.
+    bitmaps.liquid_tier_pools.clear();
+    bitmaps.touching_hubs.clear();
+
+    for (offset, locator) in new_locators.iter().enumerate() {
+        let Ok(offset_u32) = u32::try_from(offset) else {
+            break;
+        };
+        let Some(pid) = old_num_pools.checked_add(offset_u32) else {
+            break;
+        };
+        if let Some(proto_bm) = bitmaps.by_protocol.get_mut(locator.protocol_tag.index()) {
+            proto_bm.insert(pid);
+        }
+        if locator.flags.contains(PoolFlags::ACTIVE)
+            && locator.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+            && !locator.flags.contains(PoolFlags::PAUSED)
+        {
+            bitmaps.active_pools.insert(pid);
+        }
+        if locator.flags.contains(PoolFlags::HOOK_SAFE) {
+            bitmaps.hook_safe_pools.insert(pid);
+        }
+    }
+}
+
 #[inline]
 const fn is_supported_amm_admission_kind(kind: PoolKindTag) -> bool {
     matches!(
         kind,
         PoolKindTag::UniV2 | PoolKindTag::AeroV2 | PoolKindTag::UniV3 | PoolKindTag::AeroCl
     )
+}
+
+#[inline]
+fn has_admissible_kind_params(kind: PoolKindTag, params: &DiscoveredPoolParams) -> bool {
+    match kind {
+        PoolKindTag::UniV2 => params.fee_ppm.is_some_and(|f| f < PPM_DENOMINATOR),
+        PoolKindTag::AeroV2 => {
+            params.is_stable.is_some() && params.fee_ppm.is_some_and(|f| f < PPM_DENOMINATOR)
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            params.fee_ppm.is_some_and(|f| f < PPM_DENOMINATOR)
+                && params.tick_spacing.is_some_and(|ts| ts > 0)
+        }
+        _ => false,
+    }
 }
 
 #[inline]
@@ -2189,11 +2387,11 @@ fn decimals_from_pow10(scale: U256) -> Option<u8> {
 
 fn lookup_existing_token_decimals(
     snapshot: &PoolSnapshot,
-    token_index: Option<&HashMap<AddressBytes, TokenId>>,
+    token_lookup: Option<&BatchTokenLookup>,
     target: AddressBytes,
 ) -> Option<u8> {
-    if let Some(index) = token_index {
-        let id = index.get(&target).copied()?;
+    if let Some(index) = token_lookup {
+        let id = index.get(target)?;
         let pos = usize::try_from(id.0).ok()?;
         return snapshot.tokens.get(pos).map(|meta| meta.decimals);
     }
@@ -2268,7 +2466,7 @@ fn query_solidly_factory_fee_ppm<B: SimStateRead>(
 
 fn resolve_admissible_pool_params(
     snapshot: &PoolSnapshot,
-    token_index: Option<&HashMap<AddressBytes, TokenId>>,
+    token_lookup: Option<&BatchTokenLookup>,
     kind: PoolKindTag,
     tok0: AddressBytes,
     tok1: AddressBytes,
@@ -2278,14 +2476,14 @@ fn resolve_admissible_pool_params(
         return None;
     }
 
-    let dec0 = lookup_existing_token_decimals(snapshot, token_index, tok0)
+    let dec0 = lookup_existing_token_decimals(snapshot, token_lookup, tok0)
         .or_else(|| tok0.to_address().is_zero().then_some(18))
         .or_else(|| {
             params
                 .token0_decimals
                 .filter(|&d| d <= MAX_SUPPORTED_TOKEN_DECIMALS)
         })?;
-    let dec1 = lookup_existing_token_decimals(snapshot, token_index, tok1)
+    let dec1 = lookup_existing_token_decimals(snapshot, token_lookup, tok1)
         .or_else(|| tok1.to_address().is_zero().then_some(18))
         .or_else(|| {
             params
@@ -2336,11 +2534,11 @@ fn resolve_admissible_pool_params(
 
 fn ensure_token_indexed_with_decimals(
     snapshot: &mut PoolSnapshot,
-    token_index: &mut HashMap<AddressBytes, TokenId>,
+    token_lookup: &mut BatchTokenLookup,
     target: AddressBytes,
     decimals: u8,
 ) -> Result<TokenId, ExExIndexerError> {
-    if let Some(&id) = token_index.get(&target) {
+    if let Some(id) = token_lookup.get(target) {
         return Ok(id);
     }
     let next_id = u32::try_from(snapshot.tokens.len()).map_err(|_| {
@@ -2360,7 +2558,7 @@ fn ensure_token_indexed_with_decimals(
         },
         base_price_hint_e18: 0,
     });
-    token_index.insert(target, tok_id);
+    token_lookup.insert(target, tok_id);
     Ok(tok_id)
 }
 
@@ -3134,5 +3332,336 @@ mod tests {
         .expect("paused ERC-4626 materialization");
         assert_eq!(paused.max_redeem, U256::ZERO);
         assert_eq!(paused.max_deposit, U256::from(1_000_000u64));
+    }
+
+    #[test]
+    fn slot_decoder_registry_reverse_index_invalidate_overwrite_failover_parity() {
+        let mut reg = SlotDecoderRegistry::new();
+        let addr_a = Address::repeat_byte(0x1A);
+        let addr_b = Address::repeat_byte(0x1B);
+        let addr_c = Address::repeat_byte(0x1C);
+        let h1 = B256::repeat_byte(0x01);
+        let h2 = B256::repeat_byte(0x02);
+        let h3 = B256::repeat_byte(0x03);
+        let h4 = B256::repeat_byte(0x04);
+
+        // Pin multiple codehashes for addr_a (spilling SmallVec<[B256; 1]>) + overwrite h1.
+        reg.pin_binding(addr_a, h1, SlotLayoutKind::UniV2PackedSlot8);
+        reg.pin_binding(addr_a, h1, SlotLayoutKind::UniV3Canonical);
+        reg.pin_binding(addr_a, h2, SlotLayoutKind::SolidlyV2Pinned);
+        reg.pin_binding(addr_a, h3, SlotLayoutKind::SlipstreamClPinned);
+        reg.pin_binding(addr_b, h1, SlotLayoutKind::MorphoBlueSlot3);
+        assert_eq!(
+            reg.resolve_layout(addr_a, h1),
+            SlotLayoutKind::UniV3Canonical
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_a, h2),
+            SlotLayoutKind::SolidlyV2Pinned
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_a, h3),
+            SlotLayoutKind::SlipstreamClPinned
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_b, h1),
+            SlotLayoutKind::MorphoBlueSlot3
+        );
+
+        // Force permanent failover on both a pinned binding (addr_a, h2) and an unpinned one (addr_c, h4).
+        reg.force_permanent_failover(addr_a, h2);
+        reg.force_permanent_failover(addr_c, h4);
+        assert_eq!(
+            reg.resolve_layout(addr_a, h2),
+            SlotLayoutKind::LocalViewFallback
+        );
+        assert!(reg.is_failed_over(addr_a, h2));
+        assert!(reg.is_failed_over(addr_c, h4));
+
+        // Invalidate addr_a: clears all 3 codehashes for addr_a, leaves addr_b intact, preserves failover.
+        reg.invalidate_address(addr_a);
+        assert_eq!(
+            reg.resolve_layout(addr_a, h1),
+            SlotLayoutKind::LocalViewFallback
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_a, h2),
+            SlotLayoutKind::LocalViewFallback
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_a, h3),
+            SlotLayoutKind::LocalViewFallback
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_b, h1),
+            SlotLayoutKind::MorphoBlueSlot3
+        );
+        assert!(reg.is_failed_over(addr_a, h2));
+
+        // Idempotent second invalidation + invalidating addr_c clears bindings while keeping failover.
+        reg.invalidate_address(addr_a);
+        reg.invalidate_address(addr_c);
+        assert!(reg.is_failed_over(addr_c, h4));
+        assert!(!reg.bindings.contains_key(&(addr_c, h4)));
+
+        // Re-pinning non-failed-over (addr_a, h1) succeeds; re-pinning failed-over (addr_a, h2) stays locked!
+        reg.pin_binding(addr_a, h1, SlotLayoutKind::UniV2PackedSlot8);
+        reg.pin_binding(addr_a, h2, SlotLayoutKind::SolidlyV2Pinned);
+        assert_eq!(
+            reg.resolve_layout(addr_a, h1),
+            SlotLayoutKind::UniV2PackedSlot8
+        );
+        assert_eq!(
+            reg.resolve_layout(addr_a, h2),
+            SlotLayoutKind::LocalViewFallback
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies admit_batch unadmissible, small (<=16), large (>16), duplicate, heuristic quarantine, and CSR/bitmap parity"
+    )]
+    fn admit_batch_parity_unadmissible_small_large_duplicates_and_csr_invariants() {
+        use hpm_exex_core::{DiscoveredEntityKind, DiscoveryTrustTier};
+        use hpm_pool_state::B256Bytes;
+
+        let make_addr = |tag: u8, id: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(first) = b.first_mut() {
+                *first = tag;
+            }
+            let be = id.to_be_bytes();
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&be);
+            }
+            Address::new(b)
+        };
+        let make_rec = |pool: Address,
+                        kind: PoolKindTag,
+                        t0: Address,
+                        t1: Address,
+                        tier: DiscoveryTrustTier,
+                        params: DiscoveredPoolParams| {
+            DiscoveredEntityRecord {
+                chain_id: Chain::Base.chain_id().0,
+                block_number: 101,
+                block_hash: B256Bytes([0x11; 32]),
+                tx_hash: B256Bytes([0x22; 32]),
+                codehash: B256Bytes([0x33; 32]),
+                impl_address: None,
+                impl_codehash: None,
+                safety_flags: crate::discovery::SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT
+                    | crate::discovery::SAFETY_FLAG_HOOK_SAFE
+                    | crate::discovery::SAFETY_FLAG_NON_7702,
+                entity: DiscoveredEntityKind::AmmPool {
+                    address: AddressBytes::from(pool),
+                    pool_kind_tag: crate::discovery::pool_kind_to_u8(kind),
+                    singleton_pool_id: None,
+                    tokens: vec![AddressBytes::from(t0), AddressBytes::from(t1)],
+                    wire_abi: 0,
+                    trust_tier: tier,
+                },
+                pool_params: params,
+            }
+        };
+
+        let mut snap = base_empty_snapshot();
+        let t_usdc = make_addr(0x20, 1);
+        let t_weth = make_addr(0x20, 2);
+
+        // Seed 1 initial UniV2 pool via single admission so base snapshot is non-empty.
+        let seed_pool = make_addr(0x70, 1);
+        let seed_rec = make_rec(
+            seed_pool,
+            PoolKindTag::UniV2,
+            t_usdc,
+            t_weth,
+            DiscoveryTrustTier::ManifestPinned,
+            DiscoveredPoolParams {
+                fee_ppm: Some(3_000),
+                token0_decimals: Some(6),
+                token1_decimals: Some(18),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+        let seed_pid = PoolSnapshotMutator::admit_discovered_amm_pool(
+            &mut snap,
+            &seed_rec,
+            None,
+            InitialLiquidity::NonZero,
+        )
+        .expect("seed admit")
+        .expect("seed pid");
+        assert_eq!(seed_pid, PoolId(0));
+        let mut addr_index = build_pool_addr_index(&snap);
+        // Populate auxiliary bitmaps to verify exact `from_csr` reset parity.
+        snap.bitmaps.liquid_tier_pools.insert(0);
+        snap.bitmaps.touching_hubs.insert(0);
+
+        // 1. Unadmissible / UniV4 / duplicate batch exits early without mutating snapshot or bitmaps.
+        let v4_rec = make_rec(
+            make_addr(0x80, 1),
+            PoolKindTag::UniV4,
+            t_usdc,
+            make_addr(0x20, 99),
+            DiscoveryTrustTier::RegistryVerified,
+            DiscoveredPoolParams {
+                fee_ppm: Some(500),
+                tick_spacing: Some(10),
+                token0_decimals: Some(6),
+                token1_decimals: Some(18),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+        let dup_seed = make_rec(
+            seed_pool,
+            PoolKindTag::UniV2,
+            t_usdc,
+            t_weth,
+            DiscoveryTrustTier::RegistryVerified,
+            DiscoveredPoolParams {
+                fee_ppm: Some(3_000),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+        let skipped = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            &mut snap,
+            &[(&v4_rec, None), (&dup_seed, None)],
+            InitialLiquidity::NonZero,
+            &mut addr_index,
+        )
+        .expect("unadmissible batch");
+        assert_eq!(skipped, Vec::new());
+        assert_eq!(snap.tokens.len(), 2);
+        assert_eq!(snap.csr.num_pools, 1);
+
+        // 2. Small batch (<= 16) with existing + brand-new tokens, intra-batch duplicate, and
+        //    UnverifiedHeuristic quarantine check.
+        let t_new_a = make_addr(0x20, 3);
+        let p_v3 = make_addr(0x71, 1);
+        let p_aero = make_addr(0x71, 2);
+        let p_heur = make_addr(0x71, 3);
+        let r_v3 = make_rec(
+            p_v3,
+            PoolKindTag::UniV3,
+            t_usdc,
+            t_new_a,
+            DiscoveryTrustTier::RegistryVerified,
+            DiscoveredPoolParams {
+                fee_ppm: Some(500),
+                tick_spacing: Some(10),
+                token1_decimals: Some(8),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+        let r_v3_dup = make_rec(
+            p_v3,
+            PoolKindTag::UniV3,
+            t_usdc,
+            t_new_a,
+            DiscoveryTrustTier::RegistryVerified,
+            DiscoveredPoolParams {
+                fee_ppm: Some(500),
+                tick_spacing: Some(10),
+                token1_decimals: Some(8),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+        let r_aero = make_rec(
+            p_aero,
+            PoolKindTag::AeroV2,
+            t_new_a,
+            t_weth,
+            DiscoveryTrustTier::ManifestPinned,
+            DiscoveredPoolParams {
+                fee_ppm: Some(400),
+                is_stable: Some(true),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+        let r_heur = make_rec(
+            p_heur,
+            PoolKindTag::AeroCl,
+            t_usdc,
+            t_weth,
+            DiscoveryTrustTier::UnverifiedHeuristic,
+            DiscoveredPoolParams {
+                fee_ppm: Some(1_000),
+                tick_spacing: Some(20),
+                ..DiscoveredPoolParams::default()
+            },
+        );
+
+        let small_admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            &mut snap,
+            &[
+                (&r_v3, None),
+                (&r_v3_dup, None),
+                (&r_aero, None),
+                (&r_heur, None),
+            ],
+            InitialLiquidity::NonZero,
+            &mut addr_index,
+        )
+        .expect("small batch");
+        assert_eq!(small_admitted, vec![PoolId(1), PoolId(2), PoolId(3)]);
+        assert!(snap.bitmaps.active_pools.contains(1));
+        assert!(snap.bitmaps.active_pools.contains(2));
+        assert!(
+            !snap.bitmaps.active_pools.contains(3),
+            "UnverifiedHeuristic pool must stay quarantined from active_pools"
+        );
+        assert_eq!(snap.bitmaps, PoolBitmaps::from_csr(&snap.csr));
+        snap.validate_invariants().expect("small batch invariants");
+
+        // 3. Large batch (> 16 -> Full HashMap token lookup + heap edge sort in CSR append).
+        let mut large_owned = Vec::new();
+        for k in 0u32..22 {
+            let tok_extra = make_addr(0x21, k);
+            large_owned.push(make_rec(
+                make_addr(0x72, k),
+                if (k & 1) == 0 {
+                    PoolKindTag::UniV2
+                } else {
+                    PoolKindTag::UniV3
+                },
+                t_usdc,
+                tok_extra,
+                DiscoveryTrustTier::RegistryVerified,
+                DiscoveredPoolParams {
+                    fee_ppm: Some(3_000),
+                    tick_spacing: Some(60),
+                    token1_decimals: Some(18),
+                    ..DiscoveredPoolParams::default()
+                },
+            ));
+        }
+        let large_refs: Vec<(&DiscoveredEntityRecord, Option<PoolVenueMeta>)> =
+            large_owned.iter().map(|r| (r, None)).collect();
+        let large_admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            &mut snap,
+            &large_refs,
+            InitialLiquidity::NonZero,
+            &mut addr_index,
+        )
+        .expect("large batch");
+        assert_eq!(large_admitted.len(), 22);
+        assert_eq!(snap.csr.num_pools, 26);
+
+        // Verify bit-exact CSR & PoolBitmaps equivalence against from-scratch build().
+        let mut rebuilt_slices: Vec<&[TokenId]> = Vec::new();
+        for pid in 0..snap.csr.num_pools {
+            rebuilt_slices.push(snap.csr.tokens_for_pool(PoolId(pid)).unwrap_or(&[]));
+        }
+        let ref_csr = PoolGraphCsr::build(
+            snap.csr.num_tokens,
+            &rebuilt_slices,
+            snap.csr.pool_locator.clone(),
+        )
+        .expect("ref build");
+        assert_eq!(snap.csr, ref_csr);
+        assert_eq!(snap.bitmaps, PoolBitmaps::from_csr(&ref_csr));
+        snap.validate_invariants().expect("large batch invariants");
     }
 }

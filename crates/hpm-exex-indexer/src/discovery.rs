@@ -21,10 +21,10 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, keccak256};
 use alloy_sol_types::{SolCall, SolEvent, sol};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::{Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
 use hpm_exex_core::{
-    BundleDiffView, CanonicalBlockFrame, CanonicalStateReader, CommittedReceiptLog,
+    AccountDiff, BundleDiffView, CanonicalBlockFrame, CanonicalStateReader, CommittedReceiptLog,
     DiscoveredEntityEvent, DiscoveredEntityKind, DiscoveryTrustTier, ProtocolRiskKind,
     ProtocolRiskSignal, RiskSeverity,
 };
@@ -501,6 +501,14 @@ pub struct DiscoveryBlockOutcome {
 /// effective bytecode keccak256 hash.
 const CODE_ANALYSIS_CACHE_CAPACITY: usize = 16_384;
 
+/// Child count per beacon at which [`UniversalDiscoveryEngine`] promotes an O(1) spillover
+/// `HashSet<Address>` alongside the insertion-ordered [`SmallVec`] in `beacon_reverse_index`.
+const BEACON_CHILDREN_SET_PROMOTION_THRESHOLD: usize = 16;
+
+/// Work threshold (`lookups * account_diffs.len()`) at which [`AccountCodehashIndex`] builds a
+/// `HashMap<Address, B256>` inside [`UniversalDiscoveryEngine::process_block`].
+const ACCOUNT_CODEHASH_INDEX_WORK_THRESHOLD: usize = 16_384;
+
 /// Serializable full-state snapshot of [`UniversalDiscoveryEngine`] (`D1-05`).
 ///
 /// Persisted atomically alongside the `redb` WAL checkpoint so dynamic factories, discovered
@@ -580,6 +588,7 @@ pub struct UniversalDiscoveryEngine {
     rejected: BTreeMap<Address, RejectedContractRecord>,
     proxy_impl_bindings: BTreeMap<Address, (Address, B256)>,
     beacon_reverse_index: BTreeMap<Address, SmallVec<[Address; 8]>>,
+    beacon_children_sets: HashMap<Address, HashSet<Address>>,
     allowlisted_v4_hooks: Vec<AllowlistedHookEntry>,
     explicitly_allowlisted_pools: HashMap<Address, DiscoveryTrustTier>,
     verified_codehashes: HashMap<B256, u8>,
@@ -623,6 +632,7 @@ impl UniversalDiscoveryEngine {
             rejected: BTreeMap::new(),
             proxy_impl_bindings: BTreeMap::new(),
             beacon_reverse_index: BTreeMap::new(),
+            beacon_children_sets: HashMap::new(),
             allowlisted_v4_hooks: Vec::new(),
             explicitly_allowlisted_pools: HashMap::new(),
             verified_codehashes: HashMap::new(),
@@ -701,10 +711,26 @@ impl UniversalDiscoveryEngine {
     /// Registers a Beacon -> child proxy relationship in the O(k) reverse beacon index.
     pub fn register_beacon_proxy(&mut self, beacon: Address, proxy: Address) {
         let children = self.beacon_reverse_index.entry(beacon).or_default();
-        if !children.contains(&proxy) {
+        if let Some(set) = self.beacon_children_sets.get_mut(&beacon) {
+            if !set.insert(proxy) {
+                return;
+            }
             children.push(proxy);
             self.state_epoch = self.state_epoch.saturating_add(1);
+            return;
         }
+        if children.contains(&proxy) {
+            return;
+        }
+        children.push(proxy);
+        if children.len() >= BEACON_CHILDREN_SET_PROMOTION_THRESHOLD {
+            let mut set = HashSet::with_capacity(children.len().saturating_mul(2));
+            for &child in children.iter() {
+                set.insert(child);
+            }
+            self.beacon_children_sets.insert(beacon, set);
+        }
+        self.state_epoch = self.state_epoch.saturating_add(1);
     }
 
     /// Monotonic state mutation counter used to persist dirty discovery state alongside WAL commits.
@@ -792,12 +818,21 @@ impl UniversalDiscoveryEngine {
             );
         }
         self.beacon_reverse_index.clear();
+        self.beacon_children_sets.clear();
         for (beacon, children) in snap.beacon_reverse_index {
-            let mut list = SmallVec::new();
+            let beacon_addr = beacon.to_address();
+            let mut list = SmallVec::with_capacity(children.len());
             for child in children {
                 list.push(child.to_address());
             }
-            self.beacon_reverse_index.insert(beacon.to_address(), list);
+            if list.len() >= BEACON_CHILDREN_SET_PROMOTION_THRESHOLD {
+                let mut set = HashSet::with_capacity(list.len());
+                for &child_addr in &list {
+                    set.insert(child_addr);
+                }
+                self.beacon_children_sets.insert(beacon_addr, set);
+            }
+            self.beacon_reverse_index.insert(beacon_addr, list);
         }
         self.explicitly_allowlisted_pools.clear();
         for (addr, tier) in snap.explicitly_allowlisted_pools {
@@ -884,6 +919,8 @@ impl UniversalDiscoveryEngine {
             ..DiscoveryBlockOutcome::default()
         };
 
+        let mut codehash_index = AccountCodehashIndex::new(&diff.account_diffs);
+
         // Update tracked proxy bindings from Channel-2 slot mutations (reversible).
         for mutation in &extracted.ch2.proxy_slot_mutations {
             let prev = self.proxy_impl_bindings.get(&mutation.address).copied();
@@ -894,7 +931,7 @@ impl UniversalDiscoveryEngine {
             let new_codehash = resolve_codehash_for_address(
                 mutation.new_target,
                 &extracted.ch2.deployed_code_by_hash,
-                diff,
+                &mut codehash_index,
                 post_state,
             );
             self.proxy_impl_bindings
@@ -982,7 +1019,7 @@ impl UniversalDiscoveryEngine {
                         parsed_pool.pool_address,
                         parsed_pool.v4_pool_key.as_ref(),
                         &extracted.ch2.deployed_code_by_hash,
-                        diff,
+                        &mut codehash_index,
                         post_state,
                     );
 
@@ -1387,7 +1424,7 @@ impl UniversalDiscoveryEngine {
         address: Address,
         v4_key: Option<&UniV4PoolKey>,
         deployed_codes: &HashMap<B256, Bytes>,
-        diff: &BundleDiffView,
+        codehash_index: &mut AccountCodehashIndex<'_>,
         post_state: Option<&CanonicalStateReader>,
     ) -> (
         B256,
@@ -1396,7 +1433,8 @@ impl UniversalDiscoveryEngine {
         u8,
         Option<(u16, String, ProtocolRiskKind)>,
     ) {
-        let codehash = resolve_codehash_for_address(address, deployed_codes, diff, post_state);
+        let codehash =
+            resolve_codehash_for_address(address, deployed_codes, codehash_index, post_state);
         let bytecode_opt =
             resolve_bytecode_for_address(address, codehash, deployed_codes, post_state);
 
@@ -1428,8 +1466,12 @@ impl UniversalDiscoveryEngine {
 
             if let Some(clone_target) = extract_eip1167_clone_target(code.as_ref()) {
                 impl_address = Some(clone_target);
-                let clone_hash =
-                    resolve_codehash_for_address(clone_target, deployed_codes, diff, post_state);
+                let clone_hash = resolve_codehash_for_address(
+                    clone_target,
+                    deployed_codes,
+                    codehash_index,
+                    post_state,
+                );
                 impl_codehash = Some(clone_hash);
                 if let Some(clone_code) = resolve_bytecode_for_address(
                     clone_target,
@@ -1529,7 +1571,7 @@ impl UniversalDiscoveryEngine {
                 Some(resolve_codehash_for_address(
                     hooks_addr,
                     deployed_codes,
-                    diff,
+                    codehash_index,
                     post_state,
                 ))
             };
@@ -1909,16 +1951,58 @@ fn decode_topic_address(topic: Option<B256>) -> Option<Address> {
     Some(Address::from_slice(tail))
 }
 
+struct AccountCodehashIndex<'a> {
+    account_diffs: &'a [AccountDiff],
+    lookups: usize,
+    by_address: Option<HashMap<Address, B256>>,
+}
+
+impl<'a> AccountCodehashIndex<'a> {
+    const fn new(account_diffs: &'a [AccountDiff]) -> Self {
+        Self {
+            account_diffs,
+            lookups: 0,
+            by_address: None,
+        }
+    }
+
+    #[inline]
+    fn lookup(&mut self, address: Address) -> Option<B256> {
+        if self.account_diffs.is_empty() {
+            return None;
+        }
+        if let Some(map) = self.by_address.as_ref() {
+            return map.get(&address).copied().filter(|h| !h.is_zero());
+        }
+        self.lookups = self.lookups.saturating_add(1);
+        if self.lookups >= 2
+            && self.lookups.saturating_mul(self.account_diffs.len())
+                >= ACCOUNT_CODEHASH_INDEX_WORK_THRESHOLD
+        {
+            let mut map = HashMap::with_capacity(self.account_diffs.len());
+            for acct in self.account_diffs {
+                map.entry(acct.address).or_insert(acct.next_codehash);
+            }
+            let found = map.get(&address).copied().filter(|h| !h.is_zero());
+            self.by_address = Some(map);
+            return found;
+        }
+        self.account_diffs
+            .iter()
+            .find(|a| a.address == address)
+            .map(|a| a.next_codehash)
+            .filter(|h| !h.is_zero())
+    }
+}
+
 fn resolve_codehash_for_address(
     address: Address,
     deployed_codes: &HashMap<B256, Bytes>,
-    diff: &BundleDiffView,
+    codehash_index: &mut AccountCodehashIndex<'_>,
     post_state: Option<&CanonicalStateReader>,
 ) -> B256 {
-    if let Some(acct) = diff.account_diffs.iter().find(|a| a.address == address)
-        && !acct.next_codehash.is_zero()
-    {
-        return acct.next_codehash;
+    if let Some(codehash) = codehash_index.lookup(address) {
+        return codehash;
     }
     if let Some(reader) = post_state
         && let Ok(Some(info)) = reader.basic_account(address)
@@ -2577,5 +2661,235 @@ mod tests {
         let flags_clean = rec_clean.to_pool_flags(InitialLiquidity::NonZero);
         assert!(flags_clean.contains(PoolFlags::VERIFIED_CODEHASH));
         assert!(flags_clean.contains(PoolFlags::ACTIVE));
+    }
+
+    #[test]
+    fn beacon_reverse_index_spillover_below_and_above_threshold_preserves_order_and_restore_parity()
+    {
+        let make_addr = |tag: u8, id: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(first) = b.first_mut() {
+                *first = tag;
+            }
+            let be = id.to_be_bytes();
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&be);
+            }
+            Address::new(b)
+        };
+
+        let mut engine = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        let beacon_small = make_addr(0xB1, 1);
+        let beacon_large = make_addr(0xB2, 2);
+
+        // < 16 children: stays inline without promoting HashSet.
+        let mut expected_small = Vec::new();
+        for i in 1u32..=10 {
+            let child = make_addr(0xC1, i);
+            expected_small.push(child);
+            engine.register_beacon_proxy(beacon_small, child);
+        }
+        let epoch_small = engine.state_epoch();
+        engine.register_beacon_proxy(beacon_small, make_addr(0xC1, 5));
+        assert_eq!(
+            engine.state_epoch(),
+            epoch_small,
+            "duplicate child below threshold must not increment state_epoch"
+        );
+        assert_eq!(
+            engine.beacon_children(beacon_small),
+            expected_small.as_slice()
+        );
+        assert!(!engine.beacon_children_sets.contains_key(&beacon_small));
+
+        // >= 16 children: promotes spillover HashSet while preserving exact insertion order.
+        let mut expected_large = Vec::new();
+        for i in 1u32..=40 {
+            let child = make_addr(0xC2, i);
+            expected_large.push(child);
+            engine.register_beacon_proxy(beacon_large, child);
+            if i == 15 || i == 16 || i == 25 {
+                // Inject duplicates right before, at, and after the promotion threshold.
+                let epoch_before = engine.state_epoch();
+                engine.register_beacon_proxy(beacon_large, make_addr(0xC2, 1));
+                engine.register_beacon_proxy(beacon_large, child);
+                assert_eq!(engine.state_epoch(), epoch_before);
+            }
+        }
+        assert_eq!(
+            engine.beacon_children(beacon_large),
+            expected_large.as_slice()
+        );
+        assert!(engine.beacon_children_sets.contains_key(&beacon_large));
+
+        // Round-trip through DiscoveryStateSnapshot and confirm post-restore dedup & ordering.
+        let snap = engine.state_snapshot();
+        let mut restored = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        restored.restore_from_state_snapshot(snap);
+        assert!(!restored.beacon_children_sets.contains_key(&beacon_small));
+        assert!(restored.beacon_children_sets.contains_key(&beacon_large));
+
+        let epoch_restored = restored.state_epoch();
+        restored.register_beacon_proxy(beacon_large, make_addr(0xC2, 16));
+        assert_eq!(restored.state_epoch(), epoch_restored);
+
+        let extra_child = make_addr(0xC2, 99);
+        expected_large.push(extra_child);
+        restored.register_beacon_proxy(beacon_large, extra_child);
+        assert_eq!(
+            restored.beacon_children(beacon_large),
+            expected_large.as_slice()
+        );
+        assert_eq!(
+            restored.beacon_children(beacon_small),
+            expected_small.as_slice()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies AccountCodehashIndex below/above threshold, duplicate first-entry-wins parity, and process_block unwind"
+    )]
+    fn account_codehash_index_work_threshold_and_duplicate_account_diff_parity() {
+        use crate::extract::{BlockExtractionResult, ProxySlotMutation, ProxySlotMutationKind};
+
+        let make_addr = |tag: u8, id: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(first) = b.first_mut() {
+                *first = tag;
+            }
+            let be = id.to_be_bytes();
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&be);
+            }
+            Address::new(b)
+        };
+        let make_hash = |tag: u8, id: u32| -> B256 {
+            let mut b = [0u8; 32];
+            if let Some(first) = b.first_mut() {
+                *first = tag;
+            }
+            let be = id.to_be_bytes();
+            if let Some(tail) = b.get_mut(28..32) {
+                tail.copy_from_slice(&be);
+            }
+            B256::new(b)
+        };
+
+        // 1. Direct unit check of duplicate-address first-entry-wins semantics both below & above threshold.
+        let dup_zero_addr = make_addr(0x50, 1);
+        let dup_nonzero_addr = make_addr(0x50, 2);
+        let mut diffs = Vec::with_capacity(1_004);
+        diffs.push(AccountDiff {
+            address: dup_zero_addr,
+            status: AccountTransitionKind::Changed,
+            prev_nonce: 0,
+            next_nonce: 1,
+            prev_balance: U256::ZERO,
+            next_balance: U256::ZERO,
+            prev_codehash: KECCAK256_EMPTY,
+            next_codehash: B256::ZERO,
+        });
+        diffs.push(AccountDiff {
+            address: dup_zero_addr,
+            status: AccountTransitionKind::Changed,
+            prev_nonce: 1,
+            next_nonce: 2,
+            prev_balance: U256::ZERO,
+            next_balance: U256::ZERO,
+            prev_codehash: KECCAK256_EMPTY,
+            next_codehash: make_hash(0x99, 1),
+        });
+        diffs.push(AccountDiff {
+            address: dup_nonzero_addr,
+            status: AccountTransitionKind::Changed,
+            prev_nonce: 0,
+            next_nonce: 1,
+            prev_balance: U256::ZERO,
+            next_balance: U256::ZERO,
+            prev_codehash: KECCAK256_EMPTY,
+            next_codehash: make_hash(0xAA, 1),
+        });
+        diffs.push(AccountDiff {
+            address: dup_nonzero_addr,
+            status: AccountTransitionKind::Changed,
+            prev_nonce: 1,
+            next_nonce: 2,
+            prev_balance: U256::ZERO,
+            next_balance: U256::ZERO,
+            prev_codehash: KECCAK256_EMPTY,
+            next_codehash: make_hash(0xBB, 2),
+        });
+        for i in 3u32..1_003 {
+            diffs.push(AccountDiff {
+                address: make_addr(0x50, i),
+                status: AccountTransitionKind::Changed,
+                prev_nonce: 0,
+                next_nonce: 1,
+                prev_balance: U256::ZERO,
+                next_balance: U256::ZERO,
+                prev_codehash: KECCAK256_EMPTY,
+                next_codehash: make_hash(0x51, i),
+            });
+        }
+
+        // Below threshold: `by_address` stays None.
+        let mut idx = AccountCodehashIndex::new(&diffs);
+        assert_eq!(idx.lookup(dup_zero_addr), None);
+        assert_eq!(idx.lookup(dup_nonzero_addr), Some(make_hash(0xAA, 1)));
+        assert!(idx.by_address.is_none());
+
+        // Cross threshold (`lookups * 1_004 >= 16_384` -> at lookup 17): `by_address` materializes
+        // and preserves exact first-entry-wins parity.
+        for i in 3u32..30 {
+            assert_eq!(idx.lookup(make_addr(0x50, i)), Some(make_hash(0x51, i)));
+        }
+        assert!(idx.by_address.is_some());
+        assert_eq!(idx.lookup(dup_zero_addr), None);
+        assert_eq!(idx.lookup(dup_nonzero_addr), Some(make_hash(0xAA, 1)));
+        assert_eq!(idx.lookup(make_addr(0x50, 999)), Some(make_hash(0x51, 999)));
+        assert_eq!(idx.lookup(make_addr(0xEE, 1)), None);
+
+        // 2. End-to-end `process_block` proxy scan parity + exact `apply_undo` unwind.
+        let mut engine = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        let baseline = engine.state_snapshot();
+        let frame = make_frame(Chain::Base, 501);
+        let diff = BundleDiffView {
+            first_block: 501,
+            account_diffs: diffs,
+            ..BundleDiffView::default()
+        };
+        let mut extracted = BlockExtractionResult::default();
+        for i in 1u32..=30 {
+            extracted.ch2.proxy_slot_mutations.push(ProxySlotMutation {
+                address: make_addr(0x60, i),
+                kind: ProxySlotMutationKind::Eip1967Impl,
+                slot: U256::from(1u64),
+                old_target: Address::ZERO,
+                new_target: make_addr(0x50, i),
+                silent_without_logs: false,
+            });
+        }
+        let outcome = engine
+            .process_block(&frame, &diff, &extracted, None)
+            .expect("process_block");
+        // Proxy 1 targeted dup_zero_addr -> first entry had B256::ZERO -> falls through to KECCAK256_EMPTY.
+        assert_eq!(
+            engine.proxy_impl_binding(make_addr(0x60, 1)),
+            Some((dup_zero_addr, KECCAK256_EMPTY))
+        );
+        // Proxy 2 targeted dup_nonzero_addr -> first entry had 0xAA..01.
+        assert_eq!(
+            engine.proxy_impl_binding(make_addr(0x60, 2)),
+            Some((dup_nonzero_addr, make_hash(0xAA, 1)))
+        );
+        assert_eq!(
+            engine.proxy_impl_binding(make_addr(0x60, 30)),
+            Some((make_addr(0x50, 30), make_hash(0x51, 30)))
+        );
+
+        let _ = engine.apply_undo(&outcome.undo);
+        assert_eq!(engine.state_snapshot(), baseline);
     }
 }
