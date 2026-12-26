@@ -29,8 +29,9 @@ struct IOSScoreScreen: View {
             .background(theme.canvas)
 
             if activeSubView == .hcl {
+                let lines = store.score.source.components(separatedBy: "\n")
                 ScrollView {
-                    VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+                    LazyVStack(alignment: .leading, spacing: GlacierSpacing.md) {
                         HStack {
                             Text(store.score.filePath)
                                 .glacierText(.hash)
@@ -42,9 +43,9 @@ struct IOSScoreScreen: View {
                         }
 
                         // Monochrome-by-weight read-only HCL buffer (100% opaque surface)
-                        VStack(alignment: .leading, spacing: 2) {
-                            let lines = store.score.source.components(separatedBy: "\n")
-                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(0..<lines.count, id: \.self) { idx in
+                                let line = lines[idx]
                                 let lineNo = idx + 1
                                 let isFocused = store.score.focusLine == lineNo
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -73,7 +74,7 @@ struct IOSScoreScreen: View {
                         .accessibilityIdentifier("hpm.score.editor")
 
                         // Strategy diff summary
-                        VStack(alignment: .leading, spacing: 4) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
                             Text("Pending diff")
                                 .glacierText(.labelSemibold)
                                 .foregroundStyle(theme.ink2)
