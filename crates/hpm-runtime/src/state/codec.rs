@@ -71,13 +71,26 @@ pub const STORE_SCHEMA_VERSION: u16 = RECORD_SCHEMA_VERSION;
 /// Current schema version of the store's derived secondary index tables.
 pub(super) const INDEX_SCHEMA_VERSION: u16 = 1;
 
-/// Copies `bytes` into a fixed-width key; `bytes` yields exactly `N` bytes at every call site,
-/// which the key-layout tests pin.
-fn fixed<const N: usize>(bytes: impl Iterator<Item = u8>) -> [u8; N] {
-    let mut key = [0_u8; N];
-    key.iter_mut()
-        .zip(bytes)
-        .for_each(|(slot, byte)| *slot = byte);
+/// Text prefix shared by every [`ResourceAddress`] display representation (`position.`).
+const RESOURCE_ADDRESS_PREFIX: &[u8] = b"position.";
+
+/// Copies `parts` sequentially into a fixed-width `[u8; N]` key initialized with `fill`.
+///
+/// Call sites pass slices whose combined length is `<= N` (exact length `N` for keys, or a
+/// prefix with `fill` = `0x00`/`0xff` for inclusive range bounds), which the key-layout tests pin.
+fn copy_parts<const N: usize>(fill: u8, parts: &[&[u8]]) -> [u8; N] {
+    let mut key = [fill; N];
+    let mut offset: usize = 0;
+    for part in parts {
+        let Some(end) = offset.checked_add(part.len()) else {
+            break;
+        };
+        let Some(slot) = key.get_mut(offset..end) else {
+            break;
+        };
+        slot.copy_from_slice(part);
+        offset = end;
+    }
     key
 }
 
@@ -90,39 +103,54 @@ pub const fn chain_prefix(chain: Chain) -> [u8; CHAIN_PREFIX_LEN] {
 /// `chain_id u64 BE ‖ holder[20]`: every binding of one holder on one chain starts with it.
 #[must_use]
 pub fn binding_prefix(chain: Chain, holder: Address) -> [u8; BINDING_PREFIX_LEN] {
-    fixed(chain_prefix(chain).into_iter().chain(holder.0.0))
+    copy_parts(0, &[&chain_prefix(chain), holder.as_slice()])
 }
 
 /// `chain_id u64 BE ‖ holder[20] ‖ address utf-8` (DD-40: no workspace in the key).
 #[must_use]
 pub fn binding_key(chain: Chain, holder: Address, address: &ResourceAddress) -> Vec<u8> {
-    let mut key = binding_prefix(chain, holder).to_vec();
-    key.extend_from_slice(address.to_string().as_bytes());
-    key
+    let name = address.name().as_bytes();
+    let key_bytes = address.key().map(str::as_bytes);
+    // Matches `ResourceAddress::fmt` byte-for-byte: `position.<name>` or
+    // `position.<name>["<key>"]` (validated at `ResourceAddress::new` with zero escaping).
+    let key_extra = key_bytes.map_or(0, |k| k.len().saturating_add(4));
+    let total = BINDING_PREFIX_LEN
+        .saturating_add(RESOURCE_ADDRESS_PREFIX.len())
+        .saturating_add(name.len())
+        .saturating_add(key_extra);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&chain_prefix(chain));
+    out.extend_from_slice(holder.as_slice());
+    out.extend_from_slice(RESOURCE_ADDRESS_PREFIX);
+    out.extend_from_slice(name);
+    if let Some(k) = key_bytes {
+        out.extend_from_slice(b"[\"");
+        out.extend_from_slice(k);
+        out.extend_from_slice(b"\"]");
+    }
+    out
 }
 
 /// `chain_id u64 BE ‖ tx_hash[32] ‖ log_index u32 BE ‖ leg u16 BE ‖ part u16 BE`.
 #[must_use]
 pub fn earmark_key(key: &EarmarkKey) -> [u8; EARMARK_KEY_LEN] {
-    fixed(
-        chain_prefix(key.chain)
-            .into_iter()
-            .chain(key.tx_hash.0)
-            .chain(key.log_index.to_be_bytes())
-            .chain(key.leg.to_be_bytes())
-            .chain(key.part.to_be_bytes()),
+    copy_parts(
+        0,
+        &[
+            &chain_prefix(key.chain),
+            key.tx_hash.as_slice(),
+            &key.log_index.to_be_bytes(),
+            &key.leg.to_be_bytes(),
+            &key.part.to_be_bytes(),
+        ],
     )
 }
 
 /// The first and last earmark key of `chain`.
 #[must_use]
 pub fn earmark_chain_bounds(chain: Chain) -> ([u8; EARMARK_KEY_LEN], [u8; EARMARK_KEY_LEN]) {
-    let filler = |byte: u8| {
-        chain_prefix(chain)
-            .into_iter()
-            .chain(core::iter::repeat(byte))
-    };
-    (fixed(filler(0x00)), fixed(filler(0xff)))
+    let prefix = chain_prefix(chain);
+    (copy_parts(0x00, &[&prefix]), copy_parts(0xff, &[&prefix]))
 }
 
 /// `executable_id[32]`.
@@ -139,15 +167,17 @@ pub const fn run_key(run: &RunId) -> [u8; ID_KEY_LEN] {
 
 /// `holder[20] ‖ run_id[32]`.
 pub(super) fn active_run_key(holder: Address, run: RunId) -> [u8; ACTIVE_RUN_KEY_LEN] {
-    fixed(holder.0.0.into_iter().chain(run.0.0))
+    copy_parts(0, &[holder.as_slice(), run.0.as_slice()])
 }
 
 /// Inclusive range bounds of all open runs of `holder`.
 pub(super) fn active_run_holder_bounds(
     holder: Address,
 ) -> ([u8; ACTIVE_RUN_KEY_LEN], [u8; ACTIVE_RUN_KEY_LEN]) {
-    let bound = |byte: u8| fixed(holder.0.0.into_iter().chain(core::iter::repeat(byte)));
-    (bound(0x00), bound(0xff))
+    (
+        copy_parts(0x00, &[holder.as_slice()]),
+        copy_parts(0xff, &[holder.as_slice()]),
+    )
 }
 
 /// Extracts `RunId` from an active-run index key.
@@ -162,7 +192,7 @@ pub(super) fn holder_id_key(
     holder: Address,
     id: [u8; ID_KEY_LEN],
 ) -> [u8; HOLDER_ID_KEY_LEN] {
-    fixed(binding_prefix(chain, holder).into_iter().chain(id))
+    copy_parts(0, &[&chain_prefix(chain), holder.as_slice(), &id])
 }
 
 /// Inclusive range bounds of all records of `(chain, holder)` in a holder-id index.
@@ -171,8 +201,7 @@ pub(super) fn holder_id_bounds(
     holder: Address,
 ) -> ([u8; HOLDER_ID_KEY_LEN], [u8; HOLDER_ID_KEY_LEN]) {
     let prefix = binding_prefix(chain, holder);
-    let bound = |byte: u8| fixed(prefix.into_iter().chain(core::iter::repeat(byte)));
-    (bound(0x00), bound(0xff))
+    (copy_parts(0x00, &[&prefix]), copy_parts(0xff, &[&prefix]))
 }
 
 /// Extracts the 32-byte primary key from a holder-id index key.
@@ -186,11 +215,13 @@ pub(super) fn landed_pending_key(
     block_hash: B256,
     executable: ExecutableId,
 ) -> [u8; LANDED_PENDING_KEY_LEN] {
-    fixed(
-        chain_prefix(chain)
-            .into_iter()
-            .chain(block_hash.0)
-            .chain(executable.0.0),
+    copy_parts(
+        0,
+        &[
+            &chain_prefix(chain),
+            block_hash.as_slice(),
+            executable.0.as_slice(),
+        ],
     )
 }
 
@@ -199,15 +230,11 @@ pub(super) fn landed_pending_block_bounds(
     chain: Chain,
     block_hash: B256,
 ) -> ([u8; LANDED_PENDING_KEY_LEN], [u8; LANDED_PENDING_KEY_LEN]) {
-    let bound = |byte: u8| {
-        fixed(
-            chain_prefix(chain)
-                .into_iter()
-                .chain(block_hash.0)
-                .chain(core::iter::repeat(byte)),
-        )
-    };
-    (bound(0x00), bound(0xff))
+    let prefix = chain_prefix(chain);
+    (
+        copy_parts(0x00, &[&prefix, block_hash.as_slice()]),
+        copy_parts(0xff, &[&prefix, block_hash.as_slice()]),
+    )
 }
 
 /// Parses `(chain, block_hash, executable_key)` from a landed-pending index key.
@@ -227,11 +254,9 @@ pub(super) fn holder_earmark_key(
     holder: Address,
     key: &EarmarkKey,
 ) -> [u8; HOLDER_EARMARK_KEY_LEN] {
-    fixed(
-        binding_prefix(key.chain, holder)
-            .into_iter()
-            .chain(earmark_key(key)),
-    )
+    let prefix = binding_prefix(key.chain, holder);
+    let earmark = earmark_key(key);
+    copy_parts(0, &[&prefix, &earmark])
 }
 
 /// Inclusive range bounds of all earmarks of `(chain, holder)`.
@@ -240,8 +265,7 @@ pub(super) fn holder_earmark_bounds(
     holder: Address,
 ) -> ([u8; HOLDER_EARMARK_KEY_LEN], [u8; HOLDER_EARMARK_KEY_LEN]) {
     let prefix = binding_prefix(chain, holder);
-    let bound = |byte: u8| fixed(prefix.into_iter().chain(core::iter::repeat(byte)));
-    (bound(0x00), bound(0xff))
+    (copy_parts(0x00, &[&prefix]), copy_parts(0xff, &[&prefix]))
 }
 
 /// Extracts the 48-byte primary earmark key from a holder-earmark index key.
@@ -253,7 +277,8 @@ pub(super) fn earmark_key_from_holder_index(
 
 /// `run_id[32] ‖ earmark_key[48]`.
 pub(super) fn reserved_earmark_key(run: RunId, key: &EarmarkKey) -> [u8; RESERVED_EARMARK_KEY_LEN] {
-    fixed(run.0.0.into_iter().chain(earmark_key(key)))
+    let earmark = earmark_key(key);
+    copy_parts(0, &[run.0.as_slice(), &earmark])
 }
 
 /// Inclusive range bounds of all earmarks reserved by `run`.
@@ -263,8 +288,10 @@ pub(super) fn reserved_earmark_bounds(
     [u8; RESERVED_EARMARK_KEY_LEN],
     [u8; RESERVED_EARMARK_KEY_LEN],
 ) {
-    let bound = |byte: u8| fixed(run.0.0.into_iter().chain(core::iter::repeat(byte)));
-    (bound(0x00), bound(0xff))
+    (
+        copy_parts(0x00, &[run.0.as_slice()]),
+        copy_parts(0xff, &[run.0.as_slice()]),
+    )
 }
 
 /// Extracts the 48-byte primary earmark key from a reserved-earmark index key.
@@ -486,5 +513,227 @@ pub(super) const fn check_version(item: StoreItem, found: u16) -> Result<(), Sta
             found,
             expected: STORE_SCHEMA_VERSION,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::address;
+    use hpm_domain::MAX_INSTANCE_KEY_LEN;
+
+    use super::*;
+
+    const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
+
+    #[test]
+    fn binding_key_matches_display_formatting_and_allocates_exact_capacity() {
+        let max_key = "a".repeat(MAX_INSTANCE_KEY_LEN);
+        let valid_cases = [
+            ("a", None),
+            ("_vault_0", None),
+            ("AaveV3_WETH_USDC", None),
+            ("pool", Some("0")),
+            ("pool", Some("weth-usdc_01")),
+            ("pool", Some("A-Z_0-9")),
+            ("vault_max", Some(max_key.as_str())),
+        ];
+
+        for chain in [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::Optimism,
+            Chain::ArbitrumOne,
+        ] {
+            for (name, key) in valid_cases {
+                let addr = ResourceAddress::new(name, key).expect("valid ResourceAddress");
+                let encoded = binding_key(chain, HOLDER, &addr);
+
+                let mut expected = Vec::new();
+                expected.extend_from_slice(&chain.chain_id().0.to_be_bytes());
+                expected.extend_from_slice(HOLDER.as_slice());
+                expected.extend_from_slice(format!("{addr}").as_bytes());
+
+                assert_eq!(encoded, expected, "parity mismatch for {addr} on {chain:?}");
+                assert_eq!(
+                    encoded.len(),
+                    encoded.capacity(),
+                    "single exact allocation expected for {addr}"
+                );
+            }
+        }
+
+        // Confirm `ResourceAddress::new` refuses empty, special-character, and Unicode keys,
+        // proving `ResourceAddress::fmt` never escapes or diverges from raw key bytes.
+        for rejected_key in ["", "a\"b", "a\\b", "a/b", "a]b", "a b", "café", "🦀"] {
+            assert!(
+                ResourceAddress::new("pool", Some(rejected_key)).is_err(),
+                "expected invalid ResourceAddress key to be rejected: {rejected_key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_and_active_run_key_encoders_match_byte_layout() {
+        let chain = Chain::Base;
+        let run = RunId(B256::repeat_byte(0xab));
+        let earmark = EarmarkKey {
+            chain,
+            tx_hash: B256::repeat_byte(0x34),
+            log_index: 0x0102_0304,
+            leg: 0x0506,
+            part: 0x0708,
+        };
+
+        let prefix = binding_prefix(chain, HOLDER);
+        assert_eq!(
+            prefix.as_slice(),
+            [
+                chain.chain_id().0.to_be_bytes().as_slice(),
+                HOLDER.as_slice()
+            ]
+            .concat()
+            .as_slice()
+        );
+
+        let ek = earmark_key(&earmark);
+        let ek_expected = [
+            chain.chain_id().0.to_be_bytes().as_slice(),
+            earmark.tx_hash.as_slice(),
+            &earmark.log_index.to_be_bytes(),
+            &earmark.leg.to_be_bytes(),
+            &earmark.part.to_be_bytes(),
+        ]
+        .concat();
+        assert_eq!(ek.as_slice(), ek_expected.as_slice());
+
+        let (ek_lo, ek_hi) = earmark_chain_bounds(chain);
+        assert_eq!(
+            ek_lo.get(..CHAIN_PREFIX_LEN),
+            Some(chain_prefix(chain).as_slice())
+        );
+        assert_eq!(
+            ek_lo.get(CHAIN_PREFIX_LEN..),
+            Some([0x00_u8; EARMARK_KEY_LEN - CHAIN_PREFIX_LEN].as_slice())
+        );
+        assert_eq!(
+            ek_hi.get(..CHAIN_PREFIX_LEN),
+            Some(chain_prefix(chain).as_slice())
+        );
+        assert_eq!(
+            ek_hi.get(CHAIN_PREFIX_LEN..),
+            Some([0xff_u8; EARMARK_KEY_LEN - CHAIN_PREFIX_LEN].as_slice())
+        );
+        assert!(ek_lo <= ek && ek <= ek_hi);
+
+        let ark = active_run_key(HOLDER, run);
+        assert_eq!(
+            ark.as_slice(),
+            [HOLDER.as_slice(), run.0.as_slice()].concat().as_slice()
+        );
+        assert_eq!(active_run_id_from_key(&ark), Some(run));
+        let (ark_lo, ark_hi) = active_run_holder_bounds(HOLDER);
+        assert!(ark_lo <= ark && ark <= ark_hi);
+        assert_eq!(
+            ark_lo.get(Address::len_bytes()..),
+            Some([0x00_u8; ID_KEY_LEN].as_slice())
+        );
+        assert_eq!(
+            ark_hi.get(Address::len_bytes()..),
+            Some([0xff_u8; ID_KEY_LEN].as_slice())
+        );
+    }
+
+    #[test]
+    fn secondary_index_key_and_bound_encoders_match_byte_layout() {
+        let chain = Chain::Base;
+        let run = RunId(B256::repeat_byte(0xab));
+        let exec = ExecutableId(B256::repeat_byte(0xcd));
+        let block_hash = B256::repeat_byte(0xef);
+        let earmark = EarmarkKey {
+            chain,
+            tx_hash: B256::repeat_byte(0x34),
+            log_index: 0x0102_0304,
+            leg: 0x0506,
+            part: 0x0708,
+        };
+        let prefix = binding_prefix(chain, HOLDER);
+        let ek = earmark_key(&earmark);
+
+        let hik = holder_id_key(chain, HOLDER, exec.0.0);
+        assert_eq!(
+            hik.as_slice(),
+            [prefix.as_slice(), exec.0.as_slice()].concat().as_slice()
+        );
+        assert_eq!(id_from_holder_id_key(&hik), Some(exec.0.0));
+        let (hik_lo, hik_hi) = holder_id_bounds(chain, HOLDER);
+        assert!(hik_lo <= hik && hik <= hik_hi);
+        assert_eq!(
+            hik_lo.get(BINDING_PREFIX_LEN..),
+            Some([0x00_u8; ID_KEY_LEN].as_slice())
+        );
+        assert_eq!(
+            hik_hi.get(BINDING_PREFIX_LEN..),
+            Some([0xff_u8; ID_KEY_LEN].as_slice())
+        );
+
+        let lpk = landed_pending_key(chain, block_hash, exec);
+        assert_eq!(
+            lpk.as_slice(),
+            [
+                chain_prefix(chain).as_slice(),
+                block_hash.as_slice(),
+                exec.0.as_slice()
+            ]
+            .concat()
+            .as_slice()
+        );
+        assert_eq!(
+            parse_landed_pending_key(&lpk),
+            Some((chain, block_hash, exec.0.0))
+        );
+        let (lpk_lo, lpk_hi) = landed_pending_block_bounds(chain, block_hash);
+        assert!(lpk_lo <= lpk && lpk <= lpk_hi);
+        assert_eq!(
+            lpk_lo.get(CHAIN_PREFIX_LEN + B256::len_bytes()..),
+            Some([0x00_u8; ID_KEY_LEN].as_slice())
+        );
+        assert_eq!(
+            lpk_hi.get(CHAIN_PREFIX_LEN + B256::len_bytes()..),
+            Some([0xff_u8; ID_KEY_LEN].as_slice())
+        );
+
+        let hek = holder_earmark_key(HOLDER, &earmark);
+        assert_eq!(
+            hek.as_slice(),
+            [prefix.as_slice(), ek.as_slice()].concat().as_slice()
+        );
+        assert_eq!(earmark_key_from_holder_index(&hek), Some(ek));
+        let (holder_earmark_lo, holder_earmark_hi) = holder_earmark_bounds(chain, HOLDER);
+        assert!(holder_earmark_lo <= hek && hek <= holder_earmark_hi);
+        assert_eq!(
+            holder_earmark_lo.get(BINDING_PREFIX_LEN..),
+            Some([0x00_u8; EARMARK_KEY_LEN].as_slice())
+        );
+        assert_eq!(
+            holder_earmark_hi.get(BINDING_PREFIX_LEN..),
+            Some([0xff_u8; EARMARK_KEY_LEN].as_slice())
+        );
+
+        let rek = reserved_earmark_key(run, &earmark);
+        assert_eq!(
+            rek.as_slice(),
+            [run.0.as_slice(), ek.as_slice()].concat().as_slice()
+        );
+        assert_eq!(earmark_key_from_reserved_index(&rek), Some(ek));
+        let (rek_lo, rek_hi) = reserved_earmark_bounds(run);
+        assert!(rek_lo <= rek && rek <= rek_hi);
+        assert_eq!(
+            rek_lo.get(ID_KEY_LEN..),
+            Some([0x00_u8; EARMARK_KEY_LEN].as_slice())
+        );
+        assert_eq!(
+            rek_hi.get(ID_KEY_LEN..),
+            Some([0xff_u8; EARMARK_KEY_LEN].as_slice())
+        );
     }
 }
