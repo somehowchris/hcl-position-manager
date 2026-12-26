@@ -128,6 +128,35 @@ pub struct ClmmSwapQuote {
     pub post_state: ClmmPostState,
 }
 
+#[inline]
+const fn mul_u128_shr128(a: u128, b: u128) -> u128 {
+    const LO_MASK: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+    let a_lo = a & LO_MASK;
+    let a_hi = a >> 64;
+    let b_lo = b & LO_MASK;
+    let b_hi = b >> 64;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 64) + (p1 & LO_MASK) + (p2 & LO_MASK);
+    p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64)
+}
+
+#[inline]
+const fn square_u128_wide(r: u128) -> (u128, u128) {
+    const LO_MASK: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+    let r_lo = r & LO_MASK;
+    let r_hi = r >> 64;
+    let p0 = r_lo * r_lo;
+    let p1 = r_lo * r_hi;
+    let p3 = r_hi * r_hi;
+    let cross_lo = p1 << 65;
+    let (lo, carry) = p0.overflowing_add(cross_lo);
+    let hi = p3 + (p1 >> 63) + if carry { 1 } else { 0 };
+    (hi, lo)
+}
+
 /// Exact Uniswap v3 / Slipstream `TickMath.getSqrtRatioAtTick(tick)`.
 ///
 /// Computes `floor(sqrt(1.0001^tick) * 2^96)` using exact 128-bit binary exponentiation constants
@@ -164,25 +193,36 @@ pub fn get_sqrt_ratio_at_tick(tick: i32) -> Result<U256, ProtocolError> {
             "CLMM tick outside [MIN_TICK, MAX_TICK]",
         ));
     }
+    if tick == 0 {
+        return Ok(Q96);
+    }
     let abs_tick = tick.unsigned_abs();
 
-    let mut ratio: U256 = if (abs_tick & 0x1) != 0 {
-        U256::from(0xfffc_b933_bd6f_ad37_aa2d_162d_1a59_4001_u128)
+    let mut ratio_u128: u128 = if (abs_tick & 0x1) != 0 {
+        0xfffc_b933_bd6f_ad37_aa2d_162d_1a59_4001_u128
     } else {
-        U256::from(1u64) << 128
+        0
     };
 
     for (bit, factor) in FACTORS {
         if (abs_tick & bit) != 0 {
-            ratio = (ratio.wrapping_mul(U256::from(factor))) >> 128;
+            ratio_u128 = if ratio_u128 == 0 {
+                factor
+            } else {
+                mul_u128_shr128(ratio_u128, factor)
+            };
         }
     }
 
-    if tick > 0 {
-        ratio = U256::MAX
-            .checked_div(ratio)
-            .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+    if tick < 0 {
+        let shifted = ratio_u128 >> 32usize;
+        let round_up = u128::from((ratio_u128 & u128::from(u32::MAX)) != 0);
+        return Ok(U256::from(shifted + round_up));
     }
+
+    let ratio = U256::MAX
+        .checked_div(U256::from(ratio_u128))
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
 
     // Convert Q128.128 -> Q64.96 rounding UP if any of the low 32 bits are non-zero.
     let low_mask = U256::from(u32::MAX);
@@ -266,11 +306,13 @@ pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> Result<i32, ProtocolError
     // Uniswap v3 exact integer MSB + 14-step squaring bit-log2 algorithm (zero floats, zero casts).
     let ratio = sqrt_price_x96 << 32usize;
     let msb = ratio.bit_len().saturating_sub(1);
-    let mut r: U256 = if msb >= 128 {
+    let r_u256: U256 = if msb >= 128 {
         ratio >> (msb - 127)
     } else {
         ratio << (127 - msb)
     };
+    let [r0, r1, _, _] = *r_u256.as_limbs();
+    let mut r: u128 = u128::from(r0) | (u128::from(r1) << 64);
 
     let msb_i128 =
         i128::try_from(msb).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
@@ -279,10 +321,12 @@ pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> Result<i32, ProtocolError
     // Extract fractional bits 63..=50; invariant `2^127 <= r < 2^128` ensures `r * r < 2^256`.
     let mut shift: u32 = 63;
     while shift >= 50 {
-        r = r.wrapping_mul(r) >> 127usize;
-        if r.bit(128) {
+        let (hi, lo) = square_u128_wide(r);
+        if (hi >> 127) != 0 {
             log_2 |= 1i128 << shift;
-            r >>= 1usize;
+            r = hi;
+        } else {
+            r = (hi << 1) | (lo >> 127);
         }
         shift -= 1;
     }
@@ -300,30 +344,13 @@ pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: U256) -> Result<i32, ProtocolError
         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
         .clamp(MIN_TICK, MAX_TICK);
 
-    let mut tick = if tick_low == tick_high {
-        tick_low
+    if tick_low == tick_high {
+        Ok(tick_low)
     } else if get_sqrt_ratio_at_tick(tick_high)? <= sqrt_price_x96 {
-        let mut t = tick_high;
-        while t < MAX_TICK && get_sqrt_ratio_at_tick(t.saturating_add(1))? <= sqrt_price_x96 {
-            t = t.saturating_add(1);
-        }
-        return Ok(t);
-    } else if tick_high == tick_low.saturating_add(1) {
-        let mut t = tick_low;
-        while t > MIN_TICK && get_sqrt_ratio_at_tick(t)? > sqrt_price_x96 {
-            t = t.saturating_sub(1);
-        }
-        return Ok(t);
+        Ok(tick_high)
     } else {
-        tick_low
-    };
-    while tick > MIN_TICK && get_sqrt_ratio_at_tick(tick)? > sqrt_price_x96 {
-        tick = tick.saturating_sub(1);
+        Ok(tick_low)
     }
-    while tick < MAX_TICK && get_sqrt_ratio_at_tick(tick.saturating_add(1))? <= sqrt_price_x96 {
-        tick = tick.saturating_add(1);
-    }
-    Ok(tick)
 }
 
 /// Exact Uniswap v3 `SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, liquidity, rounding)`.
@@ -2165,6 +2192,98 @@ mod tests {
                 }
                 (lo, hi) => prop_assert!(false, "every fillable input quotes at both fees: {lo:?} vs {hi:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn clmm_fast_u128_tick_math_matches_u256_reference_and_inverts_boundaries() {
+        const FACTORS: [(u32, u128); 19] = [
+            (0x2, 0xfff9_7272_373d_4132_59a4_6990_580e_213a),
+            (0x4, 0xfff2_e50f_5f65_6932_ef12_357c_f3c7_fdcc),
+            (0x8, 0xffe5_caca_7e10_e4e6_1c36_24ea_a094_1cd0),
+            (0x10, 0xffcb_9843_d60f_6159_c9db_5883_5c92_6644),
+            (0x20, 0xff97_3b41_fa98_c081_472e_6896_dfb2_54c0),
+            (0x40, 0xff2e_a164_66c9_6a38_43ec_78b3_26b5_2861),
+            (0x80, 0xfe5d_ee04_6a99_a2a8_11c4_61f1_969c_3053),
+            (0x100, 0xfcbe_86c7_900a_88ae_dcff_c83b_479a_a3a4),
+            (0x200, 0xf987_a725_3ac4_1317_6f2b_074c_f781_5e54),
+            (0x400, 0xf339_2b08_22b7_0005_940c_7a39_8e4b_70f3),
+            (0x800, 0xe715_9475_a2c2_9b74_43b2_9c7f_a6e8_89d9),
+            (0x1000, 0xd097_f3bd_fd20_22b8_845a_d8f7_92aa_5825),
+            (0x2000, 0xa9f7_4646_2d87_0fdf_8a65_dc1f_90e0_61e5),
+            (0x4000, 0x70d8_69a1_56d2_a1b8_90bb_3df6_2baf_32f7),
+            (0x8000, 0x31be_135f_97d0_8fd9_8123_1505_542f_cfa6),
+            (0x1_0000, 0x09aa_508b_5b7a_84e1_c677_de54_f3e9_9bc9),
+            (0x2_0000, 0x005d_6af8_dedb_8119_6699_c329_225e_e604),
+            (0x4_0000, 0x0000_2216_e584_f5fa_1ea9_2604_1bed_fe98),
+            (0x8_0000, 0x0000_0000_048a_1703_91f7_dc42_444e_8fa2),
+        ];
+
+        let ref_sqrt_ratio = |tick: i32| -> U256 {
+            let abs_tick = tick.unsigned_abs();
+            let mut ratio: U256 = if (abs_tick & 0x1) != 0 {
+                U256::from(0xfffc_b933_bd6f_ad37_aa2d_162d_1a59_4001_u128)
+            } else {
+                U256::from(1u64) << 128
+            };
+            for (bit, factor) in FACTORS {
+                if (abs_tick & bit) != 0 {
+                    ratio = (ratio.wrapping_mul(U256::from(factor))) >> 128;
+                }
+            }
+            if tick > 0 {
+                ratio = U256::MAX / ratio;
+            }
+            let has_rem = !(ratio & U256::from(u32::MAX)).is_zero();
+            let shifted = ratio >> 32usize;
+            if has_rem {
+                shifted + U256::ONE
+            } else {
+                shifted
+            }
+        };
+
+        let check_tick = |tick: i32| {
+            let fast = get_sqrt_ratio_at_tick(tick).expect("valid tick");
+            let expected = ref_sqrt_ratio(tick);
+            assert_eq!(fast, expected, "get_sqrt_ratio_at_tick mismatch at {tick}");
+            assert_eq!(
+                get_tick_at_sqrt_ratio(fast).expect("exact tick"),
+                tick,
+                "get_tick_at_sqrt_ratio(r({tick})) mismatch"
+            );
+            if tick > MIN_TICK {
+                let below = fast - U256::ONE;
+                assert_eq!(
+                    get_tick_at_sqrt_ratio(below).expect("below tick"),
+                    tick - 1,
+                    "get_tick_at_sqrt_ratio(r({tick})-1) mismatch"
+                );
+            }
+        };
+
+        // Exact extremes, single-bit ticks, and dense neighborhoods around MIN_TICK, 0, MAX_TICK.
+        for t in MIN_TICK..=(MIN_TICK + 256) {
+            check_tick(t);
+        }
+        for t in -512..=512 {
+            check_tick(t);
+        }
+        for t in (MAX_TICK - 256)..=MAX_TICK {
+            check_tick(t);
+        }
+        for bit in 0u32..20 {
+            let v = 1i32 << bit;
+            if v <= MAX_TICK {
+                check_tick(v);
+                check_tick(-v);
+            }
+        }
+        // Deterministic stride covering the full tick domain.
+        let mut t = MIN_TICK;
+        while t <= MAX_TICK {
+            check_tick(t);
+            t = t.saturating_add(173);
         }
     }
 }

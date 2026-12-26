@@ -143,6 +143,209 @@ pub struct GyroSwapQuote {
     pub new_balance_out: U256,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PreparedGyroLinear {
+    flavor: GyroFlavor,
+    bal_out_scaled: U512,
+    eff_in: U512,
+    eff_out: U512,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreparedGyroE {
+    bal_in_u512: U512,
+    bal_out_u512: U512,
+    off_in_i512: I512,
+    off_out_u512: U512,
+    a_e36: U512,
+    cs_factor_e36: U512,
+    d2_u: U512,
+    lam_512: U512,
+    term1: U512,
+    zero_for_one: bool,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "PreparedGyro is boxed once inside PreparedPoolQuoteInner::Gyro to avoid double indirection"
+)]
+#[derive(Debug)]
+enum PreparedGyroInner {
+    Linear(PreparedGyroLinear),
+    Elliptic(PreparedGyroE),
+}
+
+/// Prepared immutable read-only Gyroscope (`Gyro2`, `Gyro3`, `GyroE`) quote context.
+///
+/// Precomputes all input-independent pool invariants (`inv_l` & virtual reserves for 2-CLP/3-CLP;
+/// `chi`, `A^-1 t`, ellipse radius `r`, virtual offsets `off_a`/`off_b`, rotation coefficients,
+/// and `term1 = a_e36 * r_scaled^2` for E-CLP) once per pool state, matching
+/// [`quote_gyro_exact_in`] to 0 wei across repeated read-only quotes.
+#[derive(Debug)]
+pub(crate) struct PreparedGyro {
+    bal_in_raw: U256,
+    bal_out_raw: U256,
+    scale_in: U256,
+    scale_out: U256,
+    fee_wad: U256,
+    inner: PreparedGyroInner,
+}
+
+impl PreparedGyro {
+    /// Prepares a reusable read-only Gyroscope quote handle matching [`quote_gyro_exact_in`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidParameters`], [`ProtocolError::InsufficientLiquidity`], or
+    /// [`ProtocolError::Math`] if the pool configuration or reserves are invalid.
+    pub(crate) fn prepare(
+        view: &GyroPoolView<'_>,
+        idx_in: usize,
+        idx_out: usize,
+    ) -> Result<Self, ProtocolError> {
+        let (bal_in_raw, bal_out_raw, scale_in, scale_out, fee_wad) =
+            validate_gyro_common(view, idx_in, idx_out)?;
+        let inner = match view.flavor {
+            GyroFlavor::Gyro2 => {
+                PreparedGyroInner::Linear(prepare_gyro2_linear(view, idx_in, idx_out)?)
+            }
+            GyroFlavor::Gyro3 => {
+                PreparedGyroInner::Linear(prepare_gyro3_linear(view, idx_in, idx_out)?)
+            }
+            GyroFlavor::GyroE => {
+                PreparedGyroInner::Elliptic(prepare_gyroe_state(view, idx_in, idx_out)?)
+            }
+        };
+        Ok(Self {
+            bal_in_raw,
+            bal_out_raw,
+            scale_in,
+            scale_out,
+            fee_wad,
+            inner,
+        })
+    }
+
+    /// Quotes an exact-input Gyroscope swap reusing precomputed invariants with 0-wei bit-exact
+    /// parity against [`quote_gyro_exact_in`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact same [`ProtocolError`] variants as [`quote_gyro_exact_in`].
+    pub(crate) fn quote(&self, amount_in: U256) -> Result<GyroSwapQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        let fee_paid = mul_wad_up(amount_in, self.fee_wad)?;
+        let dx_net_raw = amount_in
+            .checked_sub(fee_paid)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        let dx_scaled = mul_wad_down(dx_net_raw, self.scale_in)?;
+
+        if dx_scaled.is_zero() {
+            let new_balance_in = self
+                .bal_in_raw
+                .checked_add(amount_in)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            return Ok(GyroSwapQuote {
+                amount_in,
+                amount_out: U256::ZERO,
+                fee_paid,
+                new_balance_in,
+                new_balance_out: self.bal_out_raw,
+            });
+        }
+
+        let out_scaled = match &self.inner {
+            PreparedGyroInner::Linear(linear) => eval_gyro_linear(*linear, dx_scaled)?,
+            PreparedGyroInner::Elliptic(eclp) => eval_gyroe_prepared(eclp, dx_scaled)?,
+        };
+
+        let amount_out = div_wad_down(out_scaled, self.scale_out)?;
+        if amount_out >= self.bal_out_raw {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Gyro swap cannot drain output reserve",
+            });
+        }
+
+        let new_balance_in = self
+            .bal_in_raw
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let new_balance_out = self
+            .bal_out_raw
+            .checked_sub(amount_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+
+        Ok(GyroSwapQuote {
+            amount_in,
+            amount_out,
+            fee_paid,
+            new_balance_in,
+            new_balance_out,
+        })
+    }
+}
+
+fn validate_gyro_common(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+) -> Result<(U256, U256, U256, U256, U256), ProtocolError> {
+    let expected_tokens = usize::try_from(view.flavor.expected_token_count())
+        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+    if view.balances.len() != expected_tokens
+        || view.scaling_factors.len() != expected_tokens
+        || idx_in == idx_out
+        || idx_in >= expected_tokens
+        || idx_out >= expected_tokens
+    {
+        return Err(ProtocolError::InvalidParameters(
+            "invalid Gyro pool token count or swap indices",
+        ));
+    }
+    let fee_wad = U256::from(view.swap_fee_wad);
+    if fee_wad >= WAD {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro swap_fee_wad must be < 1e18",
+        ));
+    }
+
+    let bal_in_raw = view
+        .balances
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro balance_in missing"))?;
+    let bal_out_raw = view
+        .balances
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro balance_out missing"))?;
+    let scale_in = view
+        .scaling_factors
+        .get(idx_in)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro scale_in missing"))?;
+    let scale_out = view
+        .scaling_factors
+        .get(idx_out)
+        .copied()
+        .ok_or(ProtocolError::InvalidParameters("Gyro scale_out missing"))?;
+    if scale_in.is_zero() || scale_out.is_zero() {
+        return Err(ProtocolError::InvalidParameters(
+            "Gyro scaling factors must be non-zero",
+        ));
+    }
+    if bal_out_raw.is_zero() {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Gyro output reserve is zero",
+        });
+    }
+    Ok((bal_in_raw, bal_out_raw, scale_in, scale_out, fee_wad))
+}
+
 /// Derives exact `1e38`-scaled Gyroscope E-CLP `DerivedParams` from base `(c, s, alpha, beta, lambda)`
 /// (`1e18` WAD) using pure `U512`/`I512` integer arithmetic (zero floats).
 ///
@@ -307,56 +510,8 @@ pub fn quote_gyro_exact_in(
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
     }
-    let expected_tokens = usize::try_from(view.flavor.expected_token_count())
-        .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
-    if view.balances.len() != expected_tokens
-        || view.scaling_factors.len() != expected_tokens
-        || idx_in == idx_out
-        || idx_in >= expected_tokens
-        || idx_out >= expected_tokens
-    {
-        return Err(ProtocolError::InvalidParameters(
-            "invalid Gyro pool token count or swap indices",
-        ));
-    }
-    let fee_wad = U256::from(view.swap_fee_wad);
-    if fee_wad >= WAD {
-        return Err(ProtocolError::InvalidParameters(
-            "Gyro swap_fee_wad must be < 1e18",
-        ));
-    }
-
-    let bal_in_raw = view
-        .balances
-        .get(idx_in)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("Gyro balance_in missing"))?;
-    let bal_out_raw = view
-        .balances
-        .get(idx_out)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("Gyro balance_out missing"))?;
-    let scale_in = view
-        .scaling_factors
-        .get(idx_in)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("Gyro scale_in missing"))?;
-    let scale_out = view
-        .scaling_factors
-        .get(idx_out)
-        .copied()
-        .ok_or(ProtocolError::InvalidParameters("Gyro scale_out missing"))?;
-    if scale_in.is_zero() || scale_out.is_zero() {
-        return Err(ProtocolError::InvalidParameters(
-            "Gyro scaling factors must be non-zero",
-        ));
-    }
-    if bal_out_raw.is_zero() {
-        return Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "Gyro output reserve is zero",
-        });
-    }
+    let (bal_in_raw, bal_out_raw, scale_in, scale_out, fee_wad) =
+        validate_gyro_common(view, idx_in, idx_out)?;
 
     let fee_paid = mul_wad_up(amount_in, fee_wad)?;
     let dx_net_raw = amount_in
@@ -378,9 +533,15 @@ pub fn quote_gyro_exact_in(
     }
 
     let out_scaled = match view.flavor {
-        GyroFlavor::Gyro2 => quote_gyro2_scaled(view, idx_in, idx_out, dx_scaled)?,
-        GyroFlavor::Gyro3 => quote_gyro3_scaled(view, idx_in, idx_out, dx_scaled)?,
-        GyroFlavor::GyroE => quote_gyroe_scaled(view, idx_in, idx_out, dx_scaled)?,
+        GyroFlavor::Gyro2 => {
+            eval_gyro_linear(prepare_gyro2_linear(view, idx_in, idx_out)?, dx_scaled)?
+        }
+        GyroFlavor::Gyro3 => {
+            eval_gyro_linear(prepare_gyro3_linear(view, idx_in, idx_out)?, dx_scaled)?
+        }
+        GyroFlavor::GyroE => {
+            eval_gyroe_prepared(&prepare_gyroe_state(view, idx_in, idx_out)?, dx_scaled)?
+        }
     };
 
     let amount_out = div_wad_down(out_scaled, scale_out)?;
@@ -407,13 +568,35 @@ pub fn quote_gyro_exact_in(
     })
 }
 
-/// Exact Gyro2 (2-CLP) scaled output: `(x + L / sqrt_beta)(y + L * sqrt_alpha) = L^2`.
-fn quote_gyro2_scaled(
+fn eval_gyro_linear(state: PreparedGyroLinear, dx_scaled: U256) -> Result<U256, ProtocolError> {
+    let in_512 = u256_to_u512(dx_scaled);
+    let denom = state
+        .eff_in
+        .checked_add(in_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let out_512 = mul_div_u512(state.eff_out, in_512, denom, Rounding::Down)?;
+
+    if out_512 >= state.bal_out_scaled {
+        let detail = match state.flavor {
+            GyroFlavor::Gyro2 => "Gyro2 swap exceeds real scaled output balance",
+            GyroFlavor::Gyro3 => "Gyro3 swap exceeds real scaled output balance",
+            GyroFlavor::GyroE => "Gyro swap exceeds real scaled output balance",
+        };
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail,
+        });
+    }
+    u512_to_u256(out_512)
+}
+
+/// Exact Gyro2 (2-CLP) invariant & effective virtual reserves:
+/// `(x + L / sqrt_beta)(y + L * sqrt_alpha) = L^2`.
+fn prepare_gyro2_linear(
     view: &GyroPoolView<'_>,
     idx_in: usize,
     idx_out: usize,
-    dx_scaled: U256,
-) -> Result<U256, ProtocolError> {
+) -> Result<PreparedGyroLinear, ProtocolError> {
     if view.params.alpha <= I256::ZERO || view.params.beta <= view.params.alpha {
         return Err(ProtocolError::InvalidParameters(
             "Gyro2 requires 0 < sqrt_alpha < sqrt_beta",
@@ -491,34 +674,28 @@ fn quote_gyro2_scaled(
         (b1, b0, b_up, a_down)
     };
 
-    let in_512 = u256_to_u512(dx_scaled);
     let eff_in = bal_in
         .checked_add(virt_in)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     let eff_out = bal_out
         .checked_add(virt_out)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let denom = eff_in
-        .checked_add(in_512)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let out_512 = mul_div_u512(eff_out, in_512, denom, Rounding::Down)?;
 
-    if out_512 >= bal_out {
-        return Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "Gyro2 swap exceeds real scaled output balance",
-        });
-    }
-    u512_to_u256(out_512)
+    Ok(PreparedGyroLinear {
+        flavor: GyroFlavor::Gyro2,
+        bal_out_scaled: bal_out,
+        eff_in,
+        eff_out,
+    })
 }
 
-/// Exact Gyro3 (3-CLP) scaled output: `(x + aL)(y + aL)(z + aL) = L^3` where `a = root3_alpha`.
-fn quote_gyro3_scaled(
+/// Exact Gyro3 (3-CLP) invariant & effective virtual reserves:
+/// `(x + aL)(y + aL)(z + aL) = L^3` where `a = root3_alpha`.
+fn prepare_gyro3_linear(
     view: &GyroPoolView<'_>,
     idx_in: usize,
     idx_out: usize,
-    dx_scaled: U256,
-) -> Result<U256, ProtocolError> {
+) -> Result<PreparedGyroLinear, ProtocolError> {
     let wad_i = I256::try_from(WAD).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
     if view.params.alpha <= I256::ZERO || view.params.alpha >= wad_i {
         return Err(ProtocolError::InvalidParameters(
@@ -554,25 +731,19 @@ fn quote_gyro3_scaled(
     let virt_in = mul_div_u512(hi, a, WAD_U512, Rounding::Up)?;
     let virt_out = mul_div_u512(lo, a, WAD_U512, Rounding::Down)?;
 
-    let in_512 = u256_to_u512(dx_scaled);
     let eff_in = bal_in
         .checked_add(virt_in)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     let eff_out = bal_out
         .checked_add(virt_out)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let denom = eff_in
-        .checked_add(in_512)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let out_512 = mul_div_u512(eff_out, in_512, denom, Rounding::Down)?;
 
-    if out_512 >= bal_out {
-        return Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "Gyro3 swap exceeds real scaled output balance",
-        });
-    }
-    u512_to_u256(out_512)
+    Ok(PreparedGyroLinear {
+        flavor: GyroFlavor::Gyro3,
+        bal_out_scaled: bal_out,
+        eff_in,
+        eff_out,
+    })
 }
 
 /// Evaluates whether exact scaled Gyro3 polynomial
@@ -718,17 +889,17 @@ fn solve_gyro3_invariant(
     Ok((lo, hi))
 }
 
-/// Exact `GyroE` (E-CLP) rotated/stretched ellipse swap math in `I512`/`U512`.
+/// Precomputes all input-independent `GyroE` (E-CLP) invariant & rotated-ellipse constants in
+/// `I512`/`U512` (Steps 1-4 + direction coefficients + `term1 = a_e36 * r_scaled^2`).
 #[expect(
     clippy::too_many_lines,
-    reason = "complete exact E-CLP invariant r, virtual offsets (a, b), and rotated ellipse quadratic"
+    reason = "complete exact E-CLP invariant r, virtual offsets (a, b), and direction ellipse setup"
 )]
-fn quote_gyroe_scaled(
+fn prepare_gyroe_state(
     view: &GyroPoolView<'_>,
     idx_in: usize,
     idx_out: usize,
-    dx_scaled: U256,
-) -> Result<U256, ProtocolError> {
+) -> Result<PreparedGyroE, ProtocolError> {
     let p = &view.params;
     if p.c.is_negative() || p.s.is_negative() || (p.c.is_zero() && p.s.is_zero()) {
         return Err(ProtocolError::InvalidParameters(
@@ -944,117 +1115,74 @@ fn quote_gyroe_scaled(
     )?;
     // r_scaled = r * (c^2 + s^2) / WAD^2
     let r_scaled = mul_div_u512(r, d2_u, w2_u, Rounding::Up)?;
-    let dx_512 = u256_to_u512(dx_scaled);
-
-    if idx_in == 0 && idx_out == 1 {
-        let x_new = x_u
-            .checked_add(dx_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let cap_x = I512::try_from(off_a)
-            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
-            .checked_sub(
-                I512::try_from(x_new)
-                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
-            )
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let zero_for_one = idx_in == 0 && idx_out == 1;
+    let (bal_in_u512, bal_out_u512, off_in, off_out_u512, a_e36) = if zero_for_one {
         let a_y_e36 = mul_div_u512(sin_sq, w2_u, lam_sq, Rounding::Down)?
             .checked_add(cos_sq)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let cap_y = solve_ellipse_coord(a_y_e36, cs_factor_e36, d2_u, lam_512, r_scaled, cap_x)?;
-        // y_new = off_b - cap_y (round y_new UP by +1 wei conservatively!).
-        let y_new = off_b
-            .checked_sub(cap_y)
-            .ok_or(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "GyroE swap exceeds lower price bound alpha",
-            })?
-            .checked_add(U512::from(1u64))
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        if y_new >= y_u {
-            return Ok(U256::ZERO);
-        }
-        let dy = y_u.saturating_sub(y_new);
-        if dy >= y_u {
-            return Err(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "GyroE swap exceeds token1 scaled reserve",
-            });
-        }
-        u512_to_u256(dy)
+        (x_u, y_u, off_a, off_b, a_y_e36)
     } else {
-        let y_new = y_u
-            .checked_add(dx_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let cap_y = I512::try_from(off_b)
-            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
-            .checked_sub(
-                I512::try_from(y_new)
-                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
-            )
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
         let a_x_e36 = mul_div_u512(cos_sq, w2_u, lam_sq, Rounding::Down)?
             .checked_add(sin_sq)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let cap_x = solve_ellipse_coord(a_x_e36, cs_factor_e36, d2_u, lam_512, r_scaled, cap_y)?;
-        let x_new = off_a
-            .checked_sub(cap_x)
-            .ok_or(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "GyroE swap exceeds upper price bound beta",
-            })?
-            .checked_add(U512::from(1u64))
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        if x_new >= x_u {
-            return Ok(U256::ZERO);
-        }
-        let dx_out = x_u.saturating_sub(x_new);
-        if dx_out >= x_u {
-            return Err(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "GyroE swap exceeds token0 scaled reserve",
-            });
-        }
-        u512_to_u256(dx_out)
-    }
-}
-
-/// Solves `a_e36 * U^2 + 2 * cs_e36 * V * U + ... = 0` for the upper branch `U > 0`
-/// (rounded DOWN so `bal_new = offset - U` rounds UP conservatively against the trader).
-fn solve_ellipse_coord(
-    a_e36: U512,
-    cs_factor_e36: U512,
-    d2_u: U512,
-    lambda_u: U512,
-    r_scaled: U512,
-    other_coord: I512,
-) -> Result<U512, ProtocolError> {
+        (y_u, x_u, off_b, off_a, a_x_e36)
+    };
     if a_e36.is_zero() {
         return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
     }
-    let other_abs = other_coord.unsigned_abs();
-    // term1 = a_e36 * r_scaled^2 (scale 1e36 * t^2)
+    let off_in_i512 =
+        I512::try_from(off_in).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
     let r_sq = r_scaled
         .checked_mul(r_scaled)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     let term1 = a_e36
         .checked_mul(r_sq)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    Ok(PreparedGyroE {
+        bal_in_u512,
+        bal_out_u512,
+        off_in_i512,
+        off_out_u512,
+        a_e36,
+        cs_factor_e36,
+        d2_u,
+        lam_512,
+        term1,
+        zero_for_one,
+    })
+}
+
+/// Evaluates the input-dependent final rotated ellipse quadratic step on [`PreparedGyroE`].
+fn eval_gyroe_prepared(state: &PreparedGyroE, dx_scaled: U256) -> Result<U256, ProtocolError> {
+    let dx_512 = u256_to_u512(dx_scaled);
+    let in_new = state
+        .bal_in_u512
+        .checked_add(dx_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let cap_in = state
+        .off_in_i512
+        .checked_sub(
+            I512::try_from(in_new).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
+        )
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+    let other_abs = cap_in.unsigned_abs();
     // term2 = (d2_u * |other| / lambda_u)^2 (scale 1e36 * t^2)
-    let dx_div_l = mul_div_u512(d2_u, other_abs, lambda_u, Rounding::Up)?;
+    let dx_div_l = mul_div_u512(state.d2_u, other_abs, state.lam_512, Rounding::Up)?;
     let term2 = dx_div_l
         .checked_mul(dx_div_l)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    if term2 > term1 {
+    if term2 > state.term1 {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
             detail: "GyroE swap exceeds ellipse price boundary",
         });
     }
-    let sqrt_disc_e18 = isqrt_u512(term1.saturating_sub(term2));
+    let sqrt_disc_e18 = isqrt_u512(state.term1.saturating_sub(term2));
     // q_e18 = cs_factor_e36 * other / WAD (signed!)
-    let q_mag_e18 = mul_div_u512(cs_factor_e36, other_abs, WAD_U512, Rounding::Up)?;
-    let numer_e18 = if other_coord.is_negative() {
-        // -q is positive: sqrt_disc + |q|
+    let q_mag_e18 = mul_div_u512(state.cs_factor_e36, other_abs, WAD_U512, Rounding::Up)?;
+    let numer_e18 = if cap_in.is_negative() {
         sqrt_disc_e18
             .checked_add(q_mag_e18)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
@@ -1067,7 +1195,36 @@ fn solve_ellipse_coord(
         });
     };
     // Round U DOWN so new_balance = offset - U rounds UP (conservative against trader).
-    mul_div_u512(numer_e18, WAD_U512, a_e36, Rounding::Down)
+    let cap_out = mul_div_u512(numer_e18, WAD_U512, state.a_e36, Rounding::Down)?;
+
+    let out_new = state
+        .off_out_u512
+        .checked_sub(cap_out)
+        .ok_or(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: if state.zero_for_one {
+                "GyroE swap exceeds lower price bound alpha"
+            } else {
+                "GyroE swap exceeds upper price bound beta"
+            },
+        })?
+        .checked_add(U512::from(1u64))
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    if out_new >= state.bal_out_u512 {
+        return Ok(U256::ZERO);
+    }
+    let d_out = state.bal_out_u512.saturating_sub(out_new);
+    if d_out >= state.bal_out_u512 {
+        return Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: if state.zero_for_one {
+                "GyroE swap exceeds token1 scaled reserve"
+            } else {
+                "GyroE swap exceeds token0 scaled reserve"
+            },
+        });
+    }
+    u512_to_u256(d_out)
 }
 
 fn scaled_balance(view: &GyroPoolView<'_>, idx: usize) -> Result<U512, ProtocolError> {
@@ -1190,6 +1347,163 @@ mod tests {
                 solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound).unwrap(),
                 reference
             );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test across GyroE, Gyro2, and Gyro3 over 1,000 randomized inputs"
+    )]
+    fn gyro_prepared_matches_unprepared_across_1000_randomized_inputs() {
+        use alloy_primitives::{I256, U256};
+        use hpm_pool_state::GyroFlavor;
+
+        use super::{
+            GyroEParams, GyroPoolView, PreparedGyro, derive_eclp_params, quote_gyro_exact_in,
+        };
+        use crate::math::fixed::WAD;
+
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let gen_amounts = |state: &mut u64| -> Vec<U256> {
+            let mut out = vec![
+                U256::ZERO,
+                U256::ONE,
+                U256::from(100u64),
+                U256::from(1_000_000u64),
+                U256::from(10_000_000u64) * WAD,
+            ];
+            for i in 0..1_000usize {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                let r = *state;
+                let amt = match i % 5 {
+                    0 => U256::from(1 + (r % 10_000)),
+                    1 => U256::from(1 + (r % 1_000_000)) * U256::from(1_000_000_000_000u64),
+                    2 => U256::from(1 + (r % 200_000)) * WAD,
+                    3 => U256::from(1 + (r % 1_500_000)) * WAD,
+                    _ => U256::from(1 + (r % 6_000_000)) * WAD,
+                };
+                out.push(amt);
+            }
+            out
+        };
+
+        // 1. GyroE (with asymmetric balances and non-unit scaling factors)
+        let c = I256::try_from(707_106_781_186_547_524i128).unwrap();
+        let s = I256::try_from(707_106_781_186_547_524i128).unwrap();
+        let alpha = I256::try_from(950_000_000_000_000_000i128).unwrap();
+        let beta = I256::try_from(1_050_000_000_000_000_000i128).unwrap();
+        let lambda = I256::try_from(2_000_000_000_000_000_000i128).unwrap();
+        let eclp = derive_eclp_params(c, s, alpha, beta, lambda).unwrap();
+        let bal_e = [
+            U256::from(1_200_000u64) * WAD,
+            U256::from(950_000u64) * U256::from(1_000_000u64),
+        ];
+        let scales_e = [WAD, U256::from(1_000_000_000_000u64) * WAD];
+        let view_e = GyroPoolView {
+            flavor: GyroFlavor::GyroE,
+            balances: &bal_e,
+            scaling_factors: &scales_e,
+            swap_fee_wad: 1_000_000_000_000_000,
+            params: eclp,
+        };
+        for (idx_in, idx_out) in [(0usize, 1usize), (1, 0)] {
+            let prepared = PreparedGyro::prepare(&view_e, idx_in, idx_out).expect("prepare gyroe");
+            let amts = gen_amounts(&mut rng);
+            for (i, &raw) in amts.iter().enumerate() {
+                let amt = if idx_in == 1 {
+                    raw / U256::from(1_000_000_000_000u64)
+                } else {
+                    raw
+                };
+                let unprep = quote_gyro_exact_in(&view_e, idx_in, idx_out, amt);
+                let prep = prepared.quote(amt);
+                assert_eq!(
+                    (
+                        prep.as_ref().ok(),
+                        prep.as_ref().err().map(core::mem::discriminant),
+                    ),
+                    (
+                        unprep.as_ref().ok(),
+                        unprep.as_ref().err().map(core::mem::discriminant),
+                    ),
+                    "GyroE mismatch dir={idx_in}->{idx_out} i={i} amt={amt}"
+                );
+            }
+        }
+
+        // 2. Gyro2
+        let mut params2 = GyroEParams::zeroed();
+        params2.alpha = I256::try_from(950_000_000_000_000_000i128).unwrap();
+        params2.beta = I256::try_from(1_050_000_000_000_000_000i128).unwrap();
+        let bal_2 = [
+            U256::from(1_000_000u64) * WAD,
+            U256::from(1_100_000u64) * WAD,
+        ];
+        let scales_2 = [WAD, WAD];
+        let view_2 = GyroPoolView {
+            flavor: GyroFlavor::Gyro2,
+            balances: &bal_2,
+            scaling_factors: &scales_2,
+            swap_fee_wad: 500_000_000_000_000,
+            params: params2,
+        };
+        for (idx_in, idx_out) in [(0usize, 1usize), (1, 0)] {
+            let prepared = PreparedGyro::prepare(&view_2, idx_in, idx_out).expect("prepare gyro2");
+            let amts = gen_amounts(&mut rng);
+            for (i, &amt) in amts.iter().enumerate() {
+                let unprep = quote_gyro_exact_in(&view_2, idx_in, idx_out, amt);
+                let prep = prepared.quote(amt);
+                assert_eq!(
+                    (
+                        prep.as_ref().ok(),
+                        prep.as_ref().err().map(core::mem::discriminant),
+                    ),
+                    (
+                        unprep.as_ref().ok(),
+                        unprep.as_ref().err().map(core::mem::discriminant),
+                    ),
+                    "Gyro2 mismatch dir={idx_in}->{idx_out} i={i} amt={amt}"
+                );
+            }
+        }
+
+        // 3. Gyro3
+        let mut params3 = GyroEParams::zeroed();
+        params3.alpha = I256::try_from(980_000_000_000_000_000i128).unwrap();
+        let bal_3 = [
+            U256::from(1_000_000u64) * WAD,
+            U256::from(1_200_000u64) * WAD,
+            U256::from(900_000u64) * WAD,
+        ];
+        let scales_3 = [WAD, WAD, WAD];
+        let view_3 = GyroPoolView {
+            flavor: GyroFlavor::Gyro3,
+            balances: &bal_3,
+            scaling_factors: &scales_3,
+            swap_fee_wad: 800_000_000_000_000,
+            params: params3,
+        };
+        for (idx_in, idx_out) in [(0usize, 1usize), (1, 2), (2, 0)] {
+            let prepared = PreparedGyro::prepare(&view_3, idx_in, idx_out).expect("prepare gyro3");
+            let amts = gen_amounts(&mut rng);
+            for (i, &amt) in amts.iter().enumerate() {
+                let unprep = quote_gyro_exact_in(&view_3, idx_in, idx_out, amt);
+                let prep = prepared.quote(amt);
+                assert_eq!(
+                    (
+                        prep.as_ref().ok(),
+                        prep.as_ref().err().map(core::mem::discriminant),
+                    ),
+                    (
+                        unprep.as_ref().ok(),
+                        unprep.as_ref().err().map(core::mem::discriminant),
+                    ),
+                    "Gyro3 mismatch dir={idx_in}->{idx_out} i={i} amt={amt}"
+                );
+            }
         }
     }
 }
