@@ -860,25 +860,48 @@ pub struct HydrationReport {
     pub rejected_pools: Vec<RejectedPoolRecord>,
 }
 
+const UNIV4_MAX_UINT24: u32 = 0x00FF_FFFF;
+const UNIV4_MIN_INT24: i32 = -8_388_608;
+const UNIV4_MAX_INT24: i32 = 8_388_607;
+
 /// Computes the canonical Uniswap v4 32-byte `PoolId = keccak256(abi.encode(PoolKey))`.
+///
+/// Encodes the fixed 5-word static Solidity tuple `(address, address, uint24, int24, address)`
+/// directly into a 160-byte stack buffer with zero heap allocations.
 ///
 /// # Errors
 ///
 /// Returns [`IndexerError::Overflow`] if `key.fee` exceeds `uint24` or `key.tick_spacing`
 /// exceeds `int24`.
 pub fn compute_univ4_pool_id(key: &UniV4PoolKey) -> Result<B256, IndexerError> {
-    let fee = Uint::<24, 1>::try_from(key.fee)
-        .map_err(|_| IndexerError::Overflow("UniV4 fee exceeds uint24"))?;
-    let tick_spacing = Signed::<24, 1>::try_from(key.tick_spacing)
-        .map_err(|_| IndexerError::Overflow("UniV4 tick_spacing exceeds int24"))?;
-    let sol_key = uni_v4_abi::PoolKey {
-        currency0: key.currency0.to_address(),
-        currency1: key.currency1.to_address(),
-        fee,
-        tickSpacing: tick_spacing,
-        hooks: key.hooks.to_address(),
-    };
-    Ok(keccak256(sol_key.abi_encode()))
+    if key.fee > UNIV4_MAX_UINT24 {
+        return Err(IndexerError::Overflow("UniV4 fee exceeds uint24"));
+    }
+    if !(UNIV4_MIN_INT24..=UNIV4_MAX_INT24).contains(&key.tick_spacing) {
+        return Err(IndexerError::Overflow("UniV4 tick_spacing exceeds int24"));
+    }
+    let mut buf = [0u8; 160];
+    if let Some(dst) = buf.get_mut(12..32) {
+        dst.copy_from_slice(&key.currency0.0);
+    }
+    if let Some(dst) = buf.get_mut(44..64) {
+        dst.copy_from_slice(&key.currency1.0);
+    }
+    if let Some(dst) = buf.get_mut(92..96) {
+        dst.copy_from_slice(&key.fee.to_be_bytes());
+    }
+    if key.tick_spacing < 0
+        && let Some(sign_ext) = buf.get_mut(96..124)
+    {
+        sign_ext.fill(0xFF);
+    }
+    if let Some(dst) = buf.get_mut(124..128) {
+        dst.copy_from_slice(&key.tick_spacing.to_be_bytes());
+    }
+    if let Some(dst) = buf.get_mut(140..160) {
+        dst.copy_from_slice(&key.hooks.0);
+    }
+    Ok(keccak256(buf))
 }
 
 /// Convenience wrapper pinning the latest head block via [`ErpcClient::fetch_snapshot_header`]
@@ -10129,5 +10152,95 @@ mod tests {
         assert_eq!(snap.pendle.pool_ids.len(), 1);
         assert_eq!(snap.erc4626.pool_ids.len(), 1);
         assert_eq!(snap.uni_v4.clmm.fee_cap_ppm, vec![2_500]);
+    }
+
+    #[test]
+    fn compute_univ4_pool_id_stack_encoding_matches_alloy_abi_encode_across_boundaries() {
+        use crate::IndexerError;
+        use alloy_primitives::{Signed, Uint, keccak256};
+
+        let fees: [u32; 10] = [
+            0,
+            1,
+            100,
+            500,
+            3_000,
+            10_000,
+            0x007F_FFFF,
+            UNIV4_DYNAMIC_FEE_FLAG,
+            0x00FF_FFFE,
+            0x00FF_FFFF,
+        ];
+        let tick_spacings: [i32; 13] = [
+            -8_388_608, -8_388_607, -65_536, -200, -1, 0, 1, 10, 60, 200, 65_536, 8_388_606,
+            8_388_607,
+        ];
+        let address_sets: [(Address, Address, Address); 3] = [
+            (Address::ZERO, T0, Address::ZERO),
+            (T0, T1, Address::repeat_byte(0x9a)),
+            (
+                Address::repeat_byte(0xff),
+                Address::repeat_byte(0x01),
+                Address::repeat_byte(0xde),
+            ),
+        ];
+
+        let mut verified_count = 0usize;
+        for &(currency0, currency1, hooks) in &address_sets {
+            for &fee in &fees {
+                for &tick_spacing in &tick_spacings {
+                    let key = UniV4PoolKey {
+                        currency0: AddressBytes::from(currency0),
+                        currency1: AddressBytes::from(currency1),
+                        fee,
+                        tick_spacing,
+                        hooks: AddressBytes::from(hooks),
+                    };
+                    let fast = compute_univ4_pool_id(&key).expect("in-range PoolKey must succeed");
+                    let sol_key = uni_v4_abi::PoolKey {
+                        currency0,
+                        currency1,
+                        fee: Uint::<24, 1>::try_from(fee).expect("valid uint24"),
+                        tickSpacing: Signed::<24, 1>::try_from(tick_spacing).expect("valid int24"),
+                        hooks,
+                    };
+                    let reference = keccak256(sol_key.abi_encode());
+                    assert_eq!(
+                        fast, reference,
+                        "UniV4 PoolId mismatch for fee={fee:#x}, tick_spacing={tick_spacing}"
+                    );
+                    verified_count += 1;
+                }
+            }
+        }
+        assert_eq!(verified_count, 390);
+
+        // Out-of-range fee and tick_spacing values must fail closed identically with Overflow.
+        for bad_fee in [0x0100_0000_u32, 0x0100_0001, u32::MAX] {
+            let key = UniV4PoolKey {
+                currency0: AddressBytes::from(T0),
+                currency1: AddressBytes::from(T1),
+                fee: bad_fee,
+                tick_spacing: 60,
+                hooks: AddressBytes::from(Address::ZERO),
+            };
+            assert!(
+                matches!(compute_univ4_pool_id(&key), Err(IndexerError::Overflow(_))),
+                "out-of-range fee {bad_fee:#x} must be rejected"
+            );
+        }
+        for bad_ts in [i32::MIN, -8_388_609, 8_388_608, i32::MAX] {
+            let key = UniV4PoolKey {
+                currency0: AddressBytes::from(T0),
+                currency1: AddressBytes::from(T1),
+                fee: 3_000,
+                tick_spacing: bad_ts,
+                hooks: AddressBytes::from(Address::ZERO),
+            };
+            assert!(
+                matches!(compute_univ4_pool_id(&key), Err(IndexerError::Overflow(_))),
+                "out-of-range tick_spacing {bad_ts} must be rejected"
+            );
+        }
     }
 }
