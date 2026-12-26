@@ -1020,21 +1020,37 @@ impl Broadcaster {
         })
     }
 
+    async fn first_canonical_attempt_receipt(
+        &self,
+        entry: &JournalEntry,
+    ) -> Result<Option<(B256, CanonicalReceipt)>, RpcError> {
+        let has_superseded = !entry.superseded_attempts.is_empty()
+            || entry
+                .executable
+                .as_ref()
+                .is_some_and(|record| !record.superseded.is_empty());
+        if has_superseded {
+            let hashes: Vec<B256> = attempt_hashes(entry).collect();
+            self.erpc
+                .get_first_canonical_receipt_in_order(entry.chain, &hashes)
+                .await
+        } else {
+            self.erpc
+                .get_first_canonical_receipt_in_order(entry.chain, &[entry.raw_tx_digest])
+                .await
+        }
+    }
+
     async fn ensure_no_attempt_has_receipt(&self, entry: &JournalEntry) -> Result<(), ExecError> {
-        for tx_hash in attempt_hashes(entry) {
-            let maybe_receipt = self
-                .erpc
-                .get_receipt_canonical(entry.chain, tx_hash)
-                .await?;
-            if maybe_receipt.is_some() {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id: entry.execution_id,
-                    tx_index: entry.tx_index,
-                    detail: Cow::Borrowed(
-                        "transaction already has an onchain receipt; reconcile instead of resuming",
-                    ),
-                });
-            }
+        let maybe_receipt = self.first_canonical_attempt_receipt(entry).await?;
+        if maybe_receipt.is_some() {
+            return Err(ExecError::JournalTransitionError {
+                execution_id: entry.execution_id,
+                tx_index: entry.tx_index,
+                detail: Cow::Borrowed(
+                    "transaction already has an onchain receipt; reconcile instead of resuming",
+                ),
+            });
         }
         Ok(())
     }
@@ -2094,10 +2110,8 @@ impl Broadcaster {
         entry: &JournalEntry,
         now_unix_secs: u64,
     ) -> Result<ReconciliationOutcome, ExecError> {
-        for tx_hash in attempt_hashes(entry) {
-            let canonical = self
-                .erpc
-                .get_receipt_canonical(entry.chain, tx_hash)
+        let found =
+            self.first_canonical_attempt_receipt(entry)
                 .await
                 .map_err(|error| match error {
                     RpcError::InvalidReceipt { .. } => ExecError::BroadcastFailed {
@@ -2107,9 +2121,8 @@ impl Broadcaster {
                     },
                     _ => error.into(),
                 })?;
-            if let Some(canonical) = canonical {
-                return self.confirm_canonical_receipt(entry, tx_hash, &canonical, now_unix_secs);
-            }
+        if let Some((tx_hash, canonical)) = found {
+            return self.confirm_canonical_receipt(entry, tx_hash, &canonical, now_unix_secs);
         }
 
         // No receipt found — inspect canonical latest onchain nonce via EIP-1898-pinned header.
@@ -3455,4 +3468,521 @@ fn verify_all_signed_envelopes<'a>(
         verified.push((raw_bytes, tx_hash));
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+mod concurrent_receipt_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
+    use hpm_domain::{BlockRef, Chain, ExecutableId, IntentId, RunId};
+    use hpm_execution_ir::model::{
+        ApprovedExecutable, Envelope, EoaTx, FeeCeiling, GateCertificate, IntentIndex,
+        PlanApproval, SealedExecutable,
+    };
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+    use url::Url;
+
+    use super::{BroadcastClock, Broadcaster, ReconciliationOutcome};
+    use crate::error::ExecError;
+    use crate::gate::{verify_executable_gate, verify_reprice};
+    use crate::journal::{ExecutionJournal, LeaseStatus, executable_row};
+    use crate::signer::{ExecutionSigner, LocalPrivateKeySigner, TxFees, sign_eoa_executable};
+
+    const TEST_NOW: u64 = 1_795_876_200;
+    const TEST_EXPIRES: u64 = TEST_NOW + 3_600;
+    const TEST_BLOCK_NUM: u64 = 26_515_168;
+
+    #[derive(Default)]
+    struct MockState {
+        confirmed_hash: Option<B256>,
+        error_hash: Option<B256>,
+        sender: Address,
+        delay_ms: u64,
+    }
+
+    struct MockRpc {
+        url: Url,
+        state: Arc<Mutex<MockState>>,
+        receipt_calls: Arc<AtomicUsize>,
+        block_calls: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process HTTP/1.1 JSON-RPC mock server verifying concurrent multi-attempt reconciliation"
+    )]
+    async fn spawn_broadcaster_mock(block_hash: B256) -> MockRpc {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let receipt_calls = Arc::new(AtomicUsize::new(0));
+        let block_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind broadcaster mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let st_srv = Arc::clone(&state);
+        let rc_srv = Arc::clone(&receipt_calls);
+        let bc_srv = Arc::clone(&block_calls);
+        let if_srv = Arc::clone(&in_flight);
+        let mf_srv = Arc::clone(&max_in_flight);
+
+        let block_hash_hex = format!("{block_hash:#x}");
+        let block_num_hex = format!("{TEST_BLOCK_NUM:#x}");
+        let logs_bloom = format!("0x{}", "00".repeat(256));
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = Arc::clone(&st_srv);
+                let rc = Arc::clone(&rc_srv);
+                let bc = Arc::clone(&bc_srv);
+                let in_fl = Arc::clone(&if_srv);
+                let max_fl = Arc::clone(&mf_srv);
+                let hash_hex = block_hash_hex.clone();
+                let height_hex = block_num_hex.clone();
+                let bloom = logs_bloom.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut content_len = 0_usize;
+                        loop {
+                            let mut line = String::new();
+                            let Ok(n) = reader.read_line(&mut line).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0_u8; content_len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let resp_val = match method {
+                            "eth_sendRawTransaction" => {
+                                let raw = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x");
+                                let bytes =
+                                    hex::decode(raw.trim_start_matches("0x")).unwrap_or_default();
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": format!("{:#x}", keccak256(&bytes))
+                                })
+                            }
+                            "eth_getTransactionReceipt" => {
+                                let _ = rc.fetch_add(1, Ordering::SeqCst);
+                                let cur = in_fl.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                                let _ = max_fl.fetch_max(cur, Ordering::SeqCst);
+                                let (confirmed, err_hash, sender, delay) = {
+                                    let guard = st.lock().await;
+                                    (
+                                        guard.confirmed_hash,
+                                        guard.error_hash,
+                                        guard.sender,
+                                        guard.delay_ms,
+                                    )
+                                };
+                                if delay > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                }
+                                let _ = in_fl.fetch_sub(1, Ordering::SeqCst);
+                                let req_hash = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .parse::<B256>()
+                                    .unwrap_or(B256::ZERO);
+                                if err_hash == Some(req_hash) {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": "injected receipt error" }
+                                    })
+                                } else if confirmed == Some(req_hash) {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "transactionHash": format!("{req_hash:#x}"),
+                                            "transactionIndex": "0x0",
+                                            "blockHash": hash_hex,
+                                            "blockNumber": height_hex,
+                                            "from": format!("{sender:#x}"),
+                                            "to": "0x00000000000000000000000000000000000000a1",
+                                            "cumulativeGasUsed": "0x5208",
+                                            "effectiveGasPrice": "0x3b9aca00",
+                                            "gasUsed": "0x5208",
+                                            "contractAddress": null,
+                                            "logs": [],
+                                            "logsBloom": bloom,
+                                            "status": "0x1",
+                                            "type": "0x2"
+                                        }
+                                    })
+                                } else {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                                }
+                            }
+                            "eth_getBlockByHash" | "eth_getBlockByNumber" => {
+                                let _ = bc.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "number": height_hex,
+                                        "hash": hash_hex,
+                                        "parentHash": format!("{:#x}", B256::repeat_byte(0x10)),
+                                        "nonce": "0x0000000000000000",
+                                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                        "logsBloom": bloom,
+                                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                        "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                        "miner": "0x0000000000000000000000000000000000000000",
+                                        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                        "difficulty": "0x0",
+                                        "extraData": "0x",
+                                        "gasLimit": "0x1c9c380",
+                                        "gasUsed": "0x5208",
+                                        "timestamp": format!("{TEST_NOW:#x}"),
+                                        "baseFeePerGas": "0x3b9aca00",
+                                        "transactions": [],
+                                        "uncles": []
+                                    }
+                                })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                        };
+                        let resp_bytes = resp_val.to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_bytes}",
+                            resp_bytes.len()
+                        );
+                        if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        MockRpc {
+            url: Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock url"),
+            state,
+            receipt_calls,
+            block_calls,
+            max_in_flight,
+            server,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up a real journaled executable with N fee-bump attempts for concurrent reconciliation tests"
+    )]
+    async fn setup_multi_attempt_broadcaster(
+        url: &Url,
+        attempts: usize,
+    ) -> (TempDir, Broadcaster, ExecutableId, Address, Vec<B256>) {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url.clone())]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("erpc cfg");
+        let erpc = ErpcClient::new(cfg).expect("erpc client");
+        let journal =
+            ExecutionJournal::open(dir.path().join("journal.redb")).expect("open journal");
+        let clock = Arc::new(AtomicU64::new(TEST_NOW));
+        let broadcaster =
+            Broadcaster::with_clock(erpc, journal, BroadcastClock::Deterministic(clock))
+                .expect("broadcaster");
+
+        let mut raw_key = [0x42_u8; 32];
+        let signer = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut raw_key).expect("signer"),
+        );
+        let intent_id = IntentId(B256::repeat_byte(0x77));
+        let exe = SealedExecutable {
+            id: ExecutableId(keccak256([u8::try_from(attempts).expect("small attempts")])),
+            step: 0,
+            chain: Chain::Base,
+            envelope: Envelope::Eoa(EoaTx {
+                from: signer.address(),
+                nonce: 9,
+                to: address!("00000000000000000000000000000000000000a1"),
+                value: U256::ZERO,
+                data: Bytes::from_static(&[0x09, 0x5e, 0xa7, 0xb3, 0x2a]),
+            }),
+            bounds: Vec::new(),
+            code_pins: Vec::new(),
+            gas_ceiling: 180_000,
+            deadline: TEST_EXPIRES,
+            verify: Vec::new(),
+            intents: vec![IntentIndex(0)],
+        };
+        let approval = PlanApproval {
+            intent_id,
+            executables: vec![ApprovedExecutable {
+                id: exe.id,
+                gas_ceiling: exe.gas_ceiling,
+            }],
+            fee_ceilings: BTreeMap::from([(
+                Chain::Base,
+                FeeCeiling {
+                    max_fee_per_gas: 100_000_000_000_000,
+                    max_priority_fee_per_gas: 10_000_000_000_000,
+                },
+            )]),
+            cancel_fee_ceilings: BTreeMap::from([(
+                Chain::Base,
+                FeeCeiling {
+                    max_fee_per_gas: 200_000_000_000_000,
+                    max_priority_fee_per_gas: 20_000_000_000_000,
+                },
+            )]),
+            expires_at_unix: TEST_EXPIRES,
+            digest: RunId(B256::repeat_byte(0xa9)),
+        };
+
+        let mut max_fee: u128 = 2_000_000_000;
+        let mut prio_fee: u128 = 1_000_000;
+        let original = sign_eoa_executable(
+            &signer,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: prio_fee,
+            },
+            180_000,
+        )
+        .expect("sign original");
+        let cert = GateCertificate {
+            executable: exe.id,
+            intent: intent_id,
+            plan_block: BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: TEST_NOW.saturating_sub(30),
+            },
+            gate_block: BlockRef {
+                chain: Chain::Base,
+                number: 110,
+                hash: B256::repeat_byte(0x13),
+                parent_hash: B256::repeat_byte(0x11),
+                state_root: B256::repeat_byte(0x14),
+                timestamp: TEST_NOW.saturating_sub(10),
+            },
+            signed_tx_hash: Some(original.tx_hash()),
+            gas_used: 150_000,
+            outcome_digest: B256::repeat_byte(0x0d),
+        };
+        let auth = verify_executable_gate(
+            &approval,
+            &exe,
+            &cert,
+            broadcaster.journal(),
+            TEST_NOW,
+            &original,
+        )
+        .expect("verify initial gate");
+        let mut attempt_hashes_oldest_first = Vec::with_capacity(attempts);
+        attempt_hashes_oldest_first.push(original.tx_hash());
+        let _ = broadcaster
+            .submit_executable(&auth, original)
+            .await
+            .expect("submit original");
+
+        for step in 1..attempts {
+            max_fee = max_fee
+                .saturating_mul(12)
+                .checked_div(10)
+                .unwrap_or(max_fee)
+                .saturating_add(1);
+            prio_fee = prio_fee
+                .saturating_mul(12)
+                .checked_div(10)
+                .unwrap_or(prio_fee)
+                .saturating_add(1);
+            let bumped = sign_eoa_executable(
+                &signer,
+                &exe,
+                &TxFees {
+                    max_fee_per_gas: max_fee,
+                    max_priority_fee_per_gas: prio_fee,
+                },
+                180_000,
+            )
+            .expect("sign bumped");
+            let rep_auth = verify_reprice(
+                &approval,
+                &exe,
+                broadcaster.journal(),
+                TEST_NOW.saturating_add(u64::try_from(step).expect("small step")),
+                &bumped,
+            )
+            .expect("verify reprice");
+            attempt_hashes_oldest_first.push(bumped.tx_hash());
+            let _ = broadcaster
+                .submit_replacement(&rep_auth, bumped)
+                .await
+                .expect("submit replacement");
+        }
+
+        (
+            dir,
+            broadcaster,
+            exe.id,
+            signer.address(),
+            attempt_hashes_oldest_first,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconcile_unconfirmed_entry_confirms_oldest_of_16_attempts_concurrently() {
+        let block_hash = B256::repeat_byte(0xab);
+        let mock = spawn_broadcaster_mock(block_hash).await;
+        let (_dir, broadcaster, executable_id, sender, hashes_oldest_first) =
+            setup_multi_attempt_broadcaster(&mock.url, 16).await;
+        let oldest = *hashes_oldest_first.first().expect("oldest attempt hash");
+
+        {
+            let mut guard = mock.state.lock().await;
+            guard.sender = sender;
+            guard.confirmed_hash = Some(oldest);
+            guard.delay_ms = 15;
+        }
+        mock.receipt_calls.store(0, Ordering::SeqCst);
+        mock.block_calls.store(0, Ordering::SeqCst);
+        mock.max_in_flight.store(0, Ordering::SeqCst);
+
+        let (row_execution_id, tx_idx) = executable_row(executable_id);
+        let outcome = broadcaster
+            .reconcile_journal_entry(row_execution_id, tx_idx, TEST_NOW.saturating_add(60))
+            .await
+            .expect("reconcile oldest of 16 attempts");
+        assert_eq!(
+            outcome,
+            ReconciliationOutcome::Confirmed {
+                tx_hash: oldest,
+                block_hash,
+                block_number: TEST_BLOCK_NUM,
+                evm_succeeded: true,
+                logs: Vec::new(),
+            },
+            "oldest of 16 fee-bump attempts must confirm cleanly"
+        );
+        assert_eq!(
+            mock.receipt_calls.load(Ordering::SeqCst),
+            16,
+            "reconcile must probe all 16 attempts"
+        );
+        assert_eq!(
+            mock.block_calls.load(Ordering::SeqCst),
+            2,
+            "canonical block verification must run strictly once for the matched receipt"
+        );
+        assert!(
+            mock.max_in_flight.load(Ordering::SeqCst) >= 8,
+            "16 attempt receipt probes must execute concurrently in one wave"
+        );
+        let lease = broadcaster
+            .journal()
+            .load_nonce_lease(Chain::Base, sender, 9)
+            .expect("load lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.status,
+            LeaseStatus::ReleasedConfirmed,
+            "confirmed reconciliation must release the nonce lease"
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_no_attempt_has_receipt_enforces_receipt_block_and_error_precedence() {
+        let block_hash = B256::repeat_byte(0xcd);
+        let mock = spawn_broadcaster_mock(block_hash).await;
+        let (_dir, broadcaster, executable_id, sender, hashes_oldest_first) =
+            setup_multi_attempt_broadcaster(&mock.url, 4).await;
+        let oldest = *hashes_oldest_first.first().expect("oldest hash");
+        let newest = *hashes_oldest_first.last().expect("newest hash");
+        let (row_execution_id, tx_idx) = executable_row(executable_id);
+        let entry = broadcaster
+            .journal()
+            .load_entry(row_execution_id, tx_idx)
+            .expect("load entry")
+            .expect("entry exists");
+
+        // 1. No receipt on any attempt -> Ok(()).
+        broadcaster
+            .ensure_no_attempt_has_receipt(&entry)
+            .await
+            .expect("no receipts allows resuming");
+
+        // 2. Oldest superseded attempt has canonical receipt -> rejected with JournalTransitionError.
+        {
+            let mut guard = mock.state.lock().await;
+            guard.sender = sender;
+            guard.confirmed_hash = Some(oldest);
+        }
+        let has_receipt = broadcaster
+            .ensure_no_attempt_has_receipt(&entry)
+            .await
+            .expect_err("superseded receipt must block resume");
+        assert!(
+            matches!(has_receipt, ExecError::JournalTransitionError { .. }),
+            "expected JournalTransitionError when older attempt confirmed, got {has_receipt:?}"
+        );
+
+        // 3. Newest attempt errors while oldest attempt has receipt -> RPC error surfaces first!
+        {
+            let mut guard = mock.state.lock().await;
+            guard.error_hash = Some(newest);
+        }
+        let err_first = broadcaster
+            .ensure_no_attempt_has_receipt(&entry)
+            .await
+            .expect_err("newest attempt RPC error must surface before older attempt receipt");
+        assert!(
+            matches!(err_first, ExecError::Rpc(_)),
+            "expected ExecError::Rpc from newest attempt error, got {err_first:?}"
+        );
+        mock.server.abort();
+    }
 }
