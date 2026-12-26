@@ -5251,40 +5251,257 @@ fn step_index(current: usize, len: usize, delta: i8) -> usize {
 }
 
 fn synthesize_history_csv(address: &str, points: &[hpm_app_core::HistoryPointView]) -> String {
-    let mut csv = String::from("address,date_utc,mark_raw,realizable_raw,exit_gap_bps\r\n");
+    const CSV_HEADER: &str = "address,date_utc,mark_raw,realizable_raw,exit_gap_bps\r\n";
+    let per_row_est = address.len().saturating_add(48);
+    let mut csv = String::with_capacity(
+        CSV_HEADER
+            .len()
+            .saturating_add(points.len().saturating_mul(per_row_est)),
+    );
+    csv.push_str(CSV_HEADER);
     for pt in points {
-        let mark = pt.mark_raw.map_or_else(String::new, |v| v.to_string());
-        let real = pt
-            .realizable_raw
-            .map_or_else(String::new, |v| v.to_string());
-        let gap = pt.exit_gap_bps.map_or_else(String::new, |v| v.to_string());
-        let _ = write!(csv, "{address},{},{mark},{real},{gap}\r\n", pt.date_label);
+        csv.push_str(address);
+        csv.push(',');
+        csv.push_str(&pt.date_label);
+        csv.push(',');
+        if let Some(v) = pt.mark_raw {
+            let _ = write!(csv, "{v}");
+        }
+        csv.push(',');
+        if let Some(v) = pt.realizable_raw {
+            let _ = write!(csv, "{v}");
+        }
+        csv.push(',');
+        if let Some(v) = pt.exit_gap_bps {
+            let _ = write!(csv, "{v}");
+        }
+        csv.push_str("\r\n");
     }
     csv
 }
 
+/// Borrowed point view with fields in exact alphabetical order so direct streaming serialization
+/// matches `serde_json::json!` (`BTreeMap` key order) byte-for-byte with zero intermediate DOM.
+#[derive(serde::Serialize)]
+struct HistoryPointExport<'a> {
+    date_label: &'a str,
+    exit_gap_bps: Option<u32>,
+    mark_display: &'a str,
+    mark_raw: Option<i128>,
+    realizable_display: &'a str,
+    realizable_raw: Option<i128>,
+    timestamp_unix_ms: u64,
+}
+
+struct HistoryPointsExport<'a>(&'a [hpm_app_core::HistoryPointView]);
+
+impl serde::Serialize for HistoryPointsExport<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for pt in self.0 {
+            let view = HistoryPointExport {
+                date_label: pt.date_label.as_str(),
+                exit_gap_bps: pt.exit_gap_bps,
+                mark_display: pt.mark_display.as_str(),
+                mark_raw: pt.mark_raw,
+                realizable_display: pt.realizable_display.as_str(),
+                realizable_raw: pt.realizable_raw,
+                timestamp_unix_ms: pt.timestamp_unix_ms,
+            };
+            seq.serialize_element(&view)?;
+        }
+        seq.end()
+    }
+}
+
+/// Borrowed export payload with keys in exact alphabetical order matching `serde_json::json!`.
+#[derive(serde::Serialize)]
+struct HistoryExportPayload<'a> {
+    address: &'a str,
+    mwr_bps: i64,
+    points: HistoryPointsExport<'a>,
+    snapshot_pin: &'a str,
+    twr_bps: i64,
+    window_days: u16,
+}
+
 fn synthesize_history_json(address: &str, hi: &hpm_app_core::HistorySlice) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "address": address,
-        "window_days": hi.window_days,
-        "snapshot_pin": hi.snapshot_pin_label,
-        "twr_bps": hi.twr_bps,
-        "mwr_bps": hi.mwr_bps,
-        "points": hi.points,
-    }))
-    .unwrap_or_default()
+    let payload = HistoryExportPayload {
+        address,
+        mwr_bps: hi.mwr_bps,
+        points: HistoryPointsExport(&hi.points),
+        snapshot_pin: hi.snapshot_pin_label.as_str(),
+        twr_bps: hi.twr_bps,
+        window_days: hi.window_days,
+    };
+    serde_json::to_string_pretty(&payload).unwrap_or_default()
 }
 
 fn sanitize_id_segment(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c.to_ascii_lowercase()
+    if raw.is_empty() {
+        return "item".to_owned();
+    }
+    let mut s = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            s.push(c.to_ascii_lowercase());
+        } else {
+            s.push('-');
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod history_export_parity_tests {
+    use std::fmt::Write as _;
+
+    use hpm_app_core::{HistoryPointView, HistoryQueryStatus, HistorySlice};
+
+    use super::{sanitize_id_segment, synthesize_history_csv, synthesize_history_json};
+
+    fn reference_csv(address: &str, points: &[HistoryPointView]) -> String {
+        let mut csv = String::from("address,date_utc,mark_raw,realizable_raw,exit_gap_bps\r\n");
+        for pt in points {
+            let mark = pt.mark_raw.map_or_else(String::new, |v| v.to_string());
+            let real = pt
+                .realizable_raw
+                .map_or_else(String::new, |v| v.to_string());
+            let gap = pt.exit_gap_bps.map_or_else(String::new, |v| v.to_string());
+            let _ = write!(csv, "{address},{},{mark},{real},{gap}\r\n", pt.date_label);
+        }
+        csv
+    }
+
+    fn reference_json(address: &str, hi: &HistorySlice) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "address": address,
+            "window_days": hi.window_days,
+            "snapshot_pin": hi.snapshot_pin_label,
+            "twr_bps": hi.twr_bps,
+            "mwr_bps": hi.mwr_bps,
+            "points": hi.points,
+        }))
+        .unwrap_or_default()
+    }
+
+    fn make_history_slice(points: Vec<HistoryPointView>) -> HistorySlice {
+        HistorySlice {
+            queried_address: "0x0000000000000000000000000000000000000001".to_owned(),
+            completed_address: Some("0x0000000000000000000000000000000000000001".to_owned()),
+            query_status: HistoryQueryStatus::Loaded,
+            is_fixture_data: true,
+            window_days: 90,
+            backfill_completed: 3,
+            backfill_total: 3,
+            twr_bps: -412,
+            twr_display: "\u{2212}4.12%".to_owned(),
+            mwr_bps: 1285,
+            mwr_display: "+12.85%".to_owned(),
+            snapshot_pin_label: "base#54218400 \"pin\" \\ \n €".to_owned(),
+            points,
+            selected_point_index: None,
+            export_ready: true,
+        }
+    }
+
+    #[test]
+    fn history_csv_and_json_match_reference_byte_for_byte_with_special_chars_and_gaps() {
+        let mut points = vec![
+            HistoryPointView {
+                timestamp_unix_ms: 1_700_000_000_000,
+                date_label: "2026-11-28, \"quoted\"\n\\line".to_owned(),
+                mark_raw: Some(-123_456_789_012_345_i128),
+                realizable_raw: Some(0),
+                mark_display: "\u{2212}1,234.56 USDC \"mark\" \\ \n 日本語".to_owned(),
+                realizable_display: "0.00 €".to_owned(),
+                exit_gap_bps: Some(0),
+            },
+            HistoryPointView {
+                timestamp_unix_ms: 1_700_086_400_000,
+                date_label: "2026-11-29".to_owned(),
+                mark_raw: None,
+                realizable_raw: None,
+                mark_display: "Unpriced".to_owned(),
+                realizable_display: "Unpriced".to_owned(),
+                exit_gap_bps: None,
+            },
+        ];
+        for idx in 0..1_024_u64 {
+            let signed = i128::from(idx) * 1_000_000 - 500_000_000;
+            points.push(HistoryPointView {
+                timestamp_unix_ms: 1_700_100_000_000 + idx * 3_600_000,
+                date_label: format!("2026-12-{idx:04}"),
+                mark_raw: Some(signed),
+                realizable_raw: Some(signed - 4_200),
+                mark_display: format!("{signed} USDC"),
+                realizable_display: format!("{} USDC", signed - 4_200),
+                exit_gap_bps: u32::try_from(idx % 250).ok(),
+            });
+        }
+
+        let hi = make_history_slice(points);
+        let addr = "0xAbC,\"quote\"\\\n日本語";
+
+        assert_eq!(
+            synthesize_history_csv(addr, &hi.points),
+            reference_csv(addr, &hi.points)
+        );
+        assert_eq!(
+            synthesize_history_json(addr, &hi),
+            reference_json(addr, &hi)
+        );
+
+        let empty = make_history_slice(Vec::new());
+        assert_eq!(
+            synthesize_history_csv("0x01", &empty.points),
+            reference_csv("0x01", &empty.points)
+        );
+        assert_eq!(
+            synthesize_history_json("0x01", &empty),
+            reference_json("0x01", &empty)
+        );
+
+        // Full 128-bit wei values beyond i64 range serialize cleanly without Value DOM panic.
+        let wide_i128 = make_history_slice(vec![HistoryPointView {
+            timestamp_unix_ms: 1_700_000_000_000,
+            date_label: "2026-11-30".to_owned(),
+            mark_raw: Some(-123_456_789_012_345_678_901_234_567_890_i128),
+            realizable_raw: Some(987_654_321_098_765_432_109_876_543_210_i128),
+            mark_display: "wide".to_owned(),
+            realizable_display: "wide".to_owned(),
+            exit_gap_bps: Some(12),
+        }]);
+        let wide_json = synthesize_history_json("0x01", &wide_i128);
+        assert!(wide_json.contains("-123456789012345678901234567890"));
+        assert!(wide_json.contains("987654321098765432109876543210"));
+        assert_eq!(
+            synthesize_history_csv("0x01", &wide_i128.points),
+            reference_csv("0x01", &wide_i128.points)
+        );
+    }
+
+    #[test]
+    fn sanitize_id_segment_matches_reference() {
+        for raw in ["", "A_b-9", "Hello World!", "0xDEAD/beef:1", "日本語_OK"] {
+            let expected_raw: String = raw
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let expected = if expected_raw.is_empty() {
+                "item".to_owned()
             } else {
-                '-'
-            }
-        })
-        .collect();
-    if s.is_empty() { "item".to_owned() } else { s }
+                expected_raw
+            };
+            assert_eq!(sanitize_id_segment(raw), expected);
+        }
+    }
 }
