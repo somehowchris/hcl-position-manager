@@ -75,7 +75,8 @@ use crate::link::{
     LinkError, NodeLink, NodeMethod, Retirement, decode, listener_inspection_available,
 };
 use crate::node::{
-    AnvilLaunchConfig, ForkSource, Frozen, NodeProcess, PinnedForkBlock, Stopped, lost_port_race,
+    AnvilLaunchConfig, ForkSource, Frozen, NodeProcess, PinnedForkBlock, PollBackoff, Stopped,
+    lost_port_race,
 };
 use crate::pins::NodeExecutable;
 use crate::writes::{ChainWrites, WritePermit, WriteRefusal, WriteTurn, submit};
@@ -88,6 +89,12 @@ const PORT_ATTEMPTS: u8 = 5;
 /// Funding transactions use it too (design §11.3): node estimates for router swaps came out too
 /// low in the DS-0 spike, and a low estimate fails as out of gas.
 pub const PROOF_TX_GAS_LIMIT: u64 = 5_000_000;
+
+/// Maximum polling interval when waiting for a transaction receipt.
+const RECEIPT_POLL_CAP_MS: u64 = 25;
+
+/// Maximum polling interval when waiting for node startup readiness.
+const READY_POLL_CAP_MS: u64 = 20;
 
 /// How long the harness waits for a receipt from a node without an upstream.
 const LOCAL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -798,6 +805,7 @@ impl EphemeralAnvilHarness {
     ) -> Result<TransactionReceipt, ForkProofError> {
         self.writes.require_usable()?;
         let start = Instant::now();
+        let mut backoff = PollBackoff::new(1, RECEIPT_POLL_CAP_MS);
         loop {
             let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
@@ -828,7 +836,7 @@ impl EphemeralAnvilHarness {
                     detail: format!("timed out waiting for receipt of tx {tx_hash}"),
                 });
             };
-            tokio::time::sleep(Duration::from_millis(25).min(sleep_rem)).await;
+            tokio::time::sleep(backoff.next_delay(sleep_rem)).await;
         }
     }
 
@@ -1422,7 +1430,13 @@ impl EphemeralAnvilHarness {
     ) -> Result<Readiness, ForkProofError> {
         let start = Instant::now();
         let reserved = format!("127.0.0.1:{port}");
+        let mut ready_backoff = PollBackoff::new(1, READY_POLL_CAP_MS);
         loop {
+            // Register Notify waiter BEFORE checking exit_status/listening_on so no wakeup
+            // from drain_stdout can be lost between the check and await.
+            let notified = self.node.listening_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(status) = self.node.exit_status()? {
                 return self.exited_early(status);
             }
@@ -1439,16 +1453,21 @@ impl EphemeralAnvilHarness {
                     ),
                 });
             }
-            if start.elapsed() >= timeout {
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
                 return Err(ForkProofError::Timeout {
                     detail: format!(
                         "ephemeral anvil pid {} did not report listening on {reserved} within {timeout:?}",
                         self.node.pid()
                     ),
                 });
+            };
+            tokio::select! {
+                biased;
+                () = notified => {}
+                () = tokio::time::sleep(ready_backoff.next_delay(remaining)) => {}
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let mut head_backoff = PollBackoff::new(1, READY_POLL_CAP_MS);
         loop {
             let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
                 if let Some(status) = self.node.exit_status()? {
@@ -1485,7 +1504,7 @@ impl EphemeralAnvilHarness {
                     ),
                 });
             };
-            tokio::time::sleep(Duration::from_millis(20).min(sleep_rem)).await;
+            tokio::time::sleep(head_backoff.next_delay(sleep_rem)).await;
         }
     }
 
@@ -3052,6 +3071,47 @@ mod tests {
                 }
             ),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_until_ready_aborts_on_early_exit_and_honors_short_timeout() {
+        // 1. Immediate non-zero exit wakes via Notify EOF instead of waiting for startup_timeout.
+        let (_dir1, mut cfg1) = scripted_node("#!/bin/sh\necho 'boom' >&2\nexit 7\n");
+        cfg1.startup_timeout = Duration::from_secs(5);
+        let exe1 = Arc::new(cfg1.node.qualify().unwrap());
+        let port1 = reserve_loopback_port().unwrap();
+        let started = Instant::now();
+        let err1 = EphemeralAnvilHarness::launch(&cfg1, &exe1, port1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err1, ForkProofError::AnvilProcess { ref detail } if detail.contains("boom")),
+            "expected early-exit AnvilProcess error with stderr, got {err1:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "early exit should abort promptly via Notify, took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Silent child strictly honors a short startup_timeout without overshooting.
+        let (_dir2, mut cfg2) = scripted_node("#!/bin/sh\nexec sleep 5\n");
+        cfg2.startup_timeout = Duration::from_millis(80);
+        let exe2 = Arc::new(cfg2.node.qualify().unwrap());
+        let port2 = reserve_loopback_port().unwrap();
+        let timeout_start = Instant::now();
+        let err2 = EphemeralAnvilHarness::launch(&cfg2, &exe2, port2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, ForkProofError::Timeout { .. }),
+            "expected Timeout for silent child, got {err2:?}"
+        );
+        assert!(
+            timeout_start.elapsed() < Duration::from_secs(2),
+            "short startup_timeout should return promptly, took {:?}",
+            timeout_start.elapsed()
         );
     }
 }
