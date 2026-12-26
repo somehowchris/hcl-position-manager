@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use alloy_sol_types::SolCall;
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::{AssetId, ProtocolArchetype};
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, PostConditionCommitment};
 use hpm_kernel::{BPS_DENOMINATOR, Rounding, checked_mul_div_u256};
@@ -641,6 +642,188 @@ fn lookup_pre_execution_balance(
     }
 }
 
+/// Fast-path cutoff for `FC-10` guard coverage checks: small bundles (`<= 8` expected outputs /
+/// health probes or decoded checks) use zero-allocation linear scans; larger multi-leg batches
+/// pre-index checks in `O(C)` for `O(E + C)` verification.
+const FC10_INDEX_THRESHOLD: usize = 8;
+
+struct DeltaIndex {
+    heads: HashMap<(Address, Address), usize>,
+    nodes: Vec<(U256, U256, usize)>,
+}
+
+/// Pre-indexed view over [`DecodedGuardCall`] output checks for `O(1)` amortized coverage queries
+/// when both `expected_outputs` and the corresponding guard check slice exceed
+/// [`FC10_INDEX_THRESHOLD`].
+struct GuardOutputIndex {
+    max_floor: Option<HashMap<(Address, Address), U256>>,
+    deltas: Option<DeltaIndex>,
+    max_snap_inc: Option<HashMap<(Address, Address), U256>>,
+}
+
+impl GuardOutputIndex {
+    fn build(decoded: &DecodedGuardCall, expected_count: usize) -> Self {
+        let max_floor = (expected_count > FC10_INDEX_THRESHOLD
+            && decoded.balance_floors.len() > FC10_INDEX_THRESHOLD)
+            .then(|| {
+                let mut map: HashMap<(Address, Address), U256> =
+                    HashMap::with_capacity(decoded.balance_floors.len());
+                for &(tok, acct, min_bal) in &decoded.balance_floors {
+                    if !min_bal.is_zero() {
+                        map.entry((tok, acct))
+                            .and_modify(|prev| {
+                                if min_bal > *prev {
+                                    *prev = min_bal;
+                                }
+                            })
+                            .or_insert(min_bal);
+                    }
+                }
+                map
+            });
+
+        let deltas = (expected_count > FC10_INDEX_THRESHOLD
+            && decoded.balance_deltas.len() > FC10_INDEX_THRESHOLD)
+            .then(|| {
+                let mut heads: HashMap<(Address, Address), usize> =
+                    HashMap::with_capacity(decoded.balance_deltas.len());
+                let mut nodes: Vec<(U256, U256, usize)> =
+                    Vec::with_capacity(decoded.balance_deltas.len());
+                for &(tok, acct, baseline, min_inc, max_dec) in &decoded.balance_deltas {
+                    if max_dec.is_zero()
+                        && !min_inc.is_zero()
+                        && let Some(bound) = baseline.checked_add(min_inc)
+                    {
+                        let node_idx = nodes.len();
+                        let prev = heads.insert((tok, acct), node_idx).unwrap_or(usize::MAX);
+                        nodes.push((baseline, bound, prev));
+                    }
+                }
+                DeltaIndex { heads, nodes }
+            });
+
+        let max_snap_inc = (expected_count > FC10_INDEX_THRESHOLD
+            && decoded.snapshot_balance_deltas.len() > FC10_INDEX_THRESHOLD)
+            .then(|| {
+                let mut map: HashMap<(Address, Address), U256> =
+                    HashMap::with_capacity(decoded.snapshot_balance_deltas.len());
+                for &(tok, acct, min_inc, max_dec) in &decoded.snapshot_balance_deltas {
+                    if max_dec.is_zero() && !min_inc.is_zero() {
+                        map.entry((tok, acct))
+                            .and_modify(|prev| {
+                                if min_inc > *prev {
+                                    *prev = min_inc;
+                                }
+                            })
+                            .or_insert(min_inc);
+                    }
+                }
+                map
+            });
+
+        Self {
+            max_floor,
+            deltas,
+            max_snap_inc,
+        }
+    }
+
+    fn floor_covers(
+        &self,
+        decoded: &DecodedGuardCall,
+        token_addr: Address,
+        recipient: Address,
+        required_post: U256,
+    ) -> bool {
+        self.max_floor.as_ref().map_or_else(
+            || {
+                decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
+                    tok == token_addr
+                        && acct == recipient
+                        && !min_bal.is_zero()
+                        && min_bal >= required_post
+                })
+            },
+            |map| {
+                map.get(&(token_addr, recipient))
+                    .is_some_and(|&max_bal| max_bal >= required_post)
+            },
+        )
+    }
+
+    fn delta_covers(
+        &self,
+        decoded: &DecodedGuardCall,
+        token_addr: Address,
+        recipient: Address,
+        pre_balance: U256,
+        required_post: U256,
+    ) -> bool {
+        self.deltas.as_ref().map_or_else(
+            || {
+                decoded
+                    .balance_deltas
+                    .iter()
+                    .any(|&(tok, acct, baseline, min_inc, max_dec)| {
+                        tok == token_addr
+                            && acct == recipient
+                            && max_dec.is_zero()
+                            && !min_inc.is_zero()
+                            && baseline >= pre_balance
+                            && baseline
+                                .checked_add(min_inc)
+                                .is_some_and(|bound| bound >= required_post)
+                    })
+            },
+            |delta_idx| {
+                let mut cur = delta_idx
+                    .heads
+                    .get(&(token_addr, recipient))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                while let Some(&(baseline, bound, next)) = delta_idx.nodes.get(cur) {
+                    if baseline >= pre_balance && bound >= required_post {
+                        return true;
+                    }
+                    cur = next;
+                }
+                false
+            },
+        )
+    }
+
+    fn snapshot_delta_covers(
+        &self,
+        decoded: &DecodedGuardCall,
+        valid_snapshots: &BTreeSet<(Address, Address)>,
+        token_addr: Address,
+        recipient: Address,
+        min_gain: U256,
+    ) -> bool {
+        if !valid_snapshots.contains(&(token_addr, recipient)) {
+            return false;
+        }
+        self.max_snap_inc.as_ref().map_or_else(
+            || {
+                decoded
+                    .snapshot_balance_deltas
+                    .iter()
+                    .any(|&(tok, acct, min_inc, max_dec)| {
+                        tok == token_addr
+                            && acct == recipient
+                            && max_dec.is_zero()
+                            && !min_inc.is_zero()
+                            && min_inc >= min_gain
+                    })
+            },
+            |map| {
+                map.get(&(token_addr, recipient))
+                    .is_some_and(|&max_inc| max_inc >= min_gain)
+            },
+        )
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal FC-10 helper reconciling expected outputs and health probes against decoded guard calls"
@@ -658,6 +841,7 @@ fn verify_guard_coverage(
     let block_hash = req.header.block_hash;
     let slip_num = U256::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
     let bps_den = U256::from(BPS_DENOMINATOR);
+    let output_index = GuardOutputIndex::build(decoded, req.expected_outputs.len());
     for exp in &req.expected_outputs {
         let token_addr = asset_to_guard_token_address(exp.asset);
         let min_gain = checked_mul_div_u256(
@@ -689,38 +873,22 @@ fn verify_guard_coverage(
             ));
             continue;
         };
-        let floor_covers = decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
-            tok == token_addr
-                && acct == exp.recipient
-                && !min_bal.is_zero()
-                && min_bal >= required_post
-        });
-        let delta_covers =
-            decoded
-                .balance_deltas
-                .iter()
-                .any(|&(tok, acct, baseline, min_inc, max_dec)| {
-                    tok == token_addr
-                        && acct == exp.recipient
-                        && max_dec.is_zero()
-                        && !min_inc.is_zero()
-                        && baseline >= pre_balance
-                        && baseline
-                            .checked_add(min_inc)
-                            .is_some_and(|bound| bound >= required_post)
-                });
-        let snapshot_delta_covers = valid_snapshots.contains(&(token_addr, exp.recipient))
-            && decoded
-                .snapshot_balance_deltas
-                .iter()
-                .any(|&(tok, acct, min_inc, max_dec)| {
-                    tok == token_addr
-                        && acct == exp.recipient
-                        && max_dec.is_zero()
-                        && !min_inc.is_zero()
-                        && min_inc >= min_gain
-                });
-        if !floor_covers && !delta_covers && !snapshot_delta_covers {
+        let covered = output_index.floor_covers(decoded, token_addr, exp.recipient, required_post)
+            || output_index.delta_covers(
+                decoded,
+                token_addr,
+                exp.recipient,
+                pre_balance,
+                required_post,
+            )
+            || output_index.snapshot_delta_covers(
+                decoded,
+                valid_snapshots,
+                token_addr,
+                exp.recipient,
+                min_gain,
+            );
+        if !covered {
             failures.push(format!(
                 "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
                 exp.asset, exp.recipient
@@ -743,12 +911,51 @@ fn verify_guard_health_coverage(
         .max(req.mandate.health.intermediate_floor_bps());
     let required_hf_wad =
         U256::from(final_floor_bps).saturating_mul(U256::from(100_000_000_000_000u64));
+
+    let probe_count = req.health_probes.len();
+    let max_aave_hf = (probe_count > FC10_INDEX_THRESHOLD
+        && decoded.aave_checks.len() > FC10_INDEX_THRESHOLD)
+        .then(|| {
+            let mut map: HashMap<(Address, Address), U256> =
+                HashMap::with_capacity(decoded.aave_checks.len());
+            for &(pool, account, min_hf) in &decoded.aave_checks {
+                map.entry((pool, account))
+                    .and_modify(|prev| {
+                        if min_hf > *prev {
+                            *prev = min_hf;
+                        }
+                    })
+                    .or_insert(min_hf);
+            }
+            map
+        });
+    let valid_compound = (probe_count > FC10_INDEX_THRESHOLD
+        && decoded.compound_checks.len() > FC10_INDEX_THRESHOLD)
+        .then(|| {
+            let mut set: HashSet<(Address, Address)> =
+                HashSet::with_capacity(decoded.compound_checks.len());
+            for &(comptroller, account, max_sf) in &decoded.compound_checks {
+                if max_sf.is_zero() {
+                    set.insert((comptroller, account));
+                }
+            }
+            set
+        });
+
     for probe in &req.health_probes {
         match probe {
             ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
-                let covered = decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
-                    p == *pool && a == *account && min_hf >= required_hf_wad
-                });
+                let covered = max_aave_hf.as_ref().map_or_else(
+                    || {
+                        decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
+                            p == *pool && a == *account && min_hf >= required_hf_wad
+                        })
+                    },
+                    |map| {
+                        map.get(&(*pool, *account))
+                            .is_some_and(|&min_hf| min_hf >= required_hf_wad)
+                    },
+                );
                 if !covered {
                     failures.push(format!(
                         "FC-10: executed guard lacks AaveHealthCheck for pool {pool} account {account} with minHealthFactor >= {required_hf_wad} ({final_floor_bps} bps)"
@@ -760,10 +967,14 @@ fn verify_guard_health_coverage(
                 account,
                 ..
             } => {
-                let covered = decoded
-                    .compound_checks
-                    .iter()
-                    .any(|&(c, a, max_sf)| c == *comptroller && a == *account && max_sf.is_zero());
+                let covered = valid_compound.as_ref().map_or_else(
+                    || {
+                        decoded.compound_checks.iter().any(|&(c, a, max_sf)| {
+                            c == *comptroller && a == *account && max_sf.is_zero()
+                        })
+                    },
+                    |set| set.contains(&(*comptroller, *account)),
+                );
                 if !covered {
                     failures.push(format!(
                         "FC-10: executed guard lacks CompoundLiquidityCheck (maxShortfall == 0) for comptroller {comptroller} account {account}"
@@ -1256,5 +1467,432 @@ source_repo = "test"
         let valid = collect_valid_preceding_snapshots(&frames, 7, guard_frame, GUARD, GUARD_HASH);
         assert!(valid.contains(&(token_a, account)));
         assert!(!valid.contains(&(token_b, account)));
+    }
+
+    fn synthetic_addr(seed: u64) -> Address {
+        let mut bytes = [0u8; 20];
+        if let Some(slot) = bytes.get_mut(12..20) {
+            slot.copy_from_slice(&seed.to_be_bytes());
+        }
+        Address::from(bytes)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exact linear reference oracle mirroring e892d2de verify_guard_coverage + verify_guard_health_coverage"
+    )]
+    fn reference_verify_guard_coverage(
+        decoded: &super::DecodedGuardCall,
+        valid_snapshots: &std::collections::BTreeSet<(Address, Address)>,
+        req: &super::SimulationRequest<'_>,
+        observed: &super::ObservedStates,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        let slip_num = alloy_primitives::U256::from(
+            hpm_kernel::BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()),
+        );
+        let bps_den = alloy_primitives::U256::from(hpm_kernel::BPS_DENOMINATOR);
+        for exp in &req.expected_outputs {
+            let token_addr = super::asset_to_guard_token_address(exp.asset);
+            let min_gain = hpm_kernel::checked_mul_div_u256(
+                *alloy_primitives::U256::from(exp.expected_output).as_limbs(),
+                *slip_num.as_limbs(),
+                *bps_den.as_limbs(),
+                hpm_kernel::Rounding::Down,
+            )
+            .map_or(
+                alloy_primitives::U256::MAX,
+                alloy_primitives::U256::from_limbs,
+            );
+            let pre_balance = match exp.asset.kind {
+                hpm_domain::AssetKind::Native => observed
+                    .pre
+                    .eth
+                    .get(&exp.recipient)
+                    .copied()
+                    .unwrap_or(alloy_primitives::U256::ZERO),
+                hpm_domain::AssetKind::Erc20(token) => observed
+                    .pre
+                    .erc20
+                    .get(&super::TrackedBalanceQuery {
+                        account: exp.recipient,
+                        token,
+                    })
+                    .copied()
+                    .unwrap_or(alloy_primitives::U256::ZERO),
+            };
+            let Some(required_post) = pre_balance.checked_add(min_gain) else {
+                failures.push(format!(
+                    "FC-10: pre_balance + min_gain overflows U256 for asset {} on recipient {}",
+                    exp.asset, exp.recipient
+                ));
+                continue;
+            };
+            let floor_covers = decoded.balance_floors.iter().any(|&(tok, acct, min_bal)| {
+                tok == token_addr
+                    && acct == exp.recipient
+                    && !min_bal.is_zero()
+                    && min_bal >= required_post
+            });
+            let delta_covers =
+                decoded
+                    .balance_deltas
+                    .iter()
+                    .any(|&(tok, acct, baseline, min_inc, max_dec)| {
+                        tok == token_addr
+                            && acct == exp.recipient
+                            && max_dec.is_zero()
+                            && !min_inc.is_zero()
+                            && baseline >= pre_balance
+                            && baseline
+                                .checked_add(min_inc)
+                                .is_some_and(|bound| bound >= required_post)
+                    });
+            let snapshot_delta_covers = valid_snapshots.contains(&(token_addr, exp.recipient))
+                && decoded
+                    .snapshot_balance_deltas
+                    .iter()
+                    .any(|&(tok, acct, min_inc, max_dec)| {
+                        tok == token_addr
+                            && acct == exp.recipient
+                            && max_dec.is_zero()
+                            && !min_inc.is_zero()
+                            && min_inc >= min_gain
+                    });
+            if !floor_covers && !delta_covers && !snapshot_delta_covers {
+                failures.push(format!(
+                    "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
+                    exp.asset, exp.recipient
+                ));
+            }
+        }
+        let final_floor_bps = req
+            .mandate
+            .health
+            .target_bps()
+            .saturating_sub(req.mandate.health.tolerance_bps())
+            .max(req.mandate.health.intermediate_floor_bps());
+        let required_hf_wad = alloy_primitives::U256::from(final_floor_bps)
+            .saturating_mul(alloy_primitives::U256::from(100_000_000_000_000u64));
+        for probe in &req.health_probes {
+            match probe {
+                super::ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
+                    let covered = decoded.aave_checks.iter().any(|&(p, a, min_hf)| {
+                        p == *pool && a == *account && min_hf >= required_hf_wad
+                    });
+                    if !covered {
+                        failures.push(format!(
+                            "FC-10: executed guard lacks AaveHealthCheck for pool {pool} account {account} with minHealthFactor >= {required_hf_wad} ({final_floor_bps} bps)"
+                        ));
+                    }
+                }
+                super::ProtocolHealthProbe::CompoundV2 {
+                    comptroller,
+                    account,
+                    ..
+                } => {
+                    let covered = decoded.compound_checks.iter().any(|&(c, a, max_sf)| {
+                        c == *comptroller && a == *account && max_sf.is_zero()
+                    });
+                    if !covered {
+                        failures.push(format!(
+                            "FC-10: executed guard lacks CompoundLiquidityCheck (maxShortfall == 0) for comptroller {comptroller} account {account}"
+                        ));
+                    }
+                }
+            }
+        }
+        failures
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test across fast-path (<=8), threshold (9), edge predicates, and stress (200) inputs"
+    )]
+    fn verify_guard_coverage_and_health_matches_reference_across_thresholds_and_edge_cases() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use alloy_primitives::U256;
+        use hpm_domain::{
+            AssetId, BorrowAuthority, Bps, HealthBand, MandateMode, MetamorphicPolicy, PlanId,
+            ProtocolId, RawCalldataPolicy, RiskMandate,
+        };
+        use hpm_rpc::SnapshotHeader;
+
+        use crate::chain_rules::{BaseL1FeeConfig, ChainSimulator, SimulationBlockMode};
+        use crate::db::{
+            OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy,
+        };
+        use crate::guards::ExpectedOutputCheck;
+        use crate::pipeline::observe::{LazyPreViewSession, ObservedState, ObservedStates};
+        use crate::pipeline::request::{
+            PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement, SimulationRequest,
+            TrackedBalanceQuery,
+        };
+
+        let hdr = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 22_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_800_000_000,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x77)),
+        };
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(hdr),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let chain_sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("chain_sim");
+
+        for count in [0usize, 1, 4, 8, 9, 32, 200] {
+            let mut pre_eth = BTreeMap::new();
+            let mut pre_erc20 = BTreeMap::new();
+            let mut expected_outputs = Vec::with_capacity(count);
+            let mut valid_snapshots = BTreeSet::new();
+            let mut balance_floors = Vec::new();
+            let mut balance_deltas = Vec::new();
+            let mut snapshot_balance_deltas = Vec::new();
+            let mut health_probes = Vec::with_capacity(count);
+            let mut aave_checks = Vec::new();
+            let mut compound_checks = Vec::new();
+
+            for i in 0..count {
+                let id = u64::try_from(i).unwrap_or(0);
+                let recipient = synthetic_addr(id.saturating_add(1));
+                let token = synthetic_addr(id.saturating_add(10_000));
+                let is_native = i.rem_euclid(7) == 0;
+                let asset = if is_native {
+                    AssetId::native(Chain::EthereumMainnet)
+                } else {
+                    AssetId::erc20(Chain::EthereumMainnet, token)
+                };
+                let guard_tok = if is_native { Address::ZERO } else { token };
+
+                let pre_bal = if i.rem_euclid(19) == 18 {
+                    // Triggers checked_add overflow branch.
+                    U256::MAX
+                } else {
+                    U256::from(id.saturating_mul(10).saturating_add(1_000))
+                };
+                if is_native {
+                    pre_eth.insert(recipient, pre_bal);
+                } else {
+                    pre_erc20.insert(
+                        TrackedBalanceQuery {
+                            account: recipient,
+                            token,
+                        },
+                        pre_bal,
+                    );
+                }
+                expected_outputs.push(ExpectedOutputCheck {
+                    asset,
+                    recipient,
+                    expected_output: u128::from(id.saturating_add(500)),
+                    actual_output: u128::from(id.saturating_add(500)),
+                });
+
+                match i.rem_euclid(6) {
+                    0 => {
+                        // Vacuous zero floor + valid higher duplicate floor.
+                        balance_floors.push((guard_tok, recipient, U256::ZERO));
+                        balance_floors.push((
+                            guard_tok,
+                            recipient,
+                            pre_bal.saturating_add(U256::from(id.saturating_add(600))),
+                        ));
+                    }
+                    1 => {
+                        // Duplicate floors where max is still below required_post (should fail).
+                        balance_floors.push((guard_tok, recipient, U256::from(1u64)));
+                        balance_floors.push((guard_tok, recipient, pre_bal));
+                    }
+                    2 => {
+                        // Multi-entry balance_deltas for same key: first has higher bound but
+                        // baseline < pre_bal; second overflows; third has max_dec > 0; fourth passes!
+                        balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            pre_bal.saturating_sub(U256::from(1u64)),
+                            U256::from(10_000u64),
+                            U256::ZERO,
+                        ));
+                        balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            U256::MAX,
+                            U256::from(1u64),
+                            U256::ZERO,
+                        ));
+                        balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            pre_bal,
+                            U256::from(10_000u64),
+                            U256::from(1u64),
+                        ));
+                        balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            pre_bal,
+                            U256::from(id.saturating_add(600)),
+                            U256::ZERO,
+                        ));
+                    }
+                    3 => {
+                        // Snapshot delta with valid snapshot + vacuous zero & valid duplicate.
+                        valid_snapshots.insert((guard_tok, recipient));
+                        snapshot_balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            U256::ZERO,
+                            U256::ZERO,
+                        ));
+                        snapshot_balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            U256::from(id.saturating_add(600)),
+                            U256::ZERO,
+                        ));
+                    }
+                    4 => {
+                        // Snapshot delta WITHOUT valid snapshot membership (must fail!).
+                        snapshot_balance_deltas.push((
+                            guard_tok,
+                            recipient,
+                            U256::from(id.saturating_add(600)),
+                            U256::ZERO,
+                        ));
+                    }
+                    _ => {
+                        // Uncovered output (must fail!).
+                    }
+                }
+
+                // Health probes (interleaved Aave V3 and Compound V2).
+                let pool = synthetic_addr(id.saturating_add(50_000));
+                if i.rem_euclid(2) == 0 {
+                    health_probes.push(ProtocolHealthProbe::AaveV3 {
+                        protocol: String::from("aave_v3"),
+                        pool,
+                        account: recipient,
+                    });
+                    // Insert a weak duplicate check first, then a passing one on even/4 cases.
+                    aave_checks.push((pool, recipient, U256::from(1_000_000_000_000_000_000u64)));
+                    if i.rem_euclid(4) == 0 {
+                        aave_checks.push((
+                            pool,
+                            recipient,
+                            U256::from(1_500_000_000_000_000_000u64),
+                        ));
+                    }
+                } else {
+                    health_probes.push(ProtocolHealthProbe::CompoundV2 {
+                        protocol: String::from("moonwell_core"),
+                        comptroller: pool,
+                        account: recipient,
+                    });
+                    // Non-zero shortfall check + zero shortfall on i % 4 == 1.
+                    compound_checks.push((pool, recipient, U256::from(5u64)));
+                    if i.rem_euclid(4) == 1 {
+                        compound_checks.push((pool, recipient, U256::ZERO));
+                    }
+                }
+            }
+
+            let decoded = super::DecodedGuardCall {
+                min_output_check_count: 0,
+                health_check_count: 0,
+                codehash_pin_count: 0,
+                deadline: None,
+                balance_floors,
+                balance_deltas,
+                snapshot_max_spends: Vec::new(),
+                snapshot_balance_deltas,
+                uses_snapshot: !valid_snapshots.is_empty(),
+                aave_checks,
+                compound_checks,
+            };
+            let observed = ObservedStates {
+                pre: ObservedState {
+                    eth: pre_eth,
+                    erc20: pre_erc20,
+                    allowances: BTreeMap::new(),
+                },
+                post: ObservedState {
+                    eth: BTreeMap::new(),
+                    erc20: BTreeMap::new(),
+                    allowances: BTreeMap::new(),
+                },
+            };
+            let req = SimulationRequest {
+                plan_id: PlanId(B256::repeat_byte(0x01)),
+                header: hdr,
+                block_mode: SimulationBlockMode::HistoricalReplay,
+                beneficiary: Address::ZERO,
+                prevrandao: B256::repeat_byte(0x77),
+                base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+                mandate: RiskMandate {
+                    name: String::from("fc10-parity-test"),
+                    chains: BTreeSet::from([Chain::EthereumMainnet]),
+                    protocols: BTreeSet::from([ProtocolId::Weth]),
+                    max_slippage_bps: Bps::new(100).expect("slippage"),
+                    max_drain_bps: Bps::new(1_000).expect("drain"),
+                    health: HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden)
+                        .expect("health"),
+                    mode: MandateMode::Passive,
+                    raw_calldata: RawCalldataPolicy::Allowed,
+                    metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+                },
+                base_currency: AssetId::native(Chain::EthereumMainnet),
+                expected_execution_id: None,
+                postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+                registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
+                registry: None,
+                contract_checks: Vec::new(),
+                tracked_balances: Vec::new(),
+                tracked_allowances: Vec::new(),
+                allowed_spenders: BTreeSet::new(),
+                allowed_recipients: BTreeSet::new(),
+                managed_accounts: BTreeSet::new(),
+                void_return_erc20_allowlist: BTreeSet::new(),
+                expected_safe_module: None,
+                asset_prices: BTreeMap::new(),
+                realizable_unwind_override_base: None,
+                health_readings: Vec::new(),
+                health_probes,
+                expected_outputs,
+                max_call_frames: 128,
+            };
+
+            let mut pre_views = LazyPreViewSession::new(&backend);
+            let mut actual_failures = Vec::new();
+            super::verify_guard_coverage(
+                &decoded,
+                &valid_snapshots,
+                &req,
+                &chain_sim,
+                &mut pre_views,
+                &observed,
+                None,
+                &mut actual_failures,
+            );
+            let expected_failures =
+                reference_verify_guard_coverage(&decoded, &valid_snapshots, &req, &observed);
+            assert_eq!(
+                actual_failures, expected_failures,
+                "FC-10 coverage failure vector mismatch at count={count}"
+            );
+        }
     }
 }

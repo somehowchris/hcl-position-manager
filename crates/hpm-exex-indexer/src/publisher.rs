@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hashbrown::HashSet;
 use hpm_domain::Chain;
 use hpm_exex_core::{
     BulkSendOutcome, DEFAULT_BULK_LANE_CAPACITY, DEFAULT_MAX_HPMX_FRAME_BYTES,
@@ -766,43 +767,35 @@ impl SnapshotPublisher {
 
     fn prune_unpinned_generations(&self) {
         let retained_limit = self.config.retained_generations.max(1);
+        if self.retained_files.lock().len() <= retained_limit {
+            return;
+        }
 
         // Snapshot all protected `.rkyv` paths (active published chains, latest staged disk file,
         // active WAL checkpoint, and last durable `GroupCommit` WAL checkpoint).
-        let mut protected_paths: Vec<PathBuf> = Vec::new();
+        let mut protected_paths: HashSet<PathBuf> =
+            HashSet::with_capacity(self.latest_by_chain.len().saturating_add(3));
         self.latest_by_chain.iter_sync(|_, snap| {
-            protected_paths.push(PathBuf::from(snap.header.rkyv_snapshot_path.as_str()));
+            protected_paths.insert(PathBuf::from(snap.header.rkyv_snapshot_path.as_str()));
             true
         });
         if let Some(last) = self.last_disk.lock().as_ref() {
-            protected_paths.push(PathBuf::from(last.pools.as_str()));
+            protected_paths.insert(PathBuf::from(last.pools.as_str()));
         }
         {
             let pinned = self.pinned_paths.lock();
             if let Some(ref durable) = pinned.durable_checkpoint {
-                protected_paths.push(PathBuf::from(durable.as_path()));
+                protected_paths.insert(PathBuf::from(durable.as_path()));
             }
             if let Some(ref active) = pinned.active_checkpoint {
-                protected_paths.push(PathBuf::from(active.as_path()));
+                protected_paths.insert(PathBuf::from(active.as_path()));
             }
         }
 
-        let mut stale = Vec::new();
-        {
+        let stale = {
             let mut q = self.retained_files.lock();
-            while q.len() > retained_limit {
-                let removable_idx = q
-                    .iter()
-                    .position(|entry| !protected_paths.iter().any(|p| p == &entry.pools));
-                if let Some(idx) = removable_idx {
-                    if let Some(old) = q.remove(idx) {
-                        stale.push(old);
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
+            partition_unpinned_generations(&mut q, &protected_paths, retained_limit)
+        };
         for old in stale {
             let _ = fs::remove_file(&old.pools);
             if let Some(bp) = old.bridges {
@@ -813,6 +806,45 @@ impl SnapshotPublisher {
             }
         }
     }
+}
+
+/// Single-pass `O(N)` partition of `retained` moving up to `retained.len() - retained_limit`
+/// earliest unpinned entries into the returned stale list while preserving exact eviction and
+/// retention ordering (`D1-06`).
+fn partition_unpinned_generations(
+    retained: &mut VecDeque<RetainedGenerationFiles>,
+    protected_paths: &HashSet<PathBuf>,
+    retained_limit: usize,
+) -> Vec<RetainedGenerationFiles> {
+    let initial_len = retained.len();
+    let to_remove = initial_len.saturating_sub(retained_limit);
+    if to_remove == 0 {
+        return Vec::new();
+    }
+
+    let mut stale = Vec::new();
+    let mut kept_count = 0usize;
+    for _ in 0..initial_len {
+        let Some(entry) = retained.pop_front() else {
+            break;
+        };
+        if protected_paths.contains(&entry.pools) {
+            retained.push_back(entry);
+            kept_count = kept_count.saturating_add(1);
+        } else {
+            if stale.is_empty() {
+                stale.reserve_exact(to_remove);
+            }
+            stale.push(entry);
+            if stale.len() == to_remove {
+                break;
+            }
+        }
+    }
+    if kept_count > 0 && kept_count < retained.len() {
+        retained.rotate_right(kept_count);
+    }
+    stale
 }
 
 /// Safe-Rust zero-copy reader verifying `format_version == 8`, BLAKE3 integrity digest, and `rkyv
@@ -1605,5 +1637,112 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+    }
+
+    fn reference_prune_unpinned(
+        q: &mut VecDeque<RetainedGenerationFiles>,
+        protected_paths: &[PathBuf],
+        retained_limit: usize,
+    ) -> Vec<RetainedGenerationFiles> {
+        let mut stale = Vec::new();
+        while q.len() > retained_limit {
+            let removable_idx = q
+                .iter()
+                .position(|entry| !protected_paths.iter().any(|p| p == &entry.pools));
+            if let Some(idx) = removable_idx {
+                if let Some(old) = q.remove(idx) {
+                    stale.push(old);
+                }
+            } else {
+                break;
+            }
+        }
+        stale
+    }
+
+    fn make_retained_entry(gen_id: usize) -> RetainedGenerationFiles {
+        RetainedGenerationFiles {
+            pools: PathBuf::from(format!("/snaps/pools-gen-{gen_id}.rkyv")),
+            bridges: gen_id
+                .is_multiple_of(2)
+                .then(|| PathBuf::from(format!("/snaps/bridges-gen-{gen_id}.rkyv"))),
+            protocols: gen_id
+                .is_multiple_of(3)
+                .then(|| PathBuf::from(format!("/snaps/protocols-gen-{gen_id}.rkyv"))),
+        }
+    }
+
+    fn entry_tuple(e: &RetainedGenerationFiles) -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
+        (e.pools.clone(), e.bridges.clone(), e.protocols.clone())
+    }
+
+    #[test]
+    fn partition_unpinned_generations_matches_reference_across_edge_and_stress_cases() {
+        let cases: Vec<(&str, Vec<usize>, Vec<usize>, usize)> = vec![
+            ("empty", vec![], vec![], 1),
+            ("at-limit", vec![0, 1, 2, 3], vec![1], 4),
+            ("under-limit", vec![0, 1], vec![0], 4),
+            (
+                "all-pinned",
+                vec![0, 1, 2, 3, 4, 5],
+                vec![0, 1, 2, 3, 4, 5],
+                2,
+            ),
+            ("none-pinned", vec![0, 1, 2, 3, 4, 5, 6], vec![], 3),
+            (
+                "front-pinned-early-stop",
+                vec![0, 1, 2, 3, 4, 5, 6, 7],
+                vec![0, 2],
+                5,
+            ),
+            (
+                "back-pinned-and-duplicates",
+                vec![0, 1, 1, 2, 3, 2, 4, 5],
+                vec![2, 5],
+                3,
+            ),
+            (
+                "mostly-pinned-exhaust",
+                (0..16).collect(),
+                (0..14).collect(),
+                2,
+            ),
+            ("normal-24-p4", (0..24).collect(), vec![0, 5, 11, 23], 4),
+            (
+                "stress-2000-p32",
+                (0..2_000).collect(),
+                (0usize..32).map(|k| k.saturating_mul(61)).collect(),
+                4,
+            ),
+        ];
+
+        for (label, ids, pinned_ids, retained_limit) in cases {
+            let mut q_ref: VecDeque<RetainedGenerationFiles> =
+                ids.iter().map(|&id| make_retained_entry(id)).collect();
+            let mut q_fast: VecDeque<RetainedGenerationFiles> =
+                ids.iter().map(|&id| make_retained_entry(id)).collect();
+            let prot_vec: Vec<PathBuf> = pinned_ids
+                .iter()
+                .map(|&id| PathBuf::from(format!("/snaps/pools-gen-{id}.rkyv")))
+                .collect();
+            let prot_set: HashSet<PathBuf> = prot_vec.iter().cloned().collect();
+
+            let stale_ref = reference_prune_unpinned(&mut q_ref, &prot_vec, retained_limit);
+            let stale_fast = partition_unpinned_generations(&mut q_fast, &prot_set, retained_limit);
+
+            let stale_ref_keys: Vec<_> = stale_ref.iter().map(entry_tuple).collect();
+            let stale_fast_keys: Vec<_> = stale_fast.iter().map(entry_tuple).collect();
+            assert_eq!(
+                stale_fast_keys, stale_ref_keys,
+                "stale eviction mismatch for case `{label}`"
+            );
+
+            let kept_ref_keys: Vec<_> = q_ref.iter().map(entry_tuple).collect();
+            let kept_fast_keys: Vec<_> = q_fast.iter().map(entry_tuple).collect();
+            assert_eq!(
+                kept_fast_keys, kept_ref_keys,
+                "retained queue ordering mismatch for case `{label}`"
+            );
+        }
     }
 }

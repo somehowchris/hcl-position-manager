@@ -24,7 +24,8 @@
 //! the same way, including schema-2.0.0 providers (`kind = "provider"`), which import nothing
 //! (DD-33).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -355,42 +356,81 @@ fn plan(tree: &Tree) -> Result<Vec<Rewrite>, PinError> {
 /// Every module, ordered so that each comes after all modules it imports; ties are broken by path,
 /// so the order is deterministic.
 fn dependency_order(modules: &BTreeMap<String, Module>) -> Result<Vec<(&str, &Module)>, PinError> {
-    let mut pending: BTreeMap<&str, (&Module, BTreeSet<&str>)> = BTreeMap::new();
-    for (path, module) in modules {
-        let mut deps = BTreeSet::new();
+    let n = modules.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    let entries: Vec<(&str, &Module)> = modules
+        .iter()
+        .map(|(path, module)| (path.as_str(), module))
+        .collect();
+    let mut path_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (idx, &(path, _)) in entries.iter().enumerate() {
+        path_to_idx.insert(path, idx);
+    }
+    let total_imports: usize = entries.iter().map(|(_, module)| module.imports.len()).sum();
+
+    let mut in_degree = vec![0usize; n];
+    let mut dep_head = vec![usize::MAX; n];
+    let mut dep_edges: Vec<(usize, usize)> = Vec::with_capacity(total_imports);
+
+    for (idx, &(path, module)) in entries.iter().enumerate() {
         for pin in &module.imports {
-            let Some((dep, _)) = modules.get_key_value(pin.source.as_str()) else {
+            let Some(&dep_idx) = path_to_idx.get(pin.source.as_str()) else {
                 return Err(PinError::Import {
-                    path: path.clone(),
+                    path: String::from(path),
                     detail: format!(
                         "imports `{}`, which {MANIFEST_PATH} does not list",
                         pin.source
                     ),
                 });
             };
-            deps.insert(dep.as_str());
+            let edge_idx = dep_edges.len();
+            if let Some(head) = dep_head.get_mut(dep_idx) {
+                dep_edges.push((idx, *head));
+                *head = edge_idx;
+            }
+            if let Some(deg) = in_degree.get_mut(idx) {
+                *deg = deg.saturating_add(1);
+            }
         }
-        pending.insert(path.as_str(), (module, deps));
     }
 
-    let mut order = Vec::with_capacity(pending.len());
-    while let Some(next) = pending
-        .iter()
-        .find_map(|(path, (_, deps))| deps.is_empty().then_some(*path))
-    {
-        if let Some((module, _)) = pending.remove(next) {
-            order.push((next, module));
-        }
-        for (_, deps) in pending.values_mut() {
-            deps.remove(next);
+    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(idx));
         }
     }
-    if pending.is_empty() {
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(next)) = ready.pop() {
+        if let Some(&entry) = entries.get(next) {
+            order.push(entry);
+        }
+        let mut edge_idx = dep_head.get(next).copied().unwrap_or(usize::MAX);
+        while let Some(&(dependent, next_edge)) = dep_edges.get(edge_idx) {
+            if let Some(deg) = in_degree.get_mut(dependent) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    ready.push(Reverse(dependent));
+                }
+            }
+            edge_idx = next_edge;
+        }
+    }
+
+    if order.len() == n {
         Ok(order)
     } else {
-        Err(PinError::Cycle(
-            pending.keys().map(|path| String::from(*path)).collect(),
-        ))
+        let cycle = entries
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| in_degree.get(idx).is_some_and(|&deg| deg > 0))
+            .map(|(_, &(path, _))| String::from(path))
+            .collect();
+        Err(PinError::Cycle(cycle))
     }
 }
 
@@ -1294,5 +1334,171 @@ mod tests {
         let root = manifest_dir.parent().unwrap_or(&manifest_dir);
         let summary = pin(root, Mode::Check);
         assert!(summary.is_ok(), "protocols pin --check failed: {summary:?}");
+    }
+
+    fn reference_dependency_order(
+        modules: &std::collections::BTreeMap<String, super::Module>,
+    ) -> Result<Vec<String>, String> {
+        let mut pending: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+            std::collections::BTreeMap::new();
+        for (path, module) in modules {
+            let mut deps = std::collections::BTreeSet::new();
+            for pin in &module.imports {
+                let Some((dep, _)) = modules.get_key_value(pin.source.as_str()) else {
+                    return Err(PinError::Import {
+                        path: path.clone(),
+                        detail: format!(
+                            "imports `{}`, which {} does not list",
+                            pin.source,
+                            super::MANIFEST_PATH
+                        ),
+                    }
+                    .to_string());
+                };
+                deps.insert(dep.as_str());
+            }
+            pending.insert(path.as_str(), deps);
+        }
+        let mut order = Vec::with_capacity(pending.len());
+        while let Some(next) = pending
+            .iter()
+            .find_map(|(path, deps)| deps.is_empty().then_some(*path))
+        {
+            pending.remove(next);
+            order.push(String::from(next));
+            for deps in pending.values_mut() {
+                deps.remove(next);
+            }
+        }
+        if pending.is_empty() {
+            Ok(order)
+        } else {
+            Err(
+                PinError::Cycle(pending.keys().map(|path| String::from(*path)).collect())
+                    .to_string(),
+            )
+        }
+    }
+
+    fn synthetic_module(deps: &[&str]) -> super::Module {
+        super::Module {
+            text: String::new(),
+            imports: deps
+                .iter()
+                .map(|&source| super::ImportPin {
+                    source: String::from(source),
+                    value: 0..0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn dependency_order_matches_reference_across_dags_duplicates_cycles_and_stress() {
+        use std::collections::BTreeMap;
+
+        // 1. Empty graph.
+        let empty = BTreeMap::new();
+        assert_eq!(
+            super::dependency_order(&empty)
+                .map(|v| v
+                    .into_iter()
+                    .map(|(p, _)| String::from(p))
+                    .collect::<Vec<_>>())
+                .map_err(|e| e.to_string()),
+            reference_dependency_order(&empty),
+            "empty graph parity"
+        );
+
+        // 2. Non-trivial tie-breaking (releasing leaf unlocks lexicographically smaller path) +
+        //    duplicate imports of the same dependency inside one module.
+        let mut tie_and_dup = BTreeMap::new();
+        tie_and_dup.insert(String::from("protocols/m_leaf.hcl"), synthetic_module(&[]));
+        tie_and_dup.insert(
+            String::from("protocols/a_unlocked.hcl"),
+            synthetic_module(&["protocols/m_leaf.hcl", "protocols/m_leaf.hcl"]),
+        );
+        tie_and_dup.insert(String::from("protocols/z_leaf.hcl"), synthetic_module(&[]));
+        tie_and_dup.insert(
+            String::from("protocols/b_join.hcl"),
+            synthetic_module(&["protocols/a_unlocked.hcl", "protocols/z_leaf.hcl"]),
+        );
+
+        // 3. Partial cycle with both acyclic leaf and downstream importer.
+        let mut partial_cycle = BTreeMap::new();
+        partial_cycle.insert(String::from("protocols/a_ok.hcl"), synthetic_module(&[]));
+        partial_cycle.insert(
+            String::from("protocols/c_1.hcl"),
+            synthetic_module(&["protocols/c_2.hcl", "protocols/a_ok.hcl"]),
+        );
+        partial_cycle.insert(
+            String::from("protocols/c_2.hcl"),
+            synthetic_module(&["protocols/c_1.hcl"]),
+        );
+        partial_cycle.insert(
+            String::from("protocols/d_downstream.hcl"),
+            synthetic_module(&["protocols/c_1.hcl"]),
+        );
+
+        // 4. Self-loop.
+        let mut self_loop = BTreeMap::new();
+        self_loop.insert(
+            String::from("protocols/self.hcl"),
+            synthetic_module(&["protocols/self.hcl"]),
+        );
+
+        // 5. Unlisted import error.
+        let mut unlisted = BTreeMap::new();
+        unlisted.insert(
+            String::from("protocols/bad.hcl"),
+            synthetic_module(&["protocols/missing.hcl"]),
+        );
+
+        // 6. Stress DAG (400 modules with pseudo-random back-edges & reversed path tie-breaking).
+        let mut stress = BTreeMap::new();
+        let n = 400usize;
+        let names: Vec<String> = (0..n)
+            .map(|i| {
+                let rev = n.saturating_sub(1).saturating_sub(i);
+                format!("protocols/m_{rev:04}_{i:04}.hcl")
+            })
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            let mut deps = Vec::new();
+            if i > 0
+                && let Some(prev) = names.get(i.saturating_sub(1))
+            {
+                deps.push(prev.as_str());
+            }
+            if i >= 7
+                && let Some(back) = names.get(i.saturating_sub(7))
+            {
+                deps.push(back.as_str());
+            }
+            if i >= 23
+                && let Some(back) = names.get(i.saturating_sub(23))
+            {
+                deps.push(back.as_str());
+            }
+            stress.insert(name.clone(), synthetic_module(&deps));
+        }
+
+        for (label, graph) in [
+            ("tie-and-dup", tie_and_dup),
+            ("partial-cycle", partial_cycle),
+            ("self-loop", self_loop),
+            ("unlisted", unlisted),
+            ("stress-400", stress),
+        ] {
+            let expected = reference_dependency_order(&graph);
+            let actual = super::dependency_order(&graph)
+                .map(|v| {
+                    v.into_iter()
+                        .map(|(p, _)| String::from(p))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| e.to_string());
+            assert_eq!(actual, expected, "dependency_order parity for `{label}`");
+        }
     }
 }
