@@ -159,83 +159,50 @@ impl ProtocolModuleRegistry {
     /// Returns [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolManifestParse`],
     /// [`ProtocolError::ProtocolModuleHashMismatch`], or [`ProtocolError::ProtocolModuleCycle`].
     pub fn load_from_workspace(workspace_root: &Path) -> Result<Self, ProtocolError> {
-        let manifest_raw =
-            read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
+        let all_entries = parse_manifest_entries(workspace_root)?;
+        let registry = load_entries_from_workspace(workspace_root, all_entries)?;
+        validate_dependency_dag(&registry.entries)?;
+        Ok(registry)
+    }
 
-        let parsed: RawProtocolsManifest =
-            toml::from_str(&manifest_raw).map_err(|err| ProtocolError::ProtocolManifestParse {
-                detail: format!("failed to parse protocols/manifest.toml: {err}"),
-            })?;
+    /// Loads and cryptographically verifies only the transitive closure of `.hcl` modules in
+    /// `<workspace_root>/protocols/manifest.toml` referenced by `strategy_source`.
+    ///
+    /// Enforces the same security invariants as [`Self::load_from_workspace`]:
+    /// - Reads `protocols/manifest.toml` and every selected module via `O_NOFOLLOW` confined
+    ///   directory-relative opens.
+    /// - Validates schema version, path canonicalization, duplicate rejection, and the full
+    ///   manifest `depends_on` acyclic DAG before subsetting.
+    /// - Verifies exact SHA-256 parity and AST-vs-manifest `depends_on` import edges for every
+    ///   loaded module file.
+    /// - Falls back to loading all manifest entries when `strategy_source` fails pre-parse or
+    ///   uses a non-literal `module.source` expression so compiler diagnostics remain identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::ProtocolModuleIo`], [`ProtocolError::ProtocolManifestParse`],
+    /// [`ProtocolError::ProtocolModuleHashMismatch`], [`ProtocolError::ProtocolModuleNotFound`],
+    /// or [`ProtocolError::ProtocolModuleCycle`].
+    pub fn load_for_strategy_source(
+        workspace_root: &Path,
+        strategy_source: &str,
+    ) -> Result<Self, ProtocolError> {
+        let mut all_entries = parse_manifest_entries(workspace_root)?;
+        validate_dependency_dag(&all_entries)?;
 
-        if parsed.schema_version != PROTOCOLS_MANIFEST_SCHEMA_VERSION {
-            return Err(ProtocolError::ProtocolManifestParse {
-                detail: format!(
-                    "unsupported protocols/manifest.toml schema_version '{}'; expected '{PROTOCOLS_MANIFEST_SCHEMA_VERSION}'",
-                    parsed.schema_version
-                ),
-            });
+        let Ok(direct_imports) = extract_module_import_sources("<strategy>", strategy_source)
+        else {
+            return load_entries_from_workspace(workspace_root, all_entries);
+        };
+
+        let needed_paths = collect_transitive_manifest_closure(&all_entries, &direct_imports);
+        let mut selected: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
+        for path in needed_paths {
+            if let Some((key, entry)) = all_entries.remove_entry(path.as_str()) {
+                selected.insert(key, entry);
+            }
         }
-        if parsed.hash_algorithm != "sha256" {
-            return Err(ProtocolError::ProtocolManifestParse {
-                detail: format!(
-                    "unsupported protocols/manifest.toml hash_algorithm '{}'; expected 'sha256'",
-                    parsed.hash_algorithm
-                ),
-            });
-        }
-
-        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
-        let mut sources: BTreeMap<String, String> = BTreeMap::new();
-
-        for entry in parsed.modules {
-            validate_rel_module_path(&entry.path)?;
-            for dep in &entry.depends_on {
-                validate_rel_module_path(dep)?;
-            }
-            if !seen_ids.insert(String::from(entry.id.as_str())) {
-                return Err(ProtocolError::ProtocolManifestParse {
-                    detail: format!(
-                        "duplicate module id '{}' in protocols/manifest.toml",
-                        entry.id
-                    ),
-                });
-            }
-            if entries.contains_key(entry.path.as_str()) {
-                return Err(ProtocolError::ProtocolManifestParse {
-                    detail: format!(
-                        "duplicate module path '{}' in protocols/manifest.toml",
-                        entry.path
-                    ),
-                });
-            }
-
-            let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
-
-            let actual_sha = sha256_hex(source_text.as_bytes());
-            if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
-                return Err(ProtocolError::ProtocolModuleHashMismatch {
-                    module_id: entry.id,
-                    expected: entry.sha256,
-                    actual: actual_sha,
-                });
-            }
-
-            validate_ast_import_edges_match_manifest(&entry, source_text.as_str())?;
-
-            let path_key = String::from(entry.path.as_str());
-            sources.insert(String::from(entry.path.as_str()), source_text);
-            entries.insert(path_key, entry);
-        }
-
-        validate_dependency_dag(&entries)?;
-
-        let contracts_dir = workspace_root.join("contracts");
-        Ok(Self {
-            entries,
-            sources: Arc::new(sources),
-            contracts_dir: contracts_dir.is_dir().then_some(contracts_dir),
-        })
+        load_entries_from_workspace(workspace_root, selected)
     }
 
     /// Registers an additional custom `.hcl` protocol or archetype module in memory with ZERO
@@ -806,6 +773,122 @@ fn dfs_dag<'a>(
     Ok(())
 }
 
+fn parse_manifest_entries(
+    workspace_root: &Path,
+) -> Result<BTreeMap<String, ProtocolModuleEntry>, ProtocolError> {
+    let manifest_raw = read_confined_regular_file_utf8(workspace_root, "protocols/manifest.toml")?;
+
+    let parsed: RawProtocolsManifest =
+        toml::from_str(&manifest_raw).map_err(|err| ProtocolError::ProtocolManifestParse {
+            detail: format!("failed to parse protocols/manifest.toml: {err}"),
+        })?;
+
+    if parsed.schema_version != PROTOCOLS_MANIFEST_SCHEMA_VERSION {
+        return Err(ProtocolError::ProtocolManifestParse {
+            detail: format!(
+                "unsupported protocols/manifest.toml schema_version '{}'; expected '{PROTOCOLS_MANIFEST_SCHEMA_VERSION}'",
+                parsed.schema_version
+            ),
+        });
+    }
+    if parsed.hash_algorithm != "sha256" {
+        return Err(ProtocolError::ProtocolManifestParse {
+            detail: format!(
+                "unsupported protocols/manifest.toml hash_algorithm '{}'; expected 'sha256'",
+                parsed.hash_algorithm
+            ),
+        });
+    }
+
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut entries: BTreeMap<String, ProtocolModuleEntry> = BTreeMap::new();
+
+    for entry in parsed.modules {
+        validate_rel_module_path(&entry.path)?;
+        for dep in &entry.depends_on {
+            validate_rel_module_path(dep)?;
+        }
+        if !seen_ids.insert(String::from(entry.id.as_str())) {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "duplicate module id '{}' in protocols/manifest.toml",
+                    entry.id
+                ),
+            });
+        }
+        if entries.contains_key(entry.path.as_str()) {
+            return Err(ProtocolError::ProtocolManifestParse {
+                detail: format!(
+                    "duplicate module path '{}' in protocols/manifest.toml",
+                    entry.path
+                ),
+            });
+        }
+
+        let path_key = String::from(entry.path.as_str());
+        entries.insert(path_key, entry);
+    }
+
+    Ok(entries)
+}
+
+fn collect_transitive_manifest_closure(
+    all_entries: &BTreeMap<String, ProtocolModuleEntry>,
+    direct_imports: &[String],
+) -> BTreeSet<String> {
+    let mut needed: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for import_path in direct_imports {
+        if let Some((canonical_key, _)) = all_entries.get_key_value(import_path.as_str()) {
+            stack.push(canonical_key.as_str());
+        }
+    }
+    while let Some(path) = stack.pop() {
+        if !needed.insert(String::from(path)) {
+            continue;
+        }
+        if let Some(entry) = all_entries.get(path) {
+            for dep in &entry.depends_on {
+                if !needed.contains(dep.as_str()) {
+                    stack.push(dep.as_str());
+                }
+            }
+        }
+    }
+    needed
+}
+
+fn load_entries_from_workspace(
+    workspace_root: &Path,
+    entries: BTreeMap<String, ProtocolModuleEntry>,
+) -> Result<ProtocolModuleRegistry, ProtocolError> {
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+
+    for (path_key, entry) in &entries {
+        let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
+
+        let actual_sha = sha256_hex(source_text.as_bytes());
+        if !actual_sha.eq_ignore_ascii_case(entry.sha256.as_str()) {
+            return Err(ProtocolError::ProtocolModuleHashMismatch {
+                module_id: String::from(entry.id.as_str()),
+                expected: String::from(entry.sha256.as_str()),
+                actual: actual_sha,
+            });
+        }
+
+        validate_ast_import_edges_match_manifest(entry, source_text.as_str())?;
+
+        sources.insert(String::from(path_key.as_str()), source_text);
+    }
+
+    let contracts_dir = workspace_root.join("contracts");
+    Ok(ProtocolModuleRegistry {
+        entries,
+        sources: Arc::new(sources),
+        contracts_dir: contracts_dir.is_dir().then_some(contracts_dir),
+    })
+}
+
 fn format_compile_failure(
     module_path: &str,
     diagnostics: &hpm_domain::DiagnosticEnvelope,
@@ -833,20 +916,30 @@ fn format_compile_failure(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use hpm_hcl::CompileMode;
+    use hpm_domain::{FileId, SourceFile};
+    use hpm_hcl::{CompileMode, CompiledFile, compile_any};
+    use hpm_registry::ContractRegistry;
 
     use super::ProtocolModuleRegistry;
+    use crate::error::ProtocolError;
+
+    fn test_workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .to_path_buf()
+    }
 
     #[test]
     fn build_compile_options_shares_virtual_modules_zero_copy_and_cows_on_custom_register() {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let mut reg = ProtocolModuleRegistry::load_from_workspace(workspace_root).unwrap();
+        let workspace_root = test_workspace_root();
+        let mut reg = ProtocolModuleRegistry::load_from_workspace(&workspace_root).unwrap();
 
         let opts_a = reg.build_compile_options(CompileMode::Check);
         let opts_b = reg.build_compile_options(CompileMode::Plan);
@@ -883,5 +976,287 @@ mod tests {
             shared_c.contains_key(custom_path),
             "new options must include newly registered custom module"
         );
+    }
+
+    #[test]
+    fn load_for_strategy_source_matches_full_registry_across_all_examples() {
+        let root = test_workspace_root();
+        let contracts = ContractRegistry::load_from_dir(&root.join("contracts")).unwrap();
+        let full = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+
+        // Check representative transitive closure sizes explicitly.
+        let expected_counts = [
+            ("examples/06-base-weth-concrete-revm-call.hcl", 2usize),
+            ("examples/01-aave-v3-lending.hcl", 4usize),
+            (
+                "examples/13-multichain-4chain-institutional-treasury.hcl",
+                13usize,
+            ),
+        ];
+        for (rel_path, expected_len) in expected_counts {
+            let src = fs::read_to_string(root.join(rel_path)).unwrap();
+            let on_demand = ProtocolModuleRegistry::load_for_strategy_source(&root, &src).unwrap();
+            assert_eq!(
+                on_demand.len(),
+                expected_len,
+                "unexpected transitive closure size for {rel_path}"
+            );
+            assert!(on_demand.len() < full.len());
+        }
+
+        // Verify 100% identical compilation output and diagnostics across all 14 v1 examples.
+        let mut example_paths: Vec<PathBuf> = fs::read_dir(root.join("examples"))
+            .unwrap()
+            .filter_map(|res| res.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("hcl"))
+            .collect();
+        example_paths.sort();
+        assert_eq!(example_paths.len(), 14);
+
+        for path in &example_paths {
+            let name = path.display().to_string();
+            let src = fs::read_to_string(path).unwrap();
+            let on_demand = ProtocolModuleRegistry::load_for_strategy_source(&root, &src).unwrap();
+            assert!(
+                on_demand.len() < full.len(),
+                "{name} should load a strict subset of protocol modules"
+            );
+
+            for mode in [CompileMode::Check, CompileMode::Plan] {
+                let full_out = full.compile_strategy_hcl(&name, &src, &contracts, mode);
+                let partial_out = on_demand.compile_strategy_hcl(&name, &src, &contracts, mode);
+                assert_eq!(
+                    partial_out.diagnostics, full_out.diagnostics,
+                    "diagnostics diverged for {name} in {mode:?}"
+                );
+                let full_prog = full_out.program.expect("full compile program");
+                let partial_prog = partial_out.program.expect("on-demand compile program");
+                assert_eq!(partial_prog.program_id, full_prog.program_id, "{name}");
+                assert_eq!(
+                    partial_prog.positions.len(),
+                    full_prog.positions.len(),
+                    "{name}"
+                );
+                assert_eq!(
+                    partial_prog.protocols.len(),
+                    full_prog.protocols.len(),
+                    "{name}"
+                );
+                assert_eq!(
+                    partial_prog.contracts.len(),
+                    full_prog.contracts.len(),
+                    "{name}"
+                );
+                assert_eq!(
+                    partial_prog.contract_calls.len(),
+                    full_prog.contract_calls.len(),
+                    "{name}"
+                );
+                assert_eq!(
+                    partial_prog.outputs.len(),
+                    full_prog.outputs.len(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_for_strategy_source_matches_full_registry_on_desired_v2_examples() {
+        let root = test_workspace_root();
+        let contracts = ContractRegistry::load_from_dir(&root.join("contracts")).unwrap();
+        let full = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+
+        for rel in [
+            "examples/desired-state/01-weth-wrap-v2.hcl",
+            "examples/desired-state/02-aave-erc4626-treasury-v2.hcl",
+            "examples/desired-state/03-uniswap-v3-aave-weth-v2.hcl",
+        ] {
+            let src = fs::read_to_string(root.join(rel)).unwrap();
+            let on_demand = ProtocolModuleRegistry::load_for_strategy_source(&root, &src).unwrap();
+            assert!(
+                on_demand.len() < full.len(),
+                "{rel} should load a strict subset of protocol modules"
+            );
+            let source_file = SourceFile::new(FileId(0), rel, &src).unwrap();
+            let full_any = compile_any(
+                &source_file,
+                Some(&contracts),
+                &full.build_compile_options(CompileMode::Check),
+            );
+            let partial_any = compile_any(
+                &source_file,
+                Some(&contracts),
+                &on_demand.build_compile_options(CompileMode::Check),
+            );
+            assert_eq!(partial_any.diagnostics, full_any.diagnostics, "{rel}");
+            let full_v2 = match full_any.file {
+                Some(CompiledFile::V2(v)) => {
+                    Some((v.desired.resources.len(), v.desired.accounts.len()))
+                }
+                _ => None,
+            };
+            let partial_v2 = match partial_any.file {
+                Some(CompiledFile::V2(v)) => {
+                    Some((v.desired.resources.len(), v.desired.accounts.len()))
+                }
+                _ => None,
+            };
+            assert!(full_v2.is_some(), "expected CompiledFile::V2 for {rel}");
+            assert_eq!(partial_v2, full_v2, "{rel}");
+        }
+    }
+
+    #[test]
+    fn load_for_strategy_source_diagnostic_parity_on_syntax_dynamic_and_unknown_modules() {
+        let root = test_workspace_root();
+        let contracts = ContractRegistry::load_from_dir(&root.join("contracts")).unwrap();
+        let full = ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+        let weth_sha = full
+            .module_sha256("protocols/weth/protocol.hcl")
+            .expect("weth sha256");
+
+        // 1. Syntax error in block 1 followed by valid module block 2 -> falls back to full load.
+        let syntax_err_hcl = format!(
+            "strategy \"broken\" {{\n  bad_token = @@@\n}}\nmodule \"weth\" {{\n  source = \"protocols/weth/protocol.hcl\"\n  sha256 = \"sha256:{weth_sha}\"\n}}\n"
+        );
+        let reg_syntax =
+            ProtocolModuleRegistry::load_for_strategy_source(&root, &syntax_err_hcl).unwrap();
+        assert_eq!(reg_syntax.len(), full.len());
+        assert_eq!(
+            reg_syntax
+                .compile_strategy_hcl(
+                    "syntax.hcl",
+                    &syntax_err_hcl,
+                    &contracts,
+                    CompileMode::Check
+                )
+                .diagnostics,
+            full.compile_strategy_hcl(
+                "syntax.hcl",
+                &syntax_err_hcl,
+                &contracts,
+                CompileMode::Check
+            )
+            .diagnostics
+        );
+
+        // 2. Non-literal / dynamic `module.source` -> falls back to full load for exact diagnostics.
+        let dynamic_src_hcl = format!(
+            "locals {{\n  mod_path = \"protocols/weth/protocol.hcl\"\n}}\nmodule \"weth\" {{\n  source = local.mod_path\n  sha256 = \"sha256:{weth_sha}\"\n}}\n"
+        );
+        let reg_dynamic =
+            ProtocolModuleRegistry::load_for_strategy_source(&root, &dynamic_src_hcl).unwrap();
+        assert_eq!(reg_dynamic.len(), full.len());
+        assert_eq!(
+            reg_dynamic
+                .compile_strategy_hcl(
+                    "dynamic.hcl",
+                    &dynamic_src_hcl,
+                    &contracts,
+                    CompileMode::Check
+                )
+                .diagnostics,
+            full.compile_strategy_hcl(
+                "dynamic.hcl",
+                &dynamic_src_hcl,
+                &contracts,
+                CompileMode::Check
+            )
+            .diagnostics
+        );
+
+        // 3. Unknown protocol module -> loads 0 modules without fallback and emits identical E8001.
+        let unknown_mod_hcl = "module \"ghost\" {\n  source = \"protocols/does_not_exist/protocol.hcl\"\n  sha256 = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n}\n";
+        let reg_unknown =
+            ProtocolModuleRegistry::load_for_strategy_source(&root, unknown_mod_hcl).unwrap();
+        assert!(reg_unknown.is_empty());
+        assert_eq!(
+            reg_unknown
+                .compile_strategy_hcl(
+                    "unknown.hcl",
+                    unknown_mod_hcl,
+                    &contracts,
+                    CompileMode::Check
+                )
+                .diagnostics,
+            full.compile_strategy_hcl(
+                "unknown.hcl",
+                unknown_mod_hcl,
+                &contracts,
+                CompileMode::Check
+            )
+            .diagnostics
+        );
+    }
+
+    #[test]
+    fn load_for_strategy_source_rejects_cyclic_manifest_and_tampered_imported_hash() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hpm_ondemand_sec_{nonce}"));
+        let proto_dir = base.join("protocols");
+        fs::create_dir_all(&proto_dir).unwrap();
+
+        // Cyclic manifest MUST fail closed even when the strategy imports nothing.
+        fs::write(
+            proto_dir.join("manifest.toml"),
+            r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_a"
+kind = "archetype"
+path = "protocols/a.hcl"
+version = "1.0.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+depends_on = ["protocols/b.hcl"]
+protocols = []
+
+[[modules]]
+id = "mod_b"
+kind = "archetype"
+path = "protocols/b.hcl"
+version = "1.0.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+depends_on = ["protocols/a.hcl"]
+protocols = []
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ProtocolModuleRegistry::load_for_strategy_source(&base, ""),
+            Err(ProtocolError::ProtocolModuleCycle { .. })
+        ));
+
+        // Tampered SHA-256 on a directly imported module MUST fail closed.
+        fs::write(proto_dir.join("a.hcl"), "# tampered\n").unwrap();
+        fs::write(
+            proto_dir.join("manifest.toml"),
+            r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_a"
+kind = "archetype"
+path = "protocols/a.hcl"
+version = "1.0.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+depends_on = []
+protocols = []
+"#,
+        )
+        .unwrap();
+        let importing_a = "module \"a\" {\n  source = \"protocols/a.hcl\"\n  sha256 = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n}\n";
+        assert!(matches!(
+            ProtocolModuleRegistry::load_for_strategy_source(&base, importing_a),
+            Err(ProtocolError::ProtocolModuleHashMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
