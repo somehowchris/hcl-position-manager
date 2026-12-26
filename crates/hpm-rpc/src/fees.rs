@@ -1,12 +1,16 @@
 //! Rollup fee oracle ABI and deterministic Fjord and Nitro compression sizing.
 
 use core::cell::RefCell;
-use std::io::Write;
 
 use alloy_primitives::{Address, U256, address};
 use alloy_sol_types::{SolCall, sol};
+use brotli::enc::backward_references::{AnyHasher, BrotliHasherParams, UnionHasher};
+use brotli::enc::brotli_bit_stream::RecoderState;
 use brotli::enc::cluster::HistogramPair;
 use brotli::enc::command::Command;
+use brotli::enc::encode::{
+    BrotliEncoderOperation, BrotliEncoderStateStruct, BrotliEncoderStreamState, IsFirst,
+};
 use brotli::enc::entropy_encode::HuffmanTree;
 use brotli::enc::histogram::{ContextType, HistogramCommand, HistogramDistance, HistogramLiteral};
 use brotli::enc::{
@@ -156,6 +160,14 @@ pub(crate) fn decode_arbitrum(
 }
 
 const BROTLI_IO_BUF_LEN: usize = 4096;
+/// Output buffer large enough for `compress_stream_fast` to emit directly without intermediate
+/// staging copies on 4 KiB input chunks.
+const BROTLI_OUT_BUF_LEN: usize = 9216;
+/// Upper bound on input size eligible for per-quality `UnionHasher` reuse. Below 1 MiB,
+/// `ChooseHasher` produces a single deterministic `BrotliHasherParams` per quality (`2..=11`)
+/// at `lgwin = 22` and `size_hint = 0`.
+const BROTLI_HASHER_CACHE_MAX_INPUT: usize = 1 << 20;
+const BROTLI_QUALITY_SLOTS: usize = 12;
 const MAX_POOLED_BUFFERS_PER_TYPE: usize = 16;
 
 struct PooledBuf<T>(Vec<T>);
@@ -263,43 +275,25 @@ struct BrotliArenas {
     zopfli_nodes: TypedPool<ZopfliNode>,
 }
 
-struct BrotliScratchPool {
-    io_in: Vec<u8>,
-    io_out: Vec<u8>,
-    arenas: BrotliArenas,
-}
-
-impl BrotliScratchPool {
-    fn new() -> Self {
-        Self {
-            io_in: vec![0_u8; BROTLI_IO_BUF_LEN],
-            io_out: vec![0_u8; BROTLI_IO_BUF_LEN],
-            arenas: BrotliArenas::default(),
-        }
-    }
-}
-
-struct BrotliPoolAlloc<'a>(&'a mut BrotliArenas);
-
-macro_rules! impl_brotli_pool_alloc {
+macro_rules! impl_brotli_arenas_alloc {
     ($($ty:ty => $field:ident),+ $(,)?) => {
         $(
-            impl Allocator<$ty> for BrotliPoolAlloc<'_> {
+            impl Allocator<$ty> for BrotliArenas {
                 type AllocatedMemory = PooledBuf<$ty>;
 
                 fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
-                    self.0.$field.alloc(len)
+                    self.$field.alloc(len)
                 }
 
                 fn free_cell(&mut self, data: Self::AllocatedMemory) {
-                    self.0.$field.free(data);
+                    self.$field.free(data);
                 }
             }
         )+
     };
 }
 
-impl_brotli_pool_alloc!(
+impl_brotli_arenas_alloc!(
     u8 => u8s,
     u16 => u16s,
     i32 => i32s,
@@ -320,7 +314,30 @@ impl_brotli_pool_alloc!(
     ZopfliNode => zopfli_nodes,
 );
 
-impl BrotliAlloc for BrotliPoolAlloc<'_> {}
+impl BrotliAlloc for BrotliArenas {}
+
+struct CachedBrotliHasher {
+    hasher: UnionHasher<BrotliArenas>,
+    params: BrotliHasherParams,
+}
+
+struct BrotliScratchPool {
+    io_out: Vec<u8>,
+    arenas: BrotliArenas,
+    encoder: Box<BrotliEncoderStateStruct<BrotliArenas>>,
+    cached_hashers: [Option<CachedBrotliHasher>; BROTLI_QUALITY_SLOTS],
+}
+
+impl BrotliScratchPool {
+    fn new() -> Self {
+        Self {
+            io_out: vec![0_u8; BROTLI_OUT_BUF_LEN],
+            arenas: BrotliArenas::default(),
+            encoder: Box::new(BrotliEncoderStateStruct::new(BrotliArenas::default())),
+            cached_hashers: core::array::from_fn(|_| None),
+        }
+    }
+}
 
 const FASTLZ_WINDOW: usize = 8192;
 
@@ -355,45 +372,229 @@ thread_local! {
     static FLZ_SCRATCH: RefCell<FlzScratch> = RefCell::new(FlzScratch::new());
 }
 
-fn compress_nitro_envelope(
-    mut envelope: &[u8],
-    out: &mut impl Write,
+fn reset_brotli_encoder(
+    encoder: &mut BrotliEncoderStateStruct<BrotliArenas>,
     quality: u8,
-) -> std::io::Result<usize> {
-    let params = BrotliEncoderParams {
+    cached_hasher: Option<CachedBrotliHasher>,
+) {
+    let mut params = BrotliEncoderParams {
         quality: i32::from(quality),
         lgwin: 22,
         ..Default::default()
     };
+    if let Some(mut cached) = cached_hasher {
+        // Force `UnionHasher::Prepare` to clear only buckets touched by the next input (one-shot)
+        // or perform a single full reset for multi-block inputs without reallocating/double-zeroing.
+        cached.hasher.GetHasherCommon().is_prepared_ = 0;
+        params.hasher = cached.params;
+        encoder.hasher_ = cached.hasher;
+    } else {
+        encoder.hasher_ = UnionHasher::default();
+    }
+
+    encoder.params = params;
+    encoder.input_pos_ = 0;
+    encoder.num_commands_ = 0;
+    encoder.num_literals_ = 0;
+    encoder.last_insert_len_ = 0;
+    encoder.last_flush_pos_ = 0;
+    encoder.last_processed_pos_ = 0;
+    encoder.prev_byte_ = 0;
+    encoder.prev_byte2_ = 0;
+    encoder.cmd_code_numbits_ = 0;
+    encoder.available_out_ = 0;
+    encoder.total_out_ = 0;
+    encoder.is_first_mb = IsFirst::NothingWritten;
+    encoder.stream_state_ = BrotliEncoderStreamState::BROTLI_STREAM_PROCESSING;
+    encoder.is_last_block_emitted_ = false;
+    encoder.is_initialized_ = false;
+    encoder.ringbuffer_.size_ = 0;
+    encoder.ringbuffer_.mask_ = 0;
+    encoder.ringbuffer_.tail_size_ = 0;
+    encoder.ringbuffer_.total_size_ = 0;
+    encoder.ringbuffer_.cur_size_ = 0;
+    encoder.ringbuffer_.pos_ = 0;
+    encoder.ringbuffer_.buffer_index = 0;
+    encoder.dist_cache_ = [4, 11, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    encoder.saved_dist_cache_ = [4, 11, 15, 16];
+    encoder.cmd_bits_.fill(0);
+    encoder.cmd_depths_.fill(0);
+    encoder.last_bytes_ = 0;
+    encoder.last_bytes_bits_ = 0;
+    encoder.cmd_code_.fill(0);
+    encoder.remaining_metadata_bytes_ = 0;
+    encoder.small_table_.fill(0);
+    encoder.tiny_buf_.fill(0);
+    encoder.recoder_state = RecoderState::new();
+    // Keep `storage_`/`storage_size_`, `commands_`/`cmd_alloc_size_`, `large_table_`,
+    // `command_buf_`, and `literal_buf_` allocated across calls.
+    encoder.storage_size_ = encoder.storage_.slice().len();
+    encoder.cmd_alloc_size_ = encoder.commands_.slice().len();
+}
+
+fn release_brotli_encoder(
+    encoder: &mut BrotliEncoderStateStruct<BrotliArenas>,
+    cache_slot: Option<&mut Option<CachedBrotliHasher>>,
+) {
+    <BrotliArenas as Allocator<u8>>::free_cell(
+        &mut encoder.m8,
+        core::mem::take(&mut encoder.ringbuffer_.data_mo),
+    );
+    encoder.ringbuffer_.size_ = 0;
+    encoder.ringbuffer_.mask_ = 0;
+    encoder.ringbuffer_.tail_size_ = 0;
+    encoder.ringbuffer_.total_size_ = 0;
+    encoder.ringbuffer_.cur_size_ = 0;
+    encoder.ringbuffer_.pos_ = 0;
+    encoder.ringbuffer_.buffer_index = 0;
+
+    let mut hasher = core::mem::take(&mut encoder.hasher_);
+    if let Some(slot) = cache_slot
+        && !matches!(hasher, UnionHasher::Uninit)
+    {
+        let params = encoder.params.hasher;
+        *slot = Some(CachedBrotliHasher { hasher, params });
+    } else {
+        hasher.free(&mut encoder.m8);
+    }
+}
+
+fn stream_brotli_encoder(
+    encoder: &mut BrotliEncoderStateStruct<BrotliArenas>,
+    envelope: &[u8],
+    out_buf: &mut [u8],
+    mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
+    let mut nop_callback = |_data: &mut brotli::enc::interface::PredictionModeContextMap<
+        brotli::enc::InputReferenceMut<'_>,
+    >,
+                            _cmds: &mut [StaticCommand],
+                            _mb: brotli::enc::InputPair<'_>,
+                            _m: &mut BrotliArenas| ();
+
+    let mut in_cursor: usize = 0;
+    let mut next_in_offset: usize = 0;
+    let mut available_in: usize = 0;
+    let mut eof = false;
+    let mut available_out: usize = out_buf.len();
+    let mut next_out_offset: usize = 0;
+    let mut total_out = Some(0_usize);
+
+    loop {
+        if available_in == 0 && !eof {
+            let chunk_end = in_cursor
+                .saturating_add(BROTLI_IO_BUF_LEN)
+                .min(envelope.len());
+            next_in_offset = in_cursor;
+            available_in = chunk_end.saturating_sub(in_cursor);
+            in_cursor = chunk_end;
+            if available_in == 0 {
+                eof = true;
+            }
+        }
+        let op = if available_in == 0 {
+            BrotliEncoderOperation::BROTLI_OPERATION_FINISH
+        } else {
+            BrotliEncoderOperation::BROTLI_OPERATION_PROCESS
+        };
+        let ok = encoder.compress_stream(
+            op,
+            &mut available_in,
+            envelope,
+            &mut next_in_offset,
+            &mut available_out,
+            out_buf,
+            &mut next_out_offset,
+            &mut total_out,
+            &mut nop_callback,
+        );
+        let fin = encoder.is_finished();
+        if available_out == 0 || fin {
+            let lim = out_buf.len().saturating_sub(available_out);
+            if lim > 0 {
+                emit(out_buf.get(..lim).unwrap_or_default())?;
+            }
+            available_out = out_buf.len();
+            next_out_offset = 0;
+        }
+        if !ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF",
+            ));
+        }
+        if fin {
+            return Ok(total_out.unwrap_or(0));
+        }
+    }
+}
+
+fn compress_nitro_envelope_with(
+    envelope: &[u8],
+    quality: u8,
+    mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
     BROTLI_POOL.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             let pool = &mut *pool;
-            brotli::BrotliCompressCustomAlloc(
-                &mut envelope,
-                out,
-                &mut pool.io_in,
-                &mut pool.io_out,
-                &params,
-                BrotliPoolAlloc(&mut pool.arenas),
-            )
+            let cache_eligible = quality >= 2
+                && usize::from(quality) < BROTLI_QUALITY_SLOTS
+                && envelope.len() < BROTLI_HASHER_CACHE_MAX_INPUT;
+            let cached_hasher = if cache_eligible {
+                pool.cached_hashers
+                    .get_mut(usize::from(quality))
+                    .and_then(Option::take)
+            } else {
+                None
+            };
+
+            core::mem::swap(&mut pool.arenas, &mut pool.encoder.m8);
+            reset_brotli_encoder(&mut pool.encoder, quality, cached_hasher);
+            let result = stream_brotli_encoder(&mut pool.encoder, envelope, &mut pool.io_out, emit);
+            let cache_slot = if cache_eligible {
+                pool.cached_hashers.get_mut(usize::from(quality))
+            } else {
+                None
+            };
+            release_brotli_encoder(&mut pool.encoder, cache_slot);
+            core::mem::swap(&mut pool.arenas, &mut pool.encoder.m8);
+            result
         } else {
+            let params = BrotliEncoderParams {
+                quality: i32::from(quality),
+                lgwin: 22,
+                ..Default::default()
+            };
             let mut io_in = vec![0_u8; BROTLI_IO_BUF_LEN];
             let mut io_out = vec![0_u8; BROTLI_IO_BUF_LEN];
-            brotli::BrotliCompressCustomAlloc(
-                &mut envelope,
-                out,
+            let mut src = envelope;
+            let mut fallback = Vec::new();
+            let written = brotli::BrotliCompressCustomAlloc(
+                &mut src,
+                &mut fallback,
                 &mut io_in,
                 &mut io_out,
                 &params,
                 StandardAlloc::default(),
-            )
+            )?;
+            emit(&fallback)?;
+            Ok(written)
         }
     })
 }
 
+#[cfg(test)]
+fn compress_nitro_envelope(
+    envelope: &[u8],
+    out: &mut impl std::io::Write,
+    quality: u8,
+) -> std::io::Result<usize> {
+    compress_nitro_envelope_with(envelope, quality, |chunk| out.write_all(chunk))
+}
+
 pub(crate) fn nitro_brotli_size(envelope: &[u8], quality: u8) -> usize {
     let uncompressed = envelope.len();
-    compress_nitro_envelope(envelope, &mut std::io::sink(), quality).unwrap_or(uncompressed)
+    compress_nitro_envelope_with(envelope, quality, |_| Ok(())).unwrap_or(uncompressed)
 }
 
 fn operator_param<C: SolCall>(
@@ -741,6 +942,82 @@ mod tests {
             retained_u8_buffers > 0,
             "BROTLI_POOL must retain freed u8 buffers for reuse"
         );
+    }
+
+    #[test]
+    fn persistent_brotli_encoder_is_bit_exact_across_all_qualities_and_mixed_sequences() {
+        let mut envelopes = varied_tx_envelopes();
+        // Add chunk-boundary (4095, 4096, 4097) and 64 KiB repeated/incompressible stress payloads.
+        envelopes.push(pseudo_random_bytes(101, 4095));
+        envelopes.push(pseudo_random_bytes(102, 4096));
+        envelopes.push(pseudo_random_bytes(103, 4097));
+        envelopes.push(vec![0xaa_u8; 65_536]);
+        envelopes.push(pseudo_random_bytes(104, 65_536));
+
+        let check_exact = |envelope: &[u8], quality: u8, tag: &str| {
+            let params = BrotliEncoderParams {
+                quality: i32::from(quality),
+                lgwin: 22,
+                ..Default::default()
+            };
+            let mut expected = Vec::new();
+            let mut src = envelope;
+            let expected_len = brotli::BrotliCompress(&mut src, &mut expected, &params)
+                .expect("reference brotli compression must succeed");
+
+            let mut actual = Vec::new();
+            let actual_len = compress_nitro_envelope(envelope, &mut actual, quality)
+                .expect("persistent brotli compression must succeed");
+
+            assert_eq!(
+                actual_len,
+                expected_len,
+                "{tag}: compressed len mismatch at q={quality} (in_len={})",
+                envelope.len()
+            );
+            assert_eq!(
+                actual,
+                expected,
+                "{tag}: compressed bitstream mismatch at q={quality} (in_len={})",
+                envelope.len()
+            );
+            assert_eq!(
+                nitro_brotli_size(envelope, quality),
+                expected_len,
+                "{tag}: nitro_brotli_size mismatch at q={quality} (in_len={})",
+                envelope.len()
+            );
+        };
+
+        // Sweep all 12 Brotli quality levels across empty, tiny, 256B, 4KB, and 64KB payloads.
+        for quality in 0_u8..=11 {
+            for (idx, envelope) in envelopes.iter().enumerate() {
+                if quality >= 10 && envelope.len() > 4097 {
+                    continue;
+                }
+                check_exact(envelope, quality, &format!("sweep[{idx}]"));
+            }
+        }
+
+        // Back-to-back mixed-quality interleaved sequence verifying zero stale hasher bleed.
+        let mixed_qualities = [9_u8, 4, 11, 0, 9, 6, 10, 2, 1, 9, 5, 8, 7, 3, 4, 9];
+        for (step, &quality) in mixed_qualities.iter().enumerate() {
+            let env_a = envelopes
+                .get(step % envelopes.len())
+                .expect("valid mixed_a index");
+            let env_b = envelopes
+                .get((step + 7) % envelopes.len())
+                .expect("valid mixed_b index");
+            if quality >= 10 && (env_a.len() > 4097 || env_b.len() > 4097) {
+                let small_a = envelopes.get(7).expect("envelope 7");
+                let small_b = envelopes.get(13).expect("envelope 13");
+                check_exact(small_a, quality, &format!("mixed_a[{step}]"));
+                check_exact(small_b, quality, &format!("mixed_b[{step}]"));
+            } else {
+                check_exact(env_a, quality, &format!("mixed_a[{step}]"));
+                check_exact(env_b, quality, &format!("mixed_b[{step}]"));
+            }
+        }
     }
 
     #[test]
