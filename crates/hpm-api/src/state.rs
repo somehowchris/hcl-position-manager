@@ -9,13 +9,16 @@ use std::time::Instant;
 use alloy_primitives::{Address, U256};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, AsyncExecutionStrategy, Chain, DualValuation, ExecutionTarget, FrictionBreakdown,
-    InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION, SignedBaseAmountDto,
-    SimulationCertificate, ValuationCompleteness, ValuationOutcome,
+    AssetId, AsyncExecutionStrategy, Chain, Diagnostic, DualValuation, ExecutionTarget,
+    FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot, PositionId, SCHEMA_VERSION,
+    SignedBaseAmountDto, SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
+use hpm_execution_ir::{IrEdge, IrNode, IrOp, IrValue};
 use hpm_hcl::{
-    CompileMode, CompileOptions, CompileOutcome, CompiledProgram, ExternalQuotePolicy,
-    ModuleResolutionPolicy, RenderTheme, compile_str, render_envelope,
+    CompileMode, CompileOptions, CompileOutcome, CompiledCallArgValue, CompiledContract,
+    CompiledContractCall, CompiledOutput, CompiledPosition, CompiledProgram, CompiledProtocol,
+    ConstMapKey, ConstValue, ContractSource, ExternalQuotePolicy, ModuleResolutionPolicy,
+    RenderTheme, compile_str, render_envelope,
 };
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
@@ -25,9 +28,11 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Se
 
 use crate::config::ApiConfig;
 use crate::dto::{
-    CompileResponse, ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, PositionDiffEntryDto,
-    PositionNodeDto, ProtocolCatalogResponse, ProtocolModuleDto, SimulateResponse,
-    UnsignedEip1559TxDto, VerifiedContractBindingDto,
+    CompileResponse, CompiledActionDto, CompiledContractCallDto, CompiledPositionDto,
+    DiagnosticDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto,
+    PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse, ProtocolModuleDto,
+    RemediationDto, SimulateResponse, TextEditDto, UnsignedEip1559TxDto,
+    VerifiedContractBindingDto,
 };
 use crate::events::EventBus;
 use crate::metrics::ApiMetrics;
@@ -210,14 +215,595 @@ impl PortfolioClaimGraph {
 /// Maximum number of cached Stage-1 HCL compile artifacts retained in memory per [`ApiState`].
 pub(crate) const MAX_COMPILE_CACHE_ENTRIES: usize = 64;
 
-/// Maximum accounted byte footprint (`source.len() + cached JSON bytes`) of any single Stage-1
-/// compile cache entry (`2 MiB`); larger payloads bypass caching to prevent RAM exhaustion.
+/// Maximum accounted retained byte footprint (source + bindings + DTO + JSON wire bytes +
+/// retained `CompiledProgram`, including `outputs` constants) of any single Stage-1 compile cache
+/// entry (`2 MiB`); larger payloads bypass caching to prevent RAM exhaustion.
 pub(crate) const MAX_COMPILE_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum aggregate accounted byte footprint across all entries in the Stage-1 compile cache
 /// (`16 MiB`); oldest FIFO entries are evicted before inserting whenever this budget would be
 /// exceeded.
 pub(crate) const MAX_COMPILE_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum recursive traversal depth when accounting for nested [`ConstValue`] allocations inside
+/// `CompiledProgram::outputs`; deeper structures fail closed above [`MAX_COMPILE_CACHE_ENTRY_BYTES`].
+const MAX_CONST_VALUE_BUDGET_DEPTH: usize = 64;
+
+/// Conservative per-entry `BTree` / hash map node overhead in bytes.
+const MAP_NODE_OVERHEAD_BYTES: usize = 64;
+
+const fn is_hcl_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Zero-allocation identifier-bounded token search over UTF-8 source text.
+fn contains_ident_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let t_len = token.len();
+    if t_len == 0 || bytes.len() < t_len {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = haystack.get(offset..).and_then(|s| s.find(token)) {
+        let start = offset.saturating_add(rel);
+        let end = start.saturating_add(t_len);
+        let prev_ok = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_none_or(|&b| !is_hcl_ident_byte(b));
+        let next_ok = bytes.get(end).is_none_or(|&b| !is_hcl_ident_byte(b));
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start.saturating_add(1);
+    }
+    false
+}
+
+/// Fast, zero-allocation pre-compile check returning `true` when Stage-1 HCL source or bindings
+/// reference attributes that read live workspace files beneath `contracts_dir` (`abi_file`,
+/// `runtime_bytecode_file`) outside the immutable registries.
+#[must_use]
+pub(crate) fn source_has_live_file_dependencies(
+    source: &str,
+    input_bindings: &BTreeMap<String, String>,
+) -> bool {
+    if contains_ident_token(source, "abi_file")
+        || contains_ident_token(source, "runtime_bytecode_file")
+    {
+        return true;
+    }
+    input_bindings.iter().any(|(k, v)| {
+        contains_ident_token(k.as_str(), "abi_file")
+            || contains_ident_token(k.as_str(), "runtime_bytecode_file")
+            || contains_ident_token(v.as_str(), "abi_file")
+            || contains_ident_token(v.as_str(), "runtime_bytecode_file")
+    })
+}
+
+/// Post-compile defense-in-depth check returning `true` if `outcome` resolved a contract or
+/// diagnostic backed by live workspace files (including transitive `use` expansion of protocol
+/// templates referencing `abi_file` beneath `contracts_dir`).
+#[must_use]
+pub(crate) fn outcome_has_live_file_dependencies(
+    outcome: &CompileOutcome,
+    source: &str,
+    contracts_dir: Option<&Path>,
+) -> bool {
+    if outcome.diagnostics.diagnostics.iter().any(|diag| {
+        diag.message.contains("ABI/bytecode file")
+            || diag.message.contains("abi_file")
+            || diag.message.contains("runtime_bytecode_file")
+            || diag.message.contains("module file")
+            || diag.message.contains("provider module")
+    }) {
+        return true;
+    }
+    if contracts_dir.is_none() {
+        return false;
+    }
+    let Some(program) = outcome.program.as_ref() else {
+        return false;
+    };
+    let source_has_use = contains_ident_token(source, "use");
+    let source_has_inline_abi = contains_ident_token(source, "abi_json");
+    let source_has_inline_bytecode = contains_ident_token(source, "runtime_bytecode");
+    program
+        .contracts
+        .values()
+        .any(|contract| match contract.source {
+            ContractSource::JsonAbi { .. } => !source_has_inline_abi || source_has_use,
+            ContractSource::RawBytecode { .. } => !source_has_inline_bytecode || source_has_use,
+            ContractSource::VerifiedHash { .. } => false,
+        })
+}
+
+/// Sums the raw UTF-8 byte lengths of all `input_bindings` keys and values with saturating math.
+#[must_use]
+pub(crate) fn input_bindings_bytes(bindings: &BTreeMap<String, String>) -> usize {
+    bindings.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    })
+}
+
+fn estimate_const_value_bytes_inner(val: &ConstValue, depth: usize, cap: usize) -> usize {
+    if depth >= MAX_CONST_VALUE_BUDGET_DEPTH {
+        return cap.saturating_add(1);
+    }
+    let mut total = size_of::<ConstValue>();
+    match val {
+        ConstValue::String(s) => {
+            total = total.saturating_add(s.capacity());
+        }
+        ConstValue::Bytes(b) => {
+            total = total.saturating_add(b.len());
+        }
+        ConstValue::PositionRef { name, .. } => {
+            total = total.saturating_add(name.capacity());
+        }
+        ConstValue::List(items) => {
+            total = total.saturating_add(items.capacity().saturating_mul(size_of::<ConstValue>()));
+            for item in items {
+                if total > cap {
+                    return total;
+                }
+                total = total.saturating_add(estimate_const_value_bytes_inner(
+                    item,
+                    depth.saturating_add(1),
+                    cap,
+                ));
+            }
+        }
+        ConstValue::Map(entries) => {
+            total = total.saturating_add(
+                entries
+                    .capacity()
+                    .saturating_mul(size_of::<(ConstMapKey, ConstValue)>()),
+            );
+            for (k, v) in entries {
+                if total > cap {
+                    return total;
+                }
+                let key_bytes = match k {
+                    ConstMapKey::String(s) => s.capacity(),
+                    ConstMapKey::Asset {
+                        source_position, ..
+                    } => source_position.as_ref().map_or(0, String::capacity),
+                };
+                total = total.saturating_add(key_bytes).saturating_add(
+                    estimate_const_value_bytes_inner(v, depth.saturating_add(1), cap),
+                );
+            }
+        }
+        ConstValue::Null
+        | ConstValue::Bool(_)
+        | ConstValue::Uint256(_)
+        | ConstValue::Int256(_)
+        | ConstValue::Bps(_)
+        | ConstValue::Tick(_)
+        | ConstValue::Address(_)
+        | ConstValue::Bytes32(_)
+        | ConstValue::AssetRef { .. }
+        | ConstValue::Quantity(_) => {}
+    }
+    total
+}
+
+/// Conservatively estimates retained heap + inline bytes of a Stage-0 [`ConstValue`].
+#[must_use]
+pub(crate) fn estimate_const_value_bytes(val: &ConstValue) -> usize {
+    estimate_const_value_bytes_inner(val, 0, MAX_COMPILE_CACHE_ENTRY_BYTES)
+}
+
+fn estimate_domain_diagnostic_bytes(diag: &Diagnostic) -> usize {
+    let mut total = size_of::<Diagnostic>()
+        .saturating_add(diag.message.capacity())
+        .saturating_add(diag.help.as_ref().map_or(0, String::capacity))
+        .saturating_add(
+            diag.labels
+                .capacity()
+                .saturating_mul(size_of::<hpm_domain::DiagnosticLabel>()),
+        )
+        .saturating_add(
+            diag.remediations
+                .capacity()
+                .saturating_mul(size_of::<hpm_domain::Remediation>()),
+        );
+    for label in &diag.labels {
+        total = total.saturating_add(label.message.capacity());
+    }
+    for rem in &diag.remediations {
+        total = total.saturating_add(rem.message.capacity()).saturating_add(
+            rem.edits
+                .capacity()
+                .saturating_mul(size_of::<hpm_domain::TextEdit>()),
+        );
+        for edit in &rem.edits {
+            total = total.saturating_add(edit.replacement.capacity());
+        }
+    }
+    total
+}
+
+fn estimate_ir_bytes(ir: &hpm_execution_ir::ProgramIr) -> usize {
+    let mut total = ir
+        .schema_version
+        .capacity()
+        .saturating_add(ir.language_version.capacity());
+
+    let nodes = ir.graph.nodes();
+    total = total.saturating_add(nodes.len().saturating_mul(size_of::<IrNode>()));
+    for node in nodes {
+        total = total.saturating_add(node.label.capacity());
+        if node.inputs.spilled() {
+            total = total.saturating_add(
+                node.inputs
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_execution_ir::ValueId>()),
+            );
+        }
+        if node.outputs.spilled() {
+            total = total.saturating_add(
+                node.outputs
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_execution_ir::ValueId>()),
+            );
+        }
+        if node.resources.spilled() {
+            total = total.saturating_add(
+                node.resources
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_execution_ir::ResourceAccess>()),
+            );
+        }
+        if node.entitlements.spilled() {
+            total = total.saturating_add(
+                node.entitlements
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_execution_ir::EntitlementEffect>()),
+            );
+        }
+        if let Some(custody) = node.custody.as_ref() {
+            total = total.saturating_add(custody.scope_tag.capacity());
+        }
+        match &node.op {
+            IrOp::ConstLiteral { canonical_bytes } => {
+                total = total.saturating_add(canonical_bytes.capacity());
+            }
+            IrOp::ParamHole { name } => {
+                total = total.saturating_add(name.capacity());
+            }
+            IrOp::CheckedMath { builtin } => {
+                total = total.saturating_add(builtin.capacity());
+            }
+            IrOp::Assert { label } => {
+                total = total.saturating_add(label.capacity());
+            }
+            IrOp::OffchainRead { .. }
+            | IrOp::Deposit { .. }
+            | IrOp::Update { .. }
+            | IrOp::Withdraw { .. }
+            | IrOp::Swap { .. }
+            | IrOp::Claim { .. }
+            | IrOp::Borrow { .. }
+            | IrOp::Repay { .. }
+            | IrOp::Bridge { .. }
+            | IrOp::ContractCall { .. } => {}
+        }
+    }
+
+    let values = ir.graph.values();
+    total = total.saturating_add(values.len().saturating_mul(size_of::<IrValue>()));
+    for val in values {
+        total = total.saturating_add(val.abi_type.as_ref().map_or(0, String::capacity));
+    }
+
+    total = total.saturating_add(ir.graph.edges().len().saturating_mul(size_of::<IrEdge>()));
+
+    for key in ir.contract_digests.keys() {
+        total = total
+            .saturating_add(key.capacity())
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES);
+    }
+    for key in ir.template_digests.keys() {
+        total = total
+            .saturating_add(key.capacity())
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES);
+    }
+    total
+}
+
+/// Conservatively estimates total retained inline + heap bytes of a [`CompiledProgram`],
+/// including evaluated `outputs` constants, SSA IR graph, contracts, positions, calls, protocols,
+/// mandates, and diagnostics.
+#[expect(
+    clippy::too_many_lines,
+    reason = "field-by-field zero-clone memory accounting across all CompiledProgram collections"
+)]
+#[must_use]
+pub(crate) fn estimate_compiled_program_bytes(program: &CompiledProgram) -> usize {
+    let mut total = size_of::<CompiledProgram>()
+        .saturating_add(program.workspace.name.capacity())
+        .saturating_add(program.workspace.schema_version.capacity())
+        .saturating_add(estimate_ir_bytes(&program.ir));
+
+    for (key, asset) in &program.assets {
+        total = total
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES)
+            .saturating_add(key.capacity())
+            .saturating_add(size_of::<hpm_hcl::AssetDef>())
+            .saturating_add(asset.name.capacity())
+            .saturating_add(asset.symbol.as_ref().map_or(0, String::capacity));
+    }
+
+    for (key, contract) in &program.contracts {
+        total = total
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES)
+            .saturating_add(key.capacity())
+            .saturating_add(size_of::<CompiledContract>())
+            .saturating_add(contract.alias.capacity());
+        // Charge for non-registry (uniquely owned) parsed `JsonAbi` trees; Mode C contracts share
+        // the immutable `ContractRegistry` `Arc<JsonAbi>` without extra cache heap retention.
+        if Arc::strong_count(&contract.abi) == 1 {
+            let abi_items = contract
+                .abi
+                .functions
+                .len()
+                .saturating_add(contract.abi.events.len())
+                .saturating_add(contract.abi.errors.len());
+            total = total.saturating_add(abi_items.saturating_mul(512));
+        }
+    }
+
+    for (key, proto) in &program.protocols {
+        total = total
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES)
+            .saturating_add(key.capacity())
+            .saturating_add(size_of::<CompiledProtocol>())
+            .saturating_add(proto.slug.capacity())
+            .saturating_add(proto.display_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(proto.version.as_ref().map_or(0, String::capacity))
+            .saturating_add(proto.chains.capacity().saturating_mul(size_of::<Chain>()))
+            .saturating_add(
+                proto
+                    .yield_kinds
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_domain::YieldComponentKind>()),
+            )
+            .saturating_add(
+                proto
+                    .depends_on
+                    .capacity()
+                    .saturating_mul(size_of::<String>()),
+            );
+        for dep in &proto.depends_on {
+            total = total.saturating_add(dep.capacity());
+        }
+        if let Some(disc) = proto.discovery.as_ref() {
+            total = total.saturating_add(disc.probe_kind.as_ref().map_or(0, String::capacity));
+            for list in [&disc.factories, &disc.events, &disc.registry_refs] {
+                total = total.saturating_add(list.capacity().saturating_mul(size_of::<String>()));
+                for item in list {
+                    total = total.saturating_add(item.capacity());
+                }
+            }
+        }
+    }
+
+    total = total.saturating_add(
+        program
+            .positions
+            .capacity()
+            .saturating_mul(size_of::<CompiledPosition>()),
+    );
+    for pos in &program.positions {
+        total = total
+            .saturating_add(pos.id.as_str().len())
+            .saturating_add(pos.parent.as_ref().map_or(0, |p| p.as_str().len()))
+            .saturating_add(pos.protocol_slug.as_ref().map_or(0, String::capacity))
+            .saturating_add(pos.layer_kind.capacity());
+    }
+
+    for key in program.mandates.keys() {
+        total = total
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES)
+            .saturating_add(key.capacity())
+            .saturating_add(size_of::<hpm_domain::RiskMandate>());
+    }
+
+    total = total.saturating_add(
+        program
+            .contract_calls
+            .capacity()
+            .saturating_mul(size_of::<CompiledContractCall>()),
+    );
+    for call in &program.contract_calls {
+        total = total
+            .saturating_add(call.label.capacity())
+            .saturating_add(call.contract_alias.capacity())
+            .saturating_add(call.method_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(call.encoded_calldata.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(
+                call.args
+                    .capacity()
+                    .saturating_mul(size_of::<hpm_hcl::CompiledCallArg>()),
+            );
+        for arg in &call.args {
+            total = total.saturating_add(arg.abi_type.capacity());
+            if let CompiledCallArgValue::Bytes(raw) = &arg.value {
+                total = total.saturating_add(raw.capacity());
+            }
+        }
+    }
+
+    for (key, out) in &program.outputs {
+        total = total
+            .saturating_add(MAP_NODE_OVERHEAD_BYTES)
+            .saturating_add(key.capacity())
+            .saturating_add(size_of::<CompiledOutput>())
+            .saturating_add(out.name.capacity())
+            .saturating_add(out.description.as_ref().map_or(0, String::capacity))
+            .saturating_add(
+                out.const_value
+                    .as_ref()
+                    .map_or(0, estimate_const_value_bytes),
+            );
+        if total > MAX_COMPILE_CACHE_ENTRY_BYTES {
+            return total;
+        }
+    }
+
+    total = total.saturating_add(
+        program
+            .diagnostics
+            .diagnostics
+            .capacity()
+            .saturating_mul(size_of::<Diagnostic>()),
+    );
+    for diag in &program.diagnostics.diagnostics {
+        total = total.saturating_add(estimate_domain_diagnostic_bytes(diag));
+    }
+
+    total
+}
+
+fn estimate_diagnostic_dto_bytes(diag: &DiagnosticDto) -> usize {
+    let mut total = diag
+        .code
+        .capacity()
+        .saturating_add(diag.hpm_code.capacity())
+        .saturating_add(diag.severity.capacity())
+        .saturating_add(diag.message.capacity())
+        .saturating_add(diag.help.as_ref().map_or(0, String::capacity))
+        .saturating_add(
+            diag.labels
+                .capacity()
+                .saturating_mul(size_of::<DiagnosticLabelDto>()),
+        )
+        .saturating_add(
+            diag.remediations
+                .capacity()
+                .saturating_mul(size_of::<RemediationDto>()),
+        );
+    for label in &diag.labels {
+        total = total.saturating_add(label.message.capacity());
+    }
+    for rem in &diag.remediations {
+        total = total
+            .saturating_add(rem.message.capacity())
+            .saturating_add(rem.applicability.capacity())
+            .saturating_add(
+                rem.edits
+                    .capacity()
+                    .saturating_mul(size_of::<TextEditDto>()),
+            );
+        for edit in &rem.edits {
+            total = total.saturating_add(edit.replacement.capacity());
+        }
+    }
+    total
+}
+
+/// Conservatively estimates total retained inline + heap bytes of a [`CompileResponse`] DTO
+/// retained alongside its pre-serialized JSON wire buffer.
+#[must_use]
+pub(crate) fn estimate_compile_response_dto_bytes(resp: &CompileResponse) -> usize {
+    let mut total = size_of::<CompileResponse>()
+        .saturating_add(resp.schema_version.capacity())
+        .saturating_add(resp.program_id.as_ref().map_or(0, String::capacity))
+        .saturating_add(
+            resp.rendered_diagnostics
+                .as_ref()
+                .map_or(0, String::capacity),
+        )
+        .saturating_add(resp.diagnostics.schema_version.capacity())
+        .saturating_add(
+            resp.diagnostics
+                .diagnostics
+                .capacity()
+                .saturating_mul(size_of::<DiagnosticDto>()),
+        );
+
+    for diag in &resp.diagnostics.diagnostics {
+        total = total.saturating_add(estimate_diagnostic_dto_bytes(diag));
+    }
+
+    if let Some(ws) = resp.workspace.as_ref() {
+        total = total
+            .saturating_add(ws.name.capacity())
+            .saturating_add(ws.schema_version.capacity())
+            .saturating_add(ws.default_backend.capacity())
+            .saturating_add(ws.async_strategy.capacity())
+            .saturating_add(ws.base_currency.as_ref().map_or(0, String::capacity))
+            .saturating_add(ws.default_owner.as_ref().map_or(0, String::capacity));
+    }
+
+    total = total.saturating_add(
+        resp.positions
+            .capacity()
+            .saturating_mul(size_of::<CompiledPositionDto>()),
+    );
+    for pos in &resp.positions {
+        total = total
+            .saturating_add(pos.id.capacity())
+            .saturating_add(pos.parent.as_ref().map_or(0, String::capacity))
+            .saturating_add(pos.chain.capacity())
+            .saturating_add(pos.owner.capacity())
+            .saturating_add(pos.protocol.as_ref().map_or(0, String::capacity))
+            .saturating_add(pos.underlying_protocol.as_ref().map_or(0, String::capacity))
+            .saturating_add(pos.base_currency.capacity())
+            .saturating_add(pos.layer_kind.capacity())
+            .saturating_add(pos.receipt_standard.capacity())
+            .saturating_add(pos.receipt_asset.capacity())
+            .saturating_add(pos.pool_address.as_ref().map_or(0, String::capacity))
+            .saturating_add(pos.custody_root.capacity());
+    }
+
+    total = total.saturating_add(
+        resp.actions
+            .capacity()
+            .saturating_mul(size_of::<CompiledActionDto>()),
+    );
+    for act in &resp.actions {
+        total = total
+            .saturating_add(act.label.capacity())
+            .saturating_add(act.op.capacity())
+            .saturating_add(act.chain.capacity())
+            .saturating_add(act.stage.capacity());
+    }
+
+    total = total.saturating_add(
+        resp.contract_calls
+            .capacity()
+            .saturating_mul(size_of::<CompiledContractCallDto>()),
+    );
+    for call in &resp.contract_calls {
+        total = total
+            .saturating_add(call.label.capacity())
+            .saturating_add(call.chain.capacity())
+            .saturating_add(call.target.capacity())
+            .saturating_add(call.contract_alias.capacity())
+            .saturating_add(call.method_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(call.selector_hex.as_ref().map_or(0, String::capacity))
+            .saturating_add(call.native_value_wei.capacity())
+            .saturating_add(
+                call.encoded_calldata_hex
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            );
+    }
+
+    total = total.saturating_add(
+        resp.protocols_used
+            .capacity()
+            .saturating_mul(size_of::<String>()),
+    );
+    for slug in &resp.protocols_used {
+        total = total.saturating_add(slug.capacity());
+    }
+
+    total
+}
 
 /// Whether [`CachedCompileArtifact::from_outcome`] should eagerly render `miette` diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,7 +920,8 @@ pub(crate) struct CachedCompileArtifact {
     pub(crate) response_no_miette: Arc<CompileResponse>,
     /// Pre-serialized JSON wire bytes for `POST /v1/compile` with `render_miette == false`.
     pub(crate) response_no_miette_json: Bytes,
-    /// Base byte footprint (`source.len() + response_no_miette_json.len()`).
+    /// Base accounted retained byte footprint (struct overhead + source + input bindings +
+    /// retained `CompileResponse` DTO + pre-serialized JSON wire bytes + retained `CompiledProgram`).
     base_bytes: usize,
     /// Lazily populated pre-serialized JSON wire bytes for `POST /v1/compile` with
     /// `render_miette == true`.
@@ -342,12 +929,14 @@ pub(crate) struct CachedCompileArtifact {
 }
 
 impl CachedCompileArtifact {
-    /// Builds a shared artifact from a freshly computed [`CompileOutcome`].
+    /// Builds a shared artifact from a freshly computed [`CompileOutcome`], accounting for all
+    /// retained program, DTO, binding, and wire-JSON allocations in [`Self::accounted_bytes`].
     #[must_use]
     pub(crate) fn from_outcome(
         outcome: CompileOutcome,
         path: &str,
         source: &str,
+        bindings_bytes: usize,
         render_mode: MietteRenderMode,
     ) -> Self {
         let has_errors = outcome.diagnostics.has_errors();
@@ -355,7 +944,6 @@ impl CachedCompileArtifact {
         let response_no_miette = Arc::new(CompileResponse::from_outcome(&outcome, source, None));
         let response_no_miette_json = serde_json::to_vec(response_no_miette.as_ref())
             .map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
-        let base_bytes = source.len().saturating_add(response_no_miette_json.len());
         let response_miette_json = OnceLock::new();
         if !has_diagnostics {
             let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
@@ -373,6 +961,17 @@ impl CachedCompileArtifact {
         } else {
             outcome.program.map(Arc::new)
         };
+        let dto_bytes = estimate_compile_response_dto_bytes(response_no_miette.as_ref());
+        let program_bytes = program
+            .as_deref()
+            .map_or(0, estimate_compiled_program_bytes);
+        let base_bytes = size_of::<Self>()
+            .saturating_add(size_of::<CompileCacheKey>())
+            .saturating_add(source.len())
+            .saturating_add(bindings_bytes)
+            .saturating_add(dto_bytes)
+            .saturating_add(response_no_miette_json.len())
+            .saturating_add(program_bytes);
         Self {
             program,
             has_errors,
@@ -1067,6 +1666,24 @@ impl ApiState {
         &self.inner.protocol_modules
     }
 
+    /// Returns `true` when compiling `source` under `mode` may read live workspace files beneath
+    /// `contracts_dir` (`abi_file`, `runtime_bytecode_file`, or `AllowFilesystemFallback`) and
+    /// therefore MUST bypass the Stage-1 compile cache on both lookup and insert.
+    #[must_use]
+    pub(crate) fn compile_may_read_live_files(
+        &self,
+        source: &str,
+        input_bindings: &BTreeMap<String, String>,
+        mode: CompileMode,
+    ) -> bool {
+        if self.base_compile_options(mode).module_resolution
+            == ModuleResolutionPolicy::AllowFilesystemFallback
+        {
+            return true;
+        }
+        source_has_live_file_dependencies(source, input_bindings)
+    }
+
     /// Builds a domain-separated, session-scoped [`CompileCacheKey`] bound to this [`ApiState`]'s
     /// immutable registry/options environment fingerprint.
     #[must_use]
@@ -1688,6 +2305,43 @@ mod compile_cache_tests {
         assert!(
             cache.get(&k5).and_then(|a| a.miette_json_bytes()).is_none(),
             "oversized lazy miette must not be stored"
+        );
+    }
+
+    #[test]
+    fn live_file_detector_respects_ident_boundaries_and_const_estimator_guards_depth() {
+        let empty = BTreeMap::new();
+        assert!(
+            source_has_live_file_dependencies("contract \"x\" { abi_file = \"a.json\" }", &empty),
+            "abi_file attribute must trigger live-file bypass"
+        );
+        assert!(
+            source_has_live_file_dependencies(
+                "contract \"x\" { runtime_bytecode_file = \"a.hex\" }",
+                &empty,
+            ),
+            "runtime_bytecode_file attribute must trigger live-file bypass"
+        );
+        assert!(
+            !source_has_live_file_dependencies("locals { my_abi_file_hash = \"0x00\" }", &empty,),
+            "longer identifier containing abi_file must not false-positive"
+        );
+
+        // Deeply nested ConstValue::List beyond MAX_CONST_VALUE_BUDGET_DEPTH fails closed above cap.
+        let mut nested = ConstValue::Null;
+        for _ in 0..=MAX_CONST_VALUE_BUDGET_DEPTH {
+            nested = ConstValue::List(vec![nested]);
+        }
+        assert!(
+            estimate_const_value_bytes(&nested) > MAX_COMPILE_CACHE_ENTRY_BYTES,
+            "excessive ConstValue nesting depth must fail closed above entry budget"
+        );
+
+        // Large string ConstValue reports >= its buffer capacity.
+        let big = ConstValue::String(String::from_utf8(vec![b'a'; 128_000]).expect("ascii"));
+        assert!(
+            estimate_const_value_bytes(&big) >= 128_000,
+            "ConstValue::String estimator must include heap capacity"
         );
     }
 }

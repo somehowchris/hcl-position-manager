@@ -34,6 +34,7 @@ use crate::events::{ReplayResult, StreamEventEnvelope, heartbeat_event, resync_r
 use crate::handlers::extract_trace_id;
 use crate::state::{
     ApiState, CachedCompileArtifact, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
+    outcome_has_live_file_dependencies,
 };
 use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
 
@@ -561,14 +562,20 @@ async fn handle_ws_check_hcl(
 ) -> Result<(), ()> {
     let path_str = path.as_deref().unwrap_or("editor.hcl");
     let empty_bindings = std::collections::BTreeMap::new();
-    let cache_key = state.compile_cache_key(
-        session_key,
-        path_str,
-        source.as_str(),
-        &empty_bindings,
-        CompileMode::Check,
-    );
-    if let Some(cached) = state.get_cached_compile(&cache_key) {
+    let cache_key =
+        (!state.compile_may_read_live_files(source.as_str(), &empty_bindings, CompileMode::Check))
+            .then(|| {
+                state.compile_cache_key(
+                    session_key,
+                    path_str,
+                    source.as_str(),
+                    &empty_bindings,
+                    CompileMode::Check,
+                )
+            });
+    if let Some(ref key) = cache_key
+        && let Some(cached) = state.get_cached_compile(key)
+    {
         return send_ws_json(
             sender,
             &WsServerMessageRef::CheckResult {
@@ -598,6 +605,18 @@ async fn handle_ws_check_hcl(
             Some(worker_state.runtime().registry()),
             opts,
         );
+        let live_file_dep = outcome_has_live_file_dependencies(
+            &outcome,
+            source.as_str(),
+            opts.contracts_dir.as_deref(),
+        );
+        let Some(key) = cache_key.filter(|_| !live_file_dep) else {
+            return Arc::new(CompileResponse::from_outcome(
+                &outcome,
+                source.as_str(),
+                None,
+            ));
+        };
         if source.len() > MAX_COMPILE_CACHE_ENTRY_BYTES {
             return Arc::new(CompileResponse::from_outcome(
                 &outcome,
@@ -609,10 +628,11 @@ async fn handle_ws_check_hcl(
             outcome,
             p,
             source.as_str(),
+            0,
             MietteRenderMode::Disabled,
         ));
         let resp = Arc::clone(&artifact.response_no_miette);
-        let _ = worker_state.insert_cached_compile(cache_key, artifact);
+        let _ = worker_state.insert_cached_compile(key, artifact);
         resp
     })
     .await

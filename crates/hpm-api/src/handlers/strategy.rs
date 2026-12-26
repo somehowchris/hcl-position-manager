@@ -73,7 +73,8 @@ use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{
     ApiState, CachedCompileArtifact, CachedExecution, CachedPlan, CompileCacheKey,
-    LatestReviewRecord, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
+    LatestReviewRecord, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode, input_bindings_bytes,
+    outcome_has_live_file_dependencies,
 };
 use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
@@ -115,7 +116,7 @@ fn json_bytes_ok_response(bytes: Bytes) -> Response {
 
 fn compile_and_cache_json(
     state: &ApiState,
-    cache_key: CompileCacheKey,
+    cache_key: Option<CompileCacheKey>,
     req: CompileRequest,
     mode: CompileMode,
 ) -> Bytes {
@@ -125,6 +126,7 @@ fn compile_and_cache_json(
     } else {
         MietteRenderMode::Disabled
     };
+    let bindings_bytes = input_bindings_bytes(&req.input_bindings);
     let outcome = if req.input_bindings.is_empty() {
         compile_str(
             path,
@@ -140,6 +142,23 @@ fn compile_and_cache_json(
             Some(state.runtime().registry()),
             &opts,
         )
+    };
+
+    let contracts_dir = state.base_compile_options(mode).contracts_dir.as_deref();
+    let live_file_dep =
+        outcome_has_live_file_dependencies(&outcome, req.source.as_str(), contracts_dir);
+    let Some(cache_key) = cache_key.filter(|_| !live_file_dep) else {
+        let rendered = if render_mode == MietteRenderMode::UnicodeNoColor
+            && !outcome.diagnostics.diagnostics.is_empty()
+        {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        let resp = CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered);
+        return serde_json::to_vec(&resp).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
     };
 
     if let Some(existing) = state.get_cached_compile(&cache_key) {
@@ -163,7 +182,7 @@ fn compile_and_cache_json(
         return Bytes::clone(&existing.response_no_miette_json);
     }
 
-    if req.source.len() > MAX_COMPILE_CACHE_ENTRY_BYTES {
+    if req.source.len().saturating_add(bindings_bytes) > MAX_COMPILE_CACHE_ENTRY_BYTES {
         let rendered = if render_mode == MietteRenderMode::UnicodeNoColor
             && !outcome.diagnostics.diagnostics.is_empty()
         {
@@ -181,6 +200,7 @@ fn compile_and_cache_json(
         outcome,
         path,
         req.source.as_str(),
+        bindings_bytes,
         render_mode,
     ));
     let out_bytes = if render_mode == MietteRenderMode::UnicodeNoColor {
@@ -235,14 +255,21 @@ pub async fn post_compile(
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
     let path_str = req.path.as_deref().unwrap_or("strategy.hcl");
-    let cache_key = state.compile_cache_key(
-        session_key.as_str(),
-        path_str,
-        req.source.as_str(),
-        &req.input_bindings,
-        mode,
-    );
-    if let Some(cached) = state.get_cached_compile(&cache_key) {
+    let cache_key =
+        (!state.compile_may_read_live_files(req.source.as_str(), &req.input_bindings, mode)).then(
+            || {
+                state.compile_cache_key(
+                    session_key.as_str(),
+                    path_str,
+                    req.source.as_str(),
+                    &req.input_bindings,
+                    mode,
+                )
+            },
+        );
+    if let Some(ref key) = cache_key
+        && let Some(cached) = state.get_cached_compile(key)
+    {
         let maybe_bytes = if req.render_miette {
             cached.miette_json_bytes()
         } else {
@@ -347,18 +374,26 @@ pub async fn post_plan(
             let _permit = permit;
             let state = worker_state;
             let path = req.path.as_deref().unwrap_or("strategy.hcl");
-            let cache_key = state.compile_cache_key(
-                session_key.as_str(),
-                path,
+            let bindings_bytes = input_bindings_bytes(&req.input_bindings);
+            let cache_key = (!state.compile_may_read_live_files(
                 req.source.as_str(),
                 &req.input_bindings,
                 CompileMode::Check,
-            );
+            ))
+            .then(|| {
+                state.compile_cache_key(
+                    session_key.as_str(),
+                    path,
+                    req.source.as_str(),
+                    &req.input_bindings,
+                    CompileMode::Check,
+                )
+            });
             // Reuse cached `Arc<CompiledProgram>` ONLY when Stage-1 emitted zero diagnostics
             // (zero errors AND zero warnings), preserving full warning fidelity in
             // `PlanAndRouteRequest.initial_diagnostics` without cloning `Diagnostic` values.
-            let (program, input_bindings, initial_diagnostics) = if let Some(cached) =
-                state.get_cached_compile(&cache_key)
+            let (program, input_bindings, initial_diagnostics) = if let Some(ref key) = cache_key
+                && let Some(cached) = state.get_cached_compile(key)
                 && !cached.has_diagnostics
                 && let Some(prog) = cached.program.as_ref()
             {
@@ -400,13 +435,25 @@ pub async fn post_plan(
                         diagnostics: outcome.diagnostics.diagnostics,
                     });
                 }
-                if outcome.diagnostics.diagnostics.is_empty()
-                    && req.source.len() <= MAX_COMPILE_CACHE_ENTRY_BYTES
-                {
+                let contracts_dir = state
+                    .base_compile_options(CompileMode::Check)
+                    .contracts_dir
+                    .as_deref();
+                let can_cache = cache_key.is_some()
+                    && outcome.diagnostics.diagnostics.is_empty()
+                    && !outcome_has_live_file_dependencies(
+                        &outcome,
+                        req.source.as_str(),
+                        contracts_dir,
+                    )
+                    && req.source.len().saturating_add(bindings_bytes)
+                        <= MAX_COMPILE_CACHE_ENTRY_BYTES;
+                if can_cache && let Some(key) = cache_key {
                     let artifact = Arc::new(CachedCompileArtifact::from_outcome(
                         outcome,
                         path,
                         req.source.as_str(),
+                        bindings_bytes,
                         MietteRenderMode::Disabled,
                     ));
                     let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
@@ -419,7 +466,7 @@ pub async fn post_plan(
                             diagnostics: Vec::new(),
                         });
                     };
-                    let _ = state.insert_cached_compile(cache_key, artifact);
+                    let _ = state.insert_cached_compile(key, artifact);
                     (prog, input_bindings, Vec::new())
                 } else {
                     let Some(prog) = outcome.program.map(Arc::new) else {
@@ -1748,18 +1795,27 @@ pub async fn post_diff(
     let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         let path = req.path.as_deref().unwrap_or("strategy.hcl");
-        let cache_key = worker_state.compile_cache_key(
-            session_key.as_str(),
-            path,
+        let bindings_bytes = input_bindings_bytes(&req.input_bindings);
+        let cache_key = (!worker_state.compile_may_read_live_files(
             req.source.as_str(),
             &req.input_bindings,
             CompileMode::Check,
-        );
+        ))
+        .then(|| {
+            worker_state.compile_cache_key(
+                session_key.as_str(),
+                path,
+                req.source.as_str(),
+                &req.input_bindings,
+                CompileMode::Check,
+            )
+        });
         let (program, cached_resp_holder, owned_diagnostics): (
             Arc<CompiledProgram>,
             Option<Arc<CompileResponse>>,
             Option<DiagnosticEnvelopeDto>,
-        ) = if let Some(cached) = worker_state.get_cached_compile(&cache_key)
+        ) = if let Some(ref key) = cache_key
+            && let Some(cached) = worker_state.get_cached_compile(key)
             && !cached.has_errors
             && let Some(prog) = cached.program.as_ref()
         {
@@ -1803,11 +1859,23 @@ pub async fn post_diff(
                     diagnostics: outcome.diagnostics.diagnostics,
                 });
             }
-            if req.source.len() <= MAX_COMPILE_CACHE_ENTRY_BYTES {
+            let contracts_dir = worker_state
+                .base_compile_options(CompileMode::Check)
+                .contracts_dir
+                .as_deref();
+            let can_cache = cache_key.is_some()
+                && !outcome_has_live_file_dependencies(
+                    &outcome,
+                    req.source.as_str(),
+                    contracts_dir,
+                )
+                && req.source.len().saturating_add(bindings_bytes) <= MAX_COMPILE_CACHE_ENTRY_BYTES;
+            if can_cache && let Some(key) = cache_key {
                 let artifact = Arc::new(CachedCompileArtifact::from_outcome(
                     outcome,
                     path,
                     req.source.as_str(),
+                    bindings_bytes,
                     MietteRenderMode::Disabled,
                 ));
                 let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
@@ -1821,7 +1889,7 @@ pub async fn post_diff(
                     });
                 };
                 let resp_arc = Arc::clone(&artifact.response_no_miette);
-                let _ = worker_state.insert_cached_compile(cache_key, artifact);
+                let _ = worker_state.insert_cached_compile(key, artifact);
                 (prog, Some(resp_arc), None)
             } else {
                 let Some(prog) = outcome.program.map(Arc::new) else {
@@ -4556,5 +4624,298 @@ call "wrap_eth" {
         .await;
         assert_eq!(sb_p, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(sb_d, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end live abi_file / runtime_bytecode_file bypass test plus example fast-path check"
+    )]
+    async fn compile_cache_bypasses_live_abi_file_and_reflects_disk_creation_and_edits() {
+        let token = "unit-live-file-bypass-token-0123456789abcdef0123456789abcdef";
+        let session = format!("{token}:deadbeef00000001");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let contracts_dir = tmp.path().join("contracts");
+        let protocols_dir = tmp.path().join("protocols");
+        std::fs::create_dir_all(&contracts_dir).expect("mkdir contracts");
+        std::fs::create_dir_all(&protocols_dir).expect("mkdir protocols");
+        std::fs::write(
+            protocols_dir.join("manifest.toml"),
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\nmodules = []\n",
+        )
+        .expect("write protocols manifest");
+
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let contract_registry =
+            Arc::new(ContractRegistry::load_from_dir(&repo_root.join("contracts")).expect("reg"));
+        let protocol_modules =
+            hpm_protocols::ProtocolModuleRegistry::load_from_workspace(tmp.path())
+                .expect("temp protocol registry");
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let runtime = HpmRuntime::new(rt_cfg, contract_registry);
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let state = ApiState::new(cfg, runtime, protocol_modules);
+        let app = crate::build_router(state.share());
+
+        let live_abi_hcl = r#"
+workspace "live_abi_test" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "live_vault" {
+  chain    = "base"
+  address  = "0x1111111111111111111111111111111111111111"
+  abi_file = "live_vault.json"
+}
+call "do_deposit" {
+  chain = "base"
+  call  = live_vault::deposit()
+  value = 1000
+}
+"#;
+        let payload = serde_json::json!({
+            "source": live_abi_hcl,
+            "path": "live_abi.hcl",
+            "render_miette": false
+        });
+
+        // 1. Missing ABI file: fails compilation AND must NOT populate compile cache.
+        let (st1, body1) =
+            post_authed_raw(app.clone(), &session, "/v1/compile", payload.clone()).await;
+        assert_eq!(st1, StatusCode::OK);
+        let resp1: CompileResponse = serde_json::from_slice(&body1).expect("resp1");
+        assert!(!resp1.success, "missing abi_file must fail compile");
+        assert_eq!(
+            state.compile_cache_stats().0,
+            0,
+            "abi_file compile error must bypass cache"
+        );
+
+        // 2. Create valid ABI file with payable `deposit()`: identical request immediately succeeds!
+        let abi_v1 = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"}]"#;
+        let abi_path = contracts_dir.join("live_vault.json");
+        std::fs::write(&abi_path, abi_v1).expect("write live_vault.json v1");
+        let (st2, body2) =
+            post_authed_raw(app.clone(), &session, "/v1/compile", payload.clone()).await;
+        assert_eq!(st2, StatusCode::OK);
+        let resp2: CompileResponse = serde_json::from_slice(&body2).expect("resp2");
+        assert!(resp2.success, "valid live_vault.json must compile cleanly");
+        assert_eq!(resp2.contract_calls.len(), 1);
+        assert_eq!(
+            resp2
+                .contract_calls
+                .first()
+                .and_then(|c| c.method_name.as_deref()),
+            Some("deposit")
+        );
+        assert_eq!(
+            state.compile_cache_stats().0,
+            0,
+            "successful abi_file compile must also bypass cache"
+        );
+
+        // 3. Update ABI file on disk (add `ping()`, changing abi_sha256 -> new ProgramId):
+        //    identical request immediately observes the updated ABI!
+        let abi_v2 = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"},{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
+        std::fs::write(&abi_path, abi_v2).expect("write live_vault.json v2");
+        let (st3, body3) =
+            post_authed_raw(app.clone(), &session, "/v1/compile", payload.clone()).await;
+        assert_eq!(st3, StatusCode::OK);
+        let resp3: CompileResponse = serde_json::from_slice(&body3).expect("resp3");
+        assert!(resp3.success, "updated live_vault.json v2 must succeed");
+        assert_ne!(
+            resp2.program_id, resp3.program_id,
+            "edited ABI file must produce a new ProgramId rather than returning cached v1"
+        );
+        assert_eq!(state.compile_cache_stats().0, 0);
+
+        // 4. Replace ABI file removing `deposit()`: identical request immediately fails!
+        let abi_v3 = r#"[{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
+        std::fs::write(&abi_path, abi_v3).expect("write live_vault.json v3");
+        let (st4, body4) = post_authed_raw(app.clone(), &session, "/v1/compile", payload).await;
+        assert_eq!(st4, StatusCode::OK);
+        let resp4: CompileResponse = serde_json::from_slice(&body4).expect("resp4");
+        assert!(
+            !resp4.success,
+            "removing deposit() from live_vault.json must immediately fail compilation"
+        );
+        assert_eq!(state.compile_cache_stats().0, 0);
+
+        // 5. `runtime_bytecode_file` also bypasses cache cleanly.
+        let live_bc_hcl = r#"
+workspace "live_bc_test" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "live_bc" {
+  chain                 = "base"
+  address               = "0x1111111111111111111111111111111111111111"
+  runtime_bytecode_file = "missing_bc.hex"
+  allow_raw_calldata    = true
+}
+"#;
+        let (st5, _) = post_authed_raw(
+            app,
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": live_bc_hcl, "path": "live_bc.hcl" }),
+        )
+        .await;
+        assert_eq!(st5, StatusCode::OK);
+        assert_eq!(
+            state.compile_cache_stats().0,
+            0,
+            "runtime_bytecode_file must bypass compile cache"
+        );
+
+        // 6. Standard Mode-C workspace examples (ex06, ex13, ex14) MUST stay on the fast cache path.
+        let prod_state = build_compile_cache_test_state(token);
+        let prod_app = crate::build_router(prod_state.share());
+        for rel in [
+            "examples/06-base-weth-concrete-revm-call.hcl",
+            "examples/13-multichain-4chain-institutional-treasury.hcl",
+            "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl",
+        ] {
+            let src = std::fs::read_to_string(repo_root.join(rel)).expect("read example");
+            let (st, body) = post_authed_raw(
+                prod_app.clone(),
+                &session,
+                "/v1/compile",
+                serde_json::json!({ "source": src, "path": rel }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let resp: CompileResponse = serde_json::from_slice(&body).expect("example resp");
+            assert!(resp.success, "example {rel} must compile cleanly");
+        }
+        assert_eq!(
+            prod_state.compile_cache_stats().0,
+            3,
+            "normal examples (ex06, ex13, ex14) must remain on the Stage-1 compile cache fast path"
+        );
+    }
+
+    #[tokio::test]
+    async fn compile_cache_accounts_for_large_retained_output_memory_and_bypasses_budget() {
+        let token = "unit-output-budget-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = format!("{token}:cafe000000000001");
+
+        // Tiny source (~650 B) whose 10 outputs each retain `input.chunk` inside
+        // `CompiledProgram.outputs` without appearing in the serialized `CompileResponse` JSON!
+        let multi_output_hcl = r#"
+workspace "retained_output_budget" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+input "chunk" {
+  type = "string"
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+output "o0" { value = input.chunk }
+output "o1" { value = input.chunk }
+output "o2" { value = input.chunk }
+output "o3" { value = input.chunk }
+output "o4" { value = input.chunk }
+output "o5" { value = input.chunk }
+output "o6" { value = input.chunk }
+output "o7" { value = input.chunk }
+output "o8" { value = input.chunk }
+output "o9" { value = input.chunk }
+"#;
+
+        // 1. A 250 KiB binding keeps `source + bindings` well under 2 MiB and `CompileResponse`
+        //    JSON under 2 KiB, yet expands to ~2.5 MiB retained inside `CompiledProgram.outputs`!
+        //    The cache MUST account for `program.outputs` and bypass insertion.
+        let big_chunk = String::from_utf8(vec![b'a'; 250_000]).expect("ascii");
+        let (st_big, body_big) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({
+                "source": multi_output_hcl,
+                "path": "retained.hcl",
+                "input_bindings": { "chunk": big_chunk }
+            }),
+        )
+        .await;
+        assert_eq!(st_big, StatusCode::OK);
+        assert!(
+            body_big.len() < 4_096,
+            "CompileResponse JSON omits outputs and stays tiny (got {} B)",
+            body_big.len()
+        );
+        let resp_big: CompileResponse = serde_json::from_slice(&body_big).expect("resp_big");
+        assert!(resp_big.success, "large output compile must still succeed");
+        assert_eq!(
+            state.compile_cache_stats(),
+            (0, 0),
+            "entry whose retained CompiledProgram.outputs exceeds 2 MiB must bypass cache"
+        );
+
+        // 2. A smaller 80 KiB binding (~800 KiB retained in `outputs` + 80 KiB binding < 2 MiB)
+        //    caches cleanly AND charges the retained output bytes against `total_bytes`.
+        let med_chunk = String::from_utf8(vec![b'b'; 80_000]).expect("ascii");
+        let (st_med, body_med) = post_authed_raw(
+            app,
+            &session,
+            "/v1/compile",
+            serde_json::json!({
+                "source": multi_output_hcl,
+                "path": "retained.hcl",
+                "input_bindings": { "chunk": med_chunk }
+            }),
+        )
+        .await;
+        assert_eq!(st_med, StatusCode::OK);
+        assert!(body_med.len() < 4_096);
+        let resp_med: CompileResponse = serde_json::from_slice(&body_med).expect("resp_med");
+        assert!(resp_med.success);
+        let (entries, accounted_bytes) = state.compile_cache_stats();
+        assert_eq!(entries, 1, "sub-2 MiB entry should cache");
+        assert!(
+            accounted_bytes >= 880_000,
+            "cache byte budget must charge retained CompiledProgram.outputs + bindings (>= 880 KB, got {accounted_bytes} B)"
+        );
+        assert!(accounted_bytes <= MAX_COMPILE_CACHE_ENTRY_BYTES);
     }
 }
