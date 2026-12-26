@@ -238,11 +238,75 @@ struct HistoryWorkbenchView: View {
                         guide.addLine(to: CGPoint(x: x, y: size.height - 8))
                         ctx.stroke(guide, with: .color(theme.signalInk), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
                     }
-                    if let r = pt.realizableUnits {
+                    if isPinned, let r = pt.realizableUnits {
                         let y = yPos(r)
-                        let rad: CGFloat = isPinned ? 5 : 3
+                        let rad: CGFloat = 5
                         ctx.fill(Path(ellipseIn: CGRect(x: x - rad, y: y - rad, width: rad * 2, height: rad * 2)), with: .color(theme.lagoonInk))
                     }
+                }
+
+                // Batch unpinned equity curve dots into 1 Path fill with sub-pixel thinning preserving start/end/extrema.
+                var unpinnedDots = Path()
+                let dotRad: CGFloat = 3
+                let maxDotColumns = max(2, Int(max(0, size.width - 48) / 4.0))
+                if pts.count <= maxDotColumns {
+                    for (i, pt) in pts.enumerated() {
+                        if let r = pt.realizableUnits {
+                            let x = xPos(i)
+                            let y = yPos(r)
+                            unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
+                        }
+                    }
+                } else {
+                    let bucketCount = maxDotColumns
+                    let totalCount = pts.count
+                    for b in 0..<bucketCount {
+                        let start = (b * totalCount) / bucketCount
+                        let end = min(totalCount, ((b + 1) * totalCount) / bucketCount)
+                        guard start < end else { continue }
+                        var minIdx: Int?
+                        var maxIdx: Int?
+                        var minVal: Int64 = .max
+                        var maxVal: Int64 = .min
+                        for i in start..<end {
+                            if let r = pts[i].realizableUnits {
+                                if r < minVal {
+                                    minVal = r
+                                    minIdx = i
+                                }
+                                if r > maxVal {
+                                    maxVal = r
+                                    maxIdx = i
+                                }
+                            }
+                        }
+                        if b == 0, let r0 = pts[0].realizableUnits {
+                            let x = xPos(0)
+                            let y = yPos(r0)
+                            unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
+                        }
+                        if let lo = minIdx, !(b == 0 && lo == 0), let r = pts[lo].realizableUnits {
+                            let x = xPos(lo)
+                            let y = yPos(r)
+                            unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
+                        }
+                        if let hi = maxIdx, hi != minIdx, !(b == 0 && hi == 0), let r = pts[hi].realizableUnits {
+                            let x = xPos(hi)
+                            let y = yPos(r)
+                            unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
+                        }
+                        if b == bucketCount - 1 {
+                            let last = totalCount - 1
+                            if last != minIdx && last != maxIdx && !(b == 0 && last == 0), let rLast = pts[last].realizableUnits {
+                                let x = xPos(last)
+                                let y = yPos(rLast)
+                                unpinnedDots.addEllipse(in: CGRect(x: x - dotRad, y: y - dotRad, width: dotRad * 2, height: dotRad * 2))
+                            }
+                        }
+                    }
+                }
+                if !unpinnedDots.isEmpty {
+                    ctx.fill(unpinnedDots, with: .color(theme.lagoonInk))
                 }
             }
             .frame(height: 220)
@@ -262,22 +326,68 @@ struct HistoryWorkbenchView: View {
                 ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.surface))
                 let pts = store.history.points
                 guard pts.count >= 2 else { return }
-                let maxBps = max(Int64(60), pts.compactMap(\.exitGapBps).max() ?? 60)
+                var maxBps: Int64 = 60
+                for pt in pts {
+                    if let bps = pt.exitGapBps, bps > maxBps {
+                        maxBps = bps
+                    }
+                }
+
+                let plotWidth = size.width - 48
+                let denom = CGFloat(pts.count - 1)
+                let minLabelSpacing: CGFloat = 24
+                let cornerSize = CGSize(width: 2, height: 2)
+                var slateBars = Path()
+                var saffronBars = Path()
+                var labelPoints: [(x: CGFloat, y: CGFloat, bps: Int64?)] = []
+                labelPoints.reserveCapacity(min(pts.count, Int(max(1, plotWidth) / minLabelSpacing) + 2))
+                var lastLabelX: CGFloat = -.greatestFiniteMagnitude
 
                 for (i, pt) in pts.enumerated() {
-                    let x = 24 + (size.width - 48) * CGFloat(i) / CGFloat(pts.count - 1)
+                    let x = 24 + plotWidth * CGFloat(i) / denom
                     if let bps = pt.exitGapBps {
                         let h = max(4, (size.height - 20) * CGFloat(bps) / CGFloat(maxBps))
                         let rect = CGRect(x: x - 12, y: size.height - 10 - h, width: 24, height: h)
-                        ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(bps >= 40 ? theme.saffronMark : theme.slateMark))
-                        if bps >= 40 && theme.colorScheme == .light {
-                            ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(theme.saffronInk), lineWidth: 1.5)
+                        if bps >= 40 {
+                            saffronBars.addRoundedRect(in: rect, cornerSize: cornerSize)
+                        } else {
+                            slateBars.addRoundedRect(in: rect, cornerSize: cornerSize)
                         }
+                        if x - lastLabelX >= minLabelSpacing {
+                            labelPoints.append((x: x, y: rect.minY - 3, bps: bps))
+                            lastLabelX = x
+                        }
+                    } else if x - lastLabelX >= minLabelSpacing {
+                        labelPoints.append((x: x, y: size.height * 0.5, bps: nil))
+                        lastLabelX = x
+                    }
+                }
+
+                if !slateBars.isEmpty {
+                    ctx.fill(slateBars, with: .color(theme.slateMark))
+                }
+                if !saffronBars.isEmpty {
+                    ctx.fill(saffronBars, with: .color(theme.saffronMark))
+                    if theme.colorScheme == .light {
+                        ctx.stroke(saffronBars, with: .color(theme.saffronInk), lineWidth: 1.5)
+                    }
+                }
+
+                var unpricedResolved: GraphicsContext.ResolvedText?
+                for item in labelPoints {
+                    if let bps = item.bps {
                         let label = ctx.resolve(Text("\(bps)").font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.ink2))
-                        ctx.draw(label, at: CGPoint(x: x, y: rect.minY - 3), anchor: .bottom)
+                        ctx.draw(label, at: CGPoint(x: item.x, y: item.y), anchor: .bottom)
                     } else {
-                        let label = ctx.resolve(Text("—").font(.system(size: 11, design: .monospaced)).foregroundStyle(theme.ink3))
-                        ctx.draw(label, at: CGPoint(x: x, y: size.height * 0.5), anchor: .center)
+                        let resolved: GraphicsContext.ResolvedText
+                        if let cached = unpricedResolved {
+                            resolved = cached
+                        } else {
+                            let created = ctx.resolve(Text("—").font(.system(size: 11, design: .monospaced)).foregroundStyle(theme.ink3))
+                            unpricedResolved = created
+                            resolved = created
+                        }
+                        ctx.draw(resolved, at: CGPoint(x: item.x, y: item.y), anchor: .center)
                     }
                 }
             }

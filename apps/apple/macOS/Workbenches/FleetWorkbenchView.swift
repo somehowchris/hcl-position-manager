@@ -389,8 +389,13 @@ struct FleetWorkbenchView: View {
             }
             Canvas { ctx, size in
                 ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.surface))
-                let priced = store.fleet.rows.filter { $0.availability == .priced && $0.realizableUnits > 0 }
-                let maxVal = max(Int64(1), priced.map(\.realizableUnits).max() ?? 1)
+                let rows = store.fleet.rows
+                var maxVal: Int64 = 1
+                for row in rows where row.availability == .priced && row.realizableUnits > 0 {
+                    if row.realizableUnits > maxVal {
+                        maxVal = row.realizableUnits
+                    }
+                }
 
                 // Soft baseline cap guide (250 bps)
                 let capPos = CGFloat(GlacierLogScale.logExitGapPositionBps(250)) / 10_000.0
@@ -400,18 +405,40 @@ struct FleetWorkbenchView: View {
                 capLine.addLine(to: CGPoint(x: size.width - 12, y: capY))
                 ctx.stroke(capLine, with: .color(theme.saffronInk.opacity(0.65)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
 
-                for row in priced {
-                    let x = 22 + (size.width - 44) * CGFloat(row.realizableUnits) / CGFloat(maxVal)
+                let selectedId = store.fleet.selectedRowId
+                let plotWidth = size.width - 44
+                let plotHeight = size.height - 24
+                let maxValFloat = CGFloat(maxVal)
+                var nominalDots = Path()
+                var cautionDots = Path()
+                var criticalDots = Path()
+
+                for row in rows where row.availability == .priced && row.realizableUnits > 0 {
+                    let x = 22 + plotWidth * CGFloat(row.realizableUnits) / maxValFloat
                     let logPos = CGFloat(GlacierLogScale.logExitGapPositionBps(UInt32(max(0, row.exitGapBps)))) / 10_000.0
-                    let y = size.height - 12 - (size.height - 24) * logPos
-                    let r: CGFloat = row.id == store.fleet.selectedRowId ? 6.5 : 4.5
-                    let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
-                    let isCaution = row.exitGapBps > 50 && row.exitGapBps <= 250
-                    let isCrit = row.exitGapBps > 250
-                    ctx.fill(dot, with: .color(isCrit ? theme.garnetMark : (isCaution ? theme.saffronMark : theme.lagoonMark)))
-                    let strokeColor = isCrit ? theme.garnetInk : (isCaution ? theme.saffronInk : theme.lagoonInk)
-                    let strokeW: CGFloat = (isCaution && theme.colorScheme == .light) ? 1.5 : 1.0
-                    ctx.stroke(dot, with: .color(strokeColor), lineWidth: strokeW)
+                    let y = size.height - 12 - plotHeight * logPos
+                    let r: CGFloat = row.id == selectedId ? 6.5 : 4.5
+                    let dotRect = CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)
+                    if row.exitGapBps > 250 {
+                        criticalDots.addEllipse(in: dotRect)
+                    } else if row.exitGapBps > 50 {
+                        cautionDots.addEllipse(in: dotRect)
+                    } else {
+                        nominalDots.addEllipse(in: dotRect)
+                    }
+                }
+
+                if !nominalDots.isEmpty {
+                    ctx.fill(nominalDots, with: .color(theme.lagoonMark))
+                    ctx.stroke(nominalDots, with: .color(theme.lagoonInk), lineWidth: 1.0)
+                }
+                if !cautionDots.isEmpty {
+                    ctx.fill(cautionDots, with: .color(theme.saffronMark))
+                    ctx.stroke(cautionDots, with: .color(theme.saffronInk), lineWidth: theme.colorScheme == .light ? 1.5 : 1.0)
+                }
+                if !criticalDots.isEmpty {
+                    ctx.fill(criticalDots, with: .color(theme.garnetMark))
+                    ctx.stroke(criticalDots, with: .color(theme.garnetInk), lineWidth: 1.0)
                 }
             }
             .frame(height: 68)

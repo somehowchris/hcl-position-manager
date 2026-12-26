@@ -15,7 +15,7 @@ struct IOSSentinelScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.md) {
                 // Alert-pipeline heartbeat pill (silence never masquerades as safety!)
                 HStack {
                     PipelineHeartbeatPill(heartbeat: store.sentinel.pipelineHeartbeat)
