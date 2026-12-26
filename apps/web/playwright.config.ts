@@ -62,8 +62,8 @@ const baseURL = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3000";
 export default defineConfig({
   testDir: "./e2e",
   testMatch: "**/*.spec.ts",
-  fullyParallel: false,
-  workers: 1,
+  fullyParallel: true,
+  workers: process.env.CI ? 2 : undefined,
   retries: 0,
   timeout: 45_000,
   expect: {
@@ -99,6 +99,17 @@ export default defineConfig({
   projects: [
     {
       name: "glacier-chromium",
+      testIgnore: /gate[45]-.*\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+      },
+    },
+    {
+      // Gate 4/5 accumulate suite metrics in module scope and write a single
+      // report JSON in afterAll (Gate 5 also exercises a live stateful hpm serve).
+      name: "glacier-chromium-gates",
+      testMatch: /gate[45]-.*\.spec\.ts/,
+      fullyParallel: false,
       use: {
         browserName: "chromium",
       },
