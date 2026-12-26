@@ -108,17 +108,55 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Pre-compile real_fork_bench in release mode outside the timed envelope.
-echo "==> Compiling real_fork_bench (--release --locked)..." >&2
-cargo build --release --locked -p hpm-fork-proofs --example real_fork_bench
-
-# 2. Optionally compile and launch isolated hpm-onnx-sidecar on a private 0600 UDS socket.
-ONNX_SOCKET=""
+# 1. Pre-compile real_fork_bench and (optionally) isolated hpm-onnx-sidecar outside the timed
+#    envelope. Overlap the two builds whenever they target disjoint CARGO_TARGET_DIRs (separate
+#    workspaces and lockfiles) while preserving clean log output and strict exit-code propagation.
+BUILD_ONNX=0
+ONNX_TARGET_DIR=""
 if [[ "${SKIP_ONNX}" -eq 0 && -f "${REPO_ROOT}/integrations/hpm-onnx-sidecar/Cargo.toml" ]]; then
-  echo "==> Compiling hpm-onnx-sidecar (--release --locked)..." >&2
+  BUILD_ONNX=1
   ONNX_TARGET_DIR="${HPM_ONNX_TARGET_DIR:-${CARGO_TARGET_DIR}-onnx}"
+fi
+
+if [[ "${BUILD_ONNX}" -eq 1 && "${ONNX_TARGET_DIR}" != "${CARGO_TARGET_DIR}" ]]; then
+  BENCH_BUILD_LOG="${TMP_RUN_DIR}/bench-build.log"
+  ONNX_BUILD_LOG="${TMP_RUN_DIR}/onnx-build.log"
+  echo "==> Compiling real_fork_bench and hpm-onnx-sidecar concurrently (--release --locked)..." >&2
+  cargo build --release --locked -p hpm-fork-proofs --example real_fork_bench \
+    >"${BENCH_BUILD_LOG}" 2>&1 &
+  BENCH_BUILD_PID="$!"
   CARGO_TARGET_DIR="${ONNX_TARGET_DIR}" cargo build --release --locked \
-    --manifest-path "${REPO_ROOT}/integrations/hpm-onnx-sidecar/Cargo.toml"
+    --manifest-path "${REPO_ROOT}/integrations/hpm-onnx-sidecar/Cargo.toml" \
+    >"${ONNX_BUILD_LOG}" 2>&1 &
+  ONNX_BUILD_PID="$!"
+
+  BENCH_BUILD_RC=0
+  wait "${BENCH_BUILD_PID}" || BENCH_BUILD_RC=$?
+  cat "${BENCH_BUILD_LOG}" >&2
+
+  ONNX_BUILD_RC=0
+  wait "${ONNX_BUILD_PID}" || ONNX_BUILD_RC=$?
+  cat "${ONNX_BUILD_LOG}" >&2
+
+  if [[ "${BENCH_BUILD_RC}" -ne 0 ]]; then
+    exit "${BENCH_BUILD_RC}"
+  fi
+  if [[ "${ONNX_BUILD_RC}" -ne 0 ]]; then
+    exit "${ONNX_BUILD_RC}"
+  fi
+else
+  echo "==> Compiling real_fork_bench (--release --locked)..." >&2
+  cargo build --release --locked -p hpm-fork-proofs --example real_fork_bench
+  if [[ "${BUILD_ONNX}" -eq 1 ]]; then
+    echo "==> Compiling hpm-onnx-sidecar (--release --locked)..." >&2
+    CARGO_TARGET_DIR="${ONNX_TARGET_DIR}" cargo build --release --locked \
+      --manifest-path "${REPO_ROOT}/integrations/hpm-onnx-sidecar/Cargo.toml"
+  fi
+fi
+
+# 2. Optionally launch isolated hpm-onnx-sidecar on a private 0600 UDS socket.
+ONNX_SOCKET=""
+if [[ "${BUILD_ONNX}" -eq 1 ]]; then
   ONNX_BIN="${ONNX_TARGET_DIR}/release/hpm-onnx-sidecar"
   ONNX_SOCKET="${TMP_RUN_DIR}/onnx-sidecar.sock"
   "${ONNX_BIN}" \
@@ -127,11 +165,11 @@ if [[ "${SKIP_ONNX}" -eq 0 && -f "${REPO_ROOT}/integrations/hpm-onnx-sidecar/Car
     --socket "${ONNX_SOCKET}" \
     >"${TMP_RUN_DIR}/onnx-sidecar.log" 2>&1 &
   ONNX_PID="$!"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 300); do
     if [[ -S "${ONNX_SOCKET}" ]]; then
       break
     fi
-    sleep 0.1
+    sleep 0.02
   done
   if [[ ! -S "${ONNX_SOCKET}" ]]; then
     echo "WARN: hpm-onnx-sidecar socket did not appear; continuing without ONNX UDS bench" >&2
@@ -139,7 +177,8 @@ if [[ "${SKIP_ONNX}" -eq 0 && -f "${REPO_ROOT}/integrations/hpm-onnx-sidecar/Car
   fi
 fi
 
-# 3. Probe reachable live endpoints (strictly RPC-only, zero third-party indexers).
+# 3. Probe reachable live endpoints concurrently (strictly RPC-only, zero third-party indexers),
+#    then assemble BENCH_ARGS in exact deterministic precedence order.
 BENCH_ARGS=(
   --iterations "${ITERATIONS}"
   --hydration-iterations "${HYDRATION_ITERATIONS}"
@@ -149,44 +188,107 @@ if [[ "${PINNED_FORK_CACHE_BENCH}" -eq 1 ]]; then
   BENCH_ARGS+=(--pinned-fork-cache-bench)
 fi
 
+PROBE_DIR="$(mktemp -d "${TMP_RUN_DIR}/probes.XXXXXX")"
+PROBE_PIDS=()
+
+launch_block_probe() {
+  local name="$1"
+  local endpoint="$2"
+  (
+    if probe_block_number "${endpoint}"; then
+      : >"${PROBE_DIR}/${name}.ok"
+    fi
+  ) &
+  PROBE_PIDS+=("$!")
+}
+
+if [[ -n "${RETH_URL}" ]]; then
+  launch_block_probe "reth" "${RETH_URL}"
+  (
+    probe_client_version "${RETH_URL}" >"${PROBE_DIR}/reth.version"
+  ) &
+  PROBE_PIDS+=("$!")
+fi
+if [[ -n "${ERPC_URL}" ]]; then
+  launch_block_probe "erpc_sim_1" "${ERPC_URL}/sim/evm/1"
+  launch_block_probe "erpc_main_1" "${ERPC_URL}/main/evm/1"
+  if [[ -z "${OP_URL}" ]]; then
+    launch_block_probe "erpc_sim_10" "${ERPC_URL}/sim/evm/10"
+  fi
+  if [[ -z "${ARB_URL}" ]]; then
+    launch_block_probe "erpc_sim_42161" "${ERPC_URL}/sim/evm/42161"
+  fi
+fi
+if [[ -n "${ETH_FORK_URL}" ]]; then
+  launch_block_probe "eth_fork" "${ETH_FORK_URL}"
+fi
+if [[ -n "${BASE_FORK_URL}" ]]; then
+  launch_block_probe "base_fork" "${BASE_FORK_URL}"
+fi
+if [[ -n "${OP_URL}" ]]; then
+  launch_block_probe "op" "${OP_URL}"
+fi
+if [[ -n "${ARB_URL}" ]]; then
+  launch_block_probe "arb" "${ARB_URL}"
+fi
+
+if [[ "${#PROBE_PIDS[@]}" -gt 0 ]]; then
+  for pid in "${PROBE_PIDS[@]}"; do
+    wait "${pid}" || true
+  done
+fi
+
 RETH_VERSION=""
-if [[ -n "${RETH_URL}" ]] && probe_block_number "${RETH_URL}"; then
-  RETH_VERSION="$(probe_client_version "${RETH_URL}")"
+if [[ -f "${PROBE_DIR}/reth.ok" ]]; then
+  if [[ -f "${PROBE_DIR}/reth.version" ]]; then
+    RETH_VERSION="$(cat "${PROBE_DIR}/reth.version")"
+  fi
   echo "==> Live Reth endpoint detected: ${RETH_URL}" >&2
   BENCH_ARGS+=(--reth-url "${RETH_URL}")
 else
   echo "INFO: Reth endpoint ${RETH_URL} not reachable; skipping live Reth workload." >&2
 fi
 
-if [[ -n "${ERPC_URL}" ]] && probe_block_number "${ERPC_URL}/sim/evm/1"; then
+OP_OK=0
+ARB_OK=0
+if [[ -f "${PROBE_DIR}/op.ok" ]]; then
+  OP_OK=1
+fi
+if [[ -f "${PROBE_DIR}/arb.ok" ]]; then
+  ARB_OK=1
+fi
+
+if [[ -f "${PROBE_DIR}/erpc_sim_1.ok" ]]; then
   echo "==> Live local eRPC gateway detected: ${ERPC_URL}" >&2
   BENCH_ARGS+=(--erpc-url "${ERPC_URL}")
-  if [[ -z "${OP_URL}" ]] && probe_block_number "${ERPC_URL}/sim/evm/10"; then
+  if [[ -z "${OP_URL}" && -f "${PROBE_DIR}/erpc_sim_10.ok" ]]; then
     OP_URL="${ERPC_URL}/sim/evm/10"
+    OP_OK=1
   fi
-  if [[ -z "${ARB_URL}" ]] && probe_block_number "${ERPC_URL}/sim/evm/42161"; then
+  if [[ -z "${ARB_URL}" && -f "${PROBE_DIR}/erpc_sim_42161.ok" ]]; then
     ARB_URL="${ERPC_URL}/sim/evm/42161"
+    ARB_OK=1
   fi
-elif [[ -n "${ERPC_URL}" ]] && probe_block_number "${ERPC_URL}/main/evm/1"; then
+elif [[ -f "${PROBE_DIR}/erpc_main_1.ok" ]]; then
   echo "==> Live local eRPC gateway detected (/main): ${ERPC_URL}" >&2
   BENCH_ARGS+=(--erpc-url "${ERPC_URL}")
 else
   echo "INFO: eRPC endpoint ${ERPC_URL} not reachable; checking explicit per-chain URLs." >&2
 fi
 
-if [[ -n "${ETH_FORK_URL}" ]] && probe_block_number "${ETH_FORK_URL}"; then
+if [[ -f "${PROBE_DIR}/eth_fork.ok" ]]; then
   echo "==> Live Ethereum Mainnet fork detected: ${ETH_FORK_URL}" >&2
   BENCH_ARGS+=(--eth-fork-url "${ETH_FORK_URL}")
 fi
-if [[ -n "${BASE_FORK_URL}" ]] && probe_block_number "${BASE_FORK_URL}"; then
+if [[ -f "${PROBE_DIR}/base_fork.ok" ]]; then
   echo "==> Live Base Mainnet fork detected: ${BASE_FORK_URL}" >&2
   BENCH_ARGS+=(--base-fork-url "${BASE_FORK_URL}")
 fi
-if [[ -n "${OP_URL}" ]] && probe_block_number "${OP_URL}"; then
+if [[ "${OP_OK}" -eq 1 ]]; then
   echo "==> Live Optimism RPC detected: ${OP_URL}" >&2
   BENCH_ARGS+=(--op-url "${OP_URL}")
 fi
-if [[ -n "${ARB_URL}" ]] && probe_block_number "${ARB_URL}"; then
+if [[ "${ARB_OK}" -eq 1 ]]; then
   echo "==> Live Arbitrum One RPC detected: ${ARB_URL}" >&2
   BENCH_ARGS+=(--arb-url "${ARB_URL}")
 fi
