@@ -14,7 +14,6 @@ default = ["execution"]
 execution = ["dep:hpm-exec"]
 
 [dependencies]
-alloy-eips.workspace = true
 alloy-primitives.workspace = true
 bytes.workspace = true
 hpm-accounting.workspace = true
@@ -34,7 +33,6 @@ hpm-rpc.workspace = true
 hpm-sim.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 url.workspace = true
 redb.workspace = true
 serde.workspace = true

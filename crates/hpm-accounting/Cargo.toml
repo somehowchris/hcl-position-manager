@@ -11,17 +11,12 @@ bench = false
 
 [dependencies]
 alloy-primitives.workspace = true
-blake3.workspace = true
 hashbrown.workspace = true
 hpm-domain.workspace = true
-hpm-execution-ir.workspace = true
 hpm-kernel.workspace = true
-hpm-protocols.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-smallvec.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
