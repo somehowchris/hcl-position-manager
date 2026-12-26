@@ -463,26 +463,29 @@ fn serialize_conflicting_resource_writes(
         if list.len() < 2 {
             continue;
         }
-        list.sort_unstable();
-        list.dedup();
-        list.sort_by_key(|idx| {
+        list.sort_unstable_by_key(|idx| {
             let r = usize::try_from(idx.0)
                 .ok()
                 .and_then(|i| topo_rank.get(i).copied())
                 .unwrap_or(usize::MAX);
             (r, *idx)
         });
+        list.dedup();
         for pair in list.windows(2) {
             if let [prev, next] = *pair
                 && let (Ok(prev_i), Ok(next_i)) = (usize::try_from(prev.0), usize::try_from(next.0))
             {
                 let prev_rank = topo_rank.get(prev_i).copied().unwrap_or(usize::MAX);
                 let next_rank = topo_rank.get(next_i).copied().unwrap_or(usize::MAX);
-                // Every existing and newly added edge strictly increases `topo_rank`, so when
-                // `prev_rank < next_rank`, no reverse path `next -> prev` can exist.
+                // `topo` is a verified strict permutation `0..n` of all vertices, so distinct
+                // writers carry strictly distinct ranks (`prev_rank < next_rank`). Every existing
+                // and newly added edge strictly increases `topo_rank`, keeping `topo_rank` a valid
+                // strict topological order across the whole loop (with `usize::MAX` fallback).
                 let has_reverse = prev_rank >= next_rank
                     && scratch.has_path_bidir(out_adj, in_adj, next_i, prev_i);
-                if !has_reverse && !scratch.has_path_bidir(out_adj, in_adj, prev_i, next_i) {
+                if !has_reverse
+                    && !scratch.has_path_bidir_ranked(out_adj, in_adj, &topo_rank, prev_i, next_i)
+                {
                     arena.push_edge(FlowGraphEdge {
                         from: prev,
                         to: next,
