@@ -10,6 +10,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use alloy_primitives::U256;
@@ -153,27 +155,50 @@ pub struct ResidualExtractionReport {
 pub fn extract_residual_route_queries(
     input: &ResidualExtractInput<'_>,
 ) -> Result<ResidualExtractionReport, FlowGraphError> {
-    let mut remaining_inventory: BTreeMap<(HolderRef, AssetId), U256> = BTreeMap::new();
-    for (&key, &val) in input.available_inventory {
-        remaining_inventory.insert(key, val);
-    }
+    let remaining_inventory: BTreeMap<(HolderRef, AssetId), U256> = input
+        .available_inventory
+        .iter()
+        .map(|(&key, &val)| (key, val))
+        .collect();
 
+    let sorted_demands: Cow<'_, [IntentDemand]> =
+        if input.intent_demands.is_sorted_by_key(demand_sort_key) {
+            Cow::Borrowed(input.intent_demands)
+        } else {
+            let mut owned = input.intent_demands.to_vec();
+            owned.sort_unstable_by_key(demand_sort_key);
+            Cow::Owned(owned)
+        };
+
+    extract_residual_route_queries_inner(
+        remaining_inventory,
+        input.bucket_supplies,
+        &sorted_demands,
+        input.dust_policy,
+    )
+}
+
+fn extract_residual_route_queries_inner(
+    mut remaining_inventory: BTreeMap<(HolderRef, AssetId), U256>,
+    bucket_supplies: &[BucketSupply],
+    sorted_demands: &[IntentDemand],
+    dust_policy: &DustPolicy,
+) -> Result<ResidualExtractionReport, FlowGraphError> {
     let mut skipped_self_swaps = Vec::new();
     let mut skipped_dust = Vec::new();
-    let mut raw_queries: Vec<(HolderRef, IntentIndex, RouteQueryKind)> = Vec::new();
+    let mut queries: Vec<RouteQuery> =
+        Vec::with_capacity(bucket_supplies.len().saturating_add(sorted_demands.len()));
 
     collect_bucket_queries(
-        input,
-        &mut raw_queries,
+        bucket_supplies,
+        dust_policy,
+        &mut queries,
         &mut skipped_self_swaps,
         &mut skipped_dust,
     )?;
 
-    // 2. Intent demands sorted deterministically so inventory netting is order-independent.
-    let mut sorted_demands: Vec<IntentDemand> = input.intent_demands.to_vec();
-    sorted_demands.sort_unstable_by_key(|d| (d.holder, d.demand.0, d.asset_out, d.funding_asset));
-
-    for demand in sorted_demands {
+    // 2. Net already-sorted intent demands deterministically against holder inventory.
+    for &demand in sorted_demands {
         validate_holder_asset_chain(demand.holder, demand.funding_asset, "demand funding_asset")?;
         validate_holder_asset_chain(demand.holder, demand.asset_out, "demand asset_out")?;
 
@@ -187,7 +212,7 @@ pub fn extract_residual_route_queries(
         if deficit.is_zero() {
             continue;
         }
-        if input.dust_policy.is_dust(demand.asset_out, deficit) {
+        if dust_policy.is_dust(demand.asset_out, deficit) {
             skipped_dust.push(SkippedDustResidual {
                 holder: demand.holder,
                 demand: demand.demand,
@@ -205,32 +230,25 @@ pub fn extract_residual_route_queries(
             });
             continue;
         }
-        raw_queries.push((
-            demand.holder,
-            demand.demand,
-            RouteQueryKind::CoverDeficit {
+        queries.push(RouteQuery {
+            id: RouteQueryId(0),
+            holder: demand.holder,
+            kind: RouteQueryKind::CoverDeficit {
                 asset_in: demand.funding_asset,
                 asset_out: demand.asset_out,
                 amount_out: deficit,
             },
-        ));
+            demand: demand.demand,
+        });
     }
 
-    // 3. Deterministic total order and dense `RouteQueryId(0..n)` assignment.
-    raw_queries.sort_unstable_by_key(|(holder, demand, kind)| {
-        let (tag, asset_in, asset_out, amount) = query_sort_key(*kind);
-        (*holder, demand.0, tag, asset_in, asset_out, amount)
-    });
-
-    let mut queries = Vec::with_capacity(raw_queries.len());
-    for (idx, (holder, demand, kind)) in raw_queries.into_iter().enumerate() {
+    // 3. Deterministic total order and dense `RouteQueryId(0..n)` assignment in-place.
+    if !queries.is_sorted_by(|a, b| cmp_route_query(a, b).is_le()) {
+        queries.sort_unstable_by(cmp_route_query);
+    }
+    for (idx, query) in queries.iter_mut().enumerate() {
         let qid = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
-        queries.push(RouteQuery {
-            id: RouteQueryId(qid),
-            holder,
-            kind,
-            demand,
-        });
+        query.id = RouteQueryId(qid);
     }
 
     Ok(ResidualExtractionReport {
@@ -242,12 +260,13 @@ pub fn extract_residual_route_queries(
 }
 
 fn collect_bucket_queries(
-    input: &ResidualExtractInput<'_>,
-    raw_queries: &mut Vec<(HolderRef, IntentIndex, RouteQueryKind)>,
+    bucket_supplies: &[BucketSupply],
+    dust_policy: &DustPolicy,
+    queries: &mut Vec<RouteQuery>,
     skipped_self_swaps: &mut Vec<SkippedSelfSwap>,
     skipped_dust: &mut Vec<SkippedDustResidual>,
 ) -> Result<(), FlowGraphError> {
-    for bucket in input.bucket_supplies {
+    for bucket in bucket_supplies {
         validate_holder_asset_chain(bucket.holder, bucket.asset_in, "bucket asset_in")?;
         validate_holder_asset_chain(bucket.holder, bucket.asset_out, "bucket asset_out")?;
 
@@ -260,7 +279,7 @@ fn collect_bucket_queries(
             });
             continue;
         }
-        if input.dust_policy.is_dust(bucket.asset_in, bucket.amount_in) {
+        if dust_policy.is_dust(bucket.asset_in, bucket.amount_in) {
             skipped_dust.push(SkippedDustResidual {
                 holder: bucket.holder,
                 demand: bucket.demand,
@@ -269,16 +288,17 @@ fn collect_bucket_queries(
             });
             continue;
         }
-        raw_queries.push((
-            bucket.holder,
-            bucket.demand,
-            RouteQueryKind::SpendBucket {
+        queries.push(RouteQuery {
+            id: RouteQueryId(0),
+            holder: bucket.holder,
+            kind: RouteQueryKind::SpendBucket {
                 bucket: bucket.bucket,
                 asset_in: bucket.asset_in,
                 amount_in: bucket.amount_in,
                 asset_out: bucket.asset_out,
             },
-        ));
+            demand: bucket.demand,
+        });
     }
     Ok(())
 }
@@ -299,10 +319,8 @@ pub fn extract_residual_queries_from_arena(
     funding_assets: &BTreeMap<HolderRef, AssetId>,
     dust_policy: &DustPolicy,
 ) -> Result<ResidualExtractionReport, FlowGraphError> {
-    let mut available: BTreeMap<(HolderRef, AssetId), U256> = BTreeMap::new();
-    for (&k, &v) in observed_balances {
-        available.insert(k, v);
-    }
+    let mut available: BTreeMap<(HolderRef, AssetId), U256> =
+        observed_balances.iter().map(|(&k, &v)| (k, v)).collect();
 
     let mut demands = Vec::new();
     for vertex in arena.vertices() {
@@ -350,12 +368,11 @@ pub fn extract_residual_queries_from_arena(
         }
     }
 
-    extract_residual_route_queries(&ResidualExtractInput {
-        available_inventory: &available,
-        bucket_supplies: &[],
-        intent_demands: &demands,
-        dust_policy,
-    })
+    if !demands.is_sorted_by_key(demand_sort_key) {
+        demands.sort_unstable_by_key(demand_sort_key);
+    }
+
+    extract_residual_route_queries_inner(available, &[], &demands, dust_policy)
 }
 
 fn validate_holder_asset_chain(
@@ -370,6 +387,22 @@ fn validate_holder_asset_chain(
         )));
     }
     Ok(())
+}
+
+const fn demand_sort_key(demand: &IntentDemand) -> (HolderRef, u32, AssetId, AssetId) {
+    (
+        demand.holder,
+        demand.demand.0,
+        demand.asset_out,
+        demand.funding_asset,
+    )
+}
+
+fn cmp_route_query(a: &RouteQuery, b: &RouteQuery) -> Ordering {
+    a.holder
+        .cmp(&b.holder)
+        .then_with(|| a.demand.0.cmp(&b.demand.0))
+        .then_with(|| query_sort_key(a.kind).cmp(&query_sort_key(b.kind)))
 }
 
 const fn query_sort_key(kind: RouteQueryKind) -> (u8, AssetId, AssetId, U256) {
@@ -538,5 +571,438 @@ mod tests {
         })
         .err();
         assert!(matches!(err, Some(FlowGraphError::InvalidInput(_))));
+    }
+
+    fn reference_collect_buckets(
+        input: &ResidualExtractInput<'_>,
+        raw_queries: &mut Vec<(HolderRef, IntentIndex, RouteQueryKind)>,
+        skipped_self_swaps: &mut Vec<SkippedSelfSwap>,
+        skipped_dust: &mut Vec<SkippedDustResidual>,
+    ) -> Result<(), FlowGraphError> {
+        for bucket in input.bucket_supplies {
+            validate_holder_asset_chain(bucket.holder, bucket.asset_in, "bucket asset_in")?;
+            validate_holder_asset_chain(bucket.holder, bucket.asset_out, "bucket asset_out")?;
+            if bucket.asset_in == bucket.asset_out {
+                skipped_self_swaps.push(SkippedSelfSwap {
+                    holder: bucket.holder,
+                    demand: bucket.demand,
+                    asset: bucket.asset_in,
+                    amount: bucket.amount_in,
+                });
+                continue;
+            }
+            if input.dust_policy.is_dust(bucket.asset_in, bucket.amount_in) {
+                skipped_dust.push(SkippedDustResidual {
+                    holder: bucket.holder,
+                    demand: bucket.demand,
+                    asset: bucket.asset_in,
+                    amount: bucket.amount_in,
+                });
+                continue;
+            }
+            raw_queries.push((
+                bucket.holder,
+                bucket.demand,
+                RouteQueryKind::SpendBucket {
+                    bucket: bucket.bucket,
+                    asset_in: bucket.asset_in,
+                    amount_in: bucket.amount_in,
+                    asset_out: bucket.asset_out,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn reference_extract(
+        input: &ResidualExtractInput<'_>,
+    ) -> Result<ResidualExtractionReport, FlowGraphError> {
+        let mut remaining_inventory: BTreeMap<(HolderRef, AssetId), U256> = BTreeMap::new();
+        for (&key, &val) in input.available_inventory {
+            remaining_inventory.insert(key, val);
+        }
+        let mut skipped_self_swaps = Vec::new();
+        let mut skipped_dust = Vec::new();
+        let mut raw_queries: Vec<(HolderRef, IntentIndex, RouteQueryKind)> = Vec::new();
+        reference_collect_buckets(
+            input,
+            &mut raw_queries,
+            &mut skipped_self_swaps,
+            &mut skipped_dust,
+        )?;
+        let mut sorted_demands: Vec<IntentDemand> = input.intent_demands.to_vec();
+        sorted_demands
+            .sort_unstable_by_key(|d| (d.holder, d.demand.0, d.asset_out, d.funding_asset));
+        for demand in sorted_demands {
+            validate_holder_asset_chain(
+                demand.holder,
+                demand.funding_asset,
+                "demand funding_asset",
+            )?;
+            validate_holder_asset_chain(demand.holder, demand.asset_out, "demand asset_out")?;
+            let inv_entry = remaining_inventory
+                .entry((demand.holder, demand.asset_out))
+                .or_insert(U256::ZERO);
+            let covered = (*inv_entry).min(demand.required_amount);
+            *inv_entry = inv_entry.saturating_sub(covered);
+            let deficit = demand.required_amount.saturating_sub(covered);
+            if deficit.is_zero() {
+                continue;
+            }
+            if input.dust_policy.is_dust(demand.asset_out, deficit) {
+                skipped_dust.push(SkippedDustResidual {
+                    holder: demand.holder,
+                    demand: demand.demand,
+                    asset: demand.asset_out,
+                    amount: deficit,
+                });
+                continue;
+            }
+            if demand.funding_asset == demand.asset_out {
+                skipped_self_swaps.push(SkippedSelfSwap {
+                    holder: demand.holder,
+                    demand: demand.demand,
+                    asset: demand.asset_out,
+                    amount: deficit,
+                });
+                continue;
+            }
+            raw_queries.push((
+                demand.holder,
+                demand.demand,
+                RouteQueryKind::CoverDeficit {
+                    asset_in: demand.funding_asset,
+                    asset_out: demand.asset_out,
+                    amount_out: deficit,
+                },
+            ));
+        }
+        raw_queries.sort_unstable_by_key(|(holder, demand, kind)| {
+            let (tag, asset_in, asset_out, amount) = query_sort_key(*kind);
+            (*holder, demand.0, tag, asset_in, asset_out, amount)
+        });
+        let mut queries = Vec::with_capacity(raw_queries.len());
+        for (idx, (holder, demand, kind)) in raw_queries.into_iter().enumerate() {
+            let qid = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
+            queries.push(RouteQuery {
+                id: RouteQueryId(qid),
+                holder,
+                kind,
+                demand,
+            });
+        }
+        Ok(ResidualExtractionReport {
+            queries,
+            remaining_inventory,
+            skipped_self_swaps,
+            skipped_dust,
+        })
+    }
+
+    #[test]
+    fn empty_and_dust_threshold_boundaries_match_reference() -> Result<(), FlowGraphError> {
+        let holder = HolderRef {
+            chain: Chain::Base,
+            holder: HOLDER,
+        };
+        let weth = AssetId::erc20(Chain::Base, WETH);
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let empty_inv = BTreeMap::new();
+        let mut dust = DustPolicy::with_default(U256::from(10_u64));
+        dust.per_asset_min_amount.insert(usdc, U256::from(25_u64));
+
+        // Empty inputs
+        let empty = extract_residual_route_queries(&ResidualExtractInput {
+            available_inventory: &empty_inv,
+            bucket_supplies: &[],
+            intent_demands: &[],
+            dust_policy: &dust,
+        })?;
+        assert_eq!(empty, ResidualExtractionReport::default());
+
+        // Exact threshold boundaries: 0 (zero), 24 (dust), 25 (kept), 9 (default dust), 10 (kept)
+        let demands = [
+            IntentDemand {
+                holder,
+                demand: IntentIndex(0),
+                funding_asset: weth,
+                asset_out: usdc,
+                required_amount: U256::ZERO,
+            },
+            IntentDemand {
+                holder,
+                demand: IntentIndex(1),
+                funding_asset: weth,
+                asset_out: usdc,
+                required_amount: U256::from(24_u64),
+            },
+            IntentDemand {
+                holder,
+                demand: IntentIndex(2),
+                funding_asset: weth,
+                asset_out: usdc,
+                required_amount: U256::from(25_u64),
+            },
+            IntentDemand {
+                holder,
+                demand: IntentIndex(3),
+                funding_asset: usdc,
+                asset_out: weth,
+                required_amount: U256::from(9_u64),
+            },
+            IntentDemand {
+                holder,
+                demand: IntentIndex(4),
+                funding_asset: usdc,
+                asset_out: weth,
+                required_amount: U256::from(10_u64),
+            },
+        ];
+        let input = ResidualExtractInput {
+            available_inventory: &empty_inv,
+            bucket_supplies: &[],
+            intent_demands: &demands,
+            dust_policy: &dust,
+        };
+        let actual = extract_residual_route_queries(&input)?;
+        let expected = reference_extract(&input)?;
+        assert_eq!(actual, expected);
+        assert_eq!(actual.queries.len(), 2);
+        assert_eq!(actual.skipped_dust.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sorted_unsorted_and_duplicate_holder_demands_match_reference() -> Result<(), FlowGraphError>
+    {
+        use alloy_primitives::keccak256;
+
+        let holder_a = HolderRef {
+            chain: Chain::Base,
+            holder: HOLDER,
+        };
+        let holder_b = HolderRef {
+            chain: Chain::Base,
+            holder: address!("2222222222222222222222222222222222222222"),
+        };
+        let weth = AssetId::erc20(Chain::Base, WETH);
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let aero = AssetId::erc20(Chain::Base, AERO);
+
+        let mut inventory = BTreeMap::new();
+        inventory.insert((holder_a, usdc), U256::from(5_000_u64));
+        inventory.insert((holder_b, weth), U256::from(2_500_u64));
+        let dust = DustPolicy::with_default(U256::from(5_u64));
+
+        // 2,000-demand stress + duplicate-holder netting across two holders & buckets.
+        let mut sorted_demands = Vec::with_capacity(2_000);
+        for idx in 0_u32..2_000_u32 {
+            let holder = if idx < 1_000 { holder_a } else { holder_b };
+            let (funding_asset, asset_out) = match idx.checked_rem(3) {
+                Some(0) => (weth, usdc),
+                Some(1) => (usdc, weth),
+                _ => (aero, usdc),
+            };
+            sorted_demands.push(IntentDemand {
+                holder,
+                demand: IntentIndex(idx),
+                funding_asset,
+                asset_out,
+                required_amount: U256::from(u64::from(idx.saturating_add(1)).saturating_mul(7)),
+            });
+        }
+        sorted_demands.sort_unstable_by_key(demand_sort_key);
+        let mut unsorted_demands = sorted_demands.clone();
+        unsorted_demands.reverse();
+
+        let buckets = [
+            BucketSupply {
+                holder: holder_b,
+                bucket: BucketId(B256::repeat_byte(0x02)),
+                asset_in: aero,
+                amount_in: U256::from(777_u64),
+                asset_out: usdc,
+                demand: IntentIndex(500),
+            },
+            BucketSupply {
+                holder: holder_a,
+                bucket: BucketId(B256::repeat_byte(0x01)),
+                asset_in: aero,
+                amount_in: U256::from(333_u64),
+                asset_out: weth,
+                demand: IntentIndex(10),
+            },
+        ];
+
+        let sorted_in = ResidualExtractInput {
+            available_inventory: &inventory,
+            bucket_supplies: &buckets,
+            intent_demands: &sorted_demands,
+            dust_policy: &dust,
+        };
+        let unsorted_in = ResidualExtractInput {
+            available_inventory: &inventory,
+            bucket_supplies: &buckets,
+            intent_demands: &unsorted_demands,
+            dust_policy: &dust,
+        };
+
+        let actual_sorted = extract_residual_route_queries(&sorted_in)?;
+        let actual_unsorted = extract_residual_route_queries(&unsorted_in)?;
+        let expected = reference_extract(&sorted_in)?;
+
+        assert_eq!(actual_sorted, expected);
+        assert_eq!(actual_unsorted, expected);
+        let actual_digest = serde_json::to_vec(&actual_sorted.queries)
+            .ok()
+            .map(keccak256);
+        let expected_digest = serde_json::to_vec(&expected.queries).ok().map(keccak256);
+        assert!(actual_digest.is_some());
+        assert_eq!(actual_digest, expected_digest);
+        Ok(())
+    }
+
+    fn make_obligation_vertex(
+        sender: Address,
+        asset: AssetId,
+        direction: FlowDirection,
+        amount: u128,
+        state: hpm_domain::NodeStateDto,
+    ) -> crate::dag::FlowVertex {
+        use crate::dag::{
+            CheckpointSensitivity, EntitlementClass, FlowVertex, MakinaLockStatus,
+            PreAsyncSafetyFlags,
+        };
+        use hpm_domain::{Availability, BatchId, ExecutionTarget, FlowNodeKind, GraphIdx, Stage};
+        use smallvec::smallvec;
+
+        FlowVertex {
+            idx: GraphIdx(0),
+            label: "obligation".to_owned(),
+            kind: FlowNodeKind::ConvexSwap,
+            chain: Chain::Base,
+            position_id: None,
+            pool_id: None,
+            target: ExecutionTarget::Weiroll,
+            sender,
+            executor: HOLDER,
+            wave: 0,
+            batch_id: None,
+            bundle_id: None,
+            produced_boundary: None,
+            required_boundaries: smallvec![],
+            stage: Stage::Transaction,
+            availability: Availability::InTx(BatchId(0)),
+            state,
+            custody: None,
+            resources: smallvec![],
+            entitlements: smallvec![],
+            token_in: smallvec![],
+            token_out: smallvec![],
+            min_amount_out: None,
+            makina_lock: MakinaLockStatus::Unlocked,
+            pre_async_safety: PreAsyncSafetyFlags::new(0),
+            payload: FlowNodePayload::TokenObligation {
+                asset,
+                direction,
+                amount,
+                min_child_output: 0,
+                entitlement: EntitlementClass::FungibleWallet,
+                checkpoint: CheckpointSensitivity::Insensitive,
+            },
+            source_span: None,
+        }
+    }
+
+    #[test]
+    fn arena_roundtrip_nets_supply_ignores_inactive_and_matches_direct_extract()
+    -> Result<(), FlowGraphError> {
+        use hpm_domain::NodeStateDto;
+
+        let holder_a = HolderRef {
+            chain: Chain::Base,
+            holder: HOLDER,
+        };
+        let holder_b = HolderRef {
+            chain: Chain::Base,
+            holder: address!("2222222222222222222222222222222222222222"),
+        };
+        let weth = AssetId::erc20(Chain::Base, WETH);
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+
+        let mut arena = FlowDagArena::new();
+        // Deliberately push holder_b before holder_a so arena demands are unsorted.
+        arena.push_vertex(make_obligation_vertex(
+            holder_b.holder,
+            usdc,
+            FlowDirection::Demand,
+            500,
+            NodeStateDto::Ready,
+        ))?;
+        arena.push_vertex(make_obligation_vertex(
+            holder_a.holder,
+            usdc,
+            FlowDirection::Supply,
+            300,
+            NodeStateDto::Ready,
+        ))?;
+        arena.push_vertex(make_obligation_vertex(
+            holder_a.holder,
+            usdc,
+            FlowDirection::Demand,
+            1_000,
+            NodeStateDto::Ready,
+        ))?;
+        // Inactive + zero-amount vertices must be ignored.
+        arena.push_vertex(make_obligation_vertex(
+            holder_a.holder,
+            usdc,
+            FlowDirection::Demand,
+            9_999,
+            NodeStateDto::OptimizedAway,
+        ))?;
+        arena.push_vertex(make_obligation_vertex(
+            holder_a.holder,
+            usdc,
+            FlowDirection::Demand,
+            0,
+            NodeStateDto::Ready,
+        ))?;
+
+        let observed = BTreeMap::from([((holder_a, usdc), U256::from(200_u64))]);
+        let funding = BTreeMap::from([(holder_a, weth), (holder_b, weth)]);
+        let dust = DustPolicy::with_default(U256::from(10_u64));
+
+        let arena_report = extract_residual_queries_from_arena(&arena, &observed, &funding, &dust)?;
+
+        // Expected direct equivalent: holder_a has 200 observed + 300 supply = 500 -> 500 deficit;
+        // holder_b has 0 -> 500 deficit.
+        let expected_inv = BTreeMap::from([((holder_a, usdc), U256::from(500_u64))]);
+        let expected_demands = [
+            IntentDemand {
+                holder: holder_b,
+                demand: IntentIndex(0),
+                funding_asset: weth,
+                asset_out: usdc,
+                required_amount: U256::from(500_u64),
+            },
+            IntentDemand {
+                holder: holder_a,
+                demand: IntentIndex(2),
+                funding_asset: weth,
+                asset_out: usdc,
+                required_amount: U256::from(1_000_u64),
+            },
+        ];
+        let direct_report = extract_residual_route_queries(&ResidualExtractInput {
+            available_inventory: &expected_inv,
+            bucket_supplies: &[],
+            intent_demands: &expected_demands,
+            dust_policy: &dust,
+        })?;
+
+        assert_eq!(arena_report, direct_report);
+        assert_eq!(arena_report.queries.len(), 2);
+        Ok(())
     }
 }
