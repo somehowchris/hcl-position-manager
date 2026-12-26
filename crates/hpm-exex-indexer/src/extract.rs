@@ -1121,13 +1121,69 @@ impl ThreeChannelExtractor {
         parent_state: Option<&CanonicalStateReader>,
         prior_overlay: Option<&CoWStateDelta>,
     ) -> Result<BlockExtractionResult, ExExIndexerError> {
+        const DEDUP_TX_HASH_THRESHOLD: usize = 8;
+
+        #[derive(Default)]
+        struct DedupTxIndices {
+            list: SmallVec<[u32; 4]>,
+            max_tx: u32,
+            overflow_seen: Option<HashSet<u32>>,
+        }
+
+        impl DedupTxIndices {
+            fn insert(&mut self, tx_index: u32) {
+                if self.list.is_empty() {
+                    self.list.push(tx_index);
+                    self.max_tx = tx_index;
+                    return;
+                }
+                if tx_index == self.max_tx {
+                    return;
+                }
+                if tx_index > self.max_tx {
+                    self.list.push(tx_index);
+                    self.max_tx = tx_index;
+                    if let Some(seen) = self.overflow_seen.as_mut() {
+                        seen.insert(tx_index);
+                    }
+                    return;
+                }
+                if let Some(seen) = self.overflow_seen.as_mut() {
+                    if seen.insert(tx_index) {
+                        self.list.push(tx_index);
+                    }
+                    return;
+                }
+                if self.list.len() >= DEDUP_TX_HASH_THRESHOLD {
+                    let mut seen = HashSet::with_capacity(self.list.len().saturating_add(1));
+                    for &existing in &self.list {
+                        seen.insert(existing);
+                    }
+                    if seen.insert(tx_index) {
+                        self.list.push(tx_index);
+                    }
+                    self.overflow_seen = Some(seen);
+                } else if !self.list.contains(&tx_index) {
+                    self.list.push(tx_index);
+                }
+            }
+
+            fn len(&self) -> usize {
+                self.list.len()
+            }
+
+            fn as_slice(&self) -> &[u32] {
+                self.list.as_slice()
+            }
+        }
+
         let mut out = BlockExtractionResult::default();
         let chain_id = self.chain.chain_id().0;
         let block_number = frame.header.number;
         let block_hash_bytes = B256Bytes::from(frame.header.hash);
 
         // === Channel 1: Committed Receipt Event Logs (arbitrary depth, zero re-exec) ===
-        let mut logged_by_addr_txs: HashMap<Address, SmallVec<[u32; 4]>> = HashMap::new();
+        let mut watched_logged_txs: HashMap<Address, DedupTxIndices> = HashMap::new();
         let mut factory_logged_txs: HashSet<u32> = HashSet::new();
         let mut bridge_logged_txs: HashSet<u32> = HashSet::new();
         let mut singleton_logged_txs: HashSet<u32> = HashSet::new();
@@ -1136,15 +1192,17 @@ impl ThreeChannelExtractor {
             if log.block_number != block_number {
                 continue;
             }
-            let tx_list = logged_by_addr_txs.entry(log.address).or_default();
-            if !tx_list.contains(&log.tx_index) {
-                tx_list.push(log.tx_index);
+            let addr_flags = watch.flags_for(log.address);
+            if (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
+                watched_logged_txs
+                    .entry(log.address)
+                    .or_default()
+                    .insert(log.tx_index);
             }
 
             let Some(&topic0) = log.topics.first() else {
                 continue;
             };
-            let addr_flags = watch.flags_for(log.address);
             let kind = self.classify_log_with_flags(topic0, addr_flags);
             if let Some(kind) = kind {
                 if kind == Channel1LogKind::FactoryPoolCreation {
@@ -1194,10 +1252,10 @@ impl ThreeChannelExtractor {
                     .push(*slot_diff);
             }
 
-            let silent = logged_by_addr_txs.is_empty()
-                || !logged_by_addr_txs.contains_key(&slot_diff.address);
-            if silent
-                && (addr_flags & WATCH_ANY_SECURITY_MASK) != 0
+            let is_watched = (addr_flags & WATCH_ANY_SECURITY_MASK) != 0;
+            if is_watched
+                && (watched_logged_txs.is_empty()
+                    || !watched_logged_txs.contains_key(&slot_diff.address))
                 && out.ch2.silent_watched_mutations.last() != Some(&slot_diff.address)
             {
                 out.ch2.silent_watched_mutations.push(slot_diff.address);
@@ -1233,6 +1291,15 @@ impl ThreeChannelExtractor {
             };
 
             if let Some(kind) = proxy_kind {
+                let silent = if is_watched {
+                    watched_logged_txs.is_empty()
+                        || !watched_logged_txs.contains_key(&slot_diff.address)
+                } else {
+                    !diff
+                        .receipt_logs
+                        .iter()
+                        .any(|l| l.block_number == block_number && l.address == slot_diff.address)
+                };
                 let old_target = u256_low_address(slot_diff.prev_value);
                 let new_target = u256_low_address(slot_diff.next_value);
                 let mutation = ProxySlotMutation {
@@ -1432,9 +1499,9 @@ impl ThreeChannelExtractor {
         }
 
         // Trigger 2: IntraBlockWatchlistContention (>= 2 txs mutating the same watched contract)
-        for (addr, tx_indices) in &logged_by_addr_txs {
-            if tx_indices.len() >= 2 && watch.is_any_watched(*addr) {
-                for &tx_idx in tx_indices {
+        for (addr, tx_indices) in &watched_logged_txs {
+            if tx_indices.len() >= 2 {
+                for &tx_idx in tx_indices.as_slice() {
                     if seen_tx.contains(&tx_idx) {
                         continue;
                     }
