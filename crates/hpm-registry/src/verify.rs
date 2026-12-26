@@ -1123,13 +1123,118 @@ fn verify_eip1167_clone(
     })
 }
 
+/// Inline stack-backed facet bytecode hash cache (`<= 8` unique facets incur zero heap
+/// allocation, spilling lazily to a `HashMap` for larger EIP-2535 Diamonds).
+///
+/// Reuses a cached `keccak256` digest strictly when both `facet_address` AND exact bytecode
+/// slice equality (`prev_bytes == bytecode`) hold — contradictory observations at the same
+/// address always compute a fresh hash.
+struct DiamondFacetHashCache<'a> {
+    inline: [Option<(Address, &'a [u8], B256)>; 8],
+    inline_len: usize,
+    spill: Option<HashMap<Address, (&'a [u8], B256)>>,
+}
+
+impl<'a> DiamondFacetHashCache<'a> {
+    const fn new() -> Self {
+        Self {
+            inline: [None; 8],
+            inline_len: 0,
+            spill: None,
+        }
+    }
+
+    fn hash_for(&mut self, addr: Address, bytecode: &'a [u8]) -> B256 {
+        for entry in self.inline.iter().take(self.inline_len) {
+            if let Some((prev_addr, prev_bytes, prev_hash)) = *entry
+                && prev_addr == addr
+            {
+                return if prev_bytes == bytecode {
+                    prev_hash
+                } else {
+                    keccak256(bytecode)
+                };
+            }
+        }
+        if let Some(spill) = self.spill.as_ref()
+            && let Some(&(prev_bytes, prev_hash)) = spill.get(&addr)
+        {
+            return if prev_bytes == bytecode {
+                prev_hash
+            } else {
+                keccak256(bytecode)
+            };
+        }
+        let hash = keccak256(bytecode);
+        if let Some(slot) = self.inline.get_mut(self.inline_len) {
+            *slot = Some((addr, bytecode, hash));
+            self.inline_len = self.inline_len.saturating_add(1);
+        } else {
+            self.spill
+                .get_or_insert_with(HashMap::new)
+                .insert(addr, (bytecode, hash));
+        }
+        hash
+    }
+}
+
+/// Inline stack-backed deduplication cache for per-facet EIP-7702 and metamorphic checks
+/// (`<= 8` distinct `(facet_address, code_hash)` pairs incur zero heap allocation).
+struct DiamondFacetSafetyCache {
+    inline: [Option<(Address, B256)>; 8],
+    inline_len: usize,
+    spill: Option<std::collections::HashSet<(Address, B256)>>,
+}
+
+impl DiamondFacetSafetyCache {
+    const fn new() -> Self {
+        Self {
+            inline: [None; 8],
+            inline_len: 0,
+            spill: None,
+        }
+    }
+
+    fn verify_once(
+        &mut self,
+        address: Address,
+        bytecode: &[u8],
+        code_hash: B256,
+        metamorphic_policy: MetamorphicPolicy,
+    ) -> Result<(), RegistryError> {
+        let key = (address, code_hash);
+        if self
+            .inline
+            .iter()
+            .take(self.inline_len)
+            .any(|entry| *entry == Some(key))
+            || self.spill.as_ref().is_some_and(|set| set.contains(&key))
+        {
+            return Ok(());
+        }
+        reject_eip7702_impl(address, bytecode, "Diamond facet")?;
+        check_metamorphic_with_hash(address, bytecode, code_hash, metamorphic_policy)?;
+        if let Some(slot) = self.inline.get_mut(self.inline_len) {
+            *slot = Some(key);
+            self.inline_len = self.inline_len.saturating_add(1);
+        } else {
+            self.spill
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(key);
+        }
+        Ok(())
+    }
+}
+
 fn index_diamond_facets<'a>(
     obs: &LiveContractObservation<'a>,
 ) -> Result<HashMap<[u8; 4], (&'a ObservedDiamondFacet, B256)>, RegistryError> {
     let mut by_selector: HashMap<[u8; 4], (&'a ObservedDiamondFacet, B256)> =
         HashMap::with_capacity(obs.diamond_facets.len());
+    let mut hash_cache = DiamondFacetHashCache::new();
     for facet in obs.diamond_facets {
-        let code_hash = keccak256(&facet.facet_runtime_bytecode);
+        let code_hash =
+            hash_cache.hash_for(facet.facet_address, facet.facet_runtime_bytecode.as_slice());
         match by_selector.entry(facet.selector) {
             Entry::Vacant(slot) => {
                 slot.insert((facet, code_hash));
@@ -1168,6 +1273,7 @@ fn verify_diamond_facets(
         });
     }
     let facets_by_selector = index_diamond_facets(obs)?;
+    let mut safety_cache = DiamondFacetSafetyCache::new();
 
     let mut any_drifted = false;
     let mut verified_facets = Vec::with_capacity(selector_facets.len());
@@ -1216,12 +1322,7 @@ fn verify_diamond_facets(
                 ),
             });
         }
-        reject_eip7702_impl(
-            observed.facet_address,
-            &observed.facet_runtime_bytecode,
-            "Diamond facet",
-        )?;
-        check_metamorphic_with_hash(
+        safety_cache.verify_once(
             observed.facet_address,
             &observed.facet_runtime_bytecode,
             observed_hash,
@@ -1933,5 +2034,134 @@ mod tests {
             MutableProxyPolicy::PinImplementationStrict,
         );
         assert!(refused_with(&err, DiagCode::E3032));
+    }
+
+    #[test]
+    fn diamond_facet_cache_dedups_inline_and_spillover_bit_exact() {
+        let target = address!("1000000000000000000000000000000000000001");
+        let proxy_code = [0x60_u8, 0x80, 0x60, 0x40, 0x52, 0x00];
+
+        // Inline stack path (<= 8 unique facets: 4 facets across 32 selectors)
+        // and spillover path (> 8 unique facets: 12 facets across 48 selectors).
+        for (facet_count, selectors_per_facet) in [(4usize, 8usize), (12usize, 4usize)] {
+            let mut pins = Vec::new();
+            let mut observed = Vec::new();
+            for f in 0..facet_count {
+                let tag = u8::try_from(f + 1).expect("facet idx fits u8");
+                let addr = Address::from([
+                    0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag,
+                ]);
+                let code = vec![0x60, tag, 0x60, 0x40, 0x52, 0x00];
+                let codehash = keccak256(&code);
+                for s in 0..selectors_per_facet {
+                    let sel = [
+                        0xbe,
+                        0xef,
+                        u8::try_from(f).expect("u8"),
+                        u8::try_from(s).expect("u8"),
+                    ];
+                    pins.push(DiamondFacetPin {
+                        selector: sel,
+                        expected_facet_address: addr,
+                        expected_facet_codehash: codehash,
+                    });
+                    observed.push(ObservedDiamondFacet {
+                        selector: sel,
+                        facet_address: addr,
+                        facet_runtime_bytecode: code.clone(),
+                    });
+                }
+            }
+            let mode = ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: pins.clone(),
+            };
+            let mut obs = observation(target, &proxy_code, keccak256(proxy_code));
+            obs.diamond_facets = &observed;
+            let receipt = verify_live_contract(
+                &mode,
+                &obs,
+                MetamorphicPolicy::RejectSelfDestruct,
+                MutableProxyPolicy::PinImplementationStrict,
+            )
+            .expect("valid diamond with repeated facets must pass");
+            assert_eq!(
+                receipt.verified_facets, pins,
+                "verified facets must match pins bit-for-bit for facet_count={facet_count}"
+            );
+            assert!(
+                !receipt.requires_reapproval,
+                "exact pin match must not require reapproval"
+            );
+        }
+    }
+
+    #[test]
+    fn diamond_facet_cache_never_skips_contradictory_empty_metamorphic_or_eip7702_bytecode() {
+        let target = address!("1000000000000000000000000000000000000001");
+        let proxy_code = [0x60_u8, 0x80, 0x60, 0x40, 0x52, 0x00];
+        let facet_a = address!("2000000000000000000000000000000000000002");
+        let delegate = address!("9000000000000000000000000000000000000009");
+        let benign = [0x60_u8, 0x01, 0x00];
+        let selfdestruct_code = [0x60_u8, 0x00, 0xff];
+        let eip7702_code = eip7702_designator_bytes(delegate);
+        let sel_1 = [0x01, 0x02, 0x03, 0x04];
+        let sel_2 = [0x05, 0x06, 0x07, 0x08];
+
+        let run_pair = |second_code: &[u8], second_pin_code: &[u8]| {
+            let mode = ProxyVerificationMode::Eip2535Diamond {
+                selector_facets: vec![
+                    DiamondFacetPin {
+                        selector: sel_1,
+                        expected_facet_address: facet_a,
+                        expected_facet_codehash: keccak256(benign),
+                    },
+                    DiamondFacetPin {
+                        selector: sel_2,
+                        expected_facet_address: facet_a,
+                        expected_facet_codehash: keccak256(second_pin_code),
+                    },
+                ],
+            };
+            let observed = [
+                ObservedDiamondFacet {
+                    selector: sel_1,
+                    facet_address: facet_a,
+                    facet_runtime_bytecode: benign.to_vec(),
+                },
+                ObservedDiamondFacet {
+                    selector: sel_2,
+                    facet_address: facet_a,
+                    facet_runtime_bytecode: second_code.to_vec(),
+                },
+            ];
+            let mut obs = observation(target, &proxy_code, keccak256(proxy_code));
+            obs.diamond_facets = &observed;
+            verify_live_contract(
+                &mode,
+                &obs,
+                MetamorphicPolicy::RejectSelfDestruct,
+                MutableProxyPolicy::PinImplementationStrict,
+            )
+        };
+
+        assert!(
+            refused_with(
+                &run_pair(&selfdestruct_code, &selfdestruct_code),
+                DiagCode::E3033
+            ),
+            "metamorphic bytecode at cached facet address must fail closed with E3033"
+        );
+        assert!(
+            refused_with(&run_pair(&eip7702_code, &eip7702_code), DiagCode::E3034),
+            "EIP-7702 bytecode at cached facet address must fail closed with E3034"
+        );
+        assert!(
+            refused_with(&run_pair(&[], &selfdestruct_code), DiagCode::E3032),
+            "empty bytecode at cached facet address must fail closed with E3032"
+        );
+        assert!(
+            refused_with(&run_pair(&[0x60_u8, 0x02, 0x00], &benign), DiagCode::E3032),
+            "drifted bytecode at cached facet address must fail closed with E3032"
+        );
     }
 }
