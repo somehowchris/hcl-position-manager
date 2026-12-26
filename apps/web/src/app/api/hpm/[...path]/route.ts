@@ -657,7 +657,8 @@ async function handleProxy(
     // Body read stays under the same route-aware deadline. Undici transparently decodes any
     // upstream `br`/`gzip`/`deflate` transfer into plain bytes; we intentionally omit
     // `Content-Encoding` / `Content-Length` here because Next.js's `sendResponse` strips them
-    // and applies downstream wire compression cleanly via `nextConfig.compress`.
+    // (Next 15.5.29's `nextConfig.compress` does not compress App Router route-handler responses;
+    // browser-side wire compression is handled separately).
     const rawBody = await upstream.arrayBuffer();
     const contentType =
       upstream.headers.get("content-type") ?? "application/json; charset=utf-8";
