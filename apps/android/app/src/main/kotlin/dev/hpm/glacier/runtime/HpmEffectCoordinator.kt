@@ -33,11 +33,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -52,7 +50,7 @@ import kotlinx.serialization.json.put
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -82,6 +80,7 @@ class HpmEffectCoordinator(
     private val json: Json = DefaultBridgeJson,
     private val sseRefreshCoalesceMs: Long = DEFAULT_SSE_REFRESH_COALESCE_MS,
     private val sseReconnectInitialBackoffMs: Long = DEFAULT_SSE_RECONNECT_INITIAL_BACKOFF_MS,
+    private val sseReadTimeoutMs: Long = DEFAULT_SSE_READ_TIMEOUT_MS,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val started = AtomicBoolean(false)
@@ -385,31 +384,13 @@ class HpmEffectCoordinator(
             ?.takeIf { it.isNotEmpty() }
             ?: return
         val positionsUrl = "$baseUrl/v1/positions"
-        val sagasUrl = "$baseUrl/v1/sagas"
 
-        val (resp, sagasResp) = coroutineScope {
-            val positionsDeferred = async(ioDispatcher) {
-                httpRequest(
-                    method = "GET",
-                    urlStr = positionsUrl,
-                    jsonBody = null,
-                    ifNoneMatch = if (useEtagCache) etagCache[positionsUrl] else null,
-                )
-            }
-            val sagasDeferred = async(ioDispatcher) {
-                httpRequest(
-                    method = "GET",
-                    urlStr = sagasUrl,
-                    jsonBody = null,
-                    ifNoneMatch = if (useEtagCache) etagCache[sagasUrl] else null,
-                )
-            }
-            positionsDeferred.await() to sagasDeferred.await()
-        }
-
-        if (sagasResp.etag != null && (sagasResp.statusCode in 200..299 || sagasResp.notModified)) {
-            etagCache[sagasUrl] = sagasResp.etag
-        }
+        val resp = httpRequest(
+            method = "GET",
+            urlStr = positionsUrl,
+            jsonBody = null,
+            ifNoneMatch = if (useEtagCache) etagCache[positionsUrl] else null,
+        )
 
         if (resp.notModified) {
             if (resp.etag != null) {
@@ -697,6 +678,9 @@ class HpmEffectCoordinator(
         if (!lastEventId.isNullOrBlank()) {
             lastSseEventIdByBackend[normalizedBaseUrl] = lastEventId
         }
+        val resolvedSseReadTimeoutMs = sseReadTimeoutMs
+            .coerceIn(1L, Int.MAX_VALUE.toLong())
+            .toInt()
         sseJob = scope.launch {
             var backoffMs = sseReconnectInitialBackoffMs.coerceAtLeast(10L)
             while (
@@ -706,8 +690,8 @@ class HpmEffectCoordinator(
             ) {
                 val activeConnRef = AtomicReference<HttpURLConnection?>(null)
                 // UNDISPATCHED child watching cancellation: immediately disconnects the active
-                // HttpURLConnection when sseJob cancellation begins so blocking readLine() with
-                // readTimeout=0 unblocks right away instead of waiting for coroutine completion.
+                // HttpURLConnection when sseJob cancellation begins so blocking readLine()
+                // unblocks right away instead of waiting for the 20s socket read timeout.
                 val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
                     try {
                         awaitCancellation()
@@ -717,11 +701,11 @@ class HpmEffectCoordinator(
                 }
                 try {
                     val sseUrl = "$normalizedBaseUrl/v1/events"
-                    val url = URL(sseUrl)
+                    val url = URI(sseUrl).toURL()
                     val activeConn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = CONNECT_TIMEOUT_MS
-                        readTimeout = readTimeoutMsForRoute(sseUrl)
+                        readTimeout = resolvedSseReadTimeoutMs
                         setRequestProperty("Accept", "text/event-stream")
                         setRequestProperty("Cache-Control", "no-cache")
                         val resumeId = lastSseEventIdByBackend[normalizedBaseUrl]
@@ -735,12 +719,12 @@ class HpmEffectCoordinator(
                         break
                     }
                     if (activeConn.responseCode in 200..299) {
-                        backoffMs = sseReconnectInitialBackoffMs.coerceAtLeast(10L)
                         BufferedReader(InputStreamReader(activeConn.inputStream, StandardCharsets.UTF_8)).use { reader ->
                             var pendingEventType: String? = null
                             val dataBuf = StringBuilder()
                             while (isActive) {
                                 val line = reader.readLine() ?: break
+                                backoffMs = sseReconnectInitialBackoffMs.coerceAtLeast(10L)
                                 when {
                                     line.isEmpty() -> {
                                         if (dataBuf.isNotEmpty()) {
@@ -963,7 +947,7 @@ class HpmEffectCoordinator(
     ): HttpResponse {
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL(urlStr)
+            val url = URI(urlStr).toURL()
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -1016,19 +1000,22 @@ class HpmEffectCoordinator(
         const val CONNECT_TIMEOUT_MS: Int = 5_000
         const val DEFAULT_READ_TIMEOUT_MS: Int = 15_000
         const val LONG_OPERATION_READ_TIMEOUT_MS: Int = 120_000
-        const val SSE_READ_TIMEOUT_MS: Int = 0
+        const val SSE_READ_TIMEOUT_MS: Int = 20_000
+        const val DEFAULT_SSE_READ_TIMEOUT_MS: Long = 20_000L
         const val DEFAULT_SSE_REFRESH_COALESCE_MS: Long = 250L
         const val DEFAULT_SSE_RECONNECT_INITIAL_BACKOFF_MS: Long = 2_000L
         const val MAX_SSE_RECONNECT_BACKOFF_MS: Long = 30_000L
 
         /**
          * Resolves per-route HTTP read timeout in milliseconds:
-         * - `/v1/events` (SSE): `0` (infinite read timeout; disconnected cleanly on cancellation)
+         * - `/v1/events` (SSE): `20_000` (20s per-read socket idle timeout matching 15s server
+         *   keepalives so active streams stay open indefinitely while half-open connections fail
+         *   with `SocketTimeoutException` and reconnect)
          * - `/v1/analyze` & `/v1/simulate`: `120_000` (120s for archive RPC backfill & local REVM sims)
-         * - Fast metadata / positions / sagas / health / reconcile routes: `15_000` (15s)
+         * - Fast metadata / positions / health / reconcile routes: `15_000` (15s)
          */
         fun readTimeoutMsForRoute(urlStr: String): Int {
-            val path = runCatching { URL(urlStr).path }.getOrDefault(urlStr)
+            val path = runCatching { URI(urlStr).path ?: urlStr }.getOrDefault(urlStr)
             return when {
                 path.endsWith("/v1/events") || path.contains("/v1/events?") -> SSE_READ_TIMEOUT_MS
                 path.endsWith("/v1/analyze") || path.contains("/v1/analyze?") -> LONG_OPERATION_READ_TIMEOUT_MS

@@ -22,31 +22,36 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Unit tests verifying [HpmEffectCoordinator] networking & SSE invariants:
- * - Per-route read timeouts (`0` infinite for SSE `/v1/events`, `>= 120s` for `/v1/analyze` &
- *   `/v1/simulate`, `15s` for fast metadata/positions/sagas routes).
+ * - Per-route read timeouts (`20_000ms` socket read timeout for SSE `/v1/events` matching 15s
+ *   server keepalives, `>= 120s` for `/v1/analyze` & `/v1/simulate`, `15s` for fast routes).
  * - Non-blocking conflated SSE refresh coalescing a 50-event burst into `<= 2` HTTP fetches.
+ * - Active SSE keepalives within the read timeout keep the stream open past `2x` timeout, while
+ *   stalled/silent streams time out and reconnect cleanly preserving `Last-Event-ID`.
  * - SSE `id:` tracking, backend-scoped `Last-Event-ID` isolation across backend switches, and
- *   immediate socket disconnect when a stalled `readTimeout = 0` SSE stream is cancelled/resynced.
- * - Parallel `/v1/positions` + `/v1/sagas` fetch with `ETag` / `If-None-Match` -> `304 Not Modified`.
+ *   immediate socket disconnect when a stalled SSE stream is cancelled/resynced.
+ * - `/v1/positions` fetch with `ETag` / `If-None-Match` -> `304 Not Modified` and zero unused
+ *   `/v1/sagas` network requests.
  */
 class HpmEffectCoordinatorTest {
 
     private val baseNowMs = TestHarnessConfig.DEFAULT_FIXTURE_CLOCK_MS
 
     @Test
-    fun routeTimeoutsEnforceInfiniteSseAndLongAnalyzeSimulateAndFastDefault() {
-        assertEquals(0, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/events"))
-        assertEquals(0, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/events?plan_id=0x1234"))
+    fun routeTimeoutsEnforce20sSseAndLongAnalyzeSimulateAndFastDefault() {
+        assertEquals(20_000, HpmEffectCoordinator.SSE_READ_TIMEOUT_MS)
+        assertEquals(20_000L, HpmEffectCoordinator.DEFAULT_SSE_READ_TIMEOUT_MS)
+        assertEquals(20_000, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/events"))
+        assertEquals(20_000, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/events?plan_id=0x1234"))
         assertTrue(
             "/v1/analyze read timeout must be >= 120s for archive RPC backfill",
             HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/analyze") >= 120_000,
@@ -56,7 +61,6 @@ class HpmEffectCoordinatorTest {
             HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/simulate") >= 120_000,
         )
         assertEquals(15_000, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/positions"))
-        assertEquals(15_000, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/sagas"))
         assertEquals(15_000, HpmEffectCoordinator.readTimeoutMsForRoute("http://127.0.0.1:8787/v1/health"))
     }
 
@@ -154,14 +158,10 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
-    fun refreshFetchesPositionsAndSagasInParallelAndHonorsEtag304NotModified() = runBlocking {
-        // CyclicBarrier(2) proves /v1/positions and /v1/sagas execute concurrently in parallel!
-        val parallelBarrier = CyclicBarrier(2)
+    fun refreshFetchesPositionsWithEtag304AndIssuesNoUnusedSagasFetch() = runBlocking {
         val positionsCalls = AtomicInteger(0)
         val sagasCalls = AtomicInteger(0)
         val secondPosIfNoneMatch = AtomicReference<String?>()
-        val secondSagasIfNoneMatch = AtomicReference<String?>()
-        val barrierBroken = AtomicBoolean(false)
 
         val positionsBody = samplePositionsJson(blockNumber = 54_218_999L)
         val server = LoopbackTestServer { req, out ->
@@ -169,11 +169,6 @@ class HpmEffectCoordinatorTest {
                 "/v1/positions" -> {
                     val call = positionsCalls.incrementAndGet()
                     if (call == 1) {
-                        try {
-                            parallelBarrier.await(3, TimeUnit.SECONDS)
-                        } catch (_: Exception) {
-                            barrierBroken.set(true)
-                        }
                         writeJsonResponse(out, 200, "OK", positionsBody, etag = "\"pos-etag-1\"")
                     } else {
                         secondPosIfNoneMatch.set(req.headers["if-none-match"])
@@ -185,22 +180,8 @@ class HpmEffectCoordinatorTest {
                     }
                 }
                 "/v1/sagas" -> {
-                    val call = sagasCalls.incrementAndGet()
-                    if (call == 1) {
-                        try {
-                            parallelBarrier.await(3, TimeUnit.SECONDS)
-                        } catch (_: Exception) {
-                            barrierBroken.set(true)
-                        }
-                        writeJsonResponse(out, 200, "OK", """{"sagas":[]}""", etag = "\"sagas-etag-1\"")
-                    } else {
-                        secondSagasIfNoneMatch.set(req.headers["if-none-match"])
-                        if (req.headers["if-none-match"] == "\"sagas-etag-1\"") {
-                            writeNotModifiedResponse(out, etag = "\"sagas-etag-1\"")
-                        } else {
-                            writeJsonResponse(out, 200, "OK", """{"sagas":[]}""", etag = "\"sagas-etag-1\"")
-                        }
-                    }
+                    sagasCalls.incrementAndGet()
+                    writeJsonResponse(out, 200, "OK", """{"sagas":[]}""", etag = "\"sagas-etag-1\"")
                 }
                 else -> writeJsonResponse(out, 404, "Not Found", """{"error":"not_found"}""")
             }
@@ -217,25 +198,108 @@ class HpmEffectCoordinatorTest {
         )
 
         try {
-            // 1. First refresh: parallel /v1/positions + /v1/sagas -> caches ETags and hydrates fleet
+            // 1. First refresh: fetches /v1/positions only -> caches ETag and hydrates fleet
             coordinator.executeRefreshPortfolioSnapshot()
-            assertTrue("Expected /v1/positions and /v1/sagas to execute in parallel", !barrierBroken.get())
             assertEquals(1, positionsCalls.get())
-            assertEquals(1, sagasCalls.get())
+            assertEquals("Unused /v1/sagas fetch must NOT be issued", 0, sagasCalls.get())
             assertEquals("\"pos-etag-1\"", coordinator.cachedEtagFor("http://127.0.0.1:${server.port}/v1/positions"))
-            assertEquals("\"sagas-etag-1\"", coordinator.cachedEtagFor("http://127.0.0.1:${server.port}/v1/sagas"))
+            assertNull(coordinator.cachedEtagFor("http://127.0.0.1:${server.port}/v1/sagas"))
             assertEquals(1, repo.fleet.value.rows.size)
             assertEquals(54_218_999L, repo.shell.value.snapshotPin.blockNumber)
 
             // 2. Second refresh: sends If-None-Match -> receives 304 Not Modified cleanly without degrading connectivity
             coordinator.executeRefreshPortfolioSnapshot()
             assertEquals(2, positionsCalls.get())
-            assertEquals(2, sagasCalls.get())
+            assertEquals("Unused /v1/sagas fetch must NOT be issued on ETag refresh", 0, sagasCalls.get())
             assertEquals("\"pos-etag-1\"", secondPosIfNoneMatch.get())
-            assertEquals("\"sagas-etag-1\"", secondSagasIfNoneMatch.get())
             assertEquals(ConnectivityState.ONLINE, repo.shell.value.connectivity)
             assertEquals(1, repo.fleet.value.rows.size)
         } finally {
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
+    fun sseKeepalivesSurvivePastDoubleReadTimeoutAndStalledStreamReconnectsCleanly() {
+        val sseConnections = AtomicInteger(0)
+        val firstConnStartedAtMs = AtomicLong(0L)
+        val secondConnStartedAtMs = AtomicLong(0L)
+        val reconnectLastEventId = AtomicReference<String?>()
+        val reconnectObservedLatch = CountDownLatch(1)
+        val releaseServerLatch = CountDownLatch(1)
+
+        val positionsBody = samplePositionsJson(blockNumber = 54_219_111L)
+        val server = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/positions" -> writeJsonResponse(out, 200, "OK", positionsBody, etag = "\"pos-timeout-v1\"")
+                "/v1/events" -> {
+                    val connNum = sseConnections.incrementAndGet()
+                    writeSseHeaders(out)
+                    if (connNum == 1) {
+                        firstConnStartedAtMs.set(System.currentTimeMillis())
+                        // Drip 7 keepalives spaced 55ms apart (~385ms > 2.1x the 180ms read timeout)
+                        // to prove active streams never drop while keepalives arrive within the window.
+                        for (i in 0 until 7) {
+                            Thread.sleep(55L)
+                            out.write(": keepalive-$i\n\n".toByteArray(StandardCharsets.UTF_8))
+                            out.flush()
+                        }
+                        out.write(
+                            "id: 42\ndata: {\"type\":\"heartbeat\",\"observed_at_unix_ms\":$baseNowMs}\n\n"
+                                .toByteArray(StandardCharsets.UTF_8),
+                        )
+                        out.flush()
+                        // Now go silent on the half-open socket without closing it so readTimeout fires.
+                        releaseServerLatch.await(15, TimeUnit.SECONDS)
+                    } else if (connNum == 2) {
+                        secondConnStartedAtMs.set(System.currentTimeMillis())
+                        reconnectLastEventId.set(req.headers["last-event-id"])
+                        out.write(
+                            "id: 43\ndata: {\"type\":\"heartbeat\",\"observed_at_unix_ms\":$baseNowMs}\n\n"
+                                .toByteArray(StandardCharsets.UTF_8),
+                        )
+                        out.flush()
+                        reconnectObservedLatch.countDown()
+                        releaseServerLatch.await(15, TimeUnit.SECONDS)
+                    }
+                }
+                else -> writeJsonResponse(out, 404, "Not Found", """{"error":"not_found"}""")
+            }
+        }
+
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(
+            appContext = null,
+            repository = repo,
+            testConfig = cfg,
+            sseRefreshCoalesceMs = 100L,
+            sseReconnectInitialBackoffMs = 30L,
+            sseReadTimeoutMs = 180L,
+        )
+
+        try {
+            coordinator.start()
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+
+            assertTrue(
+                "Expected stalled SSE stream to time out and reconnect automatically",
+                reconnectObservedLatch.await(5, TimeUnit.SECONDS),
+            )
+            assertEquals("42", reconnectLastEventId.get())
+            val elapsedBeforeReconnectMs = secondConnStartedAtMs.get() - firstConnStartedAtMs.get()
+            assertTrue(
+                "Keepalives must keep connection #1 open past 2x readTimeout before silent stall triggers reconnect (elapsed=${elapsedBeforeReconnectMs}ms)",
+                elapsedBeforeReconnectMs >= 500L,
+            )
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < deadline && coordinator.currentLastEventId() != "43") {
+                Thread.sleep(20L)
+            }
+            assertEquals("43", coordinator.currentLastEventId())
+        } finally {
+            releaseServerLatch.countDown()
             coordinator.stop()
             server.close()
         }
@@ -283,7 +347,7 @@ class HpmEffectCoordinatorTest {
             repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
 
             assertTrue("Expected first stalled SSE connection", firstStallLatch.await(5, TimeUnit.SECONDS))
-            Thread.sleep(60L) // Ensure reader.readLine() is actively blocked with readTimeout=0
+            Thread.sleep(60L) // Ensure reader.readLine() is actively blocked waiting on SSE stream
             val firstJob = coordinator.currentSseJob()
             assertNotNull("Expected active SSE job", firstJob)
 
