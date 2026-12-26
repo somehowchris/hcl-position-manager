@@ -5,10 +5,12 @@
 //! honors `NO_COLOR`, renders true Unicode minus `−` (`U+2212`), and NEVER mixes `$` alongside
 //! explicit base-currency denominations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Write as _};
 
+use alloy_primitives::U256;
 use clap::ValueEnum;
 use hpm_domain::AssetId;
 use hpm_hcl::{AssetDef, CompiledProgram, ConstMapKey, ConstValue, RenderTheme};
@@ -260,103 +262,260 @@ pub fn write_stdout_json<T: Serialize>(value: &T, format: OutputFormat) -> Resul
 #[must_use]
 pub fn format_scaled_signed_denom(raw_signed: &str, decimals: u8, denom: &str) -> String {
     let trimmed = raw_signed.trim();
-    let (sign_str, mag_digits) = trimmed.strip_prefix('-').map_or_else(
+    let (sign_opt, mag_digits) = trimmed.strip_prefix('-').map_or_else(
         || {
             trimmed.strip_prefix('+').map_or_else(
                 || {
                     if trimmed == "0" {
-                        (String::new(), trimmed)
+                        (None, trimmed)
                     } else {
-                        (String::from("+"), trimmed)
+                        (Some('+'), trimmed)
                     }
                 },
-                |rest| (String::from("+"), rest),
+                |rest| (Some('+'), rest),
             )
         },
-        |rest| (String::from(UNICODE_MINUS), rest),
+        |rest| (Some(UNICODE_MINUS), rest),
     );
-    let scaled = format_unsigned_digits_scaled(mag_digits, decimals);
-    format!("{sign_str}{scaled} {denom}")
+    let mut out = String::with_capacity(
+        mag_digits
+            .len()
+            .saturating_add(denom.len())
+            .saturating_add(16),
+    );
+    if let Some(sign) = sign_opt {
+        out.push(sign);
+    }
+    push_unsigned_digits_scaled(&mut out, mag_digits, decimals);
+    out.push(' ');
+    out.push_str(denom);
+    out
 }
 
 /// Formats an unsigned raw integer string (e.g. `"1250000"`) with exact decimal scaling and
 /// explicit denomination suffix.
 #[must_use]
 pub fn format_scaled_unsigned_denom(raw: &str, decimals: u8, denom: &str) -> String {
-    let scaled = format_unsigned_digits_scaled(raw.trim(), decimals);
-    format!("{scaled} {denom}")
+    let trimmed = raw.trim();
+    let mut out =
+        String::with_capacity(trimmed.len().saturating_add(denom.len()).saturating_add(16));
+    push_unsigned_digits_scaled(&mut out, trimmed, decimals);
+    out.push(' ');
+    out.push_str(denom);
+    out
 }
 
 /// Scales an ASCII digit string by `10^-decimals` using pure string arithmetic (zero floats).
 #[must_use]
 pub fn format_unsigned_digits_scaled(digits: &str, decimals: u8) -> String {
+    let mut out = String::with_capacity(digits.len().saturating_add(16));
+    push_unsigned_digits_scaled(&mut out, digits, decimals);
+    out
+}
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+const POW10_19_U64: u64 = 10_000_000_000_000_000_000;
+const POW10_19_U128: u128 = 10_000_000_000_000_000_000;
+const ZERO_SCALED_DISPLAY: &str = "0.000000";
+
+fn write_u64_digits_rev(mut n: u64, buf: &mut [u8; 80], mut pos: usize) -> usize {
+    while n >= 100 {
+        let rem = usize::try_from(n.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        n = n.checked_div(100).unwrap_or(0);
+        let lut_idx = rem.saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if n >= 10 {
+        let lut_idx = usize::try_from(n).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(u8::try_from(n).unwrap_or(0));
+        }
+    }
+    pos
+}
+
+fn write_u64_fixed_19(n: u64, buf: &mut [u8; 80], end: usize) -> usize {
+    let start = end.saturating_sub(19);
+    let pos = write_u64_digits_rev(n, buf, end);
+    if let Some(pad) = buf.get_mut(start..pos) {
+        pad.fill(b'0');
+    }
+    start
+}
+
+/// Formats `value` in base-10 directly into stack buffer `buf` with zero heap allocations.
+fn format_u256_stack(value: U256, buf: &mut [u8; 80]) -> &str {
+    if value.is_zero() {
+        return "0";
+    }
+    let [l0, l1, l2, l3] = *value.as_limbs();
+    let pos = if l1 == 0 && l2 == 0 && l3 == 0 {
+        write_u64_digits_rev(l0, buf, 80)
+    } else if l2 == 0 && l3 == 0 {
+        let mut v = u128::from(l0) | u128::from(l1).checked_shl(64).unwrap_or(0);
+        let mut cur_pos = 80usize;
+        while v >= POW10_19_U128 {
+            let rem = u64::try_from(v.checked_rem(POW10_19_U128).unwrap_or(0)).unwrap_or(0);
+            v = v.checked_div(POW10_19_U128).unwrap_or(0);
+            cur_pos = write_u64_fixed_19(rem, buf, cur_pos);
+        }
+        write_u64_digits_rev(u64::try_from(v).unwrap_or(0), buf, cur_pos)
+    } else {
+        let base = U256::from(POW10_19_U64);
+        let mut cur = value;
+        let mut cur_pos = 80usize;
+        while cur >= base {
+            let (q, r) = cur.div_rem(base);
+            let [rem_lo, _, _, _] = *r.as_limbs();
+            cur_pos = write_u64_fixed_19(rem_lo, buf, cur_pos);
+            cur = q;
+        }
+        let [last_lo, _, _, _] = *cur.as_limbs();
+        write_u64_digits_rev(last_lo, buf, cur_pos)
+    };
+    buf.get(pos..)
+        .and_then(|slice| core::str::from_utf8(slice).ok())
+        .unwrap_or("0")
+}
+
+fn push_unsigned_digits_scaled(out: &mut String, digits: &str, decimals: u8) {
     let clean = digits.trim_start_matches('0');
     if clean.is_empty() {
-        return if decimals == 0 {
-            String::from("0")
+        if decimals == 0 {
+            out.push('0');
         } else {
-            let frac_zeros = usize::from(decimals.min(6));
-            format!("0.{}", "0".repeat(frac_zeros))
-        };
+            let end = usize::from(decimals.min(6)).saturating_add(2);
+            if let Some(zero_str) = ZERO_SCALED_DISPLAY.get(..end) {
+                out.push_str(zero_str);
+            }
+        }
+        return;
     }
     let dec = usize::from(decimals);
     if dec == 0 {
-        return insert_thousands_commas(clean);
+        push_thousands_commas(out, clean);
+        return;
     }
     if clean.len() <= dec {
+        out.push_str("0.");
         let pad = dec.saturating_sub(clean.len());
-        let mut frac = String::with_capacity(dec);
-        for _ in 0..pad {
-            frac.push('0');
-        }
-        frac.push_str(clean);
-        let frac_trimmed = trim_fraction_display(&frac, 6);
-        format!("0.{frac_trimmed}")
+        push_trimmed_fraction(out, pad, clean, dec);
     } else {
         let split_at = clean.len().saturating_sub(dec);
-        let (whole_part, frac_part) = clean.split_at(split_at);
-        let whole_fmt = insert_thousands_commas(whole_part);
-        let frac_trimmed = trim_fraction_display(frac_part, 6);
-        format!("{whole_fmt}.{frac_trimmed}")
+        if clean.is_char_boundary(split_at) {
+            let (whole_part, frac_part) = clean.split_at(split_at);
+            push_thousands_commas(out, whole_part);
+            out.push('.');
+            push_trimmed_fraction(out, 0, frac_part, frac_part.len());
+        } else {
+            push_thousands_commas(out, clean);
+        }
     }
 }
 
-fn trim_fraction_display(frac: &str, max_places: usize) -> String {
-    let capped = if frac.len() > max_places {
-        let mut out = String::with_capacity(max_places);
-        for ch in frac.chars().take(max_places) {
-            out.push(ch);
+fn push_trimmed_fraction(out: &mut String, pad_zeros: usize, tail: &str, frac_total_len: usize) {
+    const MAX_PLACES: usize = 6;
+    if tail.is_ascii() {
+        let cap = frac_total_len.min(MAX_PLACES);
+        let mut frac_buf = [b'0'; MAX_PLACES];
+        let leading_zeros = pad_zeros.min(cap);
+        let take_from_tail = cap.saturating_sub(leading_zeros);
+        if let (Some(dst), Some(src)) = (
+            frac_buf.get_mut(leading_zeros..leading_zeros.saturating_add(take_from_tail)),
+            tail.as_bytes().get(..take_from_tail),
+        ) {
+            dst.copy_from_slice(src);
         }
-        out
-    } else {
-        String::from(frac)
-    };
+        let mut trimmed_len = cap;
+        while trimmed_len > 0 {
+            let prev = trimmed_len.saturating_sub(1);
+            if frac_buf.get(prev) == Some(&b'0') {
+                trimmed_len = prev;
+            } else {
+                break;
+            }
+        }
+        let final_len = trimmed_len.max(frac_total_len.min(2));
+        if let Some(slice) = frac_buf.get(..final_len)
+            && let Ok(s) = core::str::from_utf8(slice)
+        {
+            out.push_str(s);
+        }
+        return;
+    }
+
+    let mut capped = String::with_capacity(MAX_PLACES);
+    let leading_zeros = pad_zeros.min(MAX_PLACES);
+    for _ in 0..leading_zeros {
+        capped.push('0');
+    }
+    for ch in tail.chars().take(MAX_PLACES.saturating_sub(leading_zeros)) {
+        capped.push(ch);
+    }
     let trimmed = capped.trim_end_matches('0');
-    if trimmed.len() < 2 {
-        let mut padded = String::from(trimmed);
-        while padded.len() < 2 && padded.len() < frac.len() {
-            padded.push('0');
+    out.push_str(trimmed);
+    let min_len = frac_total_len.min(2);
+    if trimmed.len() < min_len {
+        for _ in trimmed.len()..min_len {
+            out.push('0');
         }
-        padded
-    } else {
-        String::from(trimmed)
     }
 }
 
-fn insert_thousands_commas(whole: &str) -> String {
+fn push_thousands_commas(out: &mut String, whole: &str) {
     let len = whole.len();
     if len <= 3 {
-        return String::from(whole);
+        out.push_str(whole);
+        return;
     }
-    let extra = len.checked_div(3).unwrap_or(0);
-    let mut out = String::with_capacity(len.saturating_add(extra));
+    if whole.is_ascii() {
+        let rem = len.checked_rem(3).unwrap_or(0);
+        let first_group = if rem == 0 { 3 } else { rem };
+        if let Some(head) = whole.get(..first_group) {
+            out.push_str(head);
+        }
+        let mut idx = first_group;
+        while idx < len {
+            out.push(',');
+            let next = idx.saturating_add(3);
+            if let Some(chunk) = whole.get(idx..next) {
+                out.push_str(chunk);
+            }
+            idx = next;
+        }
+        return;
+    }
     for (idx, ch) in whole.chars().enumerate() {
         if idx > 0 && len.saturating_sub(idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
     }
-    out
 }
 
 /// Formats signed basis points with explicit `+` or true Unicode minus `−` (`U+2212`).
@@ -424,6 +583,44 @@ pub fn format_bps_with_pct(bps: u32) -> String {
     format!("{bps} bps ({whole_pct}.{frac_pct:02}%)")
 }
 
+const ASSET_INDEX_THRESHOLD: usize = 8;
+
+/// Lookup accelerator mapping [`AssetId`] -> `(decimals, display_label)` while preserving exact
+/// first-in-`BTreeMap`-order tie-breaking.
+enum AssetDisplayIndex<'a> {
+    Scan(&'a BTreeMap<String, AssetDef>),
+    Indexed(HashMap<AssetId, (u8, &'a str)>),
+}
+
+impl<'a> AssetDisplayIndex<'a> {
+    fn from_assets(assets: &'a BTreeMap<String, AssetDef>) -> Self {
+        if assets.len() <= ASSET_INDEX_THRESHOLD {
+            return Self::Scan(assets);
+        }
+        let mut map: HashMap<AssetId, (u8, &'a str)> = HashMap::with_capacity(assets.len());
+        for (name, def) in assets {
+            let label = def.symbol.as_deref().unwrap_or(name.as_str());
+            map.entry(def.asset_id).or_insert((def.decimals, label));
+        }
+        Self::Indexed(map)
+    }
+
+    fn for_value(val: &ConstValue, assets: &'a BTreeMap<String, AssetDef>) -> Self {
+        if matches!(val, ConstValue::List(_) | ConstValue::Map(_)) {
+            Self::from_assets(assets)
+        } else {
+            Self::Scan(assets)
+        }
+    }
+
+    fn resolve(&self, asset_id: AssetId) -> (u8, &'a str) {
+        match self {
+            Self::Scan(assets) => resolve_asset_display(asset_id, assets),
+            Self::Indexed(map) => map.get(&asset_id).copied().unwrap_or((18, "UNITS")),
+        }
+    }
+}
+
 /// Looks up `(decimals, display_label)` for an [`AssetId`] from compiled strategy assets.
 fn resolve_asset_display(asset_id: AssetId, assets: &BTreeMap<String, AssetDef>) -> (u8, &str) {
     for (name, def) in assets {
@@ -435,13 +632,47 @@ fn resolve_asset_display(asset_id: AssetId, assets: &BTreeMap<String, AssetDef>)
     (18, "UNITS")
 }
 
-/// Formats a [`ConstMapKey`] deterministically for JSON keys and human output.
-fn format_const_map_key(key: &ConstMapKey, assets: &BTreeMap<String, AssetDef>) -> String {
+/// Streams a [`ConstMapKey`] directly into `out` with zero intermediate allocations.
+fn push_const_map_key(out: &mut String, key: &ConstMapKey, index: &AssetDisplayIndex<'_>) {
+    match key {
+        ConstMapKey::String(s) => out.push_str(s.as_str()),
+        ConstMapKey::Asset { asset_id, .. } => {
+            let (_, label) = index.resolve(*asset_id);
+            out.push_str(label);
+            out.push_str(" (");
+            let _ = write!(out, "{asset_id}");
+            out.push(')');
+        }
+    }
+}
+
+fn format_const_map_key_owned(key: &ConstMapKey, index: &AssetDisplayIndex<'_>) -> String {
     match key {
         ConstMapKey::String(s) => String::from(s.as_str()),
         ConstMapKey::Asset { asset_id, .. } => {
-            let (_, label) = resolve_asset_display(*asset_id, assets);
-            format!("{label} ({asset_id})")
+            let (_, label) = index.resolve(*asset_id);
+            let mut out = String::with_capacity(label.len().saturating_add(56));
+            out.push_str(label);
+            out.push_str(" (");
+            let _ = write!(out, "{asset_id}");
+            out.push(')');
+            out
+        }
+    }
+}
+
+fn push_hex_prefixed(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len().saturating_mul(2).saturating_add(2));
+    out.push_str("0x");
+    for &byte in bytes {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0F);
+        if let Some(&c) = HEX.get(hi) {
+            out.push(char::from(c));
+        }
+        if let Some(&c) = HEX.get(lo) {
+            out.push(char::from(c));
         }
     }
 }
@@ -452,73 +683,97 @@ fn format_const_map_key(key: &ConstMapKey, assets: &BTreeMap<String, AssetDef>) 
 /// formatting across maps and lists.
 #[must_use]
 pub fn format_const_value_human(val: &ConstValue, assets: &BTreeMap<String, AssetDef>) -> String {
-    format_const_value_human_depth(val, assets, 0)
+    let index = AssetDisplayIndex::for_value(val, assets);
+    format_const_value_human_with_index(val, &index)
 }
 
-fn format_const_value_human_depth(
+fn format_const_value_human_with_index(val: &ConstValue, index: &AssetDisplayIndex<'_>) -> String {
+    let mut out = String::new();
+    push_const_value_human_depth(&mut out, val, index, 0);
+    out
+}
+
+fn push_const_value_human_depth(
+    out: &mut String,
     val: &ConstValue,
-    assets: &BTreeMap<String, AssetDef>,
+    index: &AssetDisplayIndex<'_>,
     depth: u8,
-) -> String {
+) {
     if depth >= 8 {
-        return String::from("…");
+        out.push('…');
+        return;
     }
     match val {
-        ConstValue::Null => String::from("null"),
-        ConstValue::Bool(b) => {
-            if *b {
-                String::from("true")
-            } else {
-                String::from("false")
-            }
+        ConstValue::Null => out.push_str("null"),
+        ConstValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        ConstValue::Uint256(u) => {
+            let mut buf = [0u8; 80];
+            out.push_str(format_u256_stack(*u, &mut buf));
         }
-        ConstValue::Uint256(u) => format!("{u}"),
-        ConstValue::Int256(i) => format!("{i}"),
-        ConstValue::Bps(b) => format_bps_with_pct(b.raw()),
-        ConstValue::Tick(t) => format!("tick({t})"),
-        ConstValue::Address(addr) => format!("{addr:#x}"),
-        ConstValue::String(s) => String::from(s.as_str()),
-        ConstValue::Bytes(bytes) => format!("0x{}", hex::encode(bytes)),
-        ConstValue::Bytes32(word) => format!("{word:#x}"),
+        ConstValue::Int256(i) => {
+            let _ = write!(out, "{i}");
+        }
+        ConstValue::Bps(b) => {
+            let raw = b.raw();
+            let whole_pct = raw / 100;
+            let frac_pct = raw % 100;
+            let _ = write!(out, "{raw} bps ({whole_pct}.{frac_pct:02}%)");
+        }
+        ConstValue::Tick(t) => {
+            let _ = write!(out, "tick({t})");
+        }
+        ConstValue::Address(addr) => {
+            let _ = write!(out, "{addr:#x}");
+        }
+        ConstValue::String(s) => out.push_str(s.as_str()),
+        ConstValue::Bytes(bytes) => push_hex_prefixed(out, bytes),
+        ConstValue::Bytes32(word) => {
+            let _ = write!(out, "{word:#x}");
+        }
         ConstValue::AssetRef { asset_id, .. } => {
-            let (_, label) = resolve_asset_display(*asset_id, assets);
-            format!("{label} ({asset_id})")
+            let (_, label) = index.resolve(*asset_id);
+            out.push_str(label);
+            out.push_str(" (");
+            let _ = write!(out, "{asset_id}");
+            out.push(')');
         }
         ConstValue::Quantity(q) => {
-            let (decimals, label) = resolve_asset_display(q.asset(), assets);
-            let raw_str = format!("{}", q.raw());
-            format_scaled_unsigned_denom(&raw_str, decimals, label)
+            let (decimals, label) = index.resolve(q.asset());
+            let mut buf = [0u8; 80];
+            let digits = format_u256_stack(q.raw(), &mut buf);
+            push_unsigned_digits_scaled(out, digits, decimals);
+            out.push(' ');
+            out.push_str(label);
         }
-        ConstValue::PositionRef { name, .. } => format!("position.{name}"),
+        ConstValue::PositionRef { name, .. } => {
+            out.push_str("position.");
+            out.push_str(name.as_str());
+        }
         ConstValue::List(items) => {
-            let mut rendered = String::from("[");
+            out.reserve(items.len().saturating_mul(16).saturating_add(2));
+            out.push('[');
+            let next_depth = depth.saturating_add(1);
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
-                    rendered.push_str(", ");
+                    out.push_str(", ");
                 }
-                rendered.push_str(&format_const_value_human_depth(
-                    item,
-                    assets,
-                    depth.saturating_add(1),
-                ));
+                push_const_value_human_depth(out, item, index, next_depth);
             }
-            rendered.push(']');
-            rendered
+            out.push(']');
         }
         ConstValue::Map(entries) => {
-            let mut rendered = String::from("{ ");
+            out.reserve(entries.len().saturating_mul(32).saturating_add(4));
+            out.push_str("{ ");
+            let next_depth = depth.saturating_add(1);
             for (idx, (k, v)) in entries.iter().enumerate() {
                 if idx > 0 {
-                    rendered.push_str(", ");
+                    out.push_str(", ");
                 }
-                let key_str = format_const_map_key(k, assets);
-                let val_str = format_const_value_human_depth(v, assets, depth.saturating_add(1));
-                rendered.push_str(&key_str);
-                rendered.push_str(" = ");
-                rendered.push_str(&val_str);
+                push_const_map_key(out, k, index);
+                out.push_str(" = ");
+                push_const_value_human_depth(out, v, index, next_depth);
             }
-            rendered.push_str(" }");
-            rendered
+            out.push_str(" }");
         }
     }
 }
@@ -532,12 +787,48 @@ pub fn const_value_to_json(
     val: &ConstValue,
     assets: &BTreeMap<String, AssetDef>,
 ) -> serde_json::Value {
-    const_value_to_json_depth(val, assets, 0)
+    let index = AssetDisplayIndex::for_value(val, assets);
+    const_value_to_json_depth(val, &index, 0)
+}
+
+fn quantity_to_json(
+    q: hpm_domain::Quantity<AssetId>,
+    index: &AssetDisplayIndex<'_>,
+) -> serde_json::Value {
+    let (decimals, label) = index.resolve(q.asset());
+    let mut buf = [0u8; 80];
+    let digits = format_u256_stack(q.raw(), &mut buf);
+    let raw_str = String::from(digits);
+    let mut formatted =
+        String::with_capacity(digits.len().saturating_add(label.len()).saturating_add(16));
+    push_unsigned_digits_scaled(&mut formatted, digits, decimals);
+    formatted.push(' ');
+    formatted.push_str(label);
+
+    let mut obj = serde_json::Map::with_capacity(5);
+    obj.insert(String::from("raw"), serde_json::Value::String(raw_str));
+    obj.insert(
+        String::from("formatted"),
+        serde_json::Value::String(formatted),
+    );
+    obj.insert(
+        String::from("decimals"),
+        serde_json::Value::Number(serde_json::Number::from(decimals)),
+    );
+    obj.insert(
+        String::from("symbol"),
+        serde_json::Value::String(String::from(label)),
+    );
+    obj.insert(
+        String::from("asset"),
+        serde_json::Value::String(format!("{}", q.asset())),
+    );
+    serde_json::Value::Object(obj)
 }
 
 fn const_value_to_json_depth(
     val: &ConstValue,
-    assets: &BTreeMap<String, AssetDef>,
+    index: &AssetDisplayIndex<'_>,
     depth: u8,
 ) -> serde_json::Value {
     if depth >= 8 {
@@ -546,55 +837,77 @@ fn const_value_to_json_depth(
     match val {
         ConstValue::Null => serde_json::Value::Null,
         ConstValue::Bool(b) => serde_json::Value::Bool(*b),
-        ConstValue::Uint256(u) => serde_json::Value::String(format!("{u}")),
+        ConstValue::Uint256(u) => {
+            let mut buf = [0u8; 80];
+            serde_json::Value::String(String::from(format_u256_stack(*u, &mut buf)))
+        }
         ConstValue::Int256(i) => serde_json::Value::String(format!("{i}")),
         ConstValue::Bps(b) => serde_json::Value::Number(serde_json::Number::from(b.raw())),
         ConstValue::Tick(t) => serde_json::Value::Number(serde_json::Number::from(*t)),
         ConstValue::Address(addr) => serde_json::Value::String(format!("{addr:#x}")),
         ConstValue::String(s) => serde_json::Value::String(String::from(s.as_str())),
-        ConstValue::Bytes(bytes) => serde_json::Value::String(format!("0x{}", hex::encode(bytes))),
+        ConstValue::Bytes(bytes) => {
+            let mut hex_str = String::new();
+            push_hex_prefixed(&mut hex_str, bytes);
+            serde_json::Value::String(hex_str)
+        }
         ConstValue::Bytes32(word) => serde_json::Value::String(format!("{word:#x}")),
         ConstValue::AssetRef {
             asset_id,
             decimals,
             standard,
-        } => serde_json::json!({
-            "asset": format!("{asset_id}"),
-            "decimals": decimals,
-            "receipt_standard": format!("{standard:?}"),
-        }),
-        ConstValue::Quantity(q) => {
-            let (decimals, label) = resolve_asset_display(q.asset(), assets);
-            let raw_str = format!("{}", q.raw());
-            let formatted = format_scaled_unsigned_denom(&raw_str, decimals, label);
-            serde_json::json!({
-                "raw": raw_str,
-                "formatted": formatted,
-                "decimals": decimals,
-                "symbol": label,
-                "asset": format!("{}", q.asset()),
-            })
+        } => {
+            let mut obj = serde_json::Map::with_capacity(3);
+            obj.insert(
+                String::from("asset"),
+                serde_json::Value::String(format!("{asset_id}")),
+            );
+            obj.insert(
+                String::from("decimals"),
+                serde_json::Value::Number(serde_json::Number::from(*decimals)),
+            );
+            obj.insert(
+                String::from("receipt_standard"),
+                serde_json::Value::String(format!("{standard:?}")),
+            );
+            serde_json::Value::Object(obj)
         }
+        ConstValue::Quantity(q) => quantity_to_json(*q, index),
         ConstValue::PositionRef {
             name,
             receipt_asset,
             receipt_standard,
-        } => serde_json::json!({
-            "position": name,
-            "receipt_asset": format!("{receipt_asset}"),
-            "receipt_standard": format!("{receipt_standard:?}"),
-        }),
-        ConstValue::List(items) => serde_json::Value::Array(
-            items
-                .iter()
-                .map(|item| const_value_to_json_depth(item, assets, depth.saturating_add(1)))
-                .collect(),
-        ),
+        } => {
+            let mut obj = serde_json::Map::with_capacity(3);
+            obj.insert(
+                String::from("position"),
+                serde_json::Value::String(String::from(name.as_str())),
+            );
+            obj.insert(
+                String::from("receipt_asset"),
+                serde_json::Value::String(format!("{receipt_asset}")),
+            );
+            obj.insert(
+                String::from("receipt_standard"),
+                serde_json::Value::String(format!("{receipt_standard:?}")),
+            );
+            serde_json::Value::Object(obj)
+        }
+        ConstValue::List(items) => {
+            let next_depth = depth.saturating_add(1);
+            serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|item| const_value_to_json_depth(item, index, next_depth))
+                    .collect(),
+            )
+        }
         ConstValue::Map(entries) => {
+            let next_depth = depth.saturating_add(1);
             let mut obj = serde_json::Map::with_capacity(entries.len());
             for (k, v) in entries {
-                let key_str = format_const_map_key(k, assets);
-                let json_val = const_value_to_json_depth(v, assets, depth.saturating_add(1));
+                let key_str = format_const_map_key_owned(k, index);
+                let json_val = const_value_to_json_depth(v, index, next_depth);
                 obj.insert(key_str, json_val);
             }
             serde_json::Value::Object(obj)
@@ -621,14 +934,18 @@ pub struct EvaluatedOutputJson {
 pub fn build_evaluated_outputs_json(
     program: &CompiledProgram,
 ) -> BTreeMap<String, EvaluatedOutputJson> {
+    if program.outputs.is_empty() {
+        return BTreeMap::new();
+    }
+    let index = AssetDisplayIndex::from_assets(&program.assets);
     let mut out = BTreeMap::new();
     for (name, compiled) in &program.outputs {
         let (value, display) = compiled.const_value.as_ref().map_or_else(
             || (serde_json::Value::Null, String::from("<symbolic>")),
             |cv| {
                 (
-                    const_value_to_json(cv, &program.assets),
-                    format_const_value_human(cv, &program.assets),
+                    const_value_to_json_depth(cv, &index, 0),
+                    format_const_value_human_with_index(cv, &index),
                 )
             },
         );
@@ -656,6 +973,7 @@ pub fn render_evaluated_outputs_human(
     if program.outputs.is_empty() {
         return None;
     }
+    let index = AssetDisplayIndex::from_assets(&program.assets);
     let key_width = program
         .outputs
         .keys()
@@ -663,36 +981,304 @@ pub fn render_evaluated_outputs_human(
         .max()
         .unwrap_or(16)
         .min(36);
-    let mut lines = Vec::with_capacity(program.outputs.len().saturating_add(2));
-    lines.push(format!(
+    let mut out =
+        String::with_capacity(program.outputs.len().saturating_mul(96).saturating_add(256));
+    let _ = write!(
+        out,
         "├─ {} ({}) ─────────────────────────────────────────────────────",
         style.signal("EVALUATED OUTPUTS"),
         program.outputs.len()
-    ));
+    );
+    let mut key_buf = String::new();
     for (name, compiled) in &program.outputs {
         match compiled.const_value.as_ref() {
             Some(ConstValue::Map(entries)) if entries.len() > 4 => {
-                lines.push(format!("│  {name}:"));
+                let _ = write!(out, "\n│  {name}:");
                 for (k, v) in entries {
-                    let k_str = format_const_map_key(k, &program.assets);
-                    let v_str = format_const_value_human(v, &program.assets);
-                    lines.push(format!("│    {k_str:<28} = {v_str}"));
+                    key_buf.clear();
+                    push_const_map_key(&mut key_buf, k, &index);
+                    let _ = write!(out, "\n│    {key_buf:<28} = ");
+                    push_const_value_human_depth(&mut out, v, &index, 0);
                 }
             }
             Some(cv) => {
-                let formatted = format_const_value_human(cv, &program.assets);
-                lines.push(format!("│  {name:<key_width$} = {formatted}"));
+                let _ = write!(out, "\n│  {name:<key_width$} = ");
+                push_const_value_human_depth(&mut out, cv, &index, 0);
             }
             None => {
-                lines.push(format!(
-                    "│  {name:<key_width$} = {}",
+                let _ = write!(
+                    out,
+                    "\n│  {name:<key_width$} = {}",
                     style.muted("<symbolic>")
-                ));
+                );
             }
         }
     }
-    lines.push(String::from(
-        "╰──────────────────────────────────────────────────────────────────────────────",
-    ));
-    Some(lines.join("\n"))
+    out.push_str(
+        "\n╰──────────────────────────────────────────────────────────────────────────────",
+    );
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Address, B256, I256};
+    use bytes::Bytes;
+    use hpm_domain::{Bps, Chain, FileId, Quantity, ReceiptStandard, SourceSpan};
+
+    fn make_asset_map_with_duplicate_alias(count: usize) -> BTreeMap<String, AssetDef> {
+        let mut assets = BTreeMap::new();
+        for i in 0..count {
+            let mut raw = [0u8; 20];
+            raw[0] = 0x22;
+            raw[18] = u8::try_from((i >> 8) & 0xFF).unwrap_or(0);
+            raw[19] = u8::try_from(i & 0xFF).unwrap_or(0);
+            let id = AssetId::erc20(Chain::Base, Address::from(raw));
+            let name = format!("asset_{i:03}");
+            let symbol = if i % 2 == 0 {
+                Some(format!("TKN{i}"))
+            } else {
+                None
+            };
+            let decimals = match i % 4 {
+                0 => 6,
+                1 => 18,
+                2 => 8,
+                _ => 0,
+            };
+            assets.insert(
+                name.clone(),
+                AssetDef {
+                    name,
+                    asset_id: id,
+                    decimals,
+                    symbol,
+                    receipt_standard: ReceiptStandard::Erc20Fungible,
+                    span: SourceSpan::new(FileId(0), 0, 1),
+                },
+            );
+            if i == 0 {
+                let dup_name = String::from("zzz_alias_dup_0");
+                assets.insert(
+                    dup_name.clone(),
+                    AssetDef {
+                        name: dup_name,
+                        asset_id: id,
+                        decimals: 18,
+                        symbol: Some(String::from("SHOULD_NOT_WIN")),
+                        receipt_standard: ReceiptStandard::Erc20Fungible,
+                        span: SourceSpan::new(FileId(0), 0, 1),
+                    },
+                );
+            }
+        }
+        assets
+    }
+
+    fn build_parity_values(
+        assets: &BTreeMap<String, AssetDef>,
+        unknown_id: AssetId,
+    ) -> Result<(ConstValue, ConstValue), String> {
+        let mut map_entries = Vec::new();
+        let mut list_items = Vec::new();
+        for def in assets.values() {
+            let q = ConstValue::Quantity(Quantity::new(
+                def.asset_id,
+                U256::from(1_250_000_000_000_000_000u128),
+            ));
+            map_entries.push((
+                ConstMapKey::Asset {
+                    asset_id: def.asset_id,
+                    standard: ReceiptStandard::Erc20Fungible,
+                    source_position: None,
+                },
+                q.clone(),
+            ));
+            list_items.push(q);
+        }
+        map_entries.push((
+            ConstMapKey::String(String::from("unknown_qty")),
+            ConstValue::Quantity(Quantity::new(unknown_id, U256::MAX)),
+        ));
+        list_items.extend([
+            ConstValue::Null,
+            ConstValue::Bool(true),
+            ConstValue::Uint256(U256::MAX),
+            ConstValue::Int256(I256::MINUS_ONE),
+            ConstValue::Bps(Bps::new(1850).map_err(|e| format!("bps: {e}"))?),
+            ConstValue::Tick(-60),
+            ConstValue::Address(Address::repeat_byte(0xAB)),
+            ConstValue::String(String::from("hello")),
+            ConstValue::Bytes(Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF])),
+            ConstValue::Bytes32(B256::repeat_byte(0x11)),
+            ConstValue::AssetRef {
+                asset_id: unknown_id,
+                decimals: 18,
+                standard: ReceiptStandard::Erc20Fungible,
+            },
+            ConstValue::PositionRef {
+                name: String::from("vault"),
+                receipt_asset: unknown_id,
+                receipt_standard: ReceiptStandard::Erc20Fungible,
+            },
+        ]);
+        Ok((ConstValue::Map(map_entries), ConstValue::List(list_items)))
+    }
+
+    #[test]
+    fn u256_stack_formatter_matches_display_for_zero_small_and_max() -> Result<(), String> {
+        let cases = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(9u64),
+            U256::from(10u64),
+            U256::from(99u64),
+            U256::from(100u64),
+            U256::from(999u64),
+            U256::from(1_000u64),
+            U256::from(9_999_999_999_999_999_999u64),
+            U256::from(10_000_000_000_000_000_000u64),
+            U256::from(10_000_000_000_000_000_001u64),
+            U256::from(u64::MAX),
+            U256::from(u128::from(u64::MAX).saturating_add(1)),
+            U256::from(
+                10_000_000_000_000_000_000u128.saturating_mul(10_000_000_000_000_000_000u128),
+            ),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX).saturating_add(U256::from(1u64)),
+            U256::MAX / U256::from(2u64),
+            U256::MAX.saturating_sub(U256::from(1u64)),
+            U256::MAX,
+        ];
+        let mut buf = [0u8; 80];
+        for val in cases {
+            let got = format_u256_stack(val, &mut buf);
+            let expected = format!("{val}");
+            if got != expected {
+                return Err(format!(
+                    "format_u256_stack({val}) mismatch: got '{got}', expected '{expected}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_scaling_and_trailing_zero_trimming_cover_all_edge_cases() -> Result<(), String> {
+        let cases: &[(&str, u8, &str)] = &[
+            ("0", 0, "0"),
+            ("0000", 0, "0"),
+            ("0", 1, "0.0"),
+            ("0", 2, "0.00"),
+            ("0", 6, "0.000000"),
+            ("0", 18, "0.000000"),
+            ("5", 0, "5"),
+            ("1234", 0, "1,234"),
+            ("1234567890", 0, "1,234,567,890"),
+            ("5", 1, "0.5"),
+            ("10", 1, "1.0"),
+            ("125", 2, "1.25"),
+            ("100", 2, "1.00"),
+            ("1000000", 6, "1.00"),
+            ("1200000", 6, "1.20"),
+            ("1230000", 6, "1.23"),
+            ("1234567", 6, "1.234567"),
+            ("5", 6, "0.000005"),
+            ("123000", 6, "0.123"),
+            ("100000", 6, "0.10"),
+            ("1", 18, "0.00"),
+            ("100000000000000000", 18, "0.10"),
+            ("123456789000000000", 18, "0.123456"),
+            ("1234567890123456789012", 18, "1,234.56789"),
+            (
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                18,
+                "115,792,089,237,316,195,423,570,985,008,687,907,853,269,984,665,640,564,039,457.584007",
+            ),
+        ];
+        for &(digits, decimals, expected) in cases {
+            let got = format_unsigned_digits_scaled(digits, decimals);
+            if got != expected {
+                return Err(format!(
+                    "format_unsigned_digits_scaled({digits}, {decimals}) = '{got}', expected '{expected}'"
+                ));
+            }
+        }
+
+        let signed_cases: &[(&str, u8, &str, &str)] = &[
+            ("0", 6, "USDC", "0.000000 USDC"),
+            ("+0", 6, "USDC", "+0.000000 USDC"),
+            ("-0", 6, "USDC", "\u{2212}0.000000 USDC"),
+            ("1250000", 6, "USDC", "+1.25 USDC"),
+            ("+1250000", 6, "USDC", "+1.25 USDC"),
+            ("-1250000", 6, "USDC", "\u{2212}1.25 USDC"),
+        ];
+        for &(raw, dec, denom, expected) in signed_cases {
+            let got = format_scaled_signed_denom(raw, dec, denom);
+            if got != expected {
+                return Err(format!(
+                    "format_scaled_signed_denom({raw}, {dec}, {denom}) = '{got}', expected '{expected}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn asset_display_index_matches_scan_for_small_and_large_maps_with_tie_breaking()
+    -> Result<(), String> {
+        let unknown_id = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xEE));
+        for &count in &[4usize, 7, 8, 9, 24] {
+            let assets = make_asset_map_with_duplicate_alias(count);
+            let index = AssetDisplayIndex::from_assets(&assets);
+            let expect_indexed = assets.len() > ASSET_INDEX_THRESHOLD;
+            if matches!(index, AssetDisplayIndex::Indexed(_)) != expect_indexed {
+                return Err(format!(
+                    "expected indexed={expect_indexed} for {} assets",
+                    assets.len()
+                ));
+            }
+            for def in assets.values() {
+                let expected = resolve_asset_display(def.asset_id, &assets);
+                let actual = index.resolve(def.asset_id);
+                if actual != expected {
+                    return Err(format!(
+                        "resolve mismatch for {:?}: actual={actual:?} vs expected={expected:?}",
+                        def.asset_id
+                    ));
+                }
+            }
+            if index.resolve(unknown_id) != (18, "UNITS") {
+                return Err(format!(
+                    "unexpected unknown asset fallback: {:?}",
+                    index.resolve(unknown_id)
+                ));
+            }
+
+            let (map_val, list_val) = build_parity_values(&assets, unknown_id)?;
+            let scan_idx = AssetDisplayIndex::Scan(&assets);
+            let scan_map_human = format_const_value_human_with_index(&map_val, &scan_idx);
+            let scan_list_human = format_const_value_human_with_index(&list_val, &scan_idx);
+            let scan_map_json = const_value_to_json_depth(&map_val, &scan_idx, 0);
+            let scan_list_json = const_value_to_json_depth(&list_val, &scan_idx, 0);
+            if format_const_value_human_with_index(&map_val, &index) != scan_map_human
+                || format_const_value_human_with_index(&list_val, &index) != scan_list_human
+                || const_value_to_json_depth(&map_val, &index, 0) != scan_map_json
+                || const_value_to_json_depth(&list_val, &index, 0) != scan_list_json
+            {
+                return Err(format!(
+                    "indexed human/json parity mismatch for count={count}"
+                ));
+            }
+            if format_const_value_human(&map_val, &assets) != scan_map_human
+                || const_value_to_json(&map_val, &assets) != scan_map_json
+            {
+                return Err(format!(
+                    "public human/json parity mismatch for count={count}"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
