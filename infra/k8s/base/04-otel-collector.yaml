@@ -147,19 +147,27 @@ spec:
             requests:
               cpu: 50m
               memory: 128Mi
+          startupProbe:
+            httpGet:
+              path: /
+              port: health
+            initialDelaySeconds: 0
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /
               port: health
-            initialDelaySeconds: 10
+            initialDelaySeconds: 0
             periodSeconds: 15
             timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /
               port: health
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            initialDelaySeconds: 0
+            periodSeconds: 2
             timeoutSeconds: 5
           volumeMounts:
             - name: otel-config
