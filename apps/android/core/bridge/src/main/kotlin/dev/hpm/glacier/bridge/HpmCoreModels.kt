@@ -86,20 +86,26 @@ enum class OperatingMode(val label: String) {
 
 /** Strict EVM address & 32-byte hash syntax validators (zero hardcoded benchmark addresses). */
 object EvmFormatValidator {
-    fun isValidAddress(raw: String): Boolean {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("0x") && !trimmed.startsWith("0X")) return false
-        val body = trimmed.substring(2)
-        if (body.length != 40) return false
-        return body.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-    }
+    fun isValidAddress(raw: String): Boolean = isValidPrefixedHex(raw, expectedHexChars = 40)
 
-    fun isValidB256Hex(raw: String): Boolean {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("0x") && !trimmed.startsWith("0X")) return false
-        val body = trimmed.substring(2)
-        if (body.length != 64) return false
-        return body.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    fun isValidB256Hex(raw: String): Boolean = isValidPrefixedHex(raw, expectedHexChars = 64)
+
+    private fun isValidPrefixedHex(raw: String, expectedHexChars: Int): Boolean {
+        var start = 0
+        var end = raw.length
+        while (start < end && raw[start].isWhitespace()) start++
+        while (end > start && raw[end - 1].isWhitespace()) end--
+        if (end - start != expectedHexChars + 2) return false
+        if (raw[start] != '0') return false
+        val x = raw[start + 1]
+        if (x != 'x' && x != 'X') return false
+        var i = start + 2
+        while (i < end) {
+            val c = raw[i]
+            if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F') return false
+            i++
+        }
+        return true
     }
 
     fun abbreviateHex(raw: String): String {
