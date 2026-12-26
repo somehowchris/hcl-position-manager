@@ -1300,6 +1300,265 @@ where
     })
 }
 
+#[repr(C, align(16))]
+struct AlignedHeaderScratch([u8; 256]);
+
+#[derive(Clone, Copy)]
+enum AncestorTipState {
+    Empty,
+    Present { block_number: u64, timestamp: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum TsBulkRangeMode {
+    BulkRetainIn,
+    ExactPointOnly,
+}
+
+fn read_header_timestamp(
+    raw: &[u8],
+    scratch: &mut AlignedHeaderScratch,
+) -> Result<u64, PoolStateError> {
+    if let Some(dst) = scratch.0.get_mut(..raw.len()) {
+        dst.copy_from_slice(raw);
+        let archived = rkyv::access::<ArchivedBlockHeaderRecord, RkyvError>(dst)
+            .map_err(|e| PoolStateError::Archive(e.to_string()))?;
+        return Ok(archived.timestamp.to_native());
+    }
+    Ok(decode_header(raw)?.timestamp)
+}
+
+fn contiguous_u64_bounds(keys: &[u64]) -> Option<(u64, u64)> {
+    let first = *keys.first()?;
+    let last = *keys.last()?;
+    let expected_span = u64::try_from(keys.len().saturating_sub(1)).ok()?;
+    if last.checked_sub(first)? != expected_span {
+        return None;
+    }
+    if keys
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a.checked_add(1) == Some(*b)))
+    {
+        Some((first, last))
+    } else {
+        None
+    }
+}
+
+fn resolve_surviving_tip<B>(
+    blocks: &B,
+    cid: u64,
+    common_ancestor_block: u64,
+    cached_ancestor: Option<BlockHeaderRecord>,
+    scratch: &mut AlignedHeaderScratch,
+) -> Result<AncestorTipState, PoolStateError>
+where
+    B: ReadableTable<(u64, u64), &'static [u8]>,
+{
+    if let Some(anc) = cached_ancestor
+        && anc.block_number == common_ancestor_block
+    {
+        return Ok(AncestorTipState::Present {
+            block_number: anc.block_number,
+            timestamp: anc.timestamp,
+        });
+    }
+    let mut range = blocks
+        .range((cid, 0u64)..=(cid, common_ancestor_block))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    match range.next_back() {
+        Some(entry_res) => {
+            let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let ts = read_header_timestamp(v.value(), scratch)?;
+            Ok(AncestorTipState::Present {
+                block_number: k.value().1,
+                timestamp: ts,
+            })
+        }
+        None => Ok(AncestorTipState::Empty),
+    }
+}
+
+fn find_surviving_block_with_ts<B>(
+    blocks: &B,
+    cid: u64,
+    common_ancestor_block: u64,
+    ts: u64,
+    scratch: &mut AlignedHeaderScratch,
+) -> Result<Option<u64>, PoolStateError>
+where
+    B: ReadableTable<(u64, u64), &'static [u8]>,
+{
+    let rev_iter = blocks
+        .range((cid, 0u64)..=(cid, common_ancestor_block))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?
+        .rev();
+    for entry_res in rev_iter {
+        let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let hdr_ts = read_header_timestamp(v.value(), scratch)?;
+        if hdr_ts == ts {
+            return Ok(Some(k.value().1));
+        }
+        if hdr_ts < ts {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn restore_or_remove_ts_entry(
+    blocks: &redb::Table<'_, (u64, u64), &'static [u8]>,
+    ts_idx: &mut redb::Table<'_, (u64, u64), u64>,
+    cid: u64,
+    common_ancestor_block: u64,
+    ts: u64,
+    scratch: &mut AlignedHeaderScratch,
+) -> Result<(), PoolStateError> {
+    let should_remove = ts_idx
+        .get((cid, ts))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?
+        .is_some_and(|g| g.value() > common_ancestor_block);
+    if should_remove {
+        if let Some(ancestor_blk) =
+            find_surviving_block_with_ts(blocks, cid, common_ancestor_block, ts, scratch)?
+        {
+            let _ = ts_idx
+                .insert((cid, ts), ancestor_blk)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        } else {
+            let _ = ts_idx
+                .remove((cid, ts))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_point_ts_if_unwound(
+    ts_idx: &mut redb::Table<'_, (u64, u64), u64>,
+    cid: u64,
+    common_ancestor_block: u64,
+    ts: u64,
+) -> Result<(), PoolStateError> {
+    if ts_idx
+        .get((cid, ts))
+        .map_err(|e| PoolStateError::Journal(e.to_string()))?
+        .is_some_and(|g| g.value() > common_ancestor_block)
+    {
+        let _ = ts_idx
+            .remove((cid, ts))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private internal helper passing open redb tables and scratch buffer"
+)]
+fn reconcile_unwound_ts_index(
+    blocks: &redb::Table<'_, (u64, u64), &'static [u8]>,
+    ts_idx: &mut redb::Table<'_, (u64, u64), u64>,
+    cid: u64,
+    common_ancestor_block: u64,
+    ts_to_remove: &[u64],
+    tip_state: AncestorTipState,
+    range_mode: TsBulkRangeMode,
+    scratch: &mut AlignedHeaderScratch,
+) -> Result<(), PoolStateError> {
+    match tip_state {
+        AncestorTipState::Empty => match range_mode {
+            TsBulkRangeMode::BulkRetainIn => {
+                let mut bounds: Option<(u64, u64)> = None;
+                for &ts in ts_to_remove {
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(ts), hi.max(ts)),
+                        None => (ts, ts),
+                    });
+                }
+                if let Some((lo_ts, hi_ts)) = bounds {
+                    ts_idx
+                        .retain_in((cid, lo_ts)..=(cid, hi_ts), |_, blk| {
+                            blk <= common_ancestor_block
+                        })
+                        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                }
+            }
+            TsBulkRangeMode::ExactPointOnly => {
+                let mut prev_ts: Option<u64> = None;
+                for &ts in ts_to_remove {
+                    if prev_ts == Some(ts) {
+                        continue;
+                    }
+                    prev_ts = Some(ts);
+                    remove_point_ts_if_unwound(ts_idx, cid, common_ancestor_block, ts)?;
+                }
+            }
+        },
+        AncestorTipState::Present {
+            block_number: tip_blk,
+            timestamp: tip_ts,
+        } => {
+            let mut gt_bounds: Option<(u64, u64)> = None;
+            let mut saw_eq_tip_ts = false;
+            let mut prev_ts: Option<u64> = None;
+
+            for &ts in ts_to_remove {
+                if prev_ts == Some(ts) {
+                    continue;
+                }
+                prev_ts = Some(ts);
+                match ts.cmp(&tip_ts) {
+                    core::cmp::Ordering::Greater => match range_mode {
+                        TsBulkRangeMode::BulkRetainIn => {
+                            gt_bounds = Some(match gt_bounds {
+                                Some((lo, hi)) => (lo.min(ts), hi.max(ts)),
+                                None => (ts, ts),
+                            });
+                        }
+                        TsBulkRangeMode::ExactPointOnly => {
+                            remove_point_ts_if_unwound(ts_idx, cid, common_ancestor_block, ts)?;
+                        }
+                    },
+                    core::cmp::Ordering::Equal => {
+                        saw_eq_tip_ts = true;
+                    }
+                    core::cmp::Ordering::Less => {
+                        restore_or_remove_ts_entry(
+                            blocks,
+                            ts_idx,
+                            cid,
+                            common_ancestor_block,
+                            ts,
+                            scratch,
+                        )?;
+                    }
+                }
+            }
+
+            if saw_eq_tip_ts
+                && ts_idx
+                    .get((cid, tip_ts))
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                    .is_some_and(|g| g.value() > common_ancestor_block)
+            {
+                let _ = ts_idx
+                    .insert((cid, tip_ts), tip_blk)
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            }
+
+            if let Some((lo_ts, hi_ts)) = gt_bounds {
+                ts_idx
+                    .retain_in((cid, lo_ts)..=(cid, hi_ts), |_, blk| {
+                        blk <= common_ancestor_block
+                    })
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn delete_unwound_rows(
     write_txn: &redb::WriteTransaction,
     cid: u64,
@@ -1319,57 +1578,83 @@ fn delete_unwound_rows(
         .open_table(AUX_DELTAS_TABLE)
         .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
 
-    for &blk_num in &plan.keys_to_remove {
-        let _ = blocks
-            .remove((cid, blk_num))
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let _ = deltas
-            .remove((cid, blk_num))
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let _ = aux_table
-            .remove((cid, blk_num))
-            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+    let (keys_clear_of_ancestor, contiguous_suffix) =
+        if let Some((first, last)) = contiguous_u64_bounds(&plan.keys_to_remove) {
+            blocks
+                .retain_in((cid, first)..=(cid, last), |_, _| false)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            deltas
+                .retain_in((cid, first)..=(cid, last), |_, _| false)
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            aux_table
+                .retain_in((cid, first)..=(cid, last), |_, _| false)
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            (
+                first > common_ancestor_block,
+                common_ancestor_block
+                    .checked_add(1)
+                    .is_some_and(|next_blk| first == next_blk),
+            )
+        } else {
+            for &blk_num in &plan.keys_to_remove {
+                let _ = blocks
+                    .remove((cid, blk_num))
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                let _ = deltas
+                    .remove((cid, blk_num))
+                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                let _ = aux_table
+                    .remove((cid, blk_num))
+                    .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+            }
+            (
+                plan.keys_to_remove
+                    .iter()
+                    .all(|&blk_num| blk_num > common_ancestor_block),
+                false,
+            )
+        };
+
+    if plan.ts_to_remove.is_empty() {
+        return Ok(());
     }
-    for &ts in &plan.ts_to_remove {
-        let should_remove = ts_idx
-            .get((cid, ts))
+
+    let range_mode = if contiguous_suffix
+        && let Some(after_ancestor) = common_ancestor_block.checked_add(1)
+        && blocks
+            .range((cid, after_ancestor)..=(cid, u64::MAX))
             .map_err(|e| PoolStateError::Journal(e.to_string()))?
-            .is_some_and(|g| g.value() > common_ancestor_block);
-        if should_remove {
-            // Multiple blocks on L2s (e.g., Arbitrum 250ms blocks) frequently share a single Unix
-            // second `ts`. Before removing `(cid, ts)`, scan surviving ancestor blocks (`<=
-            // common_ancestor_block`) in descending order so any surviving ancestor with
-            // `hdr.timestamp == ts` is restored instead of leaving a hole in `TS_TO_BLOCK_TABLE`!
-            let mut restored_ancestor: Option<u64> = None;
-            {
-                let rev_iter = blocks
-                    .range((cid, 0u64)..=(cid, common_ancestor_block))
-                    .map_err(|e| PoolStateError::Journal(e.to_string()))?
-                    .rev();
-                for entry_res in rev_iter {
-                    let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
-                    let hdr = decode_header(v.value())?;
-                    if hdr.timestamp == ts {
-                        restored_ancestor = Some(k.value().1);
-                        break;
-                    }
-                    if hdr.timestamp < ts {
-                        break;
-                    }
-                }
-            }
-            if let Some(ancestor_blk) = restored_ancestor {
-                let _ = ts_idx
-                    .insert((cid, ts), ancestor_blk)
-                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            } else {
-                let _ = ts_idx
-                    .remove((cid, ts))
-                    .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            }
-        }
-    }
-    Ok(())
+            .next()
+            .is_none()
+    {
+        TsBulkRangeMode::BulkRetainIn
+    } else {
+        TsBulkRangeMode::ExactPointOnly
+    };
+
+    let cached_ancestor = if keys_clear_of_ancestor {
+        plan.ancestor_header
+    } else {
+        None
+    };
+    let mut scratch = AlignedHeaderScratch([0u8; 256]);
+    let tip_state = resolve_surviving_tip(
+        &blocks,
+        cid,
+        common_ancestor_block,
+        cached_ancestor,
+        &mut scratch,
+    )?;
+    reconcile_unwound_ts_index(
+        &blocks,
+        &mut ts_idx,
+        cid,
+        common_ancestor_block,
+        &plan.ts_to_remove,
+        tip_state,
+        range_mode,
+        &mut scratch,
+    )
 }
 
 fn decode_header(raw: &[u8]) -> Result<BlockHeaderRecord, PoolStateError> {
@@ -1584,4 +1869,352 @@ pub fn apply_reverse_deltas(
     snapshot.aero_cl = staged_aero;
     snapshot.uni_v4.clmm = staged_v4;
     Ok(())
+}
+
+#[cfg(test)]
+mod unwind_retain_range_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    type RawTableDump = BTreeMap<(u64, u64), Vec<u8>>;
+    type TsTableDump = BTreeMap<(u64, u64), u64>;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FullJournalDump {
+        blocks: RawTableDump,
+        deltas: RawTableDump,
+        aux: RawTableDump,
+        ts_idx: TsTableDump,
+    }
+
+    fn mk_hash(n: u64) -> B256Bytes {
+        let mut b = [0u8; 32];
+        if let Some(tail) = b.get_mut(24..32) {
+            tail.copy_from_slice(&n.to_be_bytes());
+        }
+        B256Bytes(b)
+    }
+
+    fn seed_in_memory_db(chain_rows: &[(u64, &[(u64, u64)])]) -> Database {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let w = db.begin_write().unwrap();
+        {
+            let mut blocks = w.open_table(BLOCKS_TABLE).unwrap();
+            let mut deltas = w.open_table(DELTAS_TABLE).unwrap();
+            let mut ts_idx = w.open_table(TS_TO_BLOCK_TABLE).unwrap();
+            let mut aux = w.open_table(AUX_DELTAS_TABLE).unwrap();
+            for &(cid, rows) in chain_rows {
+                for &(blk, ts) in rows {
+                    let hdr = BlockHeaderRecord {
+                        block_number: blk,
+                        block_hash: mk_hash(blk),
+                        parent_hash: mk_hash(blk.saturating_sub(1)),
+                        state_root: mk_hash(blk ^ 0x5555),
+                        timestamp: ts,
+                        base_fee_per_gas: 1_000_000_000,
+                    };
+                    let delta = ReversibleBlockDelta {
+                        block_number: blk,
+                        block_hash: hdr.block_hash,
+                        parent_hash: hdr.parent_hash,
+                        uni_v2_deltas: Vec::new(),
+                        clmm_deltas: Vec::new(),
+                    };
+                    let hb = rkyv::to_bytes::<RkyvError>(&hdr).unwrap();
+                    let db_bytes = rkyv::to_bytes::<RkyvError>(&delta).unwrap();
+                    let aux_tag = u8::try_from(blk % 251).unwrap_or(0);
+                    let aux_payload = [aux_tag; 16];
+                    let _ = blocks.insert((cid, blk), hb.as_slice()).unwrap();
+                    let _ = deltas.insert((cid, blk), db_bytes.as_slice()).unwrap();
+                    let _ = ts_idx.insert((cid, ts), blk).unwrap();
+                    let _ = aux.insert((cid, blk), aux_payload.as_slice()).unwrap();
+                }
+            }
+        }
+        w.commit().unwrap();
+        db
+    }
+
+    fn dump_all_tables(db: &Database) -> FullJournalDump {
+        let r = db.begin_read().unwrap();
+        let dump_raw = |def: TableDefinition<'static, (u64, u64), &'static [u8]>| -> RawTableDump {
+            let mut map = BTreeMap::new();
+            let t = r.open_table(def).unwrap();
+            for row in t.iter().unwrap() {
+                let (k, v) = row.unwrap();
+                map.insert(k.value(), v.value().to_vec());
+            }
+            map
+        };
+        let mut ts_idx = BTreeMap::new();
+        let t_ts = r.open_table(TS_TO_BLOCK_TABLE).unwrap();
+        for row in t_ts.iter().unwrap() {
+            let (k, v) = row.unwrap();
+            ts_idx.insert(k.value(), v.value());
+        }
+        FullJournalDump {
+            blocks: dump_raw(BLOCKS_TABLE),
+            deltas: dump_raw(DELTAS_TABLE),
+            aux: dump_raw(AUX_DELTAS_TABLE),
+            ts_idx,
+        }
+    }
+
+    /// Exact pre-optimization point-remove + reverse-scan reference implementation.
+    fn delete_unwound_rows_reference(
+        write_txn: &redb::WriteTransaction,
+        cid: u64,
+        common_ancestor_block: u64,
+        plan: &ValidatedUnwindPlan,
+    ) -> Result<(), PoolStateError> {
+        let mut blocks = write_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let mut deltas = write_txn
+            .open_table(DELTAS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let mut ts_idx = write_txn
+            .open_table(TS_TO_BLOCK_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let mut aux_table = write_txn
+            .open_table(AUX_DELTAS_TABLE)
+            .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+
+        for &blk_num in &plan.keys_to_remove {
+            let _ = blocks
+                .remove((cid, blk_num))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let _ = deltas
+                .remove((cid, blk_num))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+            let _ = aux_table
+                .remove((cid, blk_num))
+                .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
+        }
+        for &ts in &plan.ts_to_remove {
+            let should_remove = ts_idx
+                .get((cid, ts))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                .is_some_and(|g| g.value() > common_ancestor_block);
+            if should_remove {
+                let mut restored_ancestor: Option<u64> = None;
+                {
+                    let rev_iter = blocks
+                        .range((cid, 0u64)..=(cid, common_ancestor_block))
+                        .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                        .rev();
+                    for entry_res in rev_iter {
+                        let (k, v) =
+                            entry_res.map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                        let hdr = decode_header(v.value())?;
+                        if hdr.timestamp == ts {
+                            restored_ancestor = Some(k.value().1);
+                            break;
+                        }
+                        if hdr.timestamp < ts {
+                            break;
+                        }
+                    }
+                }
+                if let Some(ancestor_blk) = restored_ancestor {
+                    let _ = ts_idx
+                        .insert((cid, ts), ancestor_blk)
+                        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                } else {
+                    let _ = ts_idx
+                        .remove((cid, ts))
+                        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_unwind_matches_reference(
+        chain_rows: &[(u64, &[(u64, u64)])],
+        cid: u64,
+        common_ancestor_block: u64,
+        plan: &ValidatedUnwindPlan,
+    ) -> FullJournalDump {
+        let db_ref = seed_in_memory_db(chain_rows);
+        let w_ref = db_ref.begin_write().unwrap();
+        delete_unwound_rows_reference(&w_ref, cid, common_ancestor_block, plan).unwrap();
+        w_ref.commit().unwrap();
+        let expected = dump_all_tables(&db_ref);
+
+        let db_opt = seed_in_memory_db(chain_rows);
+        let w_opt = db_opt.begin_write().unwrap();
+        delete_unwound_rows(&w_opt, cid, common_ancestor_block, plan).unwrap();
+        w_opt.commit().unwrap();
+        let actual = dump_all_tables(&db_opt);
+
+        assert_eq!(
+            actual, expected,
+            "optimized delete_unwound_rows diverged from reference across redb tables"
+        );
+        actual
+    }
+
+    #[test]
+    fn delete_unwound_rows_matches_reference_when_ancestor_is_none_empty_chain() {
+        let rows: Vec<(u64, u64)> = (1u64..=16).map(|b| (b, 1_700_000_000 + b / 2)).collect();
+        let other_chain: Vec<(u64, u64)> = vec![(1, 1_700_000_000), (2, 1_700_000_001)];
+        let plan = ValidatedUnwindPlan {
+            ancestor_header: None,
+            tip_header: None,
+            keys_to_remove: rows.iter().map(|&(b, _)| b).collect(),
+            ts_to_remove: rows.iter().map(|&(_, ts)| ts).collect(),
+            reverse_deltas: Vec::new(),
+        };
+        let dump = assert_unwind_matches_reference(
+            &[(8453, &rows), (42161, &other_chain)],
+            8453,
+            0,
+            &plan,
+        );
+        assert!(
+            dump.blocks.keys().all(|&(c, _)| c == 42161),
+            "every unwound block on cid 8453 must be removed while cid 42161 stays intact"
+        );
+        assert!(
+            dump.ts_idx.keys().all(|&(c, _)| c == 42161),
+            "every unwound timestamp on cid 8453 must be removed when ancestor_header is None"
+        );
+    }
+
+    #[test]
+    fn delete_unwound_rows_matches_reference_on_same_second_l2_and_arb250ms() {
+        let base_ts = 1_764_000_000u64;
+        let rows: Vec<(u64, u64)> = (1u64..=128)
+            .map(|b| (b, base_ts + (b.saturating_add(1) / 4)))
+            .collect();
+        let db = seed_in_memory_db(&[(42161, &rows)]);
+        let plan = {
+            let w = db.begin_write().unwrap();
+            let p = load_and_validate_unwind_plan(&w, 42161, 64, None).unwrap();
+            w.abort().unwrap();
+            p
+        };
+        let dump = assert_unwind_matches_reference(&[(42161, &rows)], 42161, 64, &plan);
+        let anc_ts = plan.ancestor_header.unwrap().timestamp;
+        assert_eq!(
+            dump.ts_idx.get(&(42161, anc_ts)),
+            Some(&64),
+            "same-second L2 boundary block 64 must remain indexed at anc_ts"
+        );
+    }
+
+    #[test]
+    fn delete_unwound_rows_matches_reference_on_adversarial_non_monotonic_timestamps() {
+        // Surviving blocks 1..=6 with non-monotonic timestamps:
+        //   blk 1: ts 100
+        //   blk 2: ts 150 (surviving > anc_ts, untouched by unwind -> MUST survive!)
+        //   blk 3: ts 170 (surviving > anc_ts, ALSO overwritten by unwound blk 8 -> removed per BEFORE!)
+        //   blk 4: ts 110 (surviving < anc_ts, ALSO overwritten by unwound blk 9 -> restored to blk 4!)
+        //   blk 5: ts 115 (surviving < anc_ts, no unwound overlap)
+        //   blk 6 (common ancestor): ts 120
+        // Unwound blocks 7..=11:
+        //   blk 7: ts 120 (same-second boundary == anc_ts -> restored to blk 6!)
+        //   blk 8: ts 170 (collides with non-monotonic surviving blk 3, > anc_ts)
+        //   blk 9: ts 110 (non-monotonic unwound < anc_ts, matches surviving blk 4)
+        //   blk 10: ts 112 (non-monotonic unwound < anc_ts, NO surviving match -> removed)
+        //   blk 11: ts 190 (normal monotonic > anc_ts -> removed)
+        let rows: Vec<(u64, u64)> = vec![
+            (1, 100),
+            (2, 150),
+            (3, 170),
+            (4, 110),
+            (5, 115),
+            (6, 120),
+            (7, 120),
+            (8, 170),
+            (9, 110),
+            (10, 112),
+            (11, 190),
+        ];
+        let db = seed_in_memory_db(&[(8453, &rows)]);
+        let plan = {
+            let w = db.begin_write().unwrap();
+            let p = load_and_validate_unwind_plan(&w, 8453, 6, None).unwrap();
+            w.abort().unwrap();
+            p
+        };
+        let dump = assert_unwind_matches_reference(&[(8453, &rows)], 8453, 6, &plan);
+        assert_eq!(
+            dump.ts_idx.get(&(8453, 150)),
+            Some(&2),
+            "untouched non-monotonic surviving block 2 (ts 150 > anc_ts) must stay indexed"
+        );
+        assert_eq!(
+            dump.ts_idx.get(&(8453, 170)),
+            None,
+            "unwound block 8 at ts 170 > anc_ts matches BEFORE early-break removal"
+        );
+        assert_eq!(
+            dump.ts_idx.get(&(8453, 110)),
+            Some(&4),
+            "non-monotonic unwound ts 110 < anc_ts must restore surviving block 4"
+        );
+        assert_eq!(
+            dump.ts_idx.get(&(8453, 112)),
+            None,
+            "non-monotonic unwound ts 112 with no surviving block must be removed"
+        );
+        assert_eq!(
+            dump.ts_idx.get(&(8453, 120)),
+            Some(&6),
+            "same-second boundary ts 120 must restore ancestor block 6"
+        );
+    }
+
+    #[test]
+    fn delete_unwound_rows_matches_reference_on_non_contiguous_keys_fallback() {
+        let rows: Vec<(u64, u64)> = (1u64..=10).map(|b| (b, 1_750_000_000 + b)).collect();
+        let anc_hdr = BlockHeaderRecord {
+            block_number: 4,
+            block_hash: mk_hash(4),
+            parent_hash: mk_hash(3),
+            state_root: mk_hash(4 ^ 0x5555),
+            timestamp: 1_750_000_004,
+            base_fee_per_gas: 1_000_000_000,
+        };
+        let plan = ValidatedUnwindPlan {
+            ancestor_header: Some(anc_hdr),
+            tip_header: None,
+            // Deliberately non-contiguous keys (skips 6 and 8) to exercise fallback loop
+            keys_to_remove: vec![5, 7, 9, 10],
+            ts_to_remove: vec![1_750_000_005, 1_750_000_007, 1_750_000_009, 1_750_000_010],
+            reverse_deltas: Vec::new(),
+        };
+        let dump = assert_unwind_matches_reference(&[(8453, &rows)], 8453, 4, &plan);
+        assert!(
+            dump.blocks.contains_key(&(8453, 6)) && dump.blocks.contains_key(&(8453, 8)),
+            "non-contiguous fallback must not delete unrequested blocks 6 and 8"
+        );
+    }
+
+    #[test]
+    fn delete_unwound_rows_matches_reference_on_deep_1024_block_unwind() {
+        let base_ts = 1_765_000_000u64;
+        let rows: Vec<(u64, u64)> = (1u64..=1_280).map(|b| (b, base_ts + b)).collect();
+        let db = seed_in_memory_db(&[(1, &rows)]);
+        let plan = {
+            let w = db.begin_write().unwrap();
+            let p = load_and_validate_unwind_plan(&w, 1, 256, None).unwrap();
+            w.abort().unwrap();
+            p
+        };
+        let dump = assert_unwind_matches_reference(&[(1, &rows)], 1, 256, &plan);
+        assert_eq!(dump.blocks.len(), 256, "exactly 256 blocks must survive");
+        assert_eq!(dump.deltas.len(), 256, "exactly 256 deltas must survive");
+        assert_eq!(dump.aux.len(), 256, "exactly 256 aux rows must survive");
+        assert_eq!(
+            dump.ts_idx.len(),
+            256,
+            "exactly 256 ts_idx rows must survive"
+        );
+    }
 }
