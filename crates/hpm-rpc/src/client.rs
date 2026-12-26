@@ -76,6 +76,9 @@ struct CoalesceReadKey {
 /// Default maximum concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const DEFAULT_CODE_BATCH_CONCURRENCY: usize = 24;
 
+/// Maximum individual JSON-RPC calls packed into a single HTTP array batch request.
+const MAX_JSON_RPC_BATCH_ITEMS: usize = 100;
+
 /// Upper bound on concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const MAX_CODE_BATCH_CONCURRENCY: usize = 32;
 
@@ -600,12 +603,529 @@ impl ErpcClient {
         let block_number = receipt
             .block_number
             .ok_or_else(|| invalid("missing block number"))?;
-        let header = self.fetch_block_by_hash(chain, block_hash).await?;
+        let (header, live) = tokio::try_join!(
+            self.fetch_block_by_hash(chain, block_hash),
+            self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(block_number)),
+        )?;
         if header.block_number != block_number {
             return Err(invalid("receipt height differs from block hash's header"));
         }
-        self.verify_header_canonical(&header).await?;
+        self.telemetry.inc_canonical_checks();
+        self.check_header_matches_live(&header, &live).await?;
         Ok(Some(CanonicalReceipt { receipt, header }))
+    }
+
+    /// Looks up canonical receipts for every unique transaction hash in `tx_hashes` in at most
+    /// two batched RPC roundtrips when JSON-RPC array batching is supported (transparently falling
+    /// back to bounded-concurrent single calls if the upstream rejects array batches):
+    ///
+    /// 1. **RTT 1:** Batched `eth_getTransactionReceipt` across all unique `tx_hashes`. Returns
+    ///    immediately with `None` entries if every requested transaction is still pending.
+    /// 2. **RTT 2:** Deduplicated `eth_getBlockByHash` + `eth_getBlockByNumber` canonicality
+    ///    verification across all distinct receipt blocks.
+    ///
+    /// Preserves exact fail-closed validation parity with [`Self::get_receipt_canonical`] for
+    /// zero hashes, mismatched receipt identity, missing block metadata, reverted receipts
+    /// (`status == 0` still yields `Some(CanonicalReceipt)`), and reorgs ([`RpcError::ReorgDetected`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::InvalidReceipt`],
+    /// [`RpcError::BlockNotFound`], [`RpcError::ReorgDetected`], or [`RpcError::RpcCallFailed`].
+    pub async fn get_receipts_canonical_batch(
+        &self,
+        chain: Chain,
+        tx_hashes: &[B256],
+    ) -> Result<BTreeMap<B256, Option<CanonicalReceipt>>, RpcError> {
+        if tx_hashes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let _ = self.client_for(chain)?;
+        let mut unique_set = BTreeSet::new();
+        for &tx_hash in tx_hashes {
+            if tx_hash.is_zero() {
+                return Err(RpcError::InvalidReceipt {
+                    chain,
+                    tx_hash,
+                    detail: "zero transaction hash",
+                });
+            }
+            unique_set.insert(tx_hash);
+        }
+        let unique_hashes: Vec<B256> = unique_set.into_iter().collect();
+
+        let raw_receipts = self.fetch_receipts_raw_batch(chain, &unique_hashes).await?;
+        let (mut results, found_receipts, block_hashes, block_numbers) =
+            validate_raw_receipt_batch(chain, raw_receipts)?;
+
+        if found_receipts.is_empty() {
+            return Ok(results);
+        }
+
+        let (headers_by_hash, mut live_by_number) = self
+            .fetch_canonical_block_pairs_batch(chain, &block_hashes, &block_numbers)
+            .await?;
+
+        let mut canonical_pairs: BTreeSet<(B256, u64)> = BTreeSet::new();
+        for &(tx_hash, _, block_hash, block_number) in &found_receipts {
+            let Some(header) = headers_by_hash.get(&block_hash) else {
+                return Err(RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{block_hash}"),
+                });
+            };
+            if header.block_number != block_number {
+                return Err(RpcError::InvalidReceipt {
+                    chain,
+                    tx_hash,
+                    detail: "receipt height differs from block hash's header",
+                });
+            }
+            canonical_pairs.insert((block_hash, block_number));
+        }
+
+        for (block_hash, block_number) in canonical_pairs {
+            let Some(header) = headers_by_hash.get(&block_hash) else {
+                return Err(RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{block_hash}"),
+                });
+            };
+            self.telemetry.inc_canonical_checks();
+            let live = match live_by_number.remove(&block_number) {
+                Some(Ok(live_hdr)) => {
+                    live_by_number.insert(block_number, Ok(live_hdr));
+                    live_hdr
+                }
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(RpcError::BlockNotFound {
+                        chain,
+                        selector: format!("{:?}", BlockNumberOrTag::Number(block_number)),
+                    });
+                }
+            };
+            self.check_header_matches_live(header, &live).await?;
+        }
+
+        for (tx_hash, receipt, block_hash, _) in found_receipts {
+            let Some(&header) = headers_by_hash.get(&block_hash) else {
+                return Err(RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{block_hash}"),
+                });
+            };
+            results.insert(tx_hash, Some(CanonicalReceipt { receipt, header }));
+        }
+
+        Ok(results)
+    }
+
+    async fn fetch_receipts_raw_batch(
+        &self,
+        chain: Chain,
+        tx_hashes: &[B256],
+    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, RpcError> {
+        if let &[single] = tx_hashes {
+            let receipt: Option<TransactionReceipt> = self
+                .request(chain, "eth_getTransactionReceipt", (single,))
+                .await?;
+            return Ok(vec![(single, receipt)]);
+        }
+
+        if self.is_json_rpc_batch_supported(chain) {
+            match self
+                .fetch_receipts_raw_batched_chunks(chain, tx_hashes)
+                .await
+            {
+                Ok(receipts) => return Ok(receipts),
+                Err(BatchCallError::BatchUnsupported) => {
+                    self.disable_json_rpc_batch(chain);
+                }
+                Err(BatchCallError::Rpc(err)) => return Err(err),
+            }
+        }
+
+        self.fetch_receipts_raw_single_concurrent(chain, tx_hashes)
+            .await
+    }
+
+    async fn fetch_receipts_raw_batched_chunks(
+        &self,
+        chain: Chain,
+        tx_hashes: &[B256],
+    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, BatchCallError> {
+        let chunks: Vec<&[B256]> = tx_hashes.chunks(MAX_JSON_RPC_BATCH_ITEMS).collect();
+        if let &[only_chunk] = chunks.as_slice() {
+            return self.fetch_receipts_chunk_batched(chain, only_chunk).await;
+        }
+        let chunks_ref = chunks.as_slice();
+        let mut out = Vec::with_capacity(tx_hashes.len());
+        let mut fetches = stream::iter(0..chunks_ref.len())
+            .map(|idx| async move {
+                let chunk = chunks_ref.get(idx).copied().unwrap_or_default();
+                self.fetch_receipts_chunk_batched(chain, chunk).await
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+        while let Some(res) = fetches.next().await {
+            match res {
+                Ok(mut chunk_out) => out.append(&mut chunk_out),
+                Err(err) => {
+                    drop(fetches);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_receipts_chunk_batched(
+        &self,
+        chain: Chain,
+        chunk: &[B256],
+    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, BatchCallError> {
+        let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
+        let mut batch = client.new_batch();
+        let mut waiters = Vec::with_capacity(chunk.len());
+        for &tx_hash in chunk {
+            let waiter = batch
+                .add_call::<_, Option<TransactionReceipt>>("eth_getTransactionReceipt", &(tx_hash,))
+                .map_err(|err| {
+                    BatchCallError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionReceipt",
+                        detail: err.to_string(),
+                    })
+                })?;
+            waiters.push((tx_hash, waiter));
+        }
+
+        let send_res = {
+            let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                BatchCallError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getTransactionReceipt",
+                    detail: format!("rpc concurrency semaphore closed: {e}"),
+                })
+            })?;
+            batch.send().await
+        };
+        if let Err(err) = send_res {
+            let detail = err.to_string();
+            if is_json_rpc_batch_unsupported_error(&detail) {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+            return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getTransactionReceipt",
+                detail,
+            }));
+        }
+
+        let mut out = Vec::with_capacity(waiters.len());
+        for (tx_hash, waiter) in waiters {
+            match waiter.await {
+                Ok(maybe_receipt) => out.push((tx_hash, maybe_receipt)),
+                Err(err) => {
+                    let detail = err.to_string();
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        return Err(BatchCallError::BatchUnsupported);
+                    }
+                    return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionReceipt",
+                        detail,
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_receipts_raw_single_concurrent(
+        &self,
+        chain: Chain,
+        tx_hashes: &[B256],
+    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, RpcError> {
+        let mut out = Vec::with_capacity(tx_hashes.len());
+        let mut fetches = stream::iter(tx_hashes.iter().copied())
+            .map(|tx_hash| async move {
+                let maybe: Option<TransactionReceipt> = self
+                    .request(chain, "eth_getTransactionReceipt", (tx_hash,))
+                    .await?;
+                Ok::<(B256, Option<TransactionReceipt>), RpcError>((tx_hash, maybe))
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+        while let Some(res) = fetches.next().await {
+            match res {
+                Ok(pair) => out.push(pair),
+                Err(err) => {
+                    drop(fetches);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_canonical_block_pairs_batch(
+        &self,
+        chain: Chain,
+        block_hashes: &[B256],
+        block_numbers: &[u64],
+    ) -> Result<
+        (
+            BTreeMap<B256, SnapshotHeader>,
+            BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+        ),
+        RpcError,
+    > {
+        if self.is_json_rpc_batch_supported(chain) {
+            match self
+                .fetch_canonical_block_pairs_batched(chain, block_hashes, block_numbers)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(BatchCallError::BatchUnsupported) => {
+                    self.disable_json_rpc_batch(chain);
+                }
+                Err(BatchCallError::Rpc(err)) => return Err(err),
+            }
+        }
+
+        let by_hash_fut = async {
+            let mut map = BTreeMap::new();
+            let mut fetches = stream::iter(block_hashes.iter().copied())
+                .map(|hash| async move {
+                    let hdr = self.fetch_block_by_hash(chain, hash).await?;
+                    Ok::<(B256, SnapshotHeader), RpcError>((hash, hdr))
+                })
+                .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            while let Some(res) = fetches.next().await {
+                match res {
+                    Ok((hash, hdr)) => {
+                        map.insert(hash, hdr);
+                    }
+                    Err(err) => {
+                        drop(fetches);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok::<BTreeMap<B256, SnapshotHeader>, RpcError>(map)
+        };
+
+        let by_num_fut = async {
+            let mut map = BTreeMap::new();
+            let mut fetches = stream::iter(block_numbers.iter().copied())
+                .map(|num| async move {
+                    let res = self
+                        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(num))
+                        .await;
+                    (num, res)
+                })
+                .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            while let Some((num, res)) = fetches.next().await {
+                map.insert(num, res);
+            }
+            map
+        };
+
+        let (by_hash_res, live_by_number) = tokio::join!(by_hash_fut, by_num_fut);
+        Ok((by_hash_res?, live_by_number))
+    }
+
+    async fn fetch_canonical_block_pairs_batched(
+        &self,
+        chain: Chain,
+        block_hashes: &[B256],
+        block_numbers: &[u64],
+    ) -> Result<
+        (
+            BTreeMap<B256, SnapshotHeader>,
+            BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+        ),
+        BatchCallError,
+    > {
+        let mut keys = Vec::with_capacity(block_hashes.len().saturating_add(block_numbers.len()));
+        for &hash in block_hashes {
+            keys.push(HeaderLookupKey::ByHash(hash));
+        }
+        for &num in block_numbers {
+            keys.push(HeaderLookupKey::ByNumber(num));
+        }
+
+        let chunks: Vec<&[HeaderLookupKey]> = keys.chunks(MAX_JSON_RPC_BATCH_ITEMS).collect();
+        let mut headers_by_hash: BTreeMap<B256, SnapshotHeader> = BTreeMap::new();
+        let mut live_by_number: BTreeMap<u64, Result<SnapshotHeader, RpcError>> = BTreeMap::new();
+        let mut retry_hashes: Vec<B256> = Vec::new();
+
+        if let &[only_chunk] = chunks.as_slice() {
+            self.fetch_header_lookup_chunk_batched(
+                chain,
+                only_chunk,
+                &mut headers_by_hash,
+                &mut live_by_number,
+                &mut retry_hashes,
+            )
+            .await?;
+        } else {
+            let chunks_ref = chunks.as_slice();
+            let mut fetches = stream::iter(0..chunks_ref.len())
+                .map(|idx| async move {
+                    let chunk = chunks_ref.get(idx).copied().unwrap_or_default();
+                    let mut h_map = BTreeMap::new();
+                    let mut n_map = BTreeMap::new();
+                    let mut retries = Vec::new();
+                    self.fetch_header_lookup_chunk_batched(
+                        chain,
+                        chunk,
+                        &mut h_map,
+                        &mut n_map,
+                        &mut retries,
+                    )
+                    .await?;
+                    Ok::<_, BatchCallError>((h_map, n_map, retries))
+                })
+                .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            while let Some(res) = fetches.next().await {
+                match res {
+                    Ok((h_map, n_map, mut retries)) => {
+                        headers_by_hash.extend(h_map);
+                        live_by_number.extend(n_map);
+                        retry_hashes.append(&mut retries);
+                    }
+                    Err(err) => {
+                        drop(fetches);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        for hash in retry_hashes {
+            let hdr = self
+                .fetch_block_by_hash(chain, hash)
+                .await
+                .map_err(BatchCallError::Rpc)?;
+            headers_by_hash.insert(hash, hdr);
+        }
+
+        Ok((headers_by_hash, live_by_number))
+    }
+
+    async fn fetch_header_lookup_chunk_batched(
+        &self,
+        chain: Chain,
+        chunk: &[HeaderLookupKey],
+        headers_by_hash: &mut BTreeMap<B256, SnapshotHeader>,
+        live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+        retry_hashes: &mut Vec<B256>,
+    ) -> Result<(), BatchCallError> {
+        let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
+        let mut batch = client.new_batch();
+        let mut waiters = Vec::with_capacity(chunk.len());
+        for &key in chunk {
+            let waiter = match key {
+                HeaderLookupKey::ByHash(hash) => batch
+                    .add_call::<_, Option<Block>>("eth_getBlockByHash", &(hash, false))
+                    .map_err(|err| {
+                        BatchCallError::Rpc(RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getBlockByHash",
+                            detail: err.to_string(),
+                        })
+                    })?,
+                HeaderLookupKey::ByNumber(num) => batch
+                    .add_call::<_, Option<Block>>(
+                        "eth_getBlockByNumber",
+                        &(BlockNumberOrTag::Number(num), false),
+                    )
+                    .map_err(|err| {
+                        BatchCallError::Rpc(RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getBlockByNumber",
+                            detail: err.to_string(),
+                        })
+                    })?,
+            };
+            waiters.push((key, waiter));
+        }
+
+        let send_res = {
+            let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                BatchCallError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBlockByHash+eth_getBlockByNumber",
+                    detail: format!("rpc concurrency semaphore closed: {e}"),
+                })
+            })?;
+            batch.send().await
+        };
+        if let Err(err) = send_res {
+            let detail = err.to_string();
+            if is_json_rpc_batch_unsupported_error(&detail) {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+            return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBlockByHash+eth_getBlockByNumber",
+                detail,
+            }));
+        }
+
+        for (key, waiter) in waiters {
+            record_header_lookup_response(
+                chain,
+                key,
+                waiter.await,
+                headers_by_hash,
+                live_by_number,
+                retry_hashes,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fetches canonical [`SnapshotHeader`]s for every unique block height in `block_numbers`
+    /// using JSON-RPC array batching when supported, transparently falling back to
+    /// bounded-concurrent single calls if batching is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::BlockNotFound`], or
+    /// [`RpcError::RpcCallFailed`].
+    pub async fn fetch_headers_by_number_batch(
+        &self,
+        chain: Chain,
+        block_numbers: &[u64],
+    ) -> Result<BTreeMap<u64, SnapshotHeader>, RpcError> {
+        if block_numbers.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let unique: Vec<u64> = block_numbers
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let &[single] = unique.as_slice() {
+            let hdr = self
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(single))
+                .await?;
+            let mut out = BTreeMap::new();
+            out.insert(single, hdr);
+            return Ok(out);
+        }
+
+        let (_, live_by_number) = self
+            .fetch_canonical_block_pairs_batch(chain, &[], &unique)
+            .await?;
+        let mut out = BTreeMap::new();
+        for (num, res) in live_by_number {
+            out.insert(num, res?);
+        }
+        Ok(out)
     }
 
     /// Finds a mined, nonce-consuming transaction by sender and nonce in the given block range.
@@ -917,6 +1437,14 @@ impl ErpcClient {
         let live = self
             .fetch_snapshot_header(header.chain, BlockNumberOrTag::Number(header.block_number))
             .await?;
+        self.check_header_matches_live(header, &live).await
+    }
+
+    async fn check_header_matches_live(
+        &self,
+        header: &SnapshotHeader,
+        live: &SnapshotHeader,
+    ) -> Result<(), RpcError> {
         if live.block_hash != header.block_hash
             || live.block_number != header.block_number
             || live.timestamp != header.timestamp
@@ -1313,6 +1841,156 @@ impl ErpcClient {
                 .await
                 .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))?;
         Ok(count.to::<u64>())
+    }
+
+    /// Reads EIP-1898-pinned account transaction counts (nonces) for every unique address in
+    /// `addresses` at `header` in a single JSON-RPC array batch when supported, falling back to
+    /// bounded-concurrent single calls if batching is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::ReorgDetected`], or
+    /// [`RpcError::RpcCallFailed`].
+    pub async fn get_transaction_counts_pinned_batch(
+        &self,
+        header: &SnapshotHeader,
+        addresses: &[Address],
+    ) -> Result<BTreeMap<Address, u64>, RpcError> {
+        if addresses.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let unique: Vec<Address> = addresses
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let &[single] = unique.as_slice() {
+            let count = self.get_transaction_count_pinned(header, single).await?;
+            let mut out = BTreeMap::new();
+            out.insert(single, count);
+            return Ok(out);
+        }
+
+        if self.is_json_rpc_batch_supported(header.chain) {
+            match self
+                .get_transaction_counts_pinned_batched(header, &unique)
+                .await
+            {
+                Ok(counts) => return Ok(counts),
+                Err(BatchCallError::BatchUnsupported) => {
+                    self.disable_json_rpc_batch(header.chain);
+                }
+                Err(BatchCallError::Rpc(err)) => return Err(err),
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        let mut fetches = stream::iter(unique)
+            .map(|addr| async move {
+                let count = self.get_transaction_count_pinned(header, addr).await?;
+                Ok::<(Address, u64), RpcError>((addr, count))
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+        while let Some(res) = fetches.next().await {
+            match res {
+                Ok((addr, count)) => {
+                    out.insert(addr, count);
+                }
+                Err(err) => {
+                    drop(fetches);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_transaction_counts_pinned_batched(
+        &self,
+        header: &SnapshotHeader,
+        addresses: &[Address],
+    ) -> Result<BTreeMap<Address, u64>, BatchCallError> {
+        let chain = header.chain;
+        let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
+        let block_id = header.eip1898_block_id();
+        let mut out = BTreeMap::new();
+        let mut retry_addrs = Vec::new();
+
+        for chunk in addresses.chunks(MAX_JSON_RPC_BATCH_ITEMS) {
+            let mut batch = client.new_batch();
+            let mut waiters = Vec::with_capacity(chunk.len());
+            for &addr in chunk {
+                let waiter = batch
+                    .add_call::<_, U64>("eth_getTransactionCount", &(addr, block_id))
+                    .map_err(|err| {
+                        BatchCallError::Rpc(RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getTransactionCount",
+                            detail: err.to_string(),
+                        })
+                    })?;
+                waiters.push((addr, waiter));
+            }
+            let send_res = {
+                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                    BatchCallError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })
+                })?;
+                batch.send().await
+            };
+            if let Err(err) = send_res {
+                let detail = err.to_string();
+                if is_json_rpc_batch_unsupported_error(&detail) {
+                    return Err(BatchCallError::BatchUnsupported);
+                }
+                return Err(BatchCallError::Rpc(
+                    RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail,
+                    }
+                    .map_pinned_canonicality(chain, header.block_hash),
+                ));
+            }
+            for (addr, waiter) in waiters {
+                match waiter.await {
+                    Ok(count) => {
+                        out.insert(addr, count.to::<u64>());
+                    }
+                    Err(err) => {
+                        let detail = err.to_string();
+                        if is_json_rpc_batch_unsupported_error(&detail) {
+                            return Err(BatchCallError::BatchUnsupported);
+                        }
+                        let rpc_err = RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getTransactionCount",
+                            detail,
+                        };
+                        if rpc_err.can_retry_pinned_read() {
+                            retry_addrs.push(addr);
+                        } else {
+                            return Err(BatchCallError::Rpc(
+                                rpc_err.map_pinned_canonicality(chain, header.block_hash),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for addr in retry_addrs {
+            let count = self
+                .get_transaction_count_pinned(header, addr)
+                .await
+                .map_err(BatchCallError::Rpc)?;
+            out.insert(addr, count);
+        }
+        Ok(out)
     }
 
     /// Reads `(balance, code, nonce)` of `address` strictly pinned to `header`'s EIP-1898
@@ -2275,6 +2953,139 @@ impl ErpcClient {
         };
         Ok(bytes.0)
     }
+}
+
+#[derive(Clone, Copy)]
+enum HeaderLookupKey {
+    ByHash(B256),
+    ByNumber(u64),
+}
+
+enum BatchCallError {
+    BatchUnsupported,
+    Rpc(RpcError),
+}
+
+type ValidatedReceiptBatch = (
+    BTreeMap<B256, Option<CanonicalReceipt>>,
+    Vec<(B256, TransactionReceipt, B256, u64)>,
+    Vec<B256>,
+    Vec<u64>,
+);
+
+fn validate_raw_receipt_batch(
+    chain: Chain,
+    raw_receipts: Vec<(B256, Option<TransactionReceipt>)>,
+) -> Result<ValidatedReceiptBatch, RpcError> {
+    let mut results: BTreeMap<B256, Option<CanonicalReceipt>> = BTreeMap::new();
+    let mut found_receipts: Vec<(B256, TransactionReceipt, B256, u64)> = Vec::new();
+    let mut unique_block_hashes: BTreeSet<B256> = BTreeSet::new();
+    let mut unique_block_numbers: BTreeSet<u64> = BTreeSet::new();
+
+    for (tx_hash, maybe_receipt) in raw_receipts {
+        let Some(receipt) = maybe_receipt else {
+            results.insert(tx_hash, None);
+            continue;
+        };
+        let invalid = |detail| RpcError::InvalidReceipt {
+            chain,
+            tx_hash,
+            detail,
+        };
+        if receipt.transaction_hash != tx_hash {
+            return Err(invalid("returned transaction hash differs from request"));
+        }
+        let block_hash = receipt
+            .block_hash
+            .filter(|hash| !hash.is_zero())
+            .ok_or_else(|| invalid("missing block hash"))?;
+        let block_number = receipt
+            .block_number
+            .ok_or_else(|| invalid("missing block number"))?;
+        unique_block_hashes.insert(block_hash);
+        unique_block_numbers.insert(block_number);
+        found_receipts.push((tx_hash, receipt, block_hash, block_number));
+    }
+
+    Ok((
+        results,
+        found_receipts,
+        unique_block_hashes.into_iter().collect(),
+        unique_block_numbers.into_iter().collect(),
+    ))
+}
+
+fn record_header_lookup_response<E: fmt::Display>(
+    chain: Chain,
+    key: HeaderLookupKey,
+    response: Result<Option<Block>, E>,
+    headers_by_hash: &mut BTreeMap<B256, SnapshotHeader>,
+    live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+    retry_hashes: &mut Vec<B256>,
+) -> Result<(), BatchCallError> {
+    match (key, response) {
+        (HeaderLookupKey::ByHash(hash), Ok(Some(blk))) => {
+            if blk.header.hash != hash {
+                return Err(BatchCallError::Rpc(RpcError::ReorgDetected {
+                    chain,
+                    expected: hash,
+                    observed: blk.header.hash,
+                }));
+            }
+            headers_by_hash.insert(hash, snapshot_header(chain, &blk.header));
+        }
+        (HeaderLookupKey::ByHash(hash), Ok(None)) => {
+            return Err(BatchCallError::Rpc(RpcError::BlockNotFound {
+                chain,
+                selector: format!("{hash}"),
+            }));
+        }
+        (HeaderLookupKey::ByHash(hash), Err(err)) => {
+            let detail = err.to_string();
+            if is_json_rpc_batch_unsupported_error(&detail) {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+            let rpc_err = RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBlockByHash",
+                detail,
+            };
+            if rpc_err.can_retry_pinned_read() {
+                retry_hashes.push(hash);
+            } else {
+                return Err(BatchCallError::Rpc(
+                    rpc_err.map_pinned_canonicality(chain, hash),
+                ));
+            }
+        }
+        (HeaderLookupKey::ByNumber(num), Ok(Some(blk))) => {
+            live_by_number.insert(num, Ok(snapshot_header(chain, &blk.header)));
+        }
+        (HeaderLookupKey::ByNumber(num), Ok(None)) => {
+            live_by_number.insert(
+                num,
+                Err(RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{:?}", BlockNumberOrTag::Number(num)),
+                }),
+            );
+        }
+        (HeaderLookupKey::ByNumber(num), Err(err)) => {
+            let detail = err.to_string();
+            if is_json_rpc_batch_unsupported_error(&detail) {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+            live_by_number.insert(
+                num,
+                Err(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBlockByNumber",
+                    detail,
+                }),
+            );
+        }
+    }
+    Ok(())
 }
 
 enum BatchAccountError {
