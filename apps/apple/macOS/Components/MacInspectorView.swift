@@ -1,16 +1,51 @@
 import HpmGlacierKit
 import SwiftUI
 
+/// Self-verifying O(1) lookup index for `FleetSlice.rows` by row ID (owned exclusively by `@State` on `@MainActor`).
+private final class MacFleetRowLookupCache {
+    private var indexById: [String: Int] = [:]
+    private var lastIndexedRev: UInt64 = 0
+
+    func resolve(selectedRowId: String?, in rows: [FleetPositionRow], fleetRev: UInt64) -> FleetPositionRow? {
+        guard !rows.isEmpty else { return nil }
+        guard let selectedId = selectedRowId else {
+            return rows.first
+        }
+        if let idx = indexById[selectedId], idx < rows.count, rows[idx].id == selectedId {
+            return rows[idx]
+        }
+        if lastIndexedRev == fleetRev {
+            return rows.first
+        }
+        indexById.removeAll(keepingCapacity: true)
+        indexById.reserveCapacity(rows.count)
+        for (idx, row) in rows.enumerated() where indexById[row.id] == nil {
+            indexById[row.id] = idx
+        }
+        lastIndexedRev = fleetRev
+        if let idx = indexById[selectedId] {
+            return rows[idx]
+        }
+        return rows.first
+    }
+}
+
 /// Right `.inspector` pane flattened to ONE opaque `surface` plate with hairline-divided sections
 /// (zero Russian-doll nested card framing — Fable 5.2 C7).
 struct MacInspectorView: View {
     @Environment(\.glacierTheme) private var theme
     let store: HpmCoreStore
     var showCloseButton: Bool = false
+    @State private var fleetRowLookup = MacFleetRowLookupCache()
+
+    init(store: HpmCoreStore, showCloseButton: Bool = false) {
+        self.store = store
+        self.showCloseButton = showCloseButton
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.md) {
                 HStack {
                     Text("Inspector")
                         .glacierText(.title)
@@ -115,7 +150,11 @@ struct MacInspectorView: View {
 
     private var fleetInspector: some View {
         Group {
-            if let row = store.fleet.rows.first(where: { $0.id == store.fleet.selectedRowId }) ?? store.fleet.rows.first {
+            if let row = fleetRowLookup.resolve(
+                selectedRowId: store.fleet.selectedRowId,
+                in: store.fleet.rows,
+                fleetRev: store.sliceRevs.fleetRev
+            ) {
                 inspectorCard(title: row.name) {
                     StatusPillView(symbol: row.statusSymbol, label: row.statusLabel, compact: true)
                     kvRow("Protocol", row.protocolName)
@@ -280,7 +319,7 @@ struct MacInspectorView: View {
     }
 
     private func inspectorCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
+        LazyVStack(alignment: .leading, spacing: GlacierSpacing.xs) {
             Text(title)
                 .glacierText(.label)
                 .foregroundStyle(theme.ink2)
