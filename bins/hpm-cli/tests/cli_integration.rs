@@ -1968,6 +1968,152 @@ fn json_output_bool(doc: &Value, name: &str) -> TestResult<bool> {
         .ok_or_else(|| format!("missing bool /outputs/{name}/value in JSON:\n{doc}"))
 }
 
+const MAX_CLI_TEST_WORKERS: usize = 12;
+
+fn run_parallel_cli_tasks<T, F>(tmp_root: &Path, tasks: &[T], run_one: F) -> TestResult
+where
+    T: Sync,
+    F: Fn(&str, &T) -> TestResult + Sync,
+{
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let worker_count = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_CLI_TEST_WORKERS)
+        .min(tasks.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let run_ref = &run_one;
+    let results: Vec<TestResult> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker_id in 0..worker_count {
+            let next = &next_idx;
+            let data_dir = tmp_root.join(format!("data-{worker_id}"));
+            handles.push(scope.spawn(move || -> TestResult {
+                let data_str = data_dir.to_string_lossy().into_owned();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(idx) else {
+                        break;
+                    };
+                    run_ref(&data_str, task)?;
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("parallel CLI test worker panicked".to_owned()))
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ExampleCliTask {
+    CheckJson,
+    CheckHuman,
+    PlanJson,
+    PlanHuman,
+}
+
+fn run_example_cli_task(
+    root: &Path,
+    data_str: &str,
+    file_str: &str,
+    kind: ExampleCliTask,
+) -> TestResult {
+    match kind {
+        ExampleCliTask::CheckJson => {
+            // 1. `hpm check --strict --json`
+            let check_json_out = run_hpm(
+                &[
+                    "--data-dir",
+                    data_str,
+                    "check",
+                    "--strict",
+                    "--json",
+                    file_str,
+                ],
+                root,
+            )?;
+            assert_exit(
+                &check_json_out,
+                0,
+                &format!("check --strict --json {file_str}"),
+            )?;
+            let check_doc = parse_stdout_json(&check_json_out)?;
+            ensure_eq!(check_doc.get("ok").and_then(Value::as_bool), Some(true));
+            ensure_eq!(
+                check_doc.get("error_count").and_then(Value::as_u64),
+                Some(0)
+            );
+            ensure_eq!(
+                check_doc.get("warning_count").and_then(Value::as_u64),
+                Some(0)
+            );
+            let outputs_obj = check_doc
+                .get("outputs")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("missing outputs object for {file_str}"))?;
+            ensure!(
+                !outputs_obj.is_empty(),
+                "expected non-empty evaluated outputs for {file_str}"
+            );
+        }
+        ExampleCliTask::CheckHuman => {
+            // 2. `hpm check --strict` (human output renders evaluated outputs table)
+            let check_human_out = run_hpm(
+                &["--data-dir", data_str, "check", "--strict", file_str],
+                root,
+            )?;
+            assert_exit(&check_human_out, 0, &format!("check --strict {file_str}"))?;
+            ensure!(
+                stdout_str(&check_human_out).contains("EVALUATED OUTPUTS"),
+                "expected EVALUATED OUTPUTS section in human check output for {file_str}"
+            );
+        }
+        ExampleCliTask::PlanJson => {
+            // 3. `hpm plan --json`
+            let plan_json_out =
+                run_hpm(&["--data-dir", data_str, "plan", "--json", file_str], root)?;
+            assert_exit(&plan_json_out, 0, &format!("plan --json {file_str}"))?;
+            let plan_doc = parse_stdout_json(&plan_json_out)?;
+            ensure!(
+                plan_doc.pointer("/plan/plan_id").is_some(),
+                "missing /plan/plan_id for {file_str}"
+            );
+            let plan_outputs = plan_doc
+                .get("outputs")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("missing plan outputs object for {file_str}"))?;
+            ensure!(
+                !plan_outputs.is_empty(),
+                "expected non-empty evaluated outputs in plan --json for {file_str}"
+            );
+        }
+        ExampleCliTask::PlanHuman => {
+            // 4. `hpm plan` (human DAG + evaluated outputs)
+            let plan_human_out = run_hpm(&["--data-dir", data_str, "plan", file_str], root)?;
+            assert_exit(&plan_human_out, 0, &format!("plan {file_str}"))?;
+            let plan_stdout = stdout_str(&plan_human_out);
+            ensure!(
+                plan_stdout.contains("HPM FLOW EXECUTION DAG")
+                    && plan_stdout.contains("EVALUATED OUTPUTS"),
+                "expected DAG + EVALUATED OUTPUTS in human plan output for {file_str}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn cli_examples_suite_check_strict_and_plan_all_pass() -> TestResult {
     let root = workspace_root()?;
@@ -1987,91 +2133,22 @@ fn cli_examples_suite_check_strict_and_plan_all_pass() -> TestResult {
     );
 
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
-    let data_dir = tmp.path().join("data");
-    let data_str = data_dir.to_string_lossy().into_owned();
-
+    let mut tasks: Vec<(String, ExampleCliTask)> = Vec::with_capacity(hcl_files.len() * 4);
     for file in &hcl_files {
         let file_str = file.to_string_lossy().into_owned();
-
-        // 1. `hpm check --strict --json`
-        let check_json_out = run_hpm(
-            &[
-                "--data-dir",
-                &data_str,
-                "check",
-                "--strict",
-                "--json",
-                &file_str,
-            ],
-            &root,
-        )?;
-        assert_exit(
-            &check_json_out,
-            0,
-            &format!("check --strict --json {file_str}"),
-        )?;
-        let check_doc = parse_stdout_json(&check_json_out)?;
-        ensure_eq!(check_doc.get("ok").and_then(Value::as_bool), Some(true));
-        ensure_eq!(
-            check_doc.get("error_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        ensure_eq!(
-            check_doc.get("warning_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        let outputs_obj = check_doc
-            .get("outputs")
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("missing outputs object for {file_str}"))?;
-        ensure!(
-            !outputs_obj.is_empty(),
-            "expected non-empty evaluated outputs for {file_str}"
-        );
-
-        // 2. `hpm check --strict` (human output renders evaluated outputs table)
-        let check_human_out = run_hpm(
-            &["--data-dir", &data_str, "check", "--strict", &file_str],
-            &root,
-        )?;
-        assert_exit(&check_human_out, 0, &format!("check --strict {file_str}"))?;
-        ensure!(
-            stdout_str(&check_human_out).contains("EVALUATED OUTPUTS"),
-            "expected EVALUATED OUTPUTS section in human check output for {file_str}"
-        );
-
-        // 3. `hpm plan --json`
-        let plan_json_out = run_hpm(
-            &["--data-dir", &data_str, "plan", "--json", &file_str],
-            &root,
-        )?;
-        assert_exit(&plan_json_out, 0, &format!("plan --json {file_str}"))?;
-        let plan_doc = parse_stdout_json(&plan_json_out)?;
-        ensure!(
-            plan_doc.pointer("/plan/plan_id").is_some(),
-            "missing /plan/plan_id for {file_str}"
-        );
-        let plan_outputs = plan_doc
-            .get("outputs")
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("missing plan outputs object for {file_str}"))?;
-        ensure!(
-            !plan_outputs.is_empty(),
-            "expected non-empty evaluated outputs in plan --json for {file_str}"
-        );
-
-        // 4. `hpm plan` (human DAG + evaluated outputs)
-        let plan_human_out = run_hpm(&["--data-dir", &data_str, "plan", &file_str], &root)?;
-        assert_exit(&plan_human_out, 0, &format!("plan {file_str}"))?;
-        let plan_stdout = stdout_str(&plan_human_out);
-        ensure!(
-            plan_stdout.contains("HPM FLOW EXECUTION DAG")
-                && plan_stdout.contains("EVALUATED OUTPUTS"),
-            "expected DAG + EVALUATED OUTPUTS in human plan output for {file_str}"
-        );
+        for kind in [
+            ExampleCliTask::CheckJson,
+            ExampleCliTask::CheckHuman,
+            ExampleCliTask::PlanJson,
+            ExampleCliTask::PlanHuman,
+        ] {
+            tasks.push((file_str.clone(), kind));
+        }
     }
 
-    Ok(())
+    run_parallel_cli_tasks(tmp.path(), &tasks, |data_str, (file_str, kind)| {
+        run_example_cli_task(&root, data_str, file_str, *kind)
+    })
 }
 
 #[test]
@@ -2622,122 +2699,149 @@ fn assert_example_06_bad_eip55_rejected(
     Ok(())
 }
 
+enum Example06Scenario {
+    RevmCertified {
+        hcl_path: String,
+        expected_owner: &'static str,
+    },
+    GatedOff {
+        hcl_path: String,
+        label: &'static str,
+        vars: &'static [&'static str],
+        guard_flags: &'static [&'static str],
+    },
+    BadEip55 {
+        hcl_path: String,
+        label: &'static str,
+        var_binding: &'static str,
+    },
+}
+
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative scenario table covering all 12 example-06 REVM certification and adversarial guard cases"
+)]
 fn cli_example_06_base_weth_concrete_revm_call_and_adversarial_guards() -> TestResult {
     let root = workspace_root()?;
     let ex6_path = root.join("examples/06-base-weth-concrete-revm-call.hcl");
     let ex6_str = ex6_path.to_string_lossy().into_owned();
     let ex6_src = fs::read_to_string(&ex6_path).map_err(|e| format!("read ex6: {e}"))?;
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
-    let data_str = tmp.path().join("data").to_string_lossy().into_owned();
 
-    // 1. Default config: REVM 43 certifies with +0.49 WETH to owner, 0 WETH in Multicall3,
-    //    0 risk alerts, and 0 approval deltas.
-    assert_example_06_revm_certified(
-        &data_str,
-        &ex6_str,
-        &root,
-        "0x1111111111111111111111111111111111111111",
-    )?;
-
-    // 2. Valid EIP-55 adversarial overrides MUST gate off both calls (`should_wrap = false`, 0 calls)
-    //    and cause `hpm simulate` to refuse certification (exit 2).
-    for (label, var_binding, guard_flag) in [
-        (
-            "multicall3_eip55",
-            "recipient=0xcA11bde05977b3631167028862bE2a173976CA11",
-            "recipient_valid",
-        ),
-        (
-            "zero_address",
-            "recipient=0x0000000000000000000000000000000000000000",
-            "recipient_valid",
-        ),
-        (
-            "weth9_contract",
-            "recipient=0x4200000000000000000000000000000000000006",
-            "recipient_valid",
-        ),
-        (
-            "dead_address",
-            "recipient=0x000000000000000000000000000000000000dEaD",
-            "recipient_valid",
-        ),
-        (
-            "non_owner_eoa",
-            "recipient=0x2222222222222222222222222222222222222222",
-            "recipient_valid",
-        ),
-        ("zero_gas_reserve", "gas_reserve_eth=0", "reserve_valid"),
-    ] {
-        assert_example_06_gated_off(
-            &data_str,
-            &ex6_str,
-            &root,
-            label,
-            &[var_binding],
-            &[guard_flag],
-        )?;
-    }
-
-    // 3. Lowercase & uppercase Multicall3 fail EIP-55 address validation at compile time (E3013,
-    //    0 calls) and refuse certification (non-zero exit 1) in `hpm simulate`.
-    for (label, var_binding) in [
-        (
-            "multicall3_lowercase",
-            "recipient=0xca11bde05977b3631167028862be2a173976ca11",
-        ),
-        (
-            "multicall3_uppercase",
-            "recipient=0xCA11BDE05977B3631167028862BE2A173976CA11",
-        ),
-    ] {
-        assert_example_06_bad_eip55_rejected(&data_str, &ex6_str, &root, label, var_binding)?;
-    }
-
-    // 4. Changing `workspace.owner` propagates dynamically (zero hardcoded owner duplicate):
-    //    a) Owner = 0x2222...2222 (no --var): `input.recipient` defaults to `workspace.owner`,
-    //       both calls deliver +0.49 WETH to 0x2222...2222, and REVM 43 returns CERTIFIED.
     let ex6_owner_2222 = write_example_06_with_owner(
         &ex6_src,
         tmp.path(),
         "06-owner-2222.hcl",
         "0x2222222222222222222222222222222222222222",
     )?;
-    assert_example_06_revm_certified(
-        &data_str,
-        &ex6_owner_2222,
-        &root,
-        "0x2222222222222222222222222222222222222222",
-    )?;
-
-    //    b) Owner = 0x2222...2222 + `--var recipient=0x1111...1111`: old default address is now
-    //       rejected as non-owner (`recipient_valid = false`, `should_wrap = false`, 0 calls).
-    assert_example_06_gated_off(
-        &data_str,
-        &ex6_owner_2222,
-        &root,
-        "owner_2222_stale_recipient_1111",
-        &["recipient=0x1111111111111111111111111111111111111111"],
-        &["recipient_valid"],
-    )?;
-
-    //    c) Owner = forbidden sink `0x0000...dEaD` (no --var): sink check still fails closed
-    //       (`recipient_non_sink = false`, `recipient_valid = false`, `should_wrap = false`, 0 calls).
     let ex6_owner_dead = write_example_06_with_owner(
         &ex6_src,
         tmp.path(),
         "06-owner-dead.hcl",
         "0x000000000000000000000000000000000000dEaD",
     )?;
-    assert_example_06_gated_off(
-        &data_str,
-        &ex6_owner_dead,
-        &root,
-        "owner_dead_sink",
-        &[],
-        &["recipient_non_sink", "recipient_valid"],
-    )?;
 
-    Ok(())
+    // All 12 independent scenarios fan out across isolated per-worker `data-{worker_id}` dirs.
+    let scenarios = vec![
+        // 1. Default config: REVM 43 certifies with +0.49 WETH to owner, 0 WETH in Multicall3,
+        //    0 risk alerts, and 0 approval deltas.
+        Example06Scenario::RevmCertified {
+            hcl_path: ex6_str.clone(),
+            expected_owner: "0x1111111111111111111111111111111111111111",
+        },
+        // 2. Valid EIP-55 adversarial overrides MUST gate off both calls (`should_wrap = false`, 0 calls)
+        //    and cause `hpm simulate` to refuse certification (exit 2).
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_str.clone(),
+            label: "multicall3_eip55",
+            vars: &["recipient=0xcA11bde05977b3631167028862bE2a173976CA11"],
+            guard_flags: &["recipient_valid"],
+        },
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_str.clone(),
+            label: "zero_address",
+            vars: &["recipient=0x0000000000000000000000000000000000000000"],
+            guard_flags: &["recipient_valid"],
+        },
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_str.clone(),
+            label: "weth9_contract",
+            vars: &["recipient=0x4200000000000000000000000000000000000006"],
+            guard_flags: &["recipient_valid"],
+        },
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_str.clone(),
+            label: "dead_address",
+            vars: &["recipient=0x000000000000000000000000000000000000dEaD"],
+            guard_flags: &["recipient_valid"],
+        },
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_str.clone(),
+            label: "non_owner_eoa",
+            vars: &["recipient=0x2222222222222222222222222222222222222222"],
+            guard_flags: &["recipient_valid"],
+        },
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_str.clone(),
+            label: "zero_gas_reserve",
+            vars: &["gas_reserve_eth=0"],
+            guard_flags: &["reserve_valid"],
+        },
+        // 3. Lowercase & uppercase Multicall3 fail EIP-55 address validation at compile time (E3013,
+        //    0 calls) and refuse certification (non-zero exit 1) in `hpm simulate`.
+        Example06Scenario::BadEip55 {
+            hcl_path: ex6_str.clone(),
+            label: "multicall3_lowercase",
+            var_binding: "recipient=0xca11bde05977b3631167028862be2a173976ca11",
+        },
+        Example06Scenario::BadEip55 {
+            hcl_path: ex6_str,
+            label: "multicall3_uppercase",
+            var_binding: "recipient=0xCA11BDE05977B3631167028862BE2A173976CA11",
+        },
+        // 4a. Owner = 0x2222...2222 (no --var): `input.recipient` defaults to `workspace.owner`.
+        Example06Scenario::RevmCertified {
+            hcl_path: ex6_owner_2222.clone(),
+            expected_owner: "0x2222222222222222222222222222222222222222",
+        },
+        // 4b. Owner = 0x2222...2222 + stale `--var recipient=0x1111...1111`: rejected as non-owner.
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_owner_2222,
+            label: "owner_2222_stale_recipient_1111",
+            vars: &["recipient=0x1111111111111111111111111111111111111111"],
+            guard_flags: &["recipient_valid"],
+        },
+        // 4c. Owner = forbidden sink `0x0000...dEaD` (no --var): sink check fails closed.
+        Example06Scenario::GatedOff {
+            hcl_path: ex6_owner_dead,
+            label: "owner_dead_sink",
+            vars: &[],
+            guard_flags: &["recipient_non_sink", "recipient_valid"],
+        },
+    ];
+
+    run_parallel_cli_tasks(
+        tmp.path(),
+        &scenarios,
+        |data_str, scenario| match scenario {
+            Example06Scenario::RevmCertified {
+                hcl_path,
+                expected_owner,
+            } => assert_example_06_revm_certified(data_str, hcl_path, &root, expected_owner),
+            Example06Scenario::GatedOff {
+                hcl_path,
+                label,
+                vars,
+                guard_flags,
+            } => assert_example_06_gated_off(data_str, hcl_path, &root, label, vars, guard_flags),
+            Example06Scenario::BadEip55 {
+                hcl_path,
+                label,
+                var_binding,
+            } => {
+                assert_example_06_bad_eip55_rejected(data_str, hcl_path, &root, label, var_binding)
+            }
+        },
+    )
 }
