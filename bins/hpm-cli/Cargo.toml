@@ -33,7 +33,6 @@ hpm-routing.workspace = true
 hpm-rpc.workspace = true
 hpm-runtime = { workspace = true, features = ["execution"] }
 hpm-sim.workspace = true
-miette.workspace = true
 reqwest.workspace = true
 rustix.workspace = true
 serde.workspace = true
