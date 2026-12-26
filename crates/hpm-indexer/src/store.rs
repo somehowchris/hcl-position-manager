@@ -3285,6 +3285,252 @@ impl IndexerStore {
         Ok(out)
     }
 
+    /// Loads persisted discovered token metadata records for a specific set of `addresses` on
+    /// `chain` via direct point lookups instead of scanning the entire chain token table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub(crate) fn load_discovered_tokens_by_addresses(
+        &self,
+        chain: Chain,
+        addresses: &std::collections::BTreeSet<Address>,
+    ) -> Result<Vec<PersistedDiscoveredToken>, IndexerError> {
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin discovered tokens read: {e}")))
+        })?;
+        let table = read_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open discovered tokens table: {e}")))
+        })?;
+        let mut out = Vec::with_capacity(addresses.len());
+        let mut aligned = AlignedVec::<16>::new();
+        for &addr in addresses {
+            let Some(guard) = table.get((cid, addr.into_array())).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("get discovered token: {e}")))
+            })?
+            else {
+                continue;
+            };
+            aligned.clear();
+            aligned.extend_from_slice(guard.value());
+            let rec = rkyv::from_bytes::<PersistedDiscoveredToken, RkyvError>(aligned.as_slice())
+                .map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("decode discovered token: {e}")))
+            })?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    /// Zero-copy check whether an archived [`ArchivedPoolSeedPayload`] references at least two
+    /// distinct token addresses present in `target_tokens`.
+    fn archived_seed_touches_pair(
+        payload: &archived_seed_payload::ArchivedArchivedPoolSeedPayload,
+        target_tokens: &std::collections::BTreeSet<[u8; 20]>,
+    ) -> bool {
+        use archived_seed_payload::ArchivedArchivedPoolSeedPayload as ArchivedSeed;
+
+        let mut first_match: Option<[u8; 20]> = None;
+        let mut check = |raw: [u8; 20]| -> bool {
+            if !target_tokens.contains(&raw) {
+                return false;
+            }
+            first_match.map_or_else(
+                || {
+                    first_match = Some(raw);
+                    false
+                },
+                |first| first != raw,
+            )
+        };
+
+        match payload {
+            ArchivedSeed::ConvexBooster {
+                lp_token,
+                deposit_token,
+                ..
+            } => check(lp_token.0) || check(deposit_token.0),
+            ArchivedSeed::WooFi {
+                base,
+                quote,
+                second_base,
+                ..
+            } => {
+                check(base.0)
+                    || check(quote.0)
+                    || second_base.as_ref().is_some_and(|extra| check(extra.0))
+            }
+            ArchivedSeed::Ambient { base, quote, .. } => check(base.0) || check(quote.0),
+            ArchivedSeed::Ekubo { token0, token1, .. }
+            | ArchivedSeed::UniV2 { token0, token1, .. }
+            | ArchivedSeed::AeroV2 { token0, token1, .. }
+            | ArchivedSeed::UniV3 { token0, token1, .. }
+            | ArchivedSeed::AeroCl { token0, token1, .. }
+            | ArchivedSeed::DiscreteBin { token0, token1, .. }
+            | ArchivedSeed::ProactivePmm { token0, token1, .. }
+            | ArchivedSeed::ShiftedCp { token0, token1, .. } => check(token0.0) || check(token1.0),
+            ArchivedSeed::PancakeInfinityCl { key }
+            | ArchivedSeed::PancakeInfinityBin { key, .. } => {
+                check(key.currency0.0) || check(key.currency1.0)
+            }
+            ArchivedSeed::UniV4 { pool_key, .. } => {
+                check(pool_key.currency0.0) || check(pool_key.currency1.0)
+            }
+            ArchivedSeed::CurveNg { coins, .. } | ArchivedSeed::CurveCrypto { coins, .. } => {
+                coins.iter().any(|coin| check(coin.0))
+            }
+            ArchivedSeed::Balancer { tokens, .. }
+            | ArchivedSeed::CowBPool { tokens, .. }
+            | ArchivedSeed::GyroElliptic { tokens, .. } => {
+                tokens.iter().any(|token| check(token.0))
+            }
+            ArchivedSeed::Pendle { sy, pt, .. } => check(sy.0) || check(pt.0),
+            ArchivedSeed::Erc4626 { asset, share, .. } => check(asset.0) || check(share.0),
+        }
+    }
+
+    /// Loads persisted discovered pool seeds for `chain` discovered at or before `max_block`
+    /// whose tokens touch at least two distinct entries in `target_tokens`, filtering in-place
+    /// on validated zero-copy `rkyv` archives before deserializing matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/validation/decode
+    /// failure.
+    pub(crate) fn load_discovered_pools_for_tokens(
+        &self,
+        chain: Chain,
+        max_block: u64,
+        target_tokens: &std::collections::BTreeSet<Address>,
+    ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+        if target_tokens.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let target_bytes: std::collections::BTreeSet<[u8; 20]> =
+            target_tokens.iter().map(|addr| addr.into_array()).collect();
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin discovered pools read: {e}")))
+        })?;
+        let table = read_txn
+            .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
+            })?;
+        let mut out = Vec::new();
+        let mut aligned = AlignedVec::<16>::new();
+        for entry in table
+            .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range discovered pools: {e}"))))?
+        {
+            let (_, v) = entry.map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("iter discovered pools: {e}")))
+            })?;
+            aligned.clear();
+            aligned.extend_from_slice(v.value());
+            let archived =
+                rkyv::access::<ArchivedPersistedDiscoveredPool, RkyvError>(aligned.as_slice())
+                    .map_err(|e| {
+                        IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}")))
+                    })?;
+            if archived.discovered_block.to_native() <= max_block
+                && Self::archived_seed_touches_pair(&archived.seed, &target_bytes)
+            {
+                let rec = rkyv::deserialize::<PersistedDiscoveredPool, RkyvError>(archived)
+                    .map_err(|e| {
+                        IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}")))
+                    })?;
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_discovered_token_for_test(
+        &self,
+        chain: Chain,
+        address: Address,
+        raw: &[u8],
+    ) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin raw token test write: {e}")))
+        })?;
+        {
+            let mut table = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open raw token test table: {e}")))
+            })?;
+            table
+                .insert((cid, address.into_array()), raw)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert raw token: {e}"))))?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit raw token test write: {e}")))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_discovered_pool_for_test(
+        &self,
+        chain: Chain,
+        key: [u8; 32],
+        raw: &[u8],
+    ) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin raw pool test write: {e}")))
+        })?;
+        {
+            let mut table = write_txn
+                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open raw pool test table: {e}")))
+                })?;
+            table
+                .insert((cid, key), raw)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert raw pool: {e}"))))?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit raw pool test write: {e}")))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_discovered_venue_meta_for_test(
+        &self,
+        chain: Chain,
+        address: Address,
+        raw: &[u8],
+    ) -> Result<(), IndexerError> {
+        let cid = chain.chain_id().0;
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin raw venue meta test write: {e}")))
+        })?;
+        {
+            let mut table = write_txn
+                .open_table(DISCOVERED_VENUE_META_TABLE)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open raw venue meta test table: {e}")))
+                })?;
+            table
+                .insert((cid, address.into_array()), raw)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("insert raw venue meta: {e}")))
+                })?;
+        }
+        write_txn.commit().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("commit raw venue meta test write: {e}")))
+        })?;
+        Ok(())
+    }
+
     /// Persists factory pool-creation events observed during incremental delta sync.
     ///
     /// # Errors
@@ -4547,6 +4793,515 @@ mod cursor_tests {
             store.get_factory_watermark(chain, factory).unwrap(),
             Some(10)
         );
+    }
+
+    #[test]
+    fn load_discovered_tokens_by_addresses_matches_full_scan_and_isolates_chains() {
+        use std::collections::BTreeSet;
+
+        use super::{
+            AddressBytes, CustodyKind, IndexerError, PersistedDiscoveredToken, TokenFlags,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+
+        let make_token = |byte: u8, block: u64, decimals: u8| PersistedDiscoveredToken {
+            discovered_block: block,
+            address: AddressBytes::from(Address::repeat_byte(byte)),
+            decimals,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000u128,
+            hub_class_tag: u8::from(byte < 4),
+        };
+
+        let base_records: Vec<PersistedDiscoveredToken> = (1u8..=12u8)
+            .map(|b| {
+                make_token(
+                    b,
+                    1_000u64.saturating_add(u64::from(b)),
+                    6u8.saturating_add(b % 13),
+                )
+            })
+            .collect();
+        let eth_records = vec![make_token(2, 9_999, 18), make_token(99, 9_999, 8)];
+        store
+            .upsert_discovered_tokens(Chain::Base, &base_records)
+            .unwrap();
+        store
+            .upsert_discovered_tokens(Chain::EthereumMainnet, &eth_records)
+            .unwrap();
+
+        // Empty query returns empty without reading.
+        let empty = BTreeSet::new();
+        assert_eq!(
+            store
+                .load_discovered_tokens_by_addresses(Chain::Base, &empty)
+                .unwrap(),
+            Vec::<PersistedDiscoveredToken>::new()
+        );
+
+        // Mixed hits, misses, Address::ZERO, and cross-chain-only address.
+        let query: BTreeSet<Address> = [
+            Address::ZERO,
+            Address::repeat_byte(2),
+            Address::repeat_byte(7),
+            Address::repeat_byte(12),
+            Address::repeat_byte(44), // absent everywhere
+            Address::repeat_byte(99), // present on EthereumMainnet only
+        ]
+        .into_iter()
+        .collect();
+
+        let expected: Vec<PersistedDiscoveredToken> = store
+            .load_discovered_tokens(Chain::Base)
+            .unwrap()
+            .into_iter()
+            .filter(|rec| query.contains(&rec.address.to_address()))
+            .collect();
+        let observed = store
+            .load_discovered_tokens_by_addresses(Chain::Base, &query)
+            .unwrap();
+        assert_eq!(observed, expected);
+        assert_eq!(observed.len(), 3);
+
+        // Multi-chain isolation: EthereumMainnet sees its own distinct record for 0x02 and 0x63.
+        let eth_expected: Vec<PersistedDiscoveredToken> = store
+            .load_discovered_tokens(Chain::EthereumMainnet)
+            .unwrap()
+            .into_iter()
+            .filter(|rec| query.contains(&rec.address.to_address()))
+            .collect();
+        let eth_observed = store
+            .load_discovered_tokens_by_addresses(Chain::EthereumMainnet, &query)
+            .unwrap();
+        assert_eq!(eth_observed, eth_expected);
+        assert_eq!(eth_observed.len(), 2);
+
+        // Corrupt bytes for a queried address fail closed with Archive error, while querying
+        // only healthy addresses still succeeds.
+        let corrupt_addr = Address::repeat_byte(0xFE);
+        store
+            .insert_raw_discovered_token_for_test(Chain::Base, corrupt_addr, &[0xDE, 0xAD, 0xBE])
+            .unwrap();
+        assert_eq!(
+            store
+                .load_discovered_tokens_by_addresses(Chain::Base, &query)
+                .unwrap(),
+            expected
+        );
+        let mut corrupt_query = query;
+        corrupt_query.insert(corrupt_addr);
+        let err = store
+            .load_discovered_tokens_by_addresses(Chain::Base, &corrupt_query)
+            .unwrap_err();
+        assert!(matches!(err, IndexerError::Archive(_)));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive parity test covering all 21 ArchivedPoolSeedPayload variants, block cutoffs, chain isolation, and corrupt-byte fail-closed handling"
+    )]
+    fn load_discovered_pools_for_tokens_exhaustive_parity_across_all_variants_and_cutoffs() {
+        use std::collections::BTreeSet;
+
+        use hpm_pool_state::{
+            BinFlavor, GyroFlavor, HookPolicy, PancakeInfinityPoolKey, PmmFlavor, ShiftedFlavor,
+            SolidlyCurveKind, UniV4PoolKey, VaultPauseState,
+        };
+
+        use super::{
+            AddressBytes, ArchivedPoolSeedPayload, B256Bytes, IndexerError, PersistedDiscoveredPool,
+        };
+
+        let tok_a = Address::repeat_byte(0x01);
+        let tok_b = Address::repeat_byte(0x02);
+        let tok_c = Address::repeat_byte(0x03);
+        let tok_x = Address::repeat_byte(0xA0);
+        let tok_y = Address::repeat_byte(0xA1);
+        let factory = Address::repeat_byte(0xF0);
+        let targets: BTreeSet<Address> = [tok_a, tok_b, tok_c].into_iter().collect();
+
+        let make_rec = |block: u64, seed: ArchivedPoolSeedPayload| PersistedDiscoveredPool {
+            discovered_block: block,
+            factory_address: AddressBytes::from(factory),
+            fee_cap_ppm: 3_000,
+            seed,
+        };
+        let addr_n = |n: u8| AddressBytes::from(Address::repeat_byte(n));
+
+        let make_all_variants =
+            |t0: Address, t1: Address, base_tag: u8, block: u64| -> Vec<PersistedDiscoveredPool> {
+                let k0 = AddressBytes::from(t0);
+                let k1 = AddressBytes::from(t1);
+                let v4_key = UniV4PoolKey {
+                    currency0: k0,
+                    currency1: k1,
+                    fee: 3_000,
+                    tick_spacing: 60,
+                    hooks: AddressBytes::from(Address::ZERO),
+                };
+                let pcs_key = PancakeInfinityPoolKey {
+                    currency0: k0,
+                    currency1: k1,
+                    hooks: AddressBytes::from(Address::ZERO),
+                    pool_manager: addr_n(base_tag.wrapping_add(1)),
+                    fee: 2_500,
+                    parameters: B256Bytes::from(B256::repeat_byte(base_tag)),
+                };
+                vec![
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::UniV2 {
+                            address: addr_n(base_tag.wrapping_add(1)),
+                            token0: k0,
+                            token1: k1,
+                            fee_bps: 30,
+                            gas_overhead: 90_000,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::AeroV2 {
+                            address: addr_n(base_tag.wrapping_add(2)),
+                            token0: k0,
+                            token1: k1,
+                            curve_kind: SolidlyCurveKind::Volatile,
+                            fee_ppm: 3_000,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::UniV3 {
+                            address: addr_n(base_tag.wrapping_add(3)),
+                            token0: k0,
+                            token1: k1,
+                            fee_ppm: 500,
+                            tick_spacing: 10,
+                            tick_window_words: 4,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::AeroCl {
+                            address: addr_n(base_tag.wrapping_add(4)),
+                            token0: k0,
+                            token1: k1,
+                            fee_ppm: 500,
+                            tick_spacing: 10,
+                            tick_window_words: 4,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::UniV4 {
+                            state_view: addr_n(base_tag.wrapping_add(5)),
+                            pool_manager: addr_n(base_tag.wrapping_add(6)),
+                            pool_key: v4_key,
+                            hook_policy: HookPolicy::Hookless,
+                            tick_window_words: 4,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::CurveNg {
+                            address: addr_n(base_tag.wrapping_add(7)),
+                            coins: vec![AddressBytes::from(tok_x), k0, k1],
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::Balancer {
+                            address: addr_n(base_tag.wrapping_add(8)),
+                            vault: addr_n(base_tag.wrapping_add(9)),
+                            v2_pool_id: None,
+                            tokens: vec![k0, AddressBytes::from(tok_y), k1],
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::Pendle {
+                            market: addr_n(base_tag.wrapping_add(10)),
+                            sy: k0,
+                            pt: k1,
+                            router: addr_n(base_tag.wrapping_add(11)),
+                            initial_anchor: 1_000_000_000_000_000_000,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::Erc4626 {
+                            vault: addr_n(base_tag.wrapping_add(12)),
+                            asset: k0,
+                            share: k1,
+                            entry_fee_bps: 0,
+                            exit_fee_bps: 0,
+                            pause_state: VaultPauseState::Active,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::CurveCrypto {
+                            address: addr_n(base_tag.wrapping_add(13)),
+                            coins: vec![k0, k1],
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::GyroElliptic {
+                            address: addr_n(base_tag.wrapping_add(14)),
+                            vault: addr_n(base_tag.wrapping_add(15)),
+                            v2_pool_id: None,
+                            flavor: GyroFlavor::GyroE,
+                            tokens: vec![k0, k1],
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::DiscreteBin {
+                            address: addr_n(base_tag.wrapping_add(16)),
+                            token0: k0,
+                            token1: k1,
+                            flavor: BinFlavor::LiquidityBook,
+                            bin_step: 10,
+                            pool_key_id: B256Bytes::from(B256::repeat_byte(base_tag)),
+                            bin_window: 16,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::ProactivePmm {
+                            address: addr_n(base_tag.wrapping_add(17)),
+                            token0: k0,
+                            token1: k1,
+                            flavor: PmmFlavor::Dodo,
+                            oracle: addr_n(base_tag.wrapping_add(18)),
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::ShiftedCp {
+                            address: addr_n(base_tag.wrapping_add(19)),
+                            token0: k0,
+                            token1: k1,
+                            flavor: ShiftedFlavor::FluidDex,
+                            fee_ppm_01: 300,
+                            fee_ppm_10: 300,
+                            expected_codehash: None,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::ConvexBooster {
+                            booster: addr_n(base_tag.wrapping_add(20)),
+                            pid: u32::from(base_tag),
+                            lp_token: k0,
+                            deposit_token: k1,
+                            underlying_curve_pool: addr_n(base_tag.wrapping_add(21)),
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::WooFi {
+                            address: addr_n(base_tag.wrapping_add(22)),
+                            base: k0,
+                            quote: AddressBytes::from(tok_x),
+                            second_base: Some(k1),
+                            oracle: addr_n(base_tag.wrapping_add(23)),
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::Ambient {
+                            dex: addr_n(base_tag.wrapping_add(24)),
+                            query: addr_n(base_tag.wrapping_add(25)),
+                            base: k0,
+                            quote: k1,
+                            pool_idx: u128::from(base_tag),
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::Ekubo {
+                            core: addr_n(base_tag.wrapping_add(26)),
+                            token0: k0,
+                            token1: k1,
+                            fee: 100,
+                            tick_spacing: 10,
+                            extension: AddressBytes::from(Address::ZERO),
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::PancakeInfinityCl { key: pcs_key },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::PancakeInfinityBin {
+                            key: pcs_key,
+                            bin_window: 16,
+                        },
+                    ),
+                    make_rec(
+                        block,
+                        ArchivedPoolSeedPayload::CowBPool {
+                            address: addr_n(base_tag.wrapping_add(27)),
+                            tokens: vec![k0, AddressBytes::from(tok_x), k1],
+                        },
+                    ),
+                ]
+            };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+
+        // 1. All 21 variants touching (tok_a, tok_b) at block 100 -> MUST match at max_block >= 100.
+        let matching_100 = make_all_variants(tok_a, tok_b, 0x10, 100);
+        assert_eq!(matching_100.len(), 21);
+        // 2. All 21 variants touching (tok_a, tok_c) at block 101 -> MUST be excluded at max_block == 100, included at 101.
+        let future_101 = make_all_variants(tok_a, tok_c, 0x40, 101);
+        // 3. All 21 variants touching only ONE target token (tok_a, tok_x) -> MUST never match.
+        let single_hit = make_all_variants(tok_a, tok_x, 0x70, 90);
+        // 4. Duplicate-token edge cases (same target token repeated twice, WooFi second_base = None) -> MUST never match.
+        let edge_negatives = vec![
+            make_rec(
+                95,
+                ArchivedPoolSeedPayload::UniV2 {
+                    address: addr_n(0xC1),
+                    token0: AddressBytes::from(tok_a),
+                    token1: AddressBytes::from(tok_a),
+                    fee_bps: 30,
+                    gas_overhead: 90_000,
+                    expected_codehash: None,
+                },
+            ),
+            make_rec(
+                95,
+                ArchivedPoolSeedPayload::CurveNg {
+                    address: addr_n(0xC2),
+                    coins: vec![
+                        AddressBytes::from(tok_a),
+                        AddressBytes::from(tok_x),
+                        AddressBytes::from(tok_a),
+                    ],
+                    expected_codehash: None,
+                },
+            ),
+            make_rec(
+                95,
+                ArchivedPoolSeedPayload::WooFi {
+                    address: addr_n(0xC3),
+                    base: AddressBytes::from(tok_a),
+                    quote: AddressBytes::from(tok_x),
+                    second_base: None,
+                    oracle: addr_n(0xC4),
+                },
+            ),
+        ];
+
+        let mut all_base = Vec::new();
+        all_base.extend(matching_100);
+        all_base.extend(future_101);
+        all_base.extend(single_hit);
+        all_base.extend(edge_negatives);
+        store
+            .upsert_discovered_pools(Chain::Base, &all_base)
+            .unwrap();
+
+        // Separate chain records must stay isolated.
+        let eth_pools = make_all_variants(tok_a, tok_b, 0xD0, 50);
+        store
+            .upsert_discovered_pools(Chain::EthereumMainnet, &eth_pools)
+            .unwrap();
+
+        // Empty and 1-token sets always return empty.
+        assert_eq!(
+            store
+                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &BTreeSet::new())
+                .unwrap(),
+            Vec::<PersistedDiscoveredPool>::new()
+        );
+        let one_tok: BTreeSet<Address> = std::iter::once(tok_a).collect();
+        assert_eq!(
+            store
+                .load_discovered_pools_for_tokens(Chain::Base, u64::MAX, &one_tok)
+                .unwrap(),
+            Vec::<PersistedDiscoveredPool>::new()
+        );
+
+        // Reference filter helper using full load_discovered_pools + PoolSeed tokens.
+        let reference_filter = |chain: Chain, max_block: u64| -> Vec<PersistedDiscoveredPool> {
+            store
+                .load_discovered_pools(chain)
+                .unwrap()
+                .into_iter()
+                .filter(|rec| {
+                    if rec.discovered_block > max_block {
+                        return false;
+                    }
+                    let mut seed_tokens = BTreeSet::new();
+                    crate::pool_discovery::collect_seed_tokens(
+                        &rec.seed.clone().into_seed(),
+                        &mut seed_tokens,
+                    );
+                    seed_tokens.intersection(&targets).take(2).count() == 2
+                })
+                .collect()
+        };
+
+        // Block cutoff 99 -> 0 matches.
+        assert_eq!(
+            store
+                .load_discovered_pools_for_tokens(Chain::Base, 99, &targets)
+                .unwrap(),
+            Vec::<PersistedDiscoveredPool>::new()
+        );
+        assert_eq!(reference_filter(Chain::Base, 99).len(), 0);
+
+        // Block cutoff 100 -> exact 21 matches across all 21 variants.
+        let at_100 = store
+            .load_discovered_pools_for_tokens(Chain::Base, 100, &targets)
+            .unwrap();
+        assert_eq!(at_100.len(), 21);
+        assert_eq!(at_100, reference_filter(Chain::Base, 100));
+
+        // Block cutoff 101 -> exact 42 matches across all 21 variants x 2 blocks.
+        let at_101 = store
+            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
+            .unwrap();
+        assert_eq!(at_101.len(), 42);
+        assert_eq!(at_101, reference_filter(Chain::Base, 101));
+
+        // Multi-chain isolation check on EthereumMainnet.
+        let eth_at_50 = store
+            .load_discovered_pools_for_tokens(Chain::EthereumMainnet, 50, &targets)
+            .unwrap();
+        assert_eq!(eth_at_50.len(), 21);
+        assert_eq!(eth_at_50, reference_filter(Chain::EthereumMainnet, 50));
+
+        // Corrupt bytes in DISCOVERED_POOL_SEEDS_TABLE MUST fail closed with Archive error.
+        store
+            .insert_raw_discovered_pool_for_test(Chain::Base, [0xEEu8; 32], &[0xBA, 0xAD, 0xF0])
+            .unwrap();
+        let err = store
+            .load_discovered_pools_for_tokens(Chain::Base, 101, &targets)
+            .unwrap_err();
+        assert!(matches!(err, IndexerError::Archive(_)));
     }
 
     #[test]

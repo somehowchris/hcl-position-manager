@@ -1411,12 +1411,17 @@ pub async fn discover_pools_for_pair(
     // 5. Merge any cached Balancer V2/V3 / Ekubo / UniV4 hints from IndexerStore touching target tokens.
     let mut cached_pools_loaded: usize = 0;
     if let Some(st) = store {
-        let cached_metas = st.load_discovered_venue_meta(chain)?;
-        for mut rec in st.load_discovered_pools(chain)? {
-            if rec.discovered_block <= header.block_number
-                && cached_seed_admitted(&rec.seed, &request.allowlisted_v4_hooks)
-                && seed_touches_pair(&rec.seed, &target_tokens)
-            {
+        let matched_cached: Vec<PersistedDiscoveredPool> = st
+            .load_discovered_pools_for_tokens(chain, header.block_number, &target_tokens)?
+            .into_iter()
+            .filter(|rec| {
+                cached_seed_admitted(&rec.seed, &request.allowlisted_v4_hooks)
+                    && !seed_records.contains_key(&rec.seed.storage_key_hash())
+            })
+            .collect();
+        if !matched_cached.is_empty() {
+            let cached_metas = st.load_discovered_venue_meta(chain)?;
+            for mut rec in matched_cached {
                 let key = rec.seed.storage_key_hash();
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
                     ensure_clmm_tick_window(&mut rec.seed, tick_window);
@@ -5237,7 +5242,7 @@ pub(crate) async fn resolve_discovered_tokens(
     if cache_policy == TokenCachePolicy::ReuseCached
         && let Some(st) = store
     {
-        for rec in st.load_discovered_tokens(chain)? {
+        for rec in st.load_discovered_tokens_by_addresses(chain, token_addrs)? {
             cached.insert(rec.address.to_address(), rec);
         }
     }
@@ -7072,6 +7077,155 @@ mod tests {
         for (tag, count) in families {
             assert_eq!(count, 1, "expected 1 hydrated pool for {tag:?}");
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies miss-skip, hit-fail-closed, and valid cached PoolVenueMeta merge in discover_pools_for_pair"
+    )]
+    async fn discover_pools_for_pair_skips_venue_meta_only_when_zero_cached_pools_match() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, PoolVenueMeta};
+
+        use super::{PairDiscoveryRequest, discover_pools_for_pair};
+        use crate::error::IndexerError;
+        use crate::store::{ArchivedPoolSeedPayload, PersistedDiscoveredPool};
+
+        let chain = Chain::Base;
+        let bh = B256::repeat_byte(0x42);
+        let hdr = SnapshotHeader {
+            chain,
+            block_number: 30_000_000,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0x41),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_750_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let contracts_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = ContractRegistry::load_from_dir(&contracts_dir).unwrap();
+
+        let tok_a = Address::repeat_byte(0xA1);
+        let tok_b = Address::repeat_byte(0xB2);
+        let tok_x = Address::repeat_byte(0xC3);
+        let tok_y = Address::repeat_byte(0xD4);
+        let cached_pool_addr = Address::repeat_byte(0xE5);
+        let unrelated_pool_addr = Address::repeat_byte(0xE6);
+
+        let mut rpc = MockDiscoveryRpc::default();
+        for tok in [tok_a, tok_b] {
+            rpc.answer(
+                tok,
+                erc20_ext::decimalsCall {}.abi_encode(),
+                erc20_ext::decimalsCall::abi_encode_returns(&18u8),
+            );
+        }
+        let client = serve_discovery_mock(Arc::new(RwLock::new(rpc)), bh).await;
+        let req = PairDiscoveryRequest::new(chain, tok_a, tok_b);
+
+        // 1. Store contains an unrelated cached pool AND a deliberately corrupt venue-meta row.
+        //    Because 0 cached pools touch (tok_a, tok_b), `discover_pools_for_pair` MUST skip
+        //    `load_discovered_venue_meta` and succeed cleanly.
+        let dir = TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let unrelated = PersistedDiscoveredPool {
+            discovered_block: 29_999_900,
+            factory_address: AddressBytes::from(Address::repeat_byte(0xF1)),
+            fee_cap_ppm: 3_000,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: AddressBytes::from(unrelated_pool_addr),
+                token0: AddressBytes::from(tok_x),
+                token1: AddressBytes::from(tok_y),
+                fee_bps: 30,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store.upsert_discovered_pools(chain, &[unrelated]).unwrap();
+        let corrupt_meta_addr = Address::repeat_byte(0xFE);
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, corrupt_meta_addr, &[0xDE, 0xAD])
+            .unwrap();
+
+        let miss_report = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
+            .await
+            .expect("0 matching cached pools must skip load_discovered_venue_meta");
+        assert_eq!(miss_report.cached_pools_loaded, 0);
+        assert!(
+            !miss_report
+                .pools
+                .iter()
+                .any(|p| p.fee_cap_address() == Some(unrelated_pool_addr))
+        );
+
+        // 2. Adding a cached pool matching (tok_a, tok_b) MUST trigger `load_discovered_venue_meta`
+        //    and therefore fail closed on the corrupt venue-meta row.
+        let matching = PersistedDiscoveredPool {
+            discovered_block: 29_999_950,
+            factory_address: AddressBytes::from(Address::repeat_byte(0xF2)),
+            fee_cap_ppm: 2_500,
+            seed: ArchivedPoolSeedPayload::UniV2 {
+                address: AddressBytes::from(cached_pool_addr),
+                token0: AddressBytes::from(tok_a),
+                token1: AddressBytes::from(tok_b),
+                fee_bps: 25,
+                gas_overhead: 90_000,
+                expected_codehash: None,
+            },
+        };
+        store
+            .upsert_discovered_pools(chain, std::slice::from_ref(&matching))
+            .unwrap();
+        let hit_corrupt_err = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(hit_corrupt_err, IndexerError::Archive(_)),
+            "matching cached pool must invoke load_discovered_venue_meta and fail closed: {hit_corrupt_err:?}"
+        );
+
+        // 3. On a clean store with valid cached venue metadata + matching cached pool,
+        //    `discover_pools_for_pair` loads and attaches the exact cached `PoolVenueMeta`.
+        let clean_dir = TempDir::new().unwrap();
+        let clean_store = IndexerStore::open(clean_dir.path()).unwrap();
+        let expected_meta = PoolVenueMeta {
+            protocol_id: ProtocolId::SushiSwapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(Address::repeat_byte(0xF2)),
+            base_gas_units: 111_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        };
+        clean_store
+            .upsert_discovered_pools(chain, &[matching])
+            .unwrap();
+        clean_store
+            .upsert_discovered_venue_meta(
+                chain,
+                &BTreeMap::from([(cached_pool_addr, expected_meta)]),
+            )
+            .unwrap();
+
+        let hit_report =
+            discover_pools_for_pair(&client, &hdr, &registry, Some(&clean_store), &req)
+                .await
+                .unwrap();
+        assert_eq!(hit_report.cached_pools_loaded, 1);
+        assert!(
+            hit_report
+                .pools
+                .iter()
+                .any(|p| p.fee_cap_address() == Some(cached_pool_addr))
+        );
+        assert_eq!(
+            hit_report.venue_meta.get(&cached_pool_addr),
+            Some(&expected_meta)
+        );
     }
 
     #[test]
