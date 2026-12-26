@@ -176,7 +176,8 @@ SELECTION="$(python3 - "${DEVICES_JSON}" "${IOS_DEVICE_PREFERRED}" "${WATCH_DEVI
 import json, sys
 
 devices_path, ios_pref, watch_pref = sys.argv[1], sys.argv[2], sys.argv[3]
-data = json.loads(open(devices_path, encoding="utf-8").read())
+with open(devices_path, encoding="utf-8") as fh:
+    data = json.load(fh)
 devices_by_runtime = data.get("devices", {})
 
 def pick(runtime_prefix: str, preferred_name: str, fallback_substring: str):
@@ -204,23 +205,20 @@ def pick(runtime_prefix: str, preferred_name: str, fallback_substring: str):
 
 ios_udid, ios_name, ios_rt = pick("SimRuntime.iOS-", ios_pref, "iPhone")
 watch_udid, watch_name, watch_rt = pick("SimRuntime.watchOS-", watch_pref, "Apple Watch")
-print(json.dumps({
-    "ios_udid": ios_udid,
-    "ios_name": ios_name,
-    "ios_runtime": ios_rt,
-    "watch_udid": watch_udid,
-    "watch_name": watch_name,
-    "watch_runtime": watch_rt,
-}))
+# Emit 6 fields + trailing sentinel line so command substitution preserves empty watchOS fields.
+for field in (ios_udid, ios_name, ios_rt, watch_udid, watch_name, watch_rt, "_"):
+    print(str(field).replace("\r", " ").replace("\n", " "))
 PYEOF
 )"
 
-IOS_UDID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ios_udid"])' "${SELECTION}")"
-IOS_NAME="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ios_name"])' "${SELECTION}")"
-IOS_RUNTIME="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ios_runtime"])' "${SELECTION}")"
-WATCH_UDID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["watch_udid"])' "${SELECTION}")"
-WATCH_NAME="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["watch_name"])' "${SELECTION}")"
-WATCH_RUNTIME="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["watch_runtime"])' "${SELECTION}")"
+{
+  IFS= read -r IOS_UDID
+  IFS= read -r IOS_NAME
+  IFS= read -r IOS_RUNTIME
+  IFS= read -r WATCH_UDID
+  IFS= read -r WATCH_NAME
+  IFS= read -r WATCH_RUNTIME
+} <<< "${SELECTION}"
 
 if [[ -z "${IOS_UDID}" ]]; then
   echo "ERROR: No available iOS Simulator runtime/device found on this macOS runner." >&2
@@ -228,7 +226,40 @@ if [[ -z "${IOS_UDID}" ]]; then
 fi
 
 echo "Selected iOS Simulator: ${IOS_NAME} (${IOS_UDID}, ${IOS_RUNTIME})"
+
+WATCH_PAIRED=false
+BOOT_WATCH=0
+if [[ "${PAIR_WATCH}" -eq 1 ]] && [[ -n "${WATCH_UDID}" ]]; then
+  echo "Selected watchOS Simulator: ${WATCH_NAME} (${WATCH_UDID}, ${WATCH_RUNTIME})"
+  if xcrun simctl pair "${WATCH_UDID}" "${IOS_UDID}" 2>/dev/null; then
+    WATCH_PAIRED=true
+  else
+    # Already paired or active pair exists — check pairs list
+    if xcrun simctl list pairs -j | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+watch_id, ios_id = sys.argv[1], sys.argv[2]
+for pair in data.get("pairs", {}).values():
+    if pair.get("watch", {}).get("udid") == watch_id and pair.get("phone", {}).get("udid") == ios_id:
+        sys.exit(0)
+sys.exit(1)
+' "${WATCH_UDID}" "${IOS_UDID}"; then
+      WATCH_PAIRED=true
+    else
+      echo "WARN: Could not pair watchOS simulator ${WATCH_UDID} with ${IOS_UDID}; booting standalone watch simulator." >&2
+    fi
+  fi
+  BOOT_WATCH=1
+else
+  echo "NOTICE: watchOS simulator runtime unavailable or pairing disabled; continuing with iOS simulator only."
+fi
+
+# Kick off both iOS and watchOS boots before blocking on bootstatus so cold simulator boots overlap.
 xcrun simctl boot "${IOS_UDID}" 2>/dev/null || true
+if [[ "${BOOT_WATCH}" -eq 1 ]]; then
+  xcrun simctl boot "${WATCH_UDID}" 2>/dev/null || true
+fi
+
 xcrun simctl bootstatus "${IOS_UDID}" -b
 
 # Freeze iOS status bar for pixel-stable visual snapshots (Apple canonical 9:41, 100% battery, full signal)
@@ -252,35 +283,12 @@ xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences KeyboardAu
 xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences KeyboardPrediction -bool NO || true
 xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences DidShowContinuousPathIntroduction -bool YES || true
 
-WATCH_PAIRED=false
-if [[ "${PAIR_WATCH}" -eq 1 ]] && [[ -n "${WATCH_UDID}" ]]; then
-  echo "Selected watchOS Simulator: ${WATCH_NAME} (${WATCH_UDID}, ${WATCH_RUNTIME})"
-  if xcrun simctl pair "${WATCH_UDID}" "${IOS_UDID}" 2>/dev/null; then
-    WATCH_PAIRED=true
-  else
-    # Already paired or active pair exists — check pairs list
-    if xcrun simctl list pairs -j | python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-watch_id, ios_id = sys.argv[1], sys.argv[2]
-for pair in data.get("pairs", {}).values():
-    if pair.get("watch", {}).get("udid") == watch_id and pair.get("phone", {}).get("udid") == ios_id:
-        sys.exit(0)
-sys.exit(1)
-' "${WATCH_UDID}" "${IOS_UDID}"; then
-      WATCH_PAIRED=true
-    else
-      echo "WARN: Could not pair watchOS simulator ${WATCH_UDID} with ${IOS_UDID}; booting standalone watch simulator." >&2
-    fi
-  fi
-  xcrun simctl boot "${WATCH_UDID}" 2>/dev/null || true
+if [[ "${BOOT_WATCH}" -eq 1 ]]; then
   xcrun simctl bootstatus "${WATCH_UDID}" -b || true
   xcrun simctl status_bar "${WATCH_UDID}" override \
     --time "9:41" \
     --batteryState charged \
     --batteryLevel 100 2>/dev/null || true
-else
-  echo "NOTICE: watchOS simulator runtime unavailable or pairing disabled; continuing with iOS simulator only."
 fi
 
 export_env_var "HPM_IOS_SIM_UDID" "${IOS_UDID}"
