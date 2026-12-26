@@ -29,7 +29,16 @@ const MAX_CACHED_HTTP_CLIENTS: usize = 16;
 /// upstreams directly (`X-ERPC-Skip-Cache-Read: true`).
 pub(crate) const ERPC_SKIP_CACHE_READ_HEADER: &str = "x-erpc-skip-cache-read";
 
-type CacheKey = (RuntimeId, Duration, Duration, bool);
+/// Controls whether a hardened eRPC HTTP client attaches `X-ERPC-Skip-Cache-Read: true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CacheReadMode {
+    /// Normal eRPC caching behavior (default for pinned EIP-1898 reads).
+    AllowCache,
+    /// Attach `X-ERPC-Skip-Cache-Read: true` on every request for live canonicality / uncached reads.
+    SkipCacheRead,
+}
+
+type CacheKey = (RuntimeId, Duration, Duration, CacheReadMode);
 
 struct CachedHttpClient {
     last_used: AtomicU64,
@@ -91,9 +100,9 @@ impl ClientCache {
         runtime_id: RuntimeId,
         connect_timeout: Duration,
         request_timeout: Duration,
-        skip_cache_read: bool,
+        cache_mode: CacheReadMode,
     ) -> Result<reqwest::Client, RpcError> {
-        let key = (runtime_id, connect_timeout, request_timeout, skip_cache_read);
+        let key = (runtime_id, connect_timeout, request_timeout, cache_mode);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         if let Some(handle) = self.entries.read_sync(&key, |_, entry| {
             entry.last_used.store(seq, Ordering::Relaxed);
@@ -104,7 +113,7 @@ impl ClientCache {
 
         // Construct outside any map bucket lock so TLS root-store init never blocks readers.
         let built =
-            construct_strict_erpc_http_client(connect_timeout, request_timeout, skip_cache_read)?;
+            construct_strict_erpc_http_client(connect_timeout, request_timeout, cache_mode)?;
         let handle = share_client_handle(&built);
         match self.entries.insert_sync(
             key,
@@ -136,7 +145,7 @@ impl ClientCache {
 fn construct_strict_erpc_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
-    skip_cache_read: bool,
+    cache_mode: CacheReadMode,
 ) -> Result<reqwest::Client, RpcError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -146,7 +155,7 @@ fn construct_strict_erpc_http_client(
         .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(connect_timeout)
         .timeout(request_timeout);
-    if skip_cache_read {
+    if cache_mode == CacheReadMode::SkipCacheRead {
         let mut headers = reqwest::header::HeaderMap::new();
         let _ = headers.insert(
             reqwest::header::HeaderName::from_static(ERPC_SKIP_CACHE_READ_HEADER),
@@ -162,7 +171,7 @@ fn construct_strict_erpc_http_client(
 fn build_strict_erpc_http_client_inner(
     connect_timeout: Duration,
     request_timeout: Duration,
-    skip_cache_read: bool,
+    cache_mode: CacheReadMode,
 ) -> Result<reqwest::Client, RpcError> {
     if connect_timeout.is_zero() || request_timeout.is_zero() {
         return Err(RpcError::TransportBuild(
@@ -176,10 +185,10 @@ fn build_strict_erpc_http_client_inner(
             handle.id(),
             connect_timeout,
             request_timeout,
-            skip_cache_read,
+            cache_mode,
         );
     }
-    construct_strict_erpc_http_client(connect_timeout, request_timeout, skip_cache_read)
+    construct_strict_erpc_http_client(connect_timeout, request_timeout, cache_mode)
 }
 
 /// Builds (or returns a runtime-scoped cached handle to) a hardened `reqwest::Client` for `erpc`
@@ -221,7 +230,7 @@ pub fn build_strict_erpc_http_client_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, RpcError> {
-    build_strict_erpc_http_client_inner(connect_timeout, request_timeout, false)
+    build_strict_erpc_http_client_inner(connect_timeout, request_timeout, CacheReadMode::AllowCache)
 }
 
 /// Builds (or returns a runtime-scoped cached handle to) a hardened `reqwest::Client` identical to
@@ -235,7 +244,11 @@ pub(crate) fn build_strict_erpc_http_client_skip_cache_read(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, RpcError> {
-    build_strict_erpc_http_client_inner(connect_timeout, request_timeout, true)
+    build_strict_erpc_http_client_inner(
+        connect_timeout,
+        request_timeout,
+        CacheReadMode::SkipCacheRead,
+    )
 }
 
 /// Default local `erpc` base URL (`http://127.0.0.1:4000`).
@@ -589,8 +602,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        ClientCache, ErpcConfig, ErpcEndpointPolicy, MAX_CACHED_HTTP_CLIENTS, PathValidationMode,
-        build_strict_erpc_http_client, build_strict_erpc_http_client_with_timeouts,
+        CacheReadMode, ClientCache, ErpcConfig, ErpcEndpointPolicy, MAX_CACHED_HTTP_CLIENTS,
+        PathValidationMode, build_strict_erpc_http_client,
+        build_strict_erpc_http_client_with_timeouts,
     };
     use crate::client::ErpcClient;
     use crate::types::{RpcError, SnapshotHeader};
@@ -800,7 +814,12 @@ mod tests {
                 for step in 0u64..8 {
                     let conn = Duration::from_millis(1_100 + tid * 50 + step * 7);
                     let req = Duration::from_millis(5_100 + tid * 50 + step * 11);
-                    let client = cache.get_or_build(rt_id, conn, req, step % 2 == 1).unwrap();
+                    let mode = if step % 2 == 1 {
+                        CacheReadMode::SkipCacheRead
+                    } else {
+                        CacheReadMode::AllowCache
+                    };
+                    let client = cache.get_or_build(rt_id, conn, req, mode).unwrap();
                     std::hint::black_box(client);
                 }
             }));
