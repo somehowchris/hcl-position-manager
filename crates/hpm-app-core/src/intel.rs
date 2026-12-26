@@ -159,10 +159,12 @@ pub struct HclAnalysis {
     pub flow_summary: HclFlowSummary,
 }
 
-/// Single-slot parsed document cache avoiding redundant AST re-parses on cursor-only motions.
+/// Single-slot parsed document cache avoiding redundant AST re-parses and full re-compilations
+/// when document text & logical path are unchanged.
 #[derive(Debug, Default)]
 pub struct HclIntelCache {
     slot: Option<CachedHclDoc>,
+    fallback_analysis: Option<HclAnalysis>,
 }
 
 #[derive(Debug)]
@@ -174,6 +176,7 @@ struct CachedRecoveredDoc {
 
 #[derive(Debug)]
 struct CachedHclDoc {
+    logical_path: String,
     source_hash: [u8; 32],
     source_len: usize,
     has_syntax_errors: bool,
@@ -181,9 +184,32 @@ struct CachedHclDoc {
     line_index: Utf16LineIndex,
     syms: Option<DocumentSymbols>,
     recovered: Option<CachedRecoveredDoc>,
+    cached_clamped_cursor: Option<usize>,
+    cached_analysis: HclAnalysis,
 }
 
 impl CachedHclDoc {
+    fn clamped_cursor(&self, source: &str, cursor_utf16: usize) -> usize {
+        let mapper = Utf16Mapper::from_index(source, &self.line_index);
+        cursor_utf16.min(mapper.total_utf16())
+    }
+
+    fn refresh_completions_for_cursor(&mut self, source: &str, clamped_cursor: usize) {
+        if self.cached_clamped_cursor == Some(clamped_cursor) {
+            return;
+        }
+        let cursor_byte = {
+            let mapper = Utf16Mapper::from_index(source, &self.line_index);
+            mapper.utf16_to_byte(clamped_cursor)
+        };
+        let (arena, syms, line_index) = self.ensure_cursor_view(source, cursor_byte);
+        let mapper = Utf16Mapper::from_index(source, line_index);
+        let cursor_completions =
+            complete_at_cursor_with_arena(source, clamped_cursor, &mapper, arena, syms, None, None);
+        self.cached_analysis.completions = project_completions_or_keywords(cursor_completions);
+        self.cached_clamped_cursor = Some(clamped_cursor);
+    }
+
     fn ensure_cursor_view(
         &mut self,
         source: &str,
@@ -228,10 +254,15 @@ impl HclIntelCache {
     /// Creates an empty single-slot document cache.
     #[must_use]
     pub const fn new() -> Self {
-        Self { slot: None }
+        Self {
+            slot: None,
+            fallback_analysis: None,
+        }
     }
 
-    /// Analyzes `source` synchronously (`< 5 ms` target), updating the internal BLAKE3 parse cache.
+    /// Analyzes `source` synchronously (`< 5 ms` target), reusing the internal single-slot BLAKE3
+    /// document cache when `(path, source_len, source_hash)` match (recomputing only cursor
+    /// completions on cursor-only motions).
     pub fn analyze(
         &mut self,
         path: &str,
@@ -239,9 +270,94 @@ impl HclIntelCache {
         version: u64,
         cursor_utf16: usize,
     ) -> HclAnalysis {
-        let (analysis, doc) = analyze_internal(path, source, version, cursor_utf16);
-        self.slot = doc;
-        analysis
+        let analysis = self.analyze_ref(path, source, version, cursor_utf16);
+        duplicate_hcl_analysis(analysis)
+    }
+
+    /// Borrows the cached [`HclAnalysis`] for `(path, source, cursor_utf16)` with zero allocations
+    /// on exact cache hit (same path, source bytes, and clamped cursor) and cursor-only completion
+    /// recomputation on cursor-only motions.
+    pub fn analyze_ref(
+        &mut self,
+        path: &str,
+        source: &str,
+        version: u64,
+        cursor_utf16: usize,
+    ) -> &HclAnalysis {
+        let logical_path = normalize_logical_path(path);
+        let is_hit = if source.len() <= MAX_HCL_SOURCE_BYTES {
+            let source_hash = blake3_hash_bytes(source.as_bytes());
+            self.slot.as_ref().is_some_and(|doc| {
+                doc.source_len == source.len()
+                    && doc.source_hash == source_hash
+                    && doc.logical_path == logical_path
+            })
+        } else {
+            false
+        };
+        if is_hit {
+            if let Some(doc) = self.slot.as_mut() {
+                let clamped_cursor = doc.clamped_cursor(source, cursor_utf16);
+                doc.refresh_completions_for_cursor(source, clamped_cursor);
+                doc.cached_analysis.version = version;
+            }
+        } else {
+            let (analysis, doc_opt) = analyze_internal(path, source, version, cursor_utf16);
+            if let Some(doc) = doc_opt {
+                self.fallback_analysis = None;
+                self.slot = Some(doc);
+            } else {
+                self.slot = None;
+                return self.fallback_analysis.insert(analysis);
+            }
+        }
+        if let Some(doc) = self.slot.as_ref() {
+            &doc.cached_analysis
+        } else {
+            self.fallback_analysis
+                .get_or_insert_with(HclAnalysis::default)
+        }
+    }
+
+    /// Returns the currently cached clamped cursor offset if a parsed document is resident.
+    pub(crate) fn cached_clamped_cursor(&self) -> Option<usize> {
+        self.slot.as_ref().and_then(|doc| doc.cached_clamped_cursor)
+    }
+
+    /// Updates an existing `target` [`HclAnalysis`] in place when `source` is known byte-equal to
+    /// the previously analyzed buffer (`!text_changed` in `AppCore::dispatch(EditHclBuffer)`),
+    /// skipping BLAKE3 re-hashing, parsing, compilation, diagnostics, outline, flow summary, and
+    /// deep-copying.
+    ///
+    /// Returns `Some(clamped_cursor)` on cache hit, or `None` when a full `analyze` is required.
+    pub(crate) fn try_update_analysis_in_place(
+        &mut self,
+        path: &str,
+        source: &str,
+        version: u64,
+        cursor_utf16: usize,
+        target_synced_cursor: Option<usize>,
+        target: &mut HclAnalysis,
+    ) -> Option<usize> {
+        if source.len() > MAX_HCL_SOURCE_BYTES || target.source_blake3_hex.is_empty() {
+            return None;
+        }
+        let logical_path = normalize_logical_path(path);
+        let doc = self.slot.as_mut()?;
+        if doc.source_len != source.len()
+            || doc.logical_path != logical_path
+            || doc.cached_analysis.source_blake3_hex != target.source_blake3_hex
+        {
+            return None;
+        }
+        let clamped_cursor = doc.clamped_cursor(source, cursor_utf16);
+        target.version = version;
+        doc.cached_analysis.version = version;
+        if target_synced_cursor != Some(clamped_cursor) {
+            doc.refresh_completions_for_cursor(source, clamped_cursor);
+            target.completions = duplicate_completions(&doc.cached_analysis.completions);
+        }
+        Some(clamped_cursor)
     }
 
     /// Computes context-aware completions reusing the cached [`AstArena`] when `source` matches.
@@ -308,6 +424,95 @@ impl HclIntelCache {
     }
 }
 
+#[inline]
+fn normalize_logical_path(path: &str) -> &str {
+    if path.trim().is_empty() {
+        "strategy.hcl"
+    } else {
+        path
+    }
+}
+
+fn project_completions_or_keywords(resp: HclCompletionsResponse) -> Vec<HclCompletionItem> {
+    if resp.items.is_empty() {
+        block_keyword_completions()
+    } else {
+        resp.items
+            .into_iter()
+            .take(32)
+            .map(project_completion_owned)
+            .collect()
+    }
+}
+
+fn duplicate_completions(items: &[HclCompletionItem]) -> Vec<HclCompletionItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(HclCompletionItem {
+            label: String::from(item.label.as_str()),
+            insert_text: String::from(item.insert_text.as_str()),
+            kind: String::from(item.kind.as_str()),
+            detail: String::from(item.detail.as_str()),
+        });
+    }
+    out
+}
+
+fn duplicate_hcl_analysis(src: &HclAnalysis) -> HclAnalysis {
+    let mut diagnostics = Vec::with_capacity(src.diagnostics.len());
+    for d in &src.diagnostics {
+        diagnostics.push(HclDiagnostic {
+            id: String::from(d.id.as_str()),
+            code: String::from(d.code.as_str()),
+            hpm_code: String::from(d.hpm_code.as_str()),
+            severity: d.severity,
+            line: d.line,
+            col: d.col,
+            end_line: d.end_line,
+            end_col: d.end_col,
+            message: String::from(d.message.as_str()),
+            help: d.help.as_deref().map(String::from),
+            quick_fix_count: d.quick_fix_count,
+        });
+    }
+    let mut symbols = Vec::with_capacity(src.symbols.len());
+    for s in &src.symbols {
+        symbols.push(HclSymbolOutline {
+            kind: String::from(s.kind.as_str()),
+            name: String::from(s.name.as_str()),
+            secondary_label: s.secondary_label.as_deref().map(String::from),
+            depth: s.depth,
+            line: s.line,
+            col: s.col,
+            end_line: s.end_line,
+        });
+    }
+    let mut chains = Vec::with_capacity(src.flow_summary.chains.len());
+    for c in &src.flow_summary.chains {
+        chains.push(String::from(c.as_str()));
+    }
+    HclAnalysis {
+        version: src.version,
+        ok: src.ok,
+        source_blake3_hex: String::from(src.source_blake3_hex.as_str()),
+        error_count: src.error_count,
+        warning_count: src.warning_count,
+        diagnostics,
+        symbols,
+        completions: duplicate_completions(&src.completions),
+        flow_summary: HclFlowSummary {
+            mode: String::from(src.flow_summary.mode.as_str()),
+            schema_generation: String::from(src.flow_summary.schema_generation.as_str()),
+            program_id: src.flow_summary.program_id.as_deref().map(String::from),
+            node_count: src.flow_summary.node_count,
+            edge_count: src.flow_summary.edge_count,
+            position_count: src.flow_summary.position_count,
+            action_count: src.flow_summary.action_count,
+            chains,
+        },
+    }
+}
+
 /// Stateless one-shot offline HCL analysis helper wrapping `hpm-hcl` directly.
 #[must_use]
 pub fn analyze_hcl_offline(
@@ -316,7 +521,8 @@ pub fn analyze_hcl_offline(
     version: u64,
     cursor_utf16: usize,
 ) -> HclAnalysis {
-    analyze_internal(path, source, version, cursor_utf16).0
+    let (analysis, doc_opt) = analyze_internal(path, source, version, cursor_utf16);
+    doc_opt.map_or(analysis, |doc| doc.cached_analysis)
 }
 
 /// Returns the canonical top-level HCL block keyword completions from `hpm_hcl::BLOCK_SCHEMAS`.
@@ -398,11 +604,7 @@ fn analyze_internal(
         );
     }
 
-    let logical_path = if path.trim().is_empty() {
-        "strategy.hcl"
-    } else {
-        path
-    };
+    let logical_path = normalize_logical_path(path);
     let Ok(source_file) = SourceFile::new(FileId(0), logical_path, source) else {
         return (
             HclAnalysis {
@@ -581,18 +783,22 @@ fn analyze_internal(
         );
         (Some(syms), None, resp)
     };
-    let completions = if cursor_completions.items.is_empty() {
-        block_keyword_completions()
-    } else {
-        cursor_completions
-            .items
-            .into_iter()
-            .take(32)
-            .map(project_completion_owned)
-            .collect()
+    let completions = project_completions_or_keywords(cursor_completions);
+
+    let analysis = HclAnalysis {
+        version,
+        ok,
+        source_blake3_hex,
+        error_count,
+        warning_count,
+        diagnostics,
+        symbols,
+        completions,
+        flow_summary,
     };
 
     let cached = CachedHclDoc {
+        logical_path: String::from(logical_path),
         source_hash,
         source_len: source.len(),
         has_syntax_errors,
@@ -600,22 +806,11 @@ fn analyze_internal(
         line_index,
         syms: doc_syms,
         recovered: cached_recovered,
+        cached_clamped_cursor: Some(clamped_cursor),
+        cached_analysis: analysis,
     };
 
-    (
-        HclAnalysis {
-            version,
-            ok,
-            source_blake3_hex,
-            error_count,
-            warning_count,
-            diagnostics,
-            symbols,
-            completions,
-            flow_summary,
-        },
-        Some(cached),
-    )
+    (HclAnalysis::default(), Some(cached))
 }
 
 fn project_diagnostic_owned(d: IntelDiagnosticDto, severity: HclDiagSeverity) -> HclDiagnostic {

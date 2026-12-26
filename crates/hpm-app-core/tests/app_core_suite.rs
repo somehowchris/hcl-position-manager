@@ -3159,3 +3159,894 @@ fn simulation_responses_rejected_unless_request_is_still_active() {
     assert!(core.sign_gate().is_ready());
     assert!(core.snapshot().review.certificate.is_some());
 }
+
+// ============================================================================
+// 11. Wave-3 Performance & Parity Guards (Saga DirtySlices::FLEET, O(1) Index,
+//     HclIntelCache Hit/Invalidation, Zero-Alloc Streaming Currency Scanner)
+// ============================================================================
+
+fn assert_saga_counters_match_reference(core: &AppCore, label: &str) {
+    let snap = core.snapshot();
+    let mut expected_active = 0u32;
+    let mut expected_awaiting = 0u32;
+    for s in &snap.saga.sagas {
+        if s.state.is_active() {
+            expected_active = expected_active.saturating_add(1);
+        }
+        if matches!(
+            s.state,
+            BridgeSagaState::SettledReserved | BridgeSagaState::Wave1ResimRequired
+        ) {
+            expected_awaiting = expected_awaiting.saturating_add(1);
+        }
+    }
+    assert_eq!(
+        snap.saga.active_count, expected_active,
+        "{label}: active_count drift"
+    );
+    assert_eq!(
+        snap.saga.awaiting_wave1_count, expected_awaiting,
+        "{label}: awaiting_wave1_count drift"
+    );
+
+    let (in_transit_raw, awaiting_raw) =
+        hpm_app_core::summarize_usdc_saga_balances(&snap.saga.sagas);
+    let spec = AmountFormatSpec::usdc(snap.shell.locale, SignDisplay::Standard, snap.shell.privacy);
+    let expected_in_transit =
+        format_amount_i128(i128::try_from(in_transit_raw).unwrap_or(i128::MAX), spec).display;
+    let expected_awaiting_disp =
+        format_amount_i128(i128::try_from(awaiting_raw).unwrap_or(i128::MAX), spec).display;
+
+    assert_eq!(
+        snap.saga.in_transit_usdc_display, expected_in_transit,
+        "{label}: saga.in_transit_usdc_display drift"
+    );
+    assert_eq!(
+        snap.saga.awaiting_wave1_usdc_display, expected_awaiting_disp,
+        "{label}: saga.awaiting_wave1_usdc_display drift"
+    );
+    assert_eq!(
+        snap.fleet.in_transit_usdc_display, expected_in_transit,
+        "{label}: fleet.in_transit_usdc_display drift"
+    );
+    assert_eq!(
+        snap.fleet.awaiting_wave1_usdc_display, expected_awaiting_disp,
+        "{label}: fleet.awaiting_wave1_usdc_display drift"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies conditional DirtySlices::FLEET across every bridge saga lifecycle edge"
+)]
+fn saga_mutations_mark_fleet_dirty_only_when_fleet_visible_totals_change() {
+    use hpm_app_core::{LiveFleetRowInput, LiveSnapshotPayload, OpStackWithdrawalPhase};
+
+    let now = DEFAULT_FROZEN_CLOCK_MS;
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8787"),
+    );
+
+    let _ = core.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(
+        LiveSnapshotPayload {
+            server_now_unix_ms: now,
+            chain_id: 8453,
+            chain_label: String::from("Base"),
+            block_number: 54_218_400,
+            block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+            fleet_rows: vec![LiveFleetRowInput {
+                id: String::from("pos_base_01"),
+                label: String::from("Base Reserve"),
+                protocol: String::from("aave_v3"),
+                chain: String::from("base"),
+                firn_mark_raw: 100_000_000_000,
+                ice_realizable_raw: 99_800_000_000,
+                delta_24h_raw: 120_000_000,
+                exit_gap_bps: 20,
+                health_factor_bps: Some(25_000),
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            }],
+            sagas: Vec::new(),
+        },
+    )));
+    assert_saga_counters_match_reference(&core, "initial hydrated");
+
+    // 1. Track USDC saga -> fleet.in_transit changes 0.00 -> 50,000.00 USDC -> FLEET dirty!
+    let mut usdc_saga = fresh_saga(now);
+    usdc_saga.saga_id = String::from("saga_usdc_1");
+    let out = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(usdc_saga.clone())));
+    assert!(out.dirty.contains(DirtySlices::SAGA | DirtySlices::FLEET));
+    assert_saga_counters_match_reference(&core, "track usdc");
+
+    // 2. Duplicate TrackBridgeSaga -> no-op!
+    let dup = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(usdc_saga)));
+    assert!(dup.dirty.is_empty());
+
+    // 3. Track non-USDC (ETH) saga -> fleet USDC displays unchanged -> FLEET NOT dirty!
+    let mut eth_saga = fresh_saga(now);
+    eth_saga.saga_id = String::from("saga_eth_1");
+    eth_saga.asset_symbol = String::from("ETH");
+    eth_saga.asset_decimals = 18;
+    let fleet_rev_before = core.snapshot().slice_revs.fleet_rev;
+    let out_eth = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(eth_saga)));
+    assert!(out_eth.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_eth.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_before);
+    assert_saga_counters_match_reference(&core, "track eth");
+
+    // 4. Wave0Pending -> SourceConfirmed -> in_transit unchanged -> FLEET NOT dirty!
+    let out_src = core.dispatch(AppCommand::SagaConfirmSource {
+        saga_id: String::from("saga_usdc_1"),
+        src_confirmed_block: 21_402_880,
+    });
+    assert!(out_src.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_src.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_before);
+    assert_saga_counters_match_reference(&core, "confirm source");
+
+    // 5. SourceConfirmed -> DestObservedUnfinalized with delivered != expected -> FLEET dirty!
+    let out_obs1 = core.dispatch(AppCommand::SagaObserveDestUnfinalized {
+        saga_id: String::from("saga_usdc_1"),
+        dst_block_number: 54_218_400,
+        dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+        actual_delivered_amount_raw: 49_972_000_000,
+        confirmations: 1,
+    });
+    assert!(
+        out_obs1
+            .dirty
+            .contains(DirtySlices::SAGA | DirtySlices::FLEET)
+    );
+    assert_saga_counters_match_reference(&core, "observe dest fee delta");
+
+    // 6. Confirmation ticks 2/6 .. 6/6 -> fleet displays unchanged -> FLEET NOT dirty!
+    let fleet_rev_after_obs = core.snapshot().slice_revs.fleet_rev;
+    for confs in 2..=6 {
+        let tick = core.dispatch(AppCommand::SagaObserveDestUnfinalized {
+            saga_id: String::from("saga_usdc_1"),
+            dst_block_number: 54_218_400,
+            dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+            actual_delivered_amount_raw: 49_972_000_000,
+            confirmations: confs,
+        });
+        assert!(tick.dirty.contains(DirtySlices::SAGA));
+        assert!(
+            !tick.dirty.contains(DirtySlices::FLEET),
+            "confirmation tick {confs}/6 must not mark DirtySlices::FLEET"
+        );
+        assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_after_obs);
+        assert_saga_counters_match_reference(&core, "confirm tick");
+    }
+
+    // 7. Reorg rollback reverts 49,972 -> 50,000 expected -> FLEET dirty!
+    let out_reorg = core.dispatch(AppCommand::SagaRollbackDestReorg {
+        saga_id: String::from("saga_usdc_1"),
+        reason: String::from("1-block reorg"),
+    });
+    assert!(
+        out_reorg
+            .dirty
+            .contains(DirtySlices::SAGA | DirtySlices::FLEET)
+    );
+    assert_saga_counters_match_reference(&core, "reorg delta");
+
+    // 8. Observe dest with delivered == expected (50,000) -> FLEET NOT dirty!
+    let fleet_rev_pre_eq = core.snapshot().slice_revs.fleet_rev;
+    let out_obs_eq = core.dispatch(AppCommand::SagaObserveDestUnfinalized {
+        saga_id: String::from("saga_usdc_1"),
+        dst_block_number: 54_218_405,
+        dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+        actual_delivered_amount_raw: 50_000_000_000,
+        confirmations: 6,
+    });
+    assert!(out_obs_eq.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_obs_eq.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_pre_eq);
+
+    // 9. Settle & reserve moves 50,000 from in_transit -> awaiting_wave1 -> FLEET dirty!
+    let out_settle = core.dispatch(AppCommand::SagaSettleReserved {
+        saga_id: String::from("saga_usdc_1"),
+        dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+        actual_delivered_amount_raw: 50_000_000_000,
+        confirmations: 6,
+    });
+    assert!(
+        out_settle
+            .dirty
+            .contains(DirtySlices::SAGA | DirtySlices::FLEET)
+    );
+    assert_saga_counters_match_reference(&core, "settle reserved");
+
+    // 10. RecordWave1Resim & ApproveWave1 leave awaiting_wave1_usdc_display identical -> FLEET NOT dirty!
+    let fleet_rev_settled = core.snapshot().slice_revs.fleet_rev;
+    let out_resim = core.dispatch(AppCommand::SagaRecordWave1Resim {
+        saga_id: String::from("saga_usdc_1"),
+        receipt: Box::new(Wave1ResimReceipt {
+            dst_block_number: 54_218_405,
+            dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+            simulated_input_amount_raw: 50_000_000_000,
+            execution_id: String::from(DEMO_CLEAN_EXECUTION_ID),
+            approval_digest: String::from(DEMO_CLEAN_APPROVAL_DIGEST),
+            market_drift_bps: 0,
+            expires_at_unix_ms: now + 120_000,
+        }),
+    });
+    assert!(out_resim.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_resim.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_settled);
+
+    let out_approve = core.dispatch(AppCommand::SagaApproveWave1 {
+        saga_id: String::from("saga_usdc_1"),
+        approval_digest: String::from(DEMO_CLEAN_APPROVAL_DIGEST),
+    });
+    assert!(out_approve.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_approve.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_settled);
+    assert_saga_counters_match_reference(&core, "approve wave1");
+
+    // 11. SagaComplete drops awaiting_wave1 from 50,000 -> 0.00 -> FLEET dirty!
+    let out_done = core.dispatch(AppCommand::SagaComplete {
+        saga_id: String::from("saga_usdc_1"),
+        wave1_tx_hash: String::from(DEMO_CLEAN_EXECUTION_ID),
+    });
+    assert!(
+        out_done
+            .dirty
+            .contains(DirtySlices::SAGA | DirtySlices::FLEET)
+    );
+    assert_saga_counters_match_reference(&core, "complete");
+
+    // 12. OP Stack withdrawal: Initiate/Prove/ProofInvalidated do NOT dirty FLEET, Finalize DOES!
+    let mut op_saga = fresh_saga(now);
+    op_saga.saga_id = String::from("saga_op_usdc");
+    let _ = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(op_saga)));
+    let fleet_rev_op = core.snapshot().slice_revs.fleet_rev;
+    let out_init = core.dispatch(AppCommand::TransitionOpStackPhase {
+        saga_id: String::from("saga_op_usdc"),
+        next_phase: OpStackWithdrawalPhase::Initiate,
+        tx_hash: Some(String::from(DEMO_CLEAN_EXECUTION_ID)),
+        evidence_block: Some(100),
+    });
+    assert!(out_init.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_init.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_op);
+
+    let out_prove = core.dispatch(AppCommand::TransitionOpStackPhase {
+        saga_id: String::from("saga_op_usdc"),
+        next_phase: OpStackWithdrawalPhase::Prove,
+        tx_hash: Some(String::from(DEMO_CLEAN_PLAN_ID)),
+        evidence_block: Some(200),
+    });
+    assert!(out_prove.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_prove.dirty.contains(DirtySlices::FLEET));
+
+    let _ = core.dispatch(AppCommand::Tick {
+        now_unix_ms: now + (hpm_app_core::OP_STACK_CHALLENGE_WINDOW_SECS + 10) * 1_000,
+    });
+    let out_fin = core.dispatch(AppCommand::TransitionOpStackPhase {
+        saga_id: String::from("saga_op_usdc"),
+        next_phase: OpStackWithdrawalPhase::Finalize,
+        tx_hash: Some(String::from(DEMO_BASE_BLOCK_HASH)),
+        evidence_block: Some(300),
+    });
+    assert!(
+        out_fin
+            .dirty
+            .contains(DirtySlices::SAGA | DirtySlices::FLEET)
+    );
+    assert_saga_counters_match_reference(&core, "op stack finalize");
+
+    // 13. PrivacyMode::Redacted: displays remain `•••• USDC` across USDC transitions -> FLEET NOT dirty!
+    let _ = core.dispatch(AppCommand::SetPrivacyMode {
+        privacy: PrivacyMode::Redacted,
+    });
+    let mut red_saga = fresh_saga(now);
+    red_saga.saga_id = String::from("saga_redacted");
+    let fleet_rev_red = core.snapshot().slice_revs.fleet_rev;
+    let out_red = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(red_saga)));
+    assert!(out_red.dirty.contains(DirtySlices::SAGA));
+    assert!(!out_red.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev_red);
+    assert_saga_counters_match_reference(&core, "redacted mode");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "randomized differential test verifying O(1) saga index + incremental counters + saturation fallback"
+)]
+fn indexed_saga_tracking_and_incremental_counters_match_full_scan_differentially() {
+    use hpm_app_core::{LiveFleetRowInput, LiveSnapshotPayload};
+
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8787"),
+    );
+    let mut rng: u64 = 0x5EED_CAFE_1234_ABCD;
+    let mut next_rand = || {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng
+    };
+
+    let now = DEFAULT_FROZEN_CLOCK_MS;
+    let mut tracked_ids: Vec<String> = Vec::new();
+    let mut next_id = 0u64;
+
+    for step in 0..400usize {
+        let roll = next_rand() % 100;
+        let fleet_before = (
+            core.snapshot().fleet.in_transit_usdc_display.clone(),
+            core.snapshot().fleet.awaiting_wave1_usdc_display.clone(),
+        );
+
+        let is_saga_cmd = if roll < 28 || tracked_ids.is_empty() {
+            // Track new or duplicate saga with diverse assets, decimals, and initial states.
+            let is_dup = !tracked_ids.is_empty() && (next_rand() % 5 == 0);
+            let id = if is_dup {
+                let idx = usize::try_from(next_rand() % u64::try_from(tracked_ids.len()).unwrap())
+                    .unwrap();
+                tracked_ids.get(idx).cloned().unwrap()
+            } else {
+                next_id = next_id.saturating_add(1);
+                let fresh = format!("saga_diff_{next_id:04}");
+                tracked_ids.push(fresh.clone());
+                fresh
+            };
+            let mut rec = fresh_saga(now + u64::try_from(step).unwrap());
+            rec.saga_id = id;
+            rec.asset_symbol = match next_rand() % 4 {
+                0 => String::from("USDC"),
+                1 => String::from("usdc"),
+                2 => String::from("ETH"),
+                _ => String::from("WBTC"),
+            };
+            rec.asset_decimals = if next_rand() % 6 == 0 { 18 } else { 6 };
+            rec.expected_amount_raw = u128::from((next_rand() % 100_000) + 1) * 1_000_000;
+            rec.state = match next_rand() % 5 {
+                0 => BridgeSagaState::Wave0Pending,
+                1 => BridgeSagaState::SourceConfirmed,
+                2 => {
+                    rec.dst_block_hash = Some(String::from(DEMO_BASE_BLOCK_HASH));
+                    rec.actual_delivered_amount_raw = Some(rec.expected_amount_raw);
+                    BridgeSagaState::DestObservedUnfinalized
+                }
+                3 => BridgeSagaState::Completed,
+                _ => BridgeSagaState::RecoverableCustodyHold,
+            };
+            let out = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(rec)));
+            let fleet_after = (
+                core.snapshot().fleet.in_transit_usdc_display.clone(),
+                core.snapshot().fleet.awaiting_wave1_usdc_display.clone(),
+            );
+            assert_eq!(
+                out.dirty.contains(DirtySlices::FLEET),
+                fleet_before != fleet_after,
+                "step {step}: TrackBridgeSaga FLEET dirty bit must match display change"
+            );
+            true
+        } else if roll < 78 {
+            // Mutate a random existing saga through valid and invalid transitions.
+            let idx =
+                usize::try_from(next_rand() % u64::try_from(tracked_ids.len()).unwrap()).unwrap();
+            let saga_id = tracked_ids.get(idx).cloned().unwrap();
+            let op = next_rand() % 7;
+            let out = match op {
+                0 => core.dispatch(AppCommand::SagaConfirmSource {
+                    saga_id,
+                    src_confirmed_block: 21_402_880 + u64::try_from(step).unwrap(),
+                }),
+                1 => {
+                    let delivered = u128::from((next_rand() % 90_000) + 1) * 1_000_000;
+                    core.dispatch(AppCommand::SagaObserveDestUnfinalized {
+                        saga_id,
+                        dst_block_number: 54_218_400,
+                        dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+                        actual_delivered_amount_raw: delivered,
+                        confirmations: u32::try_from((next_rand() % 6) + 1).unwrap(),
+                    })
+                }
+                2 => core.dispatch(AppCommand::SagaRollbackDestReorg {
+                    saga_id,
+                    reason: String::from("reorg"),
+                }),
+                3 => {
+                    let delivered = u128::from((next_rand() % 90_000) + 1) * 1_000_000;
+                    core.dispatch(AppCommand::SagaSettleReserved {
+                        saga_id,
+                        dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+                        actual_delivered_amount_raw: delivered,
+                        confirmations: 6,
+                    })
+                }
+                4 => {
+                    let delivered = core
+                        .snapshot()
+                        .saga
+                        .sagas
+                        .iter()
+                        .find(|s| s.saga_id == saga_id)
+                        .and_then(|s| s.actual_delivered_amount_raw)
+                        .unwrap_or(1_000_000);
+                    core.dispatch(AppCommand::SagaRecordWave1Resim {
+                        saga_id,
+                        receipt: Box::new(Wave1ResimReceipt {
+                            dst_block_number: 54_218_400,
+                            dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+                            simulated_input_amount_raw: delivered,
+                            execution_id: String::from(DEMO_CLEAN_EXECUTION_ID),
+                            approval_digest: String::from(DEMO_CLEAN_APPROVAL_DIGEST),
+                            market_drift_bps: 0,
+                            expires_at_unix_ms: now + 600_000,
+                        }),
+                    })
+                }
+                5 => core.dispatch(AppCommand::SagaApproveWave1 {
+                    saga_id,
+                    approval_digest: String::from(DEMO_CLEAN_APPROVAL_DIGEST),
+                }),
+                _ => core.dispatch(AppCommand::SagaComplete {
+                    saga_id,
+                    wave1_tx_hash: String::from(DEMO_CLEAN_EXECUTION_ID),
+                }),
+            };
+            let fleet_after = (
+                core.snapshot().fleet.in_transit_usdc_display.clone(),
+                core.snapshot().fleet.awaiting_wave1_usdc_display.clone(),
+            );
+            assert_eq!(
+                out.dirty.contains(DirtySlices::FLEET),
+                fleet_before != fleet_after,
+                "step {step}: mutate_saga op {op} FLEET dirty bit must match display change"
+            );
+            true
+        } else if roll < 86 {
+            let _ = core.dispatch(AppCommand::TogglePrivacyMode);
+            false
+        } else if roll < 92 {
+            let locale = if next_rand().is_multiple_of(2) {
+                Locale::EnUs
+            } else {
+                Locale::DeCh
+            };
+            let _ = core.dispatch(AppCommand::SetLocale { locale });
+            false
+        } else if roll < 97 {
+            // HydrateLiveSnapshot replacing sagas (including duplicate saga IDs).
+            let mut s1 = fresh_saga(now);
+            s1.saga_id = format!("saga_hyd_{step}_a");
+            let mut s2 = fresh_saga(now);
+            s2.saga_id = format!("saga_hyd_{step}_b");
+            s2.state = BridgeSagaState::SettledReserved;
+            s2.actual_delivered_amount_raw = Some(12_345_000_000);
+            tracked_ids = vec![s1.saga_id.clone(), s2.saga_id.clone()];
+            let _ = core.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(
+                LiveSnapshotPayload {
+                    server_now_unix_ms: now + u64::try_from(step).unwrap(),
+                    chain_id: 8453,
+                    chain_label: String::from("Base"),
+                    block_number: 54_218_400 + u64::try_from(step).unwrap(),
+                    block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+                    fleet_rows: vec![LiveFleetRowInput {
+                        id: String::from("pos_hyd"),
+                        label: String::from("Hydrated"),
+                        protocol: String::from("aave_v3"),
+                        chain: String::from("base"),
+                        firn_mark_raw: 1_000_000,
+                        ice_realizable_raw: 990_000,
+                        delta_24h_raw: 0,
+                        exit_gap_bps: 100,
+                        health_factor_bps: None,
+                        needs_attention: false,
+                        attention_reason: None,
+                        tone: StatusTone::Lagoon,
+                    }],
+                    sagas: vec![s1, s2],
+                },
+            )));
+            false
+        } else {
+            // EnterDemoMode -> ExitDemoMode -> ConnectLiveBackend cycle.
+            let _ = core.dispatch(AppCommand::EnterDemoMode);
+            assert_saga_counters_match_reference(&core, "enter demo");
+            let _ = core.dispatch(AppCommand::ExitDemoMode);
+            assert_eq!(core.snapshot().saga.active_count, 0);
+            assert_eq!(core.snapshot().saga.awaiting_wave1_count, 0);
+            assert_eq!(core.snapshot().saga.sagas, Vec::new());
+            let _ = core.dispatch(AppCommand::ConnectLiveBackend {
+                api_base_url: String::from("http://127.0.0.1:8787"),
+            });
+            tracked_ids.clear();
+            // Immediately track a saga (even if PrivacyMode::Redacted persisted across ExitDemoMode)
+            // to prove saga_display_key resyncs displays identically to full refresh_saga_counters().
+            next_id = next_id.saturating_add(1);
+            let resync_id = format!("saga_resync_{next_id:04}");
+            let mut rec = fresh_saga(now);
+            rec.saga_id = resync_id.clone();
+            tracked_ids.push(resync_id);
+            let _ = core.dispatch(AppCommand::TrackBridgeSaga(Box::new(rec)));
+            false
+        };
+
+        let _ = is_saga_cmd;
+        assert_saga_counters_match_reference(&core, &format!("diff step {step}"));
+    }
+
+    // Saturation fallback test: two sagas exceeding u128::MAX, then settle one -> must still match!
+    let mut sat_core = AppCore::new(TestHarnessConfig::default());
+    let mut s_max = fresh_saga(now);
+    s_max.saga_id = String::from("saga_sat_1");
+    s_max.expected_amount_raw = u128::MAX;
+    let mut s_extra = fresh_saga(now);
+    s_extra.saga_id = String::from("saga_sat_2");
+    s_extra.expected_amount_raw = 5_000_000;
+    s_extra.state = BridgeSagaState::DestObservedUnfinalized;
+    s_extra.dst_block_hash = Some(String::from(DEMO_BASE_BLOCK_HASH));
+    s_extra.actual_delivered_amount_raw = Some(5_000_000);
+    let _ = sat_core.dispatch(AppCommand::TrackBridgeSaga(Box::new(s_max)));
+    let _ = sat_core.dispatch(AppCommand::TrackBridgeSaga(Box::new(s_extra)));
+    assert_saga_counters_match_reference(&sat_core, "saturated add");
+    let _ = sat_core.dispatch(AppCommand::SagaSettleReserved {
+        saga_id: String::from("saga_sat_2"),
+        dst_block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+        actual_delivered_amount_raw: 5_000_000,
+        confirmations: 6,
+    });
+    assert_saga_counters_match_reference(&sat_core, "saturated fallback settle");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies HclIntelCache hit/cursor/path/oversized/engine interleaving parity against offline analyzer"
+)]
+fn hcl_intel_cache_hit_and_invalidation_exact_parity() {
+    let mut cache = hpm_app_core::HclIntelCache::new();
+
+    // 1. Repeat identical source & cursor with changing version -> exact parity with offline!
+    let a1 = cache.analyze("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 1, 0);
+    assert_eq!(
+        a1,
+        analyze_hcl_offline("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 1, 0)
+    );
+    let a2 = cache.analyze("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 42, 0);
+    assert_eq!(
+        a2,
+        analyze_hcl_offline("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 42, 0)
+    );
+    assert_eq!(
+        cache.analyze_ref("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 43, 0),
+        &analyze_hcl_offline("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 43, 0)
+    );
+
+    // 2. Cursor-only motion across valid HCL including out-of-bounds cursor_utf16.
+    for (idx, cursor) in [0usize, 12, 24, 120, 400, usize::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let ver = u64::try_from(100 + idx).unwrap();
+        let got = cache.analyze("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, ver, cursor);
+        let expected =
+            analyze_hcl_offline("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, ver, cursor);
+        assert_eq!(got, expected, "valid HCL cursor={cursor} parity mismatch");
+    }
+
+    // 3. Path normalization ("" vs "   " vs "strategy.hcl") and distinct path invalidation.
+    let p_empty = cache.analyze("", SAMPLE_HCL_STRATEGY, 200, 10);
+    let p_spaces = cache.analyze("   ", SAMPLE_HCL_STRATEGY, 201, 10);
+    let p_other = cache.analyze("other/strategy.hcl", SAMPLE_HCL_STRATEGY, 202, 10);
+    assert_eq!(
+        p_empty,
+        analyze_hcl_offline("", SAMPLE_HCL_STRATEGY, 200, 10)
+    );
+    assert_eq!(
+        p_spaces,
+        analyze_hcl_offline("   ", SAMPLE_HCL_STRATEGY, 201, 10)
+    );
+    assert_eq!(
+        p_other,
+        analyze_hcl_offline("other/strategy.hcl", SAMPLE_HCL_STRATEGY, 202, 10)
+    );
+
+    // 4. Syntax-error HCL with incomplete cursor lines & multi-byte UTF-8.
+    let broken = concat!(
+        "# Café € strategy\n",
+        "workspace \"demo\" {\n",
+        "  schema_version = \"1.0.0\"\n",
+        "  base_currency  = asset.\n",
+        "}\n",
+        "position \"p1\" {\n",
+        "  chain = \"base\n",
+    );
+    for cursor in [0usize, 10, 45, 72, 95, 115, broken.len(), usize::MAX] {
+        let got = cache.analyze("broken.hcl", broken, 300, cursor);
+        let expected = analyze_hcl_offline("broken.hcl", broken, 300, cursor);
+        assert_eq!(got, expected, "broken HCL cursor={cursor} parity mismatch");
+    }
+
+    // 5. 1-byte source mutation invalidates cache cleanly.
+    let mutated = SAMPLE_HCL_STRATEGY.replace("base_usdc_reserve", "base_usdc_reserv2");
+    assert_eq!(
+        cache.analyze("positions/rebalance.hcl", &mutated, 400, 12),
+        analyze_hcl_offline("positions/rebalance.hcl", &mutated, 400, 12)
+    );
+
+    // 6. Oversized source emits E8003 without poisoning subsequent valid analysis.
+    let huge = "a".repeat(hpm_app_core::intel::MAX_HCL_SOURCE_BYTES + 1);
+    let huge_res = cache.analyze("huge.hcl", &huge, 500, 0);
+    assert!(!huge_res.ok);
+    assert_eq!(huge_res, analyze_hcl_offline("huge.hcl", &huge, 500, 0));
+    assert_eq!(
+        cache.analyze("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 501, 0),
+        analyze_hcl_offline("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 501, 0)
+    );
+
+    // 7. AppCore interleaving: EditHclBuffer (same/moved cursor), MoveHclCursor, analyze_hcl_ad_hoc.
+    let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+    let file_path = core.snapshot().score.file_path.clone();
+    let _ = core.dispatch(AppCommand::EditHclBuffer {
+        buffer: String::from(SAMPLE_HCL_STRATEGY),
+        cursor_utf16: 24,
+    });
+    assert_eq!(
+        core.snapshot().score.analysis,
+        analyze_hcl_offline(
+            &file_path,
+            SAMPLE_HCL_STRATEGY,
+            core.snapshot().score.document_version,
+            24
+        )
+    );
+
+    // MoveHclCursor + ad-hoc analysis on SAME and DIFFERENT source, then unchanged EditHclBuffer.
+    let _ = core.dispatch(AppCommand::MoveHclCursor { cursor_utf16: 80 });
+    let _ = core.analyze_hcl_ad_hoc(SAMPLE_HCL_STRATEGY);
+    let _ = core.dispatch(AppCommand::EditHclBuffer {
+        buffer: String::from(SAMPLE_HCL_STRATEGY),
+        cursor_utf16: 0,
+    });
+    assert_eq!(
+        core.snapshot().score.analysis,
+        analyze_hcl_offline(
+            &file_path,
+            SAMPLE_HCL_STRATEGY,
+            core.snapshot().score.document_version,
+            0
+        )
+    );
+
+    let _ = core.analyze_hcl_ad_hoc(broken);
+    let _ = core.dispatch(AppCommand::EditHclBuffer {
+        buffer: String::from(SAMPLE_HCL_STRATEGY),
+        cursor_utf16: 24,
+    });
+    assert_eq!(
+        core.snapshot().score.analysis,
+        analyze_hcl_offline(
+            &file_path,
+            SAMPLE_HCL_STRATEGY,
+            core.snapshot().score.document_version,
+            24
+        )
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive differential parity check between streaming scanner and original Vec-based reference"
+)]
+fn streaming_currency_scanner_matches_reference_implementation_exhaustively() {
+    const CURRENCY_TOKENS: [&str; 15] = [
+        "usdc", "usdt", "dai", "eth", "weth", "wsteth", "btc", "wbtc", "cbbtc", "usd", "eur",
+        "chf", "gbp", "wei", "gwei",
+    ];
+
+    fn ref_looks_like_amount(token: &str) -> bool {
+        let trimmed = token.trim_start_matches(['+', '-', '\u{2212}']);
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut has_digit = false;
+        for ch in trimmed.chars() {
+            if ch.is_ascii_digit() {
+                has_digit = true;
+            } else if !matches!(ch, ',' | '.' | '\'' | '\u{2019}' | '_') {
+                return false;
+            }
+        }
+        has_digit
+    }
+
+    fn reference_contains_currency_amount(text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        for (idx, &ch) in chars.iter().enumerate() {
+            if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
+                let mut look = idx.saturating_add(1);
+                while chars.get(look).is_some_and(|c| c.is_whitespace()) {
+                    look = look.saturating_add(1);
+                }
+                if chars.get(look).is_some_and(char::is_ascii_digit) {
+                    return true;
+                }
+            }
+        }
+
+        let tokens: Vec<String> = text
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':' | ';' | '/' | '|')
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'))
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        for (idx, tok) in tokens.iter().enumerate() {
+            for sym in CURRENCY_TOKENS {
+                if let Some(prefix) = tok.strip_suffix(sym)
+                    && !prefix.is_empty()
+                    && ref_looks_like_amount(prefix)
+                {
+                    return true;
+                }
+                if let Some(suffix) = tok.strip_prefix(sym)
+                    && !suffix.is_empty()
+                    && ref_looks_like_amount(suffix)
+                {
+                    return true;
+                }
+            }
+            if CURRENCY_TOKENS.contains(&tok.as_str()) {
+                let prev_is_num = idx
+                    .checked_sub(1)
+                    .and_then(|p| tokens.get(p))
+                    .is_some_and(|t| ref_looks_like_amount(t));
+                let next_is_num = tokens
+                    .get(idx.saturating_add(1))
+                    .is_some_and(|t| ref_looks_like_amount(t));
+                if prev_is_num || next_is_num {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let edge_cases = [
+        "",
+        "   ",
+        "Glacier update available",
+        "€£¥ café — naïve without digits",
+        "$5",
+        "$ 5",
+        "$\u{00A0}\u{2003}5",
+        "$$5",
+        "$ € 5",
+        "$a5",
+        "$ -5",
+        "$",
+        "€   ",
+        "£0",
+        "¥99",
+        "50,000 USDC",
+        "USDC 50,000",
+        "500USDC",
+        "500UsDc",
+        "USDC500",
+        "usdc-500",
+        "DAI+10.5",
+        "−500ETH",
+        "100.usdc!",
+        "1,234.56_WSTETH",
+        "CHF 1\u{2019}200",
+        "500 ... USDC",
+        "500 , . ! ? USDC",
+        "(500):[USDC]",
+        "500/ETH",
+        "BTC|0.5",
+        "1000 2000 ETH",
+        "ETH USDC 500",
+        "500 EURUSD",
+        "USDCX 500",
+        "500XUSDC",
+        "ETH foo 500",
+        "123abc",
+        "block #54218400",
+        "v2.0.1",
+        "+++ USDC",
+        "500 --- USDC",
+        ".,!? USDC",
+        "€USDC500",
+        "500€USDC",
+        "äeth1",
+        "1äeth",
+        "1ethä",
+        "gwei0",
+        "0wei",
+        "cbbtc1_000",
+        "wbtc0.001",
+    ];
+
+    for case in edge_cases {
+        assert_eq!(
+            contains_currency_amount(case),
+            reference_contains_currency_amount(case),
+            "edge case parity mismatch on {case:?}"
+        );
+    }
+
+    // Deterministic randomized corpus (4,000 strings mixing Unicode, fiat, symbols, digits, delims).
+    let atoms = [
+        " ",
+        "\t",
+        "\n",
+        "\u{00A0}",
+        "(",
+        ")",
+        "[",
+        "]",
+        ":",
+        ";",
+        "/",
+        "|",
+        ".",
+        ",",
+        "!",
+        "?",
+        "$",
+        "\u{20AC}",
+        "\u{00A3}",
+        "\u{00A5}",
+        "0",
+        "5",
+        "42,630.50",
+        "1\u{2019}200",
+        "-12.5",
+        "\u{2212}3",
+        "+7_000",
+        "USDC",
+        "usdc",
+        "UsDt",
+        "ETH",
+        "wstETH",
+        "cbBTC",
+        "CHF",
+        "gwei",
+        "wei",
+        "DAI",
+        "alpha",
+        "block",
+        "ä",
+        "€€",
+        "x",
+        "---",
+        "...",
+        "",
+    ];
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    for case_idx in 0..4_000usize {
+        let mut s = String::new();
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let len = usize::try_from((rng >> 32) % 10).unwrap();
+        for _ in 0..len {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let idx = usize::try_from((rng >> 32) % u64::try_from(atoms.len()).unwrap()).unwrap();
+            if let Some(atom) = atoms.get(idx) {
+                s.push_str(atom);
+            }
+        }
+        assert_eq!(
+            contains_currency_amount(&s),
+            reference_contains_currency_amount(&s),
+            "fuzz case #{case_idx} parity mismatch on {s:?}"
+        );
+    }
+}
