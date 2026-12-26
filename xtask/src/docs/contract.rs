@@ -18,6 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+
+/// Cap worker threads to bound scheduler overhead on high-core hosts.
+const MAX_WORKERS: usize = 16;
 
 /// Path prefix, relative to `dist/public`, of the hashed asset Vite builds from `_root.css`.
 const ROOT_CSS_PREFIX: &str = "assets/_root-";
@@ -51,12 +55,14 @@ const VOCS_CSS_NEEDLES: [(&str, &str); 2] = [
 pub(super) struct ShikiReplacement {
     /// The Shiki theme the entry sits under.
     pub(super) theme: &'static str,
-    /// The scheme whose `--shiki-{scheme}` variable carries the colour.
-    scheme: &'static str,
     /// The theme's colour (lowercase), below AA on the docs code block.
     pub(super) from: &'static str,
     /// What replaces it.
     pub(super) to: &'static str,
+    /// Lowercase inline-style declaration that must not appear (`--shiki-{scheme}:{from}`).
+    from_decl: &'static str,
+    /// Lowercase inline-style declaration that must appear on some page (`--shiki-{scheme}:{to}`).
+    to_decl: &'static str,
 }
 
 /// The replacements that today's code samples exercise: no page may keep a `from` colour, and some
@@ -65,21 +71,24 @@ pub(super) struct ShikiReplacement {
 pub(super) const SHIKI_REPLACEMENTS: [ShikiReplacement; 3] = [
     ShikiReplacement {
         theme: "github-light",
-        scheme: "light",
         from: "#d73a49",
         to: "#b31d28",
+        from_decl: "--shiki-light:#d73a49",
+        to_decl: "--shiki-light:#b31d28",
     },
     ShikiReplacement {
         theme: "github-light",
-        scheme: "light",
         from: "#6a737d",
         to: "var(--gl-ink-3)",
+        from_decl: "--shiki-light:#6a737d",
+        to_decl: "--shiki-light:var(--gl-ink-3)",
     },
     ShikiReplacement {
         theme: "github-dark-dimmed",
-        scheme: "dark",
         from: "#768390",
         to: "var(--gl-ink-3)",
+        from_decl: "--shiki-dark:#768390",
+        to_decl: "--shiki-dark:var(--gl-ink-3)",
     },
 ];
 /// The Vocs release `_root.css` was audited against. The theme cancels some of Vocs' chrome
@@ -311,18 +320,16 @@ impl VocsCss {
 /// Checks every built page, the theme asset, the Vocs bundle and the slot wiring of the Vocs
 /// package installed at `vocs_package`; returns a summary for the PASS line.
 pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Result<String, String> {
-    let mut pages = Vec::new();
-    collect_pages(dist_public, dist_public, &mut pages)?;
+    let pages = load_pages_parallel(dist_public)?;
     if pages.is_empty() {
         return Err(format!(
             "docs theme contract: no HTML pages under {}",
             dist_public.display()
         ));
     }
-    pages.sort_by(|a, b| a.rel.cmp(&b.rel));
     let bundle = load_bundle(&dist_public.join("assets"))?;
 
-    let parsed: Vec<ParsedPage<'_>> = pages.iter().map(ParsedPage::new).collect();
+    let parsed = parse_pages_parallel(&pages);
     let mut violations = Vec::new();
     let mut assets: BTreeSet<String> = BTreeSet::new();
     let mut linked_names: BTreeSet<String> = BTreeSet::new();
@@ -388,9 +395,13 @@ pub(super) fn assert_built_site(dist_public: &Path, vocs_package: &Path) -> Resu
     }
 }
 
-/// Every `.html` file under `dir`, except rustdoc's pages and our generated rustdoc index.
-/// Uses `symlink_metadata` so symlinks in the built output fail closed instead of being followed.
-fn collect_pages(root: &Path, dir: &Path, out: &mut Vec<BuiltPage>) -> Result<(), String> {
+/// Collects every `.html` file path under `dir`, except rustdoc's pages and our generated rustdoc
+/// index, using `symlink_metadata` so symlinks fail closed instead of being followed.
+fn collect_page_paths(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
@@ -410,15 +421,158 @@ fn collect_pages(root: &Path, dir: &Path, out: &mut Vec<BuiltPage>) -> Result<()
             .replace('\\', "/");
         if meta.is_dir() {
             if rel != "rustdoc" {
-                collect_pages(root, &path, out)?;
+                collect_page_paths(root, &path, out)?;
             }
         } else if path.extension().is_some_and(|ext| ext == "html") {
-            let html = fs::read_to_string(&path)
-                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-            out.push(BuiltPage { rel, html });
+            out.push((rel, path, meta.len()));
         }
     }
     Ok(())
+}
+
+type WorkerPagesResult = Result<Vec<(usize, BuiltPage)>, (usize, String)>;
+
+/// Reads all non-rustdoc HTML pages under `dist_public` in parallel, returning them sorted by
+/// relative path with deterministic error reporting.
+fn load_pages_parallel(dist_public: &Path) -> Result<Vec<BuiltPage>, String> {
+    let mut paths = Vec::new();
+    collect_page_paths(dist_public, dist_public, &mut paths)?;
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(paths.len().max(1));
+
+    if workers <= 1 {
+        let mut pages = Vec::with_capacity(paths.len());
+        for (rel, path, _) in paths {
+            let html = fs::read_to_string(&path)
+                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+            pages.push(BuiltPage { rel, html });
+        }
+        return Ok(pages);
+    }
+
+    let mut indexed: Vec<(usize, String, PathBuf, u64)> = paths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (rel, path, size))| (idx, rel, path, size))
+        .collect();
+    indexed.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+    let mut buckets: Vec<Vec<(usize, String, PathBuf)>> =
+        (0..workers).map(|_| Vec::new()).collect();
+    let mut loads = vec![0u64; workers];
+    for (idx, rel, path, size) in indexed {
+        let target = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &load)| load)
+            .map_or(0, |(i, _)| i);
+        if let Some(load) = loads.get_mut(target) {
+            *load = load.saturating_add(size.max(1));
+        }
+        if let Some(bucket) = buckets.get_mut(target) {
+            bucket.push((idx, rel, path));
+        }
+    }
+
+    let results: Vec<WorkerPagesResult> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(bucket.len());
+                for (idx, rel, path) in bucket {
+                    let html = fs::read_to_string(&path)
+                        .map_err(|e| (idx, format!("failed reading {}: {e}", path.display())))?;
+                    local.push((idx, BuiltPage { rel, html }));
+                }
+                Ok(local)
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err((usize::MAX, String::from("contract page loader panicked")))
+            }));
+        }
+        out
+    });
+
+    let mut first_error: Option<(usize, String)> = None;
+    let mut ordered = Vec::new();
+    for res in results {
+        match res {
+            Ok(local) => ordered.extend(local),
+            Err(err) => {
+                if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some((_, err)) = first_error {
+        return Err(err);
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    Ok(ordered.into_iter().map(|(_, page)| page).collect())
+}
+
+/// Parses `pages` into element trees in parallel using LPT scheduling, returning results in the
+/// exact input order.
+fn parse_pages_parallel<'a>(pages: &'a [BuiltPage]) -> Vec<ParsedPage<'a>> {
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(pages.len().max(1));
+    if workers <= 1 {
+        return pages.iter().map(ParsedPage::new).collect();
+    }
+
+    let mut indexed: Vec<(usize, &'a BuiltPage)> = pages.iter().enumerate().collect();
+    indexed.sort_by(|a, b| {
+        b.1.html
+            .len()
+            .cmp(&a.1.html.len())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut buckets: Vec<Vec<(usize, &'a BuiltPage)>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut loads = vec![0usize; workers];
+    for (idx, page) in indexed {
+        let target = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &load)| load)
+            .map_or(0, |(i, _)| i);
+        if let Some(load) = loads.get_mut(target) {
+            *load = load.saturating_add(page.html.len().max(1));
+        }
+        if let Some(bucket) = buckets.get_mut(target) {
+            bucket.push((idx, page));
+        }
+    }
+
+    let mut ordered: Vec<(usize, ParsedPage<'a>)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                bucket
+                    .into_iter()
+                    .map(|(idx, page)| (idx, ParsedPage::new(page)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut merged = Vec::with_capacity(pages.len());
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                merged.extend(local);
+            }
+        }
+        merged
+    });
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, parsed)| parsed).collect()
 }
 
 /// How the contract reads one top-level file of `assets/`.
@@ -501,13 +655,106 @@ fn single_asset(assets: &BTreeSet<String>) -> Result<Option<&str>, String> {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be lowercase ASCII).
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let Some((&first_lower, rest_lower)) = needle_lower.split_first() else {
+        return true;
+    };
+    let h = haystack.as_bytes();
+    if h.len() < needle_lower.len() {
+        return false;
+    }
+    let first_upper = first_lower.to_ascii_uppercase();
+    let last_start = h.len().saturating_sub(needle_lower.len());
+    let mut offset = 0usize;
+    while offset <= last_start {
+        let Some(tail) = h.get(offset..=last_start) else {
+            break;
+        };
+        let Some(rel) = tail
+            .iter()
+            .position(|&b| b == first_lower || b == first_upper)
+        else {
+            return false;
+        };
+        let candidate = offset.saturating_add(rel);
+        let after = candidate.saturating_add(1);
+        if h.get(after..after.saturating_add(rest_lower.len()))
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(rest_lower))
+        {
+            return true;
+        }
+        offset = after;
+    }
+    false
+}
+
 /// A page's own violations; records the theme asset it links in `assets`.
 fn page_violations(page: &ParsedPage<'_>, assets: &mut BTreeSet<String>) -> Vec<String> {
     let mut violations = Vec::new();
-    let linked: BTreeSet<&str> = root_stylesheet_hrefs(page)
-        .into_iter()
-        .filter_map(|href| href.find(ROOT_CSS_PREFIX).and_then(|idx| href.get(idx..)))
-        .collect();
+    let mut linked: BTreeSet<&str> = BTreeSet::new();
+    let mut has_style_tag = false;
+    let mut has_ask_ai = false;
+    let mut has_copy_for_ai = false;
+    let mut shiki_unreplaced = [false; SHIKI_REPLACEMENTS.len()];
+
+    for open in page.tags() {
+        let name = element_name(open.get(1..).unwrap_or(""));
+        let is_link = name.eq_ignore_ascii_case("link");
+        if name.eq_ignore_ascii_case("style") {
+            has_style_tag = true;
+        }
+        let mut saw_rel = false;
+        let mut link_is_stylesheet = false;
+        let mut link_href: Option<&str> = None;
+        let mut saw_style = false;
+        for (attr_name, attr_val) in TagAttributes::new(open) {
+            if is_link {
+                if !saw_rel && attr_name.eq_ignore_ascii_case("rel") {
+                    saw_rel = true;
+                    link_is_stylesheet = attr_val.is_some_and(|rel| {
+                        rel.split_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                    });
+                } else if link_href.is_none() && attr_name.eq_ignore_ascii_case("href") {
+                    link_href = attr_val;
+                }
+            }
+            if !has_ask_ai
+                && attr_name
+                    .get(.."data-v-ask-ai".len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case("data-v-ask-ai"))
+            {
+                has_ask_ai = true;
+            }
+            if !has_copy_for_ai
+                && attr_name
+                    .get(.."data-v-copy-for-ai".len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case("data-v-copy-for-ai"))
+            {
+                has_copy_for_ai = true;
+            }
+            if !saw_style && attr_name.eq_ignore_ascii_case("style") {
+                saw_style = true;
+                if let Some(style) = attr_val {
+                    for (slot, replacement) in shiki_unreplaced.iter_mut().zip(&SHIKI_REPLACEMENTS)
+                    {
+                        if !*slot && contains_ascii_icase(style, replacement.from_decl.as_bytes()) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+        }
+        if link_is_stylesheet
+            && let Some(href) = link_href
+            && let Some(idx) = href.find(ROOT_CSS_PREFIX)
+            && let Some(asset) = href.get(idx..)
+        {
+            linked.insert(asset);
+        }
+    }
+
     match linked.len() {
         0 => violations.push(format!(
             "{}: no `{ROOT_CSS_PREFIX}*.css` stylesheet (is docs/pages/_root.css missing?)",
@@ -519,36 +766,29 @@ fn page_violations(page: &ParsedPage<'_>, assets: &mut BTreeSet<String>) -> Vec<
             page.rel
         )),
     }
-    if page.named("style").next().is_some() {
+    if has_style_tag {
         violations.push(format!(
             "{}: has a `<style>` element; the theme ships only as the `_root` asset",
             page.rel
         ));
     }
-    for (needle, what) in [
-        ("data-v-ask-ai", "Ask AI"),
-        ("data-v-copy-for-ai", "Copy page for AI"),
-    ] {
-        let renders = page.tags().any(|open| {
-            TagAttributes::new(open).any(|(name, _)| {
-                name.get(..needle.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(needle))
-            })
-        });
-        if renders {
-            violations.push(format!(
-                "{}: renders {what} (`{needle}`); every page must set `showAskAi: false`",
-                page.rel
-            ));
-        }
+    if has_ask_ai {
+        violations.push(format!(
+            "{}: renders Ask AI (`data-v-ask-ai`); every page must set `showAskAi: false`",
+            page.rel
+        ));
     }
-    let styles = inline_styles(page);
-    for replacement in &SHIKI_REPLACEMENTS {
-        let colour = format!("--shiki-{}:{}", replacement.scheme, replacement.from);
-        if styles.iter().any(|style| style.contains(&colour)) {
+    if has_copy_for_ai {
+        violations.push(format!(
+            "{}: renders Copy page for AI (`data-v-copy-for-ai`); every page must set `showAskAi: false`",
+            page.rel
+        ));
+    }
+    for (hit, replacement) in shiki_unreplaced.into_iter().zip(&SHIKI_REPLACEMENTS) {
+        if hit {
             violations.push(format!(
-                "{}: has `{colour}`, so `codeHighlight.colorReplacements` in vocs.config.ts no longer applies (theme name changed?)",
-                page.rel
+                "{}: has `{}`, so `codeHighlight.colorReplacements` in vocs.config.ts no longer applies (theme name changed?)",
+                page.rel, replacement.from_decl
             ));
         }
     }
@@ -558,17 +798,33 @@ fn page_violations(page: &ParsedPage<'_>, assets: &mut BTreeSet<String>) -> Vec<
 /// Every [`SHIKI_REPLACEMENTS`] entry that no page shows: Shiki no longer emits the colour it
 /// replaces, so the theme's colour reaches the pages unreplaced under some other value.
 fn shiki_replacement_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
-    let styles: Vec<String> = pages.iter().flat_map(inline_styles).collect();
-    SHIKI_REPLACEMENTS
-        .iter()
-        .filter_map(|replacement| {
-            let colour = format!("--shiki-{}:{}", replacement.scheme, replacement.to);
-            (!styles.iter().any(|style| style.contains(&colour))).then(|| {
-                format!(
-                    "no page has `{colour}`: `{}` no longer emits `{}`, so its replacement in vocs.config.ts stopped applying and the new colour ships unchecked (Shiki theme updated?)",
-                    replacement.theme, replacement.from
-                )
-            })
+    let mut found = [false; SHIKI_REPLACEMENTS.len()];
+    let mut remaining = SHIKI_REPLACEMENTS.len();
+    'pages: for page in pages {
+        for open in page.tags() {
+            let Some(style) = attribute(open, "style") else {
+                continue;
+            };
+            for (slot, replacement) in found.iter_mut().zip(&SHIKI_REPLACEMENTS) {
+                if !*slot && contains_ascii_icase(style, replacement.to_decl.as_bytes()) {
+                    *slot = true;
+                    remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
+                        break 'pages;
+                    }
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .zip(&SHIKI_REPLACEMENTS)
+        .filter(|&(seen, _)| !seen)
+        .map(|(_, replacement)| {
+            format!(
+                "no page has `{}`: `{}` no longer emits `{}`, so its replacement in vocs.config.ts stopped applying and the new colour ships unchecked (Shiki theme updated?)",
+                replacement.to_decl, replacement.theme, replacement.from
+            )
         })
         .collect()
 }
@@ -576,35 +832,57 @@ fn shiki_replacement_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
 /// Spec prose must stay in `div[data-v-content]` (rule I1n), and the containers must still exist.
 fn spec_prose_violations(pages: &[ParsedPage<'_>]) -> Vec<String> {
     let mut violations = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut seen = [false; SPEC_PROSE_HOOKS.len()];
     for page in pages {
-        for hook in SPEC_PROSE_HOOKS {
-            let tags: Vec<&str> = page
-                .tags()
-                .filter(|open| has_attribute(open, hook))
-                .collect();
-            if !tags.is_empty() {
-                seen.insert(hook);
+        let mut moved = [0usize; SPEC_PROSE_HOOKS.len()];
+        for open in page.tags() {
+            let mut matched_hooks = [false; SPEC_PROSE_HOOKS.len()];
+            let mut any_hook = false;
+            let mut has_content = false;
+            for (attr_name, _) in TagAttributes::new(open) {
+                if attr_name.eq_ignore_ascii_case("data-v-content") {
+                    has_content = true;
+                }
+                for (slot, hook) in matched_hooks.iter_mut().zip(SPEC_PROSE_HOOKS) {
+                    if attr_name.eq_ignore_ascii_case(hook) {
+                        *slot = true;
+                        any_hook = true;
+                    }
+                }
             }
-            let moved = tags
-                .iter()
-                .filter(|open| {
-                    !(element_name(open.get(1..).unwrap_or("")).eq_ignore_ascii_case("div")
-                        && has_attribute(open, "data-v-content"))
-                })
-                .count();
-            if moved > 0 {
+            if !any_hook {
+                continue;
+            }
+            let is_valid = has_content
+                && element_name(open.get(1..).unwrap_or("")).eq_ignore_ascii_case("div");
+            for (idx, &hit) in matched_hooks.iter().enumerate() {
+                if hit {
+                    if let Some(s) = seen.get_mut(idx) {
+                        *s = true;
+                    }
+                    if !is_valid && let Some(m) = moved.get_mut(idx) {
+                        *m = m.saturating_add(1);
+                    }
+                }
+            }
+        }
+        for (hook, count) in SPEC_PROSE_HOOKS.into_iter().zip(moved) {
+            if count > 0 {
                 violations.push(format!(
-                    "{}: {moved} `{hook}` element(s) are no longer a `div[data-v-content]`, so rule I1n in _root.css would turn their spec literals nowrap and clip them",
+                    "{}: {count} `{hook}` element(s) are no longer a `div[data-v-content]`, so rule I1n in _root.css would turn their spec literals nowrap and clip them",
                     page.rel
                 ));
             }
         }
     }
-    for hook in REQUIRED_SPEC_PROSE_HOOKS {
-        if !seen.contains(hook) {
+    for req in REQUIRED_SPEC_PROSE_HOOKS {
+        let was_seen = SPEC_PROSE_HOOKS
+            .iter()
+            .zip(seen)
+            .any(|(&hook, hit)| hook == req && hit);
+        if !was_seen {
             violations.push(format!(
-                "no page renders `{hook}`; rule I1n in _root.css relies on Vocs' spec prose containers (renamed by Vocs?)"
+                "no page renders `{req}`; rule I1n in _root.css relies on Vocs' spec prose containers (renamed by Vocs?)"
             ));
         }
     }
@@ -1212,14 +1490,6 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         .and_then(|(_, value)| value)
 }
 
-/// The `style` attribute of every element of `page`, lowercased.
-fn inline_styles(page: &ParsedPage<'_>) -> Vec<String> {
-    page.tags()
-        .filter_map(|open| attribute(open, "style"))
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
 /// The `href` of every `<link rel="stylesheet">`.
 fn stylesheet_hrefs<'a>(page: &ParsedPage<'a>) -> BTreeSet<&'a str> {
     page.named("link")
@@ -1234,6 +1504,7 @@ fn stylesheet_hrefs<'a>(page: &ParsedPage<'a>) -> BTreeSet<&'a str> {
 }
 
 /// The `href` of every `<link rel="stylesheet">` that points at the `_root` asset.
+#[cfg(test)]
 fn root_stylesheet_hrefs<'a>(page: &ParsedPage<'a>) -> BTreeSet<&'a str> {
     stylesheet_hrefs(page)
         .into_iter()
@@ -1290,12 +1561,24 @@ fn missing_hooks(
     pages: &[ParsedPage<'_>],
     client_hooks: &BTreeSet<&'static str>,
 ) -> Vec<String> {
-    let rendered: BTreeSet<&str> = pages
+    let needed = attribute_names(css);
+    let mut unseen: BTreeSet<&str> = needed
         .iter()
-        .flat_map(ParsedPage::tags)
-        .flat_map(|open| TagAttributes::new(open).map(|(name, _)| name))
+        .copied()
+        .filter(|name| !CLIENT_ONLY_HOOKS.contains(name))
         .collect();
-    attribute_names(css)
+    if !unseen.is_empty() {
+        'scan: for page in pages {
+            for open in page.tags() {
+                for (name, _) in TagAttributes::new(open) {
+                    if unseen.remove(name) && unseen.is_empty() {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+    }
+    needed
         .into_iter()
         .filter_map(|name| {
             if CLIENT_ONLY_HOOKS.contains(&name) {
@@ -1303,7 +1586,7 @@ fn missing_hooks(
                     format!("`[{name}]` in the theme is client-only, but no `assets/*.js` chunk renders it (renamed by Vocs?)")
                 });
             }
-            (!rendered.contains(name)).then(|| {
+            unseen.contains(name).then(|| {
                 format!("`[{name}]` in the theme matches no element on any page (renamed by Vocs?)")
             })
         })
@@ -1534,23 +1817,35 @@ fn required_structure(
 /// Index of the `>` that ends the tag starting at `tag` (`<…`), outside single- or double-quoted
 /// attribute values (`#582` #11).
 fn tag_end(tag: &str) -> usize {
-    let mut quote: Option<char> = None;
-    for (idx, ch) in tag.char_indices() {
+    let mut quote: Option<u8> = None;
+    for (idx, &byte) in tag.as_bytes().iter().enumerate() {
         match quote {
-            Some(open) if ch == open => quote = None,
-            None if matches!(ch, '"' | '\'') => quote = Some(ch),
-            None if ch == '>' => return idx,
+            Some(open) if byte == open => quote = None,
+            None if matches!(byte, b'"' | b'\'') => quote = Some(byte),
+            None if byte == b'>' => return idx,
             Some(_) | None => {}
         }
     }
     tag.len()
 }
 
+fn is_raw_text_element(name: &str) -> bool {
+    RAW_TEXT_ELEMENTS
+        .iter()
+        .any(|raw| name.eq_ignore_ascii_case(raw))
+}
+
+fn is_void_element(name: &str) -> bool {
+    VOID_ELEMENTS
+        .iter()
+        .any(|void| name.eq_ignore_ascii_case(void))
+}
+
 /// Finds the byte offset of an ASCII-case-insensitive closing tag `</name` followed by HTML
 /// tag delimiter whitespace, `/`, or `>` (`#582` #11).
-fn find_raw_text_end_tag(body: &str, lower_name: &str) -> Option<usize> {
+fn find_raw_text_end_tag(body: &str, tag_name: &str) -> Option<usize> {
     let bytes = body.as_bytes();
-    let needle = lower_name.as_bytes();
+    let needle = tag_name.as_bytes();
     let mut from = 0usize;
     while let Some(rel) = body.get(from..).and_then(|s| s.find("</")) {
         let start = from.saturating_add(rel);
@@ -1572,8 +1867,8 @@ fn find_raw_text_end_tag(body: &str, lower_name: &str) -> Option<usize> {
 /// Every element of `html` as its opening tag (from `<` up to, not including, `>`) and the index
 /// of its parent element. Comments and the content of `<script>` and `<style>` are skipped.
 fn elements(html: &str) -> Vec<Element<'_>> {
-    let mut out: Vec<Element<'_>> = Vec::new();
-    let mut open: Vec<(usize, &str)> = Vec::new();
+    let mut out: Vec<Element<'_>> = Vec::with_capacity(html.len() / 64);
+    let mut open: Vec<(usize, &str)> = Vec::with_capacity(32);
     let mut pos = 0_usize;
     while let Some(offset) = html.get(pos..).and_then(|rest| rest.find('<')) {
         let at = pos.saturating_add(offset);
@@ -1591,23 +1886,19 @@ fn elements(html: &str) -> Vec<Element<'_>> {
                 open.truncate(depth);
             }
             pos = at.saturating_add(tag_end(rest)).saturating_add(1);
-        } else if rest
-            .get(1..)
-            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_alphabetic()))
-        {
+        } else if rest.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
             let end = tag_end(rest);
             let tag = rest.get(..end).unwrap_or(rest);
             let name = element_name(rest.get(1..).unwrap_or(""));
             let index = out.len();
             out.push((tag, open.last().map(|(parent, _)| *parent)));
             pos = at.saturating_add(end).saturating_add(1);
-            let lower = name.to_ascii_lowercase();
-            if RAW_TEXT_ELEMENTS.contains(&lower.as_str()) {
+            if is_raw_text_element(name) {
                 pos = html
                     .get(pos..)
-                    .and_then(|body| find_raw_text_end_tag(body, &lower))
+                    .and_then(|body| find_raw_text_end_tag(body, name))
                     .map_or(html.len(), |found| pos.saturating_add(found));
-            } else if !(tag.ends_with('/') || VOID_ELEMENTS.contains(&lower.as_str())) {
+            } else if !(tag.ends_with('/') || is_void_element(name)) {
                 open.push((index, name));
             }
         } else {
@@ -2653,5 +2944,23 @@ mod tests {
             2,
             "a missing palette is reported for both tokens"
         );
+    }
+
+    #[test]
+    fn parallel_page_parsing_preserves_exact_page_order() {
+        let pages: Vec<BuiltPage> = (0..24usize)
+            .map(|i| BuiltPage {
+                rel: format!("guides/p{i:02}/index.html"),
+                html: format!(
+                    "<article data-v-content=\"\"><p data-idx=\"{i}\">p{i}</p></article>"
+                ),
+            })
+            .collect();
+        let parsed = super::parse_pages_parallel(&pages);
+        let rels: Vec<&str> = parsed.iter().map(|p| p.rel).collect();
+        let expected: Vec<String> = (0..24usize)
+            .map(|i| format!("guides/p{i:02}/index.html"))
+            .collect();
+        assert_eq!(rels, expected);
     }
 }
