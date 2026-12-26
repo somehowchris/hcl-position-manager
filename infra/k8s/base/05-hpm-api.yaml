@@ -125,20 +125,28 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 0
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 5
+            initialDelaySeconds: 0
             periodSeconds: 15
             timeoutSeconds: 5
           readinessProbe:
             httpGet:
               path: /readyz
               port: http
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            timeoutSeconds: 10
+            initialDelaySeconds: 0
+            periodSeconds: 2
+            timeoutSeconds: 5
             failureThreshold: 6
           volumeMounts:
             - name: hpm-data
