@@ -5,23 +5,105 @@ import type { FleetPositionRow } from "@/lib/api/types";
 import { type Candidate, Num, Page, Risk, Ruler, cap, exitReason, explanation, fleet, focusInView, label, partialFleet, tag } from "./Portfolio";
 import "./ledger.css";
 
-type Sort = "markBase" | "gapBps" | "exitBase";
+export type LedgerSort = "markBase" | "gapBps" | "exitBase";
 
-function ordered(rows: readonly FleetPositionRow[], key: Sort, descending: boolean) {
-  return [...rows].sort((a, b) => {
-    const x = a[key], y = b[key];
-    if (x === null || y === null) return Number(x === null) - Number(y === null);
-    return descending ? y - x : x - y;
-  });
+export interface FleetLedgerView {
+  readonly rows: readonly FleetPositionRow[];
+  readonly moves: number;
 }
 
-// A deterministic quote replay scales both sides equally, preserving the gap.
-function replay(rows: readonly FleetPositionRow[], updated: boolean) {
-  return rows.map((row, i) => {
-    if (!updated || i !== 3 || row.markBase === null || row.exitBase === null) return row;
-    return { ...row, markBase: row.markBase * 2, exitBase: row.exitBase * 2 };
-  });
+const REPLAY_INDEX = 3;
+
+function compareNullableMetric(x: number | null, y: number | null, descending: boolean): number {
+  if (x === null || y === null) return Number(x === null) - Number(y === null);
+  return descending ? y - x : x - y;
 }
+
+/**
+ * Precomputes lowercase 5-field search strings once per fleet snapshot so filter keystrokes
+ * avoid joining and lowercasing every row repeatedly.
+ */
+export function buildLedgerSearchIndex(snapshot: readonly FleetPositionRow[]): readonly string[] {
+  return snapshot.map(row =>
+    `${row.label} ${row.positionId} ${row.chain} ${row.protocol} ${row.riskBand}`.toLowerCase());
+}
+
+/**
+ * Filters, index-sorts, and computes exact pending replay moves in O(N) without rebuilding
+ * full replay arrays, position Maps, or a second O(N log N) sort.
+ */
+export function computeFleetLedgerView(
+  snapshot: readonly FleetPositionRow[],
+  searchIndex: readonly string[],
+  updated: boolean,
+  settled: boolean,
+  sort: LedgerSort,
+  descending: boolean,
+  filter: string,
+): FleetLedgerView {
+  const needle = filter.trim().toLowerCase();
+  const hasNeedle = needle.length > 0;
+  const indices: number[] = [];
+  for (let i = 0; i < snapshot.length; i += 1) {
+    if (!hasNeedle || searchIndex[i]!.includes(needle)) {
+      indices.push(i);
+    }
+  }
+
+  // A deterministic quote replay scales both sides of index 3 equally, preserving the gap.
+  const baseReplayRow = snapshot.length > REPLAY_INDEX ? snapshot[REPLAY_INDEX]! : null;
+  const replayedRow =
+    baseReplayRow !== null && baseReplayRow.markBase !== null && baseReplayRow.exitBase !== null
+      ? { ...baseReplayRow, markBase: baseReplayRow.markBase * 2, exitBase: baseReplayRow.exitBase * 2 }
+      : null;
+
+  const getSettled = (idx: number): FleetPositionRow =>
+    settled && idx === REPLAY_INDEX && replayedRow !== null ? replayedRow : snapshot[idx]!;
+  const getLive = (idx: number): FleetPositionRow =>
+    updated && idx === REPLAY_INDEX && replayedRow !== null ? replayedRow : snapshot[idx]!;
+
+  indices.sort((ia, ib) => compareNullableMetric(getSettled(ia)[sort], getSettled(ib)[sort], descending));
+
+  const len = indices.length;
+  const rows: FleetPositionRow[] = [];
+  let posReplay = -1;
+  for (let k = 0; k < len; k += 1) {
+    const idx = indices[k]!;
+    if (idx === REPLAY_INDEX) posReplay = k;
+    rows.push(getLive(idx));
+  }
+
+  let moves = 0;
+  if (settled !== updated && len > 1 && replayedRow !== null && posReplay !== -1) {
+    // Only the single element at `posReplay` changed sort key between settled and live;
+    // compute its exact stable-sort target rank in O(N) with zero array copies.
+    const liveVal = rows[posReplay]![sort];
+    let target = 0;
+    for (let i = 0; i < len; i += 1) {
+      if (i === posReplay) continue;
+      const cmp = compareNullableMetric(rows[i]![sort], liveVal, descending);
+      if (cmp < 0 || (cmp === 0 && i < posReplay)) {
+        target += 1;
+      }
+    }
+    if (target > posReplay) {
+      for (let k = posReplay; k < target; k += 1) {
+        if (rows[k + 1]!.positionId !== rows[k]!.positionId) moves += 1;
+      }
+      if (rows[posReplay]!.positionId !== rows[target]!.positionId) moves += 1;
+    } else if (target < posReplay) {
+      if (rows[posReplay]!.positionId !== rows[target]!.positionId) moves += 1;
+      for (let k = target + 1; k <= posReplay; k += 1) {
+        if (rows[k - 1]!.positionId !== rows[k]!.positionId) moves += 1;
+      }
+    }
+  }
+
+  return { rows, moves };
+}
+
+const fleetSearchIndex = buildLedgerSearchIndex(fleet);
+const partialFleetSearchIndex = buildLedgerSearchIndex(partialFleet);
 
 function useInspection() {
   const [pinned, setPinned] = useState(false);
@@ -50,7 +132,7 @@ function useInspection() {
 export function FleetLedger({ option }: Candidate) {
   const { density } = usePreferences();
   const [selected, select] = useState(fleet[0]!.positionId);
-  const [sort, setSort] = useState<Sort>("markBase");
+  const [sort, setSort] = useState<LedgerSort>("markBase");
   const [descending, setDescending] = useState(false);
   const [filter, setFilter] = useState("");
   const [partial, setPartial] = useState(false);
@@ -58,20 +140,25 @@ export function FleetLedger({ option }: Candidate) {
   const { updated, settled } = inspection;
   const scroll = useRef<HTMLDivElement>(null);
   const focusRequested = useRef(false);
-  const [touch, setTouch] = useState(() => window.matchMedia("(pointer: coarse)").matches);
+  const [touch, setTouch] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches,
+  );
   const height = Math.max(touch || density === "calm" ? 48 : 0,
     density === "dense" ? 32 : option === "C" ? 40 : option === "B" ? 36 : 42);
 
-  const { rows, moves } = useMemo(() => {
-    const snapshot = partial ? partialFleet : fleet;
-    const live = new Map(replay(snapshot, updated).map(row => [row.positionId, row]));
-    const current = replay(snapshot, settled).filter(row =>
-      [row.label, row.positionId, row.chain, row.protocol, row.riskBand].join(" ").toLowerCase().includes(filter.trim().toLowerCase()));
-    const rows = ordered(current, sort, descending).map(row => live.get(row.positionId)!);
-    const moves = settled === updated ? 0 : ordered(rows, sort, descending)
-      .filter((row, i) => row.positionId !== rows[i]?.positionId).length;
-    return { rows, moves };
-  }, [partial, updated, settled, sort, descending, filter]);
+  const { rows, moves } = useMemo(
+    () =>
+      computeFleetLedgerView(
+        partial ? partialFleet : fleet,
+        partial ? partialFleetSearchIndex : fleetSearchIndex,
+        updated,
+        settled,
+        sort,
+        descending,
+        filter,
+      ),
+    [partial, updated, settled, sort, descending, filter],
+  );
   const index = rows.findIndex(row => row.positionId === selected);
   const active = Math.max(0, index);
   const current = rows[active];
@@ -130,7 +217,7 @@ export function FleetLedger({ option }: Candidate) {
       <div className="pf-between pf-ledger-tools">
         <div className="pf-tools">
           <input type="search" aria-label="Filter positions" placeholder="Position, chain or risk" value={filter} onChange={e => setFilter(e.target.value)} />
-          <select aria-label="Sort by" value={sort} onChange={e => setSort(e.target.value as Sort)}>
+          <select aria-label="Sort by" value={sort} onChange={e => setSort(e.target.value as LedgerSort)}>
             <option value="markBase">Mark</option><option value="exitBase">Exit</option><option value="gapBps">Gap</option>
           </select>
           <button onClick={() => setDescending(!descending)}>{descending ? "↓ High first" : "↑ Low first"}</button>

@@ -1,16 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { scaleRawToDecimalString } from "@/lib/format/amount";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
 import { Flag, Frame, Icon, num, type Candidate, type Option } from "./Frame";
-import { dependencies, labels, layout, schedules, type Edge, type Operation, type Plan } from "./topology";
+import { getPlanGraph, labels, layout, schedules, type Edge, type Operation, type Plan, type PlanGraphIndex } from "./topology";
 import "./rail.css";
 
 type Selection = { plan: Plan; selected: number; choose: (idx: number) => void };
-type Surface = Selection & { option: Option; nodes: Operation[]; edges: Edge[]; zoom: number; live: boolean };
+type Surface = Selection & { option: Option; nodes: Operation[]; graph: PlanGraphIndex; zoom: number; live: boolean };
 type Display = "Map" | "Steps";
 type Schedule = "parallel_pre_async" | "sequential_source_first";
 
-function MapCanvas({ option, plan, selected, choose, nodes, edges, zoom, live }: Surface) {
+function MapCanvas({ option, plan, selected, choose, nodes, graph, zoom, live }: Surface) {
   const port = useId();
   const arrow = useId();
   const ref = useRef<HTMLDivElement>(null);
@@ -22,7 +22,15 @@ function MapCanvas({ option, plan, selected, choose, nodes, edges, zoom, live }:
     setWidth(host.clientWidth);
     return () => observer.disconnect();
   }, []);
-  const shape = layout(Math.max(270, width), option, zoom, nodes);
+  const shape = useMemo(() => layout(Math.max(270, width), option, zoom, nodes), [width, option, zoom, nodes]);
+  const routedEdges = useMemo(
+    () =>
+      graph.edges
+        .filter((e) => shape.centers.has(e.from) && shape.centers.has(e.to))
+        .map((e) => ({ edge: e, d: shape.route(e) })),
+    [graph.edges, shape],
+  );
+  const selectedAdjacent = graph.adjacentByNode.get(selected);
   const incident = (e: Edge) => e.from === selected || e.to === selected;
   const { isGlowing } = useGlowClaim(port, "live-node", live && shape.centers.has(2));
   return (
@@ -69,25 +77,23 @@ function MapCanvas({ option, plan, selected, choose, nodes, edges, zoom, live }:
               <circle cx="13" cy="6" r="3" fill="context-stroke" />
             </marker>
           </defs>
-          {edges
-            .filter((e) => shape.centers.has(e.from) && shape.centers.has(e.to))
-            .map((e) => (
-              <path
-                key={e.from + "-" + e.to}
-                data-edge={e.from + "-" + e.to}
-                d={shape.route(e)}
-                stroke={incident(e) ? "var(--brand)" : "var(--line-control)"}
-                strokeDasharray={e.kind === "schedule" || e.kind === "async_bridge_arrival" ? "5 4" : undefined}
-                strokeWidth={incident(e) ? 2 : 1}
-                fill="none"
-                markerStart={`url(#${port})`}
-                markerEnd={`url(#${arrow})`}
-              />
-            ))}
+          {routedEdges.map(({ edge: e, d }) => (
+            <path
+              key={e.from + "-" + e.to}
+              data-edge={e.from + "-" + e.to}
+              d={d}
+              stroke={incident(e) ? "var(--brand)" : "var(--line-control)"}
+              strokeDasharray={e.kind === "schedule" || e.kind === "async_bridge_arrival" ? "5 4" : undefined}
+              strokeWidth={incident(e) ? 2 : 1}
+              fill="none"
+              markerStart={`url(#${port})`}
+              markerEnd={`url(#${arrow})`}
+            />
+          ))}
         </svg>
         {nodes.map((n) => {
           const point = shape.centers.get(n.idx)!;
-          const near = edges.some((e) => incident(e) && (e.from === n.idx || e.to === n.idx));
+          const near = n.idx === selected ? (selectedAdjacent?.size ?? 0) > 0 : (selectedAdjacent?.has(n.idx) ?? false);
           return (
             <button
               key={n.idx}
@@ -110,25 +116,16 @@ function MapCanvas({ option, plan, selected, choose, nodes, edges, zoom, live }:
   );
 }
 
-function neighbors(edges: Edge[], idx: number, upstream: boolean) {
-  const linked = edges.filter((e) => (upstream ? e.to === idx : e.from === idx));
-  return (
-    linked
-      .map((e) => {
-        const other = upstream ? e.from : e.to;
-        return num(other) + " " + labels[other] + (e.kind === "schedule" ? " (schedule)" : "");
-      })
-      .join(", ") || "None"
-  );
+function relationLabel(graph: PlanGraphIndex, idx: number, upstream: boolean): string {
+  return (upstream ? graph.upstreamRelation.get(idx) : graph.downstreamRelation.get(idx)) ??
+    (upstream ? "No prerequisites" : "No dependents");
 }
 
-function relation(edges: Edge[], idx: number, upstream: boolean) {
-  const names = neighbors(edges, idx, upstream);
-  if (names === "None") return upstream ? "No prerequisites" : "No dependents";
-  return (upstream ? "Requires " : "Unlocks ") + names;
+function neighborsLabel(graph: PlanGraphIndex, idx: number, upstream: boolean): string {
+  return (upstream ? graph.upstreamNeighbors.get(idx) : graph.downstreamNeighbors.get(idx)) ?? "None";
 }
 
-function Steps({ nodes, edges, selected, choose, live, option, compact }: Surface & { compact: boolean }) {
+function Steps({ nodes, graph, selected, choose, live, option, compact }: Surface & { compact: boolean }) {
   return (
     <ol aria-label="Ordered steps" className="ex-steps" data-design={option}>
       {nodes.map((n, index) => (
@@ -156,16 +153,16 @@ function Steps({ nodes, edges, selected, choose, live, option, compact }: Surfac
               {n.chain} · Wave {n.wave} · Atomic {num(n.bundle_id - 1)}
             </span>
             <span>
-              {edges.some((e) => e.to === n.idx && (e.kind === "async_bridge_arrival" || e.kind === "schedule")) && (
+              {graph.hasAsyncIncoming.has(n.idx) && (
                 <strong className="ex-finality">
                   <Icon name="pending" /> Base finality required
                 </strong>
               )}
-              {relation(edges, n.idx, true)}
+              {relationLabel(graph, n.idx, true)}
               {option === "C" && (
                 <>
                   <br />
-                  {relation(edges, n.idx, false)}
+                  {relationLabel(graph, n.idx, false)}
                 </>
               )}
             </span>
@@ -225,10 +222,10 @@ function DecodedCall({ node, methodFirst = false }: { node: Operation; methodFir
 }
 
 function Evidence({ plan, selected, choose, option, panel }: Selection & Candidate & { panel?: React.Ref<HTMLElement> }) {
+  const graph = useMemo(() => getPlanGraph(plan), [plan]);
   const node = plan.dag.nodes[selected]!;
-  const bundle = plan.dag.atomic_bundles.find((b) => b.bundle_id === node.bundle_id)!;
+  const bundle = graph.bundleById.get(node.bundle_id)!;
   const boundary = plan.dag.async_boundaries[0]!;
-  const edges = dependencies(plan);
   const passed =
     node.wave === 0 &&
     plan.simulations.some(
@@ -258,7 +255,7 @@ function Evidence({ plan, selected, choose, option, panel }: Selection & Candida
                 <strong>
                   {num(n.idx)} {labels[n.idx]}
                 </strong>
-                <span>{relation(edges, n.idx, true)}</span>
+                <span>{relationLabel(graph, n.idx, true)}</span>
               </button>
             ))}
           </div>
@@ -277,11 +274,11 @@ function Evidence({ plan, selected, choose, option, panel }: Selection & Candida
         <dl className="ex-ledger ex-route-context">
           <div>
             <dt>Requires</dt>
-            <dd>{neighbors(edges, selected, true)}</dd>
+            <dd>{neighborsLabel(graph, selected, true)}</dd>
           </div>
           <div>
             <dt>Unlocks</dt>
-            <dd>{neighbors(edges, selected, false)}</dd>
+            <dd>{neighborsLabel(graph, selected, false)}</dd>
           </div>
           <div>
             <dt>
@@ -414,7 +411,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
   const [chain, setChain] = useState("");
   const [live, setLive] = useState(false);
   const [display, setDisplay] = useState<Display>(() =>
-    window.matchMedia("(width < 48rem)").matches ? "Steps" : "Map",
+    typeof window !== "undefined" && window.matchMedia("(width < 48rem)").matches ? "Steps" : "Map",
   );
   const [zoom, setZoom] = useState(1);
   const [selected, setSelected] = useState(2);
@@ -423,7 +420,9 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
   const back = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
   const inspector = family === "StepInspector" ? option : null;
-  const [compact, setCompact] = useState(() => inspector === "A" && window.matchMedia("(width < 48rem)").matches);
+  const [compact, setCompact] = useState(
+    () => inspector === "A" && typeof window !== "undefined" && window.matchMedia("(width < 48rem)").matches,
+  );
   useEffect(() => {
     if (inspector !== "A") return;
     const mobile = window.matchMedia("(width < 48rem)");
@@ -434,8 +433,8 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
     mobile.addEventListener("change", switchToSteps);
     return () => mobile.removeEventListener("change", switchToSteps);
   }, [inspector]);
-  const nodes = plan.dag.nodes.filter((n) => !chain || n.chain === chain);
-  const edges = dependencies(plan);
+  const graph = useMemo(() => getPlanGraph(plan), [plan]);
+  const nodes = useMemo(() => (chain ? plan.dag.nodes.filter((n) => n.chain === chain) : plan.dag.nodes), [plan, chain]);
   function filter(value: string) {
     setChain(value);
     if (value && plan.dag.nodes[selected]?.chain !== value)
@@ -508,7 +507,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
       }
     },
     nodes,
-    edges,
+    graph,
     zoom,
     live,
     option: family === "RailMap" ? option : "A",
@@ -587,7 +586,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
                     </span>
                     <h2>{labels[selected]}</h2>
                     <p>
-                      {relation(edges, selected, true)} · {relation(edges, selected, false)}
+                      {relationLabel(graph, selected, true)} · {relationLabel(graph, selected, false)}
                     </p>
                   </div>
                   {inspector === "C" ? (
@@ -631,7 +630,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
                   </strong>{" "}
                   · {n.chain} · Wave {n.wave} · Atomic {n.bundle_id}
                   <p>
-                    {relation(edges, n.idx, true)} · {relation(edges, n.idx, false)}
+                    {relationLabel(graph, n.idx, true)} · {relationLabel(graph, n.idx, false)}
                   </p>
                 </li>
               ))}
