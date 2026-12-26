@@ -171,8 +171,9 @@ vars == <<
     pendingFillEvents
 >>
 
-\* Lossless symmetry set for safety model checking (CrossChainSaga.cfg only; unused in liveness).
-ModelSymmetry == Permutations(Sagas) \cup Permutations(Workers)
+\* Lossless direct-product symmetry group for safety model checking (CrossChainSaga.cfg only;
+\* unused in liveness): explicitly closes Sym(Sagas) x Sym(Workers).
+ModelSymmetry == {ps @@ pw : ps \in Permutations(Sagas), pw \in Permutations(Workers)}
 
 \* ---------------------------------------------------------------------------
 \* Helper Predicates
@@ -872,41 +873,123 @@ WorkerRestart(w) ==
 Next ==
     \/ AdvanceClock
     \/ \E w \in Workers :
-        \/ WorkerCrash(w)
-        \/ WorkerRestart(w)
-        \/ \E r \in Receipts :
-            \/ WorkerPollFillEvent(w, r)
-            \/ IgnoreDuplicateFillEvent(w, r)
+        IF IsRunning(w)
+        THEN \/ (crashesUsed < MaxCrashes /\ WorkerCrash(w))
+             \/ \E r \in Receipts :
+                 IF workerSawFill[w][r]
+                 THEN IgnoreDuplicateFillEvent(w, r)
+                 ELSE WorkerPollFillEvent(w, r)
+        ELSE WorkerRestart(w)
     \/ \E r \in Receipts :
-        \/ \E amt \in 1..MaxDelivered : ChainEmitDstFillUnfinalized(r, amt)
-        \/ NetworkDuplicateFillEvent(r)
-        \/ DestChainReorg(r)
-        \/ ChainFinalizeDstFill(r)
-        \/ ChainEmitSourceRefund(r)
+        LET fill == chainReceiptFill[r] IN
+        IF fill = "None"
+        THEN IF chainReceiptRefund[r]
+             THEN FALSE
+             ELSE \/ (IF \E s \in Sagas :
+                             sagaTargetReceipt[s] = r
+                             /\ (chainSrcStatus[s] = "Unfinalized" \/ chainSrcStatus[s] = "Finalized")
+                      THEN \E amt \in 1..MaxDelivered : ChainEmitDstFillUnfinalized(r, amt)
+                      ELSE FALSE)
+                  \/ (now >= FillDeadline /\ ChainEmitSourceRefund(r))
+        ELSE IF fill = "Unfinalized"
+        THEN \/ NetworkDuplicateFillEvent(r)
+             \/ DestChainReorg(r)
+             \/ ChainFinalizeDstFill(r)
+        ELSE NetworkDuplicateFillEvent(r)
     \/ \E s \in Sagas :
-        \/ ApproveSource(s)
-        \/ ApprovePreAsync(s)
-        \/ \E exp \in ExpiryChoices, amt \in 1..MaxDelivered : ApprovePostAsync(s, amt, exp)
-        \/ ChainIncludeSource(s)
-        \/ ChainFinalizeSource(s)
-        \/ SourceChainReorg(s)
-        \/ ChainRevertSource(s)
-        \/ \E w \in Workers :
-            \/ ExecutePreAsyncBundle(w, s)
-            \/ JournalSourceIntent(w, s)
-            \/ BroadcastSource(w, s)
-            \/ SourceBroadcastAmbiguousTimeout(w, s)
-            \/ ObserveSourceConfirmed(w, s)
-            \/ DetectSourceReorg(w, s)
-            \/ ObserveSourceFailed(w, s)
-            \/ ObserveDestFillUnfinalized(w, s)
-            \/ DetectDestReorg(w, s)
-            \/ FinalizeAndReserveCredit(w, s)
-            \/ ObserveReceiptClaimedByOtherSaga(w, s)
-            \/ EnterTimeoutReconcile(w, s)
-            \/ ObserveSourceRefund(w, s)
-            \/ EnterRecoverableCustodyHold(w, s)
-            \/ \E spendAmt \in 1..MaxDelivered : BroadcastPostAsyncBundle(w, s, spendAmt)
+        LET st == sagaState[s]
+            src == chainSrcStatus[s] IN
+        \/ (IF src = "Unfinalized"
+            THEN \/ ChainFinalizeSource(s)
+                 \/ SourceChainReorg(s)
+                 \/ (st /= "Planned" /\ st /= "IntentJournaled" /\ ChainRevertSource(s))
+            ELSE IF src = "None"
+            THEN \/ ((st = "SourceBroadcast" \/ st = "NeedsReconciliation") /\ ChainIncludeSource(s))
+                 \/ (st /= "Planned" /\ st /= "IntentJournaled" /\ ChainRevertSource(s))
+            ELSE FALSE)
+        \/ (IF st = "Completed" \/ st = "Refunded" \/ st = "SourceFailed" \/ st = "DuplicateSuperseded"
+            THEN FALSE
+            ELSE IF st = "SourceConfirmed"
+            THEN LET r == sagaTargetReceipt[s]
+                     fill == chainReceiptFill[r]
+                     owner == receiptOwner[r] IN
+                 \E w \in Workers :
+                     IsRunning(w) /\
+                     ( \/ (IF src = "None" THEN DetectSourceReorg(w, s)
+                           ELSE IF src = "Reverted" THEN ObserveSourceFailed(w, s)
+                           ELSE FALSE)
+                       \/ (IF now >= FillDeadline THEN EnterTimeoutReconcile(w, s) ELSE FALSE)
+                       \/ (IF fill /= "None" THEN ObserveDestFillUnfinalized(w, s) ELSE FALSE)
+                       \/ (IF owner = None
+                           THEN IF fill = "Finalized" THEN FinalizeAndReserveCredit(w, s) ELSE FALSE
+                           ELSE IF owner /= s THEN ObserveReceiptClaimedByOtherSaga(w, s) ELSE FALSE) )
+            ELSE IF st = "SettledReserved"
+            THEN \/ (IF CurrentVer(s, "post_dst") < 2 /\ verifiedDelivered[s] > 0
+                     THEN \E exp \in ExpiryChoices, amt \in 1..verifiedDelivered[s] :
+                              ApprovePostAsync(s, amt, exp)
+                     ELSE FALSE)
+                 \/ \E w \in Workers : IsRunning(w) /\ EnterRecoverableCustodyHold(w, s)
+            ELSE IF st = "PostAsyncApproved"
+            THEN IF HasLiveApproval(s, "post_dst")
+                 THEN \E w \in Workers :
+                          IsRunning(w)
+                          /\ BroadcastPostAsyncBundle(w, s, approvedExec[s]["post_dst"].spendAmt)
+                 ELSE \E w \in Workers :
+                          IsRunning(w) /\ EnterRecoverableCustodyHold(w, s)
+            ELSE IF st = "DestObservedUnfinalized"
+            THEN LET r == sagaTargetReceipt[s]
+                     fill == chainReceiptFill[r]
+                     owner == receiptOwner[r] IN
+                 IF fill = "Unfinalized" /\ (owner = None \/ owner = s)
+                 THEN FALSE
+                 ELSE \E w \in Workers :
+                          IsRunning(w) /\
+                          ( \/ (IF fill = "None" THEN DetectDestReorg(w, s) ELSE FALSE)
+                            \/ (IF owner = None
+                                THEN IF fill = "Finalized" THEN FinalizeAndReserveCredit(w, s) ELSE FALSE
+                                ELSE IF owner /= s THEN ObserveReceiptClaimedByOtherSaga(w, s) ELSE FALSE) )
+            ELSE IF st = "TimeoutReconcile"
+            THEN LET r == sagaTargetReceipt[s]
+                     fill == chainReceiptFill[r]
+                     owner == receiptOwner[r] IN
+                 \E w \in Workers :
+                     IsRunning(w) /\
+                     ( \/ (IF src = "None" THEN DetectSourceReorg(w, s)
+                           ELSE IF src = "Reverted" THEN ObserveSourceFailed(w, s)
+                           ELSE FALSE)
+                       \/ (IF fill /= "None" THEN ObserveDestFillUnfinalized(w, s) ELSE FALSE)
+                       \/ (IF owner = None
+                           THEN IF fill = "Finalized" THEN FinalizeAndReserveCredit(w, s) ELSE FALSE
+                           ELSE IF owner /= s THEN ObserveReceiptClaimedByOtherSaga(w, s) ELSE FALSE)
+                       \/ (IF chainReceiptRefund[r] THEN ObserveSourceRefund(w, s) ELSE FALSE) )
+            ELSE IF st = "RecoverableCustodyHold"
+            THEN IF CurrentVer(s, "post_dst") < 2 /\ verifiedDelivered[s] > 0
+                 THEN \E exp \in ExpiryChoices, amt \in 1..verifiedDelivered[s] :
+                          ApprovePostAsync(s, amt, exp)
+                 ELSE FALSE
+            ELSE IF st = "SourceBroadcast"
+            THEN \E w \in Workers :
+                     IsRunning(w) /\
+                     ( \/ SourceBroadcastAmbiguousTimeout(w, s)
+                       \/ IF src = "Reverted" THEN ObserveSourceFailed(w, s)
+                          ELSE IF src /= "None" THEN ObserveSourceConfirmed(w, s)
+                          ELSE FALSE )
+            ELSE IF st = "NeedsReconciliation"
+            THEN IF src = "None"
+                 THEN FALSE
+                 ELSE IF src = "Reverted"
+                 THEN \E w \in Workers : IsRunning(w) /\ ObserveSourceFailed(w, s)
+                 ELSE \E w \in Workers : IsRunning(w) /\ ObserveSourceConfirmed(w, s)
+            ELSE IF st = "IntentJournaled"
+            THEN \E w \in Workers : IsRunning(w) /\ BroadcastSource(w, s)
+            ELSE IF st = "Planned"
+            THEN \/ ApproveSource(s)
+                 \/ (strategy = "ParallelPreAsync" /\ ApprovePreAsync(s))
+                 \/ \E w \in Workers :
+                        IsRunning(w) /\
+                        ( \/ (strategy = "ParallelPreAsync" /\ ExecutePreAsyncBundle(w, s))
+                          \/ JournalSourceIntent(w, s) )
+            ELSE FALSE)
 
 Spec == Init /\ [][Next]_vars
 
@@ -916,30 +999,54 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ strategy \in Strategies
-    /\ preAsyncEligible \in [Sagas -> BOOLEAN]
-    /\ sagaTargetReceipt \in [Sagas -> Receipts]
-    /\ now \in 0..MaxTime
-    /\ approvedExec \in [Sagas -> [Legs -> ApprovalRecordDomain]]
-    /\ broadcastExec \in [Sagas -> [Legs -> BroadcastRecordDomain]]
-    /\ sagaState \in [Sagas -> SagaStates]
-    /\ nonceLeased \in [Sagas -> BOOLEAN]
-    /\ receiptOwner \in [Receipts -> Sagas \cup {None}]
-    /\ receiptClaimCount \in [Receipts -> 0..3]
-    /\ sagaReceipt \in [Sagas -> Receipts \cup {None}]
-    /\ reserveCount \in [Sagas -> 0..3]
-    /\ verifiedDelivered \in [Sagas -> 0..MaxDelivered]
-    /\ postAsyncSpent \in [Sagas -> 0..MaxDelivered]
-    /\ preAsyncExecuted \in [Sagas -> BOOLEAN]
-    /\ workerStatus \in [Workers -> WorkerStatuses]
-    /\ workerSawFill \in [Workers -> [Receipts -> BOOLEAN]]
-    /\ crashesUsed \in 0..MaxCrashes
-    /\ chainSrcStatus \in [Sagas -> SrcChainStates]
-    /\ srcReorgsUsed \in [Sagas -> 0..MaxSrcReorgs]
-    /\ chainReceiptFill \in [Receipts -> DstFillStates]
-    /\ chainReceiptDeliv \in [Receipts -> 0..MaxDelivered]
-    /\ chainReceiptRefund \in [Receipts -> BOOLEAN]
-    /\ dstReorgsUsed \in [Receipts -> 0..MaxDstReorgs]
-    /\ pendingFillEvents \in [Receipts -> 0..1]
+    /\ now >= 0 /\ now <= MaxTime
+    /\ crashesUsed >= 0 /\ crashesUsed <= MaxCrashes
+    /\ \A s \in Sagas :
+        /\ preAsyncEligible[s] \in BOOLEAN
+        /\ sagaTargetReceipt[s] \in Receipts
+        /\ sagaState[s] \in SagaStates
+        /\ nonceLeased[s] \in BOOLEAN
+        /\ (sagaReceipt[s] = None \/ sagaReceipt[s] \in Receipts)
+        /\ reserveCount[s] >= 0 /\ reserveCount[s] <= 3
+        /\ verifiedDelivered[s] >= 0 /\ verifiedDelivered[s] <= MaxDelivered
+        /\ postAsyncSpent[s] >= 0 /\ postAsyncSpent[s] <= MaxDelivered
+        /\ preAsyncExecuted[s] \in BOOLEAN
+        /\ chainSrcStatus[s] \in SrcChainStates
+        /\ srcReorgsUsed[s] >= 0 /\ srcReorgsUsed[s] <= MaxSrcReorgs
+        /\ LET as == approvedExec[s]
+               bs == broadcastExec[s] IN
+           \A l \in Legs :
+               LET a == as[l]
+                   b == bs[l]
+                   ae == a.execId
+                   be == b.execId IN
+               /\ a.present \in BOOLEAN
+               /\ ae.saga \in Sagas
+               /\ ae.leg \in Legs
+               /\ ae.ver >= 0 /\ ae.ver <= 2
+               /\ ae.spendAmt >= 0 /\ ae.spendAmt <= MaxDelivered
+               /\ a.ver >= 0 /\ a.ver <= 2
+               /\ a.spendAmt >= 0 /\ a.spendAmt <= MaxDelivered
+               /\ a.expiresAt >= -1 /\ a.expiresAt <= MaxTime
+               /\ b.present \in BOOLEAN
+               /\ be.saga \in Sagas
+               /\ be.leg \in Legs
+               /\ be.ver >= 0 /\ be.ver <= 2
+               /\ be.spendAmt >= 0 /\ be.spendAmt <= MaxDelivered
+               /\ b.spendAmt >= 0 /\ b.spendAmt <= MaxDelivered
+               /\ b.withinExpiry \in BOOLEAN
+    /\ \A r \in Receipts :
+        /\ (receiptOwner[r] = None \/ receiptOwner[r] \in Sagas)
+        /\ receiptClaimCount[r] >= 0 /\ receiptClaimCount[r] <= 3
+        /\ chainReceiptFill[r] \in DstFillStates
+        /\ chainReceiptDeliv[r] >= 0 /\ chainReceiptDeliv[r] <= MaxDelivered
+        /\ chainReceiptRefund[r] \in BOOLEAN
+        /\ dstReorgsUsed[r] >= 0 /\ dstReorgsUsed[r] <= MaxDstReorgs
+        /\ (pendingFillEvents[r] = 0 \/ pendingFillEvents[r] = 1)
+    /\ \A w \in Workers :
+        /\ workerStatus[w] \in WorkerStatuses
+        /\ LET wf == workerSawFill[w] IN
+           \A r \in Receipts : wf[r] \in BOOLEAN
 
 \* FC-07 Safety Invariant 1: Per-saga AND cross-saga global receipt at-most-once reservation.
 AtMostOnceReservation ==
@@ -990,12 +1097,13 @@ AuthorizedBroadcastOnly ==
 \* Action-level safety property verifying at the exact broadcast step that now <= expiresAt
 \* and both execId and spendAmt match the active human approval.
 BroadcastMatchesLiveApproval ==
-    [][\A s \in Sagas, l \in Legs :
-        (~broadcastExec[s][l].present /\ broadcastExec'[s][l].present) =>
-            /\ approvedExec[s][l].present
-            /\ now <= approvedExec[s][l].expiresAt
-            /\ broadcastExec'[s][l].execId = approvedExec[s][l].execId
-            /\ broadcastExec'[s][l].spendAmt = approvedExec[s][l].spendAmt]_vars
+    [][broadcastExec' /= broadcastExec =>
+        \A s \in Sagas, l \in Legs :
+            (~broadcastExec[s][l].present /\ broadcastExec'[s][l].present) =>
+                /\ approvedExec[s][l].present
+                /\ now <= approvedExec[s][l].expiresAt
+                /\ broadcastExec'[s][l].execId = approvedExec[s][l].execId
+                /\ broadcastExec'[s][l].spendAmt = approvedExec[s][l].spendAmt]_vars
 
 \* Auxiliary Safety Invariants reinforcing SPEC-02 §4 & SPEC-07 §5
 JournalBeforeBroadcast ==
@@ -1030,19 +1138,64 @@ TerminalOrCustodySafe(s) ==
 \* Unified progress step per saga: reconciliation, finality observation, reservation,
 \* cross-saga deduplication, refund observation, or explicit post-async broadcast/hold.
 SagaProgressAction(s) ==
-    \/ ChainIncludeSource(s)
-    \/ ChainFinalizeSource(s)
-    \/ \E w \in Workers :
-        \/ ObserveSourceConfirmed(w, s)
-        \/ DetectSourceReorg(w, s)
-        \/ ObserveSourceFailed(w, s)
-        \/ DetectDestReorg(w, s)
-        \/ FinalizeAndReserveCredit(w, s)
-        \/ ObserveReceiptClaimedByOtherSaga(w, s)
-        \/ EnterTimeoutReconcile(w, s)
-        \/ ObserveSourceRefund(w, s)
-        \/ (HasApproval(s, "post_dst") /\ BroadcastPostAsyncBundle(w, s, approvedExec[s]["post_dst"].spendAmt))
-        \/ EnterRecoverableCustodyHold(w, s)
+    LET st == sagaState[s]
+        src == chainSrcStatus[s] IN
+    \/ (src = "Unfinalized" /\ ChainFinalizeSource(s))
+    \/ (src = "None" /\ (st = "SourceBroadcast" \/ st = "NeedsReconciliation") /\ ChainIncludeSource(s))
+    \/ (IF st = "Completed" \/ st = "Refunded" \/ st = "SourceFailed"
+           \/ st = "DuplicateSuperseded" \/ st = "RecoverableCustodyHold"
+           \/ st = "Planned" \/ st = "IntentJournaled"
+        THEN FALSE
+        ELSE IF st = "SourceConfirmed"
+        THEN LET r == sagaTargetReceipt[s]
+                 fill == chainReceiptFill[r]
+                 owner == receiptOwner[r] IN
+             \E w \in Workers :
+                 IsRunning(w) /\
+                 ( \/ (IF src = "None" THEN DetectSourceReorg(w, s)
+                       ELSE IF src = "Reverted" THEN ObserveSourceFailed(w, s)
+                       ELSE FALSE)
+                   \/ (IF owner = None
+                       THEN IF fill = "Finalized" THEN FinalizeAndReserveCredit(w, s) ELSE FALSE
+                       ELSE IF owner /= s THEN ObserveReceiptClaimedByOtherSaga(w, s) ELSE FALSE)
+                   \/ (IF now >= FillDeadline THEN EnterTimeoutReconcile(w, s) ELSE FALSE) )
+        ELSE IF st = "PostAsyncApproved"
+        THEN IF HasLiveApproval(s, "post_dst")
+             THEN \E w \in Workers :
+                      IsRunning(w)
+                      /\ BroadcastPostAsyncBundle(w, s, approvedExec[s]["post_dst"].spendAmt)
+             ELSE \E w \in Workers :
+                      IsRunning(w) /\ EnterRecoverableCustodyHold(w, s)
+        ELSE IF st = "SettledReserved"
+        THEN \E w \in Workers : IsRunning(w) /\ EnterRecoverableCustodyHold(w, s)
+        ELSE IF st = "DestObservedUnfinalized"
+        THEN LET r == sagaTargetReceipt[s]
+                 fill == chainReceiptFill[r]
+                 owner == receiptOwner[r] IN
+             \E w \in Workers :
+                 IsRunning(w) /\
+                 ( \/ (IF fill = "None" THEN DetectDestReorg(w, s) ELSE FALSE)
+                   \/ (IF owner = None
+                       THEN IF fill = "Finalized" THEN FinalizeAndReserveCredit(w, s) ELSE FALSE
+                       ELSE IF owner /= s THEN ObserveReceiptClaimedByOtherSaga(w, s) ELSE FALSE) )
+        ELSE IF st = "TimeoutReconcile"
+        THEN LET r == sagaTargetReceipt[s]
+                 fill == chainReceiptFill[r]
+                 owner == receiptOwner[r] IN
+             \E w \in Workers :
+                 IsRunning(w) /\
+                 ( \/ (IF src = "None" THEN DetectSourceReorg(w, s)
+                       ELSE IF src = "Reverted" THEN ObserveSourceFailed(w, s)
+                       ELSE FALSE)
+                   \/ (IF owner = None
+                       THEN IF fill = "Finalized" THEN FinalizeAndReserveCredit(w, s) ELSE FALSE
+                       ELSE IF owner /= s THEN ObserveReceiptClaimedByOtherSaga(w, s) ELSE FALSE)
+                   \/ (IF chainReceiptRefund[r] THEN ObserveSourceRefund(w, s) ELSE FALSE) )
+        ELSE IF src = "Reverted"
+        THEN \E w \in Workers : IsRunning(w) /\ ObserveSourceFailed(w, s)
+        ELSE IF src /= "None"
+        THEN \E w \in Workers : IsRunning(w) /\ ObserveSourceConfirmed(w, s)
+        ELSE FALSE)
 
 \* Under weak fairness of clock progression, worker recovery, chain finality/refund,
 \* and saga reconciliation/broadcast-or-hold progress, every broadcast saga reaches a
