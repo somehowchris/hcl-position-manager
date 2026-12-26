@@ -54,3 +54,16 @@ cargo run --locked -p xtask -- docs assemble --base-path /hcl-position-manager
 ./scripts/verify-palette.sh
 npm --prefix apps/web run typecheck && npm --prefix apps/web run lint && npm --prefix apps/web run build
 ```
+
+## 4. Code search in a fresh worktree
+
+Use `colgrep` for discovery and semantic ranking. Scope it to the relevant
+crate or directory from the map above when possible. A broad first query
+can spend minutes building an index in a fresh worktree.
+
+For an exact, case-sensitive literal in a **known tracked file**, the working
+tree already has everything needed. For example, to get the line number of
+the rustdoc helper without building or updating an index, run
+`git grep -nF 'fn build_and_mount_rustdoc' -- xtask/src/docs/assemble.rs`.
+This searches tracked files only. Use `colgrep` when you need related code
+or want to rank matches by meaning.
