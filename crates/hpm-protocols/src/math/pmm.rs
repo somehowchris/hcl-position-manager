@@ -280,6 +280,141 @@ fn quote_dodo_exact_in(
     })
 }
 
+const DODO_WAD_U128: u128 = 1_000_000_000_000_000_000;
+
+#[inline]
+const fn dodo_split_u128_u64(v: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = v.to_le_bytes();
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
+}
+
+#[inline]
+fn dodo_u128_from_limbs(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+/// Exact widening product of two 128-bit unsigned integers represented as `U256`.
+/// Never overflows because `(2^128 - 1)^2 < 2^256`.
+#[inline]
+fn dodo_mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
+    let (p00_lo, p00_hi) = dodo_split_u128_u64(u128::from(a0) * u128::from(b0));
+    let (p01_lo, p01_hi) = dodo_split_u128_u64(u128::from(a0) * u128::from(b1));
+    let (p10_lo, p10_hi) = dodo_split_u128_u64(u128::from(a1) * u128::from(b0));
+    let (p11_lo, p11_hi) = dodo_split_u128_u64(u128::from(a1) * u128::from(b1));
+
+    let mid1 = u128::from(p00_hi) + u128::from(p01_lo) + u128::from(p10_lo);
+    let (l1, c1) = dodo_split_u128_u64(mid1);
+    let mid2 = u128::from(c1) + u128::from(p01_hi) + u128::from(p10_hi) + u128::from(p11_lo);
+    let (l2, c2) = dodo_split_u128_u64(mid2);
+    let l3 = p11_hi.wrapping_add(c2);
+    U256::from_limbs([p00_lo, l1, l2, l3])
+}
+
+/// Shared 2-tier zero-float exact fast path for DODO `_GeneralIntegrate` `base_term`:
+/// `floor((V1 - V2) * ((WAD - k) + floor(k * V0^2 / (V1 * V2))) / WAD)` for `V1 > V2 > 0`.
+///
+/// - **Tier 1 (`u128` hardware path):** `v0, v1, v2 <= u64::MAX` (`bit_len <= 64`).
+/// - **Tier 2 (`U256` 4-limb path):** `v0, v1, v2 <= u128::MAX` (`bit_len <= 128`).
+/// - Returns `None` whenever any reserve exceeds `u128::MAX` or any intermediate exceeds
+///   `U256::MAX`, falling back cleanly to [`dodo_general_integrate_base_term_u512`].
+#[inline]
+fn dodo_general_integrate_base_term_fast(v0: U256, v1: U256, v2: U256, k: U256) -> Option<U256> {
+    let delta_v = v1.saturating_sub(v2);
+    if k.is_zero() {
+        return Some(delta_v);
+    }
+
+    let [v0_0, v0_1, v0_2, v0_3] = *v0.as_limbs();
+    let [v1_0, v1_1, v1_2, v1_3] = *v1.as_limbs();
+    let [v2_0, v2_1, v2_2, v2_3] = *v2.as_limbs();
+    if (v0_2 | v0_3 | v1_2 | v1_3 | v2_2 | v2_3) != 0 {
+        return None;
+    }
+
+    let (v0_sq, prod_v1_v2) = if (v0_1 | v1_1 | v2_1) == 0 {
+        let v0_sq_128 = u128::from(v0_0) * u128::from(v0_0);
+        let prod_v1_v2_128 = u128::from(v1_0) * u128::from(v2_0);
+        let [k0, k1, k2, k3] = *k.as_limbs();
+        if (k2 | k3) == 0 {
+            let k_128 = dodo_u128_from_limbs(k0, k1);
+            if let Some(k_v0_sq) = k_128.checked_mul(v0_sq_128) {
+                let ratio_wad = k_v0_sq / prod_v1_v2_128;
+                let one_minus_k = DODO_WAD_U128.saturating_sub(k_128);
+                if let Some(factor_wad) = one_minus_k.checked_add(ratio_wad)
+                    && let Some(num) = u128::from(v1_0.saturating_sub(v2_0)).checked_mul(factor_wad)
+                {
+                    return Some(U256::from(num / DODO_WAD_U128));
+                }
+            }
+        }
+        (U256::from(v0_sq_128), U256::from(prod_v1_v2_128))
+    } else {
+        (
+            dodo_mul_u128_limbs_to_u256(v0_0, v0_1, v0_0, v0_1),
+            dodo_mul_u128_limbs_to_u256(v1_0, v1_1, v2_0, v2_1),
+        )
+    };
+
+    let ratio_wad = crate::math::fixed::mul_div_down(k, v0_sq, prod_v1_v2).ok()?;
+    let one_minus_k = WAD.saturating_sub(k);
+    let factor_wad = one_minus_k.checked_add(ratio_wad)?;
+    mul_wad_down(delta_v, factor_wad).ok()
+}
+
+/// Cold pure-`U512` fallback for DODO `_GeneralIntegrate` `base_term` when any reserve exceeds
+/// `u128::MAX` or any intermediate exceeds `U256::MAX`.
+#[cold]
+#[inline(never)]
+fn dodo_general_integrate_base_term_u512(
+    v0: U256,
+    v1: U256,
+    v2: U256,
+    k: U256,
+) -> Result<U512, ProtocolError> {
+    let delta_v = u256_to_u512(v1.saturating_sub(v2));
+    let v0_512 = u256_to_u512(v0);
+    let v1_512 = u256_to_u512(v1);
+    let v2_512 = u256_to_u512(v2);
+    let k_512 = u256_to_u512(k);
+
+    let one_minus_k = WAD_U512.saturating_sub(k_512);
+    let ratio_wad = if k.is_zero() {
+        U512::ZERO
+    } else {
+        let v0_sq = v0_512
+            .checked_mul(v0_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let v1_v2 = v1_512
+            .checked_mul(v2_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        mul_div_u512(k_512, v0_sq, v1_v2, Rounding::Down)?
+    };
+    let factor_wad = one_minus_k
+        .checked_add(ratio_wad)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    mul_div_u512(delta_v, factor_wad, WAD_U512, Rounding::Down)
+}
+
 /// DODO `_GeneralIntegrate(V0, V1, V2, i, k)` for `V1 >= V2 > 0`:
 /// `floor(i * (V1 - V2) * (1 - k + k * V0^2 / (V1 * V2)))`.
 fn dodo_general_integrate(
@@ -298,31 +433,19 @@ fn dodo_general_integrate(
             detail: "DODO PMM reserve V2 == 0 in _GeneralIntegrate",
         });
     }
-    let delta_v = u256_to_u512(v1.saturating_sub(v2));
-    let v0_512 = u256_to_u512(v0);
-    let v1_512 = u256_to_u512(v1);
-    let v2_512 = u256_to_u512(v2);
-    let k_512 = u256_to_u512(k);
-    let i_512 = u256_to_u512(i_price);
-
-    // factor_wad = (WAD - k) + floor(k * V0^2 / (V1 * V2))
-    let one_minus_k = WAD_U512.saturating_sub(k_512);
-    let ratio_wad = if k.is_zero() {
-        U512::ZERO
-    } else {
-        let v0_sq = v0_512
-            .checked_mul(v0_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let v1_v2 = v1_512
-            .checked_mul(v2_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        mul_div_u512(k_512, v0_sq, v1_v2, Rounding::Down)?
-    };
-    let factor_wad = one_minus_k
-        .checked_add(ratio_wad)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let base_term = mul_div_u512(delta_v, factor_wad, WAD_U512, Rounding::Down)?;
-    let out = mul_div_u512(base_term, i_512, WAD_U512, Rounding::Down)?;
+    if let Some(base_term) = dodo_general_integrate_base_term_fast(v0, v1, v2, k) {
+        let [b0, b1, b2, b3] = *base_term.as_limbs();
+        let [i0, i1, i2, i3] = *i_price.as_limbs();
+        if (b2 | b3 | i2 | i3) == 0
+            && let Some(prod) =
+                dodo_u128_from_limbs(b0, b1).checked_mul(dodo_u128_from_limbs(i0, i1))
+        {
+            return Ok(U256::from(prod / DODO_WAD_U128));
+        }
+        return mul_wad_down(base_term, i_price);
+    }
+    let base_term = dodo_general_integrate_base_term_u512(v0, v1, v2, k)?;
+    let out = mul_div_u512(base_term, u256_to_u512(i_price), WAD_U512, Rounding::Down)?;
     u512_to_u256(out)
 }
 
@@ -343,31 +466,308 @@ fn dodo_general_integrate_inv_price(
             detail: "DODO PMM reserve V2 == 0 in inverse _GeneralIntegrate",
         });
     }
-    let delta_v = u256_to_u512(v1.saturating_sub(v2));
-    let v0_512 = u256_to_u512(v0);
-    let v1_512 = u256_to_u512(v1);
-    let v2_512 = u256_to_u512(v2);
-    let k_512 = u256_to_u512(k);
-    let i_512 = u256_to_u512(i_price);
-
-    let one_minus_k = WAD_U512.saturating_sub(k_512);
-    let ratio_wad = if k.is_zero() {
-        U512::ZERO
-    } else {
-        let v0_sq = v0_512
-            .checked_mul(v0_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let v1_v2 = v1_512
-            .checked_mul(v2_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        mul_div_u512(k_512, v0_sq, v1_v2, Rounding::Down)?
-    };
-    let factor_wad = one_minus_k
-        .checked_add(ratio_wad)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let base_term = mul_div_u512(delta_v, factor_wad, WAD_U512, Rounding::Down)?;
-    let out = mul_div_u512(base_term, WAD_U512, i_512, Rounding::Down)?;
+    if let Some(base_term) = dodo_general_integrate_base_term_fast(v0, v1, v2, k) {
+        let [b0, b1, b2, b3] = *base_term.as_limbs();
+        let [i0, i1, i2, i3] = *i_price.as_limbs();
+        if (b2 | b3 | i2 | i3) == 0 {
+            let i_128 = dodo_u128_from_limbs(i0, i1);
+            if i_128 == 0 {
+                return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+            }
+            if let Some(num) = dodo_u128_from_limbs(b0, b1).checked_mul(DODO_WAD_U128) {
+                return Ok(U256::from(num / i_128));
+            }
+        }
+        return div_wad_down(base_term, i_price);
+    }
+    let base_term = dodo_general_integrate_base_term_u512(v0, v1, v2, k)?;
+    let out = mul_div_u512(base_term, WAD_U512, u256_to_u512(i_price), Rounding::Down)?;
     u512_to_u256(out)
+}
+
+#[cfg(test)]
+mod dodo_general_integrate_parity_tests {
+    use alloy_primitives::{U256, U512};
+    use hpm_kernel::{KernelMathError, Rounding};
+    use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
+
+    use super::{dodo_general_integrate, dodo_general_integrate_inv_price};
+    use crate::error::ProtocolError;
+    use crate::math::fixed::{WAD, WAD_U512, mul_div_u512, u256_to_u512, u512_to_u256};
+
+    /// Pure `U512` reference implementation of `_GeneralIntegrate` for 0-wei differential parity.
+    fn ref_dodo_general_integrate_u512(
+        v0: U256,
+        v1: U256,
+        v2: U256,
+        i_price: U256,
+        k: U256,
+    ) -> Result<U256, ProtocolError> {
+        if v1 <= v2 {
+            return Ok(U256::ZERO);
+        }
+        if v2.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO PMM reserve V2 == 0 in _GeneralIntegrate",
+            });
+        }
+        let delta_v = u256_to_u512(v1.saturating_sub(v2));
+        let v0_512 = u256_to_u512(v0);
+        let v1_512 = u256_to_u512(v1);
+        let v2_512 = u256_to_u512(v2);
+        let k_512 = u256_to_u512(k);
+        let i_512 = u256_to_u512(i_price);
+
+        let one_minus_k = WAD_U512.saturating_sub(k_512);
+        let ratio_wad = if k.is_zero() {
+            U512::ZERO
+        } else {
+            let v0_sq = v0_512
+                .checked_mul(v0_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let v1_v2 = v1_512
+                .checked_mul(v2_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            mul_div_u512(k_512, v0_sq, v1_v2, Rounding::Down)?
+        };
+        let factor_wad = one_minus_k
+            .checked_add(ratio_wad)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let base_term = mul_div_u512(delta_v, factor_wad, WAD_U512, Rounding::Down)?;
+        let out = mul_div_u512(base_term, i_512, WAD_U512, Rounding::Down)?;
+        u512_to_u256(out)
+    }
+
+    /// Pure `U512` reference implementation of inverse `_GeneralIntegrate` for 0-wei differential parity.
+    fn ref_dodo_general_integrate_inv_price_u512(
+        v0: U256,
+        v1: U256,
+        v2: U256,
+        i_price: U256,
+        k: U256,
+    ) -> Result<U256, ProtocolError> {
+        if v1 <= v2 {
+            return Ok(U256::ZERO);
+        }
+        if v2.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO PMM reserve V2 == 0 in inverse _GeneralIntegrate",
+            });
+        }
+        let delta_v = u256_to_u512(v1.saturating_sub(v2));
+        let v0_512 = u256_to_u512(v0);
+        let v1_512 = u256_to_u512(v1);
+        let v2_512 = u256_to_u512(v2);
+        let k_512 = u256_to_u512(k);
+        let i_512 = u256_to_u512(i_price);
+
+        let one_minus_k = WAD_U512.saturating_sub(k_512);
+        let ratio_wad = if k.is_zero() {
+            U512::ZERO
+        } else {
+            let v0_sq = v0_512
+                .checked_mul(v0_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let v1_v2 = v1_512
+                .checked_mul(v2_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            mul_div_u512(k_512, v0_sq, v1_v2, Rounding::Down)?
+        };
+        let factor_wad = one_minus_k
+            .checked_add(ratio_wad)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let base_term = mul_div_u512(delta_v, factor_wad, WAD_U512, Rounding::Down)?;
+        let out = mul_div_u512(base_term, WAD_U512, i_512, Rounding::Down)?;
+        u512_to_u256(out)
+    }
+
+    fn outcome_key(res: &Result<U256, ProtocolError>) -> String {
+        match res {
+            Ok(v) => format!("Ok({v})"),
+            Err(e) => format!("Err({e})"),
+        }
+    }
+
+    fn assert_both_exact(v0: U256, v1: U256, v2: U256, i_price: U256, k: U256) {
+        let got_fwd = dodo_general_integrate(v0, v1, v2, i_price, k);
+        let ref_fwd = ref_dodo_general_integrate_u512(v0, v1, v2, i_price, k);
+        assert_eq!(
+            outcome_key(&got_fwd),
+            outcome_key(&ref_fwd),
+            "forward mismatch for v0={v0}, v1={v1}, v2={v2}, i={i_price}, k={k}"
+        );
+
+        let got_inv = dodo_general_integrate_inv_price(v0, v1, v2, i_price, k);
+        let ref_inv = ref_dodo_general_integrate_inv_price_u512(v0, v1, v2, i_price, k);
+        assert_eq!(
+            outcome_key(&got_inv),
+            outcome_key(&ref_inv),
+            "inverse mismatch for v0={v0}, v1={v1}, v2={v2}, i={i_price}, k={k}"
+        );
+    }
+
+    #[test]
+    fn dodo_general_integrate_exact_zero_wei_boundary_matrix() {
+        let u64_max = U256::from(u64::MAX);
+        let u64_plus_1 = u64_max.saturating_add(U256::ONE);
+        let u128_max = U256::from(u128::MAX);
+        let u128_plus_1 = u128_max.saturating_add(U256::ONE);
+        let huge_u256 = U256::from_limbs([
+            0xffff_ffff_ffff_ffff,
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+            0x0000_ffff_ffff_ffff,
+        ]);
+
+        let reserves = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(2u64),
+            U256::from(1_000_000u64),                  // 1 USDC (6 dec)
+            U256::from(1_000_000_000_000u64),          // 1M USDC (6 dec)
+            U256::from(100_000_000u64),                // 1 WBTC (8 dec)
+            WAD,                                       // 1 ETH (18 dec)
+            U256::from(50_000u64).saturating_mul(WAD), // 50k ETH (18 dec)
+            u64_max,
+            u64_plus_1,
+            u128_max,
+            u128_plus_1,
+            huge_u256,
+            U256::MAX,
+        ];
+        let k_vals = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(100_000_000_000_000_000u64), // 0.1 WAD
+            U256::from(500_000_000_000_000_000u64), // 0.5 WAD
+            WAD.saturating_sub(U256::ONE),
+            WAD,
+            WAD.saturating_add(U256::ONE),
+        ];
+        let prices = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(1_000_000u64),                 // 6-dec price scale
+            U256::from(100_000_000u64),               // 8-dec price scale
+            WAD,                                      // 1:1 WAD
+            U256::from(3_250u64).saturating_mul(WAD), // ETH/USD
+            u64_plus_1,
+            u128_plus_1,
+            U256::MAX,
+        ];
+
+        // Focused exhaustive equality/degenerate/scale cases: v1==v2, v0==v1, v0==v2, v2==0, overflow-to-fit.
+        for &r in &reserves {
+            for &k in &k_vals {
+                for &p in &prices {
+                    // v1 == v2
+                    assert_both_exact(r, r, r, p, k);
+                    // v0 == v1 (v1 > v2)
+                    if r > U256::ONE {
+                        assert_both_exact(r, r, r.saturating_sub(U256::ONE), p, k);
+                        assert_both_exact(r, r, r / U256::from(2u64), p, k);
+                    }
+                    // v0 == v2 (v1 > v2)
+                    if r < U256::MAX && r > U256::ZERO {
+                        assert_both_exact(r, r.saturating_add(U256::ONE), r, p, k);
+                    }
+                    // v2 == 0 with v1 > 0
+                    if r > U256::ZERO {
+                        assert_both_exact(r, r, U256::ZERO, p, k);
+                    }
+                }
+            }
+        }
+
+        // Cross-tier boundary combinations (Tier 1 <-> Tier 2 <-> U512 fallback, including
+        // `base_term > U256::MAX` where scaling by tiny/huge `i_price` brings output back into U256).
+        let boundary_triples = [
+            (u64_max, u64_max, U256::ONE),
+            (u64_plus_1, u64_plus_1, u64_max),
+            (u64_max, u64_plus_1, U256::from(2u64)),
+            (u128_max, u128_max, U256::ONE),
+            (u128_max, U256::from(2u64), U256::ONE),
+            (u128_max, U256::from(1_000u64), U256::ONE),
+            (u128_plus_1, u128_plus_1, u128_max),
+            (u128_plus_1, U256::from(1_000_000u64), U256::from(100u64)),
+            (huge_u256, huge_u256, U256::from(1_000_000u64)),
+            (U256::MAX, U256::MAX, U256::ONE),
+            (
+                U256::from(5_000_000_000_000u64),
+                U256::from(5_200_000_000_000u64),
+                U256::from(4_800_000_000_000u64),
+            ),
+            (
+                U256::from(25_000u64).saturating_mul(WAD),
+                U256::from(30_000u64).saturating_mul(WAD),
+                U256::from(20_000u64).saturating_mul(WAD),
+            ),
+        ];
+        for &(v0, v1, v2) in &boundary_triples {
+            for &k in &k_vals {
+                for &p in &prices {
+                    assert_both_exact(v0, v1, v2, p, k);
+                }
+            }
+        }
+    }
+
+    fn stratified_u256() -> impl Strategy<Value = U256> {
+        prop_oneof![
+            Just(U256::ZERO),
+            Just(U256::ONE),
+            Just(U256::from(u64::MAX)),
+            Just(U256::from(u64::MAX).saturating_add(U256::ONE)),
+            Just(U256::from(u128::MAX)),
+            Just(U256::from(u128::MAX).saturating_add(U256::ONE)),
+            Just(U256::MAX),
+            // Tier 1 (6-dec, 8-dec, arbitrary u64)
+            (0u64..=u64::MAX).prop_map(U256::from),
+            // Tier 2 (18-dec, arbitrary u128)
+            (0u128..=u128::MAX).prop_map(U256::from),
+            // Tier 3 (full 256-bit)
+            ([
+                0u64..=u64::MAX,
+                0u64..=u64::MAX,
+                0u64..=u64::MAX,
+                0u64..=u64::MAX
+            ])
+            .prop_map(U256::from_limbs),
+        ]
+    }
+
+    fn stratified_k() -> impl Strategy<Value = U256> {
+        prop_oneof![
+            Just(U256::ZERO),
+            Just(U256::ONE),
+            Just(WAD.saturating_sub(U256::ONE)),
+            Just(WAD),
+            (0u64..=1_000_000_000_000_000_000u64).prop_map(U256::from),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn dodo_general_integrate_proptest_zero_wei_parity_all_tiers(
+            v0 in stratified_u256(),
+            v1 in stratified_u256(),
+            v2 in stratified_u256(),
+            i_price in stratified_u256(),
+            k in stratified_k(),
+        ) {
+            let got_fwd = dodo_general_integrate(v0, v1, v2, i_price, k);
+            let ref_fwd = ref_dodo_general_integrate_u512(v0, v1, v2, i_price, k);
+            prop_assert_eq!(outcome_key(&got_fwd), outcome_key(&ref_fwd));
+
+            let got_inv = dodo_general_integrate_inv_price(v0, v1, v2, i_price, k);
+            let ref_inv = ref_dodo_general_integrate_inv_price_u512(v0, v1, v2, i_price, k);
+            prop_assert_eq!(outcome_key(&got_inv), outcome_key(&ref_inv));
+        }
+    }
 }
 
 /// DODO `_ROneSellBaseToken` / `_RBelowSellBaseToken` solving for quote output `Q - Q2`.
